@@ -1,0 +1,2592 @@
+{
+  "version": 1,
+  "schema": "WorkResponsibilityLifecycleMachine",
+  "ci": {
+    "requested_profile": "ci",
+    "admission_profile": "ci",
+    "disposition": "optimized",
+    "model_sha256": "82e0360bca52bbf2d0fdb43e3a0cab639449d1a423c4a26eda3f5fec7dec1fdc",
+    "config_sha256": "bb6d5a5dfdabb650021590794dfa2d5edd7137ec21ee5d6846519452e2817f95",
+    "incoming_companion_sha256": "93b1a0d33b2bb74d794be9d52b49b243c11e8308c2f6e72f87562eeafb03f06e",
+    "output_companion_sha256": "b645f1cf9cd020b3a5c8a0e9eed7c6f28269e70ddf768f163798de3f43428e5f",
+    "admitted_transitions": {
+      "BindDecider": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "WorkResponsibilityGrantAnswerValues"
+      ],
+      "BindDeciderGrantNotKnown": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "WorkResponsibilityGrantAnswerValues"
+      ],
+      "BindDeciderMemberNoHost": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "WorkResponsibilityGrantAnswerValues"
+      ],
+      "BindDeciderMemberNotSeated": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "WorkResponsibilityGrantAnswerValues"
+      ],
+      "BindDeciderNeedsGrant": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "WorkResponsibilityGrantAnswerValues"
+      ],
+      "BindDeciderNeedsSeat": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "WorkResponsibilityGrantAnswerValues"
+      ],
+      "BindDeciderNoHost": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "WorkResponsibilityGrantAnswerValues"
+      ],
+      "BindDeciderNoPartAbsent": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "WorkResponsibilityGrantAnswerValues"
+      ],
+      "BindDeciderNoPartHeld": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "WorkResponsibilityGrantAnswerValues"
+      ],
+      "BindDeciderNoResponsibility": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "WorkResponsibilityGrantAnswerValues"
+      ],
+      "BindDeciderNotGranted": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "WorkResponsibilityGrantAnswerValues"
+      ],
+      "BindDeciderNotResponsible": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "WorkResponsibilityGrantAnswerValues"
+      ],
+      "BindDeciderPartyOfAnotherGraph": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "WorkResponsibilityGrantAnswerValues"
+      ],
+      "BindDeciderSeatNotKnown": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "WorkResponsibilityGrantAnswerValues"
+      ],
+      "BindDeciderStale": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "WorkResponsibilityGrantAnswerValues"
+      ],
+      "BindDeciderUnboundAbsent": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "WorkResponsibilityGrantAnswerValues"
+      ],
+      "BindDeciderUnboundHeld": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "WorkResponsibilityGrantAnswerValues"
+      ],
+      "Delegate": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "BOOLEAN",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "DelegateChildTaken": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "BOOLEAN",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "DelegateMemberNoHost": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "BOOLEAN",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "DelegateMemberNotSeated": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "BOOLEAN",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "DelegateNeedsSeat": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "BOOLEAN",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "DelegateNoPartAbsent": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "BOOLEAN",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "DelegateNoPartHeld": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "BOOLEAN",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "DelegateNoResponsibility": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "BOOLEAN",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "DelegateNotAChild": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "BOOLEAN",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "DelegateNotResponsible": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "BOOLEAN",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "DelegatePartyOfAnotherGraph": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "BOOLEAN",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "DelegateSeatNotKnown": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "BOOLEAN",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "DelegateStale": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "BOOLEAN",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "DelegateUnboundAbsent": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "BOOLEAN",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "DelegateUnboundHeld": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "BOOLEAN",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "DelegateWorkNotHeld": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "BOOLEAN",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "Name": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "BOOLEAN"
+      ],
+      "NameExists": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "BOOLEAN"
+      ],
+      "NameMemberNoHost": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "BOOLEAN"
+      ],
+      "NameMemberNotSeated": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "BOOLEAN"
+      ],
+      "NameNeedsSeat": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "BOOLEAN"
+      ],
+      "NameNoPartAbsent": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "BOOLEAN"
+      ],
+      "NameNoPartHeld": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "BOOLEAN"
+      ],
+      "NameNoResponsibility": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "BOOLEAN"
+      ],
+      "NameNotResponsible": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "BOOLEAN"
+      ],
+      "NamePartyOfAnotherGraph": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "BOOLEAN"
+      ],
+      "NameSeatNotKnown": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "BOOLEAN"
+      ],
+      "NameStale": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "BOOLEAN"
+      ],
+      "NameUnboundAbsent": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "BOOLEAN"
+      ],
+      "NameUnboundHeld": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "BOOLEAN"
+      ],
+      "Open": [
+        "BOOLEAN",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilityStandingAnswerValues",
+        "BOOLEAN"
+      ],
+      "OpenByAnotherGraphAbsent": [
+        "BOOLEAN",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilityStandingAnswerValues",
+        "BOOLEAN"
+      ],
+      "OpenByAnotherGraphHeld": [
+        "BOOLEAN",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilityStandingAnswerValues",
+        "BOOLEAN"
+      ],
+      "OpenMemberNoHostAbsent": [
+        "BOOLEAN",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilityStandingAnswerValues",
+        "BOOLEAN"
+      ],
+      "OpenMemberNoHostHeld": [
+        "BOOLEAN",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilityStandingAnswerValues",
+        "BOOLEAN"
+      ],
+      "OpenNeedsOwnSeatAbsent": [
+        "BOOLEAN",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilityStandingAnswerValues",
+        "BOOLEAN"
+      ],
+      "OpenNeedsOwnSeatHeld": [
+        "BOOLEAN",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilityStandingAnswerValues",
+        "BOOLEAN"
+      ],
+      "OpenNotTheSeatedSeatAbsent": [
+        "BOOLEAN",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilityStandingAnswerValues",
+        "BOOLEAN"
+      ],
+      "OpenNotTheSeatedSeatHeld": [
+        "BOOLEAN",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilityStandingAnswerValues",
+        "BOOLEAN"
+      ],
+      "OpenOnExisting": [
+        "BOOLEAN",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilityStandingAnswerValues",
+        "BOOLEAN"
+      ],
+      "OpenOwnSeatNotKnownAbsent": [
+        "BOOLEAN",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilityStandingAnswerValues",
+        "BOOLEAN"
+      ],
+      "OpenOwnSeatNotKnownHeld": [
+        "BOOLEAN",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilityStandingAnswerValues",
+        "BOOLEAN"
+      ],
+      "OpenUnboundAbsent": [
+        "BOOLEAN",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilityStandingAnswerValues",
+        "BOOLEAN"
+      ],
+      "OpenUnboundHeld": [
+        "BOOLEAN",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilityStandingAnswerValues",
+        "BOOLEAN"
+      ],
+      "OpenWorkNotHeldAbsent": [
+        "BOOLEAN",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilityStandingAnswerValues",
+        "BOOLEAN"
+      ],
+      "OpenWorkNotHeldHeld": [
+        "BOOLEAN",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilityStandingAnswerValues",
+        "BOOLEAN"
+      ],
+      "TakeOver": [
+        "WorkResponsibilityActorRelationValues",
+        "WorkResponsibilityPartyKindValues",
+        "0..2",
+        "BOOLEAN",
+        "WorkResponsibilitySuccessionAnswerValues",
+        "WorkResponsibilitySuccessionUseValues",
+        "BOOLEAN"
+      ],
+      "TakeOverByAnotherGraphAbsent": [
+        "WorkResponsibilityActorRelationValues",
+        "WorkResponsibilityPartyKindValues",
+        "0..2",
+        "BOOLEAN",
+        "WorkResponsibilitySuccessionAnswerValues",
+        "WorkResponsibilitySuccessionUseValues",
+        "BOOLEAN"
+      ],
+      "TakeOverByAnotherGraphHeld": [
+        "WorkResponsibilityActorRelationValues",
+        "WorkResponsibilityPartyKindValues",
+        "0..2",
+        "BOOLEAN",
+        "WorkResponsibilitySuccessionAnswerValues",
+        "WorkResponsibilitySuccessionUseValues",
+        "BOOLEAN"
+      ],
+      "TakeOverByResponsible": [
+        "WorkResponsibilityActorRelationValues",
+        "WorkResponsibilityPartyKindValues",
+        "0..2",
+        "BOOLEAN",
+        "WorkResponsibilitySuccessionAnswerValues",
+        "WorkResponsibilitySuccessionUseValues",
+        "BOOLEAN"
+      ],
+      "TakeOverNeedsSuccession": [
+        "WorkResponsibilityActorRelationValues",
+        "WorkResponsibilityPartyKindValues",
+        "0..2",
+        "BOOLEAN",
+        "WorkResponsibilitySuccessionAnswerValues",
+        "WorkResponsibilitySuccessionUseValues",
+        "BOOLEAN"
+      ],
+      "TakeOverNeedsTheUse": [
+        "WorkResponsibilityActorRelationValues",
+        "WorkResponsibilityPartyKindValues",
+        "0..2",
+        "BOOLEAN",
+        "WorkResponsibilitySuccessionAnswerValues",
+        "WorkResponsibilitySuccessionUseValues",
+        "BOOLEAN"
+      ],
+      "TakeOverNoHost": [
+        "WorkResponsibilityActorRelationValues",
+        "WorkResponsibilityPartyKindValues",
+        "0..2",
+        "BOOLEAN",
+        "WorkResponsibilitySuccessionAnswerValues",
+        "WorkResponsibilitySuccessionUseValues",
+        "BOOLEAN"
+      ],
+      "TakeOverNotSucceeding": [
+        "WorkResponsibilityActorRelationValues",
+        "WorkResponsibilityPartyKindValues",
+        "0..2",
+        "BOOLEAN",
+        "WorkResponsibilitySuccessionAnswerValues",
+        "WorkResponsibilitySuccessionUseValues",
+        "BOOLEAN"
+      ],
+      "TakeOverOfNothing": [
+        "WorkResponsibilityActorRelationValues",
+        "WorkResponsibilityPartyKindValues",
+        "0..2",
+        "BOOLEAN",
+        "WorkResponsibilitySuccessionAnswerValues",
+        "WorkResponsibilitySuccessionUseValues",
+        "BOOLEAN"
+      ],
+      "TakeOverOnASpentSuccession": [
+        "WorkResponsibilityActorRelationValues",
+        "WorkResponsibilityPartyKindValues",
+        "0..2",
+        "BOOLEAN",
+        "WorkResponsibilitySuccessionAnswerValues",
+        "WorkResponsibilitySuccessionUseValues",
+        "BOOLEAN"
+      ],
+      "TakeOverOnAWrittenUse": [
+        "WorkResponsibilityActorRelationValues",
+        "WorkResponsibilityPartyKindValues",
+        "0..2",
+        "BOOLEAN",
+        "WorkResponsibilitySuccessionAnswerValues",
+        "WorkResponsibilitySuccessionUseValues",
+        "BOOLEAN"
+      ],
+      "TakeOverStale": [
+        "WorkResponsibilityActorRelationValues",
+        "WorkResponsibilityPartyKindValues",
+        "0..2",
+        "BOOLEAN",
+        "WorkResponsibilitySuccessionAnswerValues",
+        "WorkResponsibilitySuccessionUseValues",
+        "BOOLEAN"
+      ],
+      "TakeOverSuccessionNotKnown": [
+        "WorkResponsibilityActorRelationValues",
+        "WorkResponsibilityPartyKindValues",
+        "0..2",
+        "BOOLEAN",
+        "WorkResponsibilitySuccessionAnswerValues",
+        "WorkResponsibilitySuccessionUseValues",
+        "BOOLEAN"
+      ],
+      "TakeOverUnboundAbsent": [
+        "WorkResponsibilityActorRelationValues",
+        "WorkResponsibilityPartyKindValues",
+        "0..2",
+        "BOOLEAN",
+        "WorkResponsibilitySuccessionAnswerValues",
+        "WorkResponsibilitySuccessionUseValues",
+        "BOOLEAN"
+      ],
+      "TakeOverUnboundHeld": [
+        "WorkResponsibilityActorRelationValues",
+        "WorkResponsibilityPartyKindValues",
+        "0..2",
+        "BOOLEAN",
+        "WorkResponsibilitySuccessionAnswerValues",
+        "WorkResponsibilitySuccessionUseValues",
+        "BOOLEAN"
+      ],
+      "TakeOverUseNotKnown": [
+        "WorkResponsibilityActorRelationValues",
+        "WorkResponsibilityPartyKindValues",
+        "0..2",
+        "BOOLEAN",
+        "WorkResponsibilitySuccessionAnswerValues",
+        "WorkResponsibilitySuccessionUseValues",
+        "BOOLEAN"
+      ],
+      "TakeOverUseRefused": [
+        "WorkResponsibilityActorRelationValues",
+        "WorkResponsibilityPartyKindValues",
+        "0..2",
+        "BOOLEAN",
+        "WorkResponsibilitySuccessionAnswerValues",
+        "WorkResponsibilitySuccessionUseValues",
+        "BOOLEAN"
+      ]
+    },
+    "domain_recipes": {
+      "cfg:WorkResponsibilityActorRelationValues": "{\"Unbound\", \"Responsible\", \"Participant\", \"Neither\"}",
+      "cfg:WorkResponsibilityGrantAnswerValues": "{\"NotAsked\", \"Granted\", \"NotGranted\", \"NotKnown\"}",
+      "cfg:WorkResponsibilityPartyKindValues": "{\"Principal\", \"Member\", \"Counterpart\"}",
+      "cfg:WorkResponsibilitySeatAnswerValues": "{\"NotAsked\", \"Seated\", \"NotSeated\", \"NotKnown\"}",
+      "cfg:WorkResponsibilityStandingAnswerValues": "{\"NotAsked\", \"Current\", \"NotCurrent\", \"NotKnown\"}",
+      "cfg:WorkResponsibilitySuccessionAnswerValues": "{\"NotAsked\", \"Succeeds\", \"DoesNotSucceed\", \"NotKnown\", \"Used\"}",
+      "cfg:WorkResponsibilitySuccessionUseValues": "{\"NotAsked\", \"Written\", \"Refused\", \"NotServed\", \"NotKnown\"}"
+    },
+    "binding_orders": {
+      "BindDecider": [
+        "actor",
+        "expected_version",
+        "party_kind",
+        "seat",
+        "grant"
+      ],
+      "BindDeciderGrantNotKnown": [
+        "actor",
+        "expected_version",
+        "party_kind",
+        "seat",
+        "grant"
+      ],
+      "BindDeciderMemberNoHost": [
+        "actor",
+        "expected_version",
+        "party_kind",
+        "seat",
+        "grant"
+      ],
+      "BindDeciderMemberNotSeated": [
+        "actor",
+        "expected_version",
+        "party_kind",
+        "seat",
+        "grant"
+      ],
+      "BindDeciderNeedsGrant": [
+        "actor",
+        "expected_version",
+        "party_kind",
+        "seat",
+        "grant"
+      ],
+      "BindDeciderNeedsSeat": [
+        "actor",
+        "expected_version",
+        "party_kind",
+        "seat",
+        "grant"
+      ],
+      "BindDeciderNoHost": [
+        "actor",
+        "expected_version",
+        "party_kind",
+        "seat",
+        "grant"
+      ],
+      "BindDeciderNoPartAbsent": [
+        "actor",
+        "expected_version",
+        "party_kind",
+        "host_answers_installed",
+        "seat",
+        "grant"
+      ],
+      "BindDeciderNoPartHeld": [
+        "actor",
+        "expected_version",
+        "party_kind",
+        "host_answers_installed",
+        "seat",
+        "grant"
+      ],
+      "BindDeciderNoResponsibility": [
+        "actor",
+        "expected_version",
+        "party_kind",
+        "host_answers_installed",
+        "seat",
+        "grant"
+      ],
+      "BindDeciderNotGranted": [
+        "actor",
+        "expected_version",
+        "party_kind",
+        "seat",
+        "grant"
+      ],
+      "BindDeciderNotResponsible": [
+        "actor",
+        "expected_version",
+        "party_kind",
+        "host_answers_installed",
+        "seat",
+        "grant"
+      ],
+      "BindDeciderPartyOfAnotherGraph": [
+        "actor",
+        "expected_version",
+        "party_kind",
+        "host_answers_installed",
+        "seat",
+        "grant"
+      ],
+      "BindDeciderSeatNotKnown": [
+        "actor",
+        "expected_version",
+        "party_kind",
+        "seat",
+        "grant"
+      ],
+      "BindDeciderStale": [
+        "actor",
+        "expected_version",
+        "party_kind",
+        "host_answers_installed",
+        "seat",
+        "grant"
+      ],
+      "BindDeciderUnboundAbsent": [
+        "actor",
+        "expected_version",
+        "party_kind",
+        "host_answers_installed",
+        "seat",
+        "grant"
+      ],
+      "BindDeciderUnboundHeld": [
+        "actor",
+        "expected_version",
+        "party_kind",
+        "host_answers_installed",
+        "seat",
+        "grant"
+      ],
+      "Delegate": [
+        "actor",
+        "expected_version",
+        "party_kind",
+        "host_answers_installed",
+        "seat"
+      ],
+      "DelegateChildTaken": [
+        "actor",
+        "expected_version",
+        "party_kind",
+        "host_answers_installed",
+        "seat"
+      ],
+      "DelegateMemberNoHost": [
+        "actor",
+        "expected_version",
+        "party_kind",
+        "seat",
+        "delegate_holds",
+        "child_free"
+      ],
+      "DelegateMemberNotSeated": [
+        "actor",
+        "expected_version",
+        "party_kind",
+        "seat",
+        "delegate_holds",
+        "child_free"
+      ],
+      "DelegateNeedsSeat": [
+        "actor",
+        "expected_version",
+        "party_kind",
+        "seat",
+        "delegate_holds",
+        "child_free"
+      ],
+      "DelegateNoPartAbsent": [
+        "actor",
+        "expected_version",
+        "is_child",
+        "party_kind",
+        "host_answers_installed",
+        "seat",
+        "delegate_holds",
+        "child_free"
+      ],
+      "DelegateNoPartHeld": [
+        "actor",
+        "expected_version",
+        "is_child",
+        "party_kind",
+        "host_answers_installed",
+        "seat",
+        "delegate_holds",
+        "child_free"
+      ],
+      "DelegateNoResponsibility": [
+        "actor",
+        "expected_version",
+        "is_child",
+        "party_kind",
+        "host_answers_installed",
+        "seat",
+        "delegate_holds",
+        "child_free"
+      ],
+      "DelegateNotAChild": [
+        "actor",
+        "expected_version",
+        "party_kind",
+        "host_answers_installed",
+        "seat",
+        "delegate_holds",
+        "child_free"
+      ],
+      "DelegateNotResponsible": [
+        "actor",
+        "expected_version",
+        "is_child",
+        "party_kind",
+        "host_answers_installed",
+        "seat",
+        "delegate_holds",
+        "child_free"
+      ],
+      "DelegatePartyOfAnotherGraph": [
+        "actor",
+        "expected_version",
+        "party_kind",
+        "host_answers_installed",
+        "seat",
+        "delegate_holds",
+        "child_free"
+      ],
+      "DelegateSeatNotKnown": [
+        "actor",
+        "expected_version",
+        "party_kind",
+        "seat",
+        "delegate_holds",
+        "child_free"
+      ],
+      "DelegateStale": [
+        "actor",
+        "expected_version",
+        "is_child",
+        "party_kind",
+        "host_answers_installed",
+        "seat",
+        "delegate_holds",
+        "child_free"
+      ],
+      "DelegateUnboundAbsent": [
+        "actor",
+        "expected_version",
+        "is_child",
+        "party_kind",
+        "host_answers_installed",
+        "seat",
+        "delegate_holds",
+        "child_free"
+      ],
+      "DelegateUnboundHeld": [
+        "actor",
+        "expected_version",
+        "is_child",
+        "party_kind",
+        "host_answers_installed",
+        "seat",
+        "delegate_holds",
+        "child_free"
+      ],
+      "DelegateWorkNotHeld": [
+        "actor",
+        "expected_version",
+        "party_kind",
+        "host_answers_installed",
+        "seat",
+        "child_free"
+      ],
+      "Name": [
+        "actor",
+        "expected_version",
+        "party_kind",
+        "host_answers_installed",
+        "seat"
+      ],
+      "NameExists": [
+        "actor",
+        "expected_version",
+        "party_kind",
+        "host_answers_installed",
+        "seat"
+      ],
+      "NameMemberNoHost": [
+        "actor",
+        "expected_version",
+        "party_kind",
+        "seat",
+        "already_named"
+      ],
+      "NameMemberNotSeated": [
+        "actor",
+        "expected_version",
+        "party_kind",
+        "seat",
+        "already_named"
+      ],
+      "NameNeedsSeat": [
+        "actor",
+        "expected_version",
+        "party_kind",
+        "seat",
+        "already_named"
+      ],
+      "NameNoPartAbsent": [
+        "actor",
+        "expected_version",
+        "party_kind",
+        "host_answers_installed",
+        "seat",
+        "already_named"
+      ],
+      "NameNoPartHeld": [
+        "actor",
+        "expected_version",
+        "party_kind",
+        "host_answers_installed",
+        "seat",
+        "already_named"
+      ],
+      "NameNoResponsibility": [
+        "actor",
+        "expected_version",
+        "party_kind",
+        "host_answers_installed",
+        "seat",
+        "already_named"
+      ],
+      "NameNotResponsible": [
+        "actor",
+        "expected_version",
+        "party_kind",
+        "host_answers_installed",
+        "seat",
+        "already_named"
+      ],
+      "NamePartyOfAnotherGraph": [
+        "actor",
+        "expected_version",
+        "party_kind",
+        "host_answers_installed",
+        "seat",
+        "already_named"
+      ],
+      "NameSeatNotKnown": [
+        "actor",
+        "expected_version",
+        "party_kind",
+        "seat",
+        "already_named"
+      ],
+      "NameStale": [
+        "actor",
+        "expected_version",
+        "party_kind",
+        "host_answers_installed",
+        "seat",
+        "already_named"
+      ],
+      "NameUnboundAbsent": [
+        "actor",
+        "expected_version",
+        "party_kind",
+        "host_answers_installed",
+        "seat",
+        "already_named"
+      ],
+      "NameUnboundHeld": [
+        "actor",
+        "expected_version",
+        "party_kind",
+        "host_answers_installed",
+        "seat",
+        "already_named"
+      ],
+      "Open": [
+        "actor_kind",
+        "host_answers_installed",
+        "standing"
+      ],
+      "OpenByAnotherGraphAbsent": [
+        "actor_kind",
+        "host_answers_installed",
+        "standing",
+        "holds_work"
+      ],
+      "OpenByAnotherGraphHeld": [
+        "actor_kind",
+        "host_answers_installed",
+        "standing",
+        "holds_work"
+      ],
+      "OpenMemberNoHostAbsent": [
+        "actor_kind",
+        "standing",
+        "holds_work"
+      ],
+      "OpenMemberNoHostHeld": [
+        "actor_kind",
+        "standing",
+        "holds_work"
+      ],
+      "OpenNeedsOwnSeatAbsent": [
+        "actor_kind",
+        "standing",
+        "holds_work"
+      ],
+      "OpenNeedsOwnSeatHeld": [
+        "actor_kind",
+        "standing",
+        "holds_work"
+      ],
+      "OpenNotTheSeatedSeatAbsent": [
+        "actor_kind",
+        "standing",
+        "holds_work"
+      ],
+      "OpenNotTheSeatedSeatHeld": [
+        "actor_kind",
+        "standing",
+        "holds_work"
+      ],
+      "OpenOnExisting": [
+        "actor_kind",
+        "host_answers_installed",
+        "standing"
+      ],
+      "OpenOwnSeatNotKnownAbsent": [
+        "actor_kind",
+        "standing",
+        "holds_work"
+      ],
+      "OpenOwnSeatNotKnownHeld": [
+        "actor_kind",
+        "standing",
+        "holds_work"
+      ],
+      "OpenUnboundAbsent": [
+        "actor_kind",
+        "host_answers_installed",
+        "standing",
+        "holds_work"
+      ],
+      "OpenUnboundHeld": [
+        "actor_kind",
+        "host_answers_installed",
+        "standing",
+        "holds_work"
+      ],
+      "OpenWorkNotHeldAbsent": [
+        "actor_kind",
+        "host_answers_installed",
+        "standing"
+      ],
+      "OpenWorkNotHeldHeld": [
+        "actor_kind",
+        "host_answers_installed",
+        "standing"
+      ],
+      "TakeOver": [
+        "actor",
+        "actor_kind",
+        "succession",
+        "expected_version",
+        "succession_use",
+        "generation_taken"
+      ],
+      "TakeOverByAnotherGraphAbsent": [
+        "actor",
+        "actor_kind",
+        "expected_version",
+        "host_answers_installed",
+        "succession",
+        "succession_use",
+        "generation_taken"
+      ],
+      "TakeOverByAnotherGraphHeld": [
+        "actor",
+        "actor_kind",
+        "expected_version",
+        "host_answers_installed",
+        "succession",
+        "succession_use",
+        "generation_taken"
+      ],
+      "TakeOverByResponsible": [
+        "actor",
+        "actor_kind",
+        "expected_version",
+        "host_answers_installed",
+        "succession",
+        "succession_use",
+        "generation_taken"
+      ],
+      "TakeOverNeedsSuccession": [
+        "actor",
+        "actor_kind",
+        "succession",
+        "expected_version",
+        "succession_use",
+        "generation_taken"
+      ],
+      "TakeOverNeedsTheUse": [
+        "actor",
+        "actor_kind",
+        "succession",
+        "expected_version",
+        "succession_use",
+        "generation_taken"
+      ],
+      "TakeOverNoHost": [
+        "actor",
+        "actor_kind",
+        "expected_version",
+        "succession",
+        "succession_use",
+        "generation_taken"
+      ],
+      "TakeOverNotSucceeding": [
+        "actor",
+        "actor_kind",
+        "succession",
+        "expected_version",
+        "succession_use",
+        "generation_taken"
+      ],
+      "TakeOverOfNothing": [
+        "actor",
+        "actor_kind",
+        "expected_version",
+        "host_answers_installed",
+        "succession",
+        "succession_use",
+        "generation_taken"
+      ],
+      "TakeOverOnASpentSuccession": [
+        "actor",
+        "actor_kind",
+        "succession",
+        "expected_version",
+        "succession_use"
+      ],
+      "TakeOverOnAWrittenUse": [
+        "actor",
+        "actor_kind",
+        "succession",
+        "expected_version",
+        "succession_use"
+      ],
+      "TakeOverStale": [
+        "actor",
+        "actor_kind",
+        "succession",
+        "expected_version",
+        "succession_use",
+        "generation_taken"
+      ],
+      "TakeOverSuccessionNotKnown": [
+        "actor",
+        "actor_kind",
+        "succession",
+        "expected_version",
+        "succession_use",
+        "generation_taken"
+      ],
+      "TakeOverUnboundAbsent": [
+        "actor",
+        "actor_kind",
+        "expected_version",
+        "host_answers_installed",
+        "succession",
+        "succession_use",
+        "generation_taken"
+      ],
+      "TakeOverUnboundHeld": [
+        "actor",
+        "actor_kind",
+        "expected_version",
+        "host_answers_installed",
+        "succession",
+        "succession_use",
+        "generation_taken"
+      ],
+      "TakeOverUseNotKnown": [
+        "actor",
+        "actor_kind",
+        "succession",
+        "expected_version",
+        "succession_use",
+        "generation_taken"
+      ],
+      "TakeOverUseRefused": [
+        "actor",
+        "actor_kind",
+        "succession",
+        "expected_version",
+        "succession_use",
+        "generation_taken"
+      ]
+    }
+  },
+  "deep": {
+    "requested_profile": "deep",
+    "admission_profile": "deep",
+    "disposition": "optimized",
+    "model_sha256": "82e0360bca52bbf2d0fdb43e3a0cab639449d1a423c4a26eda3f5fec7dec1fdc",
+    "config_sha256": "58d6db136f1ff92974c714e9f824656ff09a0eb5ef3b7e20f014161df72ea826",
+    "incoming_companion_sha256": "93b1a0d33b2bb74d794be9d52b49b243c11e8308c2f6e72f87562eeafb03f06e",
+    "output_companion_sha256": "b645f1cf9cd020b3a5c8a0e9eed7c6f28269e70ddf768f163798de3f43428e5f",
+    "admitted_transitions": {
+      "BindDecider": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "WorkResponsibilityGrantAnswerValues"
+      ],
+      "BindDeciderGrantNotKnown": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "WorkResponsibilityGrantAnswerValues"
+      ],
+      "BindDeciderMemberNoHost": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "WorkResponsibilityGrantAnswerValues"
+      ],
+      "BindDeciderMemberNotSeated": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "WorkResponsibilityGrantAnswerValues"
+      ],
+      "BindDeciderNeedsGrant": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "WorkResponsibilityGrantAnswerValues"
+      ],
+      "BindDeciderNeedsSeat": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "WorkResponsibilityGrantAnswerValues"
+      ],
+      "BindDeciderNoHost": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "WorkResponsibilityGrantAnswerValues"
+      ],
+      "BindDeciderNoPartAbsent": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "WorkResponsibilityGrantAnswerValues"
+      ],
+      "BindDeciderNoPartHeld": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "WorkResponsibilityGrantAnswerValues"
+      ],
+      "BindDeciderNoResponsibility": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "WorkResponsibilityGrantAnswerValues"
+      ],
+      "BindDeciderNotGranted": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "WorkResponsibilityGrantAnswerValues"
+      ],
+      "BindDeciderNotResponsible": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "WorkResponsibilityGrantAnswerValues"
+      ],
+      "BindDeciderPartyOfAnotherGraph": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "WorkResponsibilityGrantAnswerValues"
+      ],
+      "BindDeciderSeatNotKnown": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "WorkResponsibilityGrantAnswerValues"
+      ],
+      "BindDeciderStale": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "WorkResponsibilityGrantAnswerValues"
+      ],
+      "BindDeciderUnboundAbsent": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "WorkResponsibilityGrantAnswerValues"
+      ],
+      "BindDeciderUnboundHeld": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "WorkResponsibilityGrantAnswerValues"
+      ],
+      "Delegate": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "BOOLEAN",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "DelegateChildTaken": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "BOOLEAN",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "DelegateMemberNoHost": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "BOOLEAN",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "DelegateMemberNotSeated": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "BOOLEAN",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "DelegateNeedsSeat": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "BOOLEAN",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "DelegateNoPartAbsent": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "BOOLEAN",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "DelegateNoPartHeld": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "BOOLEAN",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "DelegateNoResponsibility": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "BOOLEAN",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "DelegateNotAChild": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "BOOLEAN",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "DelegateNotResponsible": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "BOOLEAN",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "DelegatePartyOfAnotherGraph": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "BOOLEAN",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "DelegateSeatNotKnown": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "BOOLEAN",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "DelegateStale": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "BOOLEAN",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "DelegateUnboundAbsent": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "BOOLEAN",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "DelegateUnboundHeld": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "BOOLEAN",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "DelegateWorkNotHeld": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "BOOLEAN",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "Name": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "BOOLEAN"
+      ],
+      "NameExists": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "BOOLEAN"
+      ],
+      "NameMemberNoHost": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "BOOLEAN"
+      ],
+      "NameMemberNotSeated": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "BOOLEAN"
+      ],
+      "NameNeedsSeat": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "BOOLEAN"
+      ],
+      "NameNoPartAbsent": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "BOOLEAN"
+      ],
+      "NameNoPartHeld": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "BOOLEAN"
+      ],
+      "NameNoResponsibility": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "BOOLEAN"
+      ],
+      "NameNotResponsible": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "BOOLEAN"
+      ],
+      "NamePartyOfAnotherGraph": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "BOOLEAN"
+      ],
+      "NameSeatNotKnown": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "BOOLEAN"
+      ],
+      "NameStale": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "BOOLEAN"
+      ],
+      "NameUnboundAbsent": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "BOOLEAN"
+      ],
+      "NameUnboundHeld": [
+        "WorkResponsibilityActorRelationValues",
+        "0..2",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilitySeatAnswerValues",
+        "BOOLEAN"
+      ],
+      "Open": [
+        "BOOLEAN",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilityStandingAnswerValues",
+        "BOOLEAN"
+      ],
+      "OpenByAnotherGraphAbsent": [
+        "BOOLEAN",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilityStandingAnswerValues",
+        "BOOLEAN"
+      ],
+      "OpenByAnotherGraphHeld": [
+        "BOOLEAN",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilityStandingAnswerValues",
+        "BOOLEAN"
+      ],
+      "OpenMemberNoHostAbsent": [
+        "BOOLEAN",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilityStandingAnswerValues",
+        "BOOLEAN"
+      ],
+      "OpenMemberNoHostHeld": [
+        "BOOLEAN",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilityStandingAnswerValues",
+        "BOOLEAN"
+      ],
+      "OpenNeedsOwnSeatAbsent": [
+        "BOOLEAN",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilityStandingAnswerValues",
+        "BOOLEAN"
+      ],
+      "OpenNeedsOwnSeatHeld": [
+        "BOOLEAN",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilityStandingAnswerValues",
+        "BOOLEAN"
+      ],
+      "OpenNotTheSeatedSeatAbsent": [
+        "BOOLEAN",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilityStandingAnswerValues",
+        "BOOLEAN"
+      ],
+      "OpenNotTheSeatedSeatHeld": [
+        "BOOLEAN",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilityStandingAnswerValues",
+        "BOOLEAN"
+      ],
+      "OpenOnExisting": [
+        "BOOLEAN",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilityStandingAnswerValues",
+        "BOOLEAN"
+      ],
+      "OpenOwnSeatNotKnownAbsent": [
+        "BOOLEAN",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilityStandingAnswerValues",
+        "BOOLEAN"
+      ],
+      "OpenOwnSeatNotKnownHeld": [
+        "BOOLEAN",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilityStandingAnswerValues",
+        "BOOLEAN"
+      ],
+      "OpenUnboundAbsent": [
+        "BOOLEAN",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilityStandingAnswerValues",
+        "BOOLEAN"
+      ],
+      "OpenUnboundHeld": [
+        "BOOLEAN",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilityStandingAnswerValues",
+        "BOOLEAN"
+      ],
+      "OpenWorkNotHeldAbsent": [
+        "BOOLEAN",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilityStandingAnswerValues",
+        "BOOLEAN"
+      ],
+      "OpenWorkNotHeldHeld": [
+        "BOOLEAN",
+        "WorkResponsibilityPartyKindValues",
+        "BOOLEAN",
+        "WorkResponsibilityStandingAnswerValues",
+        "BOOLEAN"
+      ],
+      "TakeOver": [
+        "WorkResponsibilityActorRelationValues",
+        "WorkResponsibilityPartyKindValues",
+        "0..2",
+        "BOOLEAN",
+        "WorkResponsibilitySuccessionAnswerValues",
+        "WorkResponsibilitySuccessionUseValues",
+        "BOOLEAN"
+      ],
+      "TakeOverByAnotherGraphAbsent": [
+        "WorkResponsibilityActorRelationValues",
+        "WorkResponsibilityPartyKindValues",
+        "0..2",
+        "BOOLEAN",
+        "WorkResponsibilitySuccessionAnswerValues",
+        "WorkResponsibilitySuccessionUseValues",
+        "BOOLEAN"
+      ],
+      "TakeOverByAnotherGraphHeld": [
+        "WorkResponsibilityActorRelationValues",
+        "WorkResponsibilityPartyKindValues",
+        "0..2",
+        "BOOLEAN",
+        "WorkResponsibilitySuccessionAnswerValues",
+        "WorkResponsibilitySuccessionUseValues",
+        "BOOLEAN"
+      ],
+      "TakeOverByResponsible": [
+        "WorkResponsibilityActorRelationValues",
+        "WorkResponsibilityPartyKindValues",
+        "0..2",
+        "BOOLEAN",
+        "WorkResponsibilitySuccessionAnswerValues",
+        "WorkResponsibilitySuccessionUseValues",
+        "BOOLEAN"
+      ],
+      "TakeOverNeedsSuccession": [
+        "WorkResponsibilityActorRelationValues",
+        "WorkResponsibilityPartyKindValues",
+        "0..2",
+        "BOOLEAN",
+        "WorkResponsibilitySuccessionAnswerValues",
+        "WorkResponsibilitySuccessionUseValues",
+        "BOOLEAN"
+      ],
+      "TakeOverNeedsTheUse": [
+        "WorkResponsibilityActorRelationValues",
+        "WorkResponsibilityPartyKindValues",
+        "0..2",
+        "BOOLEAN",
+        "WorkResponsibilitySuccessionAnswerValues",
+        "WorkResponsibilitySuccessionUseValues",
+        "BOOLEAN"
+      ],
+      "TakeOverNoHost": [
+        "WorkResponsibilityActorRelationValues",
+        "WorkResponsibilityPartyKindValues",
+        "0..2",
+        "BOOLEAN",
+        "WorkResponsibilitySuccessionAnswerValues",
+        "WorkResponsibilitySuccessionUseValues",
+        "BOOLEAN"
+      ],
+      "TakeOverNotSucceeding": [
+        "WorkResponsibilityActorRelationValues",
+        "WorkResponsibilityPartyKindValues",
+        "0..2",
+        "BOOLEAN",
+        "WorkResponsibilitySuccessionAnswerValues",
+        "WorkResponsibilitySuccessionUseValues",
+        "BOOLEAN"
+      ],
+      "TakeOverOfNothing": [
+        "WorkResponsibilityActorRelationValues",
+        "WorkResponsibilityPartyKindValues",
+        "0..2",
+        "BOOLEAN",
+        "WorkResponsibilitySuccessionAnswerValues",
+        "WorkResponsibilitySuccessionUseValues",
+        "BOOLEAN"
+      ],
+      "TakeOverOnASpentSuccession": [
+        "WorkResponsibilityActorRelationValues",
+        "WorkResponsibilityPartyKindValues",
+        "0..2",
+        "BOOLEAN",
+        "WorkResponsibilitySuccessionAnswerValues",
+        "WorkResponsibilitySuccessionUseValues",
+        "BOOLEAN"
+      ],
+      "TakeOverOnAWrittenUse": [
+        "WorkResponsibilityActorRelationValues",
+        "WorkResponsibilityPartyKindValues",
+        "0..2",
+        "BOOLEAN",
+        "WorkResponsibilitySuccessionAnswerValues",
+        "WorkResponsibilitySuccessionUseValues",
+        "BOOLEAN"
+      ],
+      "TakeOverStale": [
+        "WorkResponsibilityActorRelationValues",
+        "WorkResponsibilityPartyKindValues",
+        "0..2",
+        "BOOLEAN",
+        "WorkResponsibilitySuccessionAnswerValues",
+        "WorkResponsibilitySuccessionUseValues",
+        "BOOLEAN"
+      ],
+      "TakeOverSuccessionNotKnown": [
+        "WorkResponsibilityActorRelationValues",
+        "WorkResponsibilityPartyKindValues",
+        "0..2",
+        "BOOLEAN",
+        "WorkResponsibilitySuccessionAnswerValues",
+        "WorkResponsibilitySuccessionUseValues",
+        "BOOLEAN"
+      ],
+      "TakeOverUnboundAbsent": [
+        "WorkResponsibilityActorRelationValues",
+        "WorkResponsibilityPartyKindValues",
+        "0..2",
+        "BOOLEAN",
+        "WorkResponsibilitySuccessionAnswerValues",
+        "WorkResponsibilitySuccessionUseValues",
+        "BOOLEAN"
+      ],
+      "TakeOverUnboundHeld": [
+        "WorkResponsibilityActorRelationValues",
+        "WorkResponsibilityPartyKindValues",
+        "0..2",
+        "BOOLEAN",
+        "WorkResponsibilitySuccessionAnswerValues",
+        "WorkResponsibilitySuccessionUseValues",
+        "BOOLEAN"
+      ],
+      "TakeOverUseNotKnown": [
+        "WorkResponsibilityActorRelationValues",
+        "WorkResponsibilityPartyKindValues",
+        "0..2",
+        "BOOLEAN",
+        "WorkResponsibilitySuccessionAnswerValues",
+        "WorkResponsibilitySuccessionUseValues",
+        "BOOLEAN"
+      ],
+      "TakeOverUseRefused": [
+        "WorkResponsibilityActorRelationValues",
+        "WorkResponsibilityPartyKindValues",
+        "0..2",
+        "BOOLEAN",
+        "WorkResponsibilitySuccessionAnswerValues",
+        "WorkResponsibilitySuccessionUseValues",
+        "BOOLEAN"
+      ]
+    },
+    "domain_recipes": {
+      "cfg:WorkResponsibilityActorRelationValues": "{\"Unbound\", \"Responsible\", \"Participant\", \"Neither\"}",
+      "cfg:WorkResponsibilityGrantAnswerValues": "{\"NotAsked\", \"Granted\", \"NotGranted\", \"NotKnown\"}",
+      "cfg:WorkResponsibilityPartyKindValues": "{\"Principal\", \"Member\", \"Counterpart\"}",
+      "cfg:WorkResponsibilitySeatAnswerValues": "{\"NotAsked\", \"Seated\", \"NotSeated\", \"NotKnown\"}",
+      "cfg:WorkResponsibilityStandingAnswerValues": "{\"NotAsked\", \"Current\", \"NotCurrent\", \"NotKnown\"}",
+      "cfg:WorkResponsibilitySuccessionAnswerValues": "{\"NotAsked\", \"Succeeds\", \"DoesNotSucceed\", \"NotKnown\", \"Used\"}",
+      "cfg:WorkResponsibilitySuccessionUseValues": "{\"NotAsked\", \"Written\", \"Refused\", \"NotServed\", \"NotKnown\"}"
+    },
+    "binding_orders": {
+      "BindDecider": [
+        "actor",
+        "expected_version",
+        "party_kind",
+        "seat",
+        "grant"
+      ],
+      "BindDeciderGrantNotKnown": [
+        "actor",
+        "expected_version",
+        "party_kind",
+        "seat",
+        "grant"
+      ],
+      "BindDeciderMemberNoHost": [
+        "actor",
+        "expected_version",
+        "party_kind",
+        "seat",
+        "grant"
+      ],
+      "BindDeciderMemberNotSeated": [
+        "actor",
+        "expected_version",
+        "party_kind",
+        "seat",
+        "grant"
+      ],
+      "BindDeciderNeedsGrant": [
+        "actor",
+        "expected_version",
+        "party_kind",
+        "seat",
+        "grant"
+      ],
+      "BindDeciderNeedsSeat": [
+        "actor",
+        "expected_version",
+        "party_kind",
+        "seat",
+        "grant"
+      ],
+      "BindDeciderNoHost": [
+        "actor",
+        "expected_version",
+        "party_kind",
+        "seat",
+        "grant"
+      ],
+      "BindDeciderNoPartAbsent": [
+        "actor",
+        "expected_version",
+        "party_kind",
+        "host_answers_installed",
+        "seat",
+        "grant"
+      ],
+      "BindDeciderNoPartHeld": [
+        "actor",
+        "expected_version",
+        "party_kind",
+        "host_answers_installed",
+        "seat",
+        "grant"
+      ],
+      "BindDeciderNoResponsibility": [
+        "actor",
+        "expected_version",
+        "party_kind",
+        "host_answers_installed",
+        "seat",
+        "grant"
+      ],
+      "BindDeciderNotGranted": [
+        "actor",
+        "expected_version",
+        "party_kind",
+        "seat",
+        "grant"
+      ],
+      "BindDeciderNotResponsible": [
+        "actor",
+        "expected_version",
+        "party_kind",
+        "host_answers_installed",
+        "seat",
+        "grant"
+      ],
+      "BindDeciderPartyOfAnotherGraph": [
+        "actor",
+        "expected_version",
+        "party_kind",
+        "host_answers_installed",
+        "seat",
+        "grant"
+      ],
+      "BindDeciderSeatNotKnown": [
+        "actor",
+        "expected_version",
+        "party_kind",
+        "seat",
+        "grant"
+      ],
+      "BindDeciderStale": [
+        "actor",
+        "expected_version",
+        "party_kind",
+        "host_answers_installed",
+        "seat",
+        "grant"
+      ],
+      "BindDeciderUnboundAbsent": [
+        "actor",
+        "expected_version",
+        "party_kind",
+        "host_answers_installed",
+        "seat",
+        "grant"
+      ],
+      "BindDeciderUnboundHeld": [
+        "actor",
+        "expected_version",
+        "party_kind",
+        "host_answers_installed",
+        "seat",
+        "grant"
+      ],
+      "Delegate": [
+        "actor",
+        "expected_version",
+        "party_kind",
+        "host_answers_installed",
+        "seat"
+      ],
+      "DelegateChildTaken": [
+        "actor",
+        "expected_version",
+        "party_kind",
+        "host_answers_installed",
+        "seat"
+      ],
+      "DelegateMemberNoHost": [
+        "actor",
+        "expected_version",
+        "party_kind",
+        "seat",
+        "delegate_holds",
+        "child_free"
+      ],
+      "DelegateMemberNotSeated": [
+        "actor",
+        "expected_version",
+        "party_kind",
+        "seat",
+        "delegate_holds",
+        "child_free"
+      ],
+      "DelegateNeedsSeat": [
+        "actor",
+        "expected_version",
+        "party_kind",
+        "seat",
+        "delegate_holds",
+        "child_free"
+      ],
+      "DelegateNoPartAbsent": [
+        "actor",
+        "expected_version",
+        "is_child",
+        "party_kind",
+        "host_answers_installed",
+        "seat",
+        "delegate_holds",
+        "child_free"
+      ],
+      "DelegateNoPartHeld": [
+        "actor",
+        "expected_version",
+        "is_child",
+        "party_kind",
+        "host_answers_installed",
+        "seat",
+        "delegate_holds",
+        "child_free"
+      ],
+      "DelegateNoResponsibility": [
+        "actor",
+        "expected_version",
+        "is_child",
+        "party_kind",
+        "host_answers_installed",
+        "seat",
+        "delegate_holds",
+        "child_free"
+      ],
+      "DelegateNotAChild": [
+        "actor",
+        "expected_version",
+        "party_kind",
+        "host_answers_installed",
+        "seat",
+        "delegate_holds",
+        "child_free"
+      ],
+      "DelegateNotResponsible": [
+        "actor",
+        "expected_version",
+        "is_child",
+        "party_kind",
+        "host_answers_installed",
+        "seat",
+        "delegate_holds",
+        "child_free"
+      ],
+      "DelegatePartyOfAnotherGraph": [
+        "actor",
+        "expected_version",
+        "party_kind",
+        "host_answers_installed",
+        "seat",
+        "delegate_holds",
+        "child_free"
+      ],
+      "DelegateSeatNotKnown": [
+        "actor",
+        "expected_version",
+        "party_kind",
+        "seat",
+        "delegate_holds",
+        "child_free"
+      ],
+      "DelegateStale": [
+        "actor",
+        "expected_version",
+        "is_child",
+        "party_kind",
+        "host_answers_installed",
+        "seat",
+        "delegate_holds",
+        "child_free"
+      ],
+      "DelegateUnboundAbsent": [
+        "actor",
+        "expected_version",
+        "is_child",
+        "party_kind",
+        "host_answers_installed",
+        "seat",
+        "delegate_holds",
+        "child_free"
+      ],
+      "DelegateUnboundHeld": [
+        "actor",
+        "expected_version",
+        "is_child",
+        "party_kind",
+        "host_answers_installed",
+        "seat",
+        "delegate_holds",
+        "child_free"
+      ],
+      "DelegateWorkNotHeld": [
+        "actor",
+        "expected_version",
+        "party_kind",
+        "host_answers_installed",
+        "seat",
+        "child_free"
+      ],
+      "Name": [
+        "actor",
+        "expected_version",
+        "party_kind",
+        "host_answers_installed",
+        "seat"
+      ],
+      "NameExists": [
+        "actor",
+        "expected_version",
+        "party_kind",
+        "host_answers_installed",
+        "seat"
+      ],
+      "NameMemberNoHost": [
+        "actor",
+        "expected_version",
+        "party_kind",
+        "seat",
+        "already_named"
+      ],
+      "NameMemberNotSeated": [
+        "actor",
+        "expected_version",
+        "party_kind",
+        "seat",
+        "already_named"
+      ],
+      "NameNeedsSeat": [
+        "actor",
+        "expected_version",
+        "party_kind",
+        "seat",
+        "already_named"
+      ],
+      "NameNoPartAbsent": [
+        "actor",
+        "expected_version",
+        "party_kind",
+        "host_answers_installed",
+        "seat",
+        "already_named"
+      ],
+      "NameNoPartHeld": [
+        "actor",
+        "expected_version",
+        "party_kind",
+        "host_answers_installed",
+        "seat",
+        "already_named"
+      ],
+      "NameNoResponsibility": [
+        "actor",
+        "expected_version",
+        "party_kind",
+        "host_answers_installed",
+        "seat",
+        "already_named"
+      ],
+      "NameNotResponsible": [
+        "actor",
+        "expected_version",
+        "party_kind",
+        "host_answers_installed",
+        "seat",
+        "already_named"
+      ],
+      "NamePartyOfAnotherGraph": [
+        "actor",
+        "expected_version",
+        "party_kind",
+        "host_answers_installed",
+        "seat",
+        "already_named"
+      ],
+      "NameSeatNotKnown": [
+        "actor",
+        "expected_version",
+        "party_kind",
+        "seat",
+        "already_named"
+      ],
+      "NameStale": [
+        "actor",
+        "expected_version",
+        "party_kind",
+        "host_answers_installed",
+        "seat",
+        "already_named"
+      ],
+      "NameUnboundAbsent": [
+        "actor",
+        "expected_version",
+        "party_kind",
+        "host_answers_installed",
+        "seat",
+        "already_named"
+      ],
+      "NameUnboundHeld": [
+        "actor",
+        "expected_version",
+        "party_kind",
+        "host_answers_installed",
+        "seat",
+        "already_named"
+      ],
+      "Open": [
+        "actor_kind",
+        "host_answers_installed",
+        "standing"
+      ],
+      "OpenByAnotherGraphAbsent": [
+        "actor_kind",
+        "host_answers_installed",
+        "standing",
+        "holds_work"
+      ],
+      "OpenByAnotherGraphHeld": [
+        "actor_kind",
+        "host_answers_installed",
+        "standing",
+        "holds_work"
+      ],
+      "OpenMemberNoHostAbsent": [
+        "actor_kind",
+        "standing",
+        "holds_work"
+      ],
+      "OpenMemberNoHostHeld": [
+        "actor_kind",
+        "standing",
+        "holds_work"
+      ],
+      "OpenNeedsOwnSeatAbsent": [
+        "actor_kind",
+        "standing",
+        "holds_work"
+      ],
+      "OpenNeedsOwnSeatHeld": [
+        "actor_kind",
+        "standing",
+        "holds_work"
+      ],
+      "OpenNotTheSeatedSeatAbsent": [
+        "actor_kind",
+        "standing",
+        "holds_work"
+      ],
+      "OpenNotTheSeatedSeatHeld": [
+        "actor_kind",
+        "standing",
+        "holds_work"
+      ],
+      "OpenOnExisting": [
+        "actor_kind",
+        "host_answers_installed",
+        "standing"
+      ],
+      "OpenOwnSeatNotKnownAbsent": [
+        "actor_kind",
+        "standing",
+        "holds_work"
+      ],
+      "OpenOwnSeatNotKnownHeld": [
+        "actor_kind",
+        "standing",
+        "holds_work"
+      ],
+      "OpenUnboundAbsent": [
+        "actor_kind",
+        "host_answers_installed",
+        "standing",
+        "holds_work"
+      ],
+      "OpenUnboundHeld": [
+        "actor_kind",
+        "host_answers_installed",
+        "standing",
+        "holds_work"
+      ],
+      "OpenWorkNotHeldAbsent": [
+        "actor_kind",
+        "host_answers_installed",
+        "standing"
+      ],
+      "OpenWorkNotHeldHeld": [
+        "actor_kind",
+        "host_answers_installed",
+        "standing"
+      ],
+      "TakeOver": [
+        "actor",
+        "actor_kind",
+        "succession",
+        "expected_version",
+        "succession_use",
+        "generation_taken"
+      ],
+      "TakeOverByAnotherGraphAbsent": [
+        "actor",
+        "actor_kind",
+        "expected_version",
+        "host_answers_installed",
+        "succession",
+        "succession_use",
+        "generation_taken"
+      ],
+      "TakeOverByAnotherGraphHeld": [
+        "actor",
+        "actor_kind",
+        "expected_version",
+        "host_answers_installed",
+        "succession",
+        "succession_use",
+        "generation_taken"
+      ],
+      "TakeOverByResponsible": [
+        "actor",
+        "actor_kind",
+        "expected_version",
+        "host_answers_installed",
+        "succession",
+        "succession_use",
+        "generation_taken"
+      ],
+      "TakeOverNeedsSuccession": [
+        "actor",
+        "actor_kind",
+        "succession",
+        "expected_version",
+        "succession_use",
+        "generation_taken"
+      ],
+      "TakeOverNeedsTheUse": [
+        "actor",
+        "actor_kind",
+        "succession",
+        "expected_version",
+        "succession_use",
+        "generation_taken"
+      ],
+      "TakeOverNoHost": [
+        "actor",
+        "actor_kind",
+        "expected_version",
+        "succession",
+        "succession_use",
+        "generation_taken"
+      ],
+      "TakeOverNotSucceeding": [
+        "actor",
+        "actor_kind",
+        "succession",
+        "expected_version",
+        "succession_use",
+        "generation_taken"
+      ],
+      "TakeOverOfNothing": [
+        "actor",
+        "actor_kind",
+        "expected_version",
+        "host_answers_installed",
+        "succession",
+        "succession_use",
+        "generation_taken"
+      ],
+      "TakeOverOnASpentSuccession": [
+        "actor",
+        "actor_kind",
+        "succession",
+        "expected_version",
+        "succession_use"
+      ],
+      "TakeOverOnAWrittenUse": [
+        "actor",
+        "actor_kind",
+        "succession",
+        "expected_version",
+        "succession_use"
+      ],
+      "TakeOverStale": [
+        "actor",
+        "actor_kind",
+        "succession",
+        "expected_version",
+        "succession_use",
+        "generation_taken"
+      ],
+      "TakeOverSuccessionNotKnown": [
+        "actor",
+        "actor_kind",
+        "succession",
+        "expected_version",
+        "succession_use",
+        "generation_taken"
+      ],
+      "TakeOverUnboundAbsent": [
+        "actor",
+        "actor_kind",
+        "expected_version",
+        "host_answers_installed",
+        "succession",
+        "succession_use",
+        "generation_taken"
+      ],
+      "TakeOverUnboundHeld": [
+        "actor",
+        "actor_kind",
+        "expected_version",
+        "host_answers_installed",
+        "succession",
+        "succession_use",
+        "generation_taken"
+      ],
+      "TakeOverUseNotKnown": [
+        "actor",
+        "actor_kind",
+        "succession",
+        "expected_version",
+        "succession_use",
+        "generation_taken"
+      ],
+      "TakeOverUseRefused": [
+        "actor",
+        "actor_kind",
+        "succession",
+        "expected_version",
+        "succession_use",
+        "generation_taken"
+      ]
+    }
+  }
+}

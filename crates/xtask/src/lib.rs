@@ -1,6 +1,9 @@
 // Developer tooling, never shipped: it runs git, cargo and other tools itself.
 #![allow(clippy::disallowed_methods)]
 
+#[cfg(feature = "machine-authority")]
+mod private_machine_codegen;
+
 pub mod audit_generated_headers;
 pub mod authority_language;
 pub mod bridge_classifier;

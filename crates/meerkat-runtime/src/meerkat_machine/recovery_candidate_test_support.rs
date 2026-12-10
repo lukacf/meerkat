@@ -16,6 +16,7 @@ use super::dsl::{MeerkatMachineState, SessionId as MachineSessionId};
 type Transform = Box<dyn FnOnce(&mut MeerkatMachineState) + Send>;
 
 #[derive(Debug, Clone)]
+#[doc(hidden)]
 pub struct RecoveryCandidateObservation {
     pub session_id: SessionId,
     pub before: MeerkatMachineState,
@@ -35,6 +36,7 @@ fn hooks() -> &'static Mutex<HashMap<String, Weak<Hook>>> {
 
 /// Owns one candidate transformation for one exact session. Dropping an unused
 /// hook removes it; a consumed hook cannot transform a retry or another session.
+#[doc(hidden)]
 #[must_use = "keep the hook alive until the outer recovery request has finished"]
 pub struct RecoveryCandidateHook {
     hook: Arc<Hook>,

@@ -3,6 +3,8 @@
 What Meerkat is, followed by the command surface for working in this
 repository. `CLAUDE.md` has the full contributor guidance.
 
+To report a Meerkat bug, follow [Reporting a bug](README.md#reporting-a-bug), including the alternatives when you cannot file on GitHub.
+
 ## What Meerkat Is
 
 Meerkat is an open-source (MIT or Apache-2.0) **operational agent platform**:

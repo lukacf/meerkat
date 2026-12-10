@@ -1050,13 +1050,13 @@ async fn the_scan_does_not_wait_for_the_operations_adapters_bindings() {
         loop {
             test_seam::ask_ops_adapter(&mob_id);
             let observed = scene.handle.observe_idle().await.expect("observe");
-            // An attempt whose read of a member was not available, or whose
-            // two passes differ, does not stand idle for that observation,
-            // though its scan hands out the adapter. Wait for the settled
-            // state this step asserts: a scan that handed out the adapter
-            // and stood idle. An adapter handed out with an observation
-            // that did not stand idle is dropped, and the next round asks
-            // again.
+            // An observation whose member read was not available on an
+            // attempt, or whose every attempt found its passes differing,
+            // does not stand idle though its scan hands out the adapter.
+            // Wait for the settled state this step asserts: a scan that
+            // handed out the adapter and stood idle. An adapter handed out
+            // with an observation that did not stand idle is dropped, and
+            // the next round asks again.
             if let Some(adapter) = test_seam::take_ops_adapter(&mob_id)
                 && observed.standing() == MobStanding::Idle
             {
@@ -1066,7 +1066,7 @@ async fn the_scan_does_not_wait_for_the_operations_adapters_bindings() {
         }
     })
     .await
-    .expect("a scan of the running mob hands out its adapter");
+    .expect("a scan of the running mob hands out its adapter and stands idle");
     assert_eq!(before.standing(), MobStanding::Idle, "{before:?}");
 
     // Another thread holds the bindings' lock, as a holder that calls the
@@ -3561,15 +3561,14 @@ async fn a_dormant_member_whose_store_does_not_answer_keeps_the_mob_unknown() {
         // observation. Wait for the settled state this step asserts: the
         // unreadable session is the only unknown. An observation that
         // stands idle on the way fails the row here: the wait must not
-        // pass over one.
+        // pass over one. How many sessions it counts stays an assertion.
         assert_ne!(
             observed.standing(),
             MobStanding::Idle,
             "a mob whose dormant member's store does not answer never stands idle on the \
              way: {observed:?}"
         );
-        observed.unread.sessions_not_readable == 1
-            && causes_of(observed) == [MobUnknownCause::SessionsNotReadable]
+        causes_of(observed) == [MobUnknownCause::SessionsNotReadable]
     })
     .await;
     eprintln!("ROW a dormant member, the delivery authority read unsupported: {unsupported:?}");

@@ -3916,7 +3916,7 @@ where
                     }
                 };
                 let profile = self.request_model_profile(*controller_feedback);
-                let request_context_budget = self.context_budget_fact_for_profile(
+                let request_context_budget = self.composed_request_budget_fact_for_profile(
                     &current_messages,
                     &current_tools,
                     current_max_tokens,
@@ -5229,7 +5229,10 @@ where
                         None => {
                             let model_messages = self.session.messages_for_model_boundary()?;
                             (
-                                crate::agent::compact::BoundaryMeasures::of(&model_messages),
+                                crate::agent::compact::BoundaryMeasures::of_session(
+                                    &self.session,
+                                    &model_messages,
+                                ),
                                 Some(model_messages),
                             )
                         }
@@ -10046,7 +10049,7 @@ where
             match attempt.attempt.request_pressure() {
                 Ok(pressure) => {
                     let profile = self.request_model_profile(*ctx.controller_feedback);
-                    let budget = self.context_budget_fact_for_profile(
+                    let budget = self.composed_request_budget_fact_for_profile(
                         &request_messages,
                         &call_tool_defs,
                         prepared.effective_max_tokens,
@@ -10643,7 +10646,7 @@ where
         let Some(active_model_profile) = profile else {
             return Ok(None);
         };
-        let fact_result = match provider_request_pressure {
+        Self::classified_context_budget_fact(match provider_request_pressure {
             Some(pressure) => crate::context_budget_fact_for_provider_request(
                 messages,
                 tools,
@@ -10657,7 +10660,40 @@ where
                 max_output_tokens,
                 active_model_profile,
             ),
+        })
+    }
+
+    /// [`Self::context_budget_fact_for_profile`] for a request composed
+    /// from this session's transcript: the same fact, whose transcript
+    /// estimate takes the sums the session's buffer keeps of its assistant
+    /// rows instead of serializing them again
+    /// ([`crate::context_budget::context_budget_fact_for_session_request`]).
+    fn composed_request_budget_fact_for_profile(
+        &self,
+        messages: &[Message],
+        tools: &[Arc<ToolDef>],
+        max_output_tokens: u32,
+        provider_request_pressure: Option<crate::ProviderRequestPressure>,
+        profile: Option<&crate::ModelProfileWitness>,
+    ) -> Result<Option<crate::ContextBudgetFact>, AgentError> {
+        let Some(active_model_profile) = profile else {
+            return Ok(None);
         };
+        Self::classified_context_budget_fact(
+            crate::context_budget::context_budget_fact_for_session_request(
+                &self.session,
+                messages,
+                tools,
+                max_output_tokens,
+                active_model_profile,
+                provider_request_pressure,
+            ),
+        )
+    }
+
+    fn classified_context_budget_fact(
+        fact_result: Result<crate::ContextBudgetFact, crate::ContextBudgetFactError>,
+    ) -> Result<Option<crate::ContextBudgetFact>, AgentError> {
         match fact_result {
             Ok(fact) => Ok(Some(fact)),
             // Custom/self-hosted models may intentionally omit a declared

@@ -162,6 +162,12 @@ pub(crate) struct TestHost {
     pub(crate) commit_gate: Mutex<Option<std::sync::Arc<tokio::sync::Notify>>>,
     /// Commits that started, counted before they wait at the gate.
     pub(crate) commits_started: std::sync::atomic::AtomicU64,
+    /// When set, every row read of a session scope waits here until
+    /// notified: the read of a session's body, and the fold of its rows.
+    pub(crate) session_read_gate: Mutex<Option<std::sync::Arc<tokio::sync::Notify>>>,
+    /// Row reads of session scopes that started, counted before they wait
+    /// at the gate.
+    pub(crate) session_reads_started: std::sync::atomic::AtomicU64,
     /// Reads of the host's scopes: head loads, head listings and row reads.
     reads: std::sync::atomic::AtomicU64,
     /// The bytes of the rows `read_rows` answered, together.
@@ -210,6 +216,8 @@ impl TestHost {
             faults: Mutex::new(Faults::default()),
             commit_gate: Mutex::new(None),
             commits_started: std::sync::atomic::AtomicU64::new(0),
+            session_read_gate: Mutex::new(None),
+            session_reads_started: std::sync::atomic::AtomicU64::new(0),
             reads: std::sync::atomic::AtomicU64::new(0),
             rows_read_bytes: std::sync::atomic::AtomicU64::new(0),
             session_reads_waiting: std::sync::atomic::AtomicUsize::new(0),
@@ -796,6 +804,16 @@ impl HostStore for TestHost {
             return Err(conflict);
         }
         if scope.kind == ScopeKind::Session {
+            self.session_reads_started
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            let gate = self
+                .session_read_gate
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            if let Some(gate) = gate {
+                gate.notified().await;
+            }
             let (delay, failing) = {
                 let faults = self.faults();
                 let failing = faults

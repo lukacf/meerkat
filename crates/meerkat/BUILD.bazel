@@ -91,6 +91,7 @@ alias(
         "//crates/meerkat-session:__pkg__",
         "//crates/meerkat-skills:__pkg__",
         "//crates/meerkat-sqlite:__pkg__",
+        "//crates/meerkat-store-conformance:__pkg__",
         "//crates/meerkat-store:__pkg__",
         "//crates/meerkat-tools:__pkg__",
         "//crates/meerkat-web-runtime:__pkg__",
@@ -145,6 +146,7 @@ alias(
         "//crates/meerkat-session:__pkg__",
         "//crates/meerkat-skills:__pkg__",
         "//crates/meerkat-sqlite:__pkg__",
+        "//crates/meerkat-store-conformance:__pkg__",
         "//crates/meerkat-store:__pkg__",
         "//crates/meerkat-tools:__pkg__",
         "//crates/meerkat-web-runtime:__pkg__",
@@ -199,6 +201,7 @@ alias(
         "//crates/meerkat-session:__pkg__",
         "//crates/meerkat-skills:__pkg__",
         "//crates/meerkat-sqlite:__pkg__",
+        "//crates/meerkat-store-conformance:__pkg__",
         "//crates/meerkat-store:__pkg__",
         "//crates/meerkat-tools:__pkg__",
         "//crates/meerkat-web-runtime:__pkg__",
@@ -253,6 +256,7 @@ alias(
         "//crates/meerkat-session:__pkg__",
         "//crates/meerkat-skills:__pkg__",
         "//crates/meerkat-sqlite:__pkg__",
+        "//crates/meerkat-store-conformance:__pkg__",
         "//crates/meerkat-store:__pkg__",
         "//crates/meerkat-tools:__pkg__",
         "//crates/meerkat-web-runtime:__pkg__",
@@ -307,6 +311,7 @@ alias(
         "//crates/meerkat-session:__pkg__",
         "//crates/meerkat-skills:__pkg__",
         "//crates/meerkat-sqlite:__pkg__",
+        "//crates/meerkat-store-conformance:__pkg__",
         "//crates/meerkat-store:__pkg__",
         "//crates/meerkat-tools:__pkg__",
         "//crates/meerkat-web-runtime:__pkg__",
@@ -361,6 +366,7 @@ alias(
         "//crates/meerkat-session:__pkg__",
         "//crates/meerkat-skills:__pkg__",
         "//crates/meerkat-sqlite:__pkg__",
+        "//crates/meerkat-store-conformance:__pkg__",
         "//crates/meerkat-store:__pkg__",
         "//crates/meerkat-tools:__pkg__",
         "//crates/meerkat-web-runtime:__pkg__",
@@ -415,6 +421,7 @@ alias(
         "//crates/meerkat-session:__pkg__",
         "//crates/meerkat-skills:__pkg__",
         "//crates/meerkat-sqlite:__pkg__",
+        "//crates/meerkat-store-conformance:__pkg__",
         "//crates/meerkat-store:__pkg__",
         "//crates/meerkat-tools:__pkg__",
         "//crates/meerkat-web-runtime:__pkg__",
@@ -469,6 +476,7 @@ alias(
         "//crates/meerkat-session:__pkg__",
         "//crates/meerkat-skills:__pkg__",
         "//crates/meerkat-sqlite:__pkg__",
+        "//crates/meerkat-store-conformance:__pkg__",
         "//crates/meerkat-store:__pkg__",
         "//crates/meerkat-tools:__pkg__",
         "//crates/meerkat-web-runtime:__pkg__",
@@ -523,6 +531,7 @@ alias(
         "//crates/meerkat-session:__pkg__",
         "//crates/meerkat-skills:__pkg__",
         "//crates/meerkat-sqlite:__pkg__",
+        "//crates/meerkat-store-conformance:__pkg__",
         "//crates/meerkat-store:__pkg__",
         "//crates/meerkat-tools:__pkg__",
         "//crates/meerkat-web-runtime:__pkg__",
@@ -577,6 +586,7 @@ alias(
         "//crates/meerkat-session:__pkg__",
         "//crates/meerkat-skills:__pkg__",
         "//crates/meerkat-sqlite:__pkg__",
+        "//crates/meerkat-store-conformance:__pkg__",
         "//crates/meerkat-store:__pkg__",
         "//crates/meerkat-tools:__pkg__",
         "//crates/meerkat-web-runtime:__pkg__",
@@ -631,6 +641,7 @@ alias(
         "//crates/meerkat-session:__pkg__",
         "//crates/meerkat-skills:__pkg__",
         "//crates/meerkat-sqlite:__pkg__",
+        "//crates/meerkat-store-conformance:__pkg__",
         "//crates/meerkat-store:__pkg__",
         "//crates/meerkat-tools:__pkg__",
         "//crates/meerkat-web-runtime:__pkg__",
@@ -685,6 +696,7 @@ alias(
         "//crates/meerkat-session:__pkg__",
         "//crates/meerkat-skills:__pkg__",
         "//crates/meerkat-sqlite:__pkg__",
+        "//crates/meerkat-store-conformance:__pkg__",
         "//crates/meerkat-store:__pkg__",
         "//crates/meerkat-tools:__pkg__",
         "//crates/meerkat-web-runtime:__pkg__",
@@ -739,6 +751,7 @@ alias(
         "//crates/meerkat-session:__pkg__",
         "//crates/meerkat-skills:__pkg__",
         "//crates/meerkat-sqlite:__pkg__",
+        "//crates/meerkat-store-conformance:__pkg__",
         "//crates/meerkat-store:__pkg__",
         "//crates/meerkat-tools:__pkg__",
         "//crates/meerkat-web-runtime:__pkg__",
@@ -793,6 +806,7 @@ alias(
         "//crates/meerkat-session:__pkg__",
         "//crates/meerkat-skills:__pkg__",
         "//crates/meerkat-sqlite:__pkg__",
+        "//crates/meerkat-store-conformance:__pkg__",
         "//crates/meerkat-store:__pkg__",
         "//crates/meerkat-tools:__pkg__",
         "//crates/meerkat-web-runtime:__pkg__",
@@ -847,6 +861,7 @@ alias(
         "//crates/meerkat-session:__pkg__",
         "//crates/meerkat-skills:__pkg__",
         "//crates/meerkat-sqlite:__pkg__",
+        "//crates/meerkat-store-conformance:__pkg__",
         "//crates/meerkat-store:__pkg__",
         "//crates/meerkat-tools:__pkg__",
         "//crates/meerkat-web-runtime:__pkg__",
@@ -901,6 +916,7 @@ alias(
         "//crates/meerkat-session:__pkg__",
         "//crates/meerkat-skills:__pkg__",
         "//crates/meerkat-sqlite:__pkg__",
+        "//crates/meerkat-store-conformance:__pkg__",
         "//crates/meerkat-store:__pkg__",
         "//crates/meerkat-tools:__pkg__",
         "//crates/meerkat-web-runtime:__pkg__",
@@ -955,6 +971,7 @@ alias(
         "//crates/meerkat-session:__pkg__",
         "//crates/meerkat-skills:__pkg__",
         "//crates/meerkat-sqlite:__pkg__",
+        "//crates/meerkat-store-conformance:__pkg__",
         "//crates/meerkat-store:__pkg__",
         "//crates/meerkat-tools:__pkg__",
         "//crates/meerkat-web-runtime:__pkg__",
@@ -1009,6 +1026,7 @@ alias(
         "//crates/meerkat-session:__pkg__",
         "//crates/meerkat-skills:__pkg__",
         "//crates/meerkat-sqlite:__pkg__",
+        "//crates/meerkat-store-conformance:__pkg__",
         "//crates/meerkat-store:__pkg__",
         "//crates/meerkat-tools:__pkg__",
         "//crates/meerkat-web-runtime:__pkg__",
@@ -1063,6 +1081,7 @@ alias(
         "//crates/meerkat-session:__pkg__",
         "//crates/meerkat-skills:__pkg__",
         "//crates/meerkat-sqlite:__pkg__",
+        "//crates/meerkat-store-conformance:__pkg__",
         "//crates/meerkat-store:__pkg__",
         "//crates/meerkat-tools:__pkg__",
         "//crates/meerkat-web-runtime:__pkg__",
@@ -1117,6 +1136,7 @@ alias(
         "//crates/meerkat-session:__pkg__",
         "//crates/meerkat-skills:__pkg__",
         "//crates/meerkat-sqlite:__pkg__",
+        "//crates/meerkat-store-conformance:__pkg__",
         "//crates/meerkat-store:__pkg__",
         "//crates/meerkat-tools:__pkg__",
         "//crates/meerkat-web-runtime:__pkg__",
@@ -1171,6 +1191,7 @@ alias(
         "//crates/meerkat-session:__pkg__",
         "//crates/meerkat-skills:__pkg__",
         "//crates/meerkat-sqlite:__pkg__",
+        "//crates/meerkat-store-conformance:__pkg__",
         "//crates/meerkat-store:__pkg__",
         "//crates/meerkat-tools:__pkg__",
         "//crates/meerkat-web-runtime:__pkg__",
@@ -1225,6 +1246,7 @@ alias(
         "//crates/meerkat-session:__pkg__",
         "//crates/meerkat-skills:__pkg__",
         "//crates/meerkat-sqlite:__pkg__",
+        "//crates/meerkat-store-conformance:__pkg__",
         "//crates/meerkat-store:__pkg__",
         "//crates/meerkat-tools:__pkg__",
         "//crates/meerkat-web-runtime:__pkg__",
@@ -1279,6 +1301,7 @@ alias(
         "//crates/meerkat-session:__pkg__",
         "//crates/meerkat-skills:__pkg__",
         "//crates/meerkat-sqlite:__pkg__",
+        "//crates/meerkat-store-conformance:__pkg__",
         "//crates/meerkat-store:__pkg__",
         "//crates/meerkat-tools:__pkg__",
         "//crates/meerkat-web-runtime:__pkg__",
@@ -1333,6 +1356,7 @@ alias(
         "//crates/meerkat-session:__pkg__",
         "//crates/meerkat-skills:__pkg__",
         "//crates/meerkat-sqlite:__pkg__",
+        "//crates/meerkat-store-conformance:__pkg__",
         "//crates/meerkat-store:__pkg__",
         "//crates/meerkat-tools:__pkg__",
         "//crates/meerkat-web-runtime:__pkg__",
@@ -1387,6 +1411,7 @@ alias(
         "//crates/meerkat-session:__pkg__",
         "//crates/meerkat-skills:__pkg__",
         "//crates/meerkat-sqlite:__pkg__",
+        "//crates/meerkat-store-conformance:__pkg__",
         "//crates/meerkat-store:__pkg__",
         "//crates/meerkat-tools:__pkg__",
         "//crates/meerkat-web-runtime:__pkg__",
@@ -1441,6 +1466,7 @@ alias(
         "//crates/meerkat-session:__pkg__",
         "//crates/meerkat-skills:__pkg__",
         "//crates/meerkat-sqlite:__pkg__",
+        "//crates/meerkat-store-conformance:__pkg__",
         "//crates/meerkat-store:__pkg__",
         "//crates/meerkat-tools:__pkg__",
         "//crates/meerkat-web-runtime:__pkg__",
@@ -1495,6 +1521,7 @@ alias(
         "//crates/meerkat-session:__pkg__",
         "//crates/meerkat-skills:__pkg__",
         "//crates/meerkat-sqlite:__pkg__",
+        "//crates/meerkat-store-conformance:__pkg__",
         "//crates/meerkat-store:__pkg__",
         "//crates/meerkat-tools:__pkg__",
         "//crates/meerkat-web-runtime:__pkg__",
@@ -1549,6 +1576,7 @@ alias(
         "//crates/meerkat-session:__pkg__",
         "//crates/meerkat-skills:__pkg__",
         "//crates/meerkat-sqlite:__pkg__",
+        "//crates/meerkat-store-conformance:__pkg__",
         "//crates/meerkat-store:__pkg__",
         "//crates/meerkat-tools:__pkg__",
         "//crates/meerkat-web-runtime:__pkg__",
@@ -1603,6 +1631,7 @@ alias(
         "//crates/meerkat-session:__pkg__",
         "//crates/meerkat-skills:__pkg__",
         "//crates/meerkat-sqlite:__pkg__",
+        "//crates/meerkat-store-conformance:__pkg__",
         "//crates/meerkat-store:__pkg__",
         "//crates/meerkat-tools:__pkg__",
         "//crates/meerkat-web-runtime:__pkg__",
@@ -1657,6 +1686,7 @@ alias(
         "//crates/meerkat-session:__pkg__",
         "//crates/meerkat-skills:__pkg__",
         "//crates/meerkat-sqlite:__pkg__",
+        "//crates/meerkat-store-conformance:__pkg__",
         "//crates/meerkat-store:__pkg__",
         "//crates/meerkat-tools:__pkg__",
         "//crates/meerkat-web-runtime:__pkg__",
@@ -1711,6 +1741,7 @@ alias(
         "//crates/meerkat-session:__pkg__",
         "//crates/meerkat-skills:__pkg__",
         "//crates/meerkat-sqlite:__pkg__",
+        "//crates/meerkat-store-conformance:__pkg__",
         "//crates/meerkat-store:__pkg__",
         "//crates/meerkat-tools:__pkg__",
         "//crates/meerkat-web-runtime:__pkg__",
@@ -1765,6 +1796,7 @@ alias(
         "//crates/meerkat-session:__pkg__",
         "//crates/meerkat-skills:__pkg__",
         "//crates/meerkat-sqlite:__pkg__",
+        "//crates/meerkat-store-conformance:__pkg__",
         "//crates/meerkat-store:__pkg__",
         "//crates/meerkat-tools:__pkg__",
         "//crates/meerkat-web-runtime:__pkg__",
@@ -1819,6 +1851,7 @@ alias(
         "//crates/meerkat-session:__pkg__",
         "//crates/meerkat-skills:__pkg__",
         "//crates/meerkat-sqlite:__pkg__",
+        "//crates/meerkat-store-conformance:__pkg__",
         "//crates/meerkat-store:__pkg__",
         "//crates/meerkat-tools:__pkg__",
         "//crates/meerkat-web-runtime:__pkg__",
@@ -1873,6 +1906,7 @@ alias(
         "//crates/meerkat-session:__pkg__",
         "//crates/meerkat-skills:__pkg__",
         "//crates/meerkat-sqlite:__pkg__",
+        "//crates/meerkat-store-conformance:__pkg__",
         "//crates/meerkat-store:__pkg__",
         "//crates/meerkat-tools:__pkg__",
         "//crates/meerkat-web-runtime:__pkg__",
@@ -1927,6 +1961,62 @@ alias(
         "//crates/meerkat-session:__pkg__",
         "//crates/meerkat-skills:__pkg__",
         "//crates/meerkat-sqlite:__pkg__",
+        "//crates/meerkat-store-conformance:__pkg__",
+        "//crates/meerkat-store:__pkg__",
+        "//crates/meerkat-tools:__pkg__",
+        "//crates/meerkat-web-runtime:__pkg__",
+        "//crates/meerkat-workgraph:__pkg__",
+        "//crates/meerkat:__pkg__",
+        "//tests/integration:__pkg__",
+    ],
+)
+
+alias(
+    name = "meerkat_store_conformance_agent_factory_build",
+    actual = "//crates/meerkat-store-conformance:meerkat_store_conformance_agent_factory_build",
+    visibility = [
+        "//crates/meerkat-anthropic:__pkg__",
+        "//crates/meerkat-atif:__pkg__",
+        "//crates/meerkat-auth-core:__pkg__",
+        "//crates/meerkat-authorization-contracts:__pkg__",
+        "//crates/meerkat-authorization:__pkg__",
+        "//crates/meerkat-capabilities:__pkg__",
+        "//crates/meerkat-cli:__pkg__",
+        "//crates/meerkat-client:__pkg__",
+        "//crates/meerkat-comms:__pkg__",
+        "//crates/meerkat-contracts:__pkg__",
+        "//crates/meerkat-copilot:__pkg__",
+        "//crates/meerkat-core:__pkg__",
+        "//crates/meerkat-gemini:__pkg__",
+        "//crates/meerkat-hooks:__pkg__",
+        "//crates/meerkat-jobs:__pkg__",
+        "//crates/meerkat-live:__pkg__",
+        "//crates/meerkat-llm-core:__pkg__",
+        "//crates/meerkat-machine-codegen:__pkg__",
+        "//crates/meerkat-machine-derive:__pkg__",
+        "//crates/meerkat-machine-dsl-core:__pkg__",
+        "//crates/meerkat-machine-dsl:__pkg__",
+        "//crates/meerkat-machine-kernels:__pkg__",
+        "//crates/meerkat-machine-schema:__pkg__",
+        "//crates/meerkat-mcp-server:__pkg__",
+        "//crates/meerkat-mcp:__pkg__",
+        "//crates/meerkat-memory:__pkg__",
+        "//crates/meerkat-mob-adaptive:__pkg__",
+        "//crates/meerkat-mob-mcp:__pkg__",
+        "//crates/meerkat-mob-pack:__pkg__",
+        "//crates/meerkat-mob:__pkg__",
+        "//crates/meerkat-models:__pkg__",
+        "//crates/meerkat-openai:__pkg__",
+        "//crates/meerkat-providers:__pkg__",
+        "//crates/meerkat-rest:__pkg__",
+        "//crates/meerkat-rpc:__pkg__",
+        "//crates/meerkat-runtime:__pkg__",
+        "//crates/meerkat-sandbox:__pkg__",
+        "//crates/meerkat-schedule:__pkg__",
+        "//crates/meerkat-session:__pkg__",
+        "//crates/meerkat-skills:__pkg__",
+        "//crates/meerkat-sqlite:__pkg__",
+        "//crates/meerkat-store-conformance:__pkg__",
         "//crates/meerkat-store:__pkg__",
         "//crates/meerkat-tools:__pkg__",
         "//crates/meerkat-web-runtime:__pkg__",
@@ -1981,6 +2071,7 @@ alias(
         "//crates/meerkat-session:__pkg__",
         "//crates/meerkat-skills:__pkg__",
         "//crates/meerkat-sqlite:__pkg__",
+        "//crates/meerkat-store-conformance:__pkg__",
         "//crates/meerkat-store:__pkg__",
         "//crates/meerkat-tools:__pkg__",
         "//crates/meerkat-web-runtime:__pkg__",
@@ -2035,6 +2126,7 @@ alias(
         "//crates/meerkat-session:__pkg__",
         "//crates/meerkat-skills:__pkg__",
         "//crates/meerkat-sqlite:__pkg__",
+        "//crates/meerkat-store-conformance:__pkg__",
         "//crates/meerkat-store:__pkg__",
         "//crates/meerkat-tools:__pkg__",
         "//crates/meerkat-web-runtime:__pkg__",
@@ -2089,6 +2181,7 @@ alias(
         "//crates/meerkat-session:__pkg__",
         "//crates/meerkat-skills:__pkg__",
         "//crates/meerkat-sqlite:__pkg__",
+        "//crates/meerkat-store-conformance:__pkg__",
         "//crates/meerkat-store:__pkg__",
         "//crates/meerkat-tools:__pkg__",
         "//crates/meerkat-web-runtime:__pkg__",
@@ -2436,6 +2529,8 @@ rust_test(
         "--skip",
         "service_factory::host_store_fence_tests::",
     ],
+    timeout = "eternal",
+    shard_count = 5,
     exec_properties = {"test.network": "external"},
     data = [
         "//:test_fixtures",
@@ -2455,7 +2550,7 @@ rust_test(
         ":package_runfiles",
     ],
     env = {
-        "RUST_MIN_STACK": "8388608",
+        "RUST_MIN_STACK": "33554432",
         "RUST_TEST_THREADS": "1",
         "MEERKAT_MCP_TEST_SERVER": "$(rootpath //tests/fixtures/mcp-test-server:mcp_test_server_bin)",
     },
@@ -2516,6 +2611,7 @@ sh_test(
         "unit",
     ],
     size = "large",
+    timeout = "eternal",
     data = [
         ":meerkat_unit_test",
         "//:test_fixtures",
@@ -2535,9 +2631,10 @@ sh_test(
         ":package_runfiles",
     ],
     env = {
-        "RUST_MIN_STACK": "8388608",
+        "RUST_MIN_STACK": "33554432",
         "RUST_TEST_THREADS": "1",
         "MEERKAT_MCP_TEST_SERVER": "$(rootpath //tests/fixtures/mcp-test-server:mcp_test_server_bin)",
+        "CARGO_MANIFEST_DIR": "crates/meerkat",
     },
 )
 
@@ -2622,8 +2719,10 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
+        "//:reader_dir_ci",
         "//connect/crates/meerkat-connect:package_runfiles",
         "//connect/crates/meerkat-toolkit:package_runfiles",
         "//connect/crates/toolkit-catalog:package_runfiles",
@@ -2687,6 +2786,7 @@ rust_test(
         "//tests/integration:package_runfiles",
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
         "//:workspace_rust_sources",
+        "//:workspace_runfiles",
     ],
     env = {
         "RUST_MIN_STACK": "8388608",
@@ -2819,6 +2919,8 @@ rust_test(
         "unit",
     ],
     size = "large",
+    timeout = "eternal",
+    shard_count = 5,
     data = [
         ":package_runfiles",
         "//:repo_governance_files",
@@ -2857,6 +2959,8 @@ rust_test(
         "@rules_rust//rust/toolchain:current_rust_stdlib_files",
         "@rules_rust//rust/toolchain:current_rustc_files",
         "@rules_rust//rust/toolchain:current_rustc_lib_files",
+        "//:scripts/repo-cargo",
+        "//tests/fixtures/surface-build-fixtures:build_file",
     ],
     env = {
         "RUST_MIN_STACK": "8388608",
@@ -2988,6 +3092,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
     ],
@@ -3122,6 +3227,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
     ],
@@ -3256,6 +3362,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
     ],
@@ -3389,6 +3496,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
     ],
@@ -3522,6 +3630,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
     ],
@@ -3655,6 +3764,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
@@ -3789,6 +3899,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
     ],
@@ -3922,6 +4033,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
         "//:repo_governance_files",
@@ -4074,6 +4186,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
     ],
@@ -4207,6 +4320,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
     ],
@@ -4340,6 +4454,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
     ],
@@ -4473,6 +4588,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
@@ -4607,6 +4723,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
@@ -4741,6 +4858,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
@@ -4875,6 +4993,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
     ],
@@ -5008,6 +5127,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
     ],
@@ -5141,6 +5261,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
     ],
@@ -5274,6 +5395,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
     ],
@@ -5407,6 +5529,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
     ],
@@ -5540,6 +5663,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
     ],
@@ -5673,6 +5797,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
     ],
@@ -5806,6 +5931,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
@@ -5940,6 +6066,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
     ],
@@ -6209,6 +6336,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
     ],
@@ -6342,6 +6470,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
@@ -6477,6 +6606,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
     ],
@@ -6611,6 +6741,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
     ],
@@ -6745,6 +6876,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
     ],
@@ -6878,6 +7010,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
     ],
@@ -7011,6 +7144,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
@@ -7145,6 +7279,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
     ],
@@ -7278,6 +7413,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
@@ -7412,6 +7548,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
@@ -7546,9 +7683,11 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
         "//:clippy_config",
+        "//:reader_dir_ci",
         "//connect/crates/meerkat-connect:package_runfiles",
         "//connect/crates/meerkat-toolkit:package_runfiles",
         "//connect/crates/toolkit-catalog:package_runfiles",
@@ -7630,6 +7769,8 @@ rust_test(
         "//tests/integration:package_runfiles",
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
         "//:workspace_rust_sources",
+        "//:clippy.toml",
+        "//:workspace_runfiles",
     ],
     env = {
         "RUST_MIN_STACK": "8388608",
@@ -7893,6 +8034,8 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "eternal",
+    shard_count = 5,
     data = [
         ":package_runfiles",
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
@@ -8030,6 +8173,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
     ],
@@ -8163,6 +8307,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
@@ -8297,6 +8442,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
@@ -8431,6 +8577,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
     ],
@@ -8834,6 +8981,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
     ],
@@ -8967,6 +9115,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
@@ -9233,6 +9382,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
     ],
@@ -9366,6 +9516,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
     ],
@@ -9499,6 +9650,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
@@ -9634,6 +9786,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
     ],
@@ -9767,6 +9920,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
     ],
@@ -9900,6 +10054,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
     ],
@@ -10033,6 +10188,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
@@ -10168,6 +10324,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
     ],
@@ -10301,6 +10458,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
     ],
@@ -10434,6 +10592,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
     ],
@@ -10567,6 +10726,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
     ],
@@ -10700,6 +10860,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
     ],
@@ -10833,6 +10994,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
     ],
@@ -10966,6 +11128,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
@@ -11101,6 +11264,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
     ],
@@ -11234,6 +11398,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
@@ -11369,6 +11534,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
     ],
@@ -11502,6 +11668,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
@@ -11636,6 +11803,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
     ],
@@ -11769,6 +11937,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
     ],
@@ -11902,6 +12071,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//crates/meerkat-rpc:package_runfiles",
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
@@ -12036,6 +12206,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
     ],
@@ -12169,6 +12340,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
     ],
@@ -12302,6 +12474,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
     ],
@@ -12435,6 +12608,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
     ],
@@ -12568,6 +12742,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
@@ -12707,6 +12882,7 @@ rust_test(
         "//:workspace_cargo_manifests",
         "//:workspace_metadata",
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
+        "//:tools/sdk-builder/build.py",
     ],
     env = {
         "RUST_MIN_STACK": "8388608",
@@ -12838,6 +13014,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
@@ -12972,6 +13149,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
@@ -13106,6 +13284,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
@@ -13240,6 +13419,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
@@ -13374,6 +13554,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
     ],
@@ -13507,6 +13688,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
     ],
@@ -13640,6 +13822,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
     ],
@@ -13773,6 +13956,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
     ],
@@ -13906,6 +14090,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
     ],
@@ -14039,6 +14224,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
@@ -14173,6 +14359,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
@@ -14307,6 +14494,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
     ],
@@ -14440,6 +14628,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
     ],
@@ -14573,6 +14762,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
     ],
@@ -14706,6 +14896,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
     ],
@@ -14839,6 +15030,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
     ],

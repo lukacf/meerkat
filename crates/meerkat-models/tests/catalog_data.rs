@@ -1858,7 +1858,7 @@ fn gemini_4_neon_reasoning_effort_resolves_low_to_high_and_refuses_xhigh() {
 #[allow(clippy::result_large_err)]
 fn gemini_4_hydrogen_reasoning_effort_resolves_low_to_xhigh_where_google_documents_it() {
     use meerkat_core::lifecycle::run_primitive::{
-        GeminiThinkingLevel, ProviderParamsOverride, ProviderTag,
+        GeminiResolvedThinkingLevel, GeminiThinkingLevel, ProviderParamsOverride, ProviderTag,
     };
     use meerkat_core::provider_matrix::GoogleBackendKind;
     use meerkat_core::{
@@ -1922,6 +1922,11 @@ fn gemini_4_hydrogen_reasoning_effort_resolves_low_to_xhigh_where_google_documen
         let params = params.expect("the resolved copy carries params");
         match params.provider_tag.as_ref() {
             Some(ProviderTag::Gemini(tag)) => {
+                assert_eq!(
+                    tag.resolved_thinking_level,
+                    Some(GeminiResolvedThinkingLevel::Xhigh),
+                    "{backend_name}: the request's own copy carries the level"
+                );
                 assert_eq!(
                     tag.thinking_level, None,
                     "{backend_name}: the Gemini thinking level has no xhigh"
@@ -2106,6 +2111,122 @@ fn gemini_4_hydrogen_xhigh_is_refused_where_google_does_not_document_it() {
             other => panic!("{backend_name}: expected the Gemini tag, got {other:?}"),
         };
         assert_eq!(written, Some(GeminiThinkingLevel::High), "{backend_name}");
+    }
+}
+
+/// A turn's reasoning preference of `xhigh` on Gemini 4 Hydrogen follows the
+/// same routes as the strict option. On the Gemini API and on Google Cloud
+/// (Vertex AI) it is taken: it replaces the thinking level the request's copy
+/// carries, as the tag's request-local level, and the copy's other fields
+/// stay. On the Code Assist backend and on the Copilot Chat Completions route
+/// it is not taken, and the copy is left as it was: a preference never fails
+/// a request, so the refusal is only the reason it is not applied.
+#[test]
+// The closure returns the resolver's own result, whose refusal carries its
+// cause and time; the resolver itself allows the same.
+#[allow(clippy::result_large_err)]
+fn gemini_4_hydrogen_takes_a_preference_of_xhigh_only_where_google_documents_it() {
+    use meerkat_core::lifecycle::run_primitive::{
+        GeminiProviderTag, GeminiResolvedThinkingLevel, GeminiThinkingLevel,
+        ProviderParamsOverride, ProviderTag,
+    };
+    use meerkat_core::provider_matrix::GoogleBackendKind;
+    use meerkat_core::{
+        AccountLevelStatement, ModelApi, ReasoningBackend, ReasoningEffortDecidedBy,
+        ReasoningEffortRefusalReason, ReasoningResolveInput, ReasoningResolveMode,
+        ReasoningRouteObservation, resolve_reasoning_effort,
+    };
+
+    const MODEL: &str = "gemini-4-hydrogen";
+    let row = capabilities_for(Provider::Gemini, MODEL);
+    assert!(row.is_some(), "{MODEL} must be in the catalog");
+
+    let generate_content = |backend: GoogleBackendKind| ReasoningRouteObservation {
+        backend: ReasoningBackend::Google(backend),
+        api: ModelApi::GenerateContent,
+        account: AccountLevelStatement::NotApplicable,
+        operator_levels: None,
+    };
+    let copilot = ReasoningRouteObservation {
+        backend: ReasoningBackend::Google(GoogleBackendKind::Copilot),
+        api: ModelApi::ChatCompletions,
+        account: AccountLevelStatement::Stated(vec![
+            EffortLevel::Low,
+            EffortLevel::Medium,
+            EffortLevel::High,
+            EffortLevel::Xhigh,
+        ]),
+        operator_levels: None,
+    };
+    let prefer = |route: &ReasoningRouteObservation,
+                  params: &mut Option<ProviderParamsOverride>| {
+        resolve_reasoning_effort(
+            ReasoningResolveInput::new(
+                EffortLevel::Xhigh,
+                Provider::Gemini,
+                MODEL,
+                Some(route),
+                row,
+                ReasoningEffortDecidedBy::Preference,
+            ),
+            params,
+            ReasoningResolveMode::Preference,
+        )
+    };
+    let baseline = Some(ProviderParamsOverride {
+        provider_tag: Some(ProviderTag::Gemini(GeminiProviderTag {
+            thinking_level: Some(GeminiThinkingLevel::High),
+            top_k: Some(20),
+            ..Default::default()
+        })),
+        ..Default::default()
+    });
+
+    for (backend, backend_name) in [
+        (GoogleBackendKind::GoogleGenAi, "google_genai"),
+        (GoogleBackendKind::VertexAi, "vertex_ai"),
+    ] {
+        let mut params = baseline.clone();
+        let resolution =
+            prefer(&generate_content(backend), &mut params).unwrap_or_else(|refusal| {
+                panic!("{backend_name}: the preference is taken: {refusal:?}")
+            });
+        assert_eq!(resolution.level, EffortLevel::Xhigh, "{backend_name}");
+        assert_eq!(
+            resolution.decided_by,
+            ReasoningEffortDecidedBy::Preference,
+            "{backend_name}"
+        );
+        match params.and_then(|params| params.provider_tag) {
+            Some(ProviderTag::Gemini(tag)) => assert_eq!(
+                tag,
+                GeminiProviderTag {
+                    top_k: Some(20),
+                    resolved_thinking_level: Some(GeminiResolvedThinkingLevel::Xhigh),
+                    ..Default::default()
+                },
+                "{backend_name}: the level replaces the copy's thinking level"
+            ),
+            other => panic!("{backend_name}: expected the Gemini tag, got {other:?}"),
+        }
+    }
+
+    for (route, backend_name) in [
+        (
+            generate_content(GoogleBackendKind::GoogleCodeAssist),
+            "google_code_assist",
+        ),
+        (copilot, "copilot"),
+    ] {
+        let mut params = baseline.clone();
+        let refusal = prefer(&route, &mut params)
+            .expect_err("the preference is not taken where Google does not document the level");
+        assert_eq!(
+            refusal.reason,
+            ReasoningEffortRefusalReason::UnsupportedLevel,
+            "{backend_name}"
+        );
+        assert_eq!(params, baseline, "{backend_name}: the copy is as it was");
     }
 }
 

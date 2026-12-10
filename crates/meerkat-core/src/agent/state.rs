@@ -39297,6 +39297,861 @@ mod tests {
             assert_eq!(served.len(), 3);
             assert_leveled_resolved(served[2].1.as_ref(), ReasoningEffort::Low, "the later turn");
         }
+
+        const PREFERENCE_BACKUP: &str = "preference-backup";
+
+        /// A fallback-capable client for a turn that carries a reasoning
+        /// preference. The primary is the custom OpenAI-family model `primary`
+        /// on an account's Chat Completions route; the backup is the catalog
+        /// model `preference-backup` of `backup_provider` on `backup_route`,
+        /// its own route (`None`: its client reports no route). Both
+        /// candidates carry `session_level` when the session holds a level.
+        /// Like a stock fallback client it answers `reasoning_route()` for its
+        /// active candidate only, and it records every request with the params
+        /// it is handed.
+        struct PreferenceFallbackClient {
+            registry: Arc<crate::ModelRegistry>,
+            backup_provider: crate::Provider,
+            session_level: Option<crate::model_profile::capabilities::EffortLevel>,
+            active: std::sync::atomic::AtomicUsize,
+            primary_route: crate::ReasoningRouteObservation,
+            backup_route: Option<crate::ReasoningRouteObservation>,
+            served: Mutex<Vec<(&'static str, Option<LeveledParams>)>>,
+        }
+
+        /// A registry with the custom model `primary` and one catalog model,
+        /// `preference-backup`, of `provider`, whose row states `levels`.
+        fn preference_fallback_registry(
+            provider: crate::Provider,
+            levels: &'static [crate::model_profile::capabilities::EffortLevel],
+        ) -> Arc<crate::ModelRegistry> {
+            use crate::model_profile::capabilities::{ModelCapabilities, ThinkingSupport};
+            use crate::model_profile::test_catalog::{OPENAI_MODEL, TEST_CATALOG, VIDEO_MODEL};
+
+            let mut config = crate::Config::default();
+            config.models.custom.insert(
+                "primary".to_string(),
+                crate::config::CustomModelConfig {
+                    provider: crate::Provider::OpenAI,
+                    display_name: None,
+                    context_window: Some(128_000),
+                    max_input_tokens: None,
+                    max_output_tokens: Some(8192),
+                    vision: Some(true),
+                    web_search: Some(false),
+                    call_timeout_secs: None,
+                },
+            );
+            let (base_model, thinking, supports_reasoning) = match provider {
+                crate::Provider::Gemini => {
+                    (VIDEO_MODEL, ThinkingSupport::GeminiThinkingLevel, false)
+                }
+                _ => (OPENAI_MODEL, ThinkingSupport::None, true),
+            };
+            let base = TEST_CATALOG
+                .capabilities_for(provider, base_model)
+                .expect("test catalog row");
+            let capabilities: &'static [ModelCapabilities] =
+                Box::leak(Box::new([ModelCapabilities {
+                    id: PREFERENCE_BACKUP,
+                    provider,
+                    display_name: "Preference Backup",
+                    thinking,
+                    supports_reasoning,
+                    effort_levels: levels,
+                    image_generation: false,
+                    supports_web_search: false,
+                    ..*base
+                }]));
+            let entries: &'static [crate::model_profile::catalog::CatalogEntry] =
+                Box::leak(Box::new([crate::model_profile::catalog::CatalogEntry {
+                    id: PREFERENCE_BACKUP,
+                    display_name: "Preference Backup",
+                    provider: provider.as_str(),
+                    tier: crate::model_profile::catalog::ModelTier::Recommended,
+                    release_stage: crate::model_profile::catalog::ModelReleaseStage::Stable,
+                    context_window: Some(200_000),
+                    max_input_tokens: None,
+                    max_output_tokens: Some(64_000),
+                }]));
+            let providers: &'static [crate::Provider] = Box::leak(Box::new([provider]));
+            let default_models: &'static [(crate::Provider, &'static str)] =
+                Box::leak(Box::new([(provider, PREFERENCE_BACKUP)]));
+            let catalog = crate::ModelCatalog {
+                entries,
+                capabilities,
+                provider_defaults: &[],
+                image_generation_models: &[],
+                providers,
+                default_models,
+                image_generation_defaults: &[],
+                global_default_model: "",
+                provider_priority: &[],
+            };
+            Arc::new(
+                crate::ModelRegistry::from_config(&config, catalog)
+                    .expect("preference fallback registry"),
+            )
+        }
+
+        impl PreferenceFallbackClient {
+            /// The primary's account route states the session's level, or
+            /// `low` for a session without one: never the preferred level of
+            /// the rows below, so the origin's request does not apply it.
+            fn new(
+                backup_provider: crate::Provider,
+                backup_levels: &'static [crate::model_profile::capabilities::EffortLevel],
+                backup_route: Option<crate::ReasoningRouteObservation>,
+                session_level: Option<crate::model_profile::capabilities::EffortLevel>,
+            ) -> Arc<Self> {
+                use crate::model_profile::capabilities::EffortLevel;
+                Arc::new(Self {
+                    registry: preference_fallback_registry(backup_provider, backup_levels),
+                    backup_provider,
+                    session_level,
+                    active: std::sync::atomic::AtomicUsize::new(0),
+                    primary_route: leveled_account_route(
+                        crate::ModelApi::ChatCompletions,
+                        &[session_level.unwrap_or(EffortLevel::Low)],
+                    ),
+                    backup_route,
+                    served: Mutex::new(Vec::new()),
+                })
+            }
+
+            fn on_backup(&self) -> bool {
+                self.active.load(std::sync::atomic::Ordering::SeqCst) != 0
+            }
+
+            fn active_model(&self) -> &'static str {
+                if self.on_backup() {
+                    PREFERENCE_BACKUP
+                } else {
+                    "primary"
+                }
+            }
+
+            /// The session's level alone, as both candidates carry it.
+            fn session_params(&self) -> Option<LeveledParams> {
+                self.session_level.map(|level| LeveledParams {
+                    reasoning_effort: Some(level),
+                    ..Default::default()
+                })
+            }
+
+            fn identity(&self, model: &str) -> crate::SessionLlmIdentity {
+                crate::SessionLlmIdentity {
+                    model: model.to_string(),
+                    provider: if model == PREFERENCE_BACKUP {
+                        self.backup_provider
+                    } else {
+                        crate::Provider::OpenAI
+                    },
+                    self_hosted_server_id: None,
+                    provider_params: self.session_params(),
+                    auth_binding: None,
+                }
+            }
+
+            fn served(&self) -> Vec<(&'static str, Option<LeveledParams>)> {
+                self.served.lock().unwrap().clone()
+            }
+        }
+
+        #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+        #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+        impl AgentLlmClient for PreferenceFallbackClient {
+            fn reasoning_route(&self) -> Option<crate::ReasoningRouteObservation> {
+                if self.on_backup() {
+                    self.backup_route.clone()
+                } else {
+                    Some(self.primary_route.clone())
+                }
+            }
+
+            fn request_pressure(
+                &self,
+                _messages: &[Message],
+                _tools: &[Arc<ToolDef>],
+                _max_tokens: u32,
+                _temperature: Option<f32>,
+                _params: Option<&LeveledParams>,
+            ) -> Result<Option<crate::ProviderRequestPressure>, AgentError> {
+                Ok(Some(crate::ProviderRequestPressure::new(0, None)))
+            }
+
+            async fn stream_response(
+                &self,
+                _messages: &[Message],
+                _tools: &[Arc<ToolDef>],
+                _max_tokens: u32,
+                _temperature: Option<f32>,
+                provider_params: Option<&LeveledParams>,
+            ) -> Result<crate::LlmStreamResult, AgentError> {
+                self.served
+                    .lock()
+                    .unwrap()
+                    .push((self.active_model(), provider_params.cloned()));
+                if !self.on_backup() {
+                    return Err(AgentError::llm(
+                        "mock",
+                        LlmFailureReason::ProviderError(LlmProviderError::retryable(
+                            LlmProviderErrorKind::ServerOverloaded,
+                            serde_json::json!({"message": "busy"}),
+                        )),
+                        "mock overloaded",
+                    ));
+                }
+                Ok(crate::LlmStreamResult::new(
+                    vec![AssistantBlock::Text {
+                        text: "ok after fallback".to_string(),
+                        meta: None,
+                    }],
+                    StopReason::EndTurn,
+                    normalized_test_usage(self, Usage::default()),
+                ))
+            }
+
+            fn provider(&self) -> crate::provider::Provider {
+                if self.on_backup() {
+                    self.backup_provider
+                } else {
+                    crate::provider::Provider::OpenAI
+                }
+            }
+
+            fn model(&self) -> &'static str {
+                self.active_model()
+            }
+
+            fn prepare_model_fallback(
+                &self,
+                _failure: &AgentError,
+                _request: &crate::model_fallback::ModelFallbackRequest<'_>,
+            ) -> Result<crate::AgentLlmFallbackSwitch, Vec<crate::AgentLlmFallbackSkippedTarget>>
+            {
+                if self.on_backup() {
+                    return Err(Vec::new());
+                }
+                Ok(crate::AgentLlmFallbackSwitch {
+                    policy: crate::config::ModelFallbackPolicy {
+                        cross_provider: true,
+                        require_tool_parity: false,
+                        min_context_headroom: 0.0,
+                        ..Default::default()
+                    },
+                    previous_identity: self.identity("primary"),
+                    new_identity: self.identity(PREFERENCE_BACKUP),
+                    target_profile: self
+                        .registry
+                        .profile_witness_for_provider(self.backup_provider, PREFERENCE_BACKUP)
+                        .expect("registered backup profile"),
+                    request_policy: crate::SessionLlmRequestPolicy {
+                        model: PREFERENCE_BACKUP.to_string(),
+                        credential_identity: None,
+                        provider_native_tools: crate::ProviderNativeToolPolicy::Inherit,
+                        operator_instruction_lowering:
+                            crate::InstructionLowering::LeadingPrefixOnly,
+                        provider_params: self.session_params(),
+                        provider_tool_defaults: None,
+                    },
+                    skipped_targets: Vec::new(),
+                })
+            }
+
+            fn commit_model_fallback(
+                &self,
+                previous_identity: &crate::SessionLlmIdentity,
+                target_identity: &crate::SessionLlmIdentity,
+            ) -> Result<(), AgentError> {
+                if self.identity(self.model()) != *previous_identity {
+                    return Err(AgentError::ConfigError(
+                        "fallback test client previous identity mismatch".to_string(),
+                    ));
+                }
+                self.active.store(
+                    usize::from(target_identity.model == PREFERENCE_BACKUP),
+                    std::sync::atomic::Ordering::SeqCst,
+                );
+                Ok(())
+            }
+
+            fn active_model_fallback_identity(&self) -> Option<crate::SessionLlmIdentity> {
+                Some(self.identity(self.model()))
+            }
+        }
+
+        /// An agent of a session on `primary` (at the client's session level,
+        /// when it holds one), with the sticky fallback authorities of the
+        /// rows above.
+        async fn preference_fallback_agent(
+            client: &Arc<PreferenceFallbackClient>,
+        ) -> crate::agent::Agent<PreferenceFallbackClient, FullToolDispatcher, NoopStore> {
+            use crate::retry::RetryPolicy;
+
+            let mut session = explicit_hot_swap_session("primary");
+            let mut builder = AgentBuilder::new();
+            if let Some(params) = client.session_params() {
+                let mut metadata = session
+                    .session_metadata()
+                    .expect("the session carries metadata");
+                metadata.provider_params = Some(params.clone());
+                session
+                    .set_session_metadata(metadata)
+                    .expect("leveled test metadata should serialize");
+                builder = builder.provider_params(params);
+            }
+            let visibility_owner: Arc<dyn crate::ToolVisibilityOwner> =
+                Arc::new(RecordingFallbackVisibilityOwner::default());
+            let generated_visibility_owner =
+                crate::tool_scope::generated_test_tool_visibility_owner_from(Arc::clone(
+                    &visibility_owner,
+                ));
+            with_test_turn_state_handle_for_session(builder, session)
+                .with_effective_model_registry(Arc::clone(&client.registry))
+                .max_tokens_per_turn(777)
+                .with_tool_visibility_owner(generated_visibility_owner)
+                .with_model_routing_handle(Arc::new(RecordingModelRoutingHandle::new(
+                    visibility_owner,
+                )))
+                .with_sticky_model_fallback_commit_coordinator(Arc::new(
+                    RecordingStickyFallbackCoordinator::default(),
+                ))
+                .retry_policy(RetryPolicy {
+                    max_retries: 1,
+                    initial_delay: Duration::ZERO,
+                    max_delay: Duration::ZERO,
+                    multiplier: 1.0,
+                    call_timeout: None,
+                    stream_inactivity_timeout: None,
+                })
+                .build_standalone(
+                    Arc::clone(client),
+                    Arc::new(FullToolDispatcher::new(&["shell"])),
+                    Arc::new(NoopStore),
+                )
+                .await
+        }
+
+        /// What one fallback turn and one later turn on the target produced.
+        struct PreferenceFallbackRun {
+            /// The fallback turn's result.
+            first: crate::types::RunResult,
+            /// The fallback turn's events as the agent's event tap saw them:
+            /// the tap carries the attempt's own preference report.
+            tapped: Vec<crate::AgentEvent>,
+            /// The later turn's result.
+            second: crate::types::RunResult,
+            /// The later turn's events as the run's channel saw them.
+            second_turn: Vec<crate::AgentEvent>,
+            /// Every request the client served, in order.
+            served: Vec<(&'static str, Option<LeveledParams>)>,
+        }
+
+        /// One fallback turn and one later turn on the target, both with the
+        /// turn preference `preferred`.
+        async fn run_preference_fallback(
+            client: &Arc<PreferenceFallbackClient>,
+            preferred: crate::model_profile::capabilities::EffortLevel,
+        ) -> PreferenceFallbackRun {
+            use crate::lifecycle::run_primitive::ReasoningBatchDisposition;
+
+            let mut agent = preference_fallback_agent(client).await;
+            let (tap_tx, mut tap_rx) = mpsc::channel::<crate::AgentEvent>(1024);
+            *agent.event_tap().lock() = Some(crate::event_tap::EventTapState {
+                tx: tap_tx,
+                truncated: std::sync::atomic::AtomicBool::new(false),
+            });
+            let preference = ReasoningBatchDisposition::Apply(preferred);
+
+            agent.set_active_turn_request_reasoning(Some(preference));
+            let (tx, _rx) = mpsc::channel::<crate::AgentEvent>(1024);
+            let first = agent
+                .run_with_events("trigger fallback".to_string().into(), tx)
+                .await
+                .expect("the fallback attempt runs");
+            let tapped = std::iter::from_fn(|| tap_rx.try_recv().ok()).collect::<Vec<_>>();
+
+            agent.set_active_turn_request_reasoning(Some(preference));
+            let (tx, mut rx) = mpsc::channel::<crate::AgentEvent>(1024);
+            let second = agent
+                .run_with_events("sticky fallback".to_string().into(), tx)
+                .await
+                .expect("a later turn on the fallback target");
+            let second_turn = std::iter::from_fn(|| rx.try_recv().ok()).collect::<Vec<_>>();
+            PreferenceFallbackRun {
+                first,
+                tapped,
+                second,
+                second_turn,
+                served: client.served(),
+            }
+        }
+
+        /// The Gemini tag `params` carries, if any.
+        fn served_gemini_tag(
+            params: Option<&LeveledParams>,
+        ) -> Option<&crate::lifecycle::run_primitive::GeminiProviderTag> {
+            match params?.provider_tag.as_ref()? {
+                crate::lifecycle::run_primitive::ProviderTag::Gemini(tag) => Some(tag),
+                _ => None,
+            }
+        }
+
+        /// A Google generateContent route of `kind`.
+        fn google_generate_content_route(
+            kind: crate::provider_matrix::GoogleBackendKind,
+        ) -> crate::ReasoningRouteObservation {
+            crate::ReasoningRouteObservation {
+                backend: crate::ReasoningBackend::Google(kind),
+                api: crate::ModelApi::GenerateContent,
+                account: crate::AccountLevelStatement::NotApplicable,
+                operator_levels: None,
+            }
+        }
+
+        const GEMINI_LOW_TO_XHIGH: &[crate::model_profile::capabilities::EffortLevel] = &[
+            crate::model_profile::capabilities::EffortLevel::Low,
+            crate::model_profile::capabilities::EffortLevel::Medium,
+            crate::model_profile::capabilities::EffortLevel::High,
+            crate::model_profile::capabilities::EffortLevel::Xhigh,
+        ];
+
+        /// A fallback attempt never writes a preference of `xhigh` for a
+        /// Gemini target. The session carries no level. The Gemini thinking
+        /// level has no `xhigh`, so the level travels in the tag's
+        /// request-local field, which only a client on a route it observes
+        /// itself is known to send. A fallback attempt is judged before the
+        /// target's client is active, on the direct route of the target's
+        /// provider, and that route is only assumed. So on every route of the
+        /// target (the Gemini API, Vertex AI, Code Assist, the Copilot Chat
+        /// Completions route, a client that reports no route) the attempt
+        /// reports the preference as not applied and the target is handed
+        /// nothing that names a level.
+        ///
+        /// The next turn on the same target is judged on the route the
+        /// target's client observes: on the Gemini API and on Vertex AI it
+        /// applies the level and the target is handed it, on the others it
+        /// does not. A turn that prefers `xhigh` and falls back to such a
+        /// model therefore sends the retry without the level, and `xhigh`
+        /// from the next turn.
+        ///
+        /// For the Gemini API and Vertex AI this pins THIS RELEASE'S outcome,
+        /// which is known to disagree with the next turn: the attempt sends
+        /// less than the target's route takes, never more. A change that
+        /// judges every preference at a fallback attempt on the route the
+        /// target's client observes replaces this row with its own, together
+        /// with the rows
+        /// `a_preference_at_a_fallback_attempt_is_judged_on_the_direct_route`
+        /// and
+        /// `a_level_the_targets_own_route_does_not_take_is_sent_at_a_fallback_attempt`.
+        #[tokio::test]
+        async fn a_fallback_attempt_never_writes_xhigh_and_the_next_turn_follows_the_targets_route()
+        {
+            use crate::lifecycle::run_primitive::{
+                GeminiProviderTag, GeminiResolvedThinkingLevel, ReasoningLoweringOutcome,
+                ReasoningNotAppliedReason,
+            };
+            use crate::model_profile::capabilities::EffortLevel;
+            use crate::provider_matrix::GoogleBackendKind;
+
+            const LOW_TO_HIGH: &[EffortLevel] =
+                &[EffortLevel::Low, EffortLevel::Medium, EffortLevel::High];
+            let copilot_chat = crate::ReasoningRouteObservation {
+                backend: crate::ReasoningBackend::Google(GoogleBackendKind::Copilot),
+                api: crate::ModelApi::ChatCompletions,
+                account: crate::AccountLevelStatement::Stated(GEMINI_LOW_TO_XHIGH.to_vec()),
+                operator_levels: None,
+            };
+            let applied = ReasoningLoweringOutcome::Applied(EffortLevel::Xhigh);
+            let not_applied =
+                ReasoningLoweringOutcome::NotApplied(ReasoningNotAppliedReason::UnsupportedLevel);
+            let request_local = GeminiProviderTag {
+                resolved_thinking_level: Some(GeminiResolvedThinkingLevel::Xhigh),
+                ..Default::default()
+            };
+
+            for (label, backup_levels, backup_route, next_turn_takes_it) in [
+                (
+                    "the Gemini API",
+                    GEMINI_LOW_TO_XHIGH,
+                    Some(google_generate_content_route(
+                        GoogleBackendKind::GoogleGenAi,
+                    )),
+                    true,
+                ),
+                (
+                    "Vertex AI",
+                    GEMINI_LOW_TO_XHIGH,
+                    Some(google_generate_content_route(GoogleBackendKind::VertexAi)),
+                    true,
+                ),
+                (
+                    "Code Assist",
+                    GEMINI_LOW_TO_XHIGH,
+                    Some(google_generate_content_route(
+                        GoogleBackendKind::GoogleCodeAssist,
+                    )),
+                    false,
+                ),
+                (
+                    "Copilot chat completions",
+                    GEMINI_LOW_TO_XHIGH,
+                    Some(copilot_chat),
+                    false,
+                ),
+                (
+                    "a client that reports no route",
+                    GEMINI_LOW_TO_XHIGH,
+                    None,
+                    false,
+                ),
+                (
+                    "a row that does not state the level, on the Gemini API",
+                    LOW_TO_HIGH,
+                    Some(google_generate_content_route(
+                        GoogleBackendKind::GoogleGenAi,
+                    )),
+                    false,
+                ),
+            ] {
+                let client = PreferenceFallbackClient::new(
+                    crate::Provider::Gemini,
+                    backup_levels,
+                    backup_route,
+                    None,
+                );
+                let run = run_preference_fallback(&client, EffortLevel::Xhigh).await;
+
+                assert_eq!(
+                    leveled_preference_reports(&run.tapped),
+                    vec![
+                        (true, None, Some("primary".to_string()), Some(not_applied)),
+                        (
+                            false,
+                            Some(1),
+                            Some(PREFERENCE_BACKUP.to_string()),
+                            Some(not_applied)
+                        ),
+                    ],
+                    "{label}: neither the origin nor the fallback attempt applies the level"
+                );
+                assert_eq!(
+                    leveled_preference_reports(&run.second_turn),
+                    vec![(
+                        true,
+                        None,
+                        Some(PREFERENCE_BACKUP.to_string()),
+                        Some(if next_turn_takes_it {
+                            applied
+                        } else {
+                            not_applied
+                        })
+                    )],
+                    "{label}: the next turn is judged on the route the target's client observes"
+                );
+                assert!(
+                    run.first.reasoning_effort.is_none() && run.second.reasoning_effort.is_none(),
+                    "{label}: a session without a level reports none"
+                );
+
+                assert_eq!(
+                    run.served
+                        .iter()
+                        .map(|(model, _)| *model)
+                        .collect::<Vec<_>>(),
+                    vec!["primary", PREFERENCE_BACKUP, PREFERENCE_BACKUP],
+                    "{label}"
+                );
+                for (index, (_, params)) in run.served.iter().enumerate() {
+                    assert_eq!(
+                        params.as_ref().and_then(|params| params.reasoning_effort),
+                        None,
+                        "{label}: request {index}"
+                    );
+                }
+                for (what, params) in [
+                    ("the origin", run.served[0].1.as_ref()),
+                    ("the fallback attempt", run.served[1].1.as_ref()),
+                ] {
+                    assert_eq!(
+                        params.and_then(|params| params.provider_tag.as_ref()),
+                        None,
+                        "{label}: {what} is handed nothing that names a level"
+                    );
+                }
+                let next_turn = run.served[2].1.as_ref();
+                if next_turn_takes_it {
+                    assert_eq!(
+                        served_gemini_tag(next_turn),
+                        Some(&request_local),
+                        "{label}: the next turn carries the request-local level and no thinking \
+                         level"
+                    );
+                } else {
+                    assert_eq!(
+                        next_turn.and_then(|params| params.provider_tag.as_ref()),
+                        None,
+                        "{label}: the next turn is handed nothing that names a level"
+                    );
+                }
+            }
+        }
+
+        /// The same with a session that holds a level (`high`). The fallback
+        /// attempt keeps the session's level: the preference does not replace
+        /// it on the attempt's copy, the attempt reports it as not applied,
+        /// and the request is sent at `high`, resolved for the route the
+        /// target's client observes. On the next turn the preference replaces
+        /// the session's level where that route takes it: on the Gemini API
+        /// the request is sent at `xhigh`, decided by the preference; on Code
+        /// Assist it stays at `high`. No request fails for the preference.
+        #[tokio::test]
+        async fn a_fallback_attempt_keeps_the_sessions_level_and_the_next_turn_may_prefer_xhigh() {
+            use crate::lifecycle::run_primitive::{
+                GeminiProviderTag, GeminiResolvedThinkingLevel, GeminiThinkingLevel,
+                ReasoningLoweringOutcome, ReasoningNotAppliedReason,
+            };
+            use crate::model_profile::capabilities::EffortLevel;
+            use crate::provider_matrix::GoogleBackendKind;
+
+            let applied = ReasoningLoweringOutcome::Applied(EffortLevel::Xhigh);
+            let not_applied =
+                ReasoningLoweringOutcome::NotApplied(ReasoningNotAppliedReason::UnsupportedLevel);
+            let session_level = GeminiProviderTag {
+                thinking_level: Some(GeminiThinkingLevel::High),
+                ..Default::default()
+            };
+            let request_local = GeminiProviderTag {
+                resolved_thinking_level: Some(GeminiResolvedThinkingLevel::Xhigh),
+                ..Default::default()
+            };
+            // What a run reports it sent: model, level, and who decided it.
+            let sent = |result: &crate::types::RunResult| {
+                let report = result
+                    .reasoning_effort
+                    .as_ref()
+                    .expect("the run reports what it sent");
+                assert_eq!(report.requested, EffortLevel::High);
+                report
+                    .sent
+                    .iter()
+                    .map(|row| (row.model.clone(), row.level, row.decided_by))
+                    .collect::<Vec<_>>()
+            };
+
+            for (label, kind, next_turn_takes_it) in [
+                ("the Gemini API", GoogleBackendKind::GoogleGenAi, true),
+                ("Code Assist", GoogleBackendKind::GoogleCodeAssist, false),
+            ] {
+                let route = google_generate_content_route(kind);
+                let client = PreferenceFallbackClient::new(
+                    crate::Provider::Gemini,
+                    GEMINI_LOW_TO_XHIGH,
+                    Some(route.clone()),
+                    Some(EffortLevel::High),
+                );
+                let run = run_preference_fallback(&client, EffortLevel::Xhigh).await;
+
+                assert_eq!(
+                    leveled_preference_reports(&run.tapped),
+                    vec![
+                        (true, None, Some("primary".to_string()), Some(not_applied)),
+                        (
+                            false,
+                            Some(1),
+                            Some(PREFERENCE_BACKUP.to_string()),
+                            Some(not_applied)
+                        ),
+                    ],
+                    "{label}: the fallback attempt keeps the session's level"
+                );
+                assert_eq!(
+                    leveled_preference_reports(&run.second_turn),
+                    vec![(
+                        true,
+                        None,
+                        Some(PREFERENCE_BACKUP.to_string()),
+                        Some(if next_turn_takes_it {
+                            applied
+                        } else {
+                            not_applied
+                        })
+                    )],
+                    "{label}: the next turn is judged on the route the target's client observes"
+                );
+
+                // The fallback turn sends both requests at the session's
+                // level; the next turn sends what its own route took.
+                assert_eq!(
+                    sent(&run.first),
+                    vec![
+                        (
+                            "primary".to_string(),
+                            EffortLevel::High,
+                            crate::ReasoningEffortDecidedBy::Request
+                        ),
+                        (
+                            PREFERENCE_BACKUP.to_string(),
+                            EffortLevel::High,
+                            crate::ReasoningEffortDecidedBy::Request
+                        ),
+                    ],
+                    "{label}"
+                );
+                assert_eq!(
+                    sent(&run.second),
+                    vec![if next_turn_takes_it {
+                        (
+                            PREFERENCE_BACKUP.to_string(),
+                            EffortLevel::Xhigh,
+                            crate::ReasoningEffortDecidedBy::Preference,
+                        )
+                    } else {
+                        (
+                            PREFERENCE_BACKUP.to_string(),
+                            EffortLevel::High,
+                            crate::ReasoningEffortDecidedBy::Request,
+                        )
+                    }],
+                    "{label}"
+                );
+
+                // What the target's client was handed: the fallback attempt,
+                // then the next turn.
+                for (what, index, expected) in [
+                    ("the fallback attempt", 1, &session_level),
+                    (
+                        "the next turn",
+                        2,
+                        if next_turn_takes_it {
+                            &request_local
+                        } else {
+                            &session_level
+                        },
+                    ),
+                ] {
+                    let params = run.served[index]
+                        .1
+                        .as_ref()
+                        .unwrap_or_else(|| panic!("{label}: {what} carries params"));
+                    assert_eq!(
+                        params.reasoning_effort, None,
+                        "{label}: {what}: the unresolved level never reaches the client"
+                    );
+                    assert_eq!(
+                        params.reasoning_route_witness.as_deref(),
+                        Some(&route),
+                        "{label}: {what} is resolved for the route the target's client observes"
+                    );
+                    assert_eq!(
+                        served_gemini_tag(Some(params)),
+                        Some(expected),
+                        "{label}: {what}"
+                    );
+                }
+            }
+        }
+
+        /// This row pins TODAY'S outcome, which is known to disagree with the
+        /// next turn on the same target. A fallback attempt judges the turn's
+        /// reasoning preference on the direct route of the target's provider
+        /// and the target model's catalog row, before the target's client is
+        /// active. Here the session carries no level and the turn prefers
+        /// `high`; the target's catalog row states low and high, and the
+        /// target's own route is an account's route whose list states low
+        /// only. The attempt reports the preference as applied and hands the
+        /// target `high`, unmarked, with no route witness and no per-request
+        /// level report, although the target's own route does not take the
+        /// level: the next turn on the same target, judged on that route,
+        /// reports it as not applied and sends none.
+        ///
+        /// A change that judges every preference at a fallback attempt on the
+        /// route the target's client observes replaces this row with its own,
+        /// together with the rows
+        /// `a_preference_at_a_fallback_attempt_is_judged_on_the_direct_route`
+        /// and
+        /// `a_fallback_attempt_never_writes_xhigh_and_the_next_turn_follows_the_targets_route`.
+        #[tokio::test]
+        async fn a_level_the_targets_own_route_does_not_take_is_sent_at_a_fallback_attempt() {
+            use crate::lifecycle::run_primitive::{
+                ProviderTag, ReasoningEffort, ReasoningLoweringOutcome, ReasoningNotAppliedReason,
+            };
+            use crate::model_profile::capabilities::EffortLevel;
+
+            const ROW_LEVELS: &[EffortLevel] = &[EffortLevel::Low, EffortLevel::High];
+            let client = PreferenceFallbackClient::new(
+                crate::Provider::OpenAI,
+                ROW_LEVELS,
+                Some(leveled_account_route(
+                    crate::ModelApi::Responses,
+                    &[EffortLevel::Low],
+                )),
+                None,
+            );
+            let run = run_preference_fallback(&client, EffortLevel::High).await;
+            let not_applied =
+                ReasoningLoweringOutcome::NotApplied(ReasoningNotAppliedReason::UnsupportedLevel);
+
+            assert_eq!(
+                leveled_preference_reports(&run.tapped),
+                vec![
+                    (true, None, Some("primary".to_string()), Some(not_applied)),
+                    (
+                        false,
+                        Some(1),
+                        Some(PREFERENCE_BACKUP.to_string()),
+                        Some(ReasoningLoweringOutcome::Applied(EffortLevel::High)),
+                    ),
+                ],
+                "the attempt is judged on the direct route of the target's provider"
+            );
+            assert!(
+                leveled_request_reports(&run.tapped).is_empty(),
+                "no per-request level report: the session carries no level"
+            );
+            assert!(run.first.reasoning_effort.is_none());
+
+            assert_eq!(
+                run.served
+                    .iter()
+                    .map(|(model, _)| *model)
+                    .collect::<Vec<_>>(),
+                vec!["primary", PREFERENCE_BACKUP, PREFERENCE_BACKUP]
+            );
+            let attempt = run.served[1]
+                .1
+                .as_ref()
+                .expect("the attempt carries params");
+            let Some(ProviderTag::OpenAi(tag)) = attempt.provider_tag.as_ref() else {
+                panic!("the attempt carries the OpenAI family's typed field: {attempt:?}");
+            };
+            assert_eq!(tag.reasoning_effort, Some(ReasoningEffort::High));
+            assert!(!tag.reasoning_effort_resolved, "unmarked");
+            assert!(
+                attempt.reasoning_route_witness.is_none(),
+                "no route witness"
+            );
+            assert_eq!(attempt.reasoning_effort, None);
+
+            // The next turn on the same target, judged on its own route.
+            assert_eq!(
+                leveled_preference_reports(&run.second_turn),
+                vec![(
+                    true,
+                    None,
+                    Some(PREFERENCE_BACKUP.to_string()),
+                    Some(not_applied),
+                )],
+                "the target's own route does not take the level"
+            );
+            assert_eq!(
+                crate::reasoning_effort::explicit_provider_effort(run.served[2].1.as_ref()),
+                None,
+                "the next turn sends no level"
+            );
+            assert!(run.second.reasoning_effort.is_none());
+        }
     }
 
     fn assert_sticky_fallback_was_skipped_cleanly(

@@ -90,6 +90,24 @@ impl GoogleBackendKind {
             Self::Copilot => ReasoningFactsSource::Account,
         }
     }
+
+    /// Whether the provider documents, for this backend, the thinking levels
+    /// a model has beyond the four values of the Gemini provider tag's
+    /// thinking level (`xhigh`, on a model whose catalog row states it).
+    /// Google documents them for the Gemini API (its thinking guide and
+    /// model pages) and for Vertex AI (its Google Cloud model pages). Code
+    /// Assist has no public statement of a model's thinking levels, and
+    /// Copilot answers for itself on a Chat Completions route that cannot
+    /// express them. The provider-neutral `reasoning_effort` option resolves
+    /// such a level, and the generateContent client sends it, only where
+    /// this is true. The one owner of that decision; a new kind must decide
+    /// (no wildcard arm).
+    pub fn documents_extended_thinking_levels(self) -> bool {
+        match self {
+            Self::GoogleGenAi | Self::VertexAi => true,
+            Self::GoogleCodeAssist | Self::Copilot => false,
+        }
+    }
 }
 
 #[cfg(test)]

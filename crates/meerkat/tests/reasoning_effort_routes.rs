@@ -1834,6 +1834,89 @@ async fn gemini_4_hydrogen_refuses_xhigh_on_code_assist_at_the_build() {
     );
 }
 
+/// A level a session stored is judged again for the route that serves the
+/// session when it is resumed. A session built at `xhigh` on the Gemini API
+/// and resumed by a build whose client serves Code Assist is refused with
+/// the typed refusal of that route, and nothing is sent: the stored level
+/// cannot reach a backend Google does not document it for. Resumed on the
+/// Gemini API it is built, and its next request carries the level.
+#[tokio::test]
+async fn a_stored_xhigh_level_is_refused_when_resumed_on_code_assist() {
+    let stub = Stub::spawn(&[Reply::Text]).await;
+    let gemini_api = hydrogen_fixture(
+        GoogleBackendKind::GoogleGenAi,
+        &[
+            EffortLevel::Low,
+            EffortLevel::Medium,
+            EffortLevel::High,
+            EffortLevel::Xhigh,
+        ],
+        &stub.base,
+    );
+    let mut agent = build(&gemini_api, Build::level(EffortLevel::Xhigh))
+        .await
+        .unwrap_or_else(|error| panic!("the agent builds at xhigh: {error}"));
+    let (result, _) = run(&mut agent, "Hello.").await;
+    result.unwrap_or_else(|error| panic!("the first turn completes: {error}"));
+    assert_eq!(stub.recorded().len(), 1);
+    let session = agent.session().clone();
+    drop(agent);
+
+    let code_assist = hydrogen_fixture(
+        GoogleBackendKind::GoogleCodeAssist,
+        &[EffortLevel::Low, EffortLevel::Medium, EffortLevel::High],
+        &stub.base,
+    );
+    let refusal = match build(
+        &code_assist,
+        Build {
+            resume: Some(session.clone()),
+            ..Build::default()
+        },
+    )
+    .await
+    {
+        Err(BuildAgentError::ReasoningEffortRefused(refusal)) => *refusal,
+        Err(other) => panic!("expected the typed refusal, got {other}"),
+        Ok(_) => panic!("the resumed build must refuse the stored level on Code Assist"),
+    };
+    assert_eq!(
+        refusal,
+        expected_refusal(
+            &code_assist,
+            EffortLevel::Xhigh,
+            ReasoningEffortRefusalReason::UnsupportedLevel,
+            Some(code_assist.supported.clone()),
+            Some(code_assist.facts),
+        )
+    );
+    assert_eq!(stub.recorded().len(), 1, "the refused resume sends nothing");
+
+    let mut resumed = build(
+        &gemini_api,
+        Build {
+            resume: Some(session),
+            ..Build::default()
+        },
+    )
+    .await
+    .unwrap_or_else(|error| panic!("the session resumes on the Gemini API: {error}"));
+    let (result, events) = run(&mut resumed, "And again.").await;
+    result.unwrap_or_else(|error| panic!("the resumed turn completes: {error}"));
+    let recorded = stub.recorded();
+    assert_eq!(recorded.len(), 2, "one request after the resume");
+    assert_eq!(
+        recorded[1].body["generationConfig"]["thinkingConfig"],
+        json!({"thinkingLevel": "xhigh"}),
+        "{}",
+        recorded[1].body
+    );
+    assert_eq!(
+        request_reports(&events),
+        [gemini_api.resolution(EffortLevel::Xhigh)]
+    );
+}
+
 /// The fourth level of Gemini 4 Hydrogen leaves every other Gemini model as
 /// it was. For each of them, on the Gemini API: a session that asks for
 /// `xhigh` is refused when it is built, as `unsupported_level` with the

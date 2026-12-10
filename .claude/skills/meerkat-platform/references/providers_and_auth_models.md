@@ -171,7 +171,8 @@ paid Gemini API tiers only; levels `low`, `medium`, `high`, default
 `medium`), `gemini-4-argon` (R; paid Gemini API tiers only; levels
 `low`, `medium`, `high`, default `medium`), `gemini-4-hydrogen` (0.9.15, R;
 Google's fast Gemini 4 model, on the free tier and the paid Gemini API
-tiers; levels `low`, `medium`, `high`; Google's default for it is `high`,
+tiers; levels `low`, `medium`, `high`, and from 0.9.23 `xhigh` through
+`reasoning_effort`; Google's default for it is `high`,
 which applies when a request names no level), `gemini-4-neon` (default, R; stable,
 paid Gemini API tiers; low/medium/high, provider default high), `gemini-3.8-flash` (R; the
 recommended Flash model, also on the free tier), then `gemini-3.7-flash`,
@@ -180,13 +181,22 @@ recommended Flash model, also on the free tier), then `gemini-3.7-flash`,
 `gemini-3.1-flash-lite-preview` (S). `gemini-4-carbon`, `gemini-4-argon`,
 `gemini-3.8-flash`, `gemini-3.7-flash` and `gemini-3.1-pro-preview` accept
 only `low`, `medium` and `high` (Google refuses `minimal` for them), and
-the `gemini-4-hydrogen` and `gemini-4-neon` rows list the same three; the
+the `gemini-4-neon` row lists the same three; the `gemini-4-hydrogen` row
+lists those three and `xhigh`; the
 other rows also accept `minimal`, which is the default on
-`gemini-3.5-flash-lite` and the 3.1 Flash-Lite rows. Google also documents
-`xhigh` for `gemini-4-hydrogen` and `gemini-4-neon`; Meerkat does not send
-it: a `reasoning_effort` of `xhigh` on either model is refused as
-`unsupported_level` (`supported`: `low`, `medium`, `high`), and the Gemini
-`provider_tag` has no such value.
+`gemini-3.5-flash-lite` and the 3.1 Flash-Lite rows. Google documents
+`xhigh` for `gemini-4-hydrogen` and `gemini-4-neon`. On `gemini-4-hydrogen`
+(0.9.23) a `reasoning_effort` of `xhigh` is sent as `thinkingLevel: "xhigh"`
+on the Gemini API and on Vertex AI; on the Code Assist backend and on
+Copilot it is refused as `unsupported_level` (`supported`: `low`, `medium`,
+`high`). A turn reasoning preference of `xhigh` is applied on the same two
+routes and recorded as not applied elsewhere; a turn that prefers `xhigh`
+and falls back to `gemini-4-hydrogen` sends the retry without it, and
+`xhigh` from the next turn. On `gemini-4-neon` Meerkat does not send it:
+`xhigh` is refused as
+`unsupported_level` (`supported`: `low`, `medium`, `high`). The Gemini
+`provider_tag` has no `xhigh` for any model, so the level is chosen with
+`reasoning_effort`, never with the tag's `thinking_level`.
 
 Custom hosted models (an API provider serves an id the catalog lacks):
 

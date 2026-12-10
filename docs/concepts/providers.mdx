@@ -151,7 +151,7 @@ Use `rkat models` for every supported ID and its current limits.
     | `gemini-4-carbon` | 1M (shared by input, thinking, and output) | 64K | Google's strongest Gemini 4 reasoning model; paid Gemini API tiers only; thinking levels `low`/`medium`/`high` (default `medium`), no sampling parameters |
     | `gemini-4-argon` | 1M (shared by input, thinking, and output) | 64K | Gemini default from 0.9.1 through 0.9.17; still selectable in 0.9.18; paid Gemini API tiers only; thinking levels `low`/`medium`/`high` (default `medium`), no sampling parameters |
     | `gemini-4-neon` | 1M (shared by input, thinking, and output) | 64K | Meerkat catalog entry and Gemini default from 0.9.18; stable upstream; paid Gemini API tiers; Meerkat thinking levels `low`/`medium`/`high` (Google defaults to `high`; `xhigh` is not yet supported by Meerkat) |
-    | `gemini-4-hydrogen` | 1M (shared by input, thinking, and output) | 64K | Google's fast Gemini 4 model, in the catalog from 0.9.15; on the free tier and the paid Gemini API tiers; thinking levels `low`/`medium`/`high` (Google's default for it is `high`) |
+    | `gemini-4-hydrogen` | 1M (shared by input, thinking, and output) | 64K | Google's fast Gemini 4 model, in the catalog from 0.9.15; on the free tier and the paid Gemini API tiers; thinking levels `low`/`medium`/`high` (Google's default for it is `high`), and from 0.9.23 `xhigh` through [`reasoning_effort`](#reasoning-effort) |
     | `gemini-3.8-flash` | 1M | 64K | Recommended Flash model; also available on the free tier |
     | `gemini-3.7-flash` | 1M | 64K | Deprecated upstream; Google serves it with `gemini-3.8-flash` |
     | `gemini-3.6-flash` | 1M | 64K | Supported previous Flash generation |
@@ -457,7 +457,10 @@ exactly one source:
 
 - the model catalog, on routes that forward to the provider's own API and
   validation (the OpenAI, Anthropic and Gemini APIs and the cloud routes that
-  serve them); the levels a model's catalog row lists;
+  serve them); the levels a model's catalog row lists. One level of a row is
+  narrower than the row: `xhigh` on `gemini-4-hydrogen` is taken on the
+  Gemini API and on Vertex AI, where Google documents it, and not on the
+  Code Assist backend, whose `supported` is `low`, `medium` and `high`;
 - the account's model list, on GitHub Copilot: the levels the account's list
   states for the model. Meerkat reads the list it already fetched for the
   account and ships no table of its own, so the same model can accept
@@ -922,15 +925,34 @@ typed `provider_params.provider_tag` envelope for provider-specific fields:
 
     Google also documents a fourth level, `xhigh`, for `gemini-4-hydrogen`
     and [Gemini 4 Neon](https://aistudio.google.com/docs/whats-new-gemini-4-neon).
-    Meerkat does not send it: a `reasoning_effort` of `xhigh` on
-    either model is [refused](#reasoning-effort) as `unsupported_level` with
+
+    On `gemini-4-hydrogen`, from 0.9.23, choose it with
+    [`reasoning_effort`](#reasoning-effort): a level of `xhigh` is sent as
+    `thinkingLevel: "xhigh"` on the Gemini API and on Vertex AI, the routes
+    Google documents the level for. On the Code Assist backend, for which
+    Google publishes no thinking levels, and on GitHub Copilot, it is
+    [refused](#reasoning-effort) as `unsupported_level` with `supported`
+    `low`, `medium` and `high`. A turn reasoning preference of `xhigh` is
+    applied on the same two routes and recorded as not applied elsewhere; a
+    turn that prefers `xhigh` and falls back to `gemini-4-hydrogen` sends
+    the retry without it, and `xhigh` from the next turn. The Gemini
+    `provider_tag` is not the way to choose the level: its `thinking_level`
+    keeps the values `minimal`, `low`, `medium` and `high`, so a request
+    whose tag names `xhigh` is rejected when it is read, and the model's
+    parameter schema lists no `xhigh` for the tag. Releases before 0.9.23
+    refuse the level on this model, so a session or a mob profile that
+    holds it is refused there as `unsupported_level` when it is built or
+    resumed; change or clear the level before a rollback.
+
+    On `gemini-4-neon` Meerkat does not send it: a `reasoning_effort` of
+    `xhigh` is [refused](#reasoning-effort) as `unsupported_level` with
     `supported` `low`, `medium` and `high`, wherever a level is checked
     (when the session is created or resumed, on a turn that changes the
     level or the model, and before a provider request), and the Gemini
-    `provider_tag` has no such value, so a request whose tag names it is
-    rejected when it is read. An unsupported turn reasoning preference is
-    instead recorded as not applied, preserving the request's existing level
-    or the provider default; it does not change this strict parameter contract.
+    `provider_tag` has no such value. An unsupported turn reasoning
+    preference is instead recorded as not applied, preserving the request's
+    existing level or the provider default; it does not change this strict
+    parameter contract.
   </Tab>
 </Tabs>
 

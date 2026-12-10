@@ -117,7 +117,7 @@ scripts/release-rust-crates.sh lists.
       every stage it publishes nothing and writes its files only under --out.
 
   published_crates_standalone.py floor-needs --product NAME [--root DIR]
-      [--equals-report FLOOR_JSON]
+      [--covers-report FLOOR_JSON]
 
       The in-repo crates outside the product that the product's own crates
       depend on, one name a line, sorted: the crates its floor check
@@ -128,12 +128,19 @@ scripts/release-rust-crates.sh lists.
       none): a floor check resolves the unpacked crates as workspace
       members, so for every target, with their optional and their
       development dependencies, and it takes a dependency's own optional
-      dependency only where a feature turns it on. --root reads another
-      checkout than this script's (a release workflow runs its own copy of
-      the script on the release commit). With --equals-report it prints a
-      verdict instead of the list and exits 1 unless the resolution that
-      floor.json records (`registry_dependencies`) lists exactly these
-      crates.
+      dependency only where a feature turns it on. One kind of crate the
+      resolution takes is not in the tree: a dependency's optional
+      dependency that only a weak dependency feature (`dep?/feature`)
+      refers to. The lock holds it; the tree shows what the features turn
+      on. --root reads another checkout than this script's (a release
+      workflow runs its own copy of the script on the release commit).
+      With --covers-report it prints a verdict instead of the list and
+      exits 1 when the resolution that floor.json records
+      (`registry_dependencies`) lists a crate the tree does not name. A
+      crate only the tree names fails nothing: the record is the
+      resolution of the default features, which leaves out a product
+      crate's own optional dependency that no default feature enables,
+      and the lock holds that crate.
 
   published_crates_standalone.py package-size --product NAME --package-dir DIR
 
@@ -1775,8 +1782,19 @@ def floor_needs(root: pathlib.Path, product_name: str) -> list[str]:
     every target (a lock is not cut to one platform), and a dependency's own
     optional dependency only where a feature turns it on. The tree may name
     a crate the resolution does not need (a development dependency declared
-    by path alone is not packaged); it names every crate the resolution
-    does."""
+    by path alone is not packaged).
+
+    It names every crate the resolution does, with one exception: an
+    optional dependency of a dependency that only a weak dependency feature
+    (`dep?/feature`) refers to. The lock holds such a crate, so a floor
+    check resolves it, while the tree shows only what the features turn on.
+    A wait that reads this list does not read that crate. It is a
+    dependency of the crate that declares it, so the release publishes it
+    in an earlier level, and a level starts only once the levels before it
+    are in the index (scripts/release_crate_levels.py): the wait leans on
+    that order for it, and a floor check that still finds it missing stops
+    at its resolve stage. The verdict of floor_needs_command names such a
+    crate once a floor check has resolved it."""
     product = load_product(root, product_name)
     product_root = (root / product["root"]).resolve()
     try:
@@ -1815,8 +1833,15 @@ def floor_needs(root: pathlib.Path, product_name: str) -> list[str]:
 
 def floor_needs_command(root: pathlib.Path, product_name: str, report: pathlib.Path | None) -> int:
     """Print floor_needs' crates, one a line. With `report` (a floor.json)
-    print a verdict instead: 0 when the resolution it records lists exactly
-    those crates, 1 with both differences when it does not."""
+    print a verdict instead: 0 when the tree names every crate the
+    resolution it records lists, 1 when that resolution lists a crate the
+    tree does not name, which a wait that reads the tree did not read.
+
+    A crate only the tree names fails nothing and is printed: the record
+    is `cargo metadata` of the scratch workspace with its default features,
+    which leaves out a product crate's own optional dependency that no
+    default feature enables, while the lock holds that crate and the wait
+    is right to read it."""
     needs = floor_needs(root, product_name)
     if report is None:
         print("\n".join(needs))
@@ -1825,15 +1850,19 @@ def floor_needs_command(root: pathlib.Path, product_name: str, report: pathlib.P
         listed = sorted({item.split(" ")[0] for item in json.loads(report.read_text())["registry_dependencies"]})
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as err:
         raise UsageError(f"cannot read the resolution {report} records: {err}") from err
-    if listed == needs:
+    unnamed = sorted(set(listed) - set(needs))
+    tree_only = sorted(set(needs) - set(listed))
+    if unnamed:
+        print(f"{product_name}: the floor resolution lists crates the dependency tree does not name")
+        print(f"  only the floor resolution lists: {' '.join(unnamed)}")
+    elif tree_only:
+        print(f"{product_name}: the dependency tree names the {len(listed)} crates the floor resolution lists, "
+              f"and {len(tree_only)} it does not list")
+    else:
         print(f"{product_name}: the dependency tree names the {len(needs)} crates the floor resolution lists")
-        return 0
-    print(f"{product_name}: the dependency tree and the floor resolution list different crates")
-    for label, names in (("only the dependency tree names", sorted(set(needs) - set(listed))),
-                         ("only the floor resolution lists", sorted(set(listed) - set(needs)))):
-        if names:
-            print(f"  {label}: {' '.join(names)}")
-    return 1
+    if tree_only:
+        print(f"  only the dependency tree names: {' '.join(tree_only)}")
+    return 1 if unnamed else 0
 
 
 def floor(root: pathlib.Path, product_name: str, out: pathlib.Path, mode: str, allow_dirty: bool,
@@ -1973,8 +2002,9 @@ def main(argv: list[str]) -> int:
     needs_parser.add_argument("--product", required=True)
     needs_parser.add_argument("--root", type=pathlib.Path, default=ROOT,
                               help="the checkout whose dependency tree is read (default: this script's)")
-    needs_parser.add_argument("--equals-report", type=pathlib.Path,
-                              help="a floor.json: print a verdict, exit 1 unless its resolution lists these crates")
+    needs_parser.add_argument("--covers-report", type=pathlib.Path,
+                              help="a floor.json: print a verdict, exit 1 when its resolution lists a crate "
+                                   "the tree does not name")
     size_parser = sub.add_parser("package-size")
     size_parser.add_argument("--product", required=True)
     size_parser.add_argument("--package-dir", required=True, type=pathlib.Path,
@@ -1984,7 +2014,7 @@ def main(argv: list[str]) -> int:
         if args.command == "floor":
             return floor(ROOT, args.product, args.out, args.mode, args.allow_dirty, resolve_only=args.no_build)
         if args.command == "floor-needs":
-            return floor_needs_command(args.root.resolve(), args.product, args.equals_report)
+            return floor_needs_command(args.root.resolve(), args.product, args.covers_report)
         if args.command == "package-size":
             return package_size(ROOT, args.product, args.package_dir)
         crates = release_crates(ROOT)

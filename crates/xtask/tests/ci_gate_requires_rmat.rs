@@ -839,6 +839,35 @@ fn machine_authority_classifier_protects_required_gate_owners() {
 }
 
 #[test]
+fn machine_authority_classifier_protects_private_renderer_paths_without_existing_files() {
+    let classifier_path = repository_path("scripts/machine-authority-changed");
+    let fixture = tempfile::tempdir().expect("empty classifier fixture");
+
+    // Classification depends on changed names, including deleted files. Each
+    // positive is the only supplied path, so another owner cannot mask a miss.
+    for (path, expected_code) in [
+        ("crates/xtask/src/private_machine_codegen.rs", 0),
+        ("crates/xtask/src/private_machine_render_tests.rs", 0),
+        ("crates/xtask/src/private_machine_codegen_notes.rs", 1),
+        ("crates/xtask/src/private_machine_render_tests_notes.rs", 1),
+    ] {
+        assert!(!fixture.path().join(path).exists());
+        let output = std::process::Command::new(&classifier_path)
+            .current_dir(fixture.path())
+            .args(["--", path])
+            .output()
+            .unwrap_or_else(|e| panic!("run {}: {e}", classifier_path.display()));
+        assert_eq!(
+            output.status.code(),
+            Some(expected_code),
+            "machine-authority classification for absent `{path}`: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
+}
+
+#[test]
 fn cargo_diagnostic_workflow_preserves_the_full_gate_set() {
     let cargo_yml = workflow_yml_path("cargo.yml");
     let cargo = std::fs::read_to_string(&cargo_yml)

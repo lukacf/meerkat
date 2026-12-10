@@ -28,6 +28,6 @@ mod guard_prefix_admission;
 #[deny(dead_code)]
 mod guard_prefix_domains;
 
-#[cfg(test)]
-pub(crate) use guard_prefix_admission::MachineGuardPrefixAdmission;
-pub(crate) use guard_prefix_admission::render_machine_guard_prefix_admission;
+pub(crate) use guard_prefix_admission::{
+    CanonicalGuardPrefixInputs, MachineGuardPrefixAdmission, render_machine_guard_prefix_admission,
+};

@@ -772,6 +772,18 @@ pub(crate) fn member_bound_workgraph_service(
 /// ([`crate::work_register_host::MemberWorkRegisterTools::member_service`]);
 /// without it no register service is built and no register tool is listed
 /// or dispatched.
+///
+/// The surface states its caller: the member the build is for, by the
+/// binding the mob runtime put on the build, lowered to the one owner key
+/// shape a mob member has ([`crate::lower_agent_identity_owner_key`]). That
+/// is the key the host's resolver answers for the member's session, which
+/// carries the same binding as its `mob_id` and `agent_identity` labels, so
+/// a call's caller is who it was; the surface does not ask the resolver, and
+/// a member's call does not wait on a read of its own session. It hangs on
+/// the binding alone, not on the seat: a build left unbound for want of a
+/// seat still writes as its member. A build with no member binding, or one
+/// whose binding lowers to no key, states no caller, and the resolver is
+/// asked for each call as before.
 pub(crate) fn member_workgraph_tool_surface(
     service: &meerkat::WorkGraphService,
     build: &meerkat_core::service::SessionBuildOptions,
@@ -783,6 +795,17 @@ pub(crate) fn member_workgraph_tool_surface(
     let bound = member_bound_workgraph_service(service, build, member_generation, facts);
     let member_register = register.map(|register| register.member_service(&bound));
     let surface = meerkat::WorkGraphToolSurface::new(bound);
+    let members_key = build.mob_member_binding.as_ref().and_then(|binding| {
+        crate::lower_agent_identity_owner_key(
+            &MobId::from(binding.mob_id.as_str()),
+            &AgentIdentity::from(binding.member.as_str()),
+        )
+        .ok()
+    });
+    let surface = match members_key {
+        Some(members_key) => surface.with_caller(members_key),
+        None => surface,
+    };
     let surface = if order_tools {
         surface.with_order_tools()
     } else {

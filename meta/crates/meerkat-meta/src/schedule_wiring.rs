@@ -326,6 +326,10 @@ fn host_runnable_target(target: &TargetBinding) -> Option<(HostRunnableName, Val
 /// naming its source.
 type RunnerSchedule = (Schedule, HostRunnableName, Value);
 
+/// The boxed `Send` future an `#[async_trait]` method returns. The schedule
+/// hosts below name it where they write such a method out by hand.
+type BoxedSend<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
 /// Every schedule on `service` that carries [`SOURCE_RUNNER_LABEL`]: the
 /// source runner schedules (a host runnable with a source as params), in
 /// the order they were stored, and the labelled schedules that are none.
@@ -4188,90 +4192,82 @@ pub(crate) fn guard_mob_schedule_fires(
     })
 }
 
-#[async_trait]
 impl SurfaceScheduleMobHost for EndedHolderGuardedMobHost {
-    async fn probe_mob_target(
-        &self,
-        binding: &MobTargetBinding,
-    ) -> Result<meerkat::TargetProbeOutcome, meerkat::ScheduleDomainError> {
-        self.inner.probe_mob_target(binding).await
+    fn probe_mob_target<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        binding: &'life1 MobTargetBinding,
+    ) -> BoxedSend<'async_trait, Result<meerkat::TargetProbeOutcome, meerkat::ScheduleDomainError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.probe_mob_target_boxed(binding)
     }
 
-    async fn deliver_mob_target(
-        &self,
-        occurrence: &meerkat::Occurrence,
-        identity: &meerkat::ScheduleDeliveryIdentity,
-        binding: &MobTargetBinding,
-    ) -> Result<meerkat::DeliveryDispatch, meerkat::ScheduleDomainError> {
-        if let Some((mob_id, member)) = EndedHolderFires::named_by_mob_target(binding)
-            && let Some(answer) = self
-                .not_delivered(FireAttempt::Fire, occurrence, identity, &mob_id, &member)
-                .await
-        {
-            return answer;
-        }
-        #[cfg(test)]
-        {
-            self.let_through_in_tests(&identity.correlation_id).await;
-        }
-        let answer = self
-            .inner
-            .deliver_mob_target(occurrence, identity, binding)
-            .await;
-        #[cfg(test)]
-        {
-            self.answered_in_tests(&identity.correlation_id);
-        }
-        answer
+    fn deliver_mob_target<'life0, 'life1, 'life2, 'life3, 'async_trait>(
+        &'life0 self,
+        occurrence: &'life1 meerkat::Occurrence,
+        identity: &'life2 meerkat::ScheduleDeliveryIdentity,
+        binding: &'life3 MobTargetBinding,
+    ) -> BoxedSend<'async_trait, Result<meerkat::DeliveryDispatch, meerkat::ScheduleDomainError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        'life3: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.deliver_mob_target_boxed(occurrence, identity, binding)
     }
 
-    async fn probe_identity_target(
-        &self,
-        binding: &meerkat::IdentityTargetBinding,
-    ) -> Result<Option<meerkat::TargetProbeOutcome>, meerkat::ScheduleDomainError> {
-        self.inner.probe_identity_target(binding).await
+    fn probe_identity_target<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        binding: &'life1 meerkat::IdentityTargetBinding,
+    ) -> BoxedSend<
+        'async_trait,
+        Result<Option<meerkat::TargetProbeOutcome>, meerkat::ScheduleDomainError>,
+    >
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.probe_identity_target_boxed(binding)
     }
 
-    async fn resolve_identity_target(
-        &self,
-        binding: &meerkat::IdentityTargetBinding,
-    ) -> Result<Option<meerkat_core::types::SessionId>, meerkat::ScheduleDomainError> {
-        self.inner.resolve_identity_target(binding).await
+    fn resolve_identity_target<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        binding: &'life1 meerkat::IdentityTargetBinding,
+    ) -> BoxedSend<
+        'async_trait,
+        Result<Option<meerkat_core::types::SessionId>, meerkat::ScheduleDomainError>,
+    >
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.resolve_identity_target_boxed(binding)
     }
 
-    async fn deliver_identity_target(
-        &self,
-        occurrence: &meerkat::Occurrence,
-        delivery_identity: &meerkat::ScheduleDeliveryIdentity,
-        binding: &meerkat::IdentityTargetBinding,
-    ) -> Result<Option<meerkat::DeliveryDispatch>, meerkat::ScheduleDomainError> {
-        let (mob_id, member) = self.fires.named_by_identity(binding);
-        if let Some(answer) = self
-            .not_delivered(
-                FireAttempt::Fire,
-                occurrence,
-                delivery_identity,
-                &mob_id,
-                &member,
-            )
-            .await
-        {
-            return answer.map(Some);
-        }
-        #[cfg(test)]
-        {
-            self.let_through_in_tests(&delivery_identity.correlation_id)
-                .await;
-        }
-        let answer = self
-            .inner
-            .deliver_identity_target(occurrence, delivery_identity, binding)
-            .await;
-        #[cfg(test)]
-        {
-            self.answered_in_tests(&delivery_identity.correlation_id);
-        }
-        answer
+    fn deliver_identity_target<'life0, 'life1, 'life2, 'life3, 'async_trait>(
+        &'life0 self,
+        occurrence: &'life1 meerkat::Occurrence,
+        delivery_identity: &'life2 meerkat::ScheduleDeliveryIdentity,
+        binding: &'life3 meerkat::IdentityTargetBinding,
+    ) -> BoxedSend<
+        'async_trait,
+        Result<Option<meerkat::DeliveryDispatch>, meerkat::ScheduleDomainError>,
+    >
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        'life3: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.deliver_identity_target_boxed(occurrence, delivery_identity, binding)
     }
 
     /// The same read as [`Self::deliver_mob_target`] and
@@ -4279,53 +4275,38 @@ impl SurfaceScheduleMobHost for EndedHolderGuardedMobHost {
     /// names, and then the wrapped host's delivery with the fire's wake: a
     /// fire this guard lets through reaches the wrapped host with its wake,
     /// and one it keeps or ends reaches it by no delivery.
-    async fn deliver_owned_occurrence_with_wake(
-        &self,
-        occurrence: &meerkat::Occurrence,
-        delivery_identity: &meerkat::ScheduleDeliveryIdentity,
-        wake: &meerkat::surface::ScheduledWake<'_>,
-    ) -> Result<Option<meerkat::DeliveryDispatch>, meerkat::ScheduleDomainError> {
-        let named = match &occurrence.target_snapshot {
-            TargetBinding::Mob(binding) => EndedHolderFires::named_by_mob_target(binding),
-            TargetBinding::Identity(binding) => Some(self.fires.named_by_identity(binding)),
-            TargetBinding::Session(_) | TargetBinding::HostRunnable(_) => None,
-        };
-        if let Some((mob_id, member)) = named
-            && let Some(answer) = self
-                .not_delivered(
-                    FireAttempt::Fire,
-                    occurrence,
-                    delivery_identity,
-                    &mob_id,
-                    &member,
-                )
-                .await
-        {
-            return answer.map(Some);
-        }
-        #[cfg(test)]
-        {
-            self.let_through_in_tests(&delivery_identity.correlation_id)
-                .await;
-        }
-        let answer = self
-            .inner
-            .deliver_owned_occurrence_with_wake(occurrence, delivery_identity, wake)
-            .await;
-        #[cfg(test)]
-        {
-            self.answered_in_tests(&delivery_identity.correlation_id);
-        }
-        answer
+    fn deliver_owned_occurrence_with_wake<'life0, 'life1, 'life2, 'life3, 'life4, 'async_trait>(
+        &'life0 self,
+        occurrence: &'life1 meerkat::Occurrence,
+        delivery_identity: &'life2 meerkat::ScheduleDeliveryIdentity,
+        wake: &'life3 meerkat::surface::ScheduledWake<'life4>,
+    ) -> BoxedSend<
+        'async_trait,
+        Result<Option<meerkat::DeliveryDispatch>, meerkat::ScheduleDomainError>,
+    >
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        'life3: 'async_trait,
+        'life4: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.deliver_owned_occurrence_with_wake_boxed(occurrence, delivery_identity, wake)
     }
 
     /// The wrapped host's own answer: this guard holds no mob, and who
     /// holds a mob is not what it reads.
-    async fn identity_holding(
-        &self,
-        binding: &meerkat::IdentityTargetBinding,
-    ) -> meerkat::surface::MobIdentityHolding {
-        self.inner.identity_holding(binding).await
+    fn identity_holding<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        binding: &'life1 meerkat::IdentityTargetBinding,
+    ) -> BoxedSend<'async_trait, meerkat::surface::MobIdentityHolding>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.identity_holding_boxed(binding)
     }
 
     /// The wrapped host's own answer to which member of a mob a name
@@ -4335,11 +4316,18 @@ impl SurfaceScheduleMobHost for EndedHolderGuardedMobHost {
     /// ([`EndedHolderFires::a_holder_of_work`]). A wake for the member an
     /// answer names is then delivered by the member's id, and that
     /// delivery is read here as every delivery to a member is.
-    async fn member_named(&self, mob_id: &str, name: &str) -> meerkat::surface::MobMemberNamed {
-        let answered = self.inner.member_named(mob_id, name).await;
-        self.fires
-            .a_holder_of_work(mob_id, name, false, answered)
-            .await
+    fn member_named<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        mob_id: &'life1 str,
+        name: &'life2 str,
+    ) -> BoxedSend<'async_trait, meerkat::surface::MobMemberNamed>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.member_named_boxed(mob_id, name)
     }
 
     /// The wrapped host's own answer to which member the id of a holder's
@@ -4349,15 +4337,18 @@ impl SurfaceScheduleMobHost for EndedHolderGuardedMobHost {
     /// delivery by the key would decide. A wake the answer lets through is
     /// then delivered by the key, and that delivery is read here as every
     /// delivery to a member is.
-    async fn member_keyed(
-        &self,
-        mob_id: &str,
-        member_id: &str,
-    ) -> meerkat::surface::MobMemberNamed {
-        let answered = self.inner.member_keyed(mob_id, member_id).await;
-        self.fires
-            .a_holder_of_work(mob_id, member_id, true, answered)
-            .await
+    fn member_keyed<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        mob_id: &'life1 str,
+        member_id: &'life2 str,
+    ) -> BoxedSend<'async_trait, meerkat::surface::MobMemberNamed>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.member_keyed_boxed(mob_id, member_id)
     }
 
     /// A wake outside a fired occurrence is addressed to a member by name
@@ -4375,51 +4366,23 @@ impl SurfaceScheduleMobHost for EndedHolderGuardedMobHost {
     /// answer says that no mob host owns it
     /// ([`Self::resolve_identity_target`], handed on unread), so this read
     /// stands before that route as well.
-    async fn deliver_identity_wake(
-        &self,
-        schedule_id: &meerkat::ScheduleId,
-        delivery_identity: &meerkat::ScheduleDeliveryIdentity,
-        binding: &meerkat::IdentityTargetBinding,
-    ) -> Result<Option<meerkat::surface::IdentityWakeDelivery>, meerkat::ScheduleDomainError> {
-        let (mob_id, member) = self.fires.named_by_identity(binding);
-        match self
-            .fires
-            .read(
-                FireAttempt::ExpiryWake,
-                &self.schedules,
-                schedule_id,
-                None,
-                &mob_id,
-                &member,
-            )
-            .await
-        {
-            FireRead::Deliver => {
-                #[cfg(test)]
-                {
-                    self.let_through_in_tests(&delivery_identity.correlation_id)
-                        .await;
-                }
-                let answer = self
-                    .inner
-                    .deliver_identity_wake(schedule_id, delivery_identity, binding)
-                    .await;
-                #[cfg(test)]
-                {
-                    self.answered_in_tests(&delivery_identity.correlation_id);
-                }
-                answer
-            }
-            FireRead::Kept(detail) => {
-                Err(meerkat::ScheduleDomainError::DeliveryRepairDeferred { detail })
-            }
-            FireRead::Ended(detail) => {
-                Ok(Some(meerkat::surface::IdentityWakeDelivery::ended(detail)))
-            }
-            FireRead::Refused(detail) => Ok(Some(meerkat::surface::IdentityWakeDelivery::refused(
-                detail,
-            ))),
-        }
+    fn deliver_identity_wake<'life0, 'life1, 'life2, 'life3, 'async_trait>(
+        &'life0 self,
+        schedule_id: &'life1 meerkat::ScheduleId,
+        delivery_identity: &'life2 meerkat::ScheduleDeliveryIdentity,
+        binding: &'life3 meerkat::IdentityTargetBinding,
+    ) -> BoxedSend<
+        'async_trait,
+        Result<Option<meerkat::surface::IdentityWakeDelivery>, meerkat::ScheduleDomainError>,
+    >
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        'life3: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.deliver_identity_wake_boxed(schedule_id, delivery_identity, binding)
     }
 
     /// The redelivery of a mob target whose earlier attempt recorded its
@@ -4444,48 +4407,328 @@ impl SurfaceScheduleMobHost for EndedHolderGuardedMobHost {
     /// and the guard, whose read can load the mob, reads nothing. A form
     /// of member send that a lane came to hand on would reach the wrapped
     /// host late and unread: such a form needs the read here.
-    async fn deliver_existing_mob_target(
-        &self,
-        occurrence: &meerkat::Occurrence,
-        identity: &meerkat::ScheduleDeliveryIdentity,
-        binding: &MobTargetBinding,
+    fn deliver_existing_mob_target<'life0, 'life1, 'life2, 'life3, 'async_trait>(
+        &'life0 self,
+        occurrence: &'life1 meerkat::Occurrence,
+        identity: &'life2 meerkat::ScheduleDeliveryIdentity,
+        binding: &'life3 MobTargetBinding,
         existing: meerkat::ExistingDelivery,
-    ) -> Result<meerkat::ExistingDeliveryAnswer, meerkat::ScheduleDomainError> {
-        if let Some(attempt) = FireAttempt::of_redelivery(existing)
-            && let Some((mob_id, member)) = EndedHolderFires::named_by_mob_target(binding)
-            && let Some(answer) = self
-                .not_delivered(attempt, occurrence, identity, &mob_id, &member)
-                .await
-        {
-            return answer.map(meerkat::ExistingDeliveryAnswer::Dispatch);
-        }
-        self.inner
-            .deliver_existing_mob_target(occurrence, identity, binding, existing)
-            .await
+    ) -> BoxedSend<
+        'async_trait,
+        Result<meerkat::ExistingDeliveryAnswer, meerkat::ScheduleDomainError>,
+    >
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        'life3: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.deliver_existing_mob_target_boxed(occurrence, identity, binding, existing)
     }
 
     /// The same for an identity target
     /// ([`Self::deliver_existing_mob_target`]).
-    async fn deliver_existing_identity_target(
-        &self,
-        occurrence: &meerkat::Occurrence,
-        delivery_identity: &meerkat::ScheduleDeliveryIdentity,
-        binding: &meerkat::IdentityTargetBinding,
+    fn deliver_existing_identity_target<'life0, 'life1, 'life2, 'life3, 'async_trait>(
+        &'life0 self,
+        occurrence: &'life1 meerkat::Occurrence,
+        delivery_identity: &'life2 meerkat::ScheduleDeliveryIdentity,
+        binding: &'life3 meerkat::IdentityTargetBinding,
         existing: meerkat::ExistingDelivery,
-    ) -> Result<Option<meerkat::ExistingDeliveryAnswer>, meerkat::ScheduleDomainError> {
-        if let Some(attempt) = FireAttempt::of_redelivery(existing) {
+    ) -> BoxedSend<
+        'async_trait,
+        Result<Option<meerkat::ExistingDeliveryAnswer>, meerkat::ScheduleDomainError>,
+    >
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        'life3: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.deliver_existing_identity_target_boxed(
+            occurrence,
+            delivery_identity,
+            binding,
+            existing,
+        )
+    }
+}
+
+/// The bodies of [`EndedHolderGuardedMobHost`]'s schedule host methods.
+///
+/// The impl above carries no `#[async_trait]`: each of its methods is the
+/// attribute's expansion written out, and hands its body on to the method
+/// of the same name here. A body is boxed in a method without lifetime
+/// bounds, so the proof that its future is `Send` is made once for the
+/// crate; under the bounds of the trait's method the compiler makes it
+/// again for every method. A method added to that impl as an `async fn`
+/// does not compile: write it in the same two parts.
+impl EndedHolderGuardedMobHost {
+    fn probe_mob_target_boxed<'a>(
+        &'a self,
+        binding: &'a MobTargetBinding,
+    ) -> BoxedSend<'a, Result<meerkat::TargetProbeOutcome, meerkat::ScheduleDomainError>> {
+        Box::pin(async move { self.inner.probe_mob_target(binding).await })
+    }
+
+    fn deliver_mob_target_boxed<'a>(
+        &'a self,
+        occurrence: &'a meerkat::Occurrence,
+        identity: &'a meerkat::ScheduleDeliveryIdentity,
+        binding: &'a MobTargetBinding,
+    ) -> BoxedSend<'a, Result<meerkat::DeliveryDispatch, meerkat::ScheduleDomainError>> {
+        Box::pin(async move {
+            if let Some((mob_id, member)) = EndedHolderFires::named_by_mob_target(binding)
+                && let Some(answer) = self
+                    .not_delivered(FireAttempt::Fire, occurrence, identity, &mob_id, &member)
+                    .await
+            {
+                return answer;
+            }
+            #[cfg(test)]
+            {
+                self.let_through_in_tests(&identity.correlation_id).await;
+            }
+            let answer = self
+                .inner
+                .deliver_mob_target(occurrence, identity, binding)
+                .await;
+            #[cfg(test)]
+            {
+                self.answered_in_tests(&identity.correlation_id);
+            }
+            answer
+        })
+    }
+
+    fn probe_identity_target_boxed<'a>(
+        &'a self,
+        binding: &'a meerkat::IdentityTargetBinding,
+    ) -> BoxedSend<'a, Result<Option<meerkat::TargetProbeOutcome>, meerkat::ScheduleDomainError>>
+    {
+        Box::pin(async move { self.inner.probe_identity_target(binding).await })
+    }
+
+    fn resolve_identity_target_boxed<'a>(
+        &'a self,
+        binding: &'a meerkat::IdentityTargetBinding,
+    ) -> BoxedSend<'a, Result<Option<meerkat_core::types::SessionId>, meerkat::ScheduleDomainError>>
+    {
+        Box::pin(async move { self.inner.resolve_identity_target(binding).await })
+    }
+
+    fn deliver_identity_target_boxed<'a>(
+        &'a self,
+        occurrence: &'a meerkat::Occurrence,
+        delivery_identity: &'a meerkat::ScheduleDeliveryIdentity,
+        binding: &'a meerkat::IdentityTargetBinding,
+    ) -> BoxedSend<'a, Result<Option<meerkat::DeliveryDispatch>, meerkat::ScheduleDomainError>>
+    {
+        Box::pin(async move {
             let (mob_id, member) = self.fires.named_by_identity(binding);
             if let Some(answer) = self
-                .not_delivered(attempt, occurrence, delivery_identity, &mob_id, &member)
+                .not_delivered(
+                    FireAttempt::Fire,
+                    occurrence,
+                    delivery_identity,
+                    &mob_id,
+                    &member,
+                )
                 .await
             {
-                return answer
-                    .map(|dispatch| Some(meerkat::ExistingDeliveryAnswer::Dispatch(dispatch)));
+                return answer.map(Some);
             }
-        }
-        self.inner
-            .deliver_existing_identity_target(occurrence, delivery_identity, binding, existing)
-            .await
+            #[cfg(test)]
+            {
+                self.let_through_in_tests(&delivery_identity.correlation_id)
+                    .await;
+            }
+            let answer = self
+                .inner
+                .deliver_identity_target(occurrence, delivery_identity, binding)
+                .await;
+            #[cfg(test)]
+            {
+                self.answered_in_tests(&delivery_identity.correlation_id);
+            }
+            answer
+        })
+    }
+
+    fn deliver_owned_occurrence_with_wake_boxed<'a>(
+        &'a self,
+        occurrence: &'a meerkat::Occurrence,
+        delivery_identity: &'a meerkat::ScheduleDeliveryIdentity,
+        wake: &'a meerkat::surface::ScheduledWake<'a>,
+    ) -> BoxedSend<'a, Result<Option<meerkat::DeliveryDispatch>, meerkat::ScheduleDomainError>>
+    {
+        Box::pin(async move {
+            let named = match &occurrence.target_snapshot {
+                TargetBinding::Mob(binding) => EndedHolderFires::named_by_mob_target(binding),
+                TargetBinding::Identity(binding) => Some(self.fires.named_by_identity(binding)),
+                TargetBinding::Session(_) | TargetBinding::HostRunnable(_) => None,
+            };
+            if let Some((mob_id, member)) = named
+                && let Some(answer) = self
+                    .not_delivered(
+                        FireAttempt::Fire,
+                        occurrence,
+                        delivery_identity,
+                        &mob_id,
+                        &member,
+                    )
+                    .await
+            {
+                return answer.map(Some);
+            }
+            #[cfg(test)]
+            {
+                self.let_through_in_tests(&delivery_identity.correlation_id)
+                    .await;
+            }
+            let answer = self
+                .inner
+                .deliver_owned_occurrence_with_wake(occurrence, delivery_identity, wake)
+                .await;
+            #[cfg(test)]
+            {
+                self.answered_in_tests(&delivery_identity.correlation_id);
+            }
+            answer
+        })
+    }
+
+    fn identity_holding_boxed<'a>(
+        &'a self,
+        binding: &'a meerkat::IdentityTargetBinding,
+    ) -> BoxedSend<'a, meerkat::surface::MobIdentityHolding> {
+        Box::pin(async move { self.inner.identity_holding(binding).await })
+    }
+
+    fn member_named_boxed<'a>(
+        &'a self,
+        mob_id: &'a str,
+        name: &'a str,
+    ) -> BoxedSend<'a, meerkat::surface::MobMemberNamed> {
+        Box::pin(async move {
+            let answered = self.inner.member_named(mob_id, name).await;
+            self.fires
+                .a_holder_of_work(mob_id, name, false, answered)
+                .await
+        })
+    }
+
+    fn member_keyed_boxed<'a>(
+        &'a self,
+        mob_id: &'a str,
+        member_id: &'a str,
+    ) -> BoxedSend<'a, meerkat::surface::MobMemberNamed> {
+        Box::pin(async move {
+            let answered = self.inner.member_keyed(mob_id, member_id).await;
+            self.fires
+                .a_holder_of_work(mob_id, member_id, true, answered)
+                .await
+        })
+    }
+
+    fn deliver_identity_wake_boxed<'a>(
+        &'a self,
+        schedule_id: &'a meerkat::ScheduleId,
+        delivery_identity: &'a meerkat::ScheduleDeliveryIdentity,
+        binding: &'a meerkat::IdentityTargetBinding,
+    ) -> BoxedSend<
+        'a,
+        Result<Option<meerkat::surface::IdentityWakeDelivery>, meerkat::ScheduleDomainError>,
+    > {
+        Box::pin(async move {
+            let (mob_id, member) = self.fires.named_by_identity(binding);
+            match self
+                .fires
+                .read(
+                    FireAttempt::ExpiryWake,
+                    &self.schedules,
+                    schedule_id,
+                    None,
+                    &mob_id,
+                    &member,
+                )
+                .await
+            {
+                FireRead::Deliver => {
+                    #[cfg(test)]
+                    {
+                        self.let_through_in_tests(&delivery_identity.correlation_id)
+                            .await;
+                    }
+                    let answer = self
+                        .inner
+                        .deliver_identity_wake(schedule_id, delivery_identity, binding)
+                        .await;
+                    #[cfg(test)]
+                    {
+                        self.answered_in_tests(&delivery_identity.correlation_id);
+                    }
+                    answer
+                }
+                FireRead::Kept(detail) => {
+                    Err(meerkat::ScheduleDomainError::DeliveryRepairDeferred { detail })
+                }
+                FireRead::Ended(detail) => {
+                    Ok(Some(meerkat::surface::IdentityWakeDelivery::ended(detail)))
+                }
+                FireRead::Refused(detail) => Ok(Some(
+                    meerkat::surface::IdentityWakeDelivery::refused(detail),
+                )),
+            }
+        })
+    }
+
+    fn deliver_existing_mob_target_boxed<'a>(
+        &'a self,
+        occurrence: &'a meerkat::Occurrence,
+        identity: &'a meerkat::ScheduleDeliveryIdentity,
+        binding: &'a MobTargetBinding,
+        existing: meerkat::ExistingDelivery,
+    ) -> BoxedSend<'a, Result<meerkat::ExistingDeliveryAnswer, meerkat::ScheduleDomainError>> {
+        Box::pin(async move {
+            if let Some(attempt) = FireAttempt::of_redelivery(existing)
+                && let Some((mob_id, member)) = EndedHolderFires::named_by_mob_target(binding)
+                && let Some(answer) = self
+                    .not_delivered(attempt, occurrence, identity, &mob_id, &member)
+                    .await
+            {
+                return answer.map(meerkat::ExistingDeliveryAnswer::Dispatch);
+            }
+            self.inner
+                .deliver_existing_mob_target(occurrence, identity, binding, existing)
+                .await
+        })
+    }
+
+    fn deliver_existing_identity_target_boxed<'a>(
+        &'a self,
+        occurrence: &'a meerkat::Occurrence,
+        delivery_identity: &'a meerkat::ScheduleDeliveryIdentity,
+        binding: &'a meerkat::IdentityTargetBinding,
+        existing: meerkat::ExistingDelivery,
+    ) -> BoxedSend<'a, Result<Option<meerkat::ExistingDeliveryAnswer>, meerkat::ScheduleDomainError>>
+    {
+        Box::pin(async move {
+            if let Some(attempt) = FireAttempt::of_redelivery(existing) {
+                let (mob_id, member) = self.fires.named_by_identity(binding);
+                if let Some(answer) = self
+                    .not_delivered(attempt, occurrence, delivery_identity, &mob_id, &member)
+                    .await
+                {
+                    return answer
+                        .map(|dispatch| Some(meerkat::ExistingDeliveryAnswer::Dispatch(dispatch)));
+                }
+            }
+            self.inner
+                .deliver_existing_identity_target(occurrence, delivery_identity, binding, existing)
+                .await
+        })
     }
 }
 
@@ -6444,68 +6687,67 @@ impl LaneDelivery {
     }
 }
 
-#[async_trait]
 impl SurfaceScheduleMobHost for InternalDeliveryScheduleMobHost {
-    async fn probe_mob_target(
-        &self,
-        binding: &MobTargetBinding,
-    ) -> Result<meerkat::TargetProbeOutcome, meerkat::ScheduleDomainError> {
-        self.inner.probe_mob_target(binding).await
+    fn probe_mob_target<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        binding: &'life1 MobTargetBinding,
+    ) -> BoxedSend<'async_trait, Result<meerkat::TargetProbeOutcome, meerkat::ScheduleDomainError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.probe_mob_target_boxed(binding)
     }
 
-    async fn deliver_mob_target(
-        &self,
-        occurrence: &meerkat::Occurrence,
-        identity: &meerkat::ScheduleDeliveryIdentity,
-        binding: &MobTargetBinding,
-    ) -> Result<meerkat::DeliveryDispatch, meerkat::ScheduleDomainError> {
-        if let Some(fire) = lane_fire_of_mob_target(binding)
-            && let Some(dispatch) = self
-                .deliver_internal_member_prompt(
-                    occurrence,
-                    identity,
-                    &fire.mob_id,
-                    &fire.member_id,
-                    fire.content,
-                )
-                .await
-        {
-            return dispatch;
-        }
-        self.inner
-            .deliver_mob_target(occurrence, identity, binding)
-            .await
+    fn deliver_mob_target<'life0, 'life1, 'life2, 'life3, 'async_trait>(
+        &'life0 self,
+        occurrence: &'life1 meerkat::Occurrence,
+        identity: &'life2 meerkat::ScheduleDeliveryIdentity,
+        binding: &'life3 MobTargetBinding,
+    ) -> BoxedSend<'async_trait, Result<meerkat::DeliveryDispatch, meerkat::ScheduleDomainError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        'life3: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.deliver_mob_target_boxed(occurrence, identity, binding)
     }
 
-    async fn probe_identity_target(
-        &self,
-        binding: &meerkat::IdentityTargetBinding,
-    ) -> Result<Option<meerkat::TargetProbeOutcome>, meerkat::ScheduleDomainError> {
-        self.inner.probe_identity_target(binding).await
+    fn probe_identity_target<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        binding: &'life1 meerkat::IdentityTargetBinding,
+    ) -> BoxedSend<
+        'async_trait,
+        Result<Option<meerkat::TargetProbeOutcome>, meerkat::ScheduleDomainError>,
+    >
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.probe_identity_target_boxed(binding)
     }
 
-    async fn deliver_identity_target(
-        &self,
-        occurrence: &meerkat::Occurrence,
-        delivery_identity: &meerkat::ScheduleDeliveryIdentity,
-        binding: &meerkat::IdentityTargetBinding,
-    ) -> Result<Option<meerkat::DeliveryDispatch>, meerkat::ScheduleDomainError> {
-        if let Some(fire) = lane_fire_of_identity_target(binding)
-            && let Some(dispatch) = self
-                .deliver_internal_member_prompt(
-                    occurrence,
-                    delivery_identity,
-                    &fire.mob_id,
-                    &fire.member_id,
-                    fire.content,
-                )
-                .await
-        {
-            return dispatch.map(Some);
-        }
-        self.inner
-            .deliver_identity_target(occurrence, delivery_identity, binding)
-            .await
+    fn deliver_identity_target<'life0, 'life1, 'life2, 'life3, 'async_trait>(
+        &'life0 self,
+        occurrence: &'life1 meerkat::Occurrence,
+        delivery_identity: &'life2 meerkat::ScheduleDeliveryIdentity,
+        binding: &'life3 meerkat::IdentityTargetBinding,
+    ) -> BoxedSend<
+        'async_trait,
+        Result<Option<meerkat::DeliveryDispatch>, meerkat::ScheduleDomainError>,
+    >
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        'life3: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.deliver_identity_target_boxed(occurrence, delivery_identity, binding)
     }
 
     /// A wake outside a fired occurrence for a member of this mob takes the
@@ -6513,76 +6755,63 @@ impl SurfaceScheduleMobHost for InternalDeliveryScheduleMobHost {
     /// to the wrapped host. Where the lane has its fires read
     /// ([`LaneFires`]), the wake is read by its schedule against the member
     /// the lane holds in hand, as a fire is ([`FireAttempt::ExpiryWake`]).
-    async fn deliver_identity_wake(
-        &self,
-        schedule_id: &meerkat::ScheduleId,
-        delivery_identity: &meerkat::ScheduleDeliveryIdentity,
-        binding: &meerkat::IdentityTargetBinding,
-    ) -> Result<Option<meerkat::surface::IdentityWakeDelivery>, meerkat::ScheduleDomainError> {
-        if let Some(fire) = lane_fire_of_identity_target(binding)
-            && let Some(delivered) = self
-                .deliver_on_internal_lane(
-                    &FireOfALane::expiry_wake(schedule_id),
-                    delivery_identity,
-                    &fire.mob_id,
-                    &fire.member_id,
-                    fire.content,
-                    None,
-                )
-                .await
-        {
-            return delivered
-                .and_then(LaneDelivery::into_identity_wake)
-                .map(Some);
-        }
-        self.inner
-            .deliver_identity_wake(schedule_id, delivery_identity, binding)
-            .await
+    fn deliver_identity_wake<'life0, 'life1, 'life2, 'life3, 'async_trait>(
+        &'life0 self,
+        schedule_id: &'life1 meerkat::ScheduleId,
+        delivery_identity: &'life2 meerkat::ScheduleDeliveryIdentity,
+        binding: &'life3 meerkat::IdentityTargetBinding,
+    ) -> BoxedSend<
+        'async_trait,
+        Result<Option<meerkat::surface::IdentityWakeDelivery>, meerkat::ScheduleDomainError>,
+    >
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        'life3: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.deliver_identity_wake_boxed(schedule_id, delivery_identity, binding)
     }
 
     /// The same deliveries as [`Self::deliver_mob_target`] and
     /// [`Self::deliver_identity_target`], with the fire's wake: a fire this
     /// mob's internal lane takes carries the wake's context, and every other
     /// fire goes to the wrapped host with its wake.
-    async fn deliver_owned_occurrence_with_wake(
-        &self,
-        occurrence: &meerkat::Occurrence,
-        delivery_identity: &meerkat::ScheduleDeliveryIdentity,
-        wake: &meerkat::surface::ScheduledWake<'_>,
-    ) -> Result<Option<meerkat::DeliveryDispatch>, meerkat::ScheduleDomainError> {
-        if let Some(fire) = lane_fire_of_target(&occurrence.target_snapshot)
-            && let Some(dispatch) = self
-                .deliver_internal_member_wake(
-                    occurrence,
-                    delivery_identity,
-                    &fire.mob_id,
-                    &fire.member_id,
-                    fire.content,
-                    Some(wake),
-                )
-                .await
-        {
-            return dispatch.map(Some);
-        }
-        self.inner
-            .deliver_owned_occurrence_with_wake(occurrence, delivery_identity, wake)
-            .await
+    fn deliver_owned_occurrence_with_wake<'life0, 'life1, 'life2, 'life3, 'life4, 'async_trait>(
+        &'life0 self,
+        occurrence: &'life1 meerkat::Occurrence,
+        delivery_identity: &'life2 meerkat::ScheduleDeliveryIdentity,
+        wake: &'life3 meerkat::surface::ScheduledWake<'life4>,
+    ) -> BoxedSend<
+        'async_trait,
+        Result<Option<meerkat::DeliveryDispatch>, meerkat::ScheduleDomainError>,
+    >
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        'life3: 'async_trait,
+        'life4: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.deliver_owned_occurrence_with_wake_boxed(occurrence, delivery_identity, wake)
     }
 
     /// The mob this lane serves is held by its host: the lane holds the
     /// mob's handle. Any other mob, and an identity that names no member of
     /// a mob, is the wrapped host's to answer. Nothing is read or loaded for
     /// the answer, and it is written to no log.
-    async fn identity_holding(
-        &self,
-        binding: &meerkat::IdentityTargetBinding,
-    ) -> meerkat::surface::MobIdentityHolding {
-        if let Some(named) = parse_mob_member_schedule_identity(binding.identity())
-            && self.lane_of(&named.mob_id).is_some()
-        {
-            return meerkat::surface::MobIdentityHolding::HeldHere;
-        }
-        self.inner.identity_holding(binding).await
+    fn identity_holding<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        binding: &'life1 meerkat::IdentityTargetBinding,
+    ) -> BoxedSend<'async_trait, meerkat::surface::MobIdentityHolding>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.identity_holding_boxed(binding)
     }
 
     /// Which member of the mob this lane serves a name names, by that mob's
@@ -6592,11 +6821,18 @@ impl SurfaceScheduleMobHost for InternalDeliveryScheduleMobHost {
     /// through this lane exactly as a wake for a member named by its id is.
     /// A name is resolved among the members that can hold work themselves
     /// ([`member_named_among_holders_of_work`]). It is written to no log.
-    async fn member_named(&self, mob_id: &str, name: &str) -> meerkat::surface::MobMemberNamed {
-        match self.lane_of(mob_id) {
-            Some(lane) => member_named_among_holders_of_work(&lane.handle, name).await,
-            None => self.inner.member_named(mob_id, name).await,
-        }
+    fn member_named<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        mob_id: &'life1 str,
+        name: &'life2 str,
+    ) -> BoxedSend<'async_trait, meerkat::surface::MobMemberNamed>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.member_named_boxed(mob_id, name)
     }
 
     /// Which member of the mob this lane serves the id of a holder's member
@@ -6606,31 +6842,34 @@ impl SurfaceScheduleMobHost for InternalDeliveryScheduleMobHost {
     /// the wrapped host's to answer. A wake the answer lets through is
     /// delivered by the key through this lane, as before. It is written to
     /// no log.
-    async fn member_keyed(
-        &self,
-        mob_id: &str,
-        member_id: &str,
-    ) -> meerkat::surface::MobMemberNamed {
-        match self.lane_of(mob_id) {
-            Some(lane) => member_keyed_among_holders_of_work(&lane.handle, member_id).await,
-            None => self.inner.member_keyed(mob_id, member_id).await,
-        }
+    fn member_keyed<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        mob_id: &'life1 str,
+        member_id: &'life2 str,
+    ) -> BoxedSend<'async_trait, meerkat::surface::MobMemberNamed>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.member_keyed_boxed(mob_id, member_id)
     }
 
     /// Which session an identity is in. A member of the mob this lane serves
     /// keeps the provided answer (none here: the session host resolves it);
     /// an identity of any other mob, and one that names no member of a mob,
     /// is the wrapped host's to resolve.
-    async fn resolve_identity_target(
-        &self,
-        binding: &meerkat::IdentityTargetBinding,
-    ) -> Result<Option<meerkat::SessionId>, meerkat::ScheduleDomainError> {
-        if let Some(named) = parse_mob_member_schedule_identity(binding.identity())
-            && self.lane_of(&named.mob_id).is_some()
-        {
-            return Ok(None);
-        }
-        self.inner.resolve_identity_target(binding).await
+    fn resolve_identity_target<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        binding: &'life1 meerkat::IdentityTargetBinding,
+    ) -> BoxedSend<'async_trait, Result<Option<meerkat::SessionId>, meerkat::ScheduleDomainError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.resolve_identity_target_boxed(binding)
     }
 
     /// The redelivery of a mob target whose earlier attempt recorded its
@@ -6641,27 +6880,24 @@ impl SurfaceScheduleMobHost for InternalDeliveryScheduleMobHost {
     /// Every other mob target is the wrapped host's, whose own record can
     /// prove a late admission: a target of any other mob, and a flow or a
     /// helper of this one, which that host delivers.
-    async fn deliver_existing_mob_target(
-        &self,
-        occurrence: &meerkat::Occurrence,
-        identity: &meerkat::ScheduleDeliveryIdentity,
-        binding: &MobTargetBinding,
+    fn deliver_existing_mob_target<'life0, 'life1, 'life2, 'life3, 'async_trait>(
+        &'life0 self,
+        occurrence: &'life1 meerkat::Occurrence,
+        identity: &'life2 meerkat::ScheduleDeliveryIdentity,
+        binding: &'life3 MobTargetBinding,
         existing: meerkat::ExistingDelivery,
-    ) -> Result<meerkat::ExistingDeliveryAnswer, meerkat::ScheduleDomainError> {
-        if let Some(fire) = lane_fire_of_mob_target(binding)
-            && self.lane_of(&fire.mob_id).is_some()
-        {
-            return match existing {
-                meerkat::ExistingDelivery::Admitted => self
-                    .deliver_mob_target(occurrence, identity, binding)
-                    .await
-                    .map(meerkat::ExistingDeliveryAnswer::Dispatch),
-                _ => Ok(meerkat::ExistingDeliveryAnswer::NotAdmittedPastDeadline),
-            };
-        }
-        self.inner
-            .deliver_existing_mob_target(occurrence, identity, binding, existing)
-            .await
+    ) -> BoxedSend<
+        'async_trait,
+        Result<meerkat::ExistingDeliveryAnswer, meerkat::ScheduleDomainError>,
+    >
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        'life3: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.deliver_existing_mob_target_boxed(occurrence, identity, binding, existing)
     }
 
     /// The same for an identity target. A plain prompt for a member of the
@@ -6673,29 +6909,270 @@ impl SurfaceScheduleMobHost for InternalDeliveryScheduleMobHost {
     /// prompt for this mob's member that brings a system prompt, skills or
     /// instructions of its own, and an action that is no prompt: the fires
     /// its delivery hands on.
-    async fn deliver_existing_identity_target(
-        &self,
-        occurrence: &meerkat::Occurrence,
-        identity: &meerkat::ScheduleDeliveryIdentity,
-        binding: &meerkat::IdentityTargetBinding,
+    fn deliver_existing_identity_target<'life0, 'life1, 'life2, 'life3, 'async_trait>(
+        &'life0 self,
+        occurrence: &'life1 meerkat::Occurrence,
+        identity: &'life2 meerkat::ScheduleDeliveryIdentity,
+        binding: &'life3 meerkat::IdentityTargetBinding,
         existing: meerkat::ExistingDelivery,
-    ) -> Result<Option<meerkat::ExistingDeliveryAnswer>, meerkat::ScheduleDomainError> {
-        if let Some(fire) = lane_fire_of_identity_target(binding)
-            && self.lane_of(&fire.mob_id).is_some()
-        {
-            return match existing {
-                meerkat::ExistingDelivery::Admitted => Ok(self
-                    .deliver_identity_target(occurrence, identity, binding)
-                    .await?
-                    .map(meerkat::ExistingDeliveryAnswer::Dispatch)),
-                _ => Ok(Some(
-                    meerkat::ExistingDeliveryAnswer::NotAdmittedPastDeadline,
-                )),
-            };
-        }
-        self.inner
-            .deliver_existing_identity_target(occurrence, identity, binding, existing)
-            .await
+    ) -> BoxedSend<
+        'async_trait,
+        Result<Option<meerkat::ExistingDeliveryAnswer>, meerkat::ScheduleDomainError>,
+    >
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        'life3: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.deliver_existing_identity_target_boxed(occurrence, identity, binding, existing)
+    }
+}
+
+/// The bodies of [`InternalDeliveryScheduleMobHost`]'s schedule host methods.
+///
+/// The impl above carries no `#[async_trait]`: each of its methods is the
+/// attribute's expansion written out, and hands its body on to the method
+/// of the same name here. A body is boxed in a method without lifetime
+/// bounds, so the proof that its future is `Send` is made once for the
+/// crate; under the bounds of the trait's method the compiler makes it
+/// again for every method. A method added to that impl as an `async fn`
+/// does not compile: write it in the same two parts.
+impl InternalDeliveryScheduleMobHost {
+    fn probe_mob_target_boxed<'a>(
+        &'a self,
+        binding: &'a MobTargetBinding,
+    ) -> BoxedSend<'a, Result<meerkat::TargetProbeOutcome, meerkat::ScheduleDomainError>> {
+        Box::pin(async move { self.inner.probe_mob_target(binding).await })
+    }
+
+    fn deliver_mob_target_boxed<'a>(
+        &'a self,
+        occurrence: &'a meerkat::Occurrence,
+        identity: &'a meerkat::ScheduleDeliveryIdentity,
+        binding: &'a MobTargetBinding,
+    ) -> BoxedSend<'a, Result<meerkat::DeliveryDispatch, meerkat::ScheduleDomainError>> {
+        Box::pin(async move {
+            if let Some(fire) = lane_fire_of_mob_target(binding)
+                && let Some(dispatch) = self
+                    .deliver_internal_member_prompt(
+                        occurrence,
+                        identity,
+                        &fire.mob_id,
+                        &fire.member_id,
+                        fire.content,
+                    )
+                    .await
+            {
+                return dispatch;
+            }
+            self.inner
+                .deliver_mob_target(occurrence, identity, binding)
+                .await
+        })
+    }
+
+    fn probe_identity_target_boxed<'a>(
+        &'a self,
+        binding: &'a meerkat::IdentityTargetBinding,
+    ) -> BoxedSend<'a, Result<Option<meerkat::TargetProbeOutcome>, meerkat::ScheduleDomainError>>
+    {
+        Box::pin(async move { self.inner.probe_identity_target(binding).await })
+    }
+
+    fn deliver_identity_target_boxed<'a>(
+        &'a self,
+        occurrence: &'a meerkat::Occurrence,
+        delivery_identity: &'a meerkat::ScheduleDeliveryIdentity,
+        binding: &'a meerkat::IdentityTargetBinding,
+    ) -> BoxedSend<'a, Result<Option<meerkat::DeliveryDispatch>, meerkat::ScheduleDomainError>>
+    {
+        Box::pin(async move {
+            if let Some(fire) = lane_fire_of_identity_target(binding)
+                && let Some(dispatch) = self
+                    .deliver_internal_member_prompt(
+                        occurrence,
+                        delivery_identity,
+                        &fire.mob_id,
+                        &fire.member_id,
+                        fire.content,
+                    )
+                    .await
+            {
+                return dispatch.map(Some);
+            }
+            self.inner
+                .deliver_identity_target(occurrence, delivery_identity, binding)
+                .await
+        })
+    }
+
+    fn deliver_identity_wake_boxed<'a>(
+        &'a self,
+        schedule_id: &'a meerkat::ScheduleId,
+        delivery_identity: &'a meerkat::ScheduleDeliveryIdentity,
+        binding: &'a meerkat::IdentityTargetBinding,
+    ) -> BoxedSend<
+        'a,
+        Result<Option<meerkat::surface::IdentityWakeDelivery>, meerkat::ScheduleDomainError>,
+    > {
+        Box::pin(async move {
+            if let Some(fire) = lane_fire_of_identity_target(binding)
+                && let Some(delivered) = self
+                    .deliver_on_internal_lane(
+                        &FireOfALane::expiry_wake(schedule_id),
+                        delivery_identity,
+                        &fire.mob_id,
+                        &fire.member_id,
+                        fire.content,
+                        None,
+                    )
+                    .await
+            {
+                return delivered
+                    .and_then(LaneDelivery::into_identity_wake)
+                    .map(Some);
+            }
+            self.inner
+                .deliver_identity_wake(schedule_id, delivery_identity, binding)
+                .await
+        })
+    }
+
+    fn deliver_owned_occurrence_with_wake_boxed<'a>(
+        &'a self,
+        occurrence: &'a meerkat::Occurrence,
+        delivery_identity: &'a meerkat::ScheduleDeliveryIdentity,
+        wake: &'a meerkat::surface::ScheduledWake<'a>,
+    ) -> BoxedSend<'a, Result<Option<meerkat::DeliveryDispatch>, meerkat::ScheduleDomainError>>
+    {
+        Box::pin(async move {
+            if let Some(fire) = lane_fire_of_target(&occurrence.target_snapshot)
+                && let Some(dispatch) = self
+                    .deliver_internal_member_wake(
+                        occurrence,
+                        delivery_identity,
+                        &fire.mob_id,
+                        &fire.member_id,
+                        fire.content,
+                        Some(wake),
+                    )
+                    .await
+            {
+                return dispatch.map(Some);
+            }
+            self.inner
+                .deliver_owned_occurrence_with_wake(occurrence, delivery_identity, wake)
+                .await
+        })
+    }
+
+    fn identity_holding_boxed<'a>(
+        &'a self,
+        binding: &'a meerkat::IdentityTargetBinding,
+    ) -> BoxedSend<'a, meerkat::surface::MobIdentityHolding> {
+        Box::pin(async move {
+            if let Some(named) = parse_mob_member_schedule_identity(binding.identity())
+                && self.lane_of(&named.mob_id).is_some()
+            {
+                return meerkat::surface::MobIdentityHolding::HeldHere;
+            }
+            self.inner.identity_holding(binding).await
+        })
+    }
+
+    fn member_named_boxed<'a>(
+        &'a self,
+        mob_id: &'a str,
+        name: &'a str,
+    ) -> BoxedSend<'a, meerkat::surface::MobMemberNamed> {
+        Box::pin(async move {
+            match self.lane_of(mob_id) {
+                Some(lane) => member_named_among_holders_of_work(&lane.handle, name).await,
+                None => self.inner.member_named(mob_id, name).await,
+            }
+        })
+    }
+
+    fn member_keyed_boxed<'a>(
+        &'a self,
+        mob_id: &'a str,
+        member_id: &'a str,
+    ) -> BoxedSend<'a, meerkat::surface::MobMemberNamed> {
+        Box::pin(async move {
+            match self.lane_of(mob_id) {
+                Some(lane) => member_keyed_among_holders_of_work(&lane.handle, member_id).await,
+                None => self.inner.member_keyed(mob_id, member_id).await,
+            }
+        })
+    }
+
+    fn resolve_identity_target_boxed<'a>(
+        &'a self,
+        binding: &'a meerkat::IdentityTargetBinding,
+    ) -> BoxedSend<'a, Result<Option<meerkat::SessionId>, meerkat::ScheduleDomainError>> {
+        Box::pin(async move {
+            if let Some(named) = parse_mob_member_schedule_identity(binding.identity())
+                && self.lane_of(&named.mob_id).is_some()
+            {
+                return Ok(None);
+            }
+            self.inner.resolve_identity_target(binding).await
+        })
+    }
+
+    fn deliver_existing_mob_target_boxed<'a>(
+        &'a self,
+        occurrence: &'a meerkat::Occurrence,
+        identity: &'a meerkat::ScheduleDeliveryIdentity,
+        binding: &'a MobTargetBinding,
+        existing: meerkat::ExistingDelivery,
+    ) -> BoxedSend<'a, Result<meerkat::ExistingDeliveryAnswer, meerkat::ScheduleDomainError>> {
+        Box::pin(async move {
+            if let Some(fire) = lane_fire_of_mob_target(binding)
+                && self.lane_of(&fire.mob_id).is_some()
+            {
+                return match existing {
+                    meerkat::ExistingDelivery::Admitted => self
+                        .deliver_mob_target(occurrence, identity, binding)
+                        .await
+                        .map(meerkat::ExistingDeliveryAnswer::Dispatch),
+                    _ => Ok(meerkat::ExistingDeliveryAnswer::NotAdmittedPastDeadline),
+                };
+            }
+            self.inner
+                .deliver_existing_mob_target(occurrence, identity, binding, existing)
+                .await
+        })
+    }
+
+    fn deliver_existing_identity_target_boxed<'a>(
+        &'a self,
+        occurrence: &'a meerkat::Occurrence,
+        identity: &'a meerkat::ScheduleDeliveryIdentity,
+        binding: &'a meerkat::IdentityTargetBinding,
+        existing: meerkat::ExistingDelivery,
+    ) -> BoxedSend<'a, Result<Option<meerkat::ExistingDeliveryAnswer>, meerkat::ScheduleDomainError>>
+    {
+        Box::pin(async move {
+            if let Some(fire) = lane_fire_of_identity_target(binding)
+                && self.lane_of(&fire.mob_id).is_some()
+            {
+                return match existing {
+                    meerkat::ExistingDelivery::Admitted => Ok(self
+                        .deliver_identity_target(occurrence, identity, binding)
+                        .await?
+                        .map(meerkat::ExistingDeliveryAnswer::Dispatch)),
+                    _ => Ok(Some(
+                        meerkat::ExistingDeliveryAnswer::NotAdmittedPastDeadline,
+                    )),
+                };
+            }
+            self.inner
+                .deliver_existing_identity_target(occurrence, identity, binding, existing)
+                .await
+        })
     }
 }
 
@@ -6864,85 +7341,89 @@ impl HostMobsInternalDelivery {
     }
 }
 
-#[async_trait]
 impl SurfaceScheduleMobHost for HostMobsInternalDelivery {
-    async fn probe_mob_target(
-        &self,
-        binding: &MobTargetBinding,
-    ) -> Result<meerkat::TargetProbeOutcome, meerkat::ScheduleDomainError> {
-        self.inner.probe_mob_target(binding).await
+    fn probe_mob_target<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        binding: &'life1 MobTargetBinding,
+    ) -> BoxedSend<'async_trait, Result<meerkat::TargetProbeOutcome, meerkat::ScheduleDomainError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.probe_mob_target_boxed(binding)
     }
 
-    async fn deliver_mob_target(
-        &self,
-        occurrence: &meerkat::Occurrence,
-        identity: &meerkat::ScheduleDeliveryIdentity,
-        binding: &MobTargetBinding,
-    ) -> Result<meerkat::DeliveryDispatch, meerkat::ScheduleDomainError> {
-        if let Some(fire) = lane_fire_of_mob_target(binding)
-            && let Some(host) = self.host_of(&fire.mob_id).await
-        {
-            return host.deliver_mob_target(occurrence, identity, binding).await;
-        }
-        self.inner
-            .deliver_mob_target(occurrence, identity, binding)
-            .await
+    fn deliver_mob_target<'life0, 'life1, 'life2, 'life3, 'async_trait>(
+        &'life0 self,
+        occurrence: &'life1 meerkat::Occurrence,
+        identity: &'life2 meerkat::ScheduleDeliveryIdentity,
+        binding: &'life3 MobTargetBinding,
+    ) -> BoxedSend<'async_trait, Result<meerkat::DeliveryDispatch, meerkat::ScheduleDomainError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        'life3: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.deliver_mob_target_boxed(occurrence, identity, binding)
     }
 
-    async fn probe_identity_target(
-        &self,
-        binding: &meerkat::IdentityTargetBinding,
-    ) -> Result<Option<meerkat::TargetProbeOutcome>, meerkat::ScheduleDomainError> {
-        self.inner.probe_identity_target(binding).await
+    fn probe_identity_target<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        binding: &'life1 meerkat::IdentityTargetBinding,
+    ) -> BoxedSend<
+        'async_trait,
+        Result<Option<meerkat::TargetProbeOutcome>, meerkat::ScheduleDomainError>,
+    >
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.probe_identity_target_boxed(binding)
     }
 
-    async fn deliver_identity_target(
-        &self,
-        occurrence: &meerkat::Occurrence,
-        delivery_identity: &meerkat::ScheduleDeliveryIdentity,
-        binding: &meerkat::IdentityTargetBinding,
-    ) -> Result<Option<meerkat::DeliveryDispatch>, meerkat::ScheduleDomainError> {
-        if let Some(fire) = lane_fire_of_identity_target(binding)
-            && let Some(host) = self.host_of(&fire.mob_id).await
-        {
-            return host
-                .deliver_identity_target(occurrence, delivery_identity, binding)
-                .await;
-        }
-        self.inner
-            .deliver_identity_target(occurrence, delivery_identity, binding)
-            .await
+    fn deliver_identity_target<'life0, 'life1, 'life2, 'life3, 'async_trait>(
+        &'life0 self,
+        occurrence: &'life1 meerkat::Occurrence,
+        delivery_identity: &'life2 meerkat::ScheduleDeliveryIdentity,
+        binding: &'life3 meerkat::IdentityTargetBinding,
+    ) -> BoxedSend<
+        'async_trait,
+        Result<Option<meerkat::DeliveryDispatch>, meerkat::ScheduleDomainError>,
+    >
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        'life3: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.deliver_identity_target_boxed(occurrence, delivery_identity, binding)
     }
 
     /// The same routing for a wake outside a fired occurrence: a wake for a
     /// member of another mob the host serves goes to that mob's lane, and
     /// every other wake to the wrapped host, each with the schedule's id.
-    async fn deliver_identity_wake(
-        &self,
-        schedule_id: &meerkat::ScheduleId,
-        delivery_identity: &meerkat::ScheduleDeliveryIdentity,
-        binding: &meerkat::IdentityTargetBinding,
-    ) -> Result<Option<meerkat::surface::IdentityWakeDelivery>, meerkat::ScheduleDomainError> {
-        use crate::unified_runtime::MobResolveError;
-        if let Some(fire) = lane_fire_of_identity_target(binding) {
-            match self.try_host_of(&fire.mob_id).await {
-                Ok(Some(host)) => {
-                    return host
-                        .deliver_identity_wake(schedule_id, delivery_identity, binding)
-                        .await;
-                }
-                Ok(None) | Err(MobResolveError::NotHosted { .. }) => {}
-                Err(MobResolveError::Unavailable { .. }) => {
-                    return Err(meerkat::ScheduleDomainError::DeliveryRepairDeferred {
-                        detail: "schedule expiry deferred: the target mob could not be served"
-                            .to_string(),
-                    });
-                }
-            }
-        }
-        self.inner
-            .deliver_identity_wake(schedule_id, delivery_identity, binding)
-            .await
+    fn deliver_identity_wake<'life0, 'life1, 'life2, 'life3, 'async_trait>(
+        &'life0 self,
+        schedule_id: &'life1 meerkat::ScheduleId,
+        delivery_identity: &'life2 meerkat::ScheduleDeliveryIdentity,
+        binding: &'life3 meerkat::IdentityTargetBinding,
+    ) -> BoxedSend<
+        'async_trait,
+        Result<Option<meerkat::surface::IdentityWakeDelivery>, meerkat::ScheduleDomainError>,
+    >
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        'life3: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.deliver_identity_wake_boxed(schedule_id, delivery_identity, binding)
     }
 
     /// The same routing as [`Self::deliver_mob_target`] and
@@ -6951,22 +7432,24 @@ impl SurfaceScheduleMobHost for HostMobsInternalDelivery {
     /// serves, goes to that mob's lane with its wake, and every other fire
     /// to the wrapped host. No mob is resolved, and so none is loaded, for
     /// a fire of a form no lane delivers.
-    async fn deliver_owned_occurrence_with_wake(
-        &self,
-        occurrence: &meerkat::Occurrence,
-        delivery_identity: &meerkat::ScheduleDeliveryIdentity,
-        wake: &meerkat::surface::ScheduledWake<'_>,
-    ) -> Result<Option<meerkat::DeliveryDispatch>, meerkat::ScheduleDomainError> {
-        if let Some(fire) = lane_fire_of_target(&occurrence.target_snapshot)
-            && let Some(host) = self.host_of(&fire.mob_id).await
-        {
-            return host
-                .deliver_owned_occurrence_with_wake(occurrence, delivery_identity, wake)
-                .await;
-        }
-        self.inner
-            .deliver_owned_occurrence_with_wake(occurrence, delivery_identity, wake)
-            .await
+    fn deliver_owned_occurrence_with_wake<'life0, 'life1, 'life2, 'life3, 'life4, 'async_trait>(
+        &'life0 self,
+        occurrence: &'life1 meerkat::Occurrence,
+        delivery_identity: &'life2 meerkat::ScheduleDeliveryIdentity,
+        wake: &'life3 meerkat::surface::ScheduledWake<'life4>,
+    ) -> BoxedSend<
+        'async_trait,
+        Result<Option<meerkat::DeliveryDispatch>, meerkat::ScheduleDomainError>,
+    >
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        'life3: 'async_trait,
+        'life4: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.deliver_owned_occurrence_with_wake_boxed(occurrence, delivery_identity, wake)
     }
 
     /// Whether the host holds the mob of the member `binding` names, from
@@ -6977,26 +7460,16 @@ impl SurfaceScheduleMobHost for HostMobsInternalDelivery {
     /// the set cannot be read, the answer is never "not held here": the
     /// wrapped host's "held here" stands, and whatever else it says is
     /// "cannot say". The answer is written to no log.
-    async fn identity_holding(
-        &self,
-        binding: &meerkat::IdentityTargetBinding,
-    ) -> meerkat::surface::MobIdentityHolding {
-        use meerkat::surface::MobIdentityHolding;
-        let Some(named) = parse_mob_member_schedule_identity(binding.identity()) else {
-            return self.inner.identity_holding(binding).await;
-        };
-        let served = self
-            .mobs
-            .serves_without_a_load(&meerkat_mob::MobId::from(named.mob_id.as_str()))
-            .await;
-        if served == Some(true) {
-            return MobIdentityHolding::HeldHere;
-        }
-        match (served, self.inner.identity_holding(binding).await) {
-            (Some(_), wrapped) => wrapped,
-            (None, MobIdentityHolding::HeldHere) => MobIdentityHolding::HeldHere,
-            (None, _) => MobIdentityHolding::CannotSay,
-        }
+    fn identity_holding<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        binding: &'life1 meerkat::IdentityTargetBinding,
+    ) -> BoxedSend<'async_trait, meerkat::surface::MobIdentityHolding>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.identity_holding_boxed(binding)
     }
 
     /// Which member of a mob a name names. For a mob the host serves beside
@@ -7007,15 +7480,18 @@ impl SurfaceScheduleMobHost for HostMobsInternalDelivery {
     /// the mob could not be served for the question, it is asked again: the
     /// host has the mob and cannot read it now. The answer is written to no
     /// log.
-    async fn member_named(&self, mob_id: &str, name: &str) -> meerkat::surface::MobMemberNamed {
-        use crate::unified_runtime::MobResolveError;
-        match self.try_host_of(mob_id).await {
-            Ok(Some(host)) => host.member_named(mob_id, name).await,
-            Ok(None) | Err(MobResolveError::NotHosted { .. }) => {
-                self.inner.member_named(mob_id, name).await
-            }
-            Err(MobResolveError::Unavailable { .. }) => meerkat::surface::MobMemberNamed::NotNow,
-        }
+    fn member_named<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        mob_id: &'life1 str,
+        name: &'life2 str,
+    ) -> BoxedSend<'async_trait, meerkat::surface::MobMemberNamed>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.member_named_boxed(mob_id, name)
     }
 
     /// Which member of a mob the id of a holder's member owner key names,
@@ -7025,35 +7501,34 @@ impl SurfaceScheduleMobHost for HostMobsInternalDelivery {
     /// not serve is the wrapped host's; and where the mob could not be
     /// served for the question, it is asked again. The answer is written
     /// to no log.
-    async fn member_keyed(
-        &self,
-        mob_id: &str,
-        member_id: &str,
-    ) -> meerkat::surface::MobMemberNamed {
-        use crate::unified_runtime::MobResolveError;
-        match self.try_host_of(mob_id).await {
-            Ok(Some(host)) => host.member_keyed(mob_id, member_id).await,
-            Ok(None) | Err(MobResolveError::NotHosted { .. }) => {
-                self.inner.member_keyed(mob_id, member_id).await
-            }
-            Err(MobResolveError::Unavailable { .. }) => meerkat::surface::MobMemberNamed::NotNow,
-        }
+    fn member_keyed<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        mob_id: &'life1 str,
+        member_id: &'life2 str,
+    ) -> BoxedSend<'async_trait, meerkat::surface::MobMemberNamed>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.member_keyed_boxed(mob_id, member_id)
     }
 
     /// Which session an identity is in. A member of a mob the host serves
     /// keeps the provided answer (none here: the session host resolves it);
     /// an identity of a mob the set says the host does not serve, and one
     /// that names no member of a mob, is the wrapped host's to resolve.
-    async fn resolve_identity_target(
-        &self,
-        binding: &meerkat::IdentityTargetBinding,
-    ) -> Result<Option<meerkat::SessionId>, meerkat::ScheduleDomainError> {
-        if let Some(named) = parse_mob_member_schedule_identity(binding.identity())
-            && !self.is_the_wrapped_hosts(&named.mob_id).await
-        {
-            return Ok(None);
-        }
-        self.inner.resolve_identity_target(binding).await
+    fn resolve_identity_target<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        binding: &'life1 meerkat::IdentityTargetBinding,
+    ) -> BoxedSend<'async_trait, Result<Option<meerkat::SessionId>, meerkat::ScheduleDomainError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.resolve_identity_target_boxed(binding)
     }
 
     /// The redelivery of a mob target whose earlier attempt recorded its
@@ -7072,35 +7547,24 @@ impl SurfaceScheduleMobHost for HostMobsInternalDelivery {
     /// host's, whose own record can prove a late admission: a target of a
     /// mob the set says the host does not serve, and a flow or a helper of
     /// any mob, which that host delivers.
-    async fn deliver_existing_mob_target(
-        &self,
-        occurrence: &meerkat::Occurrence,
-        identity: &meerkat::ScheduleDeliveryIdentity,
-        binding: &MobTargetBinding,
+    fn deliver_existing_mob_target<'life0, 'life1, 'life2, 'life3, 'async_trait>(
+        &'life0 self,
+        occurrence: &'life1 meerkat::Occurrence,
+        identity: &'life2 meerkat::ScheduleDeliveryIdentity,
+        binding: &'life3 MobTargetBinding,
         existing: meerkat::ExistingDelivery,
-    ) -> Result<meerkat::ExistingDeliveryAnswer, meerkat::ScheduleDomainError> {
-        let fire = lane_fire_of_mob_target(binding);
-        match (self.redelivery_owner(fire.as_ref()).await, existing) {
-            (RedeliveryOwner::WrappedHost, existing) => {
-                self.inner
-                    .deliver_existing_mob_target(occurrence, identity, binding, existing)
-                    .await
-            }
-            (
-                RedeliveryOwner::Lane | RedeliveryOwner::CannotSay,
-                meerkat::ExistingDelivery::Admitted,
-            ) => match self.lane_of_an_admitted_fire(fire.as_ref()).await {
-                Some(lane) => lane
-                    .deliver_mob_target(occurrence, identity, binding)
-                    .await
-                    .map(meerkat::ExistingDeliveryAnswer::Dispatch),
-                None => Err(redelivery_deferred()),
-            },
-            (RedeliveryOwner::Lane, _) => {
-                Ok(meerkat::ExistingDeliveryAnswer::NotAdmittedPastDeadline)
-            }
-            (RedeliveryOwner::CannotSay, _) => Err(redelivery_deferred()),
-        }
+    ) -> BoxedSend<
+        'async_trait,
+        Result<meerkat::ExistingDeliveryAnswer, meerkat::ScheduleDomainError>,
+    >
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        'life3: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.deliver_existing_mob_target_boxed(occurrence, identity, binding, existing)
     }
 
     /// The same for an identity target. A plain prompt for a member of a
@@ -7114,35 +7578,286 @@ impl SurfaceScheduleMobHost for HostMobsInternalDelivery {
     /// serve, a name alone, a prompt that brings a system prompt, skills or
     /// instructions of its own, and an action that is no prompt: the fires
     /// its delivery hands on.
-    async fn deliver_existing_identity_target(
-        &self,
-        occurrence: &meerkat::Occurrence,
-        identity: &meerkat::ScheduleDeliveryIdentity,
-        binding: &meerkat::IdentityTargetBinding,
+    fn deliver_existing_identity_target<'life0, 'life1, 'life2, 'life3, 'async_trait>(
+        &'life0 self,
+        occurrence: &'life1 meerkat::Occurrence,
+        identity: &'life2 meerkat::ScheduleDeliveryIdentity,
+        binding: &'life3 meerkat::IdentityTargetBinding,
         existing: meerkat::ExistingDelivery,
-    ) -> Result<Option<meerkat::ExistingDeliveryAnswer>, meerkat::ScheduleDomainError> {
-        let fire = lane_fire_of_identity_target(binding);
-        match (self.redelivery_owner(fire.as_ref()).await, existing) {
-            (RedeliveryOwner::WrappedHost, existing) => {
-                self.inner
-                    .deliver_existing_identity_target(occurrence, identity, binding, existing)
-                    .await
+    ) -> BoxedSend<
+        'async_trait,
+        Result<Option<meerkat::ExistingDeliveryAnswer>, meerkat::ScheduleDomainError>,
+    >
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        'life3: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.deliver_existing_identity_target_boxed(occurrence, identity, binding, existing)
+    }
+}
+
+/// The bodies of [`HostMobsInternalDelivery`]'s schedule host methods.
+///
+/// The impl above carries no `#[async_trait]`: each of its methods is the
+/// attribute's expansion written out, and hands its body on to the method
+/// of the same name here. A body is boxed in a method without lifetime
+/// bounds, so the proof that its future is `Send` is made once for the
+/// crate; under the bounds of the trait's method the compiler makes it
+/// again for every method. A method added to that impl as an `async fn`
+/// does not compile: write it in the same two parts.
+impl HostMobsInternalDelivery {
+    fn probe_mob_target_boxed<'a>(
+        &'a self,
+        binding: &'a MobTargetBinding,
+    ) -> BoxedSend<'a, Result<meerkat::TargetProbeOutcome, meerkat::ScheduleDomainError>> {
+        Box::pin(async move { self.inner.probe_mob_target(binding).await })
+    }
+
+    fn deliver_mob_target_boxed<'a>(
+        &'a self,
+        occurrence: &'a meerkat::Occurrence,
+        identity: &'a meerkat::ScheduleDeliveryIdentity,
+        binding: &'a MobTargetBinding,
+    ) -> BoxedSend<'a, Result<meerkat::DeliveryDispatch, meerkat::ScheduleDomainError>> {
+        Box::pin(async move {
+            if let Some(fire) = lane_fire_of_mob_target(binding)
+                && let Some(host) = self.host_of(&fire.mob_id).await
+            {
+                return host.deliver_mob_target(occurrence, identity, binding).await;
             }
-            (
-                RedeliveryOwner::Lane | RedeliveryOwner::CannotSay,
-                meerkat::ExistingDelivery::Admitted,
-            ) => match self.lane_of_an_admitted_fire(fire.as_ref()).await {
-                Some(lane) => Ok(lane
-                    .deliver_identity_target(occurrence, identity, binding)
-                    .await?
-                    .map(meerkat::ExistingDeliveryAnswer::Dispatch)),
-                None => Err(redelivery_deferred()),
-            },
-            (RedeliveryOwner::Lane, _) => Ok(Some(
-                meerkat::ExistingDeliveryAnswer::NotAdmittedPastDeadline,
-            )),
-            (RedeliveryOwner::CannotSay, _) => Err(redelivery_deferred()),
-        }
+            self.inner
+                .deliver_mob_target(occurrence, identity, binding)
+                .await
+        })
+    }
+
+    fn probe_identity_target_boxed<'a>(
+        &'a self,
+        binding: &'a meerkat::IdentityTargetBinding,
+    ) -> BoxedSend<'a, Result<Option<meerkat::TargetProbeOutcome>, meerkat::ScheduleDomainError>>
+    {
+        Box::pin(async move { self.inner.probe_identity_target(binding).await })
+    }
+
+    fn deliver_identity_target_boxed<'a>(
+        &'a self,
+        occurrence: &'a meerkat::Occurrence,
+        delivery_identity: &'a meerkat::ScheduleDeliveryIdentity,
+        binding: &'a meerkat::IdentityTargetBinding,
+    ) -> BoxedSend<'a, Result<Option<meerkat::DeliveryDispatch>, meerkat::ScheduleDomainError>>
+    {
+        Box::pin(async move {
+            if let Some(fire) = lane_fire_of_identity_target(binding)
+                && let Some(host) = self.host_of(&fire.mob_id).await
+            {
+                return host
+                    .deliver_identity_target(occurrence, delivery_identity, binding)
+                    .await;
+            }
+            self.inner
+                .deliver_identity_target(occurrence, delivery_identity, binding)
+                .await
+        })
+    }
+
+    fn deliver_identity_wake_boxed<'a>(
+        &'a self,
+        schedule_id: &'a meerkat::ScheduleId,
+        delivery_identity: &'a meerkat::ScheduleDeliveryIdentity,
+        binding: &'a meerkat::IdentityTargetBinding,
+    ) -> BoxedSend<
+        'a,
+        Result<Option<meerkat::surface::IdentityWakeDelivery>, meerkat::ScheduleDomainError>,
+    > {
+        Box::pin(async move {
+            use crate::unified_runtime::MobResolveError;
+            if let Some(fire) = lane_fire_of_identity_target(binding) {
+                match self.try_host_of(&fire.mob_id).await {
+                    Ok(Some(host)) => {
+                        return host
+                            .deliver_identity_wake(schedule_id, delivery_identity, binding)
+                            .await;
+                    }
+                    Ok(None) | Err(MobResolveError::NotHosted { .. }) => {}
+                    Err(MobResolveError::Unavailable { .. }) => {
+                        return Err(meerkat::ScheduleDomainError::DeliveryRepairDeferred {
+                            detail: "schedule expiry deferred: the target mob could not be served"
+                                .to_string(),
+                        });
+                    }
+                }
+            }
+            self.inner
+                .deliver_identity_wake(schedule_id, delivery_identity, binding)
+                .await
+        })
+    }
+
+    fn deliver_owned_occurrence_with_wake_boxed<'a>(
+        &'a self,
+        occurrence: &'a meerkat::Occurrence,
+        delivery_identity: &'a meerkat::ScheduleDeliveryIdentity,
+        wake: &'a meerkat::surface::ScheduledWake<'a>,
+    ) -> BoxedSend<'a, Result<Option<meerkat::DeliveryDispatch>, meerkat::ScheduleDomainError>>
+    {
+        Box::pin(async move {
+            if let Some(fire) = lane_fire_of_target(&occurrence.target_snapshot)
+                && let Some(host) = self.host_of(&fire.mob_id).await
+            {
+                return host
+                    .deliver_owned_occurrence_with_wake(occurrence, delivery_identity, wake)
+                    .await;
+            }
+            self.inner
+                .deliver_owned_occurrence_with_wake(occurrence, delivery_identity, wake)
+                .await
+        })
+    }
+
+    fn identity_holding_boxed<'a>(
+        &'a self,
+        binding: &'a meerkat::IdentityTargetBinding,
+    ) -> BoxedSend<'a, meerkat::surface::MobIdentityHolding> {
+        Box::pin(async move {
+            use meerkat::surface::MobIdentityHolding;
+            let Some(named) = parse_mob_member_schedule_identity(binding.identity()) else {
+                return self.inner.identity_holding(binding).await;
+            };
+            let served = self
+                .mobs
+                .serves_without_a_load(&meerkat_mob::MobId::from(named.mob_id.as_str()))
+                .await;
+            if served == Some(true) {
+                return MobIdentityHolding::HeldHere;
+            }
+            match (served, self.inner.identity_holding(binding).await) {
+                (Some(_), wrapped) => wrapped,
+                (None, MobIdentityHolding::HeldHere) => MobIdentityHolding::HeldHere,
+                (None, _) => MobIdentityHolding::CannotSay,
+            }
+        })
+    }
+
+    fn member_named_boxed<'a>(
+        &'a self,
+        mob_id: &'a str,
+        name: &'a str,
+    ) -> BoxedSend<'a, meerkat::surface::MobMemberNamed> {
+        Box::pin(async move {
+            use crate::unified_runtime::MobResolveError;
+            match self.try_host_of(mob_id).await {
+                Ok(Some(host)) => host.member_named(mob_id, name).await,
+                Ok(None) | Err(MobResolveError::NotHosted { .. }) => {
+                    self.inner.member_named(mob_id, name).await
+                }
+                Err(MobResolveError::Unavailable { .. }) => {
+                    meerkat::surface::MobMemberNamed::NotNow
+                }
+            }
+        })
+    }
+
+    fn member_keyed_boxed<'a>(
+        &'a self,
+        mob_id: &'a str,
+        member_id: &'a str,
+    ) -> BoxedSend<'a, meerkat::surface::MobMemberNamed> {
+        Box::pin(async move {
+            use crate::unified_runtime::MobResolveError;
+            match self.try_host_of(mob_id).await {
+                Ok(Some(host)) => host.member_keyed(mob_id, member_id).await,
+                Ok(None) | Err(MobResolveError::NotHosted { .. }) => {
+                    self.inner.member_keyed(mob_id, member_id).await
+                }
+                Err(MobResolveError::Unavailable { .. }) => {
+                    meerkat::surface::MobMemberNamed::NotNow
+                }
+            }
+        })
+    }
+
+    fn resolve_identity_target_boxed<'a>(
+        &'a self,
+        binding: &'a meerkat::IdentityTargetBinding,
+    ) -> BoxedSend<'a, Result<Option<meerkat::SessionId>, meerkat::ScheduleDomainError>> {
+        Box::pin(async move {
+            if let Some(named) = parse_mob_member_schedule_identity(binding.identity())
+                && !self.is_the_wrapped_hosts(&named.mob_id).await
+            {
+                return Ok(None);
+            }
+            self.inner.resolve_identity_target(binding).await
+        })
+    }
+
+    fn deliver_existing_mob_target_boxed<'a>(
+        &'a self,
+        occurrence: &'a meerkat::Occurrence,
+        identity: &'a meerkat::ScheduleDeliveryIdentity,
+        binding: &'a MobTargetBinding,
+        existing: meerkat::ExistingDelivery,
+    ) -> BoxedSend<'a, Result<meerkat::ExistingDeliveryAnswer, meerkat::ScheduleDomainError>> {
+        Box::pin(async move {
+            let fire = lane_fire_of_mob_target(binding);
+            match (self.redelivery_owner(fire.as_ref()).await, existing) {
+                (RedeliveryOwner::WrappedHost, existing) => {
+                    self.inner
+                        .deliver_existing_mob_target(occurrence, identity, binding, existing)
+                        .await
+                }
+                (
+                    RedeliveryOwner::Lane | RedeliveryOwner::CannotSay,
+                    meerkat::ExistingDelivery::Admitted,
+                ) => match self.lane_of_an_admitted_fire(fire.as_ref()).await {
+                    Some(lane) => lane
+                        .deliver_mob_target(occurrence, identity, binding)
+                        .await
+                        .map(meerkat::ExistingDeliveryAnswer::Dispatch),
+                    None => Err(redelivery_deferred()),
+                },
+                (RedeliveryOwner::Lane, _) => {
+                    Ok(meerkat::ExistingDeliveryAnswer::NotAdmittedPastDeadline)
+                }
+                (RedeliveryOwner::CannotSay, _) => Err(redelivery_deferred()),
+            }
+        })
+    }
+
+    fn deliver_existing_identity_target_boxed<'a>(
+        &'a self,
+        occurrence: &'a meerkat::Occurrence,
+        identity: &'a meerkat::ScheduleDeliveryIdentity,
+        binding: &'a meerkat::IdentityTargetBinding,
+        existing: meerkat::ExistingDelivery,
+    ) -> BoxedSend<'a, Result<Option<meerkat::ExistingDeliveryAnswer>, meerkat::ScheduleDomainError>>
+    {
+        Box::pin(async move {
+            let fire = lane_fire_of_identity_target(binding);
+            match (self.redelivery_owner(fire.as_ref()).await, existing) {
+                (RedeliveryOwner::WrappedHost, existing) => {
+                    self.inner
+                        .deliver_existing_identity_target(occurrence, identity, binding, existing)
+                        .await
+                }
+                (
+                    RedeliveryOwner::Lane | RedeliveryOwner::CannotSay,
+                    meerkat::ExistingDelivery::Admitted,
+                ) => match self.lane_of_an_admitted_fire(fire.as_ref()).await {
+                    Some(lane) => Ok(lane
+                        .deliver_identity_target(occurrence, identity, binding)
+                        .await?
+                        .map(meerkat::ExistingDeliveryAnswer::Dispatch)),
+                    None => Err(redelivery_deferred()),
+                },
+                (RedeliveryOwner::Lane, _) => Ok(Some(
+                    meerkat::ExistingDeliveryAnswer::NotAdmittedPastDeadline,
+                )),
+                (RedeliveryOwner::CannotSay, _) => Err(redelivery_deferred()),
+            }
+        })
     }
 }
 

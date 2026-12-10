@@ -329,7 +329,7 @@ space_reading() {
 # the status its checks give it.
 drop_own_package_targets() {
     if [[ -z "$own_target_root" ]]; then
-        echo "package build directories: kept (they are in the caller's CARGO_TARGET_DIR, which this check never removes from)"
+        echo "package build directories: kept (they are in the caller's CARGO_TARGET_DIR, where this check removes only a crate's archives of earlier runs)"
         return 0
     fi
     if [[ -z "$tmp_dir" || ! -d "$tmp_dir" || "$own_target_root" != "$tmp_dir/targets" ||
@@ -361,14 +361,14 @@ drop_own_package_targets() {
 # Only when all of this holds, as for the removal before the link smoke: the
 # caller named no CARGO_TARGET_DIR, the per-crate directories are exactly
 # "targets" under this run's `mktemp -d` directory, and the crate's directory
-# is a directory of its own name there, not a symbolic link. With a caller's
-# CARGO_TARGET_DIR nothing is removed: a persistent target keeps its build
-# output for the next run.
+# is a directory of its own name there, not a symbolic link (through a link
+# the second step below would reach the directory the link names). With a
+# caller's CARGO_TARGET_DIR this removal does not run: a persistent target
+# keeps its build output for the next run.
 #
-# It runs after a package build that passed; one that failed keeps what it
-# built. The removal decides nothing: when something is still there
-# afterwards it prints one line for the crate (no path), and the package
-# result stands.
+# It runs after a package build that passed. The removal decides nothing:
+# when something is still there afterwards it prints one line for the crate
+# (no path), and the package result stands.
 drop_own_package_build() {
     local crate="$1" target_dir="$2" left=""
     [[ -n "$OWN_TARGET_ROOT" && -n "$RUN_TMP_DIR" && -d "$RUN_TMP_DIR" &&
@@ -436,7 +436,7 @@ space_reading "packaging start"
 # Whose the build output is, said once before the first package build (the
 # per-crate removal itself says nothing unless something is left).
 if [[ -z "$own_target_root" ]]; then
-    echo "package build output: kept (it is in the caller's CARGO_TARGET_DIR, which this check never removes from)"
+    echo "package build output: kept (it is in the caller's CARGO_TARGET_DIR, where this check removes only a crate's archives of earlier runs)"
 elif [[ "$own_target_root" == "$tmp_dir/targets" && "$TARGET_ROOT" == "$own_target_root" ]]; then
     echo "package build output: each crate's is removed once its archive is written (this run's own, under its temporary directory)"
 else

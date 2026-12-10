@@ -358,8 +358,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   the try's step; the peer is then told once, with the typed outcome
   `ended_unfinished`, that the member may have processed its message in
   part and will not take it up again, and whether to send it again is the
-  sender's to judge. For a
-  Rust host that composes its own runtime: the
+  sender's to judge. For a Rust host that composes its own runtime: the
   runtime takes the bridge's floor registry with
   `IdentityRuntime::with_compaction_floors`, as the stock gateways hand it,
   and a session bridge of the host's own answers the new provided method

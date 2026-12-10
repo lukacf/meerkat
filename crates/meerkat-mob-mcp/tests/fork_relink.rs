@@ -5321,7 +5321,7 @@ const STORED_MEMBER_RESUME_STACK_HEADROOM_TARGET: usize = 1_544_192;
 /// member's turns run on the host's runtime, where they ran on Core's
 /// cleanup runtime before, so the fork child's text-only turn is polled on
 /// these workers, beneath the session task's own poll frame. In a debug build
-/// the restart re-link scenario needs 1,196,032 bytes for it (1,191,936
+/// the restart re-link scenario needs 1,204,224 bytes for it (1,200,128
 /// overflows, at the compaction check of the turn's effects). It needed
 /// 1,343,488 when this budget was set, and 1,519,616 before the run loop,
 /// the run's failure handling and the session task's commands that are not
@@ -5335,7 +5335,7 @@ const STORED_MEMBER_RESUME_STACK_HEADROOM_TARGET: usize = 1_544_192;
 /// inline. The budget was 1,179,648 then. Session creation, which runs no
 /// turn, needed 901,120.
 ///
-/// This budget leaves about 31.5% (376,832 bytes) over the 1,196,032 need and
+/// This budget leaves about 30.6% (368,640 bytes) over the 1,204,224 need and
 /// stays 25% (524,288 bytes) under a host's 2 MiB, so a regression that eats
 /// that headroom fails here before it nears a host's limit;
 /// [`RELINK_WORKER_STACK_HEADROOM_TARGET`] holds the headroom itself.
@@ -5344,18 +5344,29 @@ const WORKER_STACK_BUDGET: usize = 1_572_864;
 /// headroom under the [`WORKER_STACK_BUDGET`]
 /// ([`restart_relink_keeps_its_worker_stack_headroom`]).
 ///
-/// In a debug build the scenario needs 1,196,032 bytes (1,191,936 overflows,
-/// in the member's turn, at the compaction check of its turn effects) with
-/// the run loop, the run's failure handling and the session task's commands
-/// that are not a turn awaited through boxed forms. This target is that need
-/// plus 28,672 bytes, so the path keeps 348,160 bytes (22%) under the budget.
-/// The need is that of a build of this package alone with its test features,
-/// the build the figure below was measured in.
+/// The target was set on 2 December 2026 as the scenario's need of that day
+/// plus 28,672 bytes. In a debug build it needed 1,196,032 bytes then
+/// (1,191,936 overflowed, in the member's turn, at the compaction check of
+/// its turn effects), with the run loop, the run's failure handling and the
+/// session task's commands that are not a turn awaited through boxed forms
+/// and with the notices refresh of the agent's model boundary
+/// (`refresh_calling_llm_boundary_notices` of `meerkat-core`) built and boxed
+/// in its own frame. The target leaves 348,160 bytes (22%) to the budget.
+/// Every need here is that of a build of this package alone with its test
+/// features.
 ///
-/// At this change the scenario needs 1,196,032 bytes in a package-alone
-/// build, 28,672 under this target: the notices refresh of the agent's model
-/// boundary (`refresh_calling_llm_boundary_notices` of `meerkat-core`) is
-/// built and boxed in its own frame.
+/// Measured on 10 December 2026 the scenario needs 1,204,224 bytes
+/// (1,200,128 overflows, at the same place), 20,480 under this target. Main
+/// needed 1,212,416 before this change, 12,288 under it. Read under a
+/// debugger at the overflow, frame by frame, the path had grown by 17,328
+/// bytes since the target was set: 9,984 in the frame of a run
+/// (`Agent::run_inner`), which had come to await the run-start guidance of a
+/// fresh run inline; 3,616 in the generated machine authority's apply, which
+/// is now two frames; and 3,728 in the other frames of a turn.
+/// With this change the run-start guidance (`resolve_due_guidance` and
+/// `record_run_start_guidance` of `meerkat-core`) is built and boxed in frames
+/// of its own, which gives the run's frame 9,424 bytes back and takes nothing
+/// else off the path.
 ///
 /// A change that takes the need past this target has spent headroom the
 /// budget row cannot see. Take the growth off the path where it arose (box

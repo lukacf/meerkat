@@ -20,6 +20,7 @@
 //! transcript that no longer holds it, is observed here too: the guidance
 //! returns to deferred and the next fresh run start decides it again.
 
+use super::state::BoxedAgentFuture;
 use super::{Agent, AgentLlmClient, AgentSessionStore, AgentToolDispatcher};
 use crate::event::AgentEvent;
 use crate::skills::SkillKey;
@@ -104,7 +105,20 @@ where
     /// authority once that input is in the transcript. `input_blocks` are
     /// the skill-context blocks the run's own caller referenced: a guidance
     /// among them is in the input already and gets no second block.
-    pub(super) async fn resolve_due_guidance(
+    ///
+    /// Built and boxed in its own frame, like
+    /// [`Self::execute_turn_effects`]: the frame of the run that awaits it
+    /// stays under the whole run loop, and reserves a pointer for it.
+    #[inline(never)]
+    pub(super) fn resolve_due_guidance<'a>(
+        &'a mut self,
+        input_blocks: &'a [ContentBlock],
+    ) -> BoxedAgentFuture<'a, (Vec<ContentBlock>, Vec<RunStartGuidance>)> {
+        Box::pin(self.resolve_due_guidance_unboxed(input_blocks))
+    }
+
+    /// [`Self::resolve_due_guidance`], awaited through its boxed form.
+    async fn resolve_due_guidance_unboxed(
         &mut self,
         input_blocks: &[ContentBlock],
     ) -> (Vec<ContentBlock>, Vec<RunStartGuidance>) {
@@ -203,7 +217,21 @@ where
     /// one whose text did not resolve. The blocks this seam added are
     /// observed as the typed skill activation they are
     /// ([`AgentEvent::SkillsResolved`]).
-    pub(super) async fn record_run_start_guidance(
+    ///
+    /// Built and boxed in its own frame, as
+    /// [`Self::resolve_due_guidance`] is: the event it publishes is moved
+    /// in a frame of this future's, not in the run's.
+    #[inline(never)]
+    pub(super) fn record_run_start_guidance<'a>(
+        &'a mut self,
+        guidance: Vec<RunStartGuidance>,
+        event_tx: Option<&'a mpsc::Sender<AgentEvent>>,
+    ) -> BoxedAgentFuture<'a, ()> {
+        Box::pin(self.record_run_start_guidance_unboxed(guidance, event_tx))
+    }
+
+    /// [`Self::record_run_start_guidance`], awaited through its boxed form.
+    async fn record_run_start_guidance_unboxed(
         &mut self,
         guidance: Vec<RunStartGuidance>,
         event_tx: Option<&mpsc::Sender<AgentEvent>>,

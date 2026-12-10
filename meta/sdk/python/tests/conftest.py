@@ -65,6 +65,9 @@ _GATEWAY_CASES = {
         "test_python_agent_memory_imports_legacy_markdown_and_forgets",
         "test_python_agent_memory_defaults_to_sqlite_store",
     ),
+    "test_connector_key_pair_real_gateway.py": (
+        "test_the_gateway_admits_the_helpers_pair_and_refuses_each_half",
+    ),
     "test_decision_presentations_real_gateway.py": (
         "test_a_presentation_given_as_a_mapping_is_recorded_by_the_gateway",
         "test_a_typed_presentation_built_from_the_rendering_is_recorded_by_the_gateway",

@@ -14,10 +14,6 @@
       "class": "no_gateway_row",
       "reason": "Plays the gateway child itself over two pipes; it only removes the variable from its child's environment."
     },
-    "test_connector_key_pair_real_gateway.py": {
-      "class": "not_named_yet",
-      "reason": "Needs only a built gateway."
-    },
     "test_customizer_tools_real_gateway.py": {
       "class": "not_named_yet",
       "reason": "Needs only a built gateway."

@@ -31186,12 +31186,16 @@ mob = true
             panic!("one host tool call: {:?}", delegation.calls);
         };
         // The call's params are its routing scope, the tool and its
-        // arguments, and what the call has left of the host tool call time
-        // limit, which every `callback/call_tool` names.
+        // arguments, what the call has left of the host tool call time
+        // limit, which every `callback/call_tool` names, and the call's
+        // dedupe key, which a call of a run's tool round carries.
         let mut routed = call.clone();
         let time_left_ms = routed
             .as_object_mut()
             .and_then(|params| params.remove("time_limit_ms"));
+        if let Some(params) = routed.as_object_mut() {
+            params.remove("dedupe_key");
+        }
         assert_eq!(
             routed,
             json!({
@@ -31209,6 +31213,35 @@ mob = true
                 .and_then(Value::as_u64)
                 .is_some_and(|left| left > 0 && left <= limit_ms),
             "the call names what it has left of the {limit_ms} ms limit: {call}"
+        );
+        // The helper's own run made the call in a tool round.
+        assert_carries_the_calls_dedupe_key(call);
+    }
+
+    /// The params of a `callback/call_tool` carry the dedupe key Core makes
+    /// for the call `HOST_TOOL_CALL_ID` of the host tool in a run's tool
+    /// round: the run, the round, the call's id, and the digest of the
+    /// tool's name and the call's arguments.
+    fn assert_carries_the_calls_dedupe_key(params: &Value) {
+        let key = &params["dedupe_key"];
+        assert!(
+            key["run_id"]
+                .as_str()
+                .is_some_and(|run_id| !run_id.is_empty()),
+            "the key names the run: {params}"
+        );
+        assert!(key["round"].is_u64(), "the key names the round: {params}");
+        assert_eq!(
+            key["call_id"],
+            json!(HOST_TOOL_CALL_ID),
+            "the key names the call: {params}"
+        );
+        let arguments = serde_json::value::RawValue::from_string(params["arguments"].to_string())
+            .expect("the call's arguments");
+        assert_eq!(
+            key["call_digest"],
+            json!(meerkat_core::tool_call_digest(HOST_TOOL, &arguments).expect("call digest")),
+            "the key carries Core's digest of the tool and its arguments: {params}"
         );
     }
 
@@ -31443,26 +31476,7 @@ mob = true
     async fn a_runs_host_tool_callback_carries_the_calls_dedupe_key() {
         let calls = host_tool_calls_of_a_persons_run(&callback_requester_person()).await;
         assert_eq!(calls.len(), 1, "one host tool call: {calls:?}");
-        let key = &calls[0]["dedupe_key"];
-        assert!(
-            key["run_id"]
-                .as_str()
-                .is_some_and(|run_id| !run_id.is_empty()),
-            "the key names the run: {calls:?}"
-        );
-        assert!(key["round"].is_u64(), "the key names the round: {calls:?}");
-        assert_eq!(
-            key["call_id"],
-            json!(HOST_TOOL_CALL_ID),
-            "the key names the call: {calls:?}"
-        );
-        let arguments = serde_json::value::RawValue::from_string(calls[0]["arguments"].to_string())
-            .expect("the call's arguments");
-        assert_eq!(
-            key["call_digest"],
-            json!(meerkat_core::tool_call_digest(HOST_TOOL, &arguments).expect("call digest")),
-            "the key carries Core's digest of the tool and its arguments: {calls:?}"
-        );
+        assert_carries_the_calls_dedupe_key(&calls[0]);
     }
 
     /// A call outside a run's tool round has no dedupe key, and its

@@ -16390,3 +16390,6 @@ impl Drop for LiveChannelCloseInFlightGuard {
         self.registry.ended.notify_waiters();
     }
 }
+
+#[cfg(all(test, feature = "sqlite-store"))]
+mod supervisor_rotation_durable_recovery_tests;

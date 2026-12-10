@@ -2643,7 +2643,10 @@ mod tests {
         /// transcript and the transcript ends on its assistant row.
         /// `run_turn` returns on the identity's completion cursor, which
         /// leads the durable transcript, so a count that is asserted right
-        /// after it names the turn it counts first.
+        /// after it names the turn it counts first. The turn is named by
+        /// `text` without its surrounding whitespace: the durable row of a
+        /// queued input keeps its text trimmed, so a text that ends with a
+        /// space is never found whole.
         async fn wait_for_durable_turn(&self, text: &str) {
             let service: Arc<dyn crate::memory::hygienist::TranscriptEditSessionService> =
                 Arc::clone(&self.concrete) as _;
@@ -2654,7 +2657,7 @@ mod tests {
                 .expect("identity status")
                 .session_id
                 .expect("identity session");
-            wait_for_durable_turn(&service, &session_id, text).await;
+            wait_for_durable_turn(&service, &session_id, text.trim()).await;
         }
 
         /// Wait (bounded) until the runtime holds no work for the identity's

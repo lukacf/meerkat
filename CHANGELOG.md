@@ -429,7 +429,8 @@ them.
   keys do not stand at column 4, a job that calls a reusable workflow of
   another repository, and, in
   the jobs that pack or publish, bash's `BASH_FUNC_` functions, `SHELLOPTS`
-  and `BASHOPTS` and the loader's `LD_*` and `DYLD_*` variables. The
+  and `BASHOPTS` and the loader's `LD_*` and `DYLD_*` variables. A quoted
+  `runs-on` label is what stands between its quotes. The
   release guide lists what a pass of the check does not say.
 
 - An approval file store that holds no record is opened without a sync

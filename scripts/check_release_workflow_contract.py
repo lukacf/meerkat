@@ -5794,9 +5794,14 @@ def _publisher_job_faults(text: str, job: str) -> list[str]:
             f"{', '.join(f'`{key}`' for key in PUBLISHER_JOB_KEYS)}: a container, a service, a matrix or a job-level "
             "`env` changes what its read of the archives runs or runs in"
         )
-    # The label as YAML reads it: without a comment after it and without
-    # quotes around it.
-    runner = re.split(r"\s+#", fields.get("runs-on", ""), maxsplit=1)[0].strip().strip("'\"")
+    # The label as YAML reads a scalar on one line. A quoted one is what
+    # stands between its quotes (` #` there is part of it, and so are other
+    # quotes), and only a comment may follow the closing quote; a plain one
+    # ends before a comment. A value in another form (an unclosed quote, a
+    # list) stays as it stands, which is no label the check holds.
+    raw = fields.get("runs-on", "").strip()
+    quoted = re.fullmatch(r"""(["'])(.*?)\1(?:\s+#.*)?""", raw)
+    runner = quoted.group(2) if quoted else re.split(r"\s+#", raw, maxsplit=1)[0].strip()
     if runner != PUBLISHER_RUNNER:
         faults.append(
             f"job `{job}` runs on `{runner}`; a publisher's read of the archives runs on an Ubuntu image GitHub "
@@ -6053,7 +6058,8 @@ def check_archive_shape(text: str) -> list[str]:
     what is there. A publisher's job keys are the ones it names
     (PUBLISHER_JOB_KEYS: no container, service, matrix or job-level `env`),
     and its `runs-on` is the one label that is there, that of an Ubuntu
-    image GitHub hosts (PUBLISHER_RUNNER), read as YAML reads it. A
+    image GitHub hosts (PUBLISHER_RUNNER), read as YAML reads it: a quoted
+    label is what stands between its quotes. A
     publisher's step that uses an action has the keys it names
     (PUBLISHER_ACTION_STEP_KEYS): an `env` there is in the action's own
     process, on the checkout the read's script comes from as on the upload.

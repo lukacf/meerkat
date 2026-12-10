@@ -1744,7 +1744,9 @@ mod tests {
     /// a target of another one. A knob that is no default of either
     /// candidate stays a requirement on the rebuilt request. On the failed
     /// request, a knob the target's own default already carries is kept by
-    /// the target, and the same knob with another value is not.
+    /// the target, and the same knob with another value is not. Where the
+    /// target's own params override that default, the two answers change
+    /// places: the target sends the other value.
     #[test]
     fn the_request_rebuilt_for_the_target_is_admitted_with_the_targets_own_defaults() {
         use meerkat_core::lifecycle::run_primitive::{
@@ -1888,6 +1890,44 @@ mod tests {
             answer(&client, &failure, &cache_enabled(false)),
             Err(vec![ModelFallbackSkipReason::RequestUnsupported]),
             "the same knob with another value than the target's default skips the target"
+        );
+
+        // A target whose own params override that default sends the other
+        // value. The default is then no value the target's request carries:
+        // a knob of the failed request that equals it is a requirement the
+        // target does not keep, and the value the target sends is one it
+        // keeps, also on the request rebuilt for it.
+        let mut overriding = with_defaults(plain(Provider::OpenAI, "target"));
+        overriding.request_policy.provider_params = Some(cache_enabled(false));
+        let sent = effective(&overriding.request_policy);
+        assert!(
+            matches!(
+                &sent.provider_tag,
+                Some(ProviderTag::OpenAi(tag)) if tag.prompt_cache_enabled == Some(false)
+            ),
+            "the overriding target's request carries its own value, not its default"
+        );
+        let client = ModelFallbackClient::new(
+            vec![plain(Provider::OpenAI, "primary"), overriding],
+            Default::default(),
+            Vec::new(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            answer(&client, &failure, &cache_enabled(true)),
+            Err(vec![ModelFallbackSkipReason::RequestUnsupported]),
+            "a knob that equals a default the target's own params override skips the target"
+        );
+        assert_eq!(
+            answer(&client, &failure, &cache_enabled(false)),
+            the_switch,
+            "a knob with the value the overriding target sends is kept"
+        );
+        assert_eq!(
+            answer(&client, &failure, &sent),
+            the_switch,
+            "the request rebuilt for the overriding target is admitted as the same switch"
         );
     }
 

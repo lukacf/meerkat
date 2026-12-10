@@ -3468,7 +3468,7 @@ struct WatcherTestHooks {
     kickoff_hold: Option<WatcherTestHold>,
     kickoff_refused: Option<tokio::sync::oneshot::Sender<()>>,
     publication_waits: Option<tokio::sync::oneshot::Sender<()>>,
-    unfinished_teardown: Option<tokio::sync::oneshot::Sender<UnfinishedLoopTeardown>>,
+    unfinished_teardown: Option<tokio::sync::mpsc::UnboundedSender<UnfinishedLoopTeardown>>,
 }
 
 #[cfg(test)]
@@ -4104,13 +4104,13 @@ impl RuntimeLoopTeardownSlot {
         self.arm_watcher_test_witness(|hooks, witness| hooks.publication_waits = Some(witness))
     }
 
-    /// Report what this slot's watcher says about a teardown that did not
-    /// finish within its wait (test support).
+    /// Report everything this slot's watcher says about a teardown that did
+    /// not finish within its wait, in the order it says it (test support).
     #[cfg(test)]
     pub(crate) fn test_witness_watcher_unfinished_teardown(
         &self,
-    ) -> tokio::sync::oneshot::Receiver<UnfinishedLoopTeardown> {
-        let (witness_tx, witness_rx) = tokio::sync::oneshot::channel();
+    ) -> tokio::sync::mpsc::UnboundedReceiver<UnfinishedLoopTeardown> {
+        let (witness_tx, witness_rx) = tokio::sync::mpsc::unbounded_channel();
         self.watcher_test_hooks
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -4120,13 +4120,11 @@ impl RuntimeLoopTeardownSlot {
 
     #[cfg(test)]
     fn report_watcher_unfinished_teardown(&self, unfinished: UnfinishedLoopTeardown) {
-        let witness = self
+        let hooks = self
             .watcher_test_hooks
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .unfinished_teardown
-            .take();
-        if let Some(witness) = witness {
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(witness) = hooks.unfinished_teardown.as_ref() {
             let _ = witness.send(unfinished);
         }
     }

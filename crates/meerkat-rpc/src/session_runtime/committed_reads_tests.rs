@@ -1670,45 +1670,184 @@ async fn a_refused_sessions_summary_fails_alone_and_names_the_read_that_failed()
 }
 
 // ---------------------------------------------------------------------------
-// Known: the list does not say that a session runs
+// The list says that a session runs
 // ---------------------------------------------------------------------------
 
-/// Known, and pinned here so that its repair has a row to turn. `is_active`
-/// in a session's list entry, and in its summary, is read from the runtime
-/// state the session's catalog entry records, and that state does not say
-/// that the runtime is running while a turn is in progress. So the list
-/// answers `is_active: false` for a session held in a run, on both store
-/// profiles. `session/read` says that the session runs: it takes that from
-/// the session's live actor. When the list says it too, the first assertion
-/// turns.
-async fn the_session_list_does_not_say_that_a_session_in_a_run_is_active(head_canonical: bool) {
-    let held = HeldRun::start(head_canonical).await;
-    let entry = listed(&held.runtime, &held.session_id)
+/// What `session_summary(id)` answers for the session `id`, as the listing's
+/// entries are compared.
+async fn summary_of(runtime: &SessionRuntime, id: &SessionId) -> Option<serde_json::Value> {
+    runtime
+        .service
+        .session_summary(id)
         .await
-        .expect("the session in a run is listed");
+        .expect("the summary")
+        .map(|summary| serde_json::to_value(summary).expect("a summary is JSON"))
+}
+
+/// Whether the list entry, the summary and `session/read` say that the
+/// session `id` is active, in that order, with what `session/read` answers
+/// for the last assistant text beside them.
+async fn activity_of(runtime: &SessionRuntime, id: &SessionId) -> ([Option<bool>; 3], bool) {
+    let entry = listed(runtime, id).await.expect("the session is listed");
+    let summary = summary_of(runtime, id)
+        .await
+        .expect("the session has a summary");
+    let read = mid_run(runtime.read_session_rich(id))
+        .await
+        .expect("session/read")
+        .expect("the session");
+    (
+        [
+            entry["is_active"].as_bool(),
+            summary["is_active"].as_bool(),
+            Some(read.is_active),
+        ],
+        read.last_assistant_text.is_some(),
+    )
+}
+
+/// The state `session_state` and the entry of `list_sessions` answer for the
+/// session `id`, in that order.
+async fn states_of(runtime: &SessionRuntime, id: &SessionId) -> [SessionState; 2] {
+    let state = runtime
+        .session_state(id)
+        .await
+        .expect("the session's state")
+        .expect("the session")
+        .state;
+    let listed = runtime
+        .list_sessions(SessionQuery::default())
+        .await
+        .expect("the sessions")
+        .into_iter()
+        .find(|info| info.session_id == *id)
+        .expect("the session is among them")
+        .state;
+    [state, listed]
+}
+
+/// `session/read` of the session `id` beside the session's full read
+/// (`read(id)`) as the wire gives it, both as JSON, so that the two are
+/// compared whole. The capabilities `session/read` resolved are copied
+/// over: the full read carries none.
+async fn read_beside_the_full_read(
+    runtime: &SessionRuntime,
+    id: &SessionId,
+) -> (serde_json::Value, serde_json::Value) {
+    let read = mid_run(runtime.read_session_rich(id))
+        .await
+        .expect("session/read")
+        .expect("the session");
+    let mut full: meerkat_contracts::WireSessionInfo = mid_run(runtime.service.read(id))
+        .await
+        .expect("the session's full read")
+        .state
+        .into();
+    full.resolved_capabilities = read.resolved_capabilities.clone();
+    (
+        serde_json::to_value(&read).expect("session/read is JSON"),
+        serde_json::to_value(&full).expect("the full read is JSON"),
+    )
+}
+
+/// A session in a run is active wherever it is asked, on both store
+/// profiles: in its list entry, in its summary and in `session/read`. All
+/// three take it from the session's live actor, so they agree while the run
+/// is held, after it has ended, and when no actor is live: then none says
+/// that the session is active. `session/read` is the session's full read
+/// throughout: it answers the last assistant text in a run as at rest. The
+/// state the runtime answers for the session and for its entry in the list
+/// of sessions follows the flag: running in a run, idle otherwise.
+async fn the_session_list_says_that_a_session_in_a_run_is_active(head_canonical: bool) {
+    let held = HeldRun::start(head_canonical).await;
     assert_eq!(
-        entry["is_active"], false,
-        "known: the list entry of a session in a run says that it is not active: {entry:?}"
+        activity_of(&held.runtime, &held.session_id).await,
+        ([Some(true); 3], true),
+        "in a run: the list entry, the summary and session/read say that the session is \
+         active, and session/read answers the last assistant text"
     );
-    let read = mid_run(held.runtime.read_session_rich(&held.session_id))
+    assert_eq!(
+        states_of(&held.runtime, &held.session_id).await,
+        [SessionState::Running; 2],
+        "in a run: the session's state and its entry in the list of sessions"
+    );
+    let (read, full) = read_beside_the_full_read(&held.runtime, &held.session_id).await;
+    assert_eq!(
+        read, full,
+        "in a run: session/read answers the session's full read"
+    );
+
+    held.model.release();
+    let held = held.completes().await;
+    assert_eq!(
+        activity_of(&held.runtime, &held.session_id).await,
+        ([Some(false); 3], true),
+        "after the run: none says that the session is active"
+    );
+    assert_eq!(
+        states_of(&held.runtime, &held.session_id).await,
+        [SessionState::Idle; 2],
+        "after the run: the session's state and its entry in the list of sessions"
+    );
+
+    held.runtime
+        .service
+        .discard_live_session(&held.session_id)
+        .await
+        .expect("stop the session's live actor");
+    assert_eq!(
+        activity_of(&held.runtime, &held.session_id).await,
+        ([Some(false); 3], true),
+        "with no live actor: none says that the session is active"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_session_list_says_that_a_session_in_a_run_is_active_head_canonical() {
+    the_session_list_says_that_a_session_in_a_run_is_active(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_session_list_says_that_a_session_in_a_run_is_active_whole_blob() {
+    the_session_list_says_that_a_session_in_a_run_is_active(false).await;
+}
+
+/// The summary of a session whose run's save the host keeps answers at once
+/// and says that the session is active, and so does `session/read`. The
+/// flag is the live actor's: it costs no read of the store and waits for no
+/// save. The list is not asked here: over a host store a listing waits for
+/// the saves in flight.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_whose_runs_save_the_host_keeps_is_active_in_its_summary_and_its_read() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let surface = HostStoreSurface::open(root.path()).await;
+    let held = HeldRun::start_on(root, Arc::clone(&surface.runtime)).await;
+
+    surface.host.hold();
+    held.model.release();
+    assert!(
+        surface.host.keeps_another(0, &held.turn).await,
+        "the run's save reaches the host"
+    );
+    let summary = mid_run(surface.runtime.service.session_summary(&held.session_id))
+        .await
+        .expect("the summary")
+        .expect("the session has a summary");
+    let read = mid_run(surface.runtime.read_session_rich(&held.session_id))
         .await
         .expect("session/read")
         .expect("the session");
     assert!(
-        read.is_active,
-        "session/read says that the session runs: {read:?}"
+        !held.turn.is_finished(),
+        "the host still keeps the batch of the run's save"
+    );
+    assert_eq!(
+        (summary.is_active, read.is_active),
+        (true, true),
+        "the session whose run's save the host keeps is active in its summary and in \
+         session/read: {summary:?} {read:?}"
     );
 
-    held.model.release();
+    surface.host.let_go();
     held.completes().await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn the_session_list_does_not_say_that_a_session_in_a_run_is_active_head_canonical() {
-    the_session_list_does_not_say_that_a_session_in_a_run_is_active(true).await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn the_session_list_does_not_say_that_a_session_in_a_run_is_active_whole_blob() {
-    the_session_list_does_not_say_that_a_session_in_a_run_is_active(false).await;
 }

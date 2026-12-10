@@ -42158,6 +42158,66 @@ default_model = "gpt-5.4"
         assert_boundary_discard_wrapper_publication(&wrapper, witness).await;
     }
 
+    /// The CLI's persistent mob session wrapper lists no session, whatever its
+    /// inner service lists: a session the inner list names is not in the
+    /// wrapper's list.
+    #[cfg(all(feature = "mob", feature = "session-store"))]
+    #[tokio::test]
+    async fn mob_cli_session_service_lists_no_session() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = sqlite_session_store(&temp);
+        let persistence = PersistenceBundle::new(
+            Arc::clone(&store),
+            Arc::new(meerkat_runtime::InMemoryRuntimeStore::new()),
+            Arc::new(meerkat_store::MemoryBlobStore::default()),
+        )
+        .expect("construct runtime authority");
+        let factory = AgentFactory::new(temp.path().join("sessions"))
+            .session_store(store)
+            .builtins(false)
+            .shell(false);
+        let (inner, runtime_adapter) = build_cli_runtime_backed_service_with_defaults(
+            factory,
+            Config::default(),
+            persistence,
+            temp.path().join("config_state.json"),
+            None,
+            None,
+            None,
+        )
+        .expect("compose the CLI runtime-backed service");
+        let wrapper = MobCliSessionService::new(Arc::clone(&inner));
+        let session = Session::new();
+        let bindings = runtime_adapter
+            .prepare_bindings(session.id().clone())
+            .await
+            .unwrap();
+        let mut request = boundary_discard_wrapper_request();
+        let build = request.build.as_mut().unwrap();
+        build.resume_session = Some(session);
+        build.runtime_build_mode = meerkat_core::RuntimeBuildMode::SessionOwned(bindings);
+        let created = wrapper.create_session(request).await.unwrap();
+
+        let inner_list = inner
+            .list(SessionQuery::default())
+            .await
+            .expect("the inner service's list");
+        assert!(
+            inner_list
+                .iter()
+                .any(|summary| summary.session_id == created.session_id),
+            "the inner service lists the session: {inner_list:?}"
+        );
+        let listed = wrapper
+            .list(SessionQuery::default())
+            .await
+            .expect("the wrapper's list");
+        assert!(
+            listed.is_empty(),
+            "the wrapper's list names no session: {listed:?}"
+        );
+    }
+
     /// The CLI's persistent mob session wrapper forwards the cold predecessor
     /// settlement to its inner service: the settlement's own checks answer (a
     /// claim of another session refused `ClaimNotOwned`, nothing touched),

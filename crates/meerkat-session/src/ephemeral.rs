@@ -17799,6 +17799,13 @@ mod archive_shutdown_drain_tests {
     /// runtime closed and before the command receiver goes, and the task is
     /// asked there, then again once the drop has finished. Both times it has
     /// ended with its runtime: a stopped runtime runs nothing more of it.
+    ///
+    /// The session's read and list are asked at the same two moments whether
+    /// the session is active. While the runtime still drops the task its
+    /// command channel is open, and the session reads as active, as its
+    /// actor last published; once the task is dropped the channel is closed
+    /// and the session reads as not active, whatever the actor published
+    /// last.
     #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
     #[test]
     fn a_session_task_ended_with_its_runtime_while_the_runtime_still_drops_it() {
@@ -17866,12 +17873,32 @@ mod archive_shutdown_drain_tests {
         dropping_rx
             .recv_timeout(WAITER_TIMEOUT)
             .expect("the stopping runtime drops the session task's run");
+        // Whether the session's read and its list entry say that it is
+        // active, in that order: `None` where one does not answer for it.
+        let activity = |service: &Arc<EphemeralSessionService<DrainProbeBuilder>>| {
+            let read = process
+                .block_on(service.read(&session_id))
+                .ok()
+                .map(|view| view.state.is_active);
+            let listed = process
+                .block_on(service.list(meerkat_core::service::SessionQuery::default()))
+                .ok()
+                .and_then(|sessions| {
+                    sessions
+                        .into_iter()
+                        .find(|summary| summary.session_id == session_id)
+                        .map(|summary| summary.is_active)
+                });
+            (read, listed)
+        };
         let while_dropping =
             process.block_on(service.session_task_ended_with_its_runtime(&session_id));
+        let active_while_dropping = activity(&service);
         drop(release_tx);
         stopping.join().expect("the host's runtime stops");
         let once_dropped =
             process.block_on(service.session_task_ended_with_its_runtime(&session_id));
+        let active_once_dropped = activity(&service);
         let turn_result =
             process.block_on(async move { tokio::time::timeout(WAITER_TIMEOUT, turn).await });
         let turn_lost_its_result = matches!(turn_result, Ok(Ok(Err(_))));
@@ -17882,6 +17909,13 @@ mod archive_shutdown_drain_tests {
             "a session task whose runtime stopped has ended with that runtime while the \
              runtime still drops it, before its command receiver goes, as after; the \
              turn's caller lost its result"
+        );
+        assert_eq!(
+            (active_while_dropping, active_once_dropped),
+            ((Some(true), Some(true)), (Some(false), Some(false))),
+            "a session whose task's runtime stopped inside a turn reads as active while the \
+             runtime still drops the task, and as not active once the task is dropped, in \
+             its read and in its list entry"
         );
     }
 }

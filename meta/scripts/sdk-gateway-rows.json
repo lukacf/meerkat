@@ -52,10 +52,6 @@
       "class": "needs_more",
       "reason": "Its member-host rows also need an rkat built from the tree (META_MEMBER_HOST_RKAT_BIN). Its other rows need only the gateway and are not named yet."
     },
-    "schedule-fire-gated-real-gateway.test.ts": {
-      "class": "not_named_yet",
-      "reason": "Needs only a built gateway, and its rows pass as the gateway check runs them. Its gateway has no home of its own and writes each session's comms key pair under the caller's home, which the check makes for the run and removes only while it is empty: the file is named once its gateway gets a scratch home."
-    },
     "schedule-fire-restart-real-gateway.test.ts": {
       "class": "not_named_yet",
       "reason": "Needs only a built gateway, and its rows pass as the gateway check runs them. Its gateway has no home of its own and writes each session's comms key pair under the caller's home, which the check makes for the run and removes only while it is empty: the file is named once its gateway gets a scratch home."

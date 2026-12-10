@@ -51,8 +51,8 @@ and ``*_test.py``. The check does not see a gateway that a file reaches in
 another way:
 
 - through a helper it takes otherwise: from a module that is not a test
-  file, by ``import`` in place of ``from ... import``, or, in TypeScript,
-  from another test file;
+  file, by importing the test module itself (``import tests.test_x``,
+  ``from . import test_x``), or, in TypeScript, from another test file;
 - through a fixture of a ``conftest.py``;
 - through a fixture host: a process the test starts, which reads the
   variable itself;

@@ -796,6 +796,86 @@ async fn a_member_spawned_again_does_not_act_as_its_earlier_generation() {
     orders.scripted.shutdown();
 }
 
+/// What the order service itself checks after a request was admitted. An
+/// admitted request is run on the mob's WorkGraph service bound to the
+/// member in the seat it was admitted for, and the order service asks the
+/// mob for that member's seat at the write and commits inside the mob's
+/// hold of the answer. So a write that was admitted while the member stood,
+/// and reaches the order service after the member left its seat (here it
+/// was retired, the first half of a respawn), is refused
+/// `authority_not_live` and writes nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_that_reaches_the_order_service_after_the_member_left_its_seat_writes_nothing() {
+    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
+    let orders = orders("orders-fence", Declared::Both).await;
+    let lead = orders.local_member_service(OFFERER).await;
+    let placed_key = orders.owner_key(PLACED);
+    let offered = committed(
+        "the offer",
+        lead.offer_order(
+            assign_to(&placed_key, "review the report"),
+            input_key("offer-1"),
+        )
+        .await,
+    );
+    let seat = orders
+        .seat_of(PLACED)
+        .await
+        .expect("the placed member's seat");
+    // The service an admitted request of the member is run on: the mob's,
+    // bound to the member in the seat it was admitted for, with the mob's
+    // own answers.
+    let as_member = meerkat_mob::mob_scoped_workgraph_service(&orders.workgraph, orders.mob_id())
+        .expect("the mob's scope")
+        .expect("the mob has a WorkGraph service")
+        .bound_to(
+            meerkat::WorkActor::mob_member(placed_key.clone(), seat).expect("the member's actor"),
+        )
+        .with_order_host_facts(Arc::new(orders.controlling.handle.work_order_host_facts()));
+
+    let responder = spawn_scripted_member_turn_responder(Arc::clone(&orders.member));
+    orders
+        .controlling
+        .handle
+        .retire(meerkat_mob::AgentIdentity::from(PLACED))
+        .await
+        .expect("the placed member retires");
+    responder.shutdown_and_join().await;
+    assert!(
+        orders.seat_of(PLACED).await.is_none(),
+        "a retired member stands in no seat"
+    );
+
+    let late = as_member
+        .order_input(
+            meerkat::WorkOrderInputRequest::new(
+                offered.order_id.clone(),
+                offered.order_version,
+                meerkat::WorkOrderInput::accept(),
+            ),
+            input_key("accept-late"),
+        )
+        .await;
+    assert!(
+        matches!(
+            late,
+            Err(meerkat::WorkOrderError::Refused(
+                meerkat::WorkOrderRefusal::AuthorityNotLive
+            ))
+        ),
+        "an accept after the member left its seat: {late:?}"
+    );
+    assert_untouched(
+        &orders,
+        &lead,
+        &offered,
+        "an accept after the member left its seat",
+    )
+    .await;
+
+    orders.scripted.shutdown();
+}
+
 /// What a placed member was given is on its spawn's record. After the
 /// controlling host restarted without the declaration, a member placed
 /// before keeps its tools and its seat, and a member placed afterwards is
@@ -1290,33 +1370,37 @@ impl meerkat_client::LlmClient for LateBoundToolCall {
     }
 }
 
-/// The whole path with a real member host and nothing written by hand: the
-/// host declares member work orders, the controlling host names the
-/// profile, a colleague offers work to the placed member, and the member's
-/// own model calls `workgraph_order_accept`. The host's forwarding tool
-/// carries the call to the controlling host, which accepts the order as
-/// that member in its seat.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_member_on_a_real_host_accepts_an_offer_by_its_own_tool_call() {
-    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
+/// The whole path with a real member host and nothing written by hand, for
+/// a member of `profile`: the host declares member work orders, the
+/// controlling host names the profile, a colleague offers work to the
+/// placed member, and the member's own model calls
+/// `workgraph_order_accept`. The host's forwarding tool carries the call to
+/// the controlling host, which accepts the order as that member in its
+/// seat. Answers the spec the member host recorded for the member.
+async fn a_member_of_the_profile_accepts_on_a_real_host(
+    label: &str,
+    profile: &'static str,
+) -> PortableMemberSpec {
     let model = LateBoundToolCall::new();
     let fixture = spawn_host_daemon_fixture(HostFixtureOptions {
         member_llm_client: Some(model.clone()),
-        ..HostFixtureOptions::named("orders-real-host")
+        ..HostFixtureOptions::named(&format!("{label}-host"))
             .with_member_build()
             .with_member_work_orders()
     })
     .await
     .expect("the member host starts");
     let workgraph = host_workgraph();
-    let controlling = create_controlling_mob_with_builder(
-        "orders-real",
-        configured(workgraph.clone(), Declared::Both),
-    )
+    let mob_workgraph = workgraph.clone();
+    let controlling = create_controlling_mob_with_builder(label, move |builder| {
+        builder
+            .with_workgraph_service(Some(mob_workgraph))
+            .with_placed_member_work_order_tools([profile])
+    })
     .await;
     let report = controlling.bind_fixture(&fixture).await;
     controlling
-        .spawn_placed(PROFILE, PLACED, &report.host_id)
+        .spawn_placed(profile, PLACED, &report.host_id)
         .await
         .expect("the placed spawn commits on the real host");
 
@@ -1376,7 +1460,47 @@ async fn a_member_on_a_real_host_accepts_an_offer_by_its_own_tool_call() {
         "a work order request spends no row of the member's operator ledger"
     );
 
+    let recorded = fixture
+        .host_binding_record(controlling.mob_id.as_ref())
+        .await
+        .materialized
+        .get(PLACED)
+        .cloned()
+        .expect("the host's row of the placed member")
+        .spec;
     fixture.shutdown().await;
+    recorded
+}
+
+/// A member of a profile with the mob's operator tools: its host mounts the
+/// work order tools beside them, and the member's own call accepts.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_on_a_real_host_accepts_an_offer_by_its_own_tool_call() {
+    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
+    let spec = a_member_of_the_profile_accepts_on_a_real_host("orders-real", PROFILE).await;
+    assert!(
+        spec.profile.tools.mob && spec.overlay.work_orders,
+        "this member has the operator tools and the work order tools"
+    );
+}
+
+/// The common worker: a member of a profile WITHOUT the mob's operator
+/// tools. The work order tools are the only tools its host forwards to the
+/// controlling host, and the member's own call accepts all the same: the
+/// work order tools do not ride on the operator tools.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_without_operator_tools_accepts_an_offer_by_its_own_tool_call() {
+    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
+    let spec =
+        a_member_of_the_profile_accepts_on_a_real_host("orders-real-plain", "quiet-worker").await;
+    assert!(
+        !spec.profile.tools.mob && !spec.profile.tools.workgraph,
+        "this member's profile gives it neither the operator tools nor the WorkGraph tools"
+    );
+    assert!(
+        spec.overlay.work_orders,
+        "the work order tools are the controlling host's choice for the placement"
+    );
 }
 
 /// The spec the controlling host writes for a member of a declared profile:
@@ -1605,11 +1729,13 @@ async fn a_host_started_again_without_the_choice_revives_its_other_members() {
 
 /// The stated limit of the member host's choice, on a host of this release:
 /// the host is started again WITHOUT member work orders while a member that
-/// was given the tools is still placed on it. The controlling host's revival
-/// of that member is refused by the host. The refusal breaks that member
-/// alone: it reads Broken with the refusal as its error, a later wake
-/// answers the recorded refusal, the host has built nothing for it, and the
-/// host's other member still serves a turn.
+/// was given the tools is still placed on it. The controlling host keeps the
+/// declaration it recorded: after its next status poll the hosts list shows
+/// the host unreachable, with the capability contract as the reason. Its
+/// revival of that member is refused by the host. The refusal breaks that
+/// member alone: it reads Broken with the refusal as its error, a later
+/// wake answers the recorded refusal, the host has built nothing for it,
+/// and the host's other member still serves a turn.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_revival_the_host_refuses_breaks_that_member_alone() {
     let _guard = REAL_COMMS_TEST_LOCK.lock().await;
@@ -1654,6 +1780,49 @@ async fn a_revival_the_host_refuses_breaks_that_member_alone() {
         .without_member_work_orders()
         .restore()
         .await;
+
+    // One status poll of the controlling host later, the mob's hosts list
+    // shows the host unreachable, with the capability contract as the
+    // reason: the mob keeps the declaration it recorded and takes nothing
+    // from a status answer that no longer states it.
+    wait_until(
+        "a status poll to record the host's capability violation",
+        || async {
+            controlling
+                .handle
+                .hosts()
+                .expect("the hosts list")
+                .hosts
+                .iter()
+                .any(|host| {
+                    host.host_id.0 == report.host_id
+                        && host.freshness_reason.as_deref()
+                            == Some("host_capability_contract_violation")
+                })
+        },
+    )
+    .await;
+    let listed = controlling
+        .handle
+        .hosts()
+        .expect("the hosts list")
+        .hosts
+        .into_iter()
+        .find(|host| host.host_id.0 == report.host_id)
+        .expect("the bound host is listed");
+    assert_eq!(
+        listed.control_reachability,
+        Some(meerkat_contracts::wire::WireReachability::Unreachable),
+        "a host whose status answer is refused reads unreachable"
+    );
+    assert_eq!(
+        listed
+            .capabilities
+            .as_ref()
+            .map(|capabilities| capabilities.member_work_orders),
+        Some(true),
+        "the recorded declaration stays"
+    );
 
     // The first delivery finds the member gone from its host and drives the
     // controlling host's revival, which the host refuses. From then on a
@@ -1713,7 +1882,8 @@ async fn a_revival_the_host_refuses_breaks_that_member_alone() {
         "the host built nothing for the refused member"
     );
 
-    // That member alone: the host's other member serves a turn.
+    // That member alone, and with the host's violation recorded: the host's
+    // other member serves a turn.
     controlling
         .handle
         .member(&meerkat_mob::AgentIdentity::from(PLAIN))

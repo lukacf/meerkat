@@ -309,13 +309,14 @@ so the check fails the rebuilt binaries; on the GitHub-hosted backend the
 rebuilt binaries are built with Cargo and are not linked that way. Whether
 the check then passes there is not established.
 
-Every archive is read back before it leaves the job that packs it. A
+Every archive is read back before it leaves the job that packs it, and
+again right before a publisher uploads it. A
 published archive is never replaced, and the Python and TypeScript SDK
 packages of its version pin its digest; the SDKs install only from an archive
 that holds the one binary at its root and nothing else (see
 [SDK Bootstrap](#sdk-bootstrap)). An archive with a second member or an
 extension header would therefore be published and could never be installed by
-an SDK of its version. Three things keep that from happening, in this order:
+an SDK of its version. Four things keep that from happening, in this order:
 
 - The two jobs whose packing step can run on a macOS runner (the
   GitHub-hosted backend's matrix job and its Intel macOS job) pack through
@@ -329,16 +330,43 @@ an SDK of its version. Three things keep that from happening, in this order:
   commit, attested or uploaded. The script reads the archive with the SDKs'
   own reader and fails the job on anything but the one binary the asset is
   named for. The Windows archives are read back inside the action.
+- Each publisher runs the same script on every archive in the step right
+  before the one that uploads them: `publish_critical_release_assets` on the
+  twelve critical archives, `publish_github_release` on the complete set. A
+  build job reads what its own run packs. A publisher also uploads archives
+  of another run: a [prebuild's](#pre-tag-prebuild), or with
+  `ASSETS_RUN_ID` an earlier run's, which can be from before the build jobs
+  read their archives. For such a run's archives this is the only read
+  before they are public.
 - The digest stamp refuses to pin an archive that reader refuses (below).
 
-Each job runs both scripts from its checkout of the workflow's own commit,
-which lists them and the reader, so an asset recovery of an earlier tag packs
-and checks the same way. `make release-doctor` checks these lines (check
-`archive-shape`), and the stamp's self-test runs each job's commands in a
-directory that holds exactly what the job checks out. What the macOS tar
+Each build job runs both scripts from its checkout of the workflow's own
+commit, which lists them and the reader, so an asset recovery of an earlier
+tag packs and checks the same way; a publisher runs the check from its own
+checkout of that commit, so a recovery run from `main` reads an earlier
+tag's archives with `main`'s check. `make release-doctor` checks these lines
+(check `archive-shape`; for a publisher, that the step right before each
+upload of archives is that read and nothing else, under no condition), and
+the stamp's self-test runs each job's commands in a directory that holds
+exactly what the job checks out, and each publisher's read over a set of
+archives. What the macOS tar
 packs is shown only on a macOS runner: `sdk-installer-rows.yml` packs a file
 that carries an extended attribute there and reads it back, and reports what
 the plain command packed.
+
+A tag without a [prebuild](#pre-tag-prebuild) builds its binaries while its
+crates publish, and crate publication does not wait for them: when a build
+job refuses an archive at its packing step, the crates of that version can
+already be public (and the `@rkat/web` package), while the release has no
+binaries yet, or only the critical archives without a manifest when the
+refusing job is a trailing one, and the Python and TypeScript SDK packages,
+which wait for the manifest, are unpublished. The version is not reused and
+its tag is not moved: repair the cause forward on `main` (a cause in the
+release's own tree is repaired in the next version), publish the tag's
+archives and manifest with an asset recovery (`VERSION=vX.Y.Z make
+release-assets` builds the tag's tree again and packs and reads it with
+`main`'s workflow and scripts), then the SDK packages with a package
+recovery (`VERSION=vX.Y.Z make release-packages`).
 
 ## Homebrew Tap
 
@@ -394,7 +422,7 @@ so it refuses exactly what an SDK would refuse after downloading it: an
 archive that holds anything but the one `rkat-rpc` binary at its root (a
 second or nested member, a link, an extension header), or a binary over the
 SDKs' 1 GiB cap. By then the archive is published, so this refusal is the
-last of the three defences described under
+last of the four defences described under
 [Binary Artifacts](#binary-artifacts), not the first. It also refuses an
 incomplete
 manifest, an archive that does not re-hash, carries no attestation that

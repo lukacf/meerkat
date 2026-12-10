@@ -2867,6 +2867,17 @@ jobs:
           RELEASE_TAG: ${{ github.ref_name }}
         run: scripts/check-release-source-test-hooks "${RELEASE_TAG}"
 
+      # The last read before the upload, with the SDKs' own reader: each
+      # archive holds the one binary its asset is named for and nothing
+      # else. The build jobs read what they pack, but a prebuild's archives
+      # were packed by another run, which no job of this run can answer
+      # for. A published archive is never replaced and the SDK packages pin
+      # its digest, so one the SDKs refuse must not go up. Nothing runs
+      # between this step and the upload (make release-doctor, check
+      # archive-shape).
+      - name: Read every critical archive as the SDKs read it
+        run: python3 scripts/check-release-archive-shape critical-release-artifacts/*.tar.gz
+
       # Add-only: an archive already on the release (an earlier attempt) is
       # never replaced. The manifest is not written here: it describes the
       # complete set, which only publish_github_release sees.
@@ -3574,6 +3585,13 @@ jobs:
         env:
           RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.release_tag || github.ref_name }}
         run: scripts/check-release-source-test-hooks "${RELEASE_TAG}"
+
+      # The last read before the upload, as in the critical publisher. Here
+      # the archives can also be an earlier run's (assets_run_id), one from
+      # before the build jobs read their archives included: this is then
+      # the only read they get before they are public.
+      - name: Read every archive as the SDKs read it
+        run: python3 scripts/check-release-archive-shape prepared-release-artifacts/*.tar.gz prepared-release-artifacts/*.zip
 
       - name: Publish release archives
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2

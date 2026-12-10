@@ -192,16 +192,21 @@ them.
   release build job reads every archive it packs with the SDKs' own reader,
   in the step that packs it and before the archive is attested or uploaded
   (`scripts/check-release-archive-shape`), and fails on an extra member or an
-  extension header. The jobs that can pack on a macOS runner pack through
+  extension header. Each publisher reads every archive again in the step
+  right before it uploads it, so an archive of another run (a prebuild's, or
+  an earlier run's in an asset recovery) is read by the run that publishes
+  it. A tag without a prebuild builds its binaries while its crates publish:
+  if a build job refuses an archive there, the crates of that version can
+  already be public, and the release guide says what an operator then has
+  and does. The jobs that can pack on a macOS runner pack through
   `scripts/release-pack-archive`: plain ustar, and no AppleDouble member,
   which the macOS tar writes beside a file that carries an extended
   attribute. The digest stamp reads each `rkat-rpc` archive through the same
   check, so a release cannot pin an archive an SDK would refuse. The two SDK
   suites and the stamp's test reach one verdict on each archive of
   `sdks/test-fixtures/release-archives` (three of them hold a binary longer
-  than the 64 KiB the readers take at a time), and the archives 0.9.22
-  published pass the check (the 14 that were read: every binary for three
-  targets, `rkat-rpc` for all five). The SDK suites run on Linux in CI; the
+  than the 64 KiB the readers take at a time), and the twenty archives 0.9.22
+  published pass the check. The SDK suites run on Linux in CI; the
   workflow `sdk-installer-rows.yml` runs the installer rows on Windows and
   macOS, and on macOS the release's packing over a file that carries an
   extended attribute, on every pull request that touches the installers. The

@@ -474,6 +474,13 @@ impl CopilotDoor {
     /// A session built and live at `high` on the first sign-in, with no
     /// turn run: nothing is sent to a provider.
     async fn live_session_at_high(&self) -> meerkat::SessionId {
+        self.live_session(Some(EffortLevel::High)).await
+    }
+
+    /// A session built and live on the first sign-in at `level` (none: the
+    /// session names no level), with no turn run: nothing is sent to a
+    /// provider.
+    async fn live_session(&self, level: Option<EffortLevel>) -> meerkat::SessionId {
         let session = meerkat::Session::new();
         let session_id = session.id().clone();
         materialize_test_mcp_fixture(
@@ -500,12 +507,12 @@ impl CopilotDoor {
                     build: Some(SessionBuildOptions {
                         provider: Some(Provider::OpenAI),
                         auth_binding: Some(Self::binding()),
-                        provider_params: Some(
+                        provider_params: level.map(|level| {
                             meerkat_core::lifecycle::run_primitive::ProviderParamsOverride {
-                                reasoning_effort: Some(EffortLevel::High),
+                                reasoning_effort: Some(level),
                                 ..Default::default()
-                            },
-                        ),
+                            }
+                        }),
                         resume_session: Some(session),
                         external_tools: Some(router_tools),
                         override_image_generation: meerkat_core::ToolCategoryOverride::Disable,
@@ -916,6 +923,130 @@ fn a_failed_live_turns_typed_reason_decides_its_answer() {
         .is_none(),
         "a provider-auth build failure's turn error has no typed answer here"
     );
+}
+
+/// A live turn that ends because its credential needs a new sign-in has a
+/// typed answer: the code and the message such a failed turn always had
+/// here (the internal error, -32603, as a build that provider
+/// authentication prevented keeps them), and the turn error as the data's
+/// `error`, as JSON-RPC answers a failed turn, whose reason names the
+/// binding. A host reads which binding to sign in to from the data and
+/// never from the text. The unit auth reason of a refused credential the
+/// host still holds as usable has no typed answer, as before.
+#[test]
+fn a_failed_live_turn_that_needs_a_new_sign_in_answers_its_turn_error() {
+    use meerkat_core::event::AgentErrorReason;
+    use meerkat_core::{TurnErrorMetadata, TurnTerminalCauseKind, TurnTerminalOutcome};
+
+    let error = crate::SessionError::Agent(meerkat::AgentError::TerminalFailure {
+        outcome: TurnTerminalOutcome::Failed,
+        cause_kind: TurnTerminalCauseKind::LlmFailure,
+        message: "LLM failure terminal turn: the failure's sentence".to_string(),
+    });
+    let mut turn_error = TurnErrorMetadata::terminal(
+        TurnTerminalCauseKind::LlmFailure,
+        TurnTerminalOutcome::Failed,
+        "the failure's sentence",
+    );
+    turn_error.provider = Some("openai".to_string());
+    turn_error.retryable = Some(false);
+    turn_error.reason = Some(AgentErrorReason::AuthReauthRequired {
+        binding_key: format!("{COPILOT_REALM}/{COPILOT_BINDING}"),
+        message: format!(
+            "provider authentication failed: provider=openai kind=user_reauth_required \
+             binding={COPILOT_REALM}/{COPILOT_BINDING}"
+        ),
+    });
+
+    let answer = crate::failed_live_turn_tool_error(&error, &turn_error)
+        .expect("a turn that needs a new sign-in has a typed answer");
+    let document = wire_error(&answer);
+    assert_eq!(
+        document["code"], -32603,
+        "the code such a failed turn always had here: {document}"
+    );
+    assert_eq!(
+        document["message"],
+        format!("Agent error: {error}"),
+        "the message such a failed turn always had here: {document}"
+    );
+    assert_eq!(
+        document["data"],
+        json!({ "error": turn_error }),
+        "the turn error, as JSON-RPC answers a failed turn: {document}"
+    );
+    assert_eq!(
+        document["data"]["error"]["reason"]["binding_key"],
+        format!("{COPILOT_REALM}/{COPILOT_BINDING}"),
+        "{document}"
+    );
+    assert_names_no_credential("a turn that needs a new sign-in", &document);
+
+    turn_error.reason = Some(AgentErrorReason::LlmAuthError);
+    assert!(
+        crate::failed_live_turn_tool_error(&error, &turn_error).is_none(),
+        "the unit auth reason is answered from the turn's error alone, as before"
+    );
+}
+
+/// At the door: a live session on the account, and then the provider
+/// refuses the sign-in (the account's lease requires a new one). A plain
+/// `meerkat_resume` asks the account nothing and answers the typed turn
+/// error: the code and the text such a failed turn always had here, and as
+/// data the LLM failure kind and the reason that names the binding to sign
+/// in to, in the words a refused build's payload has for that binding. The
+/// answer names no token and no account.
+#[tokio::test]
+async fn copilot_door_a_live_turn_on_a_refused_sign_in_names_the_binding() {
+    let door = CopilotDoor::open().await;
+    let session_id = door.live_session(None).await;
+    door.state
+        .runtime_adapter
+        .generated_auth_lease_handle()
+        .mark_reauth_required(&meerkat_core::handles::LeaseKey::from_credential_identity(
+            &door.identity,
+        ))
+        .expect("the lease takes the provider's refusal");
+
+    let answer = refused_call(
+        &door.state,
+        "meerkat_resume",
+        json!({"session_id": session_id.to_string(), "prompt": "a turn"}),
+    )
+    .await;
+    println!("MCP DOOR [live turn, new sign-in required] {answer}");
+    assert_eq!(
+        (door.requests)(),
+        2,
+        "control: nothing is asked of the account on a marked sign-in"
+    );
+    assert_eq!(
+        answer["code"], -32603,
+        "the code such a failed turn always had here: {answer}"
+    );
+    assert!(
+        answer["message"]
+            .as_str()
+            .is_some_and(|message| message.starts_with("Agent error: ")),
+        "the text such a failed turn always had here: {answer}"
+    );
+    assert_eq!(
+        answer["data"]["error"]["kind"], "llm_failure",
+        "the turn error is the answer's data: {answer}"
+    );
+    assert_eq!(
+        answer["data"]["error"]["reason"],
+        json!({
+            "reason_type": "auth_reauth_required",
+            "binding_key": format!("{COPILOT_REALM}/{COPILOT_BINDING}"),
+            "message": format!(
+                "provider authentication failed: provider=openai kind=user_reauth_required \
+                 binding={COPILOT_REALM}/{COPILOT_BINDING}"
+            ),
+        }),
+        "the turn names the binding that needs a new sign-in: {answer}"
+    );
+    assert_names_no_credential("a live turn on a refused sign-in", &answer);
 }
 
 // ---------------------------------------------------------------------------

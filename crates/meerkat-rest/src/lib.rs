@@ -23551,6 +23551,49 @@ matching the required schema. Output ONLY the JSON, no additional text or markdo
         assert_eq!(payload["details"]["resumable"], json!(true));
     }
 
+    /// A running session's turn that ended because its credential needs a
+    /// new sign-in keeps the failed turn's answer (HTTP 500, `TURN_ABANDONED`)
+    /// and hands its turn error on unchanged: the reason names the binding
+    /// to sign in to.
+    #[tokio::test]
+    async fn a_failed_turn_that_needs_a_new_sign_in_names_the_binding_in_its_details() {
+        let session_id = SessionId::new();
+        let realm = meerkat_core::RealmId::parse("test-realm").expect("valid test realm id");
+        let reason = json!({
+            "reason_type": "auth_reauth_required",
+            "binding_key": "global/copilot_openai",
+            "message": "provider authentication failed: provider=openai \
+                        kind=user_reauth_required binding=global/copilot_openai",
+        });
+        let mut turn_error = meerkat_core::TurnErrorMetadata::terminal(
+            meerkat_core::TurnTerminalCauseKind::LlmFailure,
+            meerkat_core::TurnTerminalOutcome::Failed,
+            "the failure's sentence",
+        );
+        turn_error.provider = Some("openai".to_string());
+        turn_error.retryable = Some(false);
+        turn_error.reason =
+            Some(serde_json::from_value(reason.clone()).expect("the reason is a released one"));
+
+        let failed = completion_outcome_to_api_result(
+            meerkat_runtime::completion::CompletionOutcome::AbandonedWithError {
+                reason: "LLM failure terminal turn".to_string(),
+                error: turn_error.clone(),
+            },
+            &session_id,
+            &realm,
+            false,
+        )
+        .expect_err("a failed turn is an API error");
+        let (status, payload) = api_error_status_and_payload(failed).await;
+        println!("REST, a running turn that needs a new sign-in: {status} {payload}");
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(payload["code"], json!("TURN_ABANDONED"));
+        assert_eq!(payload["details"], json!({ "error": turn_error }));
+        assert_eq!(payload["details"]["error"]["kind"], json!("llm_failure"));
+        assert_eq!(payload["details"]["error"]["reason"], reason);
+    }
+
     #[test]
     fn create_session_error_to_api_surfaces_cancelled_as_request_cancelled() {
         let err = create_session_error_to_api(SessionError::Agent(

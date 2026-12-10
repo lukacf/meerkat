@@ -403,6 +403,7 @@ tests = [
     "agent::state::tests::run_usage_and_request_rows_cover_extraction_and_its_retry",
     "agent::state::tests::run_without_primary_channel_still_emits_run_lifecycle_to_tap",
     "agent::state::tests::runtime_attached_content_turn_rejects_resume_pending_before_transcript_or_provider",
+    "agent::state::tests::runtime_auth_failure_without_a_lease_handle_keeps_the_auth_reason",
     "agent::state::tests::runtime_committed_compaction_completion_carries_the_staged_summary_source",
     "agent::state::tests::runtime_committed_finalize_failure_refuses_abort_and_retries_atomically",
     "agent::state::tests::runtime_failure_records_exact_machine_terminal_witness",

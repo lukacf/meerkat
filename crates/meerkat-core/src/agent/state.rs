@@ -33703,6 +33703,44 @@ mod tests {
         );
     }
 
+    /// Control. A runtime turn that fails on a refused credential while the
+    /// agent holds no auth lease handle: nothing says that a new sign-in is
+    /// required, so the witness keeps the auth reason, although the session
+    /// names a credential.
+    #[cfg(feature = "workspace-tests")]
+    #[tokio::test]
+    async fn runtime_auth_failure_without_a_lease_handle_keeps_the_auth_reason() {
+        let mut agent = build_agent(Arc::new(FatalLlmClient)).await;
+        agent.config.max_turns = Some(1);
+        agent.set_runtime_execution_kind(Some(crate::lifecycle::RuntimeExecutionKind::ContentTurn));
+        agent.auth_credential_identity = Some(crate::AuthCredentialIdentity::from_auth_binding(
+            &crate::AuthBindingRef {
+                realm: crate::RealmId::parse("team").expect("a valid realm"),
+                binding: crate::BindingId::parse("sign_in").expect("a valid binding"),
+                profile: None,
+                origin: crate::BindingOrigin::Configured,
+            },
+        ));
+        assert!(
+            agent.auth_lease_handle.is_none(),
+            "control: the agent holds no lease handle"
+        );
+
+        agent
+            .run("runtime prompt".to_string().into())
+            .await
+            .expect_err("a refused credential fails the turn");
+        let witness = agent
+            .take_runtime_terminal_failure_witness()
+            .expect("runtime witness projection should succeed")
+            .expect("the failed turn carries a witness");
+        assert_eq!(witness.kind, crate::TurnTerminalCauseKind::LlmFailure);
+        assert_eq!(
+            witness.reason,
+            Some(crate::event::AgentErrorReason::LlmAuthError)
+        );
+    }
+
     #[cfg(feature = "workspace-tests")]
     #[tokio::test]
     async fn runtime_invalid_model_witness_preserves_model_metadata() {

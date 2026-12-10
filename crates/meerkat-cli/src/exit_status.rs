@@ -1202,6 +1202,42 @@ mod tests {
         assert_eq!(failure_exit_status(&error), crate::EXIT_ERROR);
     }
 
+    /// A running session's turn that ended because its credential needs a
+    /// new sign-in stays a failed turn of the provider class: exit status 1,
+    /// the `PROVIDER_ERROR` document, and the typed turn error unchanged,
+    /// whose reason names the binding to sign in to.
+    #[test]
+    fn a_failed_turn_that_needs_a_new_sign_in_keeps_its_code_and_names_the_binding() {
+        let reason = meerkat_core::event::AgentErrorReason::AuthReauthRequired {
+            binding_key: "global/copilot_openai".to_string(),
+            message: "provider authentication failed: provider=openai \
+                      kind=user_reauth_required binding=global/copilot_openai"
+                .to_string(),
+        };
+        let mut turn_error = meerkat_core::TurnErrorMetadata::terminal(
+            meerkat_core::TurnTerminalCauseKind::LlmFailure,
+            meerkat_core::TurnTerminalOutcome::Failed,
+            "the failure's sentence",
+        );
+        turn_error.provider = Some("openai".to_string());
+        turn_error.retryable = Some(false);
+        turn_error.reason = Some(reason.clone());
+
+        let error = abandoned_turn("LLM failure terminal turn", turn_error.clone());
+        let document = failure_document_json(&error);
+        assert_eq!(document["error"]["code"], "PROVIDER_ERROR");
+        assert_eq!(document["error"]["category"], "provider");
+        assert_eq!(
+            document["error"]["details"],
+            serde_json::json!({ "error": turn_error })
+        );
+        assert_eq!(
+            document["error"]["details"]["error"]["reason"],
+            serde_json::to_value(&reason).unwrap()
+        );
+        assert_eq!(failure_exit_status(&error), crate::EXIT_ERROR);
+    }
+
     /// A provider sign-in that needs to be renewed (`user_reauth_required`,
     /// what a Copilot mint returns when its model listing refused the token
     /// twice) exits 1 either way. A build that meets it is the typed

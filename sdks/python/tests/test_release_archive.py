@@ -9,9 +9,12 @@ network.
 
 from __future__ import annotations
 
+import errno
 import hashlib
+import importlib.util
 import io
 import json
+import logging
 import os
 import sys
 import tarfile
@@ -104,15 +107,17 @@ class Served:
         self.pin(self.archive)
 
     def pin(self, archive: bytes) -> None:
-        """Pin ``archive`` as the release archive, with the fixtures' one binary."""
+        """Pin ``archive`` as the release archive, with the binary its row holds."""
         table = {
             "version": CONTRACT_VERSION,
             "archives": {
                 self.target: {
                     "asset": self.asset,
                     "archive_sha256": sha256(archive),
-                    "binary_sha256": next(
-                        r["binary_sha256"] for r in ARCHIVES if r["verdict"] == "accepted"
+                    # A refused row holds no binary to pin; any digest serves.
+                    "binary_sha256": self.row.get(
+                        "binary_sha256",
+                        next(r["binary_sha256"] for r in ARCHIVES if r["verdict"] == "accepted"),
                     ),
                 }
             },
@@ -266,6 +271,164 @@ def test_the_binary_is_copied_in_pieces_and_is_never_held_whole(tmp_path):
     assert peak < MIB, f"the 8 MiB binary peaked at {peak} bytes of memory"
 
 
+def _fixture_generator():
+    """The module that writes the shared fixtures. Its builders make the
+    archives that are too large to commit."""
+    spec = importlib.util.spec_from_file_location(
+        "release_archive_fixtures", FIXTURES / "generate.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_a_tail_after_the_deflate_stream_is_refused_without_being_collected(tmp_path):
+    # The entry's packed size covers its deflate stream and 8 MiB after it. A
+    # reader that keeps feeding the inflater once the stream has ended
+    # collects that tail in memory before it refuses.
+    generator = _fixture_generator()
+    tail = 8 * MIB
+    archive = tmp_path / "rkat-rpc.zip"
+    archive.write_bytes(
+        generator.zip_archive(
+            [generator.zip_entry(b"rkat-rpc.exe", generator.BINARY, slack=b"\x00" * tail)]
+        )
+    )
+
+    tracemalloc.start()
+    try:
+        with pytest.raises(
+            ReleaseArchiveError, match="followed by data the archive does not declare"
+        ):
+            extract_release_binary(archive, "zip", "rkat-rpc.exe", tmp_path / "out", MIB)
+        _current, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert peak < MIB, f"the {tail}-byte tail peaked at {peak} bytes of memory"
+
+
+# -- What cannot be written is the destination's fault, not the archive's -------
+
+
+class _RefusesWrites(io.RawIOBase):
+    def writable(self) -> bool:
+        return True
+
+    def write(self, _data) -> int:
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+
+class _FullDisk:
+    """A destination that opens and then takes no byte, as on a full disk."""
+
+    def __init__(self, path: Path):
+        self._path = path
+
+    def __str__(self) -> str:
+        return str(self._path)
+
+    def open(self, mode: str):
+        assert mode == "wb"
+        return _RefusesWrites()
+
+
+@pytest.mark.parametrize(
+    "row",
+    [r for r in ARCHIVES if r["file"] in ("tar-root-member.tar.gz", "zip-root-member.zip")],
+    ids=row_id,
+)
+@pytest.mark.parametrize("fault", ["cannot be opened", "takes no byte"])
+def test_a_destination_that_cannot_be_written_is_not_reported_as_the_archive(
+    row, fault, tmp_path
+):
+    destination = (
+        tmp_path / "no-such-directory" / row["binary_name"]
+        if fault == "cannot be opened"
+        else _FullDisk(tmp_path / row["binary_name"])
+    )
+
+    with pytest.raises(_release_archive.ReleaseBinaryWriteError) as excinfo:
+        extract_release_binary(
+            FIXTURES / row["file"], row["kind"], row["binary_name"], destination, row["member_cap"]
+        )
+
+    error = excinfo.value
+    assert not isinstance(error, ReleaseArchiveError), "the archive is not at fault"
+    assert str(error.destination) == str(destination)
+    assert isinstance(error.error, OSError)
+
+
+def _full_disk(_archive, _archive_ext, _binary_name, destination, _max_bytes):
+    raise _release_archive.ReleaseBinaryWriteError(
+        destination, OSError(errno.ENOSPC, "No space left on device")
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_binary_that_cannot_be_staged_says_what_could_not_be_written_and_where(
+    monkeypatch, tmp_path
+):
+    row = next(r for r in ARCHIVES if r["file"] == "tar-root-member.tar.gz")
+    served = Served(monkeypatch, tmp_path, row)
+    monkeypatch.setattr(_release_archive, "extract_release_binary", _full_disk)
+
+    with pytest.raises(MeerkatError) as excinfo:
+        await MeerkatClient._download_rkat_rpc_binary()
+
+    error = excinfo.value
+    assert not isinstance(error, BinaryIntegrityError)
+    assert error.code == "BINARY_DOWNLOAD_FAILED"
+    assert "could not be written" in error.message
+    assert "No space left on device" in error.message
+    assert str(served.cache_dir) in error.message, "it says where"
+    assert "is not an archive this SDK installs" not in error.message
+    assert "Nothing was installed" in error.message
+    assert served.cache_entries() == []
+
+
+# -- A staging directory that cannot be removed fails nothing -------------------
+
+
+def _held(path, *_args, **_kwargs):
+    raise PermissionError(errno.EACCES, "a file in it is still held", str(path))
+
+
+@pytest.mark.asyncio
+async def test_a_finished_install_is_kept_when_its_staging_directory_cannot_be_removed(
+    monkeypatch, tmp_path, caplog
+):
+    row = next(r for r in ARCHIVES if r["file"] == "tar-root-member.tar.gz")
+    served = Served(monkeypatch, tmp_path, row)
+    monkeypatch.setattr(client_module.shutil, "rmtree", _held)
+
+    with caplog.at_level(logging.WARNING, logger="meerkat.client"):
+        path = await MeerkatClient._download_rkat_rpc_binary()
+
+    assert sha256(Path(path).read_bytes()) == row["binary_sha256"]
+    left = [name for name in served.cache_entries() if name != row["binary_name"]]
+    assert len(left) == 1 and left[0].startswith(".download-"), left
+    assert any(left[0] in record.getMessage() for record in caplog.records), (
+        "the warning names the directory that was left"
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_refusal_is_not_replaced_by_a_staging_directory_that_cannot_be_removed(
+    monkeypatch, tmp_path
+):
+    row = next(r for r in ARCHIVES if r["file"] == "tar-two-members.tar.gz")
+    served = Served(monkeypatch, tmp_path, row)
+    monkeypatch.setattr(client_module.shutil, "rmtree", _held)
+
+    with pytest.raises(MeerkatError) as excinfo:
+        await MeerkatClient._download_rkat_rpc_binary()
+
+    assert excinfo.value.code == "BINARY_DOWNLOAD_FAILED"
+    assert served.asset in excinfo.value.message
+    assert "Nothing was installed" in excinfo.value.message
+
+
 # -- A host that cannot run the release binary is told so, before any download --
 
 
@@ -305,8 +468,9 @@ async def test_a_linux_host_below_the_glibc_floor_is_refused_with_what_to_do(
     assert error.code == "UNSUPPORTED_PLATFORM"
     assert found in error.message
     assert "glibc 2.31 or newer" in error.message
-    # What the developer can do about it.
-    assert "cargo install meerkat-rpc" in error.message
+    # What the developer can do about it. The SDK runs only a binary of its
+    # own version, so the advice names that version.
+    assert f"cargo install meerkat-rpc --version {CONTRACT_VERSION}" in error.message
     assert "debian:bookworm-slim" in error.message
     assert "PATH" in error.message and "MEERKAT_BIN_PATH" in error.message
 

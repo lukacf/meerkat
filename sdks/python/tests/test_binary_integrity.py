@@ -605,3 +605,32 @@ def test_an_archive_at_the_cap_is_accepted(monkeypatch, tmp_path):
     _CannedHttps(monkeypatch, {RELEASE_URL: (200, None, b"x" * 16, {"Content-Length": "16"})})
 
     assert fetch(tmp_path) == b"x" * 16
+
+
+@pytest.mark.parametrize(
+    ("where", "body"),
+    [
+        ("no-such-directory/download", b"archive bytes"),
+        # A short body stays in the writer's buffer and fails when the file
+        # is closed; a long one fails at its first write.
+        ("/dev/full", b"archive bytes"),
+        ("/dev/full", b"x" * 100_000),
+    ],
+    ids=["cannot be opened", "fails when it is closed", "takes no byte"],
+)
+def test_a_download_that_cannot_be_stored_says_where_and_does_not_blame_the_connection(
+    monkeypatch, tmp_path, where, body
+):
+    if where == "/dev/full" and not os.path.exists(where):
+        pytest.skip("needs /dev/full")
+    destination = Path(where) if where.startswith("/") else tmp_path / where
+    _CannedHttps(monkeypatch, {RELEASE_URL: (200, None, body)})
+
+    with pytest.raises(MeerkatError) as excinfo:
+        MeerkatClient._fetch_rkat_rpc_archive(RELEASE_URL, destination)
+
+    assert not isinstance(excinfo.value, BinaryIntegrityError)
+    assert excinfo.value.code == "BINARY_DOWNLOAD_FAILED"
+    assert f"could not be written to {destination}" in excinfo.value.message
+    assert "Nothing was installed" in excinfo.value.message
+    assert "Failed to download" not in excinfo.value.message, "the connection is not at fault"

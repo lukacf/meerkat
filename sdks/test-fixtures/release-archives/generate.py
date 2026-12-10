@@ -44,6 +44,10 @@ TAR_BINARY = "rkat-rpc"
 ZIP_BINARY = "rkat-rpc.exe"
 BINARY = b"#!/bin/sh\necho genuine rkat-rpc\n"
 LARGE = bytes(range(256)) * 16  # 4096 bytes: over the small cap below
+# A binary of three 64 KiB pieces that does not compress, so its archive is
+# longer than two pieces as well: every other accepted archive here is read
+# in one piece, and a released archive is about two thousand pieces long.
+LONG = b"".join(hashlib.sha256(b"release-archive fixture %d" % index).digest() for index in range(4224))
 ROOMY_CAP = 1024 * 1024
 SMALL_CAP = 1024
 POSIX_MAGIC = b"ustar\x0000"
@@ -135,6 +139,7 @@ def tar_fixtures() -> list[dict]:
     name = TAR_BINARY.encode()
     one = member(name, BINARY)
     gnu = member(name, BINARY, magic=GNU_MAGIC)
+    long_gnu = member(name, LONG, magic=GNU_MAGIC)
     pax_data = b"19 comment=fixture\n"
     long_name = b"nested/dir/rkat-rpc\x00"
     whole = one + end_of_archive()
@@ -148,6 +153,8 @@ def tar_fixtures() -> list[dict]:
          "the gzip header names the original file, as gzip run on a tar file writes it"),
         ("tar-gzip-header-fields.tar.gz", tar_gz_member(whole, **every_field), "accepted",
          "the gzip header carries an extra field, a name, a comment and a checksum that matches it"),
+        ("tar-long-member.tar.gz", tar_gz(long_gnu + end_of_archive(len(long_gnu), 10240)), "accepted",
+         "a binary of three 64 KiB pieces that does not compress, in the form the released archives have"),
         ("tar-nested-member.tar.gz", tar_gz(member(b"bin/" + name, BINARY) + end_of_archive()), "refused",
          "the binary sits in a directory"),
         ("tar-prefixed-member.tar.gz", tar_gz(member(name, BINARY, prefix=b"bin") + end_of_archive()), "refused",
@@ -210,8 +217,10 @@ def tar_fixtures() -> list[dict]:
          "the file is a tar without gzip compression"),
     ]
     small = {"tar-member-over-cap.tar.gz"}
+    long = {"tar-long-member.tar.gz"}
     return [
-        entry(file, data, "tar.gz", TAR_BINARY, SMALL_CAP if file in small else ROOMY_CAP, verdict, why)
+        entry(file, data, "tar.gz", TAR_BINARY, SMALL_CAP if file in small else ROOMY_CAP, verdict, why,
+              LONG if file in long else BINARY)
         for file, data, verdict, why in cases
     ]
 
@@ -301,6 +310,10 @@ def zip_fixtures() -> list[dict]:
         ("zip-root-member.zip", whole, "accepted", "one deflated entry at the root"),
         ("zip-root-member-stored.zip", zip_archive([zip_entry(name, BINARY, method=0)]), "accepted",
          "one stored entry at the root"),
+        ("zip-long-member.zip", zip_archive([zip_entry(name, LONG)]), "accepted",
+         "one deflated entry of three 64 KiB pieces that does not compress"),
+        ("zip-long-member-stored.zip", zip_archive([zip_entry(name, LONG, method=0)]), "accepted",
+         "one stored entry of three 64 KiB pieces"),
         ("zip-nested-member.zip", zip_archive([zip_entry(b"bin/" + name, BINARY)]), "refused",
          "the binary sits in a directory"),
         ("zip-two-members.zip", zip_archive([one, zip_entry(b"README", b"extra\n")]), "refused",
@@ -343,8 +356,10 @@ def zip_fixtures() -> list[dict]:
          "the file is not a zip archive"),
     ]
     small = {"zip-member-over-cap.zip"}
+    long = {"zip-long-member.zip", "zip-long-member-stored.zip"}
     return [
-        entry(file, data, "zip", ZIP_BINARY, SMALL_CAP if file in small else ROOMY_CAP, verdict, why)
+        entry(file, data, "zip", ZIP_BINARY, SMALL_CAP if file in small else ROOMY_CAP, verdict, why,
+              LONG if file in long else BINARY)
         for file, data, verdict, why in cases
     ]
 
@@ -352,7 +367,9 @@ def zip_fixtures() -> list[dict]:
 # -- manifest -----------------------------------------------------------------
 
 
-def entry(file: str, data: bytes, kind: str, binary_name: str, cap: int, verdict: str, why: str) -> dict:
+def entry(
+    file: str, data: bytes, kind: str, binary_name: str, cap: int, verdict: str, why: str, binary: bytes = BINARY
+) -> dict:
     (HERE / file).write_bytes(data)
     row = {
         "file": file,
@@ -364,7 +381,7 @@ def entry(file: str, data: bytes, kind: str, binary_name: str, cap: int, verdict
         "why": why,
     }
     if verdict == "accepted":
-        row["binary_sha256"] = sha256(BINARY)
+        row["binary_sha256"] = sha256(binary)
     return row
 
 

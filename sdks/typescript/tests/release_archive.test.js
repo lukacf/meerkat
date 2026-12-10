@@ -18,15 +18,18 @@ import {
   readFileSync,
   rmSync,
   statSync,
+  writeFileSync,
 } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
+import { crc32, deflateRawSync } from "node:zlib";
 
 import { MeerkatClient } from "../dist/client.js";
 import { BinaryIntegrityError, MeerkatError } from "../dist/index.js";
 import { CONTRACT_VERSION } from "../dist/generated/types.js";
+import * as releaseArchive from "../dist/release-archive.js";
 import { extractReleaseBinary, ReleaseArchiveError } from "../dist/release-archive.js";
 
 const FIXTURES = path.resolve(
@@ -39,7 +42,7 @@ const TARGETS = { "tar.gz": "x86_64-unknown-linux-gnu", zip: "x86_64-pc-windows-
 const LINUX = { target: "x86_64-unknown-linux-gnu", archiveExt: "tar.gz", binaryName: "rkat-rpc" };
 const MACOS = { target: "aarch64-apple-darwin", archiveExt: "tar.gz", binaryName: "rkat-rpc" };
 const RELEASE_URL = `https://github.com/lukacf/meerkat/releases/download/v${CONTRACT_VERSION}/rkat-rpc.tar.gz`;
-// The binary every accepted fixture holds.
+// The binary the small accepted fixtures hold; a long one states its own.
 const BINARY_SHA256 = ARCHIVES.find((row) => row.verdict === "accepted").binary_sha256;
 
 const sha256 = (data) => createHash("sha256").update(data).digest("hex");
@@ -51,6 +54,7 @@ const SEAMS = [
   "binaryCacheRoot",
   "pinnedDigests",
   "extractReleaseBinary",
+  "removeStaging",
   "hostLibc",
   "commandPath",
   "releaseArchiveMaxBytes",
@@ -89,7 +93,12 @@ function serve(row, pinnedArchive = readFileSync(fixture(row))) {
   MeerkatClient.pinnedDigests = () => ({
     version: CONTRACT_VERSION,
     archives: {
-      [target]: { asset, archive_sha256: sha256(pinnedArchive), binary_sha256: BINARY_SHA256 },
+      // A refused row holds no binary to pin; any digest serves.
+      [target]: {
+        asset,
+        archive_sha256: sha256(pinnedArchive),
+        binary_sha256: row.binary_sha256 ?? BINARY_SHA256,
+      },
     },
   });
   globalThis.fetch = async () => new Response(archive, { status: 200 });
@@ -98,6 +107,44 @@ function serve(row, pinnedArchive = readFileSync(fixture(row))) {
     archive,
     cacheEntries: () => (existsSync(cacheDir) ? readdirSync(cacheDir).sort() : []),
   };
+}
+
+/**
+ * A zip of one deflated entry, laid out as the shared fixtures' generator
+ * lays it out, with `slack` after the deflate stream inside the entry's
+ * packed size. For the archives that are too large to commit.
+ */
+function zipOfOne(name, data, slack = Buffer.alloc(0)) {
+  const nameBytes = Buffer.from(name);
+  const body = Buffer.concat([deflateRawSync(data, { level: 9 }), slack]);
+  const checksum = crc32(data);
+  const local = Buffer.alloc(30);
+  local.writeUInt32LE(0x04034b50, 0);
+  local.writeUInt16LE(20, 4);
+  local.writeUInt16LE(8, 8); // deflated
+  local.writeUInt16LE(0x21, 12);
+  local.writeUInt32LE(checksum, 14);
+  local.writeUInt32LE(body.length, 18);
+  local.writeUInt32LE(data.length, 22);
+  local.writeUInt16LE(nameBytes.length, 26);
+  const central = Buffer.alloc(46);
+  central.writeUInt32LE(0x02014b50, 0);
+  central.writeUInt16LE((3 << 8) | 20, 4);
+  central.writeUInt16LE(20, 6);
+  central.writeUInt16LE(8, 10); // deflated
+  central.writeUInt16LE(0x21, 14);
+  central.writeUInt32LE(checksum, 16);
+  central.writeUInt32LE(body.length, 20);
+  central.writeUInt32LE(data.length, 24);
+  central.writeUInt16LE(nameBytes.length, 28);
+  central.writeUInt32LE((0o100755 << 16) >>> 0, 38);
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0);
+  end.writeUInt16LE(1, 8);
+  end.writeUInt16LE(1, 10);
+  end.writeUInt32LE(central.length + nameBytes.length, 12);
+  end.writeUInt32LE(local.length + nameBytes.length + body.length, 16);
+  return Buffer.concat([local, nameBytes, body, central, nameBytes, end]);
 }
 
 describe("the shared release-archive fixtures", () => {
@@ -153,6 +200,67 @@ describe("the release-archive reader", () => {
       ReleaseArchiveError,
     );
   });
+
+  it("takes a zip built here as it takes the generator's, and refuses a long tail after its deflate stream", async () => {
+    const binary = Buffer.from("#!/bin/sh\necho genuine rkat-rpc\n");
+    const whole = path.join(root, "whole.zip");
+    writeFileSync(whole, zipOfOne("rkat-rpc.exe", binary));
+    assert.equal(
+      await extractReleaseBinary(whole, "zip", "rkat-rpc.exe", path.join(root, "out"), 1024 * 1024),
+      sha256(binary),
+    );
+
+    // The entry's packed size covers its deflate stream and 8 MiB after it:
+    // more pieces of the entry are left when the stream has ended.
+    const tailed = path.join(root, "tailed.zip");
+    writeFileSync(tailed, zipOfOne("rkat-rpc.exe", binary, Buffer.alloc(8 * 1024 * 1024)));
+    await assert.rejects(
+      extractReleaseBinary(tailed, "zip", "rkat-rpc.exe", path.join(root, "out"), 1024 * 1024),
+      (error) => {
+        assert.ok(error instanceof ReleaseArchiveError);
+        assert.match(error.message, /followed by data the archive does not declare/);
+        return true;
+      },
+    );
+  });
+
+  for (const file of ["tar-root-member.tar.gz", "zip-root-member.zip"]) {
+    it(`does not blame ${file} for a destination that cannot be opened`, async () => {
+      const row = ARCHIVES.find((candidate) => candidate.file === file);
+      const destination = path.join(root, "no-such-directory", row.binary_name);
+      assert.equal(typeof releaseArchive.ReleaseBinaryWriteError, "function", "the reader has a write error");
+
+      await assert.rejects(
+        extractReleaseBinary(fixture(row), row.kind, row.binary_name, destination, row.member_cap),
+        (error) => {
+          assert.ok(error instanceof releaseArchive.ReleaseBinaryWriteError);
+          assert.ok(!(error instanceof ReleaseArchiveError), "the archive is not at fault");
+          assert.equal(error.destination, destination);
+          return true;
+        },
+      );
+    });
+
+    it(
+      `does not blame ${file} for a destination that takes no byte`,
+      { skip: process.platform === "linux" ? false : "needs /dev/full" },
+      async () => {
+        const row = ARCHIVES.find((candidate) => candidate.file === file);
+        assert.equal(typeof releaseArchive.ReleaseBinaryWriteError, "function", "the reader has a write error");
+
+        await assert.rejects(
+          extractReleaseBinary(fixture(row), row.kind, row.binary_name, "/dev/full", row.member_cap),
+          (error) => {
+            assert.ok(error instanceof releaseArchive.ReleaseBinaryWriteError);
+            assert.ok(!(error instanceof ReleaseArchiveError), "the archive is not at fault");
+            assert.equal(error.destination, "/dev/full");
+            assert.match(error.message, /ENOSPC/);
+            return true;
+          },
+        );
+      },
+    );
+  }
 });
 
 describe("the installer over the shared fixtures", () => {
@@ -195,6 +303,77 @@ describe("the installer over the shared fixtures", () => {
       assert.deepEqual(served.cacheEntries(), []);
     });
   }
+
+  it("says what could not be written, and where, when the binary cannot be staged", async () => {
+    const row = ARCHIVES.find((candidate) => candidate.file === "tar-root-member.tar.gz");
+    const served = serve(row);
+    assert.equal(typeof releaseArchive.ReleaseBinaryWriteError, "function", "the reader has a write error");
+    MeerkatClient.extractReleaseBinary = async (_archive, _kind, _name, destination) => {
+      throw new releaseArchive.ReleaseBinaryWriteError(
+        destination,
+        new Error("ENOSPC: no space left on device, write"),
+      );
+    };
+
+    await assert.rejects(MeerkatClient.ensureDownloadedBinary(), (error) => {
+      assert.ok(error instanceof MeerkatError);
+      assert.ok(!(error instanceof BinaryIntegrityError));
+      assert.equal(error.code, "BINARY_DOWNLOAD_EXTRACT_FAILED");
+      assert.match(error.message, /could not be written/);
+      assert.match(error.message, /no space left on device/);
+      assert.ok(error.message.includes(path.join(root, "cache")), "it says where");
+      assert.doesNotMatch(error.message, /is not an archive this SDK installs/);
+      assert.match(error.message, /Nothing was installed/);
+      return true;
+    });
+    assert.deepEqual(served.cacheEntries(), []);
+  });
+
+  const held = () => {
+    throw Object.assign(new Error("EPERM: operation not permitted, rmdir"), { code: "EPERM" });
+  };
+
+  it("keeps a finished install when its staging directory cannot be removed", async () => {
+    const row = ARCHIVES.find((candidate) => candidate.file === "tar-root-member.tar.gz");
+    const served = serve(row);
+    MeerkatClient.removeStaging = held;
+    const warnings = [];
+    const heard = (warning) => warnings.push(warning);
+    process.on("warning", heard);
+    try {
+      const installed = await MeerkatClient.ensureDownloadedBinary();
+      assert.equal(sha256(readFileSync(installed)), row.binary_sha256);
+      // A process warning is delivered on a later tick.
+      await new Promise((resolve) => setImmediate(resolve));
+    } finally {
+      process.off("warning", heard);
+    }
+
+    const left = served.cacheEntries().filter((name) => name !== row.binary_name);
+    assert.equal(left.length, 1, `one staging directory is left where it is; found [${left}]`);
+    assert.match(left[0], /^\.download-/);
+    assert.ok(
+      warnings.some(
+        (warning) =>
+          warning.code === "MEERKAT_STAGING_NOT_REMOVED" && warning.message.includes(left[0]),
+      ),
+      "the warning names the directory that was left",
+    );
+  });
+
+  it("does not replace a refusal with a staging directory that cannot be removed", async () => {
+    const row = ARCHIVES.find((candidate) => candidate.file === "tar-two-members.tar.gz");
+    const served = serve(row);
+    MeerkatClient.removeStaging = held;
+
+    await assert.rejects(MeerkatClient.ensureDownloadedBinary(), (error) => {
+      assert.ok(error instanceof MeerkatError);
+      assert.equal(error.code, "BINARY_DOWNLOAD_EXTRACT_FAILED");
+      assert.ok(error.message.includes(served.asset));
+      assert.match(error.message, /Nothing was installed/);
+      return true;
+    });
+  });
 });
 
 /**
@@ -275,8 +454,12 @@ describe("a Linux host the release binary cannot run on", () => {
         assert.equal(error.code, "UNSUPPORTED_PLATFORM");
         assert.match(error.message, found);
         assert.match(error.message, /glibc 2\.31 or newer/);
-        // What the developer can do about it.
-        assert.match(error.message, /cargo install meerkat-rpc/);
+        // What the developer can do about it. The SDK runs only a binary of
+        // its own version, so the advice names that version.
+        assert.ok(
+          error.message.includes(`cargo install meerkat-rpc --version ${CONTRACT_VERSION}`),
+          error.message,
+        );
         assert.match(error.message, /debian:bookworm-slim/);
         assert.match(error.message, /PATH/);
         assert.match(error.message, /MEERKAT_BIN_PATH/);

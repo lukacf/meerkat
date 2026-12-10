@@ -604,6 +604,36 @@ class StampTests(unittest.TestCase):
             gib,
         )
 
+    def test_the_sdk_glibc_floor_equals_the_release_gate_floor(self) -> None:
+        # The release refuses a Linux binary that needs a newer glibc than
+        # MEERKAT_GLIBC_FLOOR, and the SDKs refuse a host below the same
+        # number before they download. A floor raised in one place alone would
+        # let an SDK download a binary its host cannot start.
+        def floor(path: Path, pattern: str) -> tuple[int, int]:
+            text = (REPO_ROOT / path).read_text(encoding="utf-8")
+            found = re.findall(pattern, text, flags=re.MULTILINE)
+            self.assertEqual(len(found), 1, f"{path}: {found}")
+            return int(found[0][0]), int(found[0][1])
+
+        gate = floor(
+            Path("scripts/check-linux-release-binary-portability.sh"),
+            r'^MEERKAT_GLIBC_FLOOR="\$\{MEERKAT_GLIBC_FLOOR:-([0-9]+)\.([0-9]+)\}"$',
+        )
+        self.assertEqual(
+            floor(
+                Path("sdks/python/meerkat/client.py"),
+                r"^_RKAT_RPC_GLIBC_FLOOR = \(([0-9]+), ([0-9]+)\)$",
+            ),
+            gate,
+        )
+        self.assertEqual(
+            floor(
+                Path("sdks/typescript/src/client.ts"),
+                r"^const RELEASE_GLIBC_FLOOR: readonly \[number, number\] = \[([0-9]+), ([0-9]+)\];$",
+            ),
+            gate,
+        )
+
     def test_refuses_without_the_github_cli(self) -> None:
         self.assert_refused(self.fixture.stamp(with_gh=False), "the GitHub CLI (gh) is required")
 

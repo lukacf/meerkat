@@ -42,6 +42,16 @@
       "binary_sha256": "8182ab6464f485314247442a873e775ce757921b1e607f6543694bc4944275a5"
     },
     {
+      "file": "tar-long-member.tar.gz",
+      "sha256": "7a919dd264b39ab48a3570a97bcd6c16666bdf99412097cc29ed6b8d82b58d26",
+      "kind": "tar.gz",
+      "binary_name": "rkat-rpc",
+      "member_cap": 1048576,
+      "verdict": "accepted",
+      "why": "a binary of three 64 KiB pieces that does not compress, in the form the released archives have",
+      "binary_sha256": "6c232ce9a5a2f0f2d650c7d66e6ea7a6d2014e16aac927ecd320e42377df5e32"
+    },
+    {
       "file": "tar-nested-member.tar.gz",
       "sha256": "2f07ceb20a7788683e00c63c950f2afe234a219cbc02ad7763771afb596ffdd7",
       "kind": "tar.gz",
@@ -303,6 +313,26 @@
       "verdict": "accepted",
       "why": "one stored entry at the root",
       "binary_sha256": "8182ab6464f485314247442a873e775ce757921b1e607f6543694bc4944275a5"
+    },
+    {
+      "file": "zip-long-member.zip",
+      "sha256": "8456349a14a59aef6e84fa35424fe264acb54d4ba8beecf2383996f6f10754b6",
+      "kind": "zip",
+      "binary_name": "rkat-rpc.exe",
+      "member_cap": 1048576,
+      "verdict": "accepted",
+      "why": "one deflated entry of three 64 KiB pieces that does not compress",
+      "binary_sha256": "6c232ce9a5a2f0f2d650c7d66e6ea7a6d2014e16aac927ecd320e42377df5e32"
+    },
+    {
+      "file": "zip-long-member-stored.zip",
+      "sha256": "d2225c05e4d750556574a8ce17033523085342257244ee51463bd14503206008",
+      "kind": "zip",
+      "binary_name": "rkat-rpc.exe",
+      "member_cap": 1048576,
+      "verdict": "accepted",
+      "why": "one stored entry of three 64 KiB pieces",
+      "binary_sha256": "6c232ce9a5a2f0f2d650c7d66e6ea7a6d2014e16aac927ecd320e42377df5e32"
     },
     {
       "file": "zip-nested-member.zip",

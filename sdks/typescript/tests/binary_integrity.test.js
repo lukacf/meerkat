@@ -424,6 +424,38 @@ describe("rkat-rpc release download transport", () => {
     assert.deepEqual(await fetched(), Buffer.alloc(16, 120));
   });
 
+  it("says where a download could not be stored, and does not blame the connection", async () => {
+    globalThis.fetch = async () => new Response(Buffer.from("archive bytes"), { status: 200 });
+    const destination = path.join(root, "no-such-directory", "download");
+
+    await assert.rejects(MeerkatClient.fetchReleaseArchive(RELEASE_URL, destination), (error) => {
+      assert.ok(error instanceof MeerkatError);
+      assert.ok(!(error instanceof BinaryIntegrityError));
+      assert.equal(error.code, "BINARY_DOWNLOAD_FAILED");
+      assert.ok(error.message.includes(`could not be written to ${destination}`), error.message);
+      assert.match(error.message, /ENOENT/);
+      assert.match(error.message, /Nothing was installed/);
+      assert.doesNotMatch(error.message, /Failed to download/, "the connection is not at fault");
+      return true;
+    });
+  });
+
+  it(
+    "says where a download ran out of room",
+    { skip: process.platform === "linux" ? false : "needs /dev/full" },
+    async () => {
+      globalThis.fetch = async () => new Response(Buffer.from("archive bytes"), { status: 200 });
+
+      await assert.rejects(MeerkatClient.fetchReleaseArchive(RELEASE_URL, "/dev/full"), (error) => {
+        assert.equal(error.code, "BINARY_DOWNLOAD_FAILED");
+        assert.ok(error.message.includes("could not be written to /dev/full"), error.message);
+        assert.match(error.message, /ENOSPC/);
+        assert.doesNotMatch(error.message, /Failed to download/, "the connection is not at fault");
+        return true;
+      });
+    },
+  );
+
   it("refuses an endless redirect chain", async () => {
     globalThis.fetch = async (url, init) => {
       release.requests.push({ url: String(url), redirect: init?.redirect });

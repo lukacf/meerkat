@@ -1300,9 +1300,19 @@ fn nightly_memory_limited_lanes_stop_sccache_first_and_cannot_fail_softly() {
     // stops the server first, and a stop that fails (no server, no sccache)
     // must not fail the step. The lane is the step's last command, under the
     // runner's own shell, so its status is the step's, and neither the step
-    // nor its job may continue on error.
+    // nor its job may continue on error or carry a condition of its own that
+    // could skip the lane.
+    //
+    // A step is such a lane's when any command of its `run` names the
+    // script, however it is spelled, so that a new step cannot run inside
+    // the limit in another form. What follows the script's name on the
+    // lane's own line (a `|| true`, a pipe, another make target) is held by
+    // `nightly_covers_the_deferred_heavy_lanes`, which names each lane's
+    // whole line.
     const STOP: &str = "sccache --stop-server >/dev/null 2>&1 || true";
     const LANE: &str = "bash scripts/run-memory-limited ";
+    const SCRIPT: &str = "run-memory-limited";
+    const STRICT: &str = "set -euo pipefail";
     let nightly_yml = workflow_yml_path("nightly.yml");
     let doc = read_workflow(&nightly_yml);
     assert!(
@@ -1321,7 +1331,7 @@ fn nightly_memory_limited_lanes_stop_sccache_first_and_cannot_fail_softly() {
             .map(Vec::as_slice)
             .unwrap_or_default();
         for step in steps {
-            let lines: Vec<&str> = step
+            let all_lines: Vec<&str> = step
                 .get("run")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or_default()
@@ -1329,20 +1339,32 @@ fn nightly_memory_limited_lanes_stop_sccache_first_and_cannot_fail_softly() {
                 .map(str::trim)
                 .filter(|line| !line.is_empty() && !line.starts_with('#'))
                 .collect();
-            let Some(lane) = lines.iter().position(|line| line.starts_with(LANE)) else {
+            if !all_lines.iter().any(|line| line.contains(SCRIPT)) {
                 continue;
-            };
+            }
             limited.push(name.as_str());
+            // The shell's strict mode may stand first: it cannot fail and
+            // it weakens neither the stop nor the lane.
+            let lines = all_lines
+                .strip_prefix(&[STRICT])
+                .unwrap_or(all_lines.as_slice());
             assert_eq!(
                 lines.first().copied(),
                 Some(STOP),
                 "{name}: the step of a memory-limited lane first stops the sccache server, \
-                 and cannot fail on that"
+                 and cannot fail on that: {all_lines:?}"
             );
+            let lane = lines.iter().position(|line| line.contains(SCRIPT));
             assert_eq!(
                 lane,
-                lines.len() - 1,
-                "{name}: the memory-limited lane is its step's last command: {lines:?}"
+                Some(lines.len() - 1),
+                "{name}: the memory-limited lane is its step's last command, and the only \
+                 one that names the script: {all_lines:?}"
+            );
+            let lane = lines.len() - 1;
+            assert!(
+                lines[lane].starts_with(LANE),
+                "{name}: the lane runs the script as `{LANE}...`: {all_lines:?}"
             );
             // Only the packaging lane's own line may stand between the two.
             assert!(
@@ -1352,14 +1374,24 @@ fn nightly_memory_limited_lanes_stop_sccache_first_and_cannot_fail_softly() {
                     .iter()
                     .all(|line| *line == "unset CARGO_TARGET_DIR"),
                 "{name}: nothing but `unset CARGO_TARGET_DIR` stands between the stop and \
-                 the lane: {lines:?}"
+                 the lane: {all_lines:?}"
             );
             for (what, holder) in [("step", step), ("job", job)] {
+                // Written out as `false` it says what its absence says; any
+                // other value, an expression included, can continue.
                 assert!(
-                    holder.get("continue-on-error").is_none(),
+                    matches!(
+                        holder.get("continue-on-error"),
+                        None | Some(serde_json::Value::Bool(false))
+                    ),
                     "{name}: the {what} of a memory-limited lane must not continue on error"
                 );
             }
+            assert!(
+                step.get("if").is_none(),
+                "{name}: the step of a memory-limited lane has no condition of its own: a \
+                 skipped lane leaves its job green"
+            );
             assert!(
                 step.get("shell").is_none() && job.get("defaults").is_none(),
                 "{name}: a memory-limited step runs under the runner's own shell"

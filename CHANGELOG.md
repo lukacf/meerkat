@@ -223,6 +223,11 @@ them.
     woken as sessions, as before. `SurfaceScheduleMobHost::member_keyed` is
     asked with the id that record names.
 
+- Canonical transition-exclusivity checks evaluate early guards before
+  enumerating finite scalar-map payloads when their complete, nonempty
+  domain is proved. Map contents, guard order, and transition effects stay
+  unchanged; partial or unproved domains retain the original enumeration.
+
 - Generated TLA `OperationSource` samples now include optional `realm_id`
   and `job_id` fields used by recovery helpers, preserving existing sample
   order and counts.
@@ -232,6 +237,23 @@ them.
   compiler stays private to `xtask`; digest manifests and drift checks guard
   the rescheduled companion, and failed checks retain exact inputs for
   reproduction.
+
+- A model call does less work over the whole transcript, so the fixed cost
+  of a turn grows more slowly with a session's history. Before each model
+  call the agent made the model's view of the transcript twice, once for
+  the request and once for the compaction check, which only measured it;
+  each view copied every row twice; and every publication of the tool
+  application observations (`ToolApplicationObservationReader`) walked
+  every row twice. Now the compaction check reads the measures taken where
+  the request is composed, from the same view, and makes a view of its own
+  only when the session changed in between or when it compacts; a view
+  copies each row once; and the observations are walked once per transcript
+  they are published from, and not again while the transcript is unchanged.
+  For one model call with a compaction check that is one copy of every row
+  where there were four, and one walk of the observations where there were
+  four. The request sent to the model, the measures a
+  `Compactor` is given and the observations a host reads are the same byte
+  for byte, and no public type or signature changes.
 
 - `meerkat-runtime`: mark the recovery fault-injection types
   `RecoveryCandidateObservation` and `RecoveryCandidateHook` with `#[doc(hidden)]`.
@@ -325,6 +347,30 @@ them.
   field names with different payload types, including terminal-operation
   receipts. Distinct variant markers prevent TLC comparison errors without
   dropping samples; Rust kernels and stored formats are unchanged.
+
+- A run no longer fails when the model asks `tool_catalog_load` for a tool
+  that its source brought while the model was writing that answer. The load
+  reads the tool sources as they stand at the call, and a session backs the
+  deferred names its last model request mounted. A name that arrived in
+  between (a callback tool a JSON-RPC client registers while its turn runs,
+  or a tool of a host's own source whose list changes outside a model-call
+  boundary) was accepted by the load and then refused by the generated
+  authority, and that refusal failed the run (`failed to record requested
+  deferred tool authorities`, the generated authority rejecting
+  `RequestDeferredTools`; over JSON-RPC the turn was abandoned with
+  `runtime_apply_failure`). 0.9.22 has this defect. The
+  load now asks the session's visibility owner which deferred names it backs
+  and answers such a name with the released reason `temporarily_unavailable`:
+  the other names of the same load are judged as before, the run goes on,
+  and the same load in the model's next step is accepted, because the
+  boundary before that step backs the name. A name another source took over
+  since the last model request, of which the session holds no load, is
+  answered the same way. The names are read from the generated authority's
+  own state, through `ToolScope::deferred_authority_catalog` and the new
+  defaulted `ToolVisibilityOwner::deferred_tool_authority_catalog`
+  (`meerkat-core`); an owner that keeps no such catalog answers `None`, and
+  the load judges as before. The stock MCP adapter changes its tool list only
+  at a boundary, so MCP tools did not meet this.
 
 - WorkGraph waits: at a wait's deadline, a holder that its claim names by
   the session owner key of a mob member's session is woken as that member,
@@ -482,6 +528,52 @@ them.
   lookup of the mob by id re-attempts its restore, as for any store that
   could not serve. No error code, wire shape or public type changes.
 
+- A WorkGraph wait opened through `workgraph_wait` no longer misses its
+  deadline wake. 0.9.20, 0.9.21 and 0.9.22 have this defect, in two ways,
+  and their notes name neither. `workgraph_wait` arms the wait's timer, a
+  one-off schedule of the host, and then stores the wait, and a timer has
+  one run. First, a timer that became due before its wait was stored (a
+  `deadline_at` only milliseconds ahead, or a stall of the process between
+  the two steps) ran, found no such wait and completed. Second, with the
+  wait stored and no stall, a `deadline_at` with a part below the
+  millisecond: the timer was due at the deadline rounded down to the
+  millisecond and the wait counts as due at the deadline rounded up, so a
+  timer run that read its clock inside the deadline's own millisecond found
+  no wait due. On one host that left 2 of 300 such waits waiting on a
+  release build with in-memory stores, and none of 300 over SQLite stores.
+  In both cases the call returned a valid receipt and the wait stayed
+  `waiting` with no wake owed until its condition was met, a host started
+  or another wait schedule of the store ran. Three things change. The
+  timer is armed for the instant the wait counts as due, the deadline
+  rounded up to the millisecond. Once the wait is stored, the call reads
+  the store's clock again and observes a wait that counts as due by then
+  at once, in the store's own commit: the receipt holds the wait as that
+  observation left it (`timed_out`, unless its condition was met
+  meanwhile), and the host delivers its wakes as it delivers any owed
+  wake. And the run of a timer observes the timer's own wait as of the
+  instant that wait counts as due, so a timer that 0.9.20 to 0.9.22 armed
+  and stored, due at the deadline rounded down, times its wait out when it
+  fires after an upgrade: a run inside the deadline's own millisecond
+  observes the wait less than a millisecond ahead of the clock, and a run
+  before that millisecond leaves the wait as it is. The same count after
+  the repair, on the same host and build with in-memory stores: none of
+  1,500 such waits was left waiting with the timer the host arms, and none
+  of 1,500 with timers armed as those releases armed them, 54 of which ran
+  inside their deadline's own millisecond. A wait that one of those
+  releases left `waiting` past its deadline is timed out when the upgraded
+  host starts, as a start has always observed the due waits. Two limits
+  stay, both in the WorkGraph reference. A host deletes a timer that has
+  run while the store holds no wait under its name, so a wait stored after
+  its timer ran has no timer: its own call times it out all the same, and
+  a host that binds an agent, which judges a wake by its wait's timer
+  schedule, refuses its wakes, which stay owed (the limit "A timer that is
+  gone, on a host that binds an agent"; no stock host binds an agent). And
+  a caller that is dropped while its wait is being stored (a tool call
+  that reaches its time limit, for one) gets no receipt and can leave a
+  stored wait that its call never judged: where the timer had already run,
+  that wait is timed out when a host starts or another wait schedule of
+  the store runs (the entry under Known issues).
+
 - JSON-RPC no longer lists every session of the realm to answer for one.
   `session/read`, and the lookup of a session's owner that the router makes
   before a session-scoped method, listed the whole session catalog and
@@ -575,45 +667,25 @@ them.
 
 ### Known issues
 
-- Since 0.9.20, a WorkGraph wait with a near-zero timeout or a process stall
-  between timer arming and wait insertion can return successfully yet miss
-  its deadline wake. `workgraph_wait` arms the wait's timer, a one-off
-  schedule of the host due at `deadline_at`, and then stores the wait. A
-  timer that becomes due before the wait is stored can run first: its run
-  reads the due waits of the store, finds no such wait and completes, and a
-  timer has one run. The call still returns a valid receipt, and the wait
-  stays `waiting` with no wake owed. A `deadline_at` only milliseconds
-  ahead is enough for this, and so is a stall of the process between the
-  two steps that lasts past the deadline. A second cause has the same
-  result with the wait stored and no stall: a `deadline_at` with a part
-  below the millisecond. The timer is due at the deadline rounded down to
-  the millisecond, and the wait counts as due at the deadline rounded up.
-  A timer run that reads the clock inside the deadline's own millisecond
-  finds no wait due and completes, and the wait stays `waiting` with no
-  wake owed. A `deadline_at` given to the second or to the millisecond has
-  no such part and is not affected; a caller that sends the present time
-  plus a timeout at a finer precision usually sends one. Measured on one
-  host, with 300 such waits a second ahead in each run: on a release build
-  with in-memory stores 2 of 300 waits were left waiting, about 1 in 150;
-  on the same build over SQLite stores none of 300, the run reading its
-  clock about ten milliseconds after the due time there. No other host was
-  measured. In both cases the wait is not lost for good. A write of its
-  item that meets its condition ends it as before. A host also observes
-  every due wait of the store when it starts and at every run of any wait
-  schedule (another wait's timer, or a carrier), so the wait is timed out
-  then, later than its deadline, and owes its wakes from then on. A host
-  that binds an agent judges a wake by its wait's timer schedule, and a
-  host deletes a timer that has run while the store holds no wait under its
-  name: where the timer was deleted before the wait was stored, such a host
-  refuses the wait's wakes and they stay owed (the limit "A timer that is
-  gone, on a host that binds an agent" of the WorkGraph reference). No
-  stock host binds an agent. Until this is repaired, do not open a wait
-  whose `deadline_at` is only milliseconds ahead, send `deadline_at` at
-  whole-millisecond precision, and treat a wait that still reads `waiting`
-  after its `deadline_at` (`workgraph_wait_status`, `workgraph/waits`,
-  `rkat workgraph waits`) as one whose deadline wake may have been missed:
-  read the item itself. The 0.9.22 notes name neither cause, although both
-  apply to 0.9.20, 0.9.21 and 0.9.22. The repair is planned.
+- A WorkGraph wait whose caller goes away while the wait is being stored
+  can miss its deadline wake. `workgraph_wait` arms the wait's timer,
+  stores the wait and then judges the deadline once more (the entry under
+  Fixed). A caller that is dropped while its wait is being stored (a tool
+  call that reaches its time limit, for one) gets no receipt, and the
+  SQLite store completes a write whose caller is gone: the wait is then
+  stored without that last step. Where its timer had already run by then
+  (a `deadline_at` only milliseconds ahead, or a stall that lasts past the
+  deadline), the wait stays `waiting` with no wake owed. A wait stored by
+  a write whose caller was gone is judged at the next host start or the
+  next run of a wait schedule of the store: it is timed out then, later
+  than its deadline, and owes its wakes from then on. A write of its item
+  that meets its condition ends it as before. In 0.9.20, 0.9.21 and 0.9.22
+  such a wait was left whether or not its caller went away. Treat a wait
+  that still reads `waiting` after its `deadline_at`
+  (`workgraph_wait_status`, `workgraph/waits`, `rkat workgraph waits`) and
+  whose call returned no receipt as one whose deadline wake may have been
+  missed: read the item itself. The WorkGraph reference lists this as the
+  limit "A caller that goes away while its wait is being stored".
 
 ## [0.9.22] - 2026-12-10
 

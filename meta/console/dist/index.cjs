@@ -67486,12 +67486,18 @@ function agentSelectorValue(agent, selector2) {
 function configuredList(values) {
   return (values || []).map((value) => value.trim()).filter(Boolean);
 }
+function withoutBlankGroupLabel(agent) {
+  const label2 = agent.labels?.group;
+  if (label2 === void 0 || label2 === null || label2.trim()) return agent;
+  return { ...agent, group: agent.role };
+}
 function agentSectionRule(config2) {
   const selectors = configuredList(config2?.group_by);
   const configuredOrder = configuredList(config2?.section_order);
   const fallback = config2?.fallback_group?.trim() || "Agents";
   return {
-    sectionOf(chain) {
+    sectionOf(spawnChainFromRoot) {
+      const chain = spawnChainFromRoot.map(withoutBlankGroupLabel);
       const root4 = chain[0];
       if (!root4) return selectors.length > 0 ? fallback : "Domains";
       for (const candidate of chain) {
@@ -83251,14 +83257,14 @@ function useChangeSender(api, change, name2) {
   }, [waiting, listed2, endedAs]);
   return { busy, result, setResult, send, withdraw };
 }
-function GroupField({ value, onChange, error: error48 }) {
+function GroupField({ value, onChange, error: error48, hostGroup }) {
   const listId = import_react82.default.useId();
   return /* @__PURE__ */ (0, import_jsx_runtime110.jsx)(
     Field,
     {
       field: "group",
       label: "Group",
-      hint: "Optional. The section the agent is listed in; choose one or type a name. Display only.",
+      hint: hostGroup ? "The host has set this agent's group to \"".concat(hostGroup, "\" (its console_group label). The Console lists the agent there, not under this field's value. Display only.") : "Optional. The section the agent is listed in; choose one or type a name. A host's console_group label, where set, still decides. Display only.",
       error: error48,
       children: (ids) => /* @__PURE__ */ (0, import_jsx_runtime110.jsxs)(import_jsx_runtime110.Fragment, { children: [
         /* @__PURE__ */ (0, import_jsx_runtime110.jsx)(
@@ -83752,7 +83758,15 @@ function EditAgentForm({
               "data-testid": "identity-field:display_name"
             }
           ) }),
-          /* @__PURE__ */ (0, import_jsx_runtime110.jsx)(GroupField, { value: draft.group ?? "", onChange: (value) => set3("group", "group", value), error: errors.group }),
+          /* @__PURE__ */ (0, import_jsx_runtime110.jsx)(
+            GroupField,
+            {
+              value: draft.group ?? "",
+              onChange: (value) => set3("group", "group", value),
+              error: errors.group,
+              hostGroup: draft.labels.find((row) => row.key.trim() === "console_group")?.value.trim() || null
+            }
+          ),
           /* @__PURE__ */ (0, import_jsx_runtime110.jsx)(
             Field,
             {
@@ -102586,7 +102600,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "862e088cd214".trim() : "";
+  const named = true ? "3997713f27e7".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

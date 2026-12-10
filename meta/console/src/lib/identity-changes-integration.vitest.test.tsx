@@ -2291,5 +2291,17 @@ describe("long-term agents in the console", () => {
       expected_spec_digest: digest,
       set: { labels_remove: ["group"] },
     });
+    fireEvent.click(view.getByTestId("identity-cancel"));
+
+    // Where the host has set console_group, the field does not look like it
+    // decides: its hint names the host's group and says the field's value is
+    // not what the Console shows.
+    family.agents.get("scout").labels = { console_group: "Front desk", group: "Ops" };
+    await selectAgent(view, "scout");
+    fireEvent.click(view.getByTestId("roster-action:scout:edit"));
+    edit = await find(view, "identity-edit:scout");
+    await within(edit).findByTestId("identity-field:group", undefined, { timeout: 5_000 });
+    expect(within(edit).getByText(/The host has set this agent's group to "Front desk" \(its console_group label\)\. The Console lists the agent there, not under this field's value\./)).toBeTruthy();
+    expect(within(edit).queryByText(/Optional\. The section the agent is listed in/)).toBeNull();
   }, 60_000);
 });

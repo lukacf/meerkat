@@ -576,16 +576,29 @@ function useChangeSender(api: IdentityChangesApi, change: IdentityChangeKind, na
 
 /**
  * The display group: the section the sidebar, the roster and the topology
- * list the agent in. It offers the sections and takes any other name, which
- * is then a section of its own. Display only: it grants and refuses nothing.
+ * list the agent in. It offers the sections and takes any other name; a name
+ * that contains a section's word (coordinator, personal, internal, domain,
+ * specialist, responder, communication) is listed in that section, any other
+ * as a section of its own. A host's `console_group` label, where the agent
+ * carries one, still decides; the hint then says so and names it, so the
+ * field does not look like it decides. Display only: it grants and refuses
+ * nothing.
  */
-function GroupField({ value, onChange, error }: { value: string; onChange: (value: string) => void; error?: Said }) {
+function GroupField({ value, onChange, error, hostGroup }: {
+  value: string;
+  onChange: (value: string) => void;
+  error?: Said;
+  /** The agent's `console_group` label, where the host has set one. */
+  hostGroup?: string | null;
+}) {
   const listId = React.useId();
   return (
     <Field
       field="group"
       label="Group"
-      hint="Optional. The section the agent is listed in; choose one or type a name. Display only."
+      hint={hostGroup
+        ? `The host has set this agent's group to "${hostGroup}" (its console_group label). The Console lists the agent there, not under this field's value. Display only.`
+        : "Optional. The section the agent is listed in; choose one or type a name. A host's console_group label, where set, still decides. Display only."}
       error={error}
     >
       {(ids) => (
@@ -1348,7 +1361,12 @@ export function EditAgentForm({
                 />
               )}
             </Field>
-            <GroupField value={draft.group ?? ""} onChange={(value) => set("group", "group", value)} error={errors.group} />
+            <GroupField
+              value={draft.group ?? ""}
+              onChange={(value) => set("group", "group", value)}
+              error={errors.group}
+              hostGroup={draft.labels.find((row) => row.key.trim() === "console_group")?.value.trim() || null}
+            />
             <Field
               field="instructions"
               label="Instructions"

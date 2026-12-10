@@ -17,6 +17,8 @@ import {
   type AgentRecord,
 } from "../lib/identity-changes";
 import { topologyGrouping } from "../lib/topology-relations";
+import { buildGraph, type TopoAgent } from "../../../packages/console-components/src/topology/data";
+import { buildTopologyView, fallbackTopologyStatus } from "../../../packages/console-components/src/topology/view-model";
 import { AgentDirectoryProvider, createAgentDirectory } from "../../../packages/console-components/src/panel-kit";
 import { RosterPanel } from "./RosterPanel";
 import { __sidebarTest } from "./Sidebar";
@@ -49,9 +51,26 @@ function sidebarSections(agents: ConsoleAgent[], config?: ConsoleAgentListConfig
   return out;
 }
 
+/** The topology's lane of each member, as the map draws it: through the map's
+ * own view model, so a helper's lane is the one the map gives it. */
 function topologySections(agents: ConsoleAgent[], config?: ConsoleAgentListConfig): Record<string, string> {
   const grouping = topologyGrouping(config);
-  return Object.fromEntries(agents.map((agent) => [agent.member_id, grouping.sectionOf(agent)]));
+  const nodes = agents.map((agent) => ({
+    identity: `mk1|ops|${agent.member_id}`,
+    ref: { id: `mk1|ops|${agent.member_id}`, authority: "ops", identity: agent.member_id },
+    role: agent.role || "",
+    labels: { ...(agent.labels || {}) },
+    wired_to: [],
+  }));
+  const graph = buildGraph(nodes, agents, {});
+  const view = buildTopologyView(graph, {
+    statusOf: (entry: TopoAgent) => fallbackTopologyStatus(entry, false),
+    sectionOf: (entry: TopoAgent) => grouping.sectionOf(entry.agent ?? (entry as unknown as ConsoleAgent)),
+    sectionOrder: [...grouping.order],
+  });
+  return Object.fromEntries(view.nodes
+    .filter((node) => node.kind !== "source" && node.lane)
+    .map((node) => [node.id, String(node.lane)]));
 }
 
 function rosterSections(agents: ConsoleAgent[], config?: ConsoleAgentListConfig): Record<string, string> {
@@ -109,13 +128,57 @@ describe("the section rule", () => {
     expect(rule.sectionOf([declared])).toBe("Coordinators");
   });
 
-  it("ignores an empty or blank explicit group", () => {
-    expect(rule.sectionOf([member("m", "router", { group: "  " })])).toBe(bucketOf({ group: "  ", role: "router" }));
+  it("reads an empty or blank group label as no label at all", () => {
+    // The gateway sends a present label's value as `group` and the role when
+    // the label is absent; a blank label must file the member as an absent
+    // one does. "internal-audit" is filed by its group words only, so a rule
+    // that read the blank `group` field would answer "Domains".
+    const absent = member("m", "internal-audit");
+    expect(rule.sectionOf([absent])).toBe("Internal");
+    for (const blank of ["", "  ", "\t"]) {
+      expect(rule.sectionOf([member("m", "internal-audit", { group: blank })]), JSON.stringify(blank)).toBe("Internal");
+    }
     expect(rule.sectionOf([member("m", "scribe", { console_group: "", group: "" })])).toBe("Internal");
+    const configured = agentSectionRule({ group_by: ["group"], fallback_group: "Unfiled" });
+    expect(configured.sectionOf([member("m", "internal-audit", { group: "  " })])).toBe("internal-audit");
   });
 
   it("keeps today's answer for a member without an explicit group", () => {
     for (const plain of [plainRouter, plainScribe, plainLead]) expect(rule.sectionOf([plain])).toBe(bucketOf(plain));
+  });
+
+  it("answers exactly as main's bucket rule for every member without an explicit group", () => {
+    // Main's rule before this change (console/src/lib/agent-buckets.ts at
+    // 87e56a7cb2), copied verbatim: the no-explicit path must answer as it.
+    const mainBucketOf = (a: { group?: string | null; role?: string | null; kind?: string | null }) => {
+      const g = (a.group || "").toLowerCase();
+      const p = (a.role || a.kind || "").toLowerCase();
+      if (g.includes("coordinator")) return "Coordinators";
+      if (g.includes("personal")) return "Personal";
+      if (g.includes("internal")) return "Internal";
+      if (g.includes("domain") || g.includes("responder") || g.includes("communication") || g.includes("specialist")) return "Domains";
+      if (p.includes("coord") || p.includes("triage") || p.includes("router") || p.includes("commander")) return "Coordinators";
+      if (p.includes("personal") || p.includes("identity") || p.includes("lead")) return "Personal";
+      if (p.includes("gate") || p.includes("monitor") || p.includes("scribe")) return "Internal";
+      return "Domains";
+    };
+    // The gateway's `group` without a label is the role; a member from an
+    // older gateway may carry neither, or a kind only. Every word main's rule
+    // reads, in every field it reads them from.
+    const words = ["", "coordinator", "triage", "router", "commander", "personal", "identity", "lead",
+      "gate", "monitor", "scribe", "internal", "domain", "responder", "communication", "specialist",
+      "Coordinators", "Other", "ops", "analyst"];
+    let checked = 0;
+    for (const role of words) {
+      for (const group of [undefined, role, ...words]) {
+        for (const kind of [undefined, "health_monitor", "agent"]) {
+          const agent = { role: role || undefined, group, kind, labels: {} };
+          expect(rule.sectionOf([agent]), JSON.stringify(agent)).toBe(mainBucketOf(agent));
+          checked += 1;
+        }
+      }
+    }
+    expect(checked).toBeGreaterThan(1000);
   });
 
   it("files a spawned member with its chain's root", () => {
@@ -132,7 +195,12 @@ describe("the section rule", () => {
 });
 
 describe("the three views agree", () => {
-  const agents = [triageOps, routerSpecialist, declared, plainRouter, plainScribe, plainLead];
+  // A helper started by the triage lead, with an explicit group of its own
+  // that differs from its starter's: every view lists it with its starter.
+  const helper = member("helper-1", "scribe", { group: "Internal", spawned_by: "triage-ops" });
+  // A blank group label is no group: filed as without the label.
+  const blankGroup = member("blank-group", "internal-audit", { group: "   " });
+  const agents = [triageOps, routerSpecialist, declared, plainRouter, plainScribe, plainLead, helper, blankGroup];
 
   it("without selectors", () => {
     const expected = {
@@ -142,6 +210,8 @@ describe("the three views agree", () => {
       "plain-router": "Coordinators",
       "plain-scribe": "Internal",
       "plain-lead": "Personal",
+      "helper-1": "Ops",
+      "blank-group": "Internal",
     };
     expect(sidebarSections(agents)).toEqual(expected);
     expect(topologySections(agents)).toEqual(expected);
@@ -160,10 +230,31 @@ describe("the three views agree", () => {
       "plain-scribe": "Unfiled",
       "plain-lead": "Unfiled",
       desked: "Front",
+      "helper-1": "Ops",
+      "blank-group": "Unfiled",
     };
     expect(sidebarSections(all, config)).toEqual(expected);
     expect(topologySections(all, config)).toEqual(expected);
     expect(rosterSections(all, config)).toEqual(expected);
+  });
+
+  it("with a selector of the group field", () => {
+    // The `group` selector reads the gateway's group field: the label where
+    // set, else the role, and for a blank label the role too.
+    const config: ConsoleAgentListConfig = { group_by: ["group"], fallback_group: "Unfiled" };
+    const expected = {
+      "triage-ops": "Ops",
+      "router-specialist": "Specialists",
+      declared: "Ops",
+      "plain-router": "router",
+      "plain-scribe": "scribe",
+      "plain-lead": "lead",
+      "helper-1": "Ops",
+      "blank-group": "internal-audit",
+    };
+    expect(sidebarSections(agents, config)).toEqual(expected);
+    expect(topologySections(agents, config)).toEqual(expected);
+    expect(rosterSections(agents, config)).toEqual(expected);
   });
 });
 

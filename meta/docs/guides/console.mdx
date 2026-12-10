@@ -361,14 +361,20 @@ collapse_single_subgroup = true
 The sidebar, the roster panel and the topology use one rule, so an agent is listed in the same section in all three:
 
 1. **Selectors.** When `agent_list.group_by` names any selectors, the first value they find wins. The selectors are searched from the top of the agent's spawn chain down to the agent.
-2. **Explicit group.** Otherwise, the label `console_group` decides. Without it, the label `group` decides. A host's `console_group` wins over `group` when both are present. A group that names a section files the agent there: `Coordinators`, `Personal`, `Domains`, `Internal` or `Other`, singular or plural, in any case, and the words `specialist`, `responder` and `communication` name `Domains`. Any other group is listed as a section of its own name. The role's name is never read when a group is explicit.
+2. **Explicit group.** Otherwise, the label `console_group` decides. Without it, the label `group` decides. A host's `console_group` wins over `group` when both are present. A group whose name contains one of these words, in any case, is listed in that word's section:
+   - `coordinator`: Coordinators;
+   - `personal`: Personal;
+   - `internal`: Internal;
+   - `domain`, `specialist`, `responder` or `communication`: Domains.
+
+   So `Internal audit` is listed under Internal and `Specialists` under Domains. A group named exactly `Other` or `Others` is listed under Other. Any other group is listed as a section of its own name; two groups that differ only by case are two sections. The role's name is never read when a group is explicit. A label whose value is empty or only spaces is no explicit group: the agent is listed as if it had no such label.
 3. **Missing.** An agent without an explicit group is listed as before:
    - in the configuration's `fallback_group` (default `Agents`) when the console names selectors;
    - otherwise in the section the role's words suggest, `Domains` when they suggest none.
 
-A helper is listed in the section of the agent that started it. The New agent and Edit forms set the label `group` through their Group field, which offers the sections and takes any other name.
+A helper is listed in the section of the agent that started it; its own group is not read. The New agent and Edit forms set the label `group` through their Group field, which offers the sections and takes any other name. Where an agent also carries `console_group`, that label still decides, whatever the Group field says; the Edit form's hint then names the host's group and says the field's value is not what the Console shows.
 
-The group is for display only. Nothing but these three views reads it, and it grants and refuses nothing. A host whose own access rules select agents by the label `group` has chosen to give the label that meaning itself.
+The group is for display only in the Console: nothing but these three views reads it there. The New agent form now writes the label `group`, and a host whose access rules select agents by that label reads it as an access attribute too.
 
 A sidebar button can open a stock `control`, link to an `href`, or dock an operator `panel`. A `panel` is a same-origin path (one leading `/`, at most 2048 UTF-8 bytes, no whitespace, control characters or backslashes, and no `.` or `..` segment in any spelling, `%2e` included) that the console shows in a docked frame. The path is used exactly as written; surrounding whitespace is refused, not trimmed. It cannot be combined with `control` or `href`; an invalid button is dropped.
 

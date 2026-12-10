@@ -23,8 +23,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   display group, the section the sidebar, the roster panel and the topology
   list it in. It offers the sections (Personal, Coordinators, Domains,
   Internal, Other) and takes any other name, trimmed; it is stored as the
-  label `group`, and an emptied field takes the label off. Display only: it
-  grants and refuses nothing.
+  label `group`, and an emptied field takes the label off. A host's
+  `console_group` label, where an agent carries one, still decides; the Edit
+  form's hint then names that group and says the field's value is not what
+  the Console shows. Display only in the Console: its views are the only
+  readers there. The New agent form now writes the label `group`, and a host
+  whose access rules select agents by that label reads it as an access
+  attribute too (see the console guide, "Which section an agent is listed
+  in").
 
 - The gateway writes a line for each member its start leaves broken, with
   the reason: `the mob's start left this member broken` at WARN, with
@@ -159,13 +165,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   (`console_group`, else `group`), then the default as before. Three things
   change:
   - The roster panel now follows the configured selectors, fallback group
-    and section order, and lists a helper with the agent that started it.
-  - A group that names no section is listed as a section of its own name.
-    Before, it fell back to the section the role's name suggested.
+    and section order, and lists a helper in the section of the agent that
+    started it, as the sidebar did. The topology already drew a helper in
+    its starter's lane and still does.
+  - A group whose name contains none of the section words (coordinator,
+    personal, internal, domain, specialist, responder, communication) is
+    listed as a section of its own name; `Other` as the whole name is
+    listed under Other. Before, such a group fell back to the section the
+    role's name suggested.
   - With selectors, an agent they give no value has its explicit group
     before the fallback group.
-  An agent without an explicit group is listed as before in the sidebar and
-  the topology.
+  - A `group` label that is empty or only spaces is no group: the agent is
+    listed as if it had no such label (the gateway still accepts and keeps
+    the value). Before, the sidebar read its role's words only, so a role
+    such as `internal-audit` that names a section only by its group words
+    was listed under Domains.
+  An agent without a `group` or `console_group` label is listed as before
+  in the sidebar and the topology.
 
 - Forge: a start that Forge runs follows the steps the application reports
   (an application built by this Forge reports them, and Forge shows them)

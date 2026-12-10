@@ -104,6 +104,18 @@ function configuredList(values: readonly string[] | undefined): string[] {
 }
 
 /**
+ * An agent as the rule reads it: a `group` label that is empty after
+ * trimming is no group at all. The gateway sends the label's value as the
+ * agent's `group` field when the label is present, and the role when it is
+ * absent, so a blank label is read as an absent one: the role stands in.
+ */
+function withoutBlankGroupLabel<T extends AgentSectionFields>(agent: T): T {
+  const label = agent.labels?.group;
+  if (label === undefined || label === null || label.trim()) return agent;
+  return { ...agent, group: agent.role };
+}
+
+/**
  * The one section rule: the host's `agent_list.group_by` selectors where its
  * console configuration names any (searched from the chain's root down), then
  * the root's explicit group (`labels.console_group`, else `labels.group`),
@@ -115,7 +127,8 @@ export function agentSectionRule(config: ConsoleAgentListConfig | null | undefin
   const configuredOrder = configuredList(config?.section_order);
   const fallback = config?.fallback_group?.trim() || "Agents";
   return {
-    sectionOf(chain) {
+    sectionOf(spawnChainFromRoot) {
+      const chain = spawnChainFromRoot.map(withoutBlankGroupLabel);
       const root = chain[0];
       if (!root) return selectors.length > 0 ? fallback : "Domains";
       for (const candidate of chain) {

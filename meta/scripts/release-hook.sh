@@ -75,7 +75,11 @@ if [ -f "$TOPLEVEL/scripts/check_inrepo_version_pins.py" ]; then
   PIN_CHECK="$(python3 "$TOPLEVEL/scripts/check_inrepo_version_pins.py" --root "$TOPLEVEL" 2>&1)" || PIN_STATUS=$?
   if [ "$PIN_STATUS" -ne 0 ]; then
     printf '%s\n' "$PIN_CHECK" >&2
-    echo "release-hook: the in-repo pin check fails on the bumped tree; nothing is staged. Put right what it lists and run the hook again: the files the bump wrote are left modified, and the run that completes stages them." >&2
+    KEPT_NOTE=""
+    if [ -f "$MOVED_PINS" ]; then
+      KEPT_NOTE=" The other products' manifests it moved are named in ${MOVED_PINS#"$TOPLEVEL/"}, which that run removes."
+    fi
+    echo "release-hook: the in-repo pin check fails on the bumped tree; nothing is staged. Put right what it lists and run the hook again: the files the bump wrote are left modified, and the run that completes stages them.$KEPT_NOTE" >&2
     exit "$PIN_STATUS"
   fi
 fi

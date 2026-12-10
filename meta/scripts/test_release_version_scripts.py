@@ -294,12 +294,19 @@ class ReleaseVersionScriptsTests(unittest.TestCase):
     def assertStoppedBeforeStaging(self, top, hook):
         """The hook ended with the check's failure: the bump is made, nothing is staged, and a second run is not skipped."""
         self.assertEqual(hook.returncode, 1, hook.stdout + hook.stderr)
-        # The hook's own line ends what it prints.
+        # The hook's own line ends what it prints, and names the list of moved
+        # manifests where the run keeps one.
+        last = hook.stderr.rstrip().splitlines()[-1]
         self.assertTrue(
-            hook.stderr.rstrip().splitlines()[-1].startswith(
+            last.startswith(
                 "release-hook: the in-repo pin check fails on the bumped tree; nothing is staged"
             ),
             hook.stderr,
+        )
+        self.assertEqual(
+            "named in meta/.release-hook-moved-pins, which that run removes." in last,
+            (top / "meta/.release-hook-moved-pins").exists(),
+            last,
         )
         self.assertNotIn("release-hook: staging SDK version files", hook.stdout)
         self.assertEqual(self.staged_in(top), [])
@@ -359,6 +366,25 @@ class ReleaseVersionScriptsTests(unittest.TestCase):
         )
         self.assertFalse(kept.exists())
         self.assertEqual((top / "meta/.release-hook-done").read_text(), "0.8.1\n")
+
+    def test_release_hook_names_the_kept_list_only_where_a_run_keeps_one(self):
+        # The closing line of a stopped run points at the list of moved
+        # manifests. A run whose bump moves none keeps no list, and its
+        # closing line names no file that is not there.
+        top = self.joined_repository({"connect/README.md": "Install `meerkat-meta==0.8.0`.\n"})
+        kept = top / "meta/.release-hook-moved-pins"
+
+        first = self.release_in(top, check=False)
+        self.assertStoppedBeforeStaging(top, first)
+        self.assertTrue(kept.exists())
+
+        # The manifests are moved by now; with the list taken away, a second
+        # run's bump moves nothing and has nothing to keep.
+        kept.unlink()
+        second = self.release_in(top, check=False)
+        self.assertStoppedBeforeStaging(top, second)
+        self.assertFalse(kept.exists())
+        self.assertNotIn(".release-hook-moved-pins", second.stderr)
 
     def test_release_hook_stages_no_file_kept_for_another_version(self):
         # The names a stopped run keeps belong to its version. A list left by

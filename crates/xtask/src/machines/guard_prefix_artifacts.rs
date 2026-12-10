@@ -15,7 +15,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::VerifyProfile;
-use crate::private_machine_codegen::render_machine_guard_prefix_admission;
+use crate::private_machine_codegen::{
+    CanonicalGuardPrefixInputs, MachineGuardPrefixAdmission, render_machine_guard_prefix_admission,
+};
 
 pub(super) const MANIFEST_NAME: &str = "exclusivity-optimized.sha256.json";
 const RECEIPT_NAME: &str = "guard-prefix-admission.json";
@@ -94,6 +96,18 @@ fn candidate(
     config: &str,
 ) -> Result<Candidate> {
     let admission = render_machine_guard_prefix_admission(schema, model, incoming, config)?;
+    Ok(candidate_from_admission(
+        profile, model, incoming, config, admission,
+    ))
+}
+
+fn candidate_from_admission(
+    profile: RequestedProfile,
+    model: &str,
+    incoming: &str,
+    config: &str,
+    admission: Option<MachineGuardPrefixAdmission>,
+) -> Candidate {
     let (
         output,
         admission_profile,
@@ -131,7 +145,7 @@ fn candidate(
         domain_recipes,
         binding_orders,
     };
-    Ok(Candidate { output, digest })
+    Candidate { output, digest }
 }
 
 fn ensure_deterministic(first: &Candidate, second: &Candidate) -> Result<()> {
@@ -145,33 +159,35 @@ fn ensure_deterministic(first: &Candidate, second: &Candidate) -> Result<()> {
 
 /// The ordinary generated companion is still the input. This small committed
 /// manifest pins the exact optimized bytes without checking in another model.
-/// Each entry is generated twice with fresh compiler/resolver state.
+/// Each entry is generated twice with fresh compiler/resolver state. The public
+/// and private canonical renderings are compared once and shared only within
+/// this call; optimized output and proof are independently computed each time.
 pub(super) fn render_manifest(schema: &MachineSchema) -> Result<String> {
     let canonical = render_machine_verification_artifacts(schema)?;
-    let private = crate::private_machine_codegen::render_machine_verification_artifacts(schema)?;
+    let private = CanonicalGuardPrefixInputs::new(schema)?;
     ensure!(
-        canonical.model == private.model
-            && canonical.exclusivity_model == private.exclusivity_model
-            && canonical.exclusivity_ci_cfg == private.exclusivity_ci_cfg
-            && canonical.exclusivity_deep_cfg == private.exclusivity_deep_cfg,
+        private.matches(
+            &canonical.model,
+            &canonical.exclusivity_model,
+            &canonical.exclusivity_ci_cfg,
+            &canonical.exclusivity_deep_cfg,
+        ),
         "private compiler host changed canonical verification artifacts"
     );
-    drop(private);
     let render = |profile, config: &str| -> Result<ProfileDigest> {
-        let first = candidate(
-            schema,
-            profile,
-            &canonical.model,
-            &canonical.exclusivity_model,
-            config,
-        )?;
-        let second = candidate(
-            schema,
-            profile,
-            &canonical.model,
-            &canonical.exclusivity_model,
-            config,
-        )?;
+        let render_candidate = || -> Result<Candidate> {
+            let admission =
+                private.admit(&canonical.model, &canonical.exclusivity_model, config)?;
+            Ok(candidate_from_admission(
+                profile,
+                &canonical.model,
+                &canonical.exclusivity_model,
+                config,
+                admission,
+            ))
+        };
+        let first = render_candidate()?;
+        let second = render_candidate()?;
         ensure_deterministic(&first, &second)?;
         Ok(first.digest)
     };
@@ -396,8 +412,12 @@ fn prepare_in<'a>(
 #[cfg(test)]
 mod tests {
     #![allow(clippy::expect_used)]
+    use super::super::guard_prefix_controls::fixture as integrity_fixture;
     use super::*;
 
+    // Mutation cases use the small admitted schema; the first test keeps the
+    // real Meerkat Ci/Deep integration. Every case still renders and verifies
+    // afresh because nextest starts a separate process for each test.
     fn write_fixture(schema: &MachineSchema) -> tempfile::TempDir {
         let directory = tempfile::tempdir().expect("fixture");
         let canonical = render_machine_verification_artifacts(schema).expect("canonical");
@@ -432,7 +452,7 @@ mod tests {
 
     #[test]
     fn every_staged_file_is_bound_to_trusted_bytes() {
-        let schema = meerkat_machine_schema::catalog::dsl::dsl_meerkat_machine();
+        let schema = integrity_fixture();
         let original = write_fixture(&schema);
         for name in [
             "model.tla",
@@ -462,7 +482,7 @@ mod tests {
 
     #[test]
     fn changing_output_and_adjacent_receipt_cannot_bless_new_bytes() {
-        let schema = meerkat_machine_schema::catalog::dsl::dsl_meerkat_machine();
+        let schema = integrity_fixture();
         let original = write_fixture(&schema);
         let prepared = prepare(original.path(), &schema, VerifyProfile::Deep)
             .expect("prepare")
@@ -481,7 +501,7 @@ mod tests {
 
     #[test]
     fn missing_malformed_or_changed_committed_expectations_are_hard_errors() {
-        let schema = meerkat_machine_schema::catalog::dsl::dsl_meerkat_machine();
+        let schema = integrity_fixture();
         let original = write_fixture(&schema);
         let prepared = prepare(original.path(), &schema, VerifyProfile::Deep)
             .expect("prepare")
@@ -523,7 +543,7 @@ mod tests {
 
     #[test]
     fn requested_profile_is_bound_independently_of_config_bytes() {
-        let schema = meerkat_machine_schema::catalog::dsl::dsl_meerkat_machine();
+        let schema = integrity_fixture();
         let original = write_fixture(&schema);
         let prepared = prepare(original.path(), &schema, VerifyProfile::Deep)
             .expect("prepare")
@@ -543,7 +563,7 @@ mod tests {
 
     #[test]
     fn fresh_generation_compares_whole_output_and_proof() {
-        let schema = meerkat_machine_schema::catalog::dsl::dsl_meerkat_machine();
+        let schema = integrity_fixture();
         let canonical = render_machine_verification_artifacts(&schema).expect("canonical");
         let first = candidate(
             &schema,
@@ -553,6 +573,8 @@ mod tests {
             &canonical.exclusivity_deep_cfg,
         )
         .expect("candidate");
+        assert_eq!(first.digest.disposition, Disposition::Optimized);
+        assert!(!first.digest.binding_orders.is_empty());
         let mut changed_output = first.clone();
         changed_output.output.push('\n');
         assert!(ensure_deterministic(&first, &changed_output).is_err());
@@ -566,7 +588,7 @@ mod tests {
 
     #[test]
     fn original_input_mutation_after_admission_is_refused() {
-        let schema = meerkat_machine_schema::catalog::dsl::dsl_meerkat_machine();
+        let schema = integrity_fixture();
         let original = write_fixture(&schema);
         for name in ["model.tla", "exclusivity.tla", "exclusivity-deep.cfg"] {
             let saved = fs::read(original.path().join(name)).expect("input");
@@ -585,7 +607,7 @@ mod tests {
 
     #[test]
     fn custom_input_fallback_needs_no_generated_manifest() {
-        let schema = meerkat_machine_schema::catalog::dsl::dsl_meerkat_machine();
+        let schema = integrity_fixture();
         let original = write_fixture(&schema);
         let companion = fs::read_to_string(original.path().join("exclusivity.tla"))
             .expect("input")
@@ -611,7 +633,7 @@ mod tests {
 
     #[test]
     fn successful_bundle_is_removed_without_retained_artifacts() {
-        let schema = meerkat_machine_schema::catalog::dsl::dsl_meerkat_machine();
+        let schema = integrity_fixture();
         let original = write_fixture(&schema);
         let artifacts = tempfile::tempdir().expect("artifact root");
         let prepared = prepare_in(
@@ -638,7 +660,7 @@ mod tests {
     #[cfg(unix)]
     fn failed_bundle_keeps_actual_bytes_and_original_checker_status() {
         use std::os::unix::process::ExitStatusExt;
-        let schema = meerkat_machine_schema::catalog::dsl::dsl_meerkat_machine();
+        let schema = integrity_fixture();
         let original = write_fixture(&schema);
         let artifacts = tempfile::tempdir().expect("artifact root");
         let prepared = prepare_in(
@@ -688,7 +710,7 @@ mod tests {
 
     #[test]
     fn failed_diagnostic_write_cannot_discard_inputs_or_mask_incomplete() {
-        let schema = meerkat_machine_schema::catalog::dsl::dsl_meerkat_machine();
+        let schema = integrity_fixture();
         let original = write_fixture(&schema);
         let artifacts = tempfile::tempdir().expect("artifact root");
         let prepared = prepare_in(

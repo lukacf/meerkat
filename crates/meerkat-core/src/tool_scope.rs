@@ -1723,6 +1723,17 @@ impl ToolScope {
     }
 
     /// Build a scope with an explicit generated durable visibility owner.
+    ///
+    /// The owner may be one an earlier build of the same session left in
+    /// place, and its state may name tools this build does not mount, mounts
+    /// from another source or no longer defers: a deferred tool the session
+    /// loaded, a filter or an inherited ceiling. Both authority catalogs are
+    /// therefore extended from the owner's current state before they replace
+    /// the owner's, as the boundary refresh and the restore extend theirs.
+    /// The state comes first: a name it holds keeps the identity it was
+    /// witnessed with, so the replacement is never refused for a name of the
+    /// state and never binds that name to another source's tool. Projection
+    /// still compares each mounted tool's source with its witness.
     pub fn new_with_visibility_owner(
         base_tools: Arc<[Arc<ToolDef>]>,
         control_tool_names: HashSet<ToolName>,
@@ -1731,11 +1742,27 @@ impl ToolScope {
     ) -> Result<Self, ToolScopeApplyError> {
         let deferred_tool_names: ToolNameSet = deferred_tool_names.into_iter().collect();
         let visibility_owner = visibility_owner.owner();
-        visibility_owner.replace_deferred_tool_authority_catalog(
-            deferred_authority_catalog_for_base_tools(&base_tools, &deferred_tool_names),
-        )?;
-        visibility_owner
-            .replace_filter_tool_authority_catalog(base_tool_authority_catalog(&base_tools))?;
+        let current_visibility_state = visibility_owner.visibility_state()?;
+
+        let mut deferred_authority_catalog = std::collections::BTreeMap::new();
+        extend_deferred_authority_catalog_from_visibility_state(
+            &mut deferred_authority_catalog,
+            &current_visibility_state,
+        );
+        for (name, witness) in
+            deferred_authority_catalog_for_base_tools(&base_tools, &deferred_tool_names)
+        {
+            deferred_authority_catalog.entry(name).or_insert(witness);
+        }
+        visibility_owner.replace_deferred_tool_authority_catalog(deferred_authority_catalog)?;
+
+        let mut filter_authority_catalog = base_tool_authority_catalog(&base_tools);
+        extend_filter_authority_catalog_from_visibility_state(
+            &mut filter_authority_catalog,
+            &current_visibility_state,
+        );
+        pin_inherited_ceiling_witnesses(&mut filter_authority_catalog, &current_visibility_state);
+        visibility_owner.replace_filter_tool_authority_catalog(filter_authority_catalog)?;
 
         Ok(Self::build_with_visibility_owner(
             base_tools,

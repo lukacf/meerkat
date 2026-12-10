@@ -534,14 +534,15 @@ sends every permitted tool with every request.
   from the stored one until the host declares the update
   (`declare_spec_update`), as it does for a changed deny list. A member
   whose process starts again is built under the new sub-table and keeps a
-  tool it had loaded from the catalog. One limit in 0.9.22: a member that
-  had loaded a tool and is built again in the same process, on a runtime
-  registration that outlived its session's task, under `mode = "inline"` or
-  a pin of that tool is refused that build, with the catalog's refusal,
-  until the process is restarted; a cold start builds it. Only recovery
-  paths leave such a registration (a session task that ended by a fault, a
-  failed hot-swap rollback, a restore over a registration without an
-  owner).
+  tool it had loaded from the catalog. One limit of 0.9.22, lifted in the
+  release after it: a member that had loaded a tool and is built again in
+  the same process, on a runtime registration that outlived its session's
+  task, under `mode = "inline"` or a pin of that tool is refused that
+  build, with the catalog's refusal, until the process is restarted; a cold
+  start builds it. Only recovery paths leave such a registration (a session
+  task that ended by a fault, a failed hot-swap rollback, a restore over a
+  registration without an owner). From the release after 0.9.22 that build
+  is not refused, and the member keeps the tool it had loaded.
 - **Who carries the key.** It is a host's declaration. These carry it:
   - a mob definition written as TOML and handed to a Meta gateway at its
     start;

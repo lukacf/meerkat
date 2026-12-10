@@ -35,6 +35,34 @@ them.
 
 ## [Unreleased]
 
+### Fixed
+
+- A session that had loaded a tool from the catalog (`tool_catalog_load`) is
+  built again on a runtime registration that outlived its session's task.
+  Up to 0.9.22 that build was refused (`failed to install tool visibility
+  authority catalog`, the generated authority rejecting
+  `ReplaceDeferredToolAuthorityCatalog`) whenever the loaded tool was not
+  among the tools that could wait at the new build: a tool no dispatcher of
+  the build carried, such as one its server no longer listed or had not
+  listed yet; a tool the build held inline; a same-name tool of another
+  source. In 0.9.22 that includes a member built under `mode = "inline"` or
+  a pin of that tool (`[profiles.<name>.tools.discovery]`), the limit its
+  notes and the mobs guide name. The session could not be built again in
+  that process and built only after a restart. The same refusal, of
+  `ReplaceFilterToolAuthorityCatalog`, met a build whose session held a tool
+  filter or an inherited tool ceiling that names a tool the build did not
+  mount. The first step of a build now extends both authority catalogs from
+  what the registration holds before it replaces them, as each model-call
+  boundary and a restore already did. A name the registration holds keeps
+  the identity it was witnessed with, so the build is not refused for it
+  and a same-name tool of another source does not take its place. A loaded
+  tool the build holds inline is sent with every request. One that no tool
+  of the build carries is not offered, and is offered again without a
+  second load once a boundary mounts it. Only recovery paths leave such a
+  registration (a session task that ended by a fault, a failed hot-swap
+  rollback, a restore over a registration without an owner), and the build
+  step and the guard are in the source since 0.9.0.
+
 ## [0.9.22] - 2026-12-10
 
 ### Breaking

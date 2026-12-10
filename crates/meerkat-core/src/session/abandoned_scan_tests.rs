@@ -8,7 +8,8 @@
 //! what the dropped scan could not have changed, as a scan that returned an
 //! error does: a committed boundary below that scan's first row, and the
 //! exact prefix a session decoded from a whole document derives from its
-//! rows.
+//! rows. And it leaves in place what the session was given since the dropped
+//! scan: a boundary installed in between.
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -290,5 +291,49 @@ async fn a_session_decoded_from_a_whole_document_answers_its_prefix_after_a_drop
         Some(exact_prefix_of(session.messages())),
         "the session derives the exact prefix of the rows it holds"
     );
+    assert_answers_are_of_the_rows(&session, "after the scan that followed the dropped one");
+}
+
+/// A boundary the session is given after a scan was dropped, as an
+/// acknowledged commit installs one, is of the rows as they stand. The scan
+/// after the dropped one leaves it in place: the session's committed
+/// boundary is still that one, not the older boundary that was set aside
+/// for the dropped scan.
+#[tokio::test]
+async fn a_boundary_installed_after_a_dropped_scan_is_still_the_committed_one() {
+    let mut session = Session::new();
+    session.push(text_row("the first committed row"));
+    session.push(text_row("the second committed row"));
+    assert!(
+        session.install_exact_message_row_prefix(exact_prefix_of(session.messages())),
+        "the two rows are a committed boundary"
+    );
+    session.push(image_row(0));
+    session.push(image_row(1));
+
+    externalize_and_drop_at_the_second_put(&mut session, 2).await;
+    assert!(
+        names_a_blob(&session.messages()[2]),
+        "the dropped scan changed the third row, after the committed boundary"
+    );
+
+    let installed = exact_prefix_of(session.messages());
+    assert!(
+        session.install_exact_message_row_prefix(installed.clone()),
+        "the four rows as they stand are the new committed boundary"
+    );
+    assert_eq!(session.messages.committed_row_prefix_count(), Some(4));
+
+    session
+        .externalize_media(&StallingStore::completing(0), 4)
+        .await
+        .expect("a scan from past the last row asks the store for nothing");
+
+    assert_eq!(
+        session.messages.committed_row_prefix_count(),
+        Some(4),
+        "the boundary installed after the dropped scan is still the committed one"
+    );
+    assert_eq!(session.exact_message_row_prefix_at(4), Some(installed));
     assert_answers_are_of_the_rows(&session, "after the scan that followed the dropped one");
 }

@@ -1457,6 +1457,101 @@ mod tests {
         );
     }
 
+    /// A boundary the buffer is given after a scan was dropped, as an
+    /// acknowledged commit installs one, is of the rows as they stand. The
+    /// next scan's begin resolves the dropped scan and leaves that boundary
+    /// in place. Here the boundary set aside for the dropped scan lay above
+    /// that scan's lowest row: it is gone, and so is the older anchor.
+    #[test]
+    fn a_boundary_installed_after_a_dropped_scan_stands_through_its_resolution() {
+        let mut messages = TranscriptMessages::from_vec(transcript(4));
+        let anchor = exact_row_prefix(&messages[..2]);
+        let current = exact_row_prefix(&messages);
+        assert!(messages.install_exact_row_lineage(anchor, current));
+        {
+            let buffer = messages.begin_in_place_scan_from(2);
+            buffer[2] = user("changed after the anchored prefix");
+            // No finish call: the scan was dropped here.
+        }
+        let installed = exact_row_prefix(&messages);
+        assert!(messages.install_exact_row_prefix(installed.clone()));
+        assert_eq!(messages.committed_row_prefix_count(), Some(4));
+
+        let _ = messages.begin_in_place_scan_from(4);
+        messages.finish_in_place_scan(None);
+
+        assert_eq!(
+            messages.committed_row_prefix_count(),
+            Some(4),
+            "the boundary installed after the dropped scan is still the committed one"
+        );
+        assert_eq!(messages.exact_row_prefix_at(4), Some(installed));
+        assert_eq!(
+            messages.exact_row_prefix_at(2),
+            None,
+            "the anchor set aside for the dropped scan does not come back beside it"
+        );
+    }
+
+    /// The same where the boundary set aside for the dropped scan lay below
+    /// that scan's lowest row: the resolution would keep it, and it does
+    /// not take the place of the boundary installed since.
+    #[test]
+    fn a_boundary_installed_after_a_dropped_scan_is_not_replaced_by_an_older_one() {
+        let mut messages = TranscriptMessages::from_vec(transcript(2));
+        assert!(messages.install_exact_row_prefix(exact_row_prefix(&messages)));
+        messages.push(user("third"));
+        messages.push(user("fourth"));
+        assert_eq!(messages.committed_row_prefix_count(), Some(2));
+        {
+            let buffer = messages.begin_in_place_scan_from(2);
+            buffer[2] = user("changed after the committed boundary");
+            // No finish call: the scan was dropped here.
+        }
+        let installed = exact_row_prefix(&messages);
+        assert!(messages.install_exact_row_prefix(installed.clone()));
+        assert_eq!(messages.committed_row_prefix_count(), Some(4));
+
+        let _ = messages.begin_in_place_scan_from(4);
+        messages.finish_in_place_scan(None);
+
+        assert_eq!(
+            messages.committed_row_prefix_count(),
+            Some(4),
+            "the boundary installed after the dropped scan is still the committed one"
+        );
+        assert_eq!(messages.exact_row_prefix_at(4), Some(installed));
+        assert_eq!(
+            messages.exact_row_prefix_at(2),
+            None,
+            "the older boundary does not come back beside it"
+        );
+    }
+
+    /// A digest taken after a scan was dropped is of the rows as they
+    /// stand, and the next scan's begin leaves its witness in place: a
+    /// scan that then reports no change answers it without a recomputation.
+    #[test]
+    fn a_digest_taken_after_a_dropped_scan_stays_a_witness_through_its_resolution() {
+        let mut messages = TranscriptMessages::from_vec(transcript(3));
+        let _ = messages.digest().unwrap();
+        {
+            let buffer = messages.begin_in_place_scan_from(1);
+            buffer[1] = user("changed");
+            // No finish call: the scan was dropped here.
+        }
+        let taken = messages.digest().unwrap();
+        assert_eq!(
+            taken,
+            super::super::transcript_messages_digest(&messages).unwrap()
+        );
+
+        let _ = messages.begin_in_place_scan_from(3);
+        messages.finish_in_place_scan(None);
+
+        assert_eq!(messages.digest_witness(), Some(taken));
+    }
+
     /// The accumulator by itself drops what a scan parked and never
     /// reported on when the next scan begins, whoever calls it: a report of
     /// no change then has nothing to bring back.

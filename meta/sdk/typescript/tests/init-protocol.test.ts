@@ -472,6 +472,45 @@ describe("onInitProgress: the host observes the gateway's startup phases", () =>
     assert.match(said[0], /"storage"/);
   });
 
+  it("does not delay the gateway when the handler is slow", async () => {
+    // The gateway never waits for the host on a progress line: it names its
+    // phases and settles in its own time, while a handler that blocks holds
+    // up only the host's own event loop.
+    const { bin, record } = gateway(`
+      accepted();
+      const began = Date.now();
+      progress("storage");
+      progress("restore");
+      progress("serve");
+      settled({ outcome: "ready", http_base_url: "http://127.0.0.1:9" });
+      log({ settled_after_ms: Date.now() - began });
+      await serveShutdown();
+    `);
+    const seen: string[] = [];
+    const hold = new Int32Array(new SharedArrayBuffer(4));
+    const rt = observing(bin, (progress) => {
+      seen.push(progress.phase);
+      // Blocks this thread, and with it the event loop, for a second.
+      Atomics.wait(hold, 0, 0, 1000);
+    });
+    const began = Date.now();
+    let connectedAfterMs = 0;
+    try {
+      await rt.connect();
+      connectedAfterMs = Date.now() - began;
+      assert.equal(rt.rustHttpBaseUrl, "http://127.0.0.1:9");
+    } finally {
+      await rt.shutdown();
+    }
+    assert.deepEqual(seen, ["storage", "restore", "serve"]);
+    const settled = records(record).find((entry) => entry.settled_after_ms !== undefined);
+    assert.ok(settled, "the stand-in recorded when it settled");
+    // The gateway had settled before the first handler call returned ...
+    assert.ok(settled.settled_after_ms < 1000, `the gateway settled after ${settled.settled_after_ms} ms`);
+    // ... and connect() itself waited for the three calls on its loop.
+    assert.ok(connectedAfterMs >= 3000, `connect() resolved after ${connectedAfterMs} ms`);
+  });
+
   it("reports a rejected promise from an async handler and goes on", async () => {
     const { bin } = gateway(`
       accepted();

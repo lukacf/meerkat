@@ -834,6 +834,45 @@ async def test_an_init_progress_handler_that_raises_fails_nothing(tmp_path, capl
 
 
 @pytest.mark.asyncio
+async def test_a_slow_init_progress_handler_does_not_delay_the_gateway(tmp_path):
+    # The gateway never waits for the host on a progress line: it names its
+    # phases and settles in its own time, while a handler that blocks holds
+    # up only the host's own event loop.
+    script = _gateway(tmp_path, "slow_observer", """
+        accepted()
+        began = time.monotonic()
+        progress("storage")
+        progress("restore")
+        progress("serve")
+        settled(outcome="ready", http_base_url="http://127.0.0.1:9", stdio_shutdown_handshake=True)
+        log({"settled_after": time.monotonic() - began})
+        serve_shutdown()
+    """)
+    seen: list[str] = []
+
+    def handler(progress: InitProgress) -> None:
+        seen.append(progress.phase)
+        time.sleep(1.0)
+
+    runtime = _observing_runtime(script, handler)
+    began = time.monotonic()
+    try:
+        await runtime.connect()
+        connected_after = time.monotonic() - began
+        assert runtime.rust_http_base_url == "http://127.0.0.1:9"
+    finally:
+        await runtime.shutdown()
+    assert seen == ["storage", "restore", "serve"]
+    settled_after = next(
+        entry["settled_after"] for entry in _records(script) if "settled_after" in entry
+    )
+    # The gateway had settled before the first handler call returned ...
+    assert settled_after < 1.0, settled_after
+    # ... and connect() itself waited for the three calls on its loop.
+    assert connected_after >= 3.0, connected_after
+
+
+@pytest.mark.asyncio
 async def test_an_older_gateway_never_calls_the_init_progress_handler(tmp_path):
     script = _gateway(tmp_path, "legacy_observed", """
         emit({"jsonrpc": "2.0", "id": init["id"], "result": {"http_base_url": "http://127.0.0.1:5"}})

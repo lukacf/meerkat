@@ -86,7 +86,7 @@ them.
   (see Fixed). The enum is in no wire schema and in no SDK type.
 
 - **Schedules that create a session (behavior change):** a create spec (`create` of a `materialize_on_demand_session` target) that earlier releases took is refused from this release when it carries one of the members below, and a schedule already stored with such a spec no longer builds its session. A host or an agent that wrote such a spec notices.
-  - Refused on every door: among `labels` and the labels of `peer_meta`, the keys `mob_id`, `role`, `meerkat_id` and `agent_identity` and any key that is `meerkat` or begins with `meerkat.`, in any letter case; in `app_context`, a top-level key that is `meerkat` or begins with `meerkat.`; a label key the host keeps for itself (`ScheduleService::reserve_session_label`); a `comms_name` of a mob member's form (`<mob>/<role>/<member>`); and a `realm_id` that is not the schedule's own realm, which is the realm the host's schedule service states. Where the service states none, any `realm_id` is refused.
+  - Refused on every door: among `labels` and the labels of `peer_meta`, the keys a mob states for its member (`mob_id`, `role`, `profile_name`, `meerkat_id` and `agent_identity`) and any key that is `meerkat` or begins with `meerkat.`, in any letter case; in `app_context`, a top-level key that is `meerkat` or begins with `meerkat.`; a label key the host keeps for itself (`ScheduleService::reserve_session_label`); a `comms_name` of a mob member's form (`<mob>/<role>/<member>`); and a `realm_id` that is not the schedule's own realm, which is the realm the host's schedule service states. Where the service states none, any `realm_id` is refused. The key `profile_name` is refused in a create spec only: the doors that create a session take it as a label, as before.
   - Refused from an agent's schedule tools as well: any `comms_name`, a `realm_id` that is not the realm the agent's own session was built in, and any `instance_id`, `backend` or `config_generation`. `keep_alive` stays the agent's to write. These are judged when an agent writes or resumes a schedule and not when a schedule fires, since a stored spec does not say who wrote it.
   - What answers, each with a message that names the member:
 
@@ -333,8 +333,11 @@ them.
   no longer decides them. What is refused, what answers at each door and
   what to do about a schedule stored earlier are under Breaking.
   - The keys a host keeps for itself are no member of a create spec: the
-    label and app-context keys every host reserves, and the label keys a
-    host adds with the new `ScheduleService::reserve_session_label`. A spec
+    label and app-context keys every host reserves, the label keys a mob
+    states for its member (the new
+    `meerkat_core::STAMPED_MOB_MEMBER_LABEL_KEYS`, `profile_name` among
+    them), and the label keys a host adds with the new
+    `ScheduleService::reserve_session_label`. A spec
     that carries one is refused when it is written, from a session's turn
     and through the host's own doors, and builds no session at a fire.
   - A create spec no longer places the session in another realm: a

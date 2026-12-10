@@ -1808,20 +1808,35 @@ impl SessionMaterializationSpec {
     /// The member of this spec that no writer may write and no host builds
     /// a session from: a label, a peer-metadata label or an app-context key
     /// the host reserves for facts it owns (the rule the session create
-    /// doors ask of a caller's labels and app context), or a comms name of
-    /// a mob member's form, which is a mob's to give its member. `None`
-    /// when the spec carries none.
+    /// doors ask of a caller's labels and app context), a label or a
+    /// peer-metadata label a mob stamps on its member's build
+    /// ([`meerkat_core::STAMPED_MOB_MEMBER_LABEL_KEYS`], `profile_name`
+    /// among them), or a comms name of a mob member's form, which is a
+    /// mob's to give its member. `None` when the spec carries none.
     pub fn reserved_member(&self) -> Option<SessionSpecRefusal> {
         use meerkat_core::SurfaceMetadataError;
 
-        if let Err(SurfaceMetadataError::ReservedLabelKey { key }) =
-            meerkat_core::validate_public_labels(Some(&self.labels))
-        {
+        // The first key of `labels` that a create spec does not carry: one
+        // the public label rule reserves, else one a mob stamps on its
+        // member's build. Named as the spec writes it.
+        let reserved_label = |labels: &BTreeMap<String, String>| -> Option<String> {
+            if let Err(SurfaceMetadataError::ReservedLabelKey { key }) =
+                meerkat_core::validate_public_labels(Some(labels))
+            {
+                return Some(key);
+            }
+            labels
+                .keys()
+                .find(|key| meerkat_core::is_stamped_mob_member_label_key(key))
+                .cloned()
+        };
+        if let Some(key) = reserved_label(&self.labels) {
             return Some(SessionSpecRefusal::ReservedLabel { key });
         }
-        if let Some(peer_meta) = &self.peer_meta
-            && let Err(SurfaceMetadataError::ReservedLabelKey { key }) =
-                meerkat_core::validate_public_labels(Some(&peer_meta.labels))
+        if let Some(key) = self
+            .peer_meta
+            .as_ref()
+            .and_then(|peer_meta| reserved_label(&peer_meta.labels))
         {
             return Some(SessionSpecRefusal::ReservedPeerMetaLabel { key });
         }

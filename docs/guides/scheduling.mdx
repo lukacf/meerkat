@@ -363,8 +363,9 @@ decide: the host names and places the session it creates. The session a
 schedule creates stands in the schedule's own realm, which is the realm of
 the host that fires it: in every door, a spec names that realm or none. The
 host reserves some keys for facts it owns: among `labels` and among the
-labels of `peer_meta`, the keys `mob_id`, `role`, `meerkat_id` and
-`agent_identity` and any key that is `meerkat` or begins with `meerkat.`,
+labels of `peer_meta`, the keys `mob_id`, `role`, `profile_name`,
+`meerkat_id` and `agent_identity` (the labels a mob states for its member)
+and any key that is `meerkat` or begins with `meerkat.`,
 in any letter case; and in `app_context`, a top-level key that is `meerkat`
 or begins with `meerkat.`. A host can keep further label keys for itself
 (`ScheduleService::reserve_session_label`).

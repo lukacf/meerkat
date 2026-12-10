@@ -2665,6 +2665,12 @@ where
         let saved_pending_compaction_request_pressure =
             self.pending_compaction_request_pressure.take();
         let saved_pending_compaction_request_budget = self.pending_compaction_request_budget.take();
+        // The measures a composition took for the parked check
+        // (`composed_boundary_measures`) are not saved with these three.
+        // This run has no compactor, so each of its compositions measures
+        // nothing and leaves none. Measures an earlier run left there, when
+        // this run composes nothing, serve a later check only while the
+        // session restored below still projects their boundary.
         let saved_post_compaction_pressure_check = self.post_compaction_pressure_check.take();
         let saved_compaction_transaction = self.compaction_transaction.take();
         let saved_in_flight_compaction_stage = self.in_flight_compaction_stage.take();
@@ -4062,6 +4068,7 @@ impl Agent<dyn AgentLlmClient, dyn AgentToolDispatcher, dyn AgentSessionStore> {
             admitted_hook_topology: crate::hooks::HookMandatoryTopology::none(),
             post_commit_hooks,
             compactor: None,
+            tells_compaction_is_near: self.tells_compaction_is_near,
             compaction_curator: None,
             last_input_tokens: self.last_input_tokens,
             run_usage_baseline: crate::types::Usage::default(),

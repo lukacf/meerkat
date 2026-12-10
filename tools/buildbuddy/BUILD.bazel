@@ -58,8 +58,17 @@ SDK_TOOL_DATA = [
     "@python_linux_x86_64//:python",
 ]
 
-# The pinned nextest the feature-matrix lane that runs meerkat's tests uses
-# (cargo_lane_test.sh), as `make test-feature-matrix-lib` does. Its timeout
+# The pinned Node the nested Cargo test lanes run
+# scripts/core-workspace-args.mjs with: it prints Core's package selection
+# and every member's test features, which each Cargo test lane passes.
+NODE_TOOL_DATA = [
+    "@node_darwin_arm64//:node",
+    "@node_linux_x86_64//:node",
+]
+
+# The pinned nextest the minimal lane and the feature-matrix lane that runs
+# meerkat's tests use (cargo_lane_test.sh), as `make test-minimal` and
+# `make test-feature-matrix-lib` do. Its timeout
 # is eternal: .config/nextest.toml runs the downstream Cargo canaries (cold
 # nested builds) one at a time, where one `cargo test` process overlapped
 # them, and on the 0.9 graph the build and the lib tests alone took 465 s of
@@ -109,7 +118,7 @@ sh_test(
         data = [
             ":lane_scripts",
             "//:workspace_runfiles",
-        ] + RUST_TOOLCHAIN_DATA + FEATURE_MATRIX_NEXTEST_DATA,
+        ] + RUST_TOOLCHAIN_DATA + FEATURE_MATRIX_NEXTEST_DATA + NODE_TOOL_DATA,
         exec_properties = CARGO_EQUIVALENT_EXEC_PROPERTIES,
         size = "enormous",
         timeout = "eternal",
@@ -127,7 +136,9 @@ FEATURE_MATRIX_LIB_CARGO_EQUIVALENT_TESTS = {
     "feature_matrix_tools_comms_mcp_cargo_equivalent_test": "test-feature-matrix-tools-comms-mcp",
     "feature_matrix_meerkat_openai_memory_cargo_equivalent_test": "test-feature-matrix-meerkat-openai-memory",
     "feature_matrix_meerkat_gemini_jsonl_cargo_equivalent_test": "test-feature-matrix-meerkat-gemini-jsonl",
+    "feature_matrix_meerkat_skills_cargo_equivalent_test": "test-feature-matrix-meerkat-skills",
     "feature_matrix_meerkat_all_providers_check_cargo_equivalent_test": "test-feature-matrix-meerkat-all-providers-check",
+    "feature_matrix_meerkat_session_store_jsonl_cargo_equivalent_test": "test-feature-matrix-meerkat-session-store-jsonl",
     "feature_matrix_mob_minimal_cargo_equivalent_test": "test-feature-matrix-mob-minimal",
     "feature_matrix_mob_runtime_adapter_cargo_equivalent_test": "test-feature-matrix-mob-runtime-adapter",
     "feature_matrix_meerkat_all_providers_tests_cargo_equivalent_test": "test-feature-matrix-meerkat-all-providers-tests",
@@ -141,7 +152,7 @@ FEATURE_MATRIX_LIB_CARGO_EQUIVALENT_TESTS = {
         data = [
             ":lane_scripts",
             "//:workspace_runfiles",
-        ] + RUST_TOOLCHAIN_DATA + FEATURE_MATRIX_NEXTEST_DATA,
+        ] + RUST_TOOLCHAIN_DATA + FEATURE_MATRIX_NEXTEST_DATA + NODE_TOOL_DATA,
         exec_properties = CARGO_EQUIVALENT_EXEC_PROPERTIES,
         size = "enormous",
         timeout = "eternal",
@@ -208,7 +219,7 @@ NATIVE_CARGO_EQUIVALENT_TESTS = {
             "//:workspace_runfiles",
             "@cargo_nextest_darwin_arm64//:cargo-nextest",
             "@cargo_nextest_linux_x86_64//:cargo-nextest",
-        ] + RUST_TOOLCHAIN_DATA + NESTED_RUSTFMT_DATA,
+        ] + RUST_TOOLCHAIN_DATA + NESTED_RUSTFMT_DATA + NODE_TOOL_DATA,
         exec_properties = HEAVY_CARGO_EQUIVALENT_EXEC_PROPERTIES,
         size = "enormous",
         timeout = "eternal",

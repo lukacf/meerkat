@@ -18,7 +18,8 @@ release in the same run.
 Every download is checked first, and nothing downloaded is run before all of
 them have passed:
 
-- the release's four manifest files; index.json names the tag and the version;
+- the release's four manifest files; index.json names the tag and the version
+  and lists both archives;
 - the rpc gateway and the console gateway archive of the target, each against
   the one row of checksums.sha256 that names it, each holding exactly one
   regular member of the expected name;
@@ -142,10 +143,10 @@ def require_hosted(environ):
                       "only: dispatch .github/workflows/meta-installer-record.yml." + NOTHING_RUN)
 
 
-def open_https(url):
+def open_https(url, opener=urllib.request.urlopen):
     """Open a public https URL; a redirect that leaves https is refused."""
     request = urllib.request.Request(url, headers={"User-Agent": "meta-forge-record/1", "Accept": "*/*"})
-    response = urllib.request.urlopen(request, timeout=60)  # noqa: S310 - https only, checked by the caller
+    response = opener(request, timeout=60)  # noqa: S310 - https only, checked by the caller
     if not response.geturl().startswith("https://"):
         response.close()
         raise OSError("redirected off https")
@@ -267,10 +268,14 @@ def verify_release(tag, work, *, pins, open_url, resolve_tags):
         index = None
     if not isinstance(index, dict) or index.get("tag") != tag or index.get("version") != version:
         raise Refused("The release's index.json does not name this tag and version." + NOTHING_RUN)
+    listed = index.get("artifacts")
     checksums = (downloads / "checksums.sha256").read_bytes()
     binaries = {}
     for binary, prefix in BINARIES.items():
         archive = f"{prefix}-{version}-{TARGET}.tar.gz"
+        # The index carries no digests: it says what the release holds, the checksum manifest says which bytes.
+        if not isinstance(listed, list) or listed.count(archive) != 1:
+            raise Refused(f"The release's index.json must list {archive} exactly once." + NOTHING_RUN)
         expected = listed_digest(checksums, archive)
         size, digest = download(base + archive, downloads / archive, MAX_ARCHIVE_BYTES, open_url)
         if digest != expected:
@@ -345,9 +350,7 @@ class HostedSteps:
         live.export(team)
         team.chmod(0o755)
         live.run(team, logs, "team-install", ["bash", "install.sh", "--non-interactive"], 1200)
-        for binary, entry in inputs["binaries"].items():
-            if file_digest(team / ".bin" / binary) != entry["sha256"]:
-                raise Refused(f"install.sh installed another .bin/{binary} than the release binary checked here.")
+        require_installed_binaries(team, inputs["binaries"])
         live.use_placeholder_key(team)
         tool, release_tool = team / ".bin/meta_gateway", team / ".bin/meta_gateway.release"
         tool.rename(release_tool)
@@ -377,6 +380,17 @@ def file_digest(path):
         while chunk := source.read(1024 * 1024):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def require_installed_binaries(team, binaries):
+    """The package's own installer downloaded the release's binaries again: they are the ones checked here."""
+    for binary, entry in binaries.items():
+        try:
+            installed = file_digest(Path(team) / ".bin" / binary)
+        except OSError:
+            installed = None
+        if installed != entry["sha256"]:
+            raise Refused(f"install.sh installed another .bin/{binary} than the release binary checked here.")
 
 
 def runner_roots(work):

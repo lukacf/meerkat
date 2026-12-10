@@ -4250,6 +4250,10 @@ pub struct PersistentSessionService<B: SessionAgentBuilder> {
     event_projection_drains: EventProjectionDrainRegistry,
     #[cfg(test)]
     read_window_hook: std::sync::Mutex<Option<ReadWindowHook>>,
+    /// Runs in a published live-authority question after its observation and
+    /// before it reads the committed document.
+    #[cfg(test)]
+    classification_window_hook: std::sync::Mutex<Option<ReadWindowHook>>,
 }
 
 /// How a durable fork holds the source's turn-finalization boundary.
@@ -7375,34 +7379,93 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
             }
 
             // A WholeBlob session without bounded facts, or a session the store
-            // holds no HeadCanonical authority for, still compares full bodies,
-            // but the live export must be the exact generation observed above. A concurrent mutation retries from a fresh
-            // authority observation rather than exporting unchecked state.
-            let live = match self
-                .export_session_with_labels_if_transcript_authority(id, live_authority.clone())
-                .await
-            {
-                Ok(Some(session)) => {
-                    retry.finish();
-                    session
+            // holds no HeadCanonical authority for, still compares the two
+            // documents' transcript revisions and message counts.
+            //
+            // An ordered question takes the live side from an export, which
+            // must be the exact generation observed above: a concurrent
+            // mutation retries from a fresh authority observation rather than
+            // exporting unchecked state.
+            //
+            // A published question never asks the session's task, which
+            // answers nothing while its turn runs. The published observation
+            // carries the live document's transcript revision and message
+            // count, the only two facts the comparison reads of it; what the
+            // export checked beside them is checked below, once the committed
+            // document has been read.
+            let exported = match observation {
+                LiveAuthorityObservation::Ordered => {
+                    match self
+                        .export_session_with_labels_if_transcript_authority(
+                            id,
+                            live_authority.clone(),
+                        )
+                        .await
+                    {
+                        Ok(Some(session)) => {
+                            retry.finish();
+                            Some(session)
+                        }
+                        Ok(None) => {
+                            retry.retry().await;
+                            continue;
+                        }
+                        Err(SessionError::NotFound { .. }) => {
+                            return Ok(LiveSessionAuthority::NoLive);
+                        }
+                        Err(error) => return Err(error),
+                    }
                 }
-                Ok(None) => {
-                    retry.retry().await;
-                    continue;
+                LiveAuthorityObservation::Published => {
+                    #[cfg(test)]
+                    {
+                        let hook = self
+                            .classification_window_hook
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .clone();
+                        if let Some(hook) = hook {
+                            hook().await;
+                        }
+                    }
+                    None
                 }
-                Err(SessionError::NotFound { .. }) => {
-                    return Ok(LiveSessionAuthority::NoLive);
-                }
-                Err(error) => return Err(error),
             };
 
-            let Some(stored) = self
+            let stored = self
                 .load_committed_runtime_session_for_body(
                     id,
                     "live session authority classification",
                 )
-                .await?
-            else {
+                .await?;
+
+            // The export answered only for the actor the observation was
+            // taken from, and only while that actor stood at the observed
+            // authority; a session that had left the service answered not
+            // found. A published question holds the same on the published
+            // authority, read again now that the committed document is in
+            // hand: a session that moved meanwhile starts the question again
+            // from a fresh observation, so the two sides of the comparison
+            // are never taken across a commit of the session itself.
+            if exported.is_none() {
+                match self
+                    .inner
+                    .observe_published_session_transcript_authority(id)
+                    .await
+                {
+                    Ok(current) if current == live_authority => retry.finish(),
+                    Ok(_) => {
+                        retry.retry().await;
+                        continue;
+                    }
+                    Err(SessionError::NotFound { .. }) => {
+                        return Ok(LiveSessionAuthority::NoLive);
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+
+            let Some(stored) = stored else {
                 return Ok(LiveSessionAuthority::LiveAuthoritative {
                     snapshot: live_authority,
                 });
@@ -7413,13 +7476,22 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
                     "failed to read durable transcript revision for session {id}: {err}"
                 )))
             })?;
-            let live_revision = live.transcript_revision().map_err(|err| {
-                SessionError::Agent(AgentError::InternalError(format!(
-                    "failed to read live transcript revision for session {id}: {err}"
-                )))
-            })?;
+            let (live_revision, live_message_count) = match exported.as_ref() {
+                Some(live) => (
+                    live.transcript_revision().map_err(|err| {
+                        SessionError::Agent(AgentError::InternalError(format!(
+                            "failed to read live transcript revision for session {id}: {err}"
+                        )))
+                    })?,
+                    live.messages().len(),
+                ),
+                None => (
+                    live_authority.transcript_revision().to_string(),
+                    live_authority.message_count(),
+                ),
+            };
             let stored_transcript_diverged = stored_revision != live_revision;
-            let live_has_uncommitted_transcript = live.messages().len() > stored.messages().len();
+            let live_has_uncommitted_transcript = live_message_count > stored.messages().len();
             let stored_is_archived = self.session_archived_by_authority(id, &stored).await?;
 
             let (kind, reason) = Self::classify_live_session_authority_observations(
@@ -7438,7 +7510,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
                     tracing::debug!(
                         session_id = %id,
                         ?reason,
-                        live_message_count = live.messages().len(),
+                        live_message_count,
                         stored_message_count = stored.messages().len(),
                         stored_transcript_diverged,
                         "live session authority classified durable from full-body comparison"
@@ -13151,6 +13223,8 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
             event_projection_drains: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(test)]
             read_window_hook: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            classification_window_hook: std::sync::Mutex::new(None),
         }
     }
 
@@ -39742,6 +39816,38 @@ mod tests {
         }
     }
 
+    /// The session's turn, admitted and held in its run until the rows'
+    /// builder is given a permit; the first run the builder enters. The
+    /// handle answers whether the turn ended without an error.
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn hold_a_turn(
+        service: &Arc<PersistentSessionService<BlockingRunBuilder>>,
+        builder: &BlockingRunBuilder,
+        id: &SessionId,
+    ) -> tokio::task::JoinHandle<bool> {
+        let admission = service.reserve_runtime_turn_admission(id).await.unwrap();
+        let turn_service = Arc::clone(service);
+        let turn_id = id.clone();
+        let held_turn = tokio::spawn(async move {
+            let _boundary = turn_service
+                .acquire_runtime_turn_finalization_guard(&turn_id)
+                .await;
+            turn_service
+                .apply_runtime_turn_with_reserved_admission(
+                    &turn_id,
+                    RunId::new(),
+                    runtime_content_turn_request("held turn"),
+                    RunApplyBoundary::RunStart,
+                    vec![InputId::new()],
+                    admission,
+                )
+                .await
+                .is_ok()
+        });
+        builder.wait_for_entered_runs(1).await;
+        held_turn
+    }
+
     /// A read of a session whose turn runs, under a bound of two seconds.
     ///
     /// The session is resumed over `store`, and its turn is admitted and
@@ -39789,25 +39895,7 @@ mod tests {
         };
         let id = seed.id().clone();
         service.create_session(resume_request(seed)).await.unwrap();
-        let admission = service.reserve_runtime_turn_admission(&id).await.unwrap();
-        let turn_service = Arc::clone(&service);
-        let turn_id = id.clone();
-        let held_turn = tokio::spawn(async move {
-            let _boundary = turn_service
-                .acquire_runtime_turn_finalization_guard(&turn_id)
-                .await;
-            turn_service
-                .apply_runtime_turn_with_reserved_admission(
-                    &turn_id,
-                    RunId::new(),
-                    runtime_content_turn_request("held turn"),
-                    RunApplyBoundary::RunStart,
-                    vec![InputId::new()],
-                    admission,
-                )
-                .await
-        });
-        builder.wait_for_entered_runs(1).await;
+        let held_turn = hold_a_turn(&service, &builder, &id).await;
 
         let mut other_admissions = Vec::new();
         for _ in 0..others {
@@ -39829,7 +39917,7 @@ mod tests {
         .await;
         drop(other_admissions);
         builder.release_notify.add_permits(1);
-        held_turn.await.unwrap().unwrap();
+        assert!(held_turn.await.unwrap(), "the held turn ends");
         read.map(|view| {
             let view = view.expect("the read answers");
             assert_eq!(view.state.session_id, id);
@@ -39921,6 +40009,267 @@ mod tests {
         read_of_a_running_session(RunningReadStore::SqliteHeadCanonical, 0, Some(0))
             .await
             .expect("a read of a session in a turn must not wait for the turn");
+    }
+
+    /// A session whose committed document is larger than the service's
+    /// budget for kept documents is never kept, while a smaller session's
+    /// document is: the read of the larger session's running turn answers
+    /// all the same.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn a_running_session_whose_document_is_over_the_budget_is_read() {
+        const BUDGET: usize = 64 * 1024;
+        for store in [RunningReadStore::Memory, RunningReadStore::HostStore] {
+            let directory = tempfile::tempdir().expect("a directory for the store");
+            let builder = BlockingRunBuilder::new();
+            let service =
+                running_read_service(store, directory.path(), builder.clone(), 4, Some(BUDGET))
+                    .await;
+            let mut large = recoverable_store_row();
+            large.push(user_message(&"a".repeat(2 * BUDGET)));
+            large.push(Message::BlockAssistant(
+                meerkat_core::BlockAssistantMessage::new(
+                    vec![meerkat_core::AssistantBlock::Text {
+                        text: "the previous turn's answer".to_string(),
+                        meta: None,
+                    }],
+                    StopReason::EndTurn,
+                ),
+            ));
+            let seed = service.save_normalized_session(large).await.unwrap();
+            let id = seed.id().clone();
+            service.create_session(resume_request(seed)).await.unwrap();
+            let small = running_read_seed(store, service.as_ref()).await;
+            SessionService::read(service.as_ref(), small.id())
+                .await
+                .expect("the smaller session is read");
+            let held_turn = hold_a_turn(&service, &builder, &id).await;
+            assert!(
+                service.cached_whole_blob_body(&id).is_none(),
+                "{store:?}: a document over the budget is not kept"
+            );
+            assert!(
+                service.cached_whole_blob_body(small.id()).is_some(),
+                "{store:?}: a document within the budget is kept"
+            );
+
+            let read = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                SessionService::read(service.as_ref(), &id),
+            )
+            .await;
+            builder.release_notify.add_permits(1);
+            assert!(held_turn.await.unwrap(), "{store:?}: the held turn ends");
+            let view = read
+                .unwrap_or_else(|_| panic!("{store:?}: the read waited for the turn"))
+                .expect("the read answers");
+            assert_eq!(view.state.session_id, id);
+        }
+    }
+
+    /// Another writer commits the running session's document after the
+    /// session's turn began. The document this service kept at the turn's
+    /// admission is then for an older authority and answers nothing. The
+    /// read compares the published observation with the document the other
+    /// writer committed, and answers that document.
+    #[tokio::test]
+    async fn a_running_session_is_read_after_another_writer_committed_its_document() {
+        let builder = BlockingRunBuilder::new();
+        let session_store: Arc<dyn SessionStore> = Arc::new(MemoryStore::new());
+        let runtime_store: Arc<dyn RuntimeStore> = Arc::new(InMemoryRuntimeStore::new());
+        let service = Arc::new(PersistentSessionService::new(
+            builder.clone(),
+            4,
+            Arc::clone(&session_store),
+            Arc::clone(&runtime_store),
+            memory_blob_store(),
+        ));
+        let other_writer = PersistentSessionService::new(
+            DummyBuilder,
+            4,
+            session_store,
+            runtime_store,
+            memory_blob_store(),
+        );
+        let seed = service
+            .save_normalized_session(recoverable_store_row())
+            .await
+            .unwrap();
+        let id = seed.id().clone();
+        service.create_session(resume_request(seed)).await.unwrap();
+        let held_turn = hold_a_turn(&service, &builder, &id).await;
+
+        let mut moved = other_writer
+            .load_authoritative_session(&id)
+            .await
+            .unwrap()
+            .expect("the committed document");
+        moved.push(user_message("another writer's message"));
+        let moved = other_writer
+            .save_normalized_session(moved)
+            .await
+            .expect("another writer commits the session's document");
+
+        let read = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            SessionService::read(service.as_ref(), &id),
+        )
+        .await;
+        builder.release_notify.add_permits(1);
+        // The turn's own end meets the other writer's document; how it ends
+        // is not this row's question.
+        let _ = held_turn.await.unwrap();
+        let view = read
+            .expect("a read of a session in a turn must not wait for the turn")
+            .expect("the read answers");
+        assert_eq!(
+            view.state.message_count,
+            moved.messages().len(),
+            "the read answers the document the other writer committed"
+        );
+    }
+
+    fn set_classification_window_hook(
+        service: &PersistentSessionService<DummyBuilder>,
+        hook: Option<ReadWindowHook>,
+    ) {
+        *service
+            .classification_window_hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = hook;
+    }
+
+    /// A service that keeps no committed document, with one resumed session
+    /// that takes no turn: every published live-authority question about it
+    /// reads the committed document.
+    async fn classification_window_fixture() -> (
+        Arc<PersistentSessionService<DummyBuilder>>,
+        Arc<InMemoryRuntimeStore>,
+        SessionId,
+    ) {
+        let runtime_store = Arc::new(InMemoryRuntimeStore::new());
+        let service = Arc::new(
+            PersistentSessionService::new(
+                DummyBuilder,
+                4,
+                Arc::new(MemoryStore::new()),
+                Arc::clone(&runtime_store) as Arc<dyn RuntimeStore>,
+                memory_blob_store(),
+            )
+            .with_whole_blob_body_cache_bytes(0),
+        );
+        let seed = service
+            .save_normalized_session(recoverable_store_row())
+            .await
+            .unwrap();
+        let id = seed.id().clone();
+        service.create_session(resume_request(seed)).await.unwrap();
+        (service, runtime_store, id)
+    }
+
+    fn live_authority_kind(authority: &LiveSessionAuthority) -> &'static str {
+        match authority {
+            LiveSessionAuthority::LiveAuthoritative { .. } => "live",
+            LiveSessionAuthority::DurableAuthoritative { .. } => "durable",
+            LiveSessionAuthority::NoLive => "no live session",
+        }
+    }
+
+    /// The session commits a turn of its own between a question's
+    /// observation and its read of the committed document. The observation
+    /// is then older than the document, and compared with each other the two
+    /// would say the committed document had left the live one behind. The
+    /// question starts again from a fresh observation and finds them equal.
+    #[tokio::test]
+    async fn a_session_that_committed_between_the_observation_and_the_document_read_is_asked_again()
+    {
+        let (service, runtime_store, id) = classification_window_fixture().await;
+        let windows = Arc::new(AtomicUsize::new(0));
+        let hook_service = Arc::clone(&service);
+        let hook_store = Arc::clone(&runtime_store);
+        let hook_id = id.clone();
+        let hook_windows = Arc::clone(&windows);
+        set_classification_window_hook(
+            &service,
+            Some(Arc::new(move || {
+                let service = Arc::clone(&hook_service);
+                let store = Arc::clone(&hook_store);
+                let id = hook_id.clone();
+                let windows = Arc::clone(&hook_windows);
+                Box::pin(async move {
+                    if windows.fetch_add(1, Ordering::SeqCst) > 0 {
+                        return;
+                    }
+                    let output = service
+                        .apply_runtime_turn(
+                            &id,
+                            RunId::new(),
+                            runtime_content_turn_request("a turn in the window"),
+                            RunApplyBoundary::Immediate,
+                            vec![InputId::new()],
+                        )
+                        .await
+                        .expect("the turn runs to its end");
+                    machine_commit_runtime_output(service.as_ref(), store.as_ref(), &id, &output)
+                        .await
+                        .expect("commit and acknowledge the turn's boundary");
+                })
+            })),
+        );
+
+        let authority = service
+            .live_session_authority_with(&id, LiveAuthorityObservation::Published)
+            .await
+            .expect("the question answers");
+        set_classification_window_hook(&service, None);
+        assert_eq!(live_authority_kind(&authority), "live");
+        assert_eq!(
+            windows.load(Ordering::SeqCst),
+            2,
+            "the question was asked once more after the session moved"
+        );
+    }
+
+    /// The service forgets the session between a question's observation and
+    /// its read of the committed document: the question answers that no live
+    /// session is there, and a read answers the committed document.
+    #[tokio::test]
+    async fn a_session_forgotten_between_the_observation_and_the_document_read_has_no_live_authority()
+     {
+        let (service, _runtime_store, id) = classification_window_fixture().await;
+        let windows = Arc::new(AtomicUsize::new(0));
+        let hook_service = Arc::clone(&service);
+        let hook_id = id.clone();
+        let hook_windows = Arc::clone(&windows);
+        set_classification_window_hook(
+            &service,
+            Some(Arc::new(move || {
+                let service = Arc::clone(&hook_service);
+                let id = hook_id.clone();
+                let windows = Arc::clone(&hook_windows);
+                Box::pin(async move {
+                    if windows.fetch_add(1, Ordering::SeqCst) > 0 {
+                        return;
+                    }
+                    service
+                        .discard_live_session(&id)
+                        .await
+                        .expect("the service forgets the session");
+                })
+            })),
+        );
+
+        let authority = service
+            .live_session_authority_with(&id, LiveAuthorityObservation::Published)
+            .await
+            .expect("the question answers");
+        set_classification_window_hook(&service, None);
+        assert_eq!(windows.load(Ordering::SeqCst), 1);
+        assert_eq!(live_authority_kind(&authority), "no live session");
+        let view = SessionService::read(service.as_ref(), &id)
+            .await
+            .expect("the committed document is read");
+        assert_eq!(view.state.session_id, id);
     }
 
     /// A member-status observation of a session mid-turn reads the watches

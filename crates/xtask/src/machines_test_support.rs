@@ -358,7 +358,7 @@ fn owner_test_specs_for_machine(slug: &str) -> &'static [OwnerTestSpec] {
     ];
     const MOB: &[OwnerTestSpec] = &[OwnerTestSpec {
         package: "meerkat-mob",
-        features: &["test-support"],
+        features: &["transition-exclusivity-checks", "test-support"],
         target: "lib",
         filter: "runtime::tests::test_cancel_fallback_uses_direct_pending_to_terminal_cas_attempts",
     }];

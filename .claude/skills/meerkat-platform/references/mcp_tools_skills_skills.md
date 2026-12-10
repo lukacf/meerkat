@@ -108,6 +108,61 @@ git_ref = "main"            # ref_type = "branch" | "tag" | "commit"
   same-origin redirects only.
 - `stdio`: `command`, `args`, `cwd`, `env`, `timeout_seconds` (15).
 
+## Skill resources
+
+Files a skill may read through `skill_list_resources` and
+`skill_read_resource`, declared in the realm config (Unix, filesystem sources
+only: a `filesystem` repository or the project `.rkat/skills`):
+
+```toml
+[skills.resources]
+# skills that read their own references/*.md; the source_uuid is that of a
+# filesystem repository (or 00000000-0000-4b11-8111-000000000002 for .rkat/skills)
+skills = [{ source_uuid = "dc256086-0d2f-4f61-a307-320d4148107f", skill_name = "alpha" }]
+
+# one Markdown document of a plugin directory, read by the skills it names
+[[skills.resources.shared_documents]]
+plugin_root = "/opt/plugins/team"    # absolute
+document = "docs/conventions.md"     # inside the root, ends in .md
+skills = [
+  { source_uuid = "dc256086-0d2f-4f61-a307-320d4148107f", skill_name = "alpha" },
+  { source_uuid = "dc256086-0d2f-4f61-a307-320d4148107f", skill_name = "beta" },
+]
+```
+
+- A skill's own files list as `references/<name>.md`, a shared document as
+  `shared/<document>`. Each named skill must lie inside the plugin root.
+- A session has the two tools when it is built with builtins on and the
+  composed config declares at least one resource. Builtins are on by default
+  on `rkat-rpc`, `rkat-mcp` and `rkat run` (off with `enable_builtins: false`
+  or `--tools none`); on `rkat-rest` set `tools.builtins_enabled = true` in
+  the config the server starts with, or pass `enable_builtins: true` on
+  create.
+- Both lists compose parent-first along the realm chain; a child realm adds
+  and removes nothing.
+- Write the keys with `rkat config patch`, RPC `config/patch` or `config/set`,
+  or REST `PATCH /config` or `PUT /config`. A write, a removal too, takes
+  effect for sessions built after it; a live session keeps what it was built
+  with until it is rebuilt. The `rkat-mcp` tool `meerkat_config` refuses a
+  write that adds a declaration or widens one, and one that adds, changes or
+  repoints the filesystem repository of a source id that a declaration of
+  the written realm or of its parents names
+  (`confinement_administration_required`); it lets a declaration be removed.
+- A wrong declaration refuses the write, with nothing written: RPC `-32602`
+  and REST `400` (`CONFIG_WRITE_REFUSED`) carry `{"type":
+  "skill_resource_declaration_refused", "key":
+  "skills.resources.shared_documents[1]", "reason": "<code>"}` (RPC
+  `error.data`, REST `details`). Codes: `no_skill`,
+  `plugin_root_not_absolute`, `document_path_refused`, `listing_name_taken`,
+  `too_many_shared_documents`. The whole document a write would store is
+  checked: while it holds a wrong declaration (one written by hand), every
+  write is refused, whatever it changes, until the declaration is taken out.
+- The Python and TypeScript SDKs write the same keys with `patch_config` /
+  `set_config` and `patchConfig` / `setConfig` as a plain mapping; a refusal
+  is a `MeerkatError` whose `details` are that object.
+- A key of no configured filesystem source is served nothing (a warning in
+  the log names it).
+
 ## CLI
 
 ```bash
@@ -145,7 +200,10 @@ rkat skill inspect <SKILL_NAME> --source-uuid <SOURCE_UUID> [--json]
   `skill_refs` / `skillRefs` on turns.
 - The agent skill tools (`browse_skills`, `load_skill`,
   `skill_list_resources`, `skill_read_resource`, `skill_invoke_function`) are
-  off by default; only an explicit host tool policy enables them.
+  off by default; only an explicit host tool policy enables them, with one
+  exception: a realm config that declares a skill resource
+  (`[skills.resources]`, above) enables `skill_list_resources` and
+  `skill_read_resource` in sessions built with builtins on.
 - Mob profiles: `skills = ["triage"]` names `[skills.triage]` entries of the
   mob definition (`source = "inline"` with `content`, or `source = "path"`
   with `path`); the skill text becomes part of the member's prompt. A mobpack

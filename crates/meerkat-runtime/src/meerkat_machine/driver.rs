@@ -4,6 +4,10 @@
 #[path = "checkpoint_completion_tests.rs"]
 mod checkpoint_completion_tests;
 
+#[cfg(all(test, feature = "sqlite-store"))]
+#[path = "live_token_recovery_tests.rs"]
+mod live_token_recovery_tests;
+
 use std::sync::Arc;
 
 use meerkat_core::lifecycle::{CoreApplyFailureCause, InputId, RunBoundaryReceipt, RunId};
@@ -9447,6 +9451,8 @@ fn registered_runtime_authority_from_converged_record_id(
         .live_bridge_recovery()
         .restore_into(&mut recovered_state)
         .map_err(|reason| RuntimeDriverError::RecoveryCorruption { reason })?;
+    #[cfg(any(test, feature = "test-support"))]
+    super::recovery_candidate_test_support::transform_candidate(session_id, &mut recovered_state);
     authority =
         crate::meerkat_machine::dsl::MeerkatMachineAuthority::recover_from_state(recovered_state)
             .map_err(|error| RuntimeDriverError::RecoveryCorruption {

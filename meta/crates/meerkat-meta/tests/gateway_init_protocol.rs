@@ -407,7 +407,8 @@ const HELD_MODEL_REPLY: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"do
 
 /// A loopback chat-completions model that holds every answer until the row
 /// releases it: a member woken onto it holds its session's live work, and
-/// with it a place under `max_sessions`, until then.
+/// with it a place under `max_sessions`, until then. A row can hold it
+/// again after a release.
 struct HeldModel {
     /// The host config that binds the ready-report mob's realm to it.
     host_config: std::path::PathBuf,
@@ -495,11 +496,16 @@ family = "{HELD_MODEL}"
     fn release(&self) {
         self.release.send(true).expect("release the model");
     }
+
+    /// Hold every request made from now on, until the next release.
+    fn hold(&self) {
+        self.release.send(false).expect("hold the model");
+    }
 }
 
 /// The stdio gateway's default log filter restated, plus the mob crate at
-/// DEBUG: the filter of the second boot of the row for a member broken after
-/// ready. The mob crate writes a member's wake at DEBUG and its retries at
+/// DEBUG: the filter of the boots of the session limit rows that wake
+/// members. The mob crate writes a member's wake at DEBUG and its retries at
 /// INFO, which the default filter drops; with them a failing run's kept
 /// stderr says what became of each wake.
 const WAKES_LOGGED: &str = "warn,meerkat_meta=info,rpc_gateway=info,meerkat_mob=debug";
@@ -747,10 +753,47 @@ impl ReadyReportHome {
         &self,
         init_id: &str,
         members: usize,
+        runtime_options: Value,
+        customizer: bool,
+        log_filter: Option<&str>,
+        model: Option<&HeldModel>,
+    ) -> ReadyReportBoot {
+        self.boot_as(
+            init_id,
+            members,
+            runtime_options,
+            customizer,
+            log_filter,
+            model,
+            false,
+        )
+    }
+
+    /// [`Self::boot`] of a gateway whose SDK side answers the session
+    /// builder: the gateway asks it before each member build, and it agrees
+    /// to every build until the row sets
+    /// [`ReadyReportBoot::refused_build`].
+    fn boot_with_session_builder(
+        &self,
+        init_id: &str,
+        members: usize,
+        runtime_options: Value,
+    ) -> ReadyReportBoot {
+        self.boot_as(init_id, members, runtime_options, false, None, None, true)
+    }
+
+    /// The boot every form above makes. With `session_builder` the init
+    /// names a session builder on the SDK side.
+    #[allow(clippy::too_many_arguments)]
+    fn boot_as(
+        &self,
+        init_id: &str,
+        members: usize,
         mut runtime_options: Value,
         customizer: bool,
         log_filter: Option<&str>,
         model: Option<&HeldModel>,
+        session_builder: bool,
     ) -> ReadyReportBoot {
         let state = self.root.path().join("state");
         std::fs::create_dir_all(&state).expect("state directory");
@@ -776,6 +819,9 @@ impl ReadyReportHome {
         if customizer {
             params["has_agent_customizer"] = json!(true);
         }
+        if session_builder {
+            params["has_session_builder"] = json!(true);
+        }
         let roster = roster_identities(members)
             .into_iter()
             .map(|identity| {
@@ -794,6 +840,7 @@ impl ReadyReportHome {
             gateway,
             roster: Value::Array(roster),
             customizer_builds: 0,
+            refused_build: None,
             settled: Value::Null,
         };
         boot.gateway.send(json!({
@@ -817,14 +864,17 @@ struct ReadyReportBoot {
     roster: Value,
     /// The member builds the agent customizer was asked for so far.
     customizer_builds: usize,
+    /// The reason the session builder refuses every member build with from
+    /// now on. `None`: it agrees to every build, changing nothing.
+    refused_build: Option<&'static str>,
     /// The `meta/init_settled` params.
     settled: Value,
 }
 
 impl ReadyReportBoot {
-    /// Read messages until `done` accepts one, answering the roster and the
-    /// agent customizer callbacks on the way. Returns every message seen,
-    /// the accepted one last.
+    /// Read messages until `done` accepts one, answering the roster, the
+    /// agent customizer and the session builder callbacks on the way.
+    /// Returns every message seen, the accepted one last.
     fn pump(&mut self, waiting_for: &str, mut done: impl FnMut(&Value) -> bool) -> Vec<Value> {
         let mut seen = Vec::new();
         loop {
@@ -844,6 +894,13 @@ impl ReadyReportBoot {
                     "callback/agent_customizer/after_create" => {
                         json!({ "jsonrpc": "2.0", "id": id, "result": null })
                     }
+                    "callback/build_agent" => match self.refused_build {
+                        Some(reason) => json!({
+                            "jsonrpc": "2.0", "id": id,
+                            "error": { "code": -32000, "message": reason },
+                        }),
+                        None => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                    },
                     other => json!({
                         "jsonrpc": "2.0", "id": id,
                         "error": { "code": -32601, "message": format!("no handler for {other}") },
@@ -1091,39 +1148,21 @@ fn ready_report_of_a_healthy_start_is_unchanged() {
     eager.stop();
 }
 
+/// The reason the session builder of the row for a member broken after ready
+/// refuses the member's build with.
+const REFUSED_BUILD_REASON: &str = "the host refuses the build of this member";
+
 /// The ready report is a snapshot of the moment the gateway became ready. A
-/// member that breaks later (here: its first wake finds no session left) is
-/// named by `meta/status`, which reads the mob when it is asked; the
-/// settlement written at ready named none.
-///
-/// The members answer from a model that holds every answer until the row
-/// releases it, so the two members woken first hold their sessions' live
-/// work, and the limit's two places, while the third is woken: the limit is
-/// met whatever the order and the pace of the wakes on a loaded host.
+/// member that breaks later (here: the host's session builder refuses the
+/// build of its first wake) is named by `meta/status`, which reads the mob
+/// when it is asked; the settlement written at ready named none.
 #[test]
 fn a_member_broken_after_ready_is_named_by_status_and_not_by_the_ready_report() {
-    let model = HeldModel::start();
-    let mut home = ReadyReportHome::new();
-    home.boot_logging(
-        "init-rr3-seat",
-        3,
-        json!({ "max_sessions": 2 }),
-        false,
-        None,
-        Some(&model),
-    )
-    .stop();
+    let home = ReadyReportHome::new();
+    home.boot_with_session_builder("init-rr3-seat", 3, json!({}))
+        .stop();
 
-    // This boot logs each member's wake (see `WAKES_LOGGED`): what a failing
-    // run keeps of the gateway's stderr then names the wakes.
-    let mut lazy = home.boot_logging(
-        "init-rr3-lazy",
-        3,
-        json!({ "max_sessions": 2 }),
-        false,
-        Some(WAKES_LOGGED),
-        Some(&model),
-    );
+    let mut lazy = home.boot_with_session_builder("init-rr3-lazy", 3, json!({}));
     assert!(
         lazy.settled.get("broken_members").is_none(),
         "the default restore builds no member, so none is broken at ready: {}",
@@ -1132,20 +1171,16 @@ fn a_member_broken_after_ready_is_named_by_status_and_not_by_the_ready_report() 
     let before = lazy.call("status-before", "meta/status", json!({}));
     assert!(before["result"].get("broken_members").is_none(), "{before}");
 
-    // Three deliveries sent together wake three members at once, and the
-    // limit admits two sessions. What a delivery itself answers is not this
-    // row's subject: the answers are kept for the failure text only.
-    let requests: Vec<(String, &str, Value)> = roster_identities(3)
-        .into_iter()
-        .map(|identity| {
-            (
-                format!("send-{identity}"),
-                "meta/send",
-                json!({ "identity": identity, "content": "wake" }),
-            )
-        })
-        .collect();
-    let deliveries = lazy.call_all(&requests);
+    // From here the host refuses every member build it is asked for. One
+    // delivery wakes one member, and that member's build is the one refused.
+    // What the delivery itself answers is not this row's subject: the answer
+    // is kept for the failure text only.
+    lazy.refused_build = Some(REFUSED_BUILD_REASON);
+    let delivery = lazy.call(
+        "send-m01",
+        "meta/send",
+        json!({ "identity": "m01", "content": "wake" }),
+    );
     let start = Instant::now();
     // What each status look answered: kept for a failure's text only.
     let mut looks = StatusLooks::default();
@@ -1158,38 +1193,521 @@ fn a_member_broken_after_ready_is_named_by_status_and_not_by_the_ready_report() 
         }
         if start.elapsed() >= BACKSTOP {
             let listed = lazy.call("list-after", "meta/list_members", json!({}));
-            let limit_lines = lazy.stderr_lines_with(SESSION_LIMIT_REASON);
             panic!(
-                "no member read broken after its wake met the session limit\n\
-                 deliveries: {deliveries:?}\nmembers: {listed}\n\
-                 gateway log lines naming the limit: {limit_lines:?}\n{}",
-                kept_of_the_run(&mut home, &mut lazy, &requests, &deliveries, &looks)
+                "no member read broken after the host refused its build\n\
+                 delivery: {delivery}\nmembers: {listed}\nstatus looks: {}",
+                looks.told()
             );
         }
         thread::sleep(Duration::from_millis(100));
     };
     assert_eq!(
-        broken.len(),
-        1,
-        "{broken:?}\n{}",
-        kept_of_the_run(&mut home, &mut lazy, &requests, &deliveries, &looks)
+        broken.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["m01"],
+        "{broken:?}\ndelivery: {delivery}\nstatus looks: {}",
+        looks.told()
     );
-    for (member, entry) in &broken {
-        assert!(
-            entry["error"]
-                .as_str()
-                .is_some_and(|error| error.contains(SESSION_LIMIT_REASON)),
-            "{member}: {entry}\n{}",
-            kept_of_the_run(&mut home, &mut lazy, &requests, &deliveries, &looks)
-        );
-    }
+    assert!(
+        broken["m01"]["error"]
+            .as_str()
+            .is_some_and(|error| error.contains(REFUSED_BUILD_REASON)),
+        "{broken:?}\ndelivery: {delivery}"
+    );
     assert!(
         lazy.settled.get("broken_members").is_none(),
         "the settlement is not rewritten"
     );
-    // The held turns end before the gateway is stopped.
-    model.release();
     lazy.stop();
+}
+
+/// The stdio gateway's default limit on sessions with live work
+/// (`runtime_options.max_sessions`).
+const DEFAULT_SESSION_LIMIT: usize = 16;
+
+/// Core's refusal of a session past [`DEFAULT_SESSION_LIMIT`].
+const DEFAULT_SESSION_LIMIT_REASON: &str = "Max sessions reached (16/16)";
+
+/// How the warning of a wake that is to be retried begins its reason when
+/// the step that was refused is a seat's first create.
+const MET_AT_FIRST_CREATE: &str = "failed to create the session of member";
+
+/// How that warning begins its reason when the step that was refused is the
+/// resume of the session a member already has.
+const MET_AT_SESSION_RESUME: &str = "the restore of durable session";
+
+/// The ticket of the turn a delivery sent with `track_turn` was accepted
+/// with.
+fn ticket_of(delivery: &Value) -> Option<String> {
+    delivery["result"]["turn"]["ticket"]
+        .as_str()
+        .map(str::to_string)
+}
+
+/// The shared body of the rows for a wake that finds every place under the
+/// session limit taken. Every member of `lazy`'s roster, which has one
+/// member more than the limit has places, is sent to at once while `model`
+/// holds every answer. One delivery is answered with the retryable wake
+/// refusal (`-32052`, `identity_wake_retryable`): nothing of it is accepted,
+/// the member stays seated, and `meta/status` names no broken member. The
+/// gateway's log names the limit (`limit_reason`) in a warning, and that
+/// warning says where the wake met it (`met_at`: the words Core's restore
+/// gives the step that was refused, which tell a first create from the
+/// resume of a session). Once the held turns have ended, the same delivery,
+/// sent again, is accepted, its turn completes, and the identity's
+/// completion cursor counts it.
+fn one_wake_past_the_session_limit_is_refused_retryably_and_wakes_later(
+    home: &mut ReadyReportHome,
+    lazy: &mut ReadyReportBoot,
+    model: &HeldModel,
+    members: usize,
+    limit_reason: &str,
+    met_at: &str,
+) {
+    let requests: Vec<(String, &str, Value)> = roster_identities(members)
+        .into_iter()
+        .map(|identity| {
+            (
+                format!("send-{identity}"),
+                "meta/send",
+                json!({ "identity": identity, "content": "wake", "track_turn": true }),
+            )
+        })
+        .collect();
+    let deliveries = lazy.call_all(&requests);
+    let status = lazy.call("status-refused", "meta/status", json!({}));
+    let mut looks = StatusLooks::default();
+    looks.record(Duration::ZERO, &status);
+
+    let mut refused = Vec::new();
+    let mut tickets = Vec::new();
+    for ((_, _, params), delivery) in requests.iter().zip(&deliveries) {
+        let identity = params["identity"].as_str().expect("an identity");
+        match (delivery.get("error"), ticket_of(delivery)) {
+            (Some(error), _) => refused.push((identity.to_string(), error.clone())),
+            (None, Some(ticket)) => tickets.push((identity.to_string(), ticket)),
+            (None, None) => panic!(
+                "{identity}: an accepted delivery names its turn: {delivery}\n{}",
+                kept_of_the_run(home, lazy, &requests, &deliveries, &looks)
+            ),
+        }
+    }
+    assert_eq!(
+        refused.len(),
+        1,
+        "one delivery more than the limit has places is refused: {refused:?}\n{}",
+        kept_of_the_run(home, lazy, &requests, &deliveries, &looks)
+    );
+    let (late, refusal) = refused.remove(0);
+    eprintln!("SESSION-LIMIT the delivery to the member past the limit was answered: {refusal}");
+    assert_eq!(
+        (
+            &refusal["code"],
+            &refusal["data"]["kind"],
+            &refusal["data"]["retryable"],
+            &refusal["data"]["identity"],
+        ),
+        (
+            &json!(-32052),
+            &json!("identity_wake_retryable"),
+            &json!(true),
+            &json!(late),
+        ),
+        "the delivery is refused retryably: {refusal}\n{}",
+        kept_of_the_run(home, lazy, &requests, &deliveries, &looks)
+    );
+    assert!(
+        status["result"].get("broken_members").is_none(),
+        "a member whose wake found no place is not broken: {status}\n{}",
+        kept_of_the_run(home, lazy, &requests, &deliveries, &looks)
+    );
+    let listed_broken = lazy.members_listed_broken();
+    assert!(
+        listed_broken.is_empty(),
+        "no member is listed broken: {listed_broken:?}"
+    );
+    let limit_lines = lazy.stderr_lines_with(limit_reason);
+    assert!(
+        limit_lines
+            .iter()
+            .any(|line| line.contains("WARN") && line.contains(met_at)),
+        "the gateway's log names the limit the wake met, in a warning that says where \
+         ({met_at:?}): {limit_lines:?}\n{}",
+        kept_of_the_run(home, lazy, &requests, &deliveries, &looks)
+    );
+
+    // The held turns end: every place is free again.
+    model.release();
+    for (identity, ticket) in &tickets {
+        let turn = lazy.call(
+            &format!("turn-{identity}"),
+            "meta/wait_for_turn",
+            json!({ "identity": identity, "ticket": ticket, "timeout_ms": 60_000 }),
+        );
+        assert_eq!(
+            turn["result"]["state"], "completed",
+            "{identity}: a held turn completes once the model answers: {turn}"
+        );
+    }
+
+    // The same delivery, sent again: accepted now, and its turn completes.
+    let again = lazy.call(
+        "send-again",
+        "meta/send",
+        json!({ "identity": late, "content": "wake", "track_turn": true }),
+    );
+    let ticket = ticket_of(&again).unwrap_or_else(|| {
+        panic!(
+            "{late}: the delivery sent again is accepted with its turn: {again}\n{}",
+            kept_of_the_run(home, lazy, &requests, &deliveries, &looks)
+        )
+    });
+    let turn = lazy.call(
+        "turn-again",
+        "meta/wait_for_turn",
+        json!({ "identity": late, "ticket": ticket, "timeout_ms": 60_000 }),
+    );
+    assert_eq!(
+        turn["result"]["state"], "completed",
+        "{late}: the turn of the delivery sent again completes: {turn}"
+    );
+    let counted = lazy.call(
+        "completion-again",
+        "meta/wait_for_completion",
+        json!({
+            "identity": late,
+            "after": again["result"]["completion_baseline"],
+            "timeout_ms": 60_000,
+        }),
+    );
+    eprintln!("SESSION-LIMIT the identity's completion wait after that turn answered: {counted}");
+    assert_eq!(
+        counted["result"]["outcome"], "completed",
+        "{late}: the identity's completion cursor counts the turn: {counted}"
+    );
+    let after = lazy.call("status-after", "meta/status", json!({}));
+    assert!(after["result"].get("broken_members").is_none(), "{after}");
+}
+
+/// A member whose first wake finds every place under the session limit taken
+/// is not broken. One member more than the stdio gateway's default limit
+/// admits is seated, and none of them has a session yet. All are sent to at
+/// once: the wakes of sixteen members take the limit's places, and the first
+/// create of the seventeenth is refused
+/// ([`one_wake_past_the_session_limit_is_refused_retryably_and_wakes_later`]).
+#[test]
+fn a_member_past_the_default_session_limit_is_refused_retryably_and_wakes_once_a_place_is_free() {
+    let members = DEFAULT_SESSION_LIMIT + 1;
+    let model = HeldModel::start();
+    let mut home = ReadyReportHome::new();
+    // No `max_sessions`: both boots run on the gateway's default.
+    home.boot_logging(
+        "init-sl1-seat",
+        members,
+        json!({}),
+        false,
+        None,
+        Some(&model),
+    )
+    .stop();
+    let mut lazy = home.boot_logging(
+        "init-sl1-lazy",
+        members,
+        json!({}),
+        false,
+        Some(WAKES_LOGGED),
+        Some(&model),
+    );
+    one_wake_past_the_session_limit_is_refused_retryably_and_wakes_later(
+        &mut home,
+        &mut lazy,
+        &model,
+        members,
+        DEFAULT_SESSION_LIMIT_REASON,
+        MET_AT_FIRST_CREATE,
+    );
+    lazy.stop();
+}
+
+/// The same for members that have a session already. Three members each run
+/// one turn, the gateway is stopped and started again, which leaves them
+/// dormant over their sessions, and all three are sent to at once at a limit
+/// of two. Two wakes resume their members and take both places; the resume
+/// of the third finds none
+/// ([`one_wake_past_the_session_limit_is_refused_retryably_and_wakes_later`]).
+#[test]
+fn a_member_with_a_session_woken_past_the_session_limit_is_refused_retryably_and_wakes_later() {
+    let model = HeldModel::start();
+    // The members' first turns are answered at once.
+    model.release();
+    let mut home = ReadyReportHome::new();
+    let mut first = home.boot_logging(
+        "init-sl3-first",
+        3,
+        json!({ "max_sessions": 2 }),
+        false,
+        None,
+        Some(&model),
+    );
+    for identity in roster_identities(3) {
+        let sent = first.call(
+            &format!("first-{identity}"),
+            "meta/send",
+            json!({ "identity": identity, "content": "first", "track_turn": true }),
+        );
+        let ticket = ticket_of(&sent)
+            .unwrap_or_else(|| panic!("{identity}: the first delivery names its turn: {sent}"));
+        let turn = first.call(
+            &format!("first-turn-{identity}"),
+            "meta/wait_for_turn",
+            json!({ "identity": identity, "ticket": ticket, "timeout_ms": 60_000 }),
+        );
+        assert_eq!(
+            turn["result"]["state"], "completed",
+            "{identity}: the first turn completes: {turn}"
+        );
+    }
+    first.stop();
+
+    // From here the model holds every answer.
+    model.hold();
+    let mut lazy = home.boot_logging(
+        "init-sl3-lazy",
+        3,
+        json!({ "max_sessions": 2 }),
+        false,
+        Some(WAKES_LOGGED),
+        Some(&model),
+    );
+    assert!(
+        lazy.settled.get("broken_members").is_none(),
+        "the default restore builds no member, so none is broken at ready: {}",
+        lazy.settled
+    );
+    one_wake_past_the_session_limit_is_refused_retryably_and_wakes_later(
+        &mut home,
+        &mut lazy,
+        &model,
+        3,
+        SESSION_LIMIT_REASON,
+        MET_AT_SESSION_RESUME,
+    );
+    lazy.stop();
+}
+
+/// What the sender of a turn is told when the turn of a member that is
+/// already live finds no place under the session limit. Three members are
+/// live and idle (each has run one turn), the limit is two, and the model
+/// holds every answer while all three are sent to at once. Two turns take
+/// the limit's two places. The third delivery is accepted like the other
+/// two, with its ticket; its turn is offered three times, finds no place
+/// each time, and is abandoned. Three answers are pinned:
+///
+/// - the delivery answers without an error and names its turn;
+/// - the ticket's wait settles `failed`, with the limit's sentence as its
+///   error;
+/// - the identity's completion wait, issued as soon as the delivery was
+///   answered, is told nothing and ends at its own deadline.
+///
+/// The member is not broken, and a turn sent to it once the held turns have
+/// ended completes.
+#[test]
+fn a_live_members_turn_past_the_session_limit_fails_its_ticket_and_the_identity_wait_times_out() {
+    let model = HeldModel::start();
+    // The members' first turns are answered at once.
+    model.release();
+    let mut home = ReadyReportHome::new();
+    home.boot_logging(
+        "init-sl2-seat",
+        3,
+        json!({ "max_sessions": 2 }),
+        false,
+        None,
+        Some(&model),
+    )
+    .stop();
+    let mut live = home.boot_logging(
+        "init-sl2-live",
+        3,
+        json!({ "max_sessions": 2 }),
+        false,
+        Some(WAKES_LOGGED),
+        Some(&model),
+    );
+
+    // Each member runs one turn, one after the other: all three are live
+    // and idle afterwards, and an idle member holds no place.
+    for identity in roster_identities(3) {
+        let first = live.call(
+            &format!("first-{identity}"),
+            "meta/send",
+            json!({ "identity": identity, "content": "first", "track_turn": true }),
+        );
+        let ticket = ticket_of(&first)
+            .unwrap_or_else(|| panic!("{identity}: the first delivery names its turn: {first}"));
+        let turn = live.call(
+            &format!("first-turn-{identity}"),
+            "meta/wait_for_turn",
+            json!({ "identity": identity, "ticket": ticket, "timeout_ms": 60_000 }),
+        );
+        assert_eq!(
+            turn["result"]["state"], "completed",
+            "{identity}: the first turn completes: {turn}"
+        );
+    }
+
+    // From here the model holds every answer: a turn that starts keeps its
+    // place until the row releases the model.
+    model.hold();
+    let requests: Vec<(String, &str, Value)> = roster_identities(3)
+        .into_iter()
+        .map(|identity| {
+            (
+                format!("send-{identity}"),
+                "meta/send",
+                json!({ "identity": identity, "content": "held", "track_turn": true }),
+            )
+        })
+        .collect();
+    let deliveries = live.call_all(&requests);
+    let looks = StatusLooks::default();
+
+    // The first answer: every delivery is accepted and names its turn.
+    let tickets: Vec<(String, String)> = requests
+        .iter()
+        .zip(&deliveries)
+        .map(|((_, _, params), delivery)| {
+            let identity = params["identity"].as_str().expect("an identity");
+            let ticket = ticket_of(delivery).unwrap_or_else(|| {
+                panic!(
+                    "{identity}: the delivery to a live member is accepted with its turn: \
+                     {delivery}\n{}",
+                    kept_of_the_run(&mut home, &mut live, &requests, &deliveries, &looks)
+                )
+            });
+            (identity.to_string(), ticket)
+        })
+        .collect();
+
+    // The third answer is asked for first, as soon as the deliveries are
+    // answered: the identity's completion wait from each delivery's baseline.
+    let waits: Vec<(String, &str, Value)> = requests
+        .iter()
+        .zip(&deliveries)
+        .map(|((_, _, params), delivery)| {
+            let identity = params["identity"].as_str().expect("an identity");
+            (
+                format!("completion-{identity}"),
+                "meta/wait_for_completion",
+                json!({
+                    "identity": identity,
+                    "after": delivery["result"]["completion_baseline"],
+                    "timeout_ms": 5_000,
+                }),
+            )
+        })
+        .collect();
+    let waited = live.call_all(&waits);
+
+    // The second answer: one turn failed for the limit, two are held.
+    let start = Instant::now();
+    let (late, ticket) = loop {
+        let failed: Vec<&(String, String)> = tickets
+            .iter()
+            .filter(|(identity, ticket)| {
+                let turn = live.call(
+                    &format!("turn-{identity}"),
+                    "meta/turn_result",
+                    json!({ "identity": identity, "ticket": ticket }),
+                );
+                turn["result"]["state"] == "failed"
+            })
+            .collect();
+        if let [(identity, ticket)] = failed.as_slice() {
+            break (identity.clone(), ticket.clone());
+        }
+        assert!(
+            failed.is_empty(),
+            "one turn finds no place, the other two hold the limit's places: {failed:?}\n{}",
+            kept_of_the_run(&mut home, &mut live, &requests, &deliveries, &looks)
+        );
+        assert!(
+            start.elapsed() < BACKSTOP,
+            "no turn was reported failed\n{}",
+            kept_of_the_run(&mut home, &mut live, &requests, &deliveries, &looks)
+        );
+        thread::sleep(Duration::from_millis(100));
+    };
+    let turn = live.call(
+        "turn-abandoned",
+        "meta/wait_for_turn",
+        json!({ "identity": late, "ticket": ticket, "timeout_ms": 30_000 }),
+    );
+    eprintln!("SESSION-LIMIT the ticket of the turn that found no place answered: {turn}");
+    assert_eq!(
+        (&turn["result"]["state"], &turn["result"]["wait"]),
+        (&json!("failed"), &json!("settled")),
+        "{late}: the ticket's wait settles failed: {turn}"
+    );
+    let error = turn["result"]["error"].as_str().unwrap_or_default();
+    assert!(
+        error.contains("was abandoned") && error.contains(SESSION_LIMIT_REASON),
+        "{late}: the failed turn's error is the limit's sentence: {turn}"
+    );
+
+    let wait = requests
+        .iter()
+        .zip(&waited)
+        .find(|((_, _, params), _)| params["identity"] == late.as_str())
+        .map(|(_, wait)| wait)
+        .expect("the abandoned member's completion wait");
+    eprintln!("SESSION-LIMIT the identity's completion wait of that member answered: {wait}");
+    assert_eq!(
+        wait["result"]["outcome"], "timed_out",
+        "{late}: the identity's completion wait is told nothing: {wait}"
+    );
+
+    let status = live.call("status-abandoned", "meta/status", json!({}));
+    assert!(
+        status["result"].get("broken_members").is_none(),
+        "a live member whose turn found no place is not broken: {status}"
+    );
+    assert!(
+        !live.stderr_lines_with("MaxAttemptsExhausted").is_empty(),
+        "the gateway warns of the abandoned input\n{}",
+        kept_of_the_run(&mut home, &mut live, &requests, &deliveries, &looks)
+    );
+
+    // The held turns end, and the member whose turn was abandoned runs the
+    // next turn sent to it.
+    model.release();
+    for (identity, ticket) in tickets.iter().filter(|(identity, _)| *identity != late) {
+        let turn = live.call(
+            &format!("held-turn-{identity}"),
+            "meta/wait_for_turn",
+            json!({ "identity": identity, "ticket": ticket, "timeout_ms": 60_000 }),
+        );
+        assert_eq!(
+            turn["result"]["state"], "completed",
+            "{identity}: a held turn completes once the model answers: {turn}"
+        );
+    }
+    let next = live.call(
+        "send-next",
+        "meta/send",
+        json!({ "identity": late, "content": "next", "track_turn": true }),
+    );
+    let ticket = ticket_of(&next)
+        .unwrap_or_else(|| panic!("{late}: the next delivery names its turn: {next}"));
+    let turn = live.call(
+        "turn-next",
+        "meta/wait_for_turn",
+        json!({ "identity": late, "ticket": ticket, "timeout_ms": 60_000 }),
+    );
+    assert_eq!(
+        turn["result"]["state"], "completed",
+        "{late}: the next turn completes: {turn}"
+    );
+    live.stop();
 }
 
 /// The ready-time warning names at most `READY_LOG_NAMED_MEMBERS` members
@@ -1260,6 +1778,1411 @@ fn the_ready_report_and_the_status_read_build_no_member() {
         "reading the broken members built a member"
     );
     lazy.stop();
+}
+
+/// The agent whose stored record the rows below write in a later form.
+const LATER_FORM_IDENTITY: &str = "later";
+
+/// The member of that stored record which this build does not know.
+const LATER_FORM_MEMBER: &str = "a_member_this_build_does_not_know";
+
+/// The gateway's ready-time warning about the agents whose stored record it
+/// cannot read.
+const UNREADABLE_READY_LOG_MESSAGE: &str = "whose stored record this build cannot read";
+
+/// The mob store a launch over `state` keeps.
+fn mob_store_of(state: &std::path::Path) -> std::path::PathBuf {
+    state.join("event_log.sqlite3")
+}
+
+/// The records of the ready-report mob's agents in the store under `state`,
+/// as Core counts a store no mob runs over: how many there are, and how many
+/// of them this build cannot read.
+fn stored_identity_records(state: &std::path::Path) -> (usize, usize) {
+    let rows = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime for the store read")
+        .block_on(meerkat_mob::MobStorage::read_identity_record_rows(
+            mob_store_of(state),
+        ))
+        .expect("Core counts the store's identity records");
+    rows.get(&meerkat_mob::MobId::from(READY_REPORT_MOB_ID))
+        .map_or((0, 0), |rows| (rows.created_rows, rows.unreadable))
+}
+
+/// Write into the mob store under `state` the record of one more agent of
+/// the ready-report mob, `identity`, in the form a later build would have
+/// written it: this build's own record of a present agent, with one member
+/// more that this build does not know. Nothing else of the store is
+/// touched, and the store must be the ready-report mob's.
+fn write_an_identity_record_of_a_later_form(state: &std::path::Path, identity: &str) {
+    let member = meerkat_meta::member_comms_id::roster_member_id_for_identity(identity);
+    let record = meerkat_mob::CreatedIdentityRecord::with_spec(
+        meerkat_mob::MobId::from(READY_REPORT_MOB_ID),
+        meerkat_mob::CreatedIdentitySpec::new(member.clone(), "default"),
+        1,
+        meerkat_mob::CreatedIdentityPresence::Present,
+        meerkat_mob::CreatedIdentityProvenance::new(format!("create-the-{identity}-agent"), 1),
+    )
+    .expect("this build's record of the agent");
+    let mut stored = serde_json::to_value(&record).expect("encode the record");
+    stored
+        .as_object_mut()
+        .expect("a record object")
+        .insert(LATER_FORM_MEMBER.to_string(), json!(true));
+    let store =
+        rusqlite::Connection::open(mob_store_of(state)).expect("the store the first launch left");
+    store
+        .busy_timeout(Duration::from_secs(10))
+        .expect("set a busy timeout");
+    let events_of_the_mob: u32 = store
+        .query_row(
+            "SELECT COUNT(*) FROM mob_events
+             WHERE json_extract(CAST(event_json AS TEXT), '$.event.mob_id') = ?1",
+            rusqlite::params![READY_REPORT_MOB_ID],
+            |row| row.get(0),
+        )
+        .expect("count the mob's events");
+    assert!(
+        events_of_the_mob >= 1,
+        "the store is the ready-report mob's: it holds the mob's events"
+    );
+    let written = store
+        .execute(
+            "INSERT INTO mob_identity_intents (mob_id, agent_identity, record_json)
+             VALUES (?1, ?2, ?3)",
+            rusqlite::params![
+                READY_REPORT_MOB_ID,
+                member.as_str(),
+                serde_json::to_vec(&stored).expect("encode the stored record")
+            ],
+        )
+        .expect("write the record of a later form");
+    assert_eq!(written, 1, "one record written");
+}
+
+/// The members `meta/list_members` reads that are not broken.
+fn members_listed_not_broken(boot: &mut ReadyReportBoot) -> std::collections::BTreeSet<String> {
+    let listed = boot.call("list-members", "meta/list_members", json!({}));
+    listed["result"]
+        .as_array()
+        .unwrap_or_else(|| panic!("a member list: {listed}"))
+        .iter()
+        .filter(|member| member["state"] != "broken")
+        .map(|member| {
+            member["agent_identity"]
+                .as_str()
+                .unwrap_or_else(|| panic!("a listed member names itself: {member}"))
+                .to_string()
+        })
+        .collect()
+}
+
+/// A start over a store that holds one agent's record in a form this build
+/// cannot read (a later build wrote it, and the deployment went back to this
+/// one) is ready, restores every other agent as a start without that record
+/// does, and names the one: in its ready report, in `meta/status`, and in one
+/// warning that carries names only. Nothing is guessed about the agent: the
+/// report carries its name and what the record itself says of why it does
+/// not read. The store keeps the record as it was written.
+#[test]
+fn a_start_names_the_agent_whose_record_this_build_cannot_read_and_restores_the_rest() {
+    let home = ReadyReportHome::new();
+    let state = home.root.path().join("state");
+    let mut seated = home.boot("init-ur1-seat", 3, json!({}), false);
+    assert!(
+        seated.settled.get("unreadable_identities").is_none(),
+        "a start over records it reads names none: {}",
+        seated.settled
+    );
+    let status = seated.call("status", "meta/status", json!({}));
+    assert!(
+        status["result"].get("unreadable_identities").is_none(),
+        "{status}"
+    );
+    seated.stop();
+
+    let (records, unreadable) = stored_identity_records(&state);
+    assert_eq!(unreadable, 0, "the first launch left no record unread");
+    write_an_identity_record_of_a_later_form(&state, LATER_FORM_IDENTITY);
+    assert_eq!(
+        stored_identity_records(&state),
+        (records + 1, 1),
+        "Core counts the written record as one this build cannot read"
+    );
+
+    let mut again = home.boot(
+        "init-ur1-again",
+        3,
+        json!({ "member_restore": "eager" }),
+        false,
+    );
+
+    // Every other agent is restored as a start without the record restores
+    // it.
+    assert_eq!(
+        again.settled["identity_bootstrap"]["counts"]["broken"], 0,
+        "{}",
+        again.settled
+    );
+    assert_eq!(
+        again.settled["member_restore"],
+        json!({ "boot_set": "observed" }),
+        "{}",
+        again.settled
+    );
+    assert!(
+        again.settled.get("broken_members").is_none(),
+        "{}",
+        again.settled
+    );
+    assert_eq!(
+        members_listed_not_broken(&mut again),
+        roster_identities(3)
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>(),
+        "the roster's members are restored and none is broken"
+    );
+
+    // The one is named, with what its record says of why it does not read.
+    let named = again.settled["unreadable_identities"].clone();
+    assert_eq!(
+        named.as_array().map(Vec::len),
+        Some(1),
+        "the ready report names the agent whose record this build cannot read: {}",
+        again.settled
+    );
+    assert_eq!(object_keys(&named[0]), ["detail", "identity"], "{named}");
+    assert_eq!(named[0]["identity"], LATER_FORM_IDENTITY, "{named}");
+    assert!(
+        named[0]["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.contains(LATER_FORM_MEMBER)),
+        "the entry says what the record does not read for: {named}"
+    );
+    let mut settled_keys: Vec<&str> = HEALTHY_INIT_RESULT_KEYS.to_vec();
+    settled_keys.extend(["init_id", "outcome", "unreadable_identities"]);
+    settled_keys.sort_unstable();
+    assert_eq!(
+        object_keys(&again.settled),
+        settled_keys,
+        "the ready report is a healthy start's with the one member more: {}",
+        again.settled
+    );
+
+    let status = again.call("status", "meta/status", json!({}));
+    assert_eq!(
+        status["result"]["unreadable_identities"], named,
+        "meta/status names the same agent: {status}"
+    );
+
+    let warnings = again.stderr_lines_with(UNREADABLE_READY_LOG_MESSAGE);
+    assert_eq!(warnings.len(), 1, "one ready-time warning: {warnings:?}");
+    assert!(
+        warnings[0].contains("unreadable_identity_count=1"),
+        "{warnings:?}"
+    );
+    assert!(warnings[0].contains(LATER_FORM_IDENTITY), "{warnings:?}");
+    assert!(
+        !warnings[0].contains(LATER_FORM_MEMBER),
+        "the warning carries names only: {warnings:?}"
+    );
+    again.stop();
+
+    assert_eq!(
+        stored_identity_records(&state),
+        (records + 1, 1),
+        "the start left the record as it was written"
+    );
+}
+
+/// The default restore names the agent too, and reading it builds no
+/// member: a restart asks the agent customizer for no member build before
+/// ready, and for none when `meta/status` reads the same list.
+#[test]
+fn naming_the_agent_whose_record_cannot_be_read_builds_no_member() {
+    let home = ReadyReportHome::new();
+    let state = home.root.path().join("state");
+    home.boot("init-ur2-seat", 3, json!({}), true).stop();
+    write_an_identity_record_of_a_later_form(&state, LATER_FORM_IDENTITY);
+
+    let mut lazy = home.boot("init-ur2-lazy", 3, json!({}), true);
+    assert_eq!(
+        lazy.customizer_builds, 0,
+        "the default restore builds no member before ready"
+    );
+    let named = lazy.settled["unreadable_identities"].clone();
+    assert_eq!(
+        named.as_array().map(Vec::len),
+        Some(1),
+        "the ready report names the agent whose record this build cannot read: {}",
+        lazy.settled
+    );
+    assert_eq!(named[0]["identity"], LATER_FORM_IDENTITY, "{named}");
+    let status = lazy.call("status", "meta/status", json!({}));
+    assert_eq!(status["result"]["unreadable_identities"], named, "{status}");
+    assert_eq!(
+        lazy.customizer_builds, 0,
+        "reading the agents whose record cannot be read built a member"
+    );
+    lazy.stop();
+}
+
+/// A mob can hold more agents whose stored record this build cannot read
+/// than Core lists on one page of its identity entries. The ready report
+/// and `meta/status` name every one of them once, in identity order, each
+/// with what its record says of why it does not read, and the ready-time
+/// warning counts them all.
+#[test]
+fn a_start_names_every_agent_whose_record_cannot_be_read_past_one_page_of_entries() {
+    let later: Vec<String> = (0..=meerkat_mob::IDENTITY_ENTRY_PAGE_MAX)
+        .map(|index| format!("{LATER_FORM_IDENTITY}{index:03}"))
+        .collect();
+    let home = ReadyReportHome::new();
+    let state = home.root.path().join("state");
+    home.boot("init-ur4-seat", 3, json!({}), false).stop();
+    let (records, unreadable) = stored_identity_records(&state);
+    assert_eq!(unreadable, 0, "the first launch left no record unread");
+    for identity in &later {
+        write_an_identity_record_of_a_later_form(&state, identity);
+    }
+    assert_eq!(
+        stored_identity_records(&state),
+        (records + later.len(), later.len()),
+        "Core counts each written record as one this build cannot read"
+    );
+
+    let mut again = home.boot("init-ur4-again", 3, json!({}), false);
+    let named = again.settled["unreadable_identities"].clone();
+    let entries = named.as_array().cloned().unwrap_or_default();
+    let names: Vec<&str> = entries
+        .iter()
+        .map(|entry| {
+            entry["identity"]
+                .as_str()
+                .unwrap_or_else(|| panic!("an entry names its agent: {entry}"))
+        })
+        .collect();
+    let not_named: Vec<&str> = later
+        .iter()
+        .map(String::as_str)
+        .filter(|identity| !names.contains(identity))
+        .collect();
+    assert!(
+        not_named.is_empty(),
+        "the ready report names {} of the {} agents whose record this build cannot read: a \
+         start reads every page of Core's identity entries, and this one left out {} of them, \
+         the first {:?}",
+        names.len(),
+        later.len(),
+        not_named.len(),
+        not_named.first()
+    );
+    assert_eq!(names, later, "each agent is named once, in identity order");
+    let without_reason: Vec<&str> = entries
+        .iter()
+        .filter(|entry| {
+            !entry["detail"]
+                .as_str()
+                .is_some_and(|detail| detail.contains(LATER_FORM_MEMBER))
+        })
+        .filter_map(|entry| entry["identity"].as_str())
+        .collect();
+    assert!(
+        without_reason.is_empty(),
+        "every entry says what its record does not read for; these do not: {without_reason:?}"
+    );
+
+    let status = again.call("status", "meta/status", json!({}));
+    let status_named = &status["result"]["unreadable_identities"];
+    assert!(
+        *status_named == named,
+        "meta/status names the same agents: it names {} against the ready report's {}",
+        status_named.as_array().map_or(0, Vec::len),
+        names.len()
+    );
+
+    let warnings = again.stderr_lines_with(UNREADABLE_READY_LOG_MESSAGE);
+    assert_eq!(warnings.len(), 1, "one ready-time warning: {warnings:?}");
+    assert!(
+        warnings[0].contains(&format!("unreadable_identity_count={}", later.len())),
+        "{warnings:?}"
+    );
+    again.stop();
+}
+
+/// A start that reads every record writes no warning about a record it
+/// cannot read: the gateway warns only of a start that found one. Neither
+/// the ready report nor `meta/status` carries the list.
+#[test]
+fn a_start_that_reads_every_record_warns_of_no_record_it_cannot_read() {
+    let home = ReadyReportHome::new();
+    home.boot("init-ur5-seat", 3, json!({}), false).stop();
+
+    let mut again = home.boot(
+        "init-ur5-again",
+        3,
+        json!({ "member_restore": "eager" }),
+        false,
+    );
+    assert!(
+        again.settled.get("unreadable_identities").is_none(),
+        "{}",
+        again.settled
+    );
+    let status = again.call("status", "meta/status", json!({}));
+    assert!(
+        status["result"].get("unreadable_identities").is_none(),
+        "{status}"
+    );
+    let warnings = again.stderr_lines_with(UNREADABLE_READY_LOG_MESSAGE);
+    assert!(
+        warnings.is_empty(),
+        "a start that reads every record warns of none it cannot read: {warnings:?}"
+    );
+    again.stop();
+}
+
+/// The gateway's answer to `GET /healthz` at the listener the ready report
+/// `settled` names, to a request that accepts `accept` when one is given:
+/// the status code and the body.
+fn health_answer(settled: &Value, accept: Option<&str>) -> (u16, String) {
+    let base_url = settled["http_base_url"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the ready report names the gateway's listener: {settled}"));
+    let authority = base_url
+        .strip_prefix("http://")
+        .unwrap_or_else(|| panic!("a plain http base url: {base_url}"))
+        .trim_end_matches('/');
+    let mut stream =
+        std::net::TcpStream::connect(authority).expect("connect to the gateway's listener");
+    stream
+        .set_read_timeout(Some(BACKSTOP))
+        .expect("set a read timeout");
+    let accept = accept.map_or_else(String::new, |accept| format!("Accept: {accept}\r\n"));
+    write!(
+        stream,
+        "GET /healthz HTTP/1.1\r\nHost: {authority}\r\n{accept}Connection: close\r\n\r\n"
+    )
+    .expect("write the health request");
+    let mut answer = String::new();
+    std::io::Read::read_to_string(&mut stream, &mut answer).expect("read the health answer");
+    let (head, body) = answer
+        .split_once("\r\n\r\n")
+        .unwrap_or_else(|| panic!("an http answer with a head and a body: {answer}"));
+    let code = head
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse().ok())
+        .unwrap_or_else(|| panic!("an http status line: {head}"));
+    (code, body.to_string())
+}
+
+/// The JSON summary `/healthz` answers at the listener the ready report
+/// `settled` names.
+fn health_summary(settled: &Value) -> Value {
+    let (code, body) = health_answer(settled, Some("application/json"));
+    assert_eq!(code, 200, "the health summary answers: {body}");
+    serde_json::from_str(&body)
+        .unwrap_or_else(|error| panic!("a JSON health summary ({error}): {body}"))
+}
+
+/// The gateway's own `/healthz` reads Core's count of the agents whose
+/// stored record this build cannot read. Over a store whose records all
+/// read, the JSON summary reads `ok` and carries no count. Over a store
+/// that holds one such record it reads `degraded` and counts the one,
+/// naming none, while the plain-text liveness answer stays `ok`.
+#[test]
+fn the_health_summary_counts_the_agent_whose_record_this_build_cannot_read() {
+    let home = ReadyReportHome::new();
+    let state = home.root.path().join("state");
+    let seated = home.boot("init-ur6-seat", 3, json!({}), false);
+    let summary = health_summary(&seated.settled);
+    assert_eq!(
+        summary["status"], "ok",
+        "a start that reads every record: {summary}"
+    );
+    assert!(
+        summary.get("unreadable_identity_count").is_none(),
+        "a start that reads every record counts none: {summary}"
+    );
+    seated.stop();
+
+    write_an_identity_record_of_a_later_form(&state, LATER_FORM_IDENTITY);
+    let again = home.boot("init-ur6-again", 3, json!({}), false);
+    let summary = health_summary(&again.settled);
+    assert_eq!(
+        summary["unreadable_identity_count"], 1,
+        "the summary counts the agent whose record this build cannot read: {summary}"
+    );
+    assert_eq!(summary["status"], "degraded", "{summary}");
+    assert!(
+        summary.get("unreadable_identities").is_none(),
+        "the summary names no agent: {summary}"
+    );
+    let (code, text) = health_answer(&again.settled, None);
+    assert_eq!(
+        (code, text.trim()),
+        (200, "ok"),
+        "the plain-text liveness answer stays ok"
+    );
+    again.stop();
+}
+
+/// The mob store under `state` between two launches, when no process holds
+/// it: the database file's bytes once its write-ahead log is folded into
+/// it, and every catalog object and row it holds.
+///
+/// A launch can leave committed pages in the write-ahead log, so the raw
+/// file is not comparable across launches. Folding the log moves pages and
+/// changes none: a launch that committed no write leaves the folded file
+/// byte for byte.
+struct SettledMobStore {
+    database: Vec<u8>,
+    content: Vec<String>,
+}
+
+fn settled_mob_store(state: &std::path::Path) -> SettledMobStore {
+    let path = mob_store_of(state);
+    {
+        let store = rusqlite::Connection::open(&path).expect("open the mob store");
+        let (busy, _log, _folded): (i64, i64, i64) = store
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .expect("fold the write-ahead log");
+        assert_eq!(busy, 0, "no process holds the store between launches");
+    }
+    let store =
+        rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .expect("open the mob store read-only");
+    let mut content = Vec::new();
+    let mut tables = Vec::new();
+    {
+        let mut statement = store
+            .prepare("SELECT type, name, tbl_name, COALESCE(sql, '') FROM sqlite_master")
+            .expect("prepare the catalog read");
+        let mut rows = statement.query([]).expect("the catalog");
+        while let Some(row) = rows.next().expect("a catalog object") {
+            let kind: String = row.get(0).expect("type");
+            let name: String = row.get(1).expect("name");
+            let table: String = row.get(2).expect("table");
+            let sql: String = row.get(3).expect("sql");
+            if kind == "table" {
+                tables.push(name.clone());
+            }
+            content.push(format!("catalog|{kind}|{name}|{table}|{sql}"));
+        }
+    }
+    for table in tables {
+        let mut statement = store
+            .prepare(&format!("SELECT * FROM \"{table}\""))
+            .expect("prepare a table read");
+        let columns = statement.column_count();
+        let mut rows = statement.query([]).expect("the table's rows");
+        while let Some(row) = rows.next().expect("a row") {
+            let values = (0..columns)
+                .map(|column| {
+                    row.get::<_, rusqlite::types::Value>(column)
+                        .expect("a value")
+                })
+                .collect::<Vec<_>>();
+            content.push(format!("row|{table}|{values:?}"));
+        }
+    }
+    content.sort();
+    drop(store);
+    SettledMobStore {
+        database: std::fs::read(&path).expect("the mob store's bytes"),
+        content,
+    }
+}
+
+/// A candidate launch answers the same. Over the same state directory it
+/// names the agent the production launch names, in its ready report and in
+/// `meta/status`, and naming it writes nothing: the candidate leaves the mob
+/// store, with its write-ahead log folded, byte for byte what it was, the
+/// record that does not read included.
+#[test]
+fn a_candidate_launch_names_the_same_agent_and_leaves_the_mob_store_as_it_was() {
+    let home = ReadyReportHome::new();
+    let state = home.root.path().join("state");
+    home.boot("init-ur3-seat", 3, json!({}), false).stop();
+    write_an_identity_record_of_a_later_form(&state, LATER_FORM_IDENTITY);
+    let before = settled_mob_store(&state);
+
+    let mut candidate = home.boot(
+        "init-ur3-candidate",
+        3,
+        json!({ "mob_composition": { "authority": "candidate" } }),
+        false,
+    );
+    let named = candidate.settled["unreadable_identities"].clone();
+    let status = candidate.call("status", "meta/status", json!({}));
+    let settled = candidate.settled.clone();
+    candidate.stop();
+
+    // What the candidate launch left of the mob store, read before the
+    // naming is judged so that a failure of either says both.
+    let after = settled_mob_store(&state);
+    let changed: Vec<&String> = after
+        .content
+        .iter()
+        .filter(|line| !before.content.contains(line))
+        .chain(
+            before
+                .content
+                .iter()
+                .filter(|line| !after.content.contains(line)),
+        )
+        .collect();
+    let same_bytes = after.database == before.database;
+
+    assert_eq!(
+        named.as_array().map(Vec::len),
+        Some(1),
+        "a candidate's ready report names the agent whose record this build cannot read \
+         (the candidate left the mob store's file byte for byte: {same_bytes}; objects and \
+         rows it changed: {changed:#?}): {settled}"
+    );
+    assert_eq!(named[0]["identity"], LATER_FORM_IDENTITY, "{named}");
+    assert_eq!(
+        status["result"]["unreadable_identities"], named,
+        "a candidate's meta/status names the same agent: {status}"
+    );
+    assert!(
+        changed.is_empty(),
+        "the candidate launch changed no object and no row of the mob store: {changed:#?}"
+    );
+    assert!(
+        same_bytes,
+        "the candidate launch left the mob store's file byte for byte"
+    );
+
+    let production = home.boot("init-ur3-production", 3, json!({}), false);
+    assert_eq!(
+        production.settled["unreadable_identities"], named,
+        "the production launch after it names the same agent: {}",
+        production.settled
+    );
+    production.stop();
+}
+
+/// The words of the gateway's ready-time warning for trust it is missing.
+const MISSING_TRUST_LOG_MESSAGE: &str = "the start found trust it is missing";
+
+/// The file of the runtime hosts a gateway has paired, in its state directory.
+const PAIRED_HOSTS_FILE: &str = "runtime-host-pairings.json";
+
+/// A health status no released build knows: the word of a later form.
+const LATER_FORM_HEALTH_STATUS: &str = "a_status_this_build_does_not_know";
+
+/// The kinds of the entries of `report`'s `missing_trust`, in the report's
+/// order; none when the report carries no such member.
+fn missing_trust_kinds(report: &Value) -> Vec<String> {
+    report["missing_trust"]
+        .as_array()
+        .map(|entries| {
+            entries
+                .iter()
+                .map(|entry| {
+                    entry["kind"]
+                        .as_str()
+                        .unwrap_or_else(|| panic!("an entry names its kind: {entry}"))
+                        .to_string()
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Write a file of paired runtime hosts into `state` that holds one record
+/// this build reads and one of a later form, whose health status is a word
+/// this build does not know. Answers the two host keys, the readable
+/// record's first.
+fn write_paired_hosts_with_a_record_of_a_later_form(state: &std::path::Path) -> (String, String) {
+    let readable = meerkat_meta::GatewayPeerKeys::ephemeral().pubkey_b64();
+    let later = meerkat_meta::GatewayPeerKeys::ephemeral().pubkey_b64();
+    let mut hosts = serde_json::Map::new();
+    hosts.insert(
+        readable.clone(),
+        json!({
+            "endpoint": "tcp://127.0.0.1:1",
+            "host_label": "a host this build reads",
+            "paired_at_unix_secs": 1,
+            "pairing_generation": 1,
+        }),
+    );
+    hosts.insert(
+        later.clone(),
+        json!({
+            "endpoint": "tcp://127.0.0.1:2",
+            "host_label": "a host a later build paired",
+            "paired_at_unix_secs": 2,
+            "pairing_generation": 1,
+            "last_health_status": LATER_FORM_HEALTH_STATUS,
+        }),
+    );
+    std::fs::write(
+        state.join(PAIRED_HOSTS_FILE),
+        serde_json::to_vec_pretty(&json!({ "hosts": hosts })).expect("encode the pairing file"),
+    )
+    .expect("write the pairing file");
+    (readable, later)
+}
+
+/// A start that finds no signing key in a state directory that was already
+/// in use mints a new one, as before, and now says so. Every peer that
+/// pinned the old key refuses this gateway until it is paired again, and
+/// until now nothing told the operator. The ready report and `meta/status`
+/// carry one `missing_trust` entry, and the gateway warns once. The start
+/// is not refused, its agents are restored, and the next start, which finds
+/// the key this one minted, has nothing to say.
+#[test]
+fn a_start_that_mints_its_key_over_a_used_state_directory_says_so() {
+    let home = ReadyReportHome::new();
+    let state = home.root.path().join("state");
+    let seated = home.boot("init-mt1-seat", 3, json!({}), false);
+    assert!(
+        seated.settled.get("missing_trust").is_none(),
+        "a first start mints its key over an empty directory and says nothing: {}",
+        seated.settled
+    );
+    seated.stop();
+    let key = state.join("peer_key.ed25519");
+    let first_key = std::fs::read(&key).expect("the first launch left its signing key");
+    std::fs::remove_file(&key).expect("remove the signing key");
+
+    let mut again = home.boot("init-mt1-again", 3, json!({}), false);
+    let settled = again.settled.clone();
+    assert_eq!(
+        missing_trust_kinds(&settled),
+        ["gateway_key_minted_over_existing_state"],
+        "the ready report says that this start minted its key over a directory in use: {settled}"
+    );
+    let entry = &settled["missing_trust"][0];
+    assert_eq!(object_keys(entry), ["kind", "path"], "{entry}");
+    assert_eq!(entry["path"], json!(key.display().to_string()), "{entry}");
+    let mut settled_keys: Vec<&str> = HEALTHY_INIT_RESULT_KEYS.to_vec();
+    settled_keys.extend(["init_id", "missing_trust", "outcome"]);
+    settled_keys.sort_unstable();
+    assert_eq!(
+        object_keys(&settled),
+        settled_keys,
+        "the ready report is a healthy start's with the one member more: {settled}"
+    );
+    let status = again.call("status", "meta/status", json!({}));
+    assert_eq!(
+        status["result"]["missing_trust"], settled["missing_trust"],
+        "meta/status says the same: {status}"
+    );
+    assert_ne!(
+        std::fs::read(&key).expect("the start minted a key"),
+        first_key,
+        "the key is a new one, as before"
+    );
+    assert_eq!(
+        members_listed_not_broken(&mut again),
+        roster_identities(3)
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>(),
+        "the roster's members are restored and none is broken"
+    );
+    let warnings = again.stderr_lines_with(MISSING_TRUST_LOG_MESSAGE);
+    assert_eq!(warnings.len(), 1, "one ready-time warning: {warnings:?}");
+    assert!(
+        warnings[0].contains("gateway_key_minted_over_existing_state"),
+        "{warnings:?}"
+    );
+    assert!(
+        !warnings[0].contains(&key.display().to_string()),
+        "the warning carries the kind and its count, not the key's path: {warnings:?}"
+    );
+    again.stop();
+
+    let third = home.boot("init-mt1-third", 3, json!({}), false);
+    assert!(
+        third.settled.get("missing_trust").is_none(),
+        "the next start finds the key the last one minted: {}",
+        third.settled
+    );
+    third.stop();
+}
+
+/// A start whose file of paired runtime hosts holds one record of a later
+/// form refuses the whole file, as before: no pairing is in force, and a
+/// later pairing cannot be pinned over one this build could not read. Until
+/// now the refusal was kept in silence. The ready report and `meta/status`
+/// name the file with the load's own error, and the one record that does
+/// not decode by its host key; the record this build reads is not named.
+/// The start is not refused, and the file is left as it was.
+#[test]
+fn a_start_names_the_paired_host_whose_record_this_build_cannot_read() {
+    let home = ReadyReportHome::new();
+    let state = home.root.path().join("state");
+    home.boot("init-mt2-seat", 3, json!({}), false).stop();
+    let (readable, later) = write_paired_hosts_with_a_record_of_a_later_form(&state);
+    let file = state.join(PAIRED_HOSTS_FILE);
+    let written = std::fs::read(&file).expect("the pairing file");
+
+    let mut again = home.boot("init-mt2-again", 3, json!({}), false);
+    let settled = again.settled.clone();
+    assert_eq!(
+        missing_trust_kinds(&settled),
+        [
+            "runtime_host_pairings_unreadable",
+            "runtime_host_pairing_unreadable"
+        ],
+        "the ready report names the file and the one record: {settled}"
+    );
+    let whole = &settled["missing_trust"][0];
+    assert_eq!(object_keys(whole), ["detail", "kind", "path"], "{whole}");
+    assert_eq!(whole["path"], json!(file.display().to_string()), "{whole}");
+    assert!(
+        whole["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.contains(LATER_FORM_HEALTH_STATUS)),
+        "the file's entry carries the load's own error: {whole}"
+    );
+    let one = &settled["missing_trust"][1];
+    assert_eq!(object_keys(one), ["detail", "host_key", "kind"], "{one}");
+    assert_eq!(one["host_key"], json!(later), "{one}");
+    assert!(
+        one["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.contains(LATER_FORM_HEALTH_STATUS)),
+        "the record's entry says what does not decode: {one}"
+    );
+    assert!(
+        !settled["missing_trust"].to_string().contains(&readable),
+        "the record this build reads is not named: {settled}"
+    );
+    let status = again.call("status", "meta/status", json!({}));
+    assert_eq!(
+        status["result"]["missing_trust"], settled["missing_trust"],
+        "meta/status says the same: {status}"
+    );
+    assert_eq!(
+        members_listed_not_broken(&mut again),
+        roster_identities(3)
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>(),
+        "the roster's members are restored and none is broken"
+    );
+    let warnings = again.stderr_lines_with(MISSING_TRUST_LOG_MESSAGE);
+    assert_eq!(warnings.len(), 1, "one ready-time warning: {warnings:?}");
+    assert!(
+        !warnings[0].contains(&later) && !warnings[0].contains(LATER_FORM_HEALTH_STATUS),
+        "the warning carries kinds and counts only: {warnings:?}"
+    );
+    again.stop();
+    assert_eq!(
+        std::fs::read(&file).expect("the pairing file"),
+        written,
+        "the start left the pairing file byte for byte"
+    );
+}
+
+/// A candidate launch answers the same over the same state directory, and
+/// saying it writes nothing to the two trust files: the pairing file and the
+/// signing key are byte for byte what they were.
+#[test]
+fn a_candidate_launch_names_the_same_missing_trust_and_leaves_the_trust_files_as_they_were() {
+    let home = ReadyReportHome::new();
+    let state = home.root.path().join("state");
+    home.boot("init-mt3-seat", 3, json!({}), false).stop();
+    let (_readable, later) = write_paired_hosts_with_a_record_of_a_later_form(&state);
+    let file = state.join(PAIRED_HOSTS_FILE);
+    let key = state.join("peer_key.ed25519");
+    let written = std::fs::read(&file).expect("the pairing file");
+    let signing_key = std::fs::read(&key).expect("the signing key");
+
+    let mut candidate = home.boot(
+        "init-mt3-candidate",
+        3,
+        json!({ "mob_composition": { "authority": "candidate" } }),
+        false,
+    );
+    let settled = candidate.settled.clone();
+    let status = candidate.call("status", "meta/status", json!({}));
+    candidate.stop();
+    let file_kept = std::fs::read(&file).expect("the pairing file") == written;
+    let key_kept = std::fs::read(&key).expect("the signing key") == signing_key;
+
+    assert_eq!(
+        missing_trust_kinds(&settled),
+        [
+            "runtime_host_pairings_unreadable",
+            "runtime_host_pairing_unreadable"
+        ],
+        "a candidate's ready report names the file and the one record (the candidate left the \
+         pairing file byte for byte: {file_kept}; the signing key: {key_kept}): {settled}"
+    );
+    assert_eq!(settled["missing_trust"][1]["host_key"], json!(later));
+    assert_eq!(
+        status["result"]["missing_trust"], settled["missing_trust"],
+        "a candidate's meta/status says the same: {status}"
+    );
+    assert!(
+        file_kept,
+        "the candidate left the pairing file byte for byte"
+    );
+    assert!(key_kept, "the candidate left the signing key byte for byte");
+
+    let production = home.boot("init-mt3-production", 3, json!({}), false);
+    assert_eq!(
+        production.settled["missing_trust"], settled["missing_trust"],
+        "the production launch after it says the same: {}",
+        production.settled
+    );
+    production.stop();
+}
+
+/// The kinds of the two entries that name what a later build wrote into the
+/// file of paired runtime hosts: the file's own members beside its table of
+/// hosts, and a record's.
+const PAIRINGS_MEMBERS_UNKNOWN: &str = "runtime_host_pairings_members_unknown";
+const PAIRING_MEMBERS_UNKNOWN: &str = "runtime_host_pairing_members_unknown";
+
+/// Write a file of paired runtime hosts into `state` as a later build would
+/// leave it: a member of its own beside its table of hosts, one record with
+/// a member this build does not know, and one record this build wrote.
+/// Answers the two host keys, the first record's first.
+fn write_paired_hosts_with_members_of_a_later_build(state: &std::path::Path) -> (String, String) {
+    let with_members = meerkat_meta::GatewayPeerKeys::ephemeral().pubkey_b64();
+    let plain = meerkat_meta::GatewayPeerKeys::ephemeral().pubkey_b64();
+    let mut hosts = serde_json::Map::new();
+    hosts.insert(
+        with_members.clone(),
+        json!({
+            "endpoint": "tcp://127.0.0.1:1",
+            "host_label": "a host a later build paired",
+            "paired_at_unix_secs": 1,
+            "pairing_generation": 1,
+            "a_member_of_a_later_form": { "anything": true },
+        }),
+    );
+    hosts.insert(
+        plain.clone(),
+        json!({
+            "endpoint": "tcp://127.0.0.1:2",
+            "host_label": "a host this build reads",
+            "paired_at_unix_secs": 2,
+            "pairing_generation": 1,
+        }),
+    );
+    std::fs::write(
+        state.join(PAIRED_HOSTS_FILE),
+        serde_json::to_vec_pretty(&json!({ "format_of_a_later_build": 2, "hosts": hosts }))
+            .expect("encode the pairing file"),
+    )
+    .expect("write the pairing file");
+    (with_members, plain)
+}
+
+/// A pairing record that holds a member this build does not know reads, as
+/// before: its pairing is in force and the file is not refused. The start
+/// now says what it holds and does not honour. The ready report and
+/// `meta/status` name the file with the names of its own members beside its
+/// table of hosts, and the record by its host key with the names of its
+/// members, and never a value; the record this build wrote is not named.
+/// The gateway warns once, with kinds and counts. The start is not refused,
+/// its agents are restored, and the file is left as it was.
+///
+/// The same record without a member this build requires does not decode, as
+/// before: the file is refused whole, and the record is named with the
+/// decode's reason, which says the member it lacks.
+#[test]
+fn a_start_names_the_paired_host_whose_record_holds_members_this_build_does_not_know() {
+    let home = ReadyReportHome::new();
+    let state = home.root.path().join("state");
+    home.boot("init-mt7-seat", 3, json!({}), false).stop();
+    let (with_members, plain) = write_paired_hosts_with_members_of_a_later_build(&state);
+    let file = state.join(PAIRED_HOSTS_FILE);
+    let written = std::fs::read(&file).expect("the pairing file");
+
+    let mut again = home.boot("init-mt7-again", 3, json!({}), false);
+    let settled = again.settled.clone();
+    assert_eq!(
+        missing_trust_kinds(&settled),
+        [PAIRINGS_MEMBERS_UNKNOWN, PAIRING_MEMBERS_UNKNOWN],
+        "the ready report names the file and the one record: {settled}"
+    );
+    let whole = &settled["missing_trust"][0];
+    assert_eq!(object_keys(whole), ["kind", "members", "path"], "{whole}");
+    assert_eq!(whole["path"], json!(file.display().to_string()), "{whole}");
+    assert_eq!(
+        whole["members"],
+        json!(["format_of_a_later_build"]),
+        "{whole}"
+    );
+    let one = &settled["missing_trust"][1];
+    assert_eq!(object_keys(one), ["host_key", "kind", "members"], "{one}");
+    assert_eq!(one["host_key"], json!(with_members), "{one}");
+    assert_eq!(one["members"], json!(["a_member_of_a_later_form"]), "{one}");
+    assert!(
+        !settled["missing_trust"].to_string().contains(&plain),
+        "the record this build wrote is not named: {settled}"
+    );
+    assert!(
+        !settled["missing_trust"].to_string().contains("anything"),
+        "a member's value is not in the report: {settled}"
+    );
+    let status = again.call("status", "meta/status", json!({}));
+    assert_eq!(
+        status["result"]["missing_trust"], settled["missing_trust"],
+        "meta/status says the same: {status}"
+    );
+    assert_eq!(
+        members_listed_not_broken(&mut again),
+        roster_identities(3)
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>(),
+        "the roster's members are restored and none is broken"
+    );
+    let warnings = again.stderr_lines_with(MISSING_TRUST_LOG_MESSAGE);
+    assert_eq!(warnings.len(), 1, "one ready-time warning: {warnings:?}");
+    assert!(
+        !warnings[0].contains(&with_members) && !warnings[0].contains("a_member_of_a_later_form"),
+        "the warning carries kinds and counts only: {warnings:?}"
+    );
+    again.stop();
+    assert_eq!(
+        std::fs::read(&file).expect("the pairing file"),
+        written,
+        "the start left the pairing file byte for byte"
+    );
+
+    // The same record without a member this build requires.
+    let mut hosts = serde_json::Map::new();
+    hosts.insert(
+        with_members.clone(),
+        json!({
+            "endpoint": "tcp://127.0.0.1:1",
+            "paired_at_unix_secs": 1,
+            "pairing_generation": 1,
+        }),
+    );
+    hosts.insert(
+        plain,
+        json!({
+            "endpoint": "tcp://127.0.0.1:2",
+            "host_label": "a host this build reads",
+            "paired_at_unix_secs": 2,
+            "pairing_generation": 1,
+        }),
+    );
+    std::fs::write(
+        &file,
+        serde_json::to_vec_pretty(&json!({ "hosts": hosts })).expect("encode the pairing file"),
+    )
+    .expect("write the pairing file");
+    let third = home.boot("init-mt7-required", 3, json!({}), false);
+    assert_eq!(
+        missing_trust_kinds(&third.settled),
+        [
+            "runtime_host_pairings_unreadable",
+            "runtime_host_pairing_unreadable"
+        ],
+        "a record without a required member refuses the file whole: {}",
+        third.settled
+    );
+    let one = &third.settled["missing_trust"][1];
+    assert_eq!(one["host_key"], json!(with_members), "{one}");
+    assert!(
+        one["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.contains("host_label")),
+        "the record's entry names the member it lacks: {one}"
+    );
+    third.stop();
+}
+
+/// The gateway's ready-time warning when its store refused the list of the
+/// recorded links to other gateways.
+const LINKS_NOT_LISTED_LOG_MESSAGE: &str =
+    "the recorded cross-gateway links could not be listed at ready";
+
+/// The gateway's ready-time warning when its store refused documents of
+/// that list.
+const LINK_DOCUMENTS_NOT_READ_LOG_MESSAGE: &str =
+    "recorded cross-gateway link documents could not be read at ready";
+
+/// The start of the stored key of every document that records a link to
+/// another gateway, in the gateway's metadata store.
+const LINK_DOCUMENT_ROW_PREFIX: &str = "realm_document/cross_gateway_link/";
+
+/// The gateway's metadata store under `state`: where it keeps the documents
+/// that record its members' links to other gateways.
+fn metadata_store_of(state: &std::path::Path) -> std::path::PathBuf {
+    state.join("meta_metadata.sqlite3")
+}
+
+/// What follows [`LINK_DOCUMENT_ROW_PREFIX`] in the stored key of the
+/// document that records the link of `member` of the ready-report mob to the
+/// member `peer_name` of another gateway, as the gateway writes it.
+fn link_document_key_rest(member: &str, peer_name: &str) -> String {
+    format!(
+        "{}:{READY_REPORT_MOB_ID}/{}:{member}/{peer_name}",
+        READY_REPORT_MOB_ID.len(),
+        member.len()
+    )
+}
+
+/// Write one row under the link documents' prefix into the metadata store
+/// under `state`, from outside the gateway: the bytes that follow the
+/// prefix in its key, and its value as SQLite stores it. The store must be
+/// one a launch left. A row the gateway's own writes cannot make (a value
+/// that is not text, a key that is not UTF-8) is what a damaged file holds.
+fn write_a_link_document_row(
+    state: &std::path::Path,
+    key_rest: &[u8],
+    value: rusqlite::types::Value,
+) {
+    let store = rusqlite::Connection::open(metadata_store_of(state))
+        .expect("the metadata store the first launch left");
+    store
+        .busy_timeout(Duration::from_secs(10))
+        .expect("set a busy timeout");
+    let written = store
+        .execute(
+            "INSERT INTO meta_metadata (mob_id, key, value) VALUES ('', CAST(?1 AS TEXT), ?2)",
+            rusqlite::params![
+                [LINK_DOCUMENT_ROW_PREFIX.as_bytes(), key_rest].concat(),
+                value
+            ],
+        )
+        .expect("write the link document's row");
+    assert_eq!(written, 1, "one row written");
+}
+
+/// Every row under the link documents' prefix in the metadata store under
+/// `state`, as SQLite stores it: the key's bytes and the value, in key
+/// order.
+fn link_document_rows(state: &std::path::Path) -> Vec<(Vec<u8>, rusqlite::types::Value)> {
+    let store = rusqlite::Connection::open(metadata_store_of(state)).expect("the metadata store");
+    store
+        .busy_timeout(Duration::from_secs(10))
+        .expect("set a busy timeout");
+    let mut read = store
+        .prepare(
+            "SELECT CAST(key AS BLOB), value FROM meta_metadata
+             WHERE mob_id = '' AND substr(CAST(key AS BLOB), 1, ?1) = ?2
+             ORDER BY 1",
+        )
+        .expect("prepare the read of the link documents");
+    read.query_map(
+        rusqlite::params![
+            LINK_DOCUMENT_ROW_PREFIX.len(),
+            LINK_DOCUMENT_ROW_PREFIX.as_bytes()
+        ],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .expect("read the link documents")
+    .collect::<Result<Vec<_>, _>>()
+    .expect("every row of a link document")
+}
+
+/// A document of a later form: one this build does not decode as a link.
+fn a_link_document_of_a_later_form() -> rusqlite::types::Value {
+    rusqlite::types::Value::Text(json!({ "v": 2, LATER_FORM_MEMBER: true }).to_string())
+}
+
+/// A start over a recorded link to another gateway that this build cannot
+/// read keeps the document as it is and does not give its wake contact to
+/// the mob, as before. Until now one warning said so, and it named the mob
+/// and no link. The ready report and `meta/status` name the link by its
+/// document's key, with the mob, the member and the peer the key holds. The
+/// start is not refused, its agents are restored, and the document is left
+/// byte for byte.
+#[test]
+fn a_start_names_the_recorded_link_this_build_cannot_read() {
+    let home = ReadyReportHome::new();
+    let state = home.root.path().join("state");
+    home.boot("init-mt4-seat", 3, json!({}), false).stop();
+    assert_eq!(
+        link_document_rows(&state),
+        Vec::new(),
+        "a launch with no link to another gateway records none"
+    );
+    let member = roster_identities(3).remove(0);
+    let peer_name = "another-mob/worker/remote";
+    let key_rest = link_document_key_rest(&member, peer_name);
+    write_a_link_document_row(
+        &state,
+        key_rest.as_bytes(),
+        a_link_document_of_a_later_form(),
+    );
+    let written = link_document_rows(&state);
+    assert_eq!(written.len(), 1, "the one document: {written:?}");
+
+    let mut again = home.boot("init-mt4-again", 3, json!({}), false);
+    let settled = again.settled.clone();
+    assert_eq!(
+        missing_trust_kinds(&settled),
+        ["cross_gateway_link_unreadable"],
+        "the ready report names the link this build cannot read: {settled}"
+    );
+    let entry = &settled["missing_trust"][0];
+    assert_eq!(
+        object_keys(entry),
+        ["key", "kind", "member", "mob_id", "peer_name"],
+        "{entry}"
+    );
+    assert_eq!(
+        entry["key"],
+        json!(format!("cross_gateway_link/{key_rest}")),
+        "{entry}"
+    );
+    assert_eq!(entry["mob_id"], json!(READY_REPORT_MOB_ID), "{entry}");
+    assert_eq!(entry["member"], json!(member), "{entry}");
+    assert_eq!(entry["peer_name"], json!(peer_name), "{entry}");
+    let mut settled_keys: Vec<&str> = HEALTHY_INIT_RESULT_KEYS.to_vec();
+    settled_keys.extend(["init_id", "missing_trust", "outcome"]);
+    settled_keys.sort_unstable();
+    assert_eq!(
+        object_keys(&settled),
+        settled_keys,
+        "every read of the links was answered, so the report says nothing of a read: {settled}"
+    );
+    let status = again.call("status", "meta/status", json!({}));
+    assert_eq!(
+        status["result"]["missing_trust"], settled["missing_trust"],
+        "meta/status says the same: {status}"
+    );
+    assert!(
+        status["result"].get("missing_trust_error").is_none(),
+        "{status}"
+    );
+    // The health summary counts the entry, names nothing of it, and does
+    // not read `degraded` for it: missing trust is a report.
+    let health = health_summary(&settled);
+    assert_eq!(
+        health["missing_trust_count"], 1,
+        "the health summary counts the one entry: {health}"
+    );
+    assert_eq!(
+        health["status"], "ok",
+        "the health summary's status is not changed for it: {health}"
+    );
+    assert!(
+        !health.to_string().contains(peer_name) && !health.to_string().contains(&key_rest),
+        "the health summary names nothing of the entry: {health}"
+    );
+    assert_eq!(
+        members_listed_not_broken(&mut again),
+        roster_identities(3)
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>(),
+        "the roster's members are restored and none is broken"
+    );
+    let warnings = again.stderr_lines_with(MISSING_TRUST_LOG_MESSAGE);
+    assert_eq!(warnings.len(), 1, "one ready-time warning: {warnings:?}");
+    assert!(
+        warnings[0].contains("cross_gateway_link_unreadable")
+            && !warnings[0].contains(&key_rest)
+            && !warnings[0].contains(peer_name),
+        "the warning carries kinds and counts only: {warnings:?}"
+    );
+    again.stop();
+    assert_eq!(
+        link_document_rows(&state),
+        written,
+        "the start left the document byte for byte"
+    );
+}
+
+/// A start whose store refuses a read of the recorded links says that it
+/// does not know, and never writes not known as none. A document whose own
+/// read is refused leaves that link not known beside the links the other
+/// documents established: `missing_trust_error` stands beside the entries.
+/// A refused list leaves every link not known: `missing_trust_error` stands
+/// alone. In both the start is not refused, the gateway warns once, and the
+/// rows are left byte for byte. Shown with rows only a damaged file holds:
+/// a document that is not text, then a key that is not UTF-8.
+#[test]
+fn a_start_whose_store_refuses_a_recorded_link_says_that_it_does_not_know() {
+    let home = ReadyReportHome::new();
+    let state = home.root.path().join("state");
+    home.boot("init-mt5-seat", 3, json!({}), false).stop();
+    let member = roster_identities(3).remove(0);
+    let later = link_document_key_rest(&member, "another-mob/worker/later");
+    write_a_link_document_row(&state, later.as_bytes(), a_link_document_of_a_later_form());
+    let not_text = link_document_key_rest(&member, "another-mob/worker/not-text");
+    write_a_link_document_row(
+        &state,
+        not_text.as_bytes(),
+        rusqlite::types::Value::Blob(vec![0xff, 0xfe]),
+    );
+    let written = link_document_rows(&state);
+    assert_eq!(written.len(), 2, "the two documents: {written:?}");
+
+    let mut again = home.boot("init-mt5-document", 3, json!({}), false);
+    let settled = again.settled.clone();
+    assert_eq!(
+        missing_trust_kinds(&settled),
+        ["cross_gateway_link_unreadable"],
+        "the document that was read is judged as before: {settled}"
+    );
+    assert_eq!(
+        settled["missing_trust"][0]["key"],
+        json!(format!("cross_gateway_link/{later}")),
+        "{settled}"
+    );
+    let not_known = settled["missing_trust_error"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the report says that a document was not read: {settled}"));
+    assert!(
+        not_known.contains("could not be read: 1"),
+        "one document was not read: {not_known}"
+    );
+    assert!(
+        !not_known.contains(&not_text),
+        "the text carries the store's error, not the document's key: {not_known}"
+    );
+    let mut settled_keys: Vec<&str> = HEALTHY_INIT_RESULT_KEYS.to_vec();
+    settled_keys.extend(["init_id", "missing_trust", "missing_trust_error", "outcome"]);
+    settled_keys.sort_unstable();
+    assert_eq!(object_keys(&settled), settled_keys, "{settled}");
+    let status = again.call("status", "meta/status", json!({}));
+    assert_eq!(
+        status["result"]["missing_trust"], settled["missing_trust"],
+        "meta/status says the same: {status}"
+    );
+    assert_eq!(
+        status["result"]["missing_trust_error"], settled["missing_trust_error"],
+        "meta/status says the same: {status}"
+    );
+    assert_eq!(
+        members_listed_not_broken(&mut again),
+        roster_identities(3)
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>(),
+        "the roster's members are restored and none is broken"
+    );
+    let warnings = again.stderr_lines_with(LINK_DOCUMENTS_NOT_READ_LOG_MESSAGE);
+    assert_eq!(warnings.len(), 1, "one ready-time warning: {warnings:?}");
+    again.stop();
+    assert_eq!(
+        link_document_rows(&state),
+        written,
+        "the start left the documents byte for byte"
+    );
+
+    write_a_link_document_row(
+        &state,
+        &[0xff, 0xfe],
+        rusqlite::types::Value::Text("a document".to_string()),
+    );
+    let written = link_document_rows(&state);
+    assert_eq!(written.len(), 3, "the three rows: {written:?}");
+
+    let mut third = home.boot("init-mt5-list", 3, json!({}), false);
+    let settled = third.settled.clone();
+    assert!(
+        settled.get("missing_trust").is_none(),
+        "no document was read, so no link is named: {settled}"
+    );
+    assert!(
+        settled["missing_trust_error"].is_string(),
+        "the report says that the links were not read: {settled}"
+    );
+    let mut settled_keys: Vec<&str> = HEALTHY_INIT_RESULT_KEYS.to_vec();
+    settled_keys.extend(["init_id", "missing_trust_error", "outcome"]);
+    settled_keys.sort_unstable();
+    assert_eq!(object_keys(&settled), settled_keys, "{settled}");
+    let status = third.call("status", "meta/status", json!({}));
+    assert!(
+        status["result"].get("missing_trust").is_none(),
+        "meta/status says the same: {status}"
+    );
+    assert_eq!(
+        status["result"]["missing_trust_error"], settled["missing_trust_error"],
+        "meta/status says the same: {status}"
+    );
+    assert_eq!(
+        members_listed_not_broken(&mut third),
+        roster_identities(3)
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>(),
+        "the roster's members are restored and none is broken"
+    );
+    let warnings = third.stderr_lines_with(LINKS_NOT_LISTED_LOG_MESSAGE);
+    assert_eq!(warnings.len(), 1, "one ready-time warning: {warnings:?}");
+    // The warning of entries is written before the one just read.
+    let warnings_of_entries = third
+        .gateway
+        .stderr_lines
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .filter(|line| line.contains(MISSING_TRUST_LOG_MESSAGE))
+        .count();
+    assert_eq!(
+        warnings_of_entries, 0,
+        "a start that names no entry writes no warning of entries"
+    );
+    third.stop();
+    assert_eq!(
+        link_document_rows(&state),
+        written,
+        "the start left the rows byte for byte"
+    );
+}
+
+/// A candidate launch over a recorded link this build cannot read reports
+/// it as the authoritative launch does, in its ready report and in
+/// `meta/status`, and saying it changes no link document: the rows are byte
+/// for byte what they were. The production launch after it says the same.
+#[test]
+fn a_candidate_launch_names_the_recorded_link_it_cannot_read_and_changes_none() {
+    let home = ReadyReportHome::new();
+    let state = home.root.path().join("state");
+    home.boot("init-mt6-seat", 3, json!({}), false).stop();
+    let member = roster_identities(3).remove(0);
+    let key_rest = link_document_key_rest(&member, "another-mob/worker/remote");
+    write_a_link_document_row(
+        &state,
+        key_rest.as_bytes(),
+        a_link_document_of_a_later_form(),
+    );
+    let written = link_document_rows(&state);
+    assert_eq!(written.len(), 1, "the one document: {written:?}");
+
+    let mut candidate = home.boot(
+        "init-mt6-candidate",
+        3,
+        json!({ "mob_composition": { "authority": "candidate" } }),
+        false,
+    );
+    let settled = candidate.settled.clone();
+    let status = candidate.call("status", "meta/status", json!({}));
+    candidate.stop();
+    let rows_kept = link_document_rows(&state) == written;
+
+    assert_eq!(
+        missing_trust_kinds(&settled),
+        ["cross_gateway_link_unreadable"],
+        "a candidate's ready report names the link (the candidate left the link documents byte \
+         for byte: {rows_kept}): {settled}"
+    );
+    assert_eq!(
+        status["result"]["missing_trust"], settled["missing_trust"],
+        "a candidate's meta/status says the same: {status}"
+    );
+    assert!(
+        rows_kept,
+        "the candidate left the link documents byte for byte"
+    );
+
+    let production = home.boot("init-mt6-production", 3, json!({}), false);
+    assert_eq!(
+        production.settled["missing_trust"], settled["missing_trust"],
+        "the production launch after it says the same: {}",
+        production.settled
+    );
+    production.stop();
 }
 
 #[test]
@@ -1941,6 +3864,165 @@ fn init_binds_its_listener_then_claims_the_directory_then_opens_stores() {
         "a refused claim created nothing in the directory"
     );
     drop(claim);
+}
+
+/// The kind of the journal row a later build wrote: a word no released
+/// build knows.
+const JOURNAL_KIND_OF_A_LATER_BUILD: &str = "kind_this_build_does_not_know";
+
+/// Append to the launch mob's store under `state` one row of a kind this
+/// build does not know, as a later build's append leaves it: the envelope of
+/// the journal's last event row with the kind replaced, at a cursor that
+/// leaves a gap of four after the journal's next cursor, so that the row's
+/// cursor is not its place in the journal. Answers that cursor.
+fn append_a_journal_row_of_an_unknown_kind(state: &std::path::Path) -> i64 {
+    let store = rusqlite::Connection::open(state.join("event_log.sqlite3"))
+        .expect("the store the first launch left");
+    let next_cursor: i64 = store
+        .query_row(
+            "SELECT value FROM mob_event_meta WHERE key = 'next_cursor'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("the journal's next cursor");
+    let (mob_id, bytes): (String, Vec<u8>) = store
+        .query_row(
+            "SELECT mob_id, event_json FROM mob_events
+             WHERE json_extract(CAST(event_json AS TEXT), '$.event.kind.type') IS NOT NULL
+             ORDER BY cursor DESC LIMIT 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("the journal's last event row");
+    let cursor = next_cursor + 4;
+    let mut row: Value = serde_json::from_slice(&bytes).expect("the stored row is JSON");
+    row["event"]["cursor"] = Value::from(cursor);
+    row["event"]["kind"] = json!({ "type": JOURNAL_KIND_OF_A_LATER_BUILD });
+    let appended = store
+        .execute(
+            "INSERT INTO mob_events (cursor, mob_id, event_json) VALUES (?1, ?2, ?3)",
+            rusqlite::params![
+                cursor,
+                mob_id,
+                serde_json::to_vec(&row).expect("encode the row")
+            ],
+        )
+        .expect("append the row of the unknown kind");
+    assert_eq!(appended, 1, "one row appended");
+    store
+        .execute(
+            "UPDATE mob_event_meta SET value = ?1 WHERE key = 'next_cursor'",
+            rusqlite::params![cursor + 1],
+        )
+        .expect("advance the journal's cursor");
+    cursor
+}
+
+/// How many rows the journal of the launch mob's store under `state` holds
+/// at `cursor`.
+fn journal_rows_at(state: &std::path::Path, cursor: i64) -> i64 {
+    rusqlite::Connection::open(state.join("event_log.sqlite3"))
+        .expect("the launch mob's store")
+        .query_row(
+            "SELECT COUNT(*) FROM mob_events WHERE cursor = ?1",
+            rusqlite::params![cursor],
+            |row| row.get(0),
+        )
+        .expect("count the journal's rows at the cursor")
+}
+
+/// The refusal of a start over a journal whose row at `cursor` this build
+/// cannot decode: the check of the state directory refuses, and its text is
+/// the store's own, with the decode's words and the row's cursor last.
+fn assert_refused_for_the_journal_row(
+    launch: &str,
+    code: i64,
+    text: &str,
+    state: &std::path::Path,
+    cursor: i64,
+) {
+    assert_eq!(code, -32014, "{launch}: {text}");
+    assert!(
+        text.starts_with(&format!(
+            "cannot check state directory {} before startup ({}): ",
+            state.display(),
+            state.join("event_log.sqlite3").display()
+        )),
+        "{launch}: the check of the state directory refuses the start: {text}"
+    );
+    assert!(
+        text.contains(JOURNAL_KIND_OF_A_LATER_BUILD),
+        "{launch}: the refusal carries the decode's own text: {text}"
+    );
+    assert!(
+        text.ends_with(&format!("(journal row at cursor {cursor})")),
+        "{launch}: the refusal ends with the row's cursor: {text}"
+    );
+}
+
+/// A start over a launch mob's journal that holds a row this build cannot
+/// decode is refused before the mob is resumed, by the check of the state
+/// directory every persistent start makes, and the refusal carries the
+/// store's own text, which ends with the row's cursor: the row is found
+/// without reading the journal by hand. The gateway exits with status 1 and
+/// the row is still in the journal. Twice: a plain launch, and a launch with
+/// a roster provider.
+#[test]
+fn a_start_over_a_journal_row_this_build_cannot_decode_is_refused_with_the_rows_cursor() {
+    // A plain launch.
+    let mut first = Gateway::spawn();
+    first.init(json!({}));
+    let response = first.next("the legacy init response");
+    assert!(
+        response["result"]["http_base_url"].is_string(),
+        "{response}"
+    );
+    let state = first.state.path().to_path_buf();
+    shut_down(&mut first);
+    let cursor = append_a_journal_row_of_an_unknown_kind(&state);
+
+    let mut second = Gateway::spawn();
+    second.init_at(
+        json!({ "init_protocol": "accepted_then_settled", "init_id": "init-journal-row" }),
+        &state,
+    );
+    let (code, text) = init_refusal(&mut second);
+    assert_refused_for_the_journal_row("a plain launch", code, &text, &state, cursor);
+    assert_eq!(second.wait_exit().code(), Some(1));
+    assert_eq!(
+        journal_rows_at(&state, cursor),
+        1,
+        "a plain launch: the refused start left the row in the journal"
+    );
+
+    // A launch with a roster provider.
+    let mut first = Gateway::spawn();
+    let state = first.state.path().to_path_buf();
+    let settled = identity_first_init(&mut first, &state, "journal-row-roster-fresh");
+    assert_identity_bootstrap_ready(&settled);
+    shut_down_served(&mut first);
+    let cursor = append_a_journal_row_of_an_unknown_kind(&state);
+
+    let mut second = Gateway::spawn();
+    second.send(json!({
+        "jsonrpc": "2.0", "id": "init", "method": "meta/init",
+        "params": {
+            "init_protocol": "accepted_then_settled",
+            "init_id": "journal-row-roster-again",
+            "mob_config": IDENTITY_FIRST_MOB_CONFIG,
+            "persistent_state": state,
+            "has_roster_provider": true,
+            "runtime_options": { "demo_llm": true },
+        },
+    }));
+    let (code, text) = init_refusal(&mut second);
+    assert_refused_for_the_journal_row("a roster launch", code, &text, &state, cursor);
+    assert_eq!(second.wait_exit().code(), Some(1));
+    assert_eq!(
+        journal_rows_at(&state, cursor),
+        1,
+        "a roster launch: the refused start left the row in the journal"
+    );
 }
 
 /// A served gateway holds its state directory; a clean shutdown answers

@@ -156,6 +156,12 @@ run_launcher() {
 
 contains() { grep -Fq -- "$2" "$1"; }
 
+# pipe_has ARGS...: `grep -q ARGS` for the end of a pipe. It reads its input
+# to the end. A `grep -q` there leaves at the first match while the command
+# before it may still be writing; that command then dies of SIGPIPE, and
+# under `set -o pipefail` the pipeline fails although grep matched.
+pipe_has() { grep -c "$@" >/dev/null; }
+
 check_client_env() {
   local label="$1" n="$2"
   local env_file="${work}/out/env.${n}" argv_file="${work}/out/argv.${n}"
@@ -374,7 +380,7 @@ reset_out
 if run_launcher MEERKAT_BAZEL_BACKEND=gcp-local BUILDBUDDY_BAZEL_COMMAND=e2e-live-rbe \
   BUILDBUDDY_NO_CACHE_REPAIR=1 scripts/buildbuddy-bazel-poc >"${work}/run.log" 2>&1; then
   bad "gcp-local: a live lane with provider keys ran"
-elif ls "${work}/out" | grep -q '^env\.'; then
+elif ls "${work}/out" | pipe_has '^env\.'; then
   bad "gcp-local: the client was invoked before the refusal"
 elif grep -q "refusing to forward them through the Bazel client environment" "${work}/run.log" \
   && ! contains "${work}/run.log" "${fake_openai}"; then
@@ -389,7 +395,7 @@ if run_launcher BUILDBUDDY_BAZEL_COMMAND=e2e-live-rbe BUILDBUDDY_NO_CACHE_REPAIR
   GOOGLE_APPLICATION_CREDENTIALS_JSON="{\"a\":1,\"b\":2}" \
   scripts/buildbuddy-bazel-poc >"${work}/run.log" 2>&1; then
   bad "unencodable: a value with a comma was forwarded"
-elif ls "${work}/out" | grep -q '^env\.'; then
+elif ls "${work}/out" | pipe_has '^env\.'; then
   bad "unencodable: the client was invoked"
 elif grep -q "GOOGLE_APPLICATION_CREDENTIALS_JSON contains characters the secret-env-overrides header cannot carry" "${work}/run.log"; then
   ok "unencodable: typed refusal before any client run"

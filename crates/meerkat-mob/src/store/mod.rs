@@ -295,11 +295,18 @@ pub(crate) mod private {
 
         /// Append `event`, the store's `MobCreated`, and insert its creation
         /// record for `incarnation` and `provenance` in the same transaction.
+        /// `owner_binding` is the `MobOwnerBridgeSessionBound` of a create
+        /// that bound its mob to an owner bridge session: it is appended
+        /// right after `event`, at the log's next cursor, in that same
+        /// transaction. The store then holds the creation with its owner
+        /// binding or neither: a creation is never committed without the
+        /// binding its create made.
         /// A finalized record, the finished destroy of an earlier mob in a
         /// store kept for reuse, is replaced; any other record refuses.
         async fn append_creation(
             &self,
             event: NewMobEvent,
+            owner_binding: Option<NewMobEvent>,
             incarnation: meerkat_core::service::MobIncarnationId,
             provenance: &crate::MobProvenance,
         ) -> Result<MobEvent, MobStoreError>;
@@ -697,17 +704,47 @@ pub(crate) fn validate_creation_event(event: &NewMobEvent) -> Result<&MobId, Mob
     }
 }
 
+/// Check that `owner_binding`, the event a creation appends with the
+/// `MobCreated` of mob `mob_id`, is that mob's owner bridge-session binding,
+/// as `append_creation` requires.
+pub(crate) fn validate_creation_owner_binding(
+    mob_id: &MobId,
+    owner_binding: &NewMobEvent,
+) -> Result<(), MobStoreError> {
+    match &owner_binding.kind {
+        MobEventKind::MobOwnerBridgeSessionBound { .. } if &owner_binding.mob_id == mob_id => {
+            Ok(())
+        }
+        _ => Err(MobStoreError::Internal(format!(
+            "the creation of mob '{mob_id}' appends, with its MobCreated, only its own owner \
+             bridge-session binding"
+        ))),
+    }
+}
+
 /// `append_creation` over an in-memory log and creation record, both held
-/// under the caller's one lock.
+/// under the caller's one lock. Everything that can refuse the creation is
+/// checked before the log is touched, so the log takes the `MobCreated` and
+/// the owner binding together or neither. The binding's cursor is the one a
+/// plain append after the `MobCreated` takes: one past the later of that
+/// event and `record_head`, the cursor of the journal's last host record (0
+/// for a log that keeps none). Answers the stored `MobCreated` and the
+/// stored owner binding.
 pub(crate) fn append_creation_in_memory(
     events: &mut Vec<MobEvent>,
     creation: &mut Option<MobCreationRecord>,
     event: NewMobEvent,
+    owner_binding: Option<NewMobEvent>,
+    record_head: u64,
     incarnation: meerkat_core::service::MobIncarnationId,
     provenance: &crate::MobProvenance,
-) -> Result<MobEvent, MobStoreError> {
+) -> Result<(MobEvent, Option<MobEvent>), MobStoreError> {
     validate_mob_event_write_authority(&event.kind)?;
     let mob_id = validate_creation_event(&event)?.clone();
+    if let Some(owner_binding) = owner_binding.as_ref() {
+        validate_mob_event_write_authority(&owner_binding.kind)?;
+        validate_creation_owner_binding(&mob_id, owner_binding)?;
+    }
     validate_initial_mob_created_events(events, std::slice::from_ref(&event))?;
     if let Some(record) = creation.as_ref()
         && !record.is_finalized()
@@ -731,9 +768,18 @@ pub(crate) fn append_creation_in_memory(
         mob_id: event.mob_id,
         kind: event.kind,
     };
+    let bound = owner_binding.map(|owner_binding| MobEvent {
+        cursor: stored.cursor.max(record_head) + 1,
+        timestamp: owner_binding.timestamp.unwrap_or_else(Utc::now),
+        mob_id: owner_binding.mob_id,
+        kind: owner_binding.kind,
+    });
     events.push(stored.clone());
+    if let Some(bound) = bound.as_ref() {
+        events.push(bound.clone());
+    }
     *creation = Some(record);
-    Ok(stored)
+    Ok((stored, bound))
 }
 
 /// `assign_legacy_incarnation` over an in-memory log and creation record,

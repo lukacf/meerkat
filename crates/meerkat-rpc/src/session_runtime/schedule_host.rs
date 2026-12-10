@@ -866,6 +866,27 @@ impl SurfaceScheduleMobHost for RpcScheduleMobHost {
             Err(_) => meerkat::surface::MobIdentityHolding::CannotSay,
         }
     }
+
+    /// Which member of a mob a name names is the current mob state's to
+    /// say. A live runtime that holds no mob state now (the state is being
+    /// composed, or the runtime is shutting down) cannot read any mob's
+    /// membership now, and that is no statement about the name: the answer
+    /// of a host that has no mobs, that no member is named, would let a
+    /// wake end that a member is still owed. A gone runtime cannot say.
+    async fn member_named(&self, mob_id: &str, name: &str) -> meerkat::surface::MobMemberNamed {
+        use meerkat::surface::MobMemberNamed;
+        let Some(runtime) = self.runtime.upgrade() else {
+            return MobMemberNamed::CannotSay;
+        };
+        match runtime.mob_state() {
+            Some(state) => {
+                MobMcpScheduleHost::new(state)
+                    .member_named(mob_id, name)
+                    .await
+            }
+            None => MobMemberNamed::NotNow,
+        }
+    }
 }
 
 /// The schedule error of a redelivery whose mob host is gone.
@@ -1780,6 +1801,106 @@ mod tests {
         );
 
         runtime.try_shutdown().await.expect("shutdown");
+    }
+
+    /// The RPC host's mob host passes the question which member of a mob a
+    /// name names on to the mob host it wraps, so a holder named by its name
+    /// is woken on this host: a member of a mob of its mob state is named by
+    /// its name, and a name that mob holds nothing for names no member.
+    /// Without a mob state (the runtime is not composed yet, or is shutting
+    /// down) no mob's membership can be read now: the wrapper answers that,
+    /// and not that no member is named, which would let a wake end that a
+    /// member is still owed. A runtime that is gone states no fact.
+    #[cfg(feature = "mob")]
+    #[tokio::test]
+    async fn the_rpc_mob_host_passes_on_which_member_a_name_names() {
+        use meerkat::surface::MobMemberNamed;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (_, bundle) = meerkat::open_realm_persistence_in(
+            temp.path(),
+            "schedule-mob-naming",
+            Some(meerkat_store::RealmBackend::Sqlite),
+            None,
+        )
+        .await
+        .expect("realm persistence");
+        let config_store: Arc<dyn meerkat_core::ConfigStore> =
+            Arc::new(meerkat_core::MemoryConfigStore::new(
+                meerkat_core::Config::default(),
+                meerkat_models::canonical(),
+            ));
+        let runtime = Arc::new(
+            SessionRuntime::new_with_config_store(
+                meerkat::AgentFactory::new(temp.path().join("sessions")),
+                meerkat_core::Config::default(),
+                config_store,
+                1,
+                bundle,
+                crate::router::NotificationSink::noop(),
+            )
+            .expect("compose the RPC session runtime"),
+        );
+        let host = rpc_schedule_mob_host(&runtime);
+        assert_eq!(
+            host.member_named("ops-naming", "deploy-monitor").await,
+            MobMemberNamed::NotNow,
+            "a runtime with no mob state cannot read a mob's members now"
+        );
+
+        let mob_state = meerkat_mob_mcp::MobMcpState::new_in_memory();
+        let definition: meerkat_mob::MobDefinition = serde_json::from_value(serde_json::json!({
+            "id": "ops-naming",
+            "profiles": {
+                "worker": {
+                    "model": "gpt-5.4",
+                    "external_addressable": true,
+                    "tools": { "comms": true }
+                }
+            }
+        }))
+        .expect("test mob definition should decode");
+        let mob_id = mob_state
+            .mob_create_definition(definition)
+            .await
+            .expect("the mob the runtime's mob state holds");
+        mob_state
+            .mob_spawn(
+                &mob_id,
+                meerkat_mob::ProfileName::from("worker"),
+                meerkat_mob::AgentIdentity::from("deploy-monitor"),
+                Some(meerkat_mob::MobRuntimeMode::TurnDriven),
+                None,
+                None,
+            )
+            .await
+            .expect("the member is seated");
+        runtime.set_mob_state(Arc::clone(&mob_state));
+        assert_eq!(
+            host.member_named("ops-naming", "deploy-monitor").await,
+            MobMemberNamed::Member {
+                member_id: "deploy-monitor".to_string()
+            },
+            "the mob state's answer for a member of a mob it holds is passed on"
+        );
+        assert_eq!(
+            host.member_named("ops-naming", "nobody-of-that-name").await,
+            MobMemberNamed::NoMember,
+            "and so is its answer for a name the mob holds nothing for"
+        );
+        assert_eq!(
+            host.member_named("never-made", "deploy-monitor").await,
+            MobMemberNamed::CannotSay,
+            "and for a mob it never held, which is not its to speak of"
+        );
+
+        runtime.try_shutdown().await.expect("shutdown");
+        drop(runtime);
+        assert_eq!(
+            host.member_named("ops-naming", "deploy-monitor").await,
+            MobMemberNamed::CannotSay,
+            "a runtime that is gone states no fact"
+        );
     }
 
     /// A scheduled fire into a session that another runtime over the same

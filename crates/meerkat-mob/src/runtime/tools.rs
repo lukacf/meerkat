@@ -993,8 +993,17 @@ pub(crate) fn attach_declared_bundle_tools(
     }
 }
 
+/// Compose a member's local tool sources for a build on `profile`: the mob
+/// tools its profile opts into, its registered bundles, and the host's
+/// per-spawn and default external tools.
+///
+/// `tool_discovery` is the role-resolved choice supplied by
+/// [`crate::build::member_tool_discovery`], never a second reading of
+/// `profile`'s own sub-table. The local operator keeps that typed choice for
+/// its catalogue capability; its tools and dispatch authority stay live.
 pub(super) fn compose_external_tools_for_profile(
     profile: &crate::profile::Profile,
+    tool_discovery: &crate::build::MemberToolDiscovery,
     tool_bundles: &BTreeMap<String, Arc<dyn AgentToolDispatcher>>,
     mob_handle: MobHandle,
     default_external_tools: Option<Arc<dyn AgentToolDispatcher>>,
@@ -1044,7 +1053,8 @@ pub(super) fn compose_external_tools_for_profile(
             mob_handle,
             profile.tools.mob,
             authority_context.clone(),
-        );
+        )
+        .with_tool_discovery(tool_discovery.as_build().clone());
         if bind_persisted_context {
             dispatcher.bind_session_mob_tool_authority(Some(Arc::new(std::sync::RwLock::new(
                 authority_context,
@@ -1250,6 +1260,7 @@ pub(crate) struct MobOperatorToolDispatcher {
     handle: MobHandle,
     authority: OperatorAuthority,
     tools: Arc<[Arc<ToolDef>]>,
+    tool_discovery: meerkat_core::ToolDiscovery,
     /// The upper bound every member a flow run provisions carries, when the
     /// run is member-initiated (the controlling side's upcall executor sets
     /// the requesting member's recorded ceiling here).
@@ -1422,9 +1433,16 @@ impl MobOperatorToolDispatcher {
             handle,
             authority,
             tools: defs.into(),
+            tool_discovery: Default::default(),
             flow_provision_bound: None,
             placed_requester: None,
         }
+    }
+
+    /// Configure this member's source from its explicit profile setting.
+    pub(crate) fn with_tool_discovery(mut self, discovery: meerkat_core::ToolDiscovery) -> Self {
+        self.tool_discovery = discovery;
+        self
     }
 
     /// Name the placed member whose request this dispatcher serves: the
@@ -2269,6 +2287,13 @@ struct FlowStatusArgs {
 #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
 impl AgentToolDispatcher for MobOperatorToolDispatcher {
+    fn tool_catalog_capabilities(&self) -> meerkat_core::ToolCatalogCapabilities {
+        meerkat_core::ToolCatalogCapabilities {
+            exact_catalog: self.tool_discovery.asks_for_deferral(),
+            may_require_catalog_control_plane: false,
+        }
+    }
+
     fn tools(&self) -> Arc<[Arc<ToolDef>]> {
         if self.listed() {
             Arc::clone(&self.tools)

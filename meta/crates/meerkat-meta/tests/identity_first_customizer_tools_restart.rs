@@ -950,6 +950,792 @@ async fn a_member_whose_run_a_kill_left_open_continues_it_only_with_its_tools() 
     runtime.shutdown().await;
 }
 
+/// How long a row waits for a start that must not wait for a member's run.
+const START_BOUND: Duration = Duration::from_mins(2);
+/// How long a row waits for an answer that must not wait for a member's run.
+const ANSWER_BOUND: Duration = Duration::from_secs(30);
+/// How long a warm may take that reads nothing from the member's session:
+/// half the ten seconds a warm gives a read of that session, so an answer
+/// that came by way of such a read is told apart from one that did not.
+const AT_ONCE: Duration = Duration::from_secs(5);
+
+/// The reply of `meta/identity/warm` for [`MEMBER`], asked through the
+/// runtime's JSON-RPC dispatch as a host asks it, or `None` when none came
+/// within [`ANSWER_BOUND`].
+async fn warm_reply(runtime: &meerkat_meta::UnifiedRuntime) -> Option<serde_json::Value> {
+    let context = meerkat_meta::rpc::IdentityFirstContext {
+        runtime: runtime.identity_runtime().expect("identity runtime"),
+        roster_provider: Arc::new(ListedRoster(&[MEMBER])),
+        topology_provider: None,
+        customizer: None,
+        agent_memory_provider: None,
+        mob_definition: None,
+        transcript_edit_service: None,
+        compaction_floors: None,
+    };
+    let request = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": "warm",
+        "method": "meta/identity/warm",
+        "params": { "identity": MEMBER },
+    })
+    .to_string();
+    let reply = tokio::time::timeout(
+        ANSWER_BOUND,
+        meerkat_meta::rpc::handle_unified_rpc_json(
+            runtime,
+            &request,
+            Duration::from_secs(30),
+            None,
+            Some(&context),
+        ),
+    )
+    .await
+    .ok()?;
+    Some(serde_json::from_str(&reply).expect("a JSON-RPC reply"))
+}
+
+/// Have [`MEMBER`] built and its tool record written before a row sends it
+/// work, by a warm of the idle member: the warm builds the member, reads its
+/// live tools and writes its record, which is returned.
+///
+/// A first boot seats the roster identity Dormant and builds no member; the
+/// member's first delivery builds it. Core reports that build off its actor,
+/// so the run the delivery starts can reach the member's session before the
+/// report's read of it, and the build's record would then wait for the end
+/// of that run. A row that needs the member's record written before its run
+/// asks here first. The report of the build the warm made writes the record
+/// too, before the warm's write or after it.
+async fn built_and_recorded_by_a_warm(runtime: &meerkat_meta::UnifiedRuntime) -> serde_json::Value {
+    let idle = warm_reply(runtime)
+        .await
+        .expect("a warm of the idle member answers");
+    assert_eq!(
+        idle["error"],
+        serde_json::Value::Null,
+        "a warm of the idle member builds it, reads its live tools and writes its record: {idle}"
+    );
+    idle["result"].clone()
+}
+
+/// What both rows below ask of a warm of [`MEMBER`] while its run is open,
+/// waiting on its model after its committed round: the warm answers within
+/// [`AT_ONCE`], so by no read of the member's session, with the member's
+/// tool record on its session, which lists the customizer's tool. It builds
+/// nothing (the host's `customize_build` count stays at `builds`) and writes
+/// nothing (a second warm answers the same record), and the run is still
+/// open afterwards.
+async fn warm_answers_the_record_of_the_member_in_its_run(
+    runtime: &meerkat_meta::UnifiedRuntime,
+    model: &WorkerModel,
+    host_builds: &AtomicUsize,
+) {
+    let builds = host_builds.load(Ordering::SeqCst);
+    let asked = Instant::now();
+    let first = warm_reply(runtime)
+        .await
+        .expect("a warm of a member whose run is open answers without waiting for the run to end");
+    let answered_in = asked.elapsed();
+    assert_eq!(
+        first["error"],
+        serde_json::Value::Null,
+        "a warm of a member whose run is open is answered, not refused: {first}"
+    );
+    assert!(
+        answered_in < AT_ONCE,
+        "a warm of a member whose run is open reads nothing from the member's session, so it \
+         answers well inside the time such a read is given: {answered_in:?}"
+    );
+    let session_id = member_status(runtime)
+        .await
+        .session_id
+        .expect("member has a session");
+    assert_eq!(first["result"]["identity"], serde_json::json!(MEMBER));
+    assert_eq!(
+        first["result"]["session_id"],
+        serde_json::json!(session_id.to_string()),
+        "the record is the one of the member's session: {first}"
+    );
+    assert!(
+        answered_tools(&first["result"]).contains(&TOOL.to_string()),
+        "the record lists the customizer's tool: {first}"
+    );
+    assert!(
+        first["result"]["record_revision"].is_u64() && first["result"]["published_at_ms"].is_u64(),
+        "the answer is the tool record, in the warm's result shape: {first}"
+    );
+    let asked = Instant::now();
+    let second = warm_reply(runtime)
+        .await
+        .expect("a second warm of the member answers as the first did");
+    let answered_in = asked.elapsed();
+    assert_eq!(
+        second["result"], first["result"],
+        "a warm of a member whose run is open writes nothing: the record is as it was"
+    );
+    assert!(
+        answered_in < AT_ONCE,
+        "the second warm reads nothing from the member's session either: {answered_in:?}"
+    );
+    assert_eq!(
+        host_builds.load(Ordering::SeqCst),
+        builds,
+        "a warm of a live member builds nothing"
+    );
+    assert_eq!(
+        model.after_round(MEMBER),
+        1,
+        "the member's run is still open, waiting on its model: {:?}",
+        model.requests()
+    );
+}
+
+/// A warm of a member whose run a restart continued does not wait for that
+/// run. A kill left the member's run open after a committed round, and the
+/// next start continues it; here its model does not answer, so the run stays
+/// open. The start itself returns: the roster pass publishes the member's
+/// tools, writes what the member then offers to its tool record and only then
+/// lets its run continue, so it never reads behind the run it released. A
+/// warm of the member then answers at once with that record
+/// ([`warm_answers_the_record_of_the_member_in_its_run`]).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_warm_of_a_member_in_a_resumed_run_answers_its_tool_record_at_once() {
+    const MOB_ID: &str = "customizer-tools-restart-warm-resumed";
+    if let Some(state) = std::env::var_os(UNCLEAN_STOP_CHILD_STATE) {
+        // The child: the member's run commits a round and waits on its
+        // model, then the process exits without shutdown.
+        let model = WorkerModel::holding();
+        let runtime = boot_spawning(
+            MOB_ID,
+            Path::new(&state),
+            model.clone(),
+            Arc::new(ToolCustomizer::default()),
+            &[MEMBER],
+        )
+        .await;
+        send_member(&runtime, &worker_turn(MEMBER))
+            .await
+            .expect("send the member its work");
+        wait_for_round(&model, MEMBER).await;
+        std::process::exit(0);
+    }
+
+    let temp = tempfile::TempDir::new().expect("temp dir");
+    let state = temp.path().join("state");
+    let child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+        .args([
+            "--exact",
+            "a_warm_of_a_member_in_a_resumed_run_answers_its_tool_record_at_once",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(UNCLEAN_STOP_CHILD_STATE, &state)
+        .status()
+        .expect("run the first boot in a child process");
+    assert!(child.success(), "the child's first boot failed: {child}");
+
+    let model = WorkerModel::holding();
+    let customizer = Arc::new(RealContextCustomizer::default());
+    let runtime = tokio::time::timeout(
+        START_BOUND,
+        boot_spawning(MOB_ID, &state, model.clone(), customizer.clone(), &[MEMBER]),
+    )
+    .await
+    .expect("the start does not wait for the run it lets continue");
+    wait_for_round(&model, MEMBER).await;
+    warm_answers_the_record_of_the_member_in_its_run(&runtime, &model, &customizer.calls).await;
+    runtime.shutdown().await;
+}
+
+/// The same without a restart: a warm of a member whose own run is open (a
+/// delivery started it, and its model does not answer after its first round)
+/// answers at once with the member's tool record
+/// ([`warm_answers_the_record_of_the_member_in_its_run`]). A run a restart
+/// continued and any other run are one case to a warm. The member is built
+/// and its record written before its run
+/// ([`built_and_recorded_by_a_warm`]).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_warm_of_a_member_in_a_run_answers_its_tool_record_at_once() {
+    const MOB_ID: &str = "customizer-tools-restart-warm-run";
+    let temp = tempfile::TempDir::new().expect("temp dir");
+    let state = temp.path().join("state");
+    let model = WorkerModel::holding();
+    let customizer = Arc::new(ToolCustomizer::default());
+    let runtime = boot_spawning(MOB_ID, &state, model.clone(), customizer.clone(), &[MEMBER]).await;
+    built_and_recorded_by_a_warm(&runtime).await;
+    send_member(&runtime, &worker_turn(MEMBER))
+        .await
+        .expect("send the member its work");
+    wait_for_round(&model, MEMBER).await;
+    warm_answers_the_record_of_the_member_in_its_run(&runtime, &model, &customizer.calls).await;
+    runtime.shutdown().await;
+}
+
+/// A warm of a member in a run answers the tool record this process wrote
+/// for the member's session, whatever the store has held since. The store is
+/// shared with any other process over the same state directory, and a record
+/// such a process writes for the member's session is not this process's: the
+/// member it describes is not the one this process built.
+///
+/// The row writes such a record into the store directly while the member's
+/// run is open: the member's session, another tool list, a later date, the
+/// next revision. The warm answers at once with a record this process
+/// wrote, and leaves the store as the other writer left it.
+///
+/// The member is built and its record written before its run
+/// ([`built_and_recorded_by_a_warm`]), so this process wrote the record
+/// twice, from the warm and from the report of the build the warm made, in
+/// either order: the answer is one of the two, and both list what the
+/// member offers.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_warm_of_a_member_in_a_run_answers_what_this_process_wrote_not_what_the_store_holds() {
+    const MOB_ID: &str = "customizer-tools-restart-warm-other-writer";
+    const OTHER_WRITERS_TOOL: &str = "a_tool_only_the_other_writer_lists";
+    let temp = tempfile::TempDir::new().expect("temp dir");
+    let state = temp.path().join("state");
+    let model = WorkerModel::holding();
+    let customizer = Arc::new(ToolCustomizer::default());
+    let runtime = boot_spawning(MOB_ID, &state, model.clone(), customizer.clone(), &[MEMBER]).await;
+    built_and_recorded_by_a_warm(&runtime).await;
+    send_member(&runtime, &worker_turn(MEMBER))
+        .await
+        .expect("send the member its work");
+    wait_for_round(&model, MEMBER).await;
+
+    let store = Arc::clone(runtime.persistent_metadata());
+    let own = store
+        .identity_tool_record(&runtime.mob_id(), MEMBER)
+        .await
+        .expect("the store reads")
+        .expect("this process recorded the member's build");
+    assert!(
+        own.tools.contains(&TOOL.to_string()),
+        "the record this process wrote lists the customizer's tool: {own:?}"
+    );
+    let of_another_writer = meerkat_meta::IdentityToolRecord {
+        tools: vec![OTHER_WRITERS_TOOL.to_string()],
+        record_revision: own.record_revision + 1,
+        published_at_ms: unix_ms_now(),
+        ..own.clone()
+    };
+    store
+        .set_identity_tool_record(&of_another_writer)
+        .await
+        .expect("the other writer's record is written");
+
+    let asked = Instant::now();
+    let reply = warm_reply(&runtime)
+        .await
+        .expect("a warm of a member whose run is open answers without waiting for the run to end");
+    let answered_in = asked.elapsed();
+    assert_eq!(
+        reply["error"],
+        serde_json::Value::Null,
+        "a warm of a member whose run is open is answered, not refused: {reply}"
+    );
+    assert!(
+        answered_in < AT_ONCE,
+        "the warm reads nothing from the member's session: {answered_in:?}"
+    );
+    assert_eq!(
+        answered_tools(&reply["result"]),
+        own.tools,
+        "the warm answers a record this process wrote, not the one the store holds: {reply}"
+    );
+    assert!(
+        reply["result"]["record_revision"]
+            .as_u64()
+            .is_some_and(|revision| revision <= own.record_revision),
+        "a record this process wrote: the other writer's is the revision after them: {reply}"
+    );
+    assert_eq!(
+        store
+            .identity_tool_record(&runtime.mob_id(), MEMBER)
+            .await
+            .expect("the store reads"),
+        Some(of_another_writer),
+        "the warm wrote nothing: the store is as the other writer left it"
+    );
+    assert_eq!(
+        model.after_round(MEMBER),
+        1,
+        "the member's run is still open, waiting on its model: {:?}",
+        model.requests()
+    );
+    runtime.shutdown().await;
+}
+
+/// Where nothing tells the identity runtime of its members' builds, a warm
+/// of a member in a run answers no tool record: it cannot know whether the
+/// record it wrote is of the member as it was last built.
+///
+/// The host composes with `UnifiedRuntime::bootstrap`, declares no agent
+/// customizer and installs none, so its mob's build preparer stays inert:
+/// it prepares no build and reports none
+/// ([`boot_without_a_build_preparer`]). A warm of the idle member reads its
+/// live tools, writes its record and answers it. Then the member's run is
+/// open, waiting on its model: the warm is refused, typed and retryable,
+/// until the run has ended ([`warm_is_refused_until_the_members_run_ends`]).
+/// The warm that then answers wrote the record once more, and no warm
+/// between the two wrote it: its revision is the next one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_warm_of_a_member_in_a_run_is_refused_where_nothing_reports_the_members_builds() {
+    const MOB_ID: &str = "customizer-tools-restart-warm-unreported";
+    let temp = tempfile::TempDir::new().expect("temp dir");
+    let state = temp.path().join("state");
+    let model = WorkerModel::holding();
+    let runtime = boot_without_a_build_preparer(MOB_ID, &state, model.clone()).await;
+
+    let idle = warm_reply(&runtime)
+        .await
+        .expect("a warm of the idle member answers");
+    assert_eq!(
+        idle["error"],
+        serde_json::Value::Null,
+        "a warm of the idle member reads its live tools and writes its record: {idle}"
+    );
+    let written = idle["result"]["record_revision"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("the warm answers the record it wrote: {idle}"));
+
+    send_member(&runtime, &worker_turn(MEMBER))
+        .await
+        .expect("send the member its work");
+    wait_for_round(&model, MEMBER).await;
+    let session_id = member_status(&runtime)
+        .await
+        .session_id
+        .expect("member has a session");
+    assert_eq!(
+        idle["result"]["session_id"],
+        serde_json::json!(session_id.to_string()),
+        "the record the idle warm wrote is of the session the member's run is on"
+    );
+    let warmed =
+        warm_is_refused_until_the_members_run_ends(&runtime, &model, None, BUILDS_NOT_REPORTED, 1)
+            .await;
+    assert_eq!(
+        warmed["record_revision"],
+        serde_json::json!(written + 1),
+        "the refused warm wrote nothing, and the warm that answered wrote the record once: \
+         {warmed}"
+    );
+    runtime.shutdown().await;
+}
+
+/// How the refusal of a warm opens where the member is in a run and no tool
+/// record answers for it: what happened, and what the caller does.
+const NO_RECORD_ANSWERS: &str = "the member is in a run and this process has written no tool record of its session since the \
+     member was last built or its tools were last published; ask again after the run";
+/// How it opens where nothing tells the runtime of its members' builds.
+const BUILDS_NOT_REPORTED: &str = "the member is in a run, and this runtime is not told when its members are built, so it \
+     answers no tool record while a run is open; ask again after the run";
+
+/// What the rows below ask of a warm of [`MEMBER`] while its run is open and
+/// no tool record answers for it. The warm reads the member's session for
+/// the bound of that read (ten seconds), is refused typed and retryable with
+/// the cause and the caller's next step in its text (`opens`), and writes
+/// nothing: the run stays open, and where the runtime keeps its records in
+/// the store the row reads (`stored`, the record that store holds for the
+/// member), the record stays as it was. Then the run is let end, and the
+/// first warm that finds the member idle reads its live tools and writes its
+/// record, which is returned. `held_calls` is how many of the model's calls
+/// after a committed round the member's runs have made by now: one for a
+/// member in its first run.
+async fn warm_is_refused_until_the_members_run_ends(
+    runtime: &meerkat_meta::UnifiedRuntime,
+    model: &WorkerModel,
+    stored: Option<&meerkat_meta::IdentityToolRecord>,
+    opens: &str,
+    held_calls: usize,
+) -> serde_json::Value {
+    let asked = Instant::now();
+    let refused = warm_reply(runtime)
+        .await
+        .expect("a warm of a member whose run is open answers within the bound of its read");
+    a_refused_warm_is_answered_once_the_run_ends(
+        runtime,
+        model,
+        &refused,
+        asked.elapsed(),
+        stored,
+        opens,
+        held_calls,
+    )
+    .await
+}
+
+/// [`warm_is_refused_until_the_members_run_ends`] from the warm's reply on,
+/// for a row that asked the warm itself: `refused` is the reply it got, and
+/// `waited` how long the warm took.
+async fn a_refused_warm_is_answered_once_the_run_ends(
+    runtime: &meerkat_meta::UnifiedRuntime,
+    model: &WorkerModel,
+    refused: &serde_json::Value,
+    waited: Duration,
+    stored: Option<&meerkat_meta::IdentityToolRecord>,
+    opens: &str,
+    held_calls: usize,
+) -> serde_json::Value {
+    let store = Arc::clone(runtime.persistent_metadata());
+    let mob_id = runtime.mob_id();
+    let session_id = member_status(runtime)
+        .await
+        .session_id
+        .expect("member has a session");
+
+    assert_eq!(refused["error"]["code"], -32052, "{refused}");
+    let data = &refused["error"]["data"];
+    assert_eq!(data["kind"], "identity_wake_retryable", "{refused}");
+    assert_eq!(data["retryable"], true, "{refused}");
+    assert_eq!(
+        data["session_id"],
+        serde_json::json!(session_id.to_string()),
+        "the refusal names the member's session: {refused}"
+    );
+    let cause = refused["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        cause.contains(opens),
+        "the refusal says what happened and what the caller does: {refused}"
+    );
+    assert!(
+        cause.contains("no tool record was written") && !cause.contains("nothing was built"),
+        "the refusal claims only that no tool record was written: {refused}"
+    );
+    assert!(
+        waited >= Duration::from_secs(9),
+        "the warm read the member's session for the bound of that read first: {waited:?}"
+    );
+    if let Some(stored) = stored {
+        assert_eq!(
+            store
+                .identity_tool_record(&mob_id, MEMBER)
+                .await
+                .expect("the store reads")
+                .as_ref(),
+            Some(stored),
+            "a refused warm writes nothing: the record stays as it was, unanswered"
+        );
+    }
+    assert_eq!(
+        model.after_round(MEMBER),
+        held_calls,
+        "the member's run is still open, waiting on its model: {:?}",
+        model.requests()
+    );
+
+    // The run ends. A warm that still meets it is refused as before and
+    // writes nothing; the first one that finds the member idle answers.
+    model.release();
+    let run_ended_by = Instant::now() + Duration::from_mins(1);
+    let warmed = loop {
+        let reply = warm_reply(runtime)
+            .await
+            .expect("a warm of the member answers within the bound of its read");
+        if reply["error"].is_null() {
+            break reply;
+        }
+        assert!(
+            Instant::now() < run_ended_by,
+            "the member's run did not end, or a warm of the idle member is still refused: {reply}"
+        );
+    };
+    assert_eq!(
+        warmed["result"]["session_id"],
+        serde_json::json!(session_id.to_string()),
+        "the warm wrote the record of the member's session: {warmed}"
+    );
+    if let Some(stored) = stored {
+        assert!(
+            warmed["result"]["record_revision"]
+                .as_u64()
+                .is_some_and(|revision| revision > stored.record_revision),
+            "the warm wrote the record: {warmed}"
+        );
+    }
+    warmed["result"].clone()
+}
+
+/// Set in the child process of
+/// [`a_warm_never_answers_the_tool_record_the_launch_before_wrote`]: the
+/// state directory its first boot runs in.
+const EARLIER_LAUNCH_CHILD_STATE: &str = "META_CUSTOMIZER_TOOLS_EARLIER_LAUNCH_CHILD_STATE";
+
+/// The current time in Unix milliseconds, as a tool record's date reads it.
+fn unix_ms_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|elapsed| u64::try_from(elapsed.as_millis()).ok())
+        .expect("the clock reads after 1970")
+}
+
+/// A warm never answers, as a member's tools, the record the launch before
+/// wrote. A restart keeps a member's session, so the store holds the earlier
+/// launch's record of that very session until this launch writes its own,
+/// and the member this launch built may offer other tools.
+///
+/// The host composes no agent customizer, so nothing holds a member and no
+/// publication writes its record before its run. A kill left the member's run
+/// open after a committed round; the next start continues it, and here its
+/// model does not answer, so the run stays open. Core's report of the
+/// member's build reads the member's session, and either the continued run or
+/// the report reached that session first:
+/// - the run did. This launch has written no record, and the store still
+///   holds the earlier launch's: the warm is refused until the run has ended
+///   ([`warm_is_refused_until_the_members_run_ends`]), and the warm that then
+///   answers returns a record this launch wrote;
+/// - the report did. This launch wrote the member's record before its run
+///   continued, and the warm answers that record at once; once the run has
+///   ended, the member this launch built offers exactly the tools it lists.
+///
+/// Either way the answer is never the record the store held when this launch
+/// began.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_warm_never_answers_the_tool_record_the_launch_before_wrote() {
+    const MOB_ID: &str = "customizer-tools-restart-warm-earlier-launch";
+    if let Some(state) = std::env::var_os(EARLIER_LAUNCH_CHILD_STATE) {
+        // The child: the member is built and its record written
+        // ([`built_and_recorded_by_a_warm`]), then its run commits a round
+        // and waits on its model, and the process exits without shutdown.
+        let model = WorkerModel::holding();
+        let runtime =
+            boot_spawning_without_customizer(MOB_ID, Path::new(&state), model.clone(), &[MEMBER])
+                .await;
+        built_and_recorded_by_a_warm(&runtime).await;
+        send_member(&runtime, &worker_turn(MEMBER))
+            .await
+            .expect("send the member its work");
+        wait_for_round(&model, MEMBER).await;
+        std::process::exit(0);
+    }
+
+    let temp = tempfile::TempDir::new().expect("temp dir");
+    let state = temp.path().join("state");
+    let child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+        .args([
+            "--exact",
+            "a_warm_never_answers_the_tool_record_the_launch_before_wrote",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(EARLIER_LAUNCH_CHILD_STATE, &state)
+        .status()
+        .expect("run the first boot in a child process");
+    assert!(child.success(), "the child's first boot failed: {child}");
+
+    let before_this_launch = unix_ms_now();
+    let model = WorkerModel::holding();
+    let runtime = tokio::time::timeout(
+        START_BOUND,
+        boot_spawning_without_customizer(MOB_ID, &state, model.clone(), &[MEMBER]),
+    )
+    .await
+    .expect("the start does not wait for the run it lets continue");
+    wait_for_round(&model, MEMBER).await;
+    let session_id = member_status(&runtime)
+        .await
+        .session_id
+        .expect("member has a session");
+
+    let store = Arc::clone(runtime.persistent_metadata());
+    let recorded = store
+        .identity_tool_record(&runtime.mob_id(), MEMBER)
+        .await
+        .expect("the store reads")
+        .expect("the member's build is recorded");
+    assert_eq!(
+        recorded.session_id, session_id,
+        "the restart kept the member's session, and the record is of it"
+    );
+    let warmed = if recorded.published_at_ms < before_this_launch {
+        // The continued run reached the member's session before the report
+        // of its build: this launch has written no record, and the store
+        // still holds the earlier launch's.
+        warm_is_refused_until_the_members_run_ends(
+            &runtime,
+            &model,
+            Some(&recorded),
+            NO_RECORD_ANSWERS,
+            1,
+        )
+        .await
+    } else {
+        // The report was first: this launch wrote the member's record before
+        // its run continued, and the warm answers that record at once.
+        let asked = Instant::now();
+        let reply = warm_reply(&runtime).await.expect(
+            "a warm of a member whose run is open answers without waiting for the run to end",
+        );
+        let answered_in = asked.elapsed();
+        assert_eq!(
+            reply["error"],
+            serde_json::Value::Null,
+            "a warm of a member whose record this launch wrote is answered: {reply}"
+        );
+        assert!(
+            answered_in < AT_ONCE,
+            "the warm reads nothing from the member's session: {answered_in:?}"
+        );
+        assert_eq!(
+            reply["result"]["record_revision"],
+            serde_json::json!(recorded.record_revision),
+            "the warm answers the record this launch wrote: {reply}"
+        );
+        // Whose tools the answer holds: once the run has ended, the member
+        // this launch built offers exactly them.
+        model.release();
+        let offered = tokio::time::timeout(Duration::from_mins(1), resolved_tools(&runtime))
+            .await
+            .expect("the member's session answers once its run has ended");
+        assert_eq!(
+            answered_tools(&reply["result"]),
+            offered,
+            "the record lists what the member this launch built offers: {reply}"
+        );
+        reply["result"].clone()
+    };
+    assert_eq!(
+        warmed["session_id"],
+        serde_json::json!(session_id.to_string()),
+        "the record is of the session the restart kept: {warmed}"
+    );
+    assert!(
+        warmed["published_at_ms"]
+            .as_u64()
+            .is_some_and(|written| written >= before_this_launch),
+        "the record the warm answers is one this launch wrote: {warmed}"
+    );
+    runtime.shutdown().await;
+}
+
+/// The prompt the respawn row queues behind the member's open run.
+const QUEUED_FOR_THE_SUCCESSOR: &str = "PROMPT-QUEUED-FOR-THE-SUCCESSOR";
+
+/// A warm never answers, for a member that was built again, the tool record
+/// written of the member before. A respawn ends the member's incarnation and
+/// builds its successor on the session it keeps, so the record of the
+/// incarnation before is of that very session.
+///
+/// The member is built and its record written
+/// ([`built_and_recorded_by_a_warm`]); then its run is open and a prompt is
+/// queued behind it. The respawn ends the run; the queued prompt runs on the
+/// successor, and here its model does not answer, so the successor's run
+/// stays open. Core's report of the successor's build reads the member's
+/// session, and either the queued prompt's run or the report reached that
+/// session first. The row asks a warm and takes what it answers:
+/// - refused: the run was first, and no record of the successor is written
+///   yet. The refusal is the typed, retryable one, and the warm answers once
+///   the run has ended
+///   ([`a_refused_warm_is_answered_once_the_run_ends`]);
+/// - answered, at once: the report was first, and its record answers.
+///
+/// Either way the answer is never the record written before the respawn.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_warm_never_answers_the_tool_record_written_before_a_respawn() {
+    const MOB_ID: &str = "customizer-tools-restart-warm-respawn";
+    let temp = tempfile::TempDir::new().expect("temp dir");
+    let state = temp.path().join("state");
+    let model = WorkerModel::holding();
+    let runtime = boot_spawning_without_customizer(MOB_ID, &state, model.clone(), &[MEMBER]).await;
+    built_and_recorded_by_a_warm(&runtime).await;
+    let session_id = member_status(&runtime)
+        .await
+        .session_id
+        .expect("member has a session");
+
+    // The member's run is open, and a prompt is queued behind it.
+    send_member(&runtime, &worker_turn(MEMBER))
+        .await
+        .expect("send the member its work");
+    wait_for_round(&model, MEMBER).await;
+    send_member(&runtime, QUEUED_FOR_THE_SUCCESSOR)
+        .await
+        .expect("the prompt is queued behind the open run");
+
+    // What is written of the member before the respawn.
+    let store = Arc::clone(runtime.persistent_metadata());
+    let before = store
+        .identity_tool_record(&runtime.mob_id(), MEMBER)
+        .await
+        .expect("the store reads")
+        .expect("the member's tool record is written before its run");
+    assert_eq!(
+        before.session_id, session_id,
+        "the record written before the respawn is of the member's session"
+    );
+
+    runtime
+        .identity_runtime()
+        .expect("identity runtime")
+        .respawn(&id(MEMBER))
+        .await
+        .expect("the respawn completes");
+    assert_eq!(
+        member_status(&runtime).await.session_id,
+        Some(session_id.clone()),
+        "the successor keeps the member's session"
+    );
+    // The queued prompt runs on the successor and waits on its model.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !model
+        .requests()
+        .iter()
+        .any(|request| request.contains(QUEUED_FOR_THE_SUCCESSOR))
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the prompt queued at the respawn did not run on the successor: {:?}",
+            model.requests()
+        );
+        sleep(Duration::from_millis(50)).await;
+    }
+
+    let stored = store
+        .identity_tool_record(&runtime.mob_id(), MEMBER)
+        .await
+        .expect("the store reads")
+        .expect("the member's tool record");
+    let asked = Instant::now();
+    let reply = warm_reply(&runtime)
+        .await
+        .expect("a warm of a member whose run is open answers within the bound of its read");
+    let answered_in = asked.elapsed();
+    let warmed = if reply["error"].is_null() {
+        // The report of the successor's build was first: its record answers.
+        assert!(
+            answered_in < AT_ONCE,
+            "the warm reads nothing from the member's session: {answered_in:?}"
+        );
+        reply["result"].clone()
+    } else {
+        // The queued prompt's run was first: no record of the successor is
+        // written yet, and the warm answers none.
+        a_refused_warm_is_answered_once_the_run_ends(
+            &runtime,
+            &model,
+            &reply,
+            answered_in,
+            Some(&stored),
+            NO_RECORD_ANSWERS,
+            2,
+        )
+        .await
+    };
+    assert_eq!(
+        warmed["session_id"],
+        serde_json::json!(session_id.to_string()),
+        "the record is of the session the successor keeps: {warmed}"
+    );
+    assert!(
+        warmed["record_revision"]
+            .as_u64()
+            .is_some_and(|revision| revision > before.record_revision),
+        "the answer is never the record written before the respawn: {warmed}"
+    );
+    runtime.shutdown().await;
+}
+
 /// R121, R109, R73: a first boot seats the roster identity Dormant. The seat
 /// records the host's build of the member's draft (one `customize_build`,
 /// with the runtime's real context) and builds no member. Until a build is
@@ -1588,11 +2374,13 @@ fn worker_turn(worker: &str) -> String {
 /// The model of the rows whose runs a kill or a shutdown leaves open. A run
 /// whose work carries [`WORKER_TURN`] first asks for a tool no catalog has
 /// (refused per call), so its round commits; with `hold`, the call after
-/// that round never answers, so the run stays open.
+/// that round does not answer until [`WorkerModel::release`], so the run
+/// stays open.
 #[derive(Clone, Default)]
 struct WorkerModel {
     requests: Arc<std::sync::Mutex<Vec<String>>>,
     hold: bool,
+    release: Arc<tokio::sync::Notify>,
 }
 
 impl WorkerModel {
@@ -1601,6 +2389,11 @@ impl WorkerModel {
             hold: true,
             ..Self::default()
         }
+    }
+
+    /// Let the call a holding model keeps open answer, so its run ends.
+    fn release(&self) {
+        self.release.notify_one();
     }
 
     fn requests(&self) -> Vec<String> {
@@ -1653,9 +2446,10 @@ impl meerkat_client::LlmClient for WorkerModel {
                 StopReason::EndTurn
             },
         );
+        let release = Arc::clone(&self.release);
         Box::pin(async_stream::stream! {
             if held {
-                std::future::pending::<()>().await;
+                release.notified().await;
             }
             if call_tool {
                 yield Ok(LlmEvent::ToolCallComplete {
@@ -1730,6 +2524,37 @@ async fn boot_spawning(
     )
     .await
     .expect("build the spawning runtime")
+}
+
+/// [`boot_spawning`] for a host that composes no agent customizer: nothing
+/// holds a member this runtime builds, and nothing is published for it.
+async fn boot_spawning_without_customizer(
+    mob_id: &str,
+    state: &Path,
+    model: WorkerModel,
+    roster: &'static [&'static str],
+) -> meerkat_meta::UnifiedRuntime {
+    // A boot may reopen the directory: wait for the predecessor's custody.
+    custody_wait::predecessor_custody_released(state).await;
+    Box::pin(
+        UnifiedRuntimeBuilder::default()
+            .definition(
+                MobDefinition::from_toml(&SPAWNING_MOB_TOML.replace("{MOB_ID}", mob_id))
+                    .expect("definition"),
+            )
+            .persistent_state(state)
+            .continuity_from_state_dir(state)
+            .await
+            .expect("open the state-dir identity substrate")
+            .roster_provider(Arc::new(ListedRoster(roster)))
+            .identity_bootstrap_mode(IdentityBootstrapMode::EagerMaterialize)
+            .identity_runtime_instance_id(mob_id)
+            .comms(true)
+            .default_llm_client(Arc::new(model))
+            .build(),
+    )
+    .await
+    .expect("build the spawning runtime without a customizer")
 }
 
 /// The first boot of the spawned-worker rows. The roster lists [`MEMBER`]
@@ -4622,6 +5447,16 @@ async fn bootstrap_declaring(
     model: WorkerModel,
     customizer: Arc<dyn AgentCustomizer>,
 ) -> meerkat_meta::UnifiedRuntime {
+    bootstrap_spec(mob_id, state, model, Some(customizer)).await
+}
+
+/// [`bootstrap_declaring`] for a spec that declares `customizer`, or none.
+async fn bootstrap_spec(
+    mob_id: &str,
+    state: &Path,
+    model: WorkerModel,
+    customizer: Option<Arc<dyn AgentCustomizer>>,
+) -> meerkat_meta::UnifiedRuntime {
     std::fs::create_dir_all(state).expect("state root");
     let (storage, provenance) =
         meerkat_meta::mob_composition_manifest::persistent_mob_storage(state.join("mob.sqlite3"))
@@ -4640,8 +5475,11 @@ async fn bootstrap_declaring(
         allow_ephemeral_sessions: true,
         notify_orchestrator_on_resume: true,
         default_llm_client: Some(Arc::new(model)),
-    })
-    .with_agent_customizer(customizer);
+    });
+    let spec = match customizer {
+        Some(customizer) => spec.with_agent_customizer(customizer),
+        None => spec,
+    };
     meerkat_meta::UnifiedRuntime::bootstrap(
         spec,
         meerkat_meta::MetaConfig {
@@ -4712,6 +5550,25 @@ async fn boot_declaring(
 ) -> meerkat_meta::UnifiedRuntime {
     let mut runtime = bootstrap_declaring(mob_id, state, model, Arc::clone(&customizer)).await;
     let context = bootstrap_identity_context(&runtime, mob_id, state, Some(customizer)).await;
+    runtime
+        .install_and_bootstrap_identity_first_context(context, &[durable_spec(MEMBER)])
+        .await
+        .expect("install and bootstrap the identity context");
+    runtime
+}
+
+/// A host that composes with `UnifiedRuntime::bootstrap`, declares no agent
+/// customizer on its spec and installs none: its identity context is
+/// installed and bootstrapped, and its mob's build preparer, which learned
+/// only then that the composition has no customizer, stays inert. It
+/// prepares no member's build and reports none to the identity runtime.
+async fn boot_without_a_build_preparer(
+    mob_id: &str,
+    state: &Path,
+    model: WorkerModel,
+) -> meerkat_meta::UnifiedRuntime {
+    let mut runtime = bootstrap_spec(mob_id, state, model, None).await;
+    let context = bootstrap_identity_context(&runtime, mob_id, state, None).await;
     runtime
         .install_and_bootstrap_identity_first_context(context, &[durable_spec(MEMBER)])
         .await

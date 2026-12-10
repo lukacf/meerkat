@@ -7,9 +7,9 @@ use futures::StreamExt;
 use meerkat_core::lifecycle::run_primitive::{ProviderParamsOverride, ProviderTag};
 use meerkat_core::schema::{CompiledSchema, SchemaError};
 use meerkat_core::{
-    AgentError, AgentEvent, AgentLlmClient, AgentLlmRequestAttempt, AssistantMessageId,
-    LlmStreamResult, Message, OutputSchema, Provider, RequestAttemptAuthority, StopReason, ToolDef,
-    Usage,
+    AgentError, AgentEvent, AgentLlmClient, AgentLlmRequestAttempt, AssistantBlock,
+    AssistantMessageId, LlmStreamResult, Message, OutputSchema, Provider, RefusedToolArguments,
+    RequestAttemptAuthority, StopReason, ToolDef, Usage,
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -457,6 +457,13 @@ impl LlmClientAdapter {
         }
         let mut stream = self.client.stream_prepared(request);
         let mut assembler = BlockAssembler::new();
+        // Completed tool calls whose arguments could not be carried into
+        // their blocks. The caller answers each in place of dispatching it.
+        let mut refused_tool_arguments = Vec::new();
+        // The ids of the blocks whose provider tool content was kept as its
+        // JSON text when its event arrived. Final blocks that carry such
+        // content again are settled without a second warning.
+        let mut content_kept_as_text: Vec<Option<String>> = Vec::new();
         let mut reasoning_started = false;
         let mut stop_reason = StopReason::EndTurn;
         let mut stop_detail = None;
@@ -467,9 +474,17 @@ impl LlmClientAdapter {
             self.stream_activity.fetch_add(1, Ordering::SeqCst);
             match result {
                 Ok(event) => match event {
-                    LlmEvent::AssistantOutput { blocks } => {
+                    LlmEvent::AssistantOutput { mut blocks } => {
+                        keep_final_provider_tool_content_as_text(
+                            &mut blocks,
+                            &mut content_kept_as_text,
+                        )
+                        .map_err(provider_tool_content_not_kept)?;
                         assembler = BlockAssembler::from_final_blocks(blocks);
                         reasoning_started = false;
+                        // The final blocks replace what was assembled so
+                        // far, and the refusals recorded for it with it.
+                        refused_tool_arguments.clear();
                     }
                     LlmEvent::TextDelta { delta, meta } => {
                         assembler.on_text_delta(&delta, meta);
@@ -540,21 +555,41 @@ impl LlmClientAdapter {
                         args,
                         meta,
                     } => {
-                        let args_raw = match serde_json::to_string(&args)
-                            .ok()
-                            .and_then(|json| serde_json::value::RawValue::from_string(json).ok())
-                        {
-                            Some(raw) => raw,
-                            None => fallback_raw_value(),
+                        let args_raw = match carried_tool_arguments(&id, &args) {
+                            Ok(raw) => raw,
+                            Err(refused) => {
+                                // The call's block gets `null`, never an
+                                // empty object: nothing that reads the block
+                                // without the refusal takes it for a call
+                                // without arguments. The refused arguments
+                                // are dropped here; the report holds their
+                                // size only.
+                                refused_tool_arguments.push(refused);
+                                Box::<serde_json::value::RawValue>::default()
+                            }
                         };
                         let _ = assembler.on_tool_call_complete(id, name, args_raw, meta);
                     }
                     LlmEvent::ServerToolContent {
                         id,
                         kind,
-                        content,
+                        mut content,
                         meta,
                     } => {
+                        // Content that uses a key the JSON layer reserves
+                        // for itself, or that nests deeper than a session
+                        // keeps, is kept as its JSON text before anything
+                        // carries it: the block and the published event
+                        // hold the same string.
+                        if let Some((fault, content_bytes)) =
+                            meerkat_core::JsonEntryFault::keep_provider_tool_content_as_text(
+                                &mut content,
+                            )
+                            .map_err(provider_tool_content_not_kept)?
+                        {
+                            fault.warn_provider_tool_content_kept_as_text(&kind, content_bytes);
+                            content_kept_as_text.push(id.clone());
+                        }
                         let event_id = id.clone();
                         assembler.on_server_tool_content(id, kind.clone(), content.clone(), meta);
                         self.publish(AgentEvent::ServerToolContent {
@@ -629,14 +664,70 @@ impl LlmClientAdapter {
         Ok(
             LlmStreamResult::new(assembler.finalize(), stop_reason, usage)
                 .with_cache_breakpoint_claims(cache_breakpoint_claims)
-                .with_stop_detail(stop_detail),
+                .with_stop_detail(stop_detail)
+                .with_refused_tool_arguments(refused_tool_arguments),
         )
     }
 }
 
-#[allow(clippy::unwrap_used, clippy::expect_used)]
-fn fallback_raw_value() -> Box<serde_json::value::RawValue> {
-    serde_json::value::RawValue::from_string("{}".to_string()).expect("static JSON is valid")
+/// The arguments of the completed tool call `tool_use_id` as the JSON text
+/// its block carries, or the call as refused: an object in the arguments
+/// uses a key the JSON layer reserves for itself
+/// ([`meerkat_core::ToolArgumentsRefusal`]), or they cannot be written as
+/// JSON text.
+fn carried_tool_arguments(
+    tool_use_id: &str,
+    args: &serde_json::Value,
+) -> Result<Box<serde_json::value::RawValue>, RefusedToolArguments> {
+    if let Some(refused) = RefusedToolArguments::of_value(tool_use_id, args) {
+        return Err(refused);
+    }
+    serde_json::value::to_raw_value(args)
+        .map_err(|_| RefusedToolArguments::not_json(tool_use_id, args))
+}
+
+/// Keep the provider tool content of a response's final blocks as its JSON
+/// text where it uses a key the JSON layer reserves for itself or nests
+/// deeper than a session keeps
+/// ([`meerkat_core::JsonEntryFault::keep_provider_tool_content_as_text`]).
+///
+/// `already_warned` holds the ids of the blocks whose content was kept as
+/// text when its event arrived. A final block that carries such content
+/// again takes its id from there and is settled without a second warning;
+/// any other block kept as text here is logged once.
+fn keep_final_provider_tool_content_as_text(
+    blocks: &mut [AssistantBlock],
+    already_warned: &mut Vec<Option<String>>,
+) -> Result<(), serde_json::Error> {
+    for block in blocks {
+        let AssistantBlock::ServerToolContent {
+            id, kind, content, ..
+        } = block
+        else {
+            continue;
+        };
+        let Some((fault, content_bytes)) =
+            meerkat_core::JsonEntryFault::keep_provider_tool_content_as_text(content)?
+        else {
+            continue;
+        };
+        match already_warned.iter().position(|warned| warned == id) {
+            Some(position) => {
+                already_warned.swap_remove(position);
+            }
+            None => fault.warn_provider_tool_content_kept_as_text(kind, content_bytes),
+        }
+    }
+    Ok(())
+}
+
+/// Provider tool content could not be written as the JSON text it is kept
+/// as. A JSON value is always written, so this is a fault of the process,
+/// and nothing of the response is carried on.
+fn provider_tool_content_not_kept(error: serde_json::Error) -> AgentError {
+    AgentError::InternalError(format!(
+        "failed to keep provider tool content as its JSON text: {error}"
+    ))
 }
 
 struct LlmClientAdapterAttempt {
@@ -1575,6 +1666,152 @@ mod tests {
         Ok(())
     }
 
+    /// Arguments the adapter cannot carry into a tool-use block (here: an
+    /// object that uses a key the JSON layer reserves for itself) are never
+    /// replaced by an empty argument object, which a tool would accept as a
+    /// call without arguments.
+    #[tokio::test]
+    async fn arguments_the_adapter_cannot_carry_are_not_replaced_by_an_empty_object()
+    -> Result<(), String> {
+        let adapter = LlmClientAdapter::new(
+            Arc::new(ScriptedClient {
+                events: vec![
+                    Ok(LlmEvent::ToolCallComplete {
+                        id: "call-1".to_string(),
+                        name: "probe".to_string(),
+                        args: serde_json::json!({
+                            "path": "notes.txt",
+                            "$serde_json::private::RawValue": "{}"
+                        }),
+                        meta: None,
+                    }),
+                    Ok(LlmEvent::Done {
+                        outcome: LlmDoneOutcome::success(StopReason::ToolUse),
+                    }),
+                ],
+            }),
+            "scripted-model".to_string(),
+        );
+
+        let result = adapter
+            .stream_response(
+                &[Message::User(UserMessage::text("call the tool"))],
+                &[],
+                1024,
+                None,
+                None,
+            )
+            .await
+            .map_err(|err| format!("the response is assembled: {err}"))?;
+
+        let [AssistantBlock::ToolUse { id, args, .. }] = result.blocks() else {
+            return Err(format!(
+                "one tool-use block is assembled: {:?}",
+                result.blocks()
+            ));
+        };
+        assert_eq!(id, "call-1");
+        assert_ne!(
+            args.get(),
+            "{}",
+            "the call does not carry an empty argument object in place of its arguments"
+        );
+        Ok(())
+    }
+
+    /// What the adapter does with such arguments: the call's block carries
+    /// `null`, and the response reports the call as refused, with the size
+    /// of its arguments and nothing of them. A call beside it keeps its
+    /// arguments and is not reported. A response the provider finalizes as
+    /// blocks replaces what was assembled, and the refusals with it: the
+    /// agent loop checks the arguments of the final blocks itself.
+    #[tokio::test]
+    async fn the_adapter_reports_the_calls_whose_arguments_it_cannot_carry() -> Result<(), String> {
+        let reserved = "$serde_json::private::RawValue";
+        let refused_call = Ok(LlmEvent::ToolCallComplete {
+            id: "call-1".to_string(),
+            name: "probe".to_string(),
+            args: serde_json::json!({ "path": "notes.txt", reserved: "{}" }),
+            meta: None,
+        });
+        let carried_call = Ok(LlmEvent::ToolCallComplete {
+            id: "call-2".to_string(),
+            name: "probe".to_string(),
+            args: serde_json::json!({ "path": "notes.txt" }),
+            meta: None,
+        });
+        let done = Ok(LlmEvent::Done {
+            outcome: LlmDoneOutcome::success(StopReason::ToolUse),
+        });
+        let respond = |events: Vec<Result<LlmEvent, LlmError>>| async move {
+            LlmClientAdapter::new(
+                Arc::new(ScriptedClient { events }),
+                "scripted-model".to_string(),
+            )
+            .stream_response(
+                &[Message::User(UserMessage::text("call the tools"))],
+                &[],
+                1024,
+                None,
+                None,
+            )
+            .await
+            .map_err(|err| format!("the response is assembled: {err}"))
+        };
+
+        let result = respond(vec![
+            refused_call.clone(),
+            carried_call.clone(),
+            done.clone(),
+        ])
+        .await?;
+        let [
+            AssistantBlock::ToolUse { args: refused, .. },
+            AssistantBlock::ToolUse { args: carried, .. },
+        ] = result.blocks()
+        else {
+            return Err(format!("two tool-use blocks: {:?}", result.blocks()));
+        };
+        assert_eq!(refused.get(), "null");
+        assert_eq!(carried.get(), r#"{"path":"notes.txt"}"#);
+        let [reported] = result.refused_tool_arguments() else {
+            return Err(format!(
+                "one refused call: {:?}",
+                result.refused_tool_arguments()
+            ));
+        };
+        assert_eq!(reported.tool_use_id(), "call-1");
+        assert_eq!(
+            reported.refusal(),
+            &meerkat_core::ToolArgumentsRefusal::ReservedKey
+        );
+        assert_eq!(
+            reported.arguments_bytes(),
+            format!("{{\"{reserved}\":\"{{}}\",\"path\":\"notes.txt\"}}").len(),
+            "the report holds the size of the refused arguments as JSON text"
+        );
+        let said = format!("{reported:?} {}", reported.refusal());
+        assert!(
+            !said.contains("notes.txt") && !said.contains("RawValue"),
+            "the report holds nothing of the refused arguments: {said}"
+        );
+
+        let finalized = respond(vec![
+            refused_call,
+            Ok(LlmEvent::AssistantOutput {
+                blocks: vec![AssistantBlock::Text {
+                    text: "final".to_string(),
+                    meta: None,
+                }],
+            }),
+            done,
+        ])
+        .await?;
+        assert!(matches!(finalized.blocks(), [AssistantBlock::Text { .. }]));
+        assert!(finalized.refused_tool_arguments().is_empty());
+        Ok(())
+    }
+
     #[tokio::test]
     async fn adapter_counts_every_raw_stream_event_as_activity() -> Result<(), String> {
         let adapter = LlmClientAdapter::new(
@@ -1668,6 +1905,282 @@ mod tests {
             !adapter.stream_output_observed(),
             "liveness must not count as visible stream output"
         );
+        Ok(())
+    }
+
+    /// Provider-executed tool content in which an object uses a key that
+    /// begins with `$serde_json::private::` is carried as its JSON text in a
+    /// string: the block of the response holds that string, and the event
+    /// published for the content carries the same string. A response the
+    /// provider finalizes as blocks is settled the same way. Content that
+    /// only resembles such a key is carried as the value it is.
+    #[tokio::test]
+    async fn provider_tool_content_with_a_reserved_key_is_carried_as_its_json_text()
+    -> Result<(), String> {
+        fn contents(blocks: &[AssistantBlock]) -> Vec<serde_json::Value> {
+            blocks
+                .iter()
+                .filter_map(|block| match block {
+                    AssistantBlock::ServerToolContent { content, .. } => Some(content.clone()),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        let content = serde_json::json!({
+            "query": "private-notes",
+            "$serde_json::private::RawValue": "{}"
+        });
+        let as_text = serde_json::to_string(&content).map_err(|error| error.to_string())?;
+        let resembling = serde_json::json!({
+            "$serde_json": 1,
+            "$SERDE_JSON::PRIVATE::RawValue": 2,
+            "text": "$serde_json::private::RawValue"
+        });
+        let request = [Message::User(UserMessage::text("search"))];
+
+        let (tx, mut rx) = mpsc::channel(64);
+        let adapter = LlmClientAdapter::with_event_channel(
+            Arc::new(ScriptedClient {
+                events: vec![
+                    Ok(LlmEvent::ServerToolContent {
+                        id: Some("srv-1".to_string()),
+                        kind: meerkat_core::ServerToolKind::WebSearch,
+                        content: content.clone(),
+                        meta: None,
+                    }),
+                    Ok(LlmEvent::ServerToolContent {
+                        id: Some("srv-2".to_string()),
+                        kind: meerkat_core::ServerToolKind::WebSearch,
+                        content: resembling.clone(),
+                        meta: None,
+                    }),
+                    Ok(LlmEvent::Done {
+                        outcome: LlmDoneOutcome::success(StopReason::EndTurn),
+                    }),
+                ],
+            }),
+            "scripted-model".to_string(),
+            tx,
+        );
+        let result = adapter
+            .stream_response(&request, &[], 1024, None, None)
+            .await
+            .map_err(|err| format!("the response is assembled: {err}"))?;
+        assert_eq!(
+            contents(result.blocks()),
+            vec![
+                serde_json::Value::String(as_text.clone()),
+                resembling.clone()
+            ],
+            "the block holds the content as its JSON text; content that only resembles the key \
+             is the value it was"
+        );
+        let mut published = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            if let AgentEvent::ServerToolContent { content, .. } = event {
+                published.push(content);
+            }
+        }
+        assert_eq!(
+            published,
+            vec![serde_json::Value::String(as_text.clone()), resembling],
+            "the published event carries what the block holds"
+        );
+
+        let adapter = LlmClientAdapter::new(
+            Arc::new(ScriptedClient {
+                events: vec![
+                    Ok(LlmEvent::AssistantOutput {
+                        blocks: vec![
+                            AssistantBlock::ServerToolContent {
+                                id: Some("srv-1".to_string()),
+                                kind: meerkat_core::ServerToolKind::WebSearch,
+                                content,
+                                meta: None,
+                            },
+                            AssistantBlock::Text {
+                                text: "done".to_string(),
+                                meta: None,
+                            },
+                        ],
+                    }),
+                    Ok(LlmEvent::Done {
+                        outcome: LlmDoneOutcome::success(StopReason::EndTurn),
+                    }),
+                ],
+            }),
+            "scripted-model".to_string(),
+        );
+        let result = adapter
+            .stream_response(&request, &[], 1024, None, None)
+            .await
+            .map_err(|err| format!("the final blocks are taken: {err}"))?;
+        assert_eq!(
+            contents(result.blocks()),
+            vec![serde_json::Value::String(as_text)],
+            "a final block holds the content as its JSON text too"
+        );
+        Ok(())
+    }
+
+    /// The warnings one module logs on the thread that installed this
+    /// capture, each as its fields.
+    #[derive(Clone)]
+    struct CapturedWarnings {
+        logged: Arc<std::sync::Mutex<Vec<String>>>,
+        target: &'static str,
+    }
+
+    impl CapturedWarnings {
+        /// Capture the warnings of the module `target` on this thread until
+        /// the returned guards are dropped.
+        fn install(
+            target: &'static str,
+        ) -> (
+            Self,
+            (
+                tracing::dispatcher::DefaultGuard,
+                tracing::Dispatch,
+                tracing::Dispatch,
+            ),
+        ) {
+            let of = |target| Self {
+                logged: Arc::default(),
+                target,
+            };
+            let warnings = of(target);
+            let capture = tracing::Dispatch::new(warnings.clone());
+            // A second registered dispatcher makes callsite interest come
+            // from every dispatcher, so a callsite another thread reached
+            // first under no subscriber still reaches this one.
+            let anchor = tracing::Dispatch::new(of(target));
+            let guard = tracing::dispatcher::set_default(&capture);
+            (warnings, (guard, capture, anchor))
+        }
+
+        fn logged(&self) -> Vec<String> {
+            self.logged
+                .lock()
+                .map(|logged| logged.clone())
+                .unwrap_or_default()
+        }
+    }
+
+    struct WrittenFields(String);
+
+    impl tracing::field::Visit for WrittenFields {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            use std::fmt::Write as _;
+            let _ = write!(self.0, "{}={value:?} ", field.name());
+        }
+    }
+
+    impl tracing::Subscriber for CapturedWarnings {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            metadata.target() == self.target && *metadata.level() == tracing::Level::WARN
+        }
+
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut fields = WrittenFields(String::new());
+            event.record(&mut fields);
+            if let Ok(mut logged) = self.logged.lock() {
+                logged.push(fields.0);
+            }
+        }
+
+        fn enter(&self, _span: &tracing::span::Id) {}
+
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    /// One warning is logged for a block whose content is kept as text, also
+    /// when a provider sends the content twice: as an event while the
+    /// response streams, and again in the response's final blocks. A block
+    /// that arrives only in the final blocks has a warning of its own. The
+    /// warning names the kind of tool and the size of the text, and nothing
+    /// that the provider wrote: neither the content nor the block's id.
+    #[tokio::test]
+    async fn one_warning_is_logged_for_a_block_a_provider_sends_twice() -> Result<(), String> {
+        let content = |note: &str| {
+            serde_json::json!({
+                "query": note,
+                "$serde_json::private::RawValue": "{}"
+            })
+        };
+        let block = |id: &str, note: &str| AssistantBlock::ServerToolContent {
+            id: Some(id.to_string()),
+            kind: meerkat_core::ServerToolKind::WebSearch,
+            content: content(note),
+            meta: None,
+        };
+        let request = [Message::User(UserMessage::text("search"))];
+
+        let (warnings, _installed) = CapturedWarnings::install("meerkat_core::reserved_json_key");
+        let adapter = LlmClientAdapter::new(
+            Arc::new(ScriptedClient {
+                events: vec![
+                    Ok(LlmEvent::ServerToolContent {
+                        id: Some("srv-1".to_string()),
+                        kind: meerkat_core::ServerToolKind::WebSearch,
+                        content: content("private-notes"),
+                        meta: None,
+                    }),
+                    Ok(LlmEvent::AssistantOutput {
+                        blocks: vec![
+                            block("srv-1", "private-notes"),
+                            block("srv-2", "private-notes-2"),
+                            AssistantBlock::Text {
+                                text: "done".to_string(),
+                                meta: None,
+                            },
+                        ],
+                    }),
+                    Ok(LlmEvent::Done {
+                        outcome: LlmDoneOutcome::success(StopReason::EndTurn),
+                    }),
+                ],
+            }),
+            "scripted-model".to_string(),
+        );
+        let result = adapter
+            .stream_response(&request, &[], 1024, None, None)
+            .await
+            .map_err(|err| format!("the response is assembled: {err}"))?;
+        let kept: Vec<bool> = result
+            .blocks()
+            .iter()
+            .filter_map(|block| match block {
+                AssistantBlock::ServerToolContent { content, .. } => Some(content.is_string()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(kept, vec![true, true], "both blocks are kept as text");
+
+        let logged = warnings.logged();
+        assert_eq!(
+            logged.len(),
+            2,
+            "one warning for the block sent twice and one for the block sent once: {logged:?}"
+        );
+        for warning in &logged {
+            assert!(
+                warning.contains("tool=\"web_search\" ") && warning.contains("content_bytes="),
+                "the warning names the kind of tool and the size: {warning}"
+            );
+            assert!(
+                !warning.contains("private-notes") && !warning.contains("srv-"),
+                "the warning holds nothing that the provider wrote: {warning}"
+            );
+        }
         Ok(())
     }
 

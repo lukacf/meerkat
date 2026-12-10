@@ -979,6 +979,8 @@ impl McpScheduleContext {
                     initial_tool_visibility_state: None,
                     tool_access_policy: None,
                     declared_tool_restriction: None,
+                    // No tool discovery choice: the build does what it did before.
+                    tool_discovery: Default::default(),
                     tool_dispatch_admission: None,
                     application_tool_policy: meerkat_core::ApplicationToolPolicyBinding::Unmanaged,
                     tool_consequence_policy_registry: None,

@@ -218,6 +218,102 @@ pub(crate) fn durable_inputs_owe_work(
     Some(owes)
 }
 
+/// What one read of a session's notice attempts found settled
+/// ([`MobRuntime::settled_notice_attempts`]). An attempt is the run and the
+/// input of one boundary append.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct SettledNoticeAttempts {
+    /// Every attempt the read found settled.
+    pub(crate) settled: BTreeSet<(uuid::Uuid, uuid::Uuid)>,
+    /// Those of `settled` whose input the read found in a terminal phase
+    /// with its completion finalized. Nothing in production moves an input
+    /// out of that state, so no later read of such an attempt answers
+    /// otherwise: a caller that keeps it need not ask about the attempt
+    /// again.
+    pub(crate) finalized: BTreeSet<(uuid::Uuid, uuid::Uuid)>,
+}
+
+/// Test seam for [`MobRuntime::settled_notice_attempts`]: what the reads of
+/// a session's notice attempts answer in a row, in place of the durable
+/// runtime store, and how many attempts each read asked about. A session no
+/// row scripted is read from the store, as outside a test.
+#[cfg(test)]
+pub(crate) mod notice_attempt_reads {
+    use std::collections::{BTreeSet, HashMap};
+    use std::sync::{LazyLock, Mutex, PoisonError};
+
+    use super::SettledNoticeAttempts;
+
+    /// What every read of a scripted session's attempts answers.
+    #[derive(Clone, Copy)]
+    enum Scripted {
+        /// Every attempt asked about is settled: its input stands in a
+        /// terminal phase with its completion finalized.
+        Finalized,
+        /// Every attempt asked about is settled for now: its input waits in
+        /// the queue again.
+        Requeued,
+    }
+
+    static SCRIPTED: LazyLock<Mutex<HashMap<String, Scripted>>> = LazyLock::new(Default::default);
+    static ASKED: LazyLock<Mutex<HashMap<String, Vec<usize>>>> = LazyLock::new(Default::default);
+
+    /// Answer every later read of `session_id`'s attempts as settled with
+    /// its input finalized.
+    pub(crate) fn answer_finalized(session_id: &str) {
+        script(session_id, Scripted::Finalized);
+    }
+
+    /// Answer every later read of `session_id`'s attempts as settled with
+    /// its input back in the queue.
+    pub(crate) fn answer_requeued(session_id: &str) {
+        script(session_id, Scripted::Requeued);
+    }
+
+    fn script(session_id: &str, scripted: Scripted) {
+        SCRIPTED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(session_id.to_string(), scripted);
+    }
+
+    /// How many attempts each read of `session_id` so far asked about,
+    /// oldest read first.
+    pub(crate) fn asked(session_id: &str) -> Vec<usize> {
+        ASKED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(session_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// The scripted answer to a read of `attempts` of `session_id`, if a row
+    /// scripted the session. The read is counted.
+    pub(super) fn answer(
+        session_id: &str,
+        attempts: &BTreeSet<(uuid::Uuid, uuid::Uuid)>,
+    ) -> Option<SettledNoticeAttempts> {
+        let scripted = *SCRIPTED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(session_id)?;
+        ASKED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(session_id.to_string())
+            .or_default()
+            .push(attempts.len());
+        Some(SettledNoticeAttempts {
+            settled: attempts.clone(),
+            finalized: match scripted {
+                Scripted::Finalized => attempts.clone(),
+                Scripted::Requeued => BTreeSet::new(),
+            },
+        })
+    }
+}
+
 pub(crate) const DELEGATE_IDLE_RETIRE_SECS_LABEL: &str = "implicit_delegate_idle_retire_secs";
 pub(crate) const DELEGATE_IDLE_RETIRE_DISABLED_LABEL: &str = "disabled";
 
@@ -373,6 +469,83 @@ pub(crate) async fn broken_member_facts_of(handle: &MobHandle) -> Vec<BrokenMemb
             }
         })
         .collect()
+}
+
+/// An agent whose record this build cannot read, as the gateway's init
+/// result and `meta/status` name it. Core holds the name reserved: no new
+/// agent takes it, and nothing is spawned or seated under it. An agent that
+/// was not seated has nothing restored, built or woken for it; a member that
+/// is already seated stays seated.
+/// `detail` is what the agent's row in the mob's identity store says of why
+/// it does not read, when the store holds such a row and the row could be
+/// read now. Nothing else is said of the agent, and nothing is assumed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UnreadableIdentity {
+    pub(crate) member: meerkat_mob::AgentIdentity,
+    pub(crate) detail: Option<String>,
+}
+
+/// The agents of `handle`'s mob whose record this build cannot read
+/// ([`meerkat_mob::IdentityEntryRead::Unreadable`]), in identity order: an
+/// agent whose row a later build wrote, read after a return to this one,
+/// is the common case.
+///
+/// The names are read from the machine state the mob's actor last published
+/// (Core's census first, so a mob that holds none is asked for no page), and
+/// their rows in one paged store read. The read builds no member, wakes
+/// none, and never waits on the mob actor. A row read that fails leaves the
+/// agents named without a detail.
+///
+/// # Errors
+/// Core's refusal of its census or of a page of its entries. The list is
+/// then not known: it is never read as empty or as far as it got.
+pub(crate) async fn unreadable_identities_of(
+    handle: &MobHandle,
+) -> Result<Vec<UnreadableIdentity>, MobError> {
+    if handle.identity_census()?.unreadable == 0 {
+        return Ok(Vec::new());
+    }
+    let mut members = Vec::new();
+    let mut after: Option<meerkat_mob::AgentIdentity> = None;
+    loop {
+        let page = handle.identity_entries(after.as_ref(), meerkat_mob::IDENTITY_ENTRY_PAGE_MAX)?;
+        members.extend(page.unreadable);
+        match page.next {
+            None => break,
+            Some(next) if after.as_ref().is_none_or(|current| &next > current) => {
+                after = Some(next);
+            }
+            Some(_) => {
+                return Err(MobError::Internal(format!(
+                    "the identity entries of mob '{}' returned a cursor that does not advance",
+                    handle.mob_id()
+                )));
+            }
+        }
+    }
+    let rows = match handle.identity_records(&members).await {
+        Ok(rows) => rows,
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "the rows of the agents whose record this build cannot read could not be read: \
+                 the agents are named without what their rows say"
+            );
+            BTreeMap::new()
+        }
+    };
+    Ok(members
+        .into_iter()
+        .map(|member| {
+            let detail = match rows.get(&member) {
+                Some(meerkat_mob::CreatedIdentityObservation::Unreadable { detail, .. }) => {
+                    Some(detail.clone())
+                }
+                _ => None,
+            };
+            UnreadableIdentity { member, detail }
+        })
+        .collect())
 }
 
 /// The boot answer of a root mob whose stored state could not be restored.
@@ -15878,23 +16051,33 @@ impl MobRuntime {
 
     /// Observe whether an exact previous append attempt can still be applying.
     /// This projects existing runtime authority; it does not advance an input.
+    ///
+    /// Each attempt asked about is read from the durable runtime store: its
+    /// input's row and, for a terminal input, the rows of its completion.
+    /// The answer says which of the settled attempts stand on a finalized
+    /// input ([`SettledNoticeAttempts::finalized`]), so a caller that asks
+    /// again leaves those out.
     pub(crate) async fn settled_notice_attempts(
         &self,
         session_id_str: &str,
-        attempts: &BTreeSet<(String, String)>,
-    ) -> BTreeSet<(String, String)> {
+        attempts: &BTreeSet<(uuid::Uuid, uuid::Uuid)>,
+    ) -> SettledNoticeAttempts {
         use meerkat_runtime::input_state::InputLifecycleState;
         use meerkat_runtime::service_ext::SessionServiceRuntimeExt;
-        let mut settled = BTreeSet::new();
+        #[cfg(test)]
+        if let Some(scripted) = notice_attempt_reads::answer(session_id_str, attempts) {
+            return scripted;
+        }
+        let mut found = SettledNoticeAttempts::default();
         let Ok(session_id) = meerkat_core::types::SessionId::parse(session_id_str) else {
-            return settled;
+            return found;
         };
         // The hot driver may already reflect a transition whose persistence
         // failed. Only the composition's actual durable store grants negative
         // evidence here. Custom/ephemeral runtimes without it keep provisional
         // notices until an exact discard event or positive history arrives.
         let Some(store) = self.process.durable_runtime_store.as_ref() else {
-            return settled;
+            return found;
         };
         let runtime_id = meerkat_runtime::LogicalRuntimeId::for_session(&session_id);
         let adapter = self
@@ -15902,11 +16085,8 @@ impl MobRuntime {
             .session_service
             .as_ref()
             .and_then(|service| observed_runtime_adapter(service.as_ref()));
-        for (run_id, input_id) in attempts {
-            let Ok(input_uuid) = uuid::Uuid::parse_str(input_id) else {
-                continue;
-            };
-            let input = meerkat_core::lifecycle::InputId(input_uuid);
+        for &(run_id, input_id) in attempts {
+            let input = meerkat_core::lifecycle::InputId(input_id);
             let Ok(Some(state)) = store.load_input_state(&runtime_id, &input).await else {
                 continue;
             };
@@ -15917,7 +16097,7 @@ impl MobRuntime {
                 .seed
                 .last_run_id
                 .as_ref()
-                .is_some_and(|run| run.to_string() == *run_id);
+                .is_some_and(|run| run.0 == run_id);
             let newer_attempt = state.seed.last_run_id.is_some() && !same_attempt;
             let queued = state.seed.phase == InputLifecycleState::Queued;
             let terminal = matches!(
@@ -15936,10 +16116,16 @@ impl MobRuntime {
                 false
             };
             if newer_attempt || queued || finalized {
-                settled.insert((run_id.clone(), input_id.clone()));
+                found.settled.insert((run_id, input_id));
+            }
+            // The read found a terminal phase and a finalized completion,
+            // which nothing in production moves an input out of: this
+            // attempt reads settled from now on.
+            if finalized {
+                found.finalized.insert((run_id, input_id));
             }
         }
-        settled
+        found
     }
 
     /// Whether the composition's durable runtime store holds an input of
@@ -16432,6 +16618,41 @@ pub(crate) async fn live_resolved_tools_for_session(
         session_id: session_id.to_string(),
         tools,
     }))
+}
+
+/// The longest a caller that must not wait for a member's run waits for the
+/// member's live session to answer the read of its tools
+/// ([`live_resolved_tools_for_session`]). The session's task answers a read
+/// between two of its commands: an idle session answers at once, and a
+/// session inside a run answers only when the run has ended. A read still
+/// unanswered after this long is given up.
+pub(crate) const LIVE_TOOLS_READ_BOUND: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The longest [`session_run_is_open`] waits for the runtime machine.
+const RUN_STATE_READ_BOUND: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Whether the runtime machine holds a run open on the live session
+/// `session_id`. The machine answers without the session's task, so the read
+/// returns while a run is in progress. `false` when the machine reports no
+/// open run, and also when nothing could be read (no session service, no
+/// runtime machine behind it, a refused or late answer): what is unknown is
+/// never read as a run, and a caller that must not wait for one bounds its
+/// read of the session ([`LIVE_TOOLS_READ_BOUND`]).
+pub(crate) async fn session_run_is_open(
+    session_service: Option<&Arc<dyn MobSessionService>>,
+    session_id: &meerkat_core::types::SessionId,
+) -> bool {
+    use meerkat_runtime::SessionServiceRuntimeExt as _;
+
+    let Some(Ok(Some(runtime))) =
+        session_service.map(|service| service.acquire_runtime_adapter(None))
+    else {
+        return false;
+    };
+    matches!(
+        tokio::time::timeout(RUN_STATE_READ_BOUND, runtime.runtime_state(session_id)).await,
+        Ok(Ok(meerkat_runtime::RuntimeState::Running))
+    )
 }
 
 /// Per-identity model-routing status, as owned by meerkat's runtime machine.

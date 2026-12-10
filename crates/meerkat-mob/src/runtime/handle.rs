@@ -3097,7 +3097,8 @@ fn spawn_many_failure_observation(error: &MobError) -> mob_dsl::MobSpawnManyFail
         }
         // Bridge reply deadline: transport-class (matches
         // `MobError::failure_class`), folded with the comms transport lane.
-        MobError::BridgeRequestTimedOut { .. } => {
+        // A host whose address took no connection is the same class.
+        MobError::BridgeRequestTimedOut { .. } | MobError::HostUnreachable { .. } => {
             mob_dsl::MobSpawnManyFailureObservationKind::CommsError
         }
         // Fork-source session history unavailable (typed W-G retype): the
@@ -3363,6 +3364,11 @@ fn spawn_many_failure_observation(error: &MobError) -> mob_dsl::MobSpawnManyFail
         MobError::AdmissionClosed { .. } => mob_dsl::MobSpawnManyFailureObservationKind::Internal,
         // The close's answer, not the cause's.
         MobError::DurabilityFailStop { .. } => mob_dsl::MobSpawnManyFailureObservationKind::Internal,
+        // A host command whose outcome stayed uncertain: the internal class
+        // it carried as the text it was.
+        MobError::HostCommandOutcomeUncertain { .. } => {
+            mob_dsl::MobSpawnManyFailureObservationKind::Internal
+        }
         // So does a shutting-down one.
         MobError::ShutdownInProgress { .. } => {
             mob_dsl::MobSpawnManyFailureObservationKind::Internal
@@ -7009,6 +7015,37 @@ impl MobHandle {
         Ok(std::sync::Arc::new(
             super::tools::MobOperatorToolDispatcher::new(self.clone(), true, authority),
         ))
+    }
+
+    /// The production member-session operator and the generated default member
+    /// authority it was composed with. Exposed only for cross-crate factory tests.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn session_bound_member_operator_tools_for_test(
+        &self,
+        tool_discovery: meerkat_core::ToolDiscovery,
+    ) -> Result<
+        (
+            std::sync::Arc<dyn meerkat_core::AgentToolDispatcher>,
+            meerkat_core::service::MobToolAuthorityContext,
+        ),
+        MobError,
+    > {
+        let authority = crate::build::default_member_mob_operator_authority(
+            &self.definition,
+            &self.definition.id,
+            self.live_incarnation(),
+        )?
+        .ok_or_else(|| {
+            MobError::Internal("a member with mob tools has an operator authority".to_string())
+        })?;
+        let dispatcher = super::tools::MobOperatorToolDispatcher::for_member_session(
+            self.clone(),
+            true,
+            authority.clone(),
+        )
+        .with_tool_discovery(tool_discovery);
+        Ok((std::sync::Arc::new(dispatcher), authority))
     }
 
     /// Rebind a clone of this handle onto `authority` (phase 5, ADJ-P5-10).
@@ -15739,6 +15776,8 @@ impl MobHandle {
         tool_name: &str,
         authority_context: &MobToolAuthorityContext,
     ) -> Result<(), MobError> {
+        #[cfg(any(test, feature = "test-support"))]
+        run_operator_action_provenance_test_gate(&self.definition().id).await;
         match self
             .execute_machine_command(MobMachineCommand::RecordOperatorActionProvenance {
                 tool_name: tool_name.to_string(),
@@ -18069,6 +18108,18 @@ impl MobHandle {
     /// epoch, and capability record. A failed ceremony leaves the machine in
     /// the `Requested` bind phase; retrying `bind_host` is idempotent
     /// (DEC-P2-10) and `revoke_host` clears the window.
+    ///
+    /// A bind whose send made no connection to the host's address (nothing
+    /// listens there, the host does not answer within the send's wait, or
+    /// the address is one that is never dialled) is refused with
+    /// [`MobError::HostUnreachable`]: nothing was sent, the window stays
+    /// `Requested` and the mob keeps running. So does a first bind the host
+    /// refuses without changing anything (a wrong token, a host already
+    /// bound for this mob id by another supervisor): the answer is the
+    /// host's rejection, [`MobError::BridgeCommandRejected`]. A bind that the
+    /// host's address took and that got no usable answer has an uncertain
+    /// outcome, [`MobError::HostCommandOutcomeUncertain`]: the mob's actor
+    /// stops until a cold restart, after which the same bind is retried.
     pub async fn bind_host(&self, request: HostBindRequest) -> Result<HostBindReport, MobError> {
         self.send_actor_command(|reply_tx| MobCommand::BindHost {
             request: Box::new(request),
@@ -18114,6 +18165,23 @@ impl MobHandle {
     /// durable terminal receipt after disposing every materialized member;
     /// only then are the controlling machine facts and durable authority row
     /// cleared. Reply loss is retryable through the host's durable receipt.
+    ///
+    /// A revoke whose send made no connection to the host's address (the
+    /// host is down) is refused with [`MobError::HostUnreachable`]: nothing
+    /// was sent, the host stays bound and the mob keeps running. The refused
+    /// revoke stays started, and until it went through the mob treats the
+    /// host as being revoked: a bind of that host is refused; a supervisor
+    /// rotation and a destroy, reset or complete of the mob are refused as
+    /// unfinished; live-channel operations for the members placed on the
+    /// host are refused. The same revoke goes through once the host answers
+    /// at its address, and a restart of the controlling mob takes it up
+    /// again with nobody asking, pausing longer between tries (up to a
+    /// minute) while the host stays unreachable.
+    ///
+    /// A revoke that the host's address took and that got no usable answer
+    /// has an uncertain outcome, [`MobError::HostCommandOutcomeUncertain`]:
+    /// the mob's actor stops until a cold restart.
+    ///
     /// `host_id` is the canonical peer id from [`HostBindReport::host_id`].
     /// Returns the typed [`HostRevokeReport`] naming placements affected on
     /// the controlling side.
@@ -20055,11 +20123,17 @@ impl MobHandle {
     /// and wakes no member, so it answers for every member of a large mob at
     /// the cost of one roster read and one borrow.
     ///
-    /// MobMachine records a member's progress when the member's status is
-    /// read ([`Self::member_status`]), so this is as fresh as the last such
-    /// read; `last_progress_at_ms` says when the member last advanced. `None`
-    /// when the machine holds no observation of the member: it was never
-    /// read, or the mob holds no member under the name. The machine keeps a
+    /// MobMachine records a member's progress when a status read
+    /// ([`Self::member_status`]) observes the member: the member's session
+    /// answers the read's execution snapshot within the time the read waits
+    /// for it. A member in a turn answers only when the turn ends, so a
+    /// read that meets it in a turn longer than that wait answers the run
+    /// state as the runtime holds it, with health unknown, and records
+    /// nothing. This is therefore as fresh as the last status read that
+    /// observed the member; `last_progress_at_ms` says when the member last
+    /// advanced. `None` when the machine holds no observation of the
+    /// member: no status read has observed it, or the mob holds no member
+    /// under the name. The machine keeps a
     /// retired member's last record under its name until a member is next
     /// spawned under it, so the record is answered only for a member the
     /// roster lists: a retired member's name reads `None`. The roster read
@@ -20874,6 +20948,35 @@ impl MobHandle {
         assert!(
             replaced.is_none(),
             "idle observation test gate already armed for this mob"
+        );
+        (entered_rx, release_tx)
+    }
+
+    /// Hold the next operator provenance append of mob `mob_id`
+    /// ([`Self::record_operator_action_provenance`]) before it reaches the
+    /// mob's actor: what an append that waits behind a busy actor looks like
+    /// to its caller. The receiver resolves when an append reaches the gate;
+    /// sending on (or dropping) the returned sender lets it go on. Nothing
+    /// else of the mob is held. Exposed only by test builds.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn arm_operator_action_provenance_test_gate(
+        mob_id: MobId,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        // Keyed by mob: concurrently running tests each hold their own
+        // mob's append.
+        let replaced = OPERATOR_ACTION_PROVENANCE_TEST_GATE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(mob_id, (entered_tx, release_rx));
+        assert!(
+            replaced.is_none(),
+            "operator action provenance test gate already armed for this mob"
         );
         (entered_rx, release_tx)
     }
@@ -27981,6 +28084,25 @@ static IDLE_OBSERVATION_TEST_GATE: std::sync::Mutex<
 #[cfg(any(test, feature = "test-support"))]
 async fn run_idle_observation_test_gate(mob_id: &MobId) {
     let armed = IDLE_OBSERVATION_TEST_GATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(mob_id);
+    if let Some((entered_tx, release_rx)) = armed {
+        let _ = entered_tx.send(());
+        let _ = release_rx.await;
+    }
+}
+
+/// Armed gates of [`MobHandle::arm_operator_action_provenance_test_gate`],
+/// one per mob.
+#[cfg(any(test, feature = "test-support"))]
+static OPERATOR_ACTION_PROVENANCE_TEST_GATE: std::sync::Mutex<
+    std::collections::BTreeMap<MobId, MemberStatusReadTestGate>,
+> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+#[cfg(any(test, feature = "test-support"))]
+async fn run_operator_action_provenance_test_gate(mob_id: &MobId) {
+    let armed = OPERATOR_ACTION_PROVENANCE_TEST_GATE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .remove(mob_id);

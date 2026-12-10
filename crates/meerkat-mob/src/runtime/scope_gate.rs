@@ -229,6 +229,10 @@ impl MobCommand {
             | Self::GetIdentityConvergenceStatus { .. }
             | Self::MemberMachineProjection { .. }
             | Self::QueryPhase { .. }
+            // The preview of a declared roster decides on a copy of the
+            // machine authority and commits nothing: a read of what the
+            // roster's apply would decide.
+            | Self::PreviewDeclaredEntries { .. }
             | Self::ObserveIdle { .. } => Some(ControlScope::List),
             #[cfg(feature = "runtime-adapter")]
             Self::DrainRunsSnapshot { .. } => Some(ControlScope::List),
@@ -542,6 +546,9 @@ impl MobCommand {
             | Self::DeclareIdentityEntries { .. }
             | Self::SealDeclaredRoster { .. }
             | Self::OpenDeclaredApply { .. }
+            // The preview of a host's roster is the host's read, as the
+            // apply is the host's verb.
+            | Self::PreviewDeclaredEntries { .. }
             // Operator instructions are the host's; no agent writes them.
             | Self::SetOperatorInstruction { .. }
             | Self::RevokeOperatorInstruction { .. }
@@ -863,6 +870,9 @@ impl MobCommand {
                 let _ = reply_tx.send(Err(error));
             }
             Self::SealDeclaredRoster { reply_tx, .. } => {
+                let _ = reply_tx.send(Err(error));
+            }
+            Self::PreviewDeclaredEntries { reply_tx, .. } => {
                 let _ = reply_tx.send(Err(error));
             }
             Self::OpenDeclaredApply { reply_tx } => {

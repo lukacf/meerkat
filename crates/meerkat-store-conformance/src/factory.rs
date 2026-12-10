@@ -55,6 +55,37 @@ pub trait ArtifactStoreFactory: Send + Sync {
     async fn open(&self) -> Result<Arc<dyn ArtifactStore>, ConformanceFailure>;
 }
 
+/// Where the host store chapter's row "an acquire dropped part way" drops the
+/// acquire it started ([`HostStoreFactory::further_acquire_drops`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AcquireDrop {
+    /// At the acquire's first wait: the row polls it once. An acquire that
+    /// answers at that poll is not dropped.
+    FirstWait,
+    /// At the wait after this many wakes: the row polls the acquire again
+    /// each time the store wakes it, and drops it where it waits after the
+    /// last of them. `AfterWakes(0)` is the first wait.
+    AfterWakes(u32),
+    /// After this long, the way Core's timeout drops it: the row polls the
+    /// acquire as the store wakes it until the time is up. It takes a Tokio
+    /// timer, so it does not exist on wasm32.
+    #[cfg(not(target_arch = "wasm32"))]
+    After(std::time::Duration),
+}
+
+impl std::fmt::Display for AcquireDrop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::FirstWait => f.write_str("at its first wait"),
+            Self::AfterWakes(1) => f.write_str("after 1 wake"),
+            Self::AfterWakes(wakes) => write!(f, "after {wakes} wakes"),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::After(time) => write!(f, "after {time:?}"),
+        }
+    }
+}
+
 /// Produces handles to one host store realm, for the host store chapter.
 ///
 /// Each [`HostStoreFactory::open`] call stands for a new process: a new
@@ -65,7 +96,8 @@ pub trait ArtifactStoreFactory: Send + Sync {
 /// reference store it is another handle on one shared instance. A process
 /// that stopped also acquires the fence again on its own handle, as Core's
 /// writer does after a failed renew, and must then load and list what other
-/// handles committed meanwhile.
+/// handles committed meanwhile. One row drops such an acquire part way, as
+/// Core drops one at its timeout, and acquires again on the same handle.
 ///
 /// The realm starts empty: no scopes and no fence token acquired.
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
@@ -86,6 +118,36 @@ pub trait HostStoreFactory: Send + Sync {
     /// its own tests.
     async fn fold_now(&self) -> Result<(), ConformanceFailure> {
         Ok(())
+    }
+
+    /// Further points at which the chapter's row "an acquire dropped part
+    /// way" drops an acquire, after the one every store gets: the acquire's
+    /// first wait ([`AcquireDrop::FirstWait`]). The row runs once more for
+    /// each point, in order, and each run lets every lease lapse once more
+    /// (twice for a store whose refused renew leaves a lease that other
+    /// processes count, and once more where a grant of an earlier dropped
+    /// acquire holds the fence before the drop point).
+    ///
+    /// The default names none, and the row then costs a store what it did:
+    /// one pass, at the acquire's first wait. But an acquire that first
+    /// waits before it has read or written anything is dropped there with
+    /// nothing kept, and the row sees no part of what its handle keeps of an
+    /// acquire that got further. A store whose acquire takes several store
+    /// calls names the points where that acquire stands between them: after
+    /// a number of wakes, or after a time on its own backend.
+    fn further_acquire_drops(&self) -> Vec<AcquireDrop> {
+        Vec::new()
+    }
+
+    /// One line for each answer the row "an acquire dropped part way" took
+    /// from the store, as it takes it: where the acquire was dropped, what
+    /// the holder's own token was answered, who held the fence next. A pass
+    /// says nothing else about the path the row took. The default prints
+    /// the line to standard error, where a test run shows it with
+    /// `--nocapture`. On wasm32 standard error leads nowhere a test shows:
+    /// a factory there keeps the lines itself.
+    fn row_note(&self, row: &'static str, line: &str) {
+        eprintln!("{row}: {line}");
     }
 }
 

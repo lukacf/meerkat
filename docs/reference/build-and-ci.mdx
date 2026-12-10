@@ -387,8 +387,9 @@ need the unbounded verification set.
 ## CI Shape
 
 Every pull request and every push to `main` also runs
-`.github/workflows/builder-check.yml`. On a pull request it checks formatting
-and nothing else, in about a minute and a half. On a push to `main` it also
+`.github/workflows/builder-check.yml`. On a pull request it lints the workflow
+files (the [workflow lint](#workflow-lint), about ten seconds) and checks
+formatting, and nothing else, in under two minutes. On a push to `main` it also
 compiles the library and binary targets of each product (Core, Meta, Connect)
 with `cargo check`, one job per product, so a change that breaks the build
 shows as a failed run on `main` after its merge. That compile takes 30 to 50
@@ -484,7 +485,7 @@ not hold a merge. A release still needs the workflow's push run:
 `require_ci_green` accepts.
 For a pull request that changes neither file the change classification plans
 no lane (the planner's `--candidate-only`): only the jobs that run on every
-event run (the classification, the stagger wait, Format + governance, the two
+event run (the classification, the stagger wait, Format + governance, the three
 planner self-tests, the ratchets job, whose checks are all conditional, and
 the gate), and local validation carries the change. A candidate's pull request gets the
 pull-request plan. A manual dispatch is not filtered. A candidate's
@@ -508,6 +509,21 @@ rust-cache holds only the
 registry, because per-lane target caches exceeded the repository's 10 GB
 cache limit in one pull request:
 
+The separate `macos-confinement-check.yml` workflow runs actual Seatbelt
+acceptance on `macos-15`, on pull requests affecting its sandbox, MCP, Core
+or build inputs, nightly at 04:23 UTC, and on manual dispatch. Its two jobs
+run `make test-macos-confinement` with `MACOS_CONFINEMENT_SUITE=sandbox` or
+`node` (the local default runs both). The sandbox job runs the native process,
+compiled-policy and bootstrap suites, then three explicit DNS and TLS cases:
+permitted name lookup and denied networking, system certificate verification,
+and refusal of a local untrusted certificate after a successful explicit-CA
+control. The Node job initializes a real confined MCP server, enumerates and
+calls its tool, and checks that permitted file operations work while outside
+reads and writes fail. Both jobs lint their macOS test code and retain logs.
+Missing tools, failed host prerequisites, empty selections and failed launches
+fail the job; these ignored tests are not covered by a Linux test pass. This
+workflow reports separately from `ci.yml` and the release attestation.
+
 What runs where (`pull_request` is budgeted; `push: main` is not; a push to a
 `release/**` integration branch runs the same push-only lanes as `main`, so
 reverse-dependency suites run on every release merge, but only `main` writes
@@ -516,8 +532,8 @@ the exact-tree attestation; nightly and the release tag carry the rest):
 | Lane | `pull_request` | `push: main` | nightly | release tag |
 | --- | --- | --- | --- | --- |
 | `changes`: classify the diff with `scripts/ci-cargo-lanes.mjs --event <event>`; a `Cargo.lock`-only global change is scoped to the members that resolve a changed lock entry; a push to `main` diffs against the last main commit whose run completed green with an attestation (`scripts/ci-push-base.mjs`, run by the payload base's own copy of `scripts/ci-push-plan-base.mjs` from HEAD's first parent only when that parent is the payload base, its answer accepted only as an ancestor of HEAD), or plans the whole workspace without one or for a push of several commits | yes | yes | - | - |
-| `fmt-governance`: fmt, docs, semver self-test, version parity, lock consistency, generated BUILD freshness (`node scripts/generate-bazel-rust-builds.mjs --check`), release config, ripgrep tombstone scans (legacy surface, session-control routes, deprecated backend) | yes | yes | - | - |
-| `ci-lanes-selftest` and `path-classifier-selftest`: the lane and path classifier self-tests (`make ci-lanes-selftest`, `make path-classifier-selftest`), each in a job of its own beside `fmt-governance` | yes | yes | - | - |
+| `fmt-governance`: fmt, docs, semver self-test, version parity, lock consistency, generated BUILD freshness (`node scripts/generate-bazel-rust-builds.mjs --check`), release config, ripgrep tombstone scans (legacy surface, session-control routes, deprecated backend), the [workflow lint](#workflow-lint) (`make workflow-lint`) | yes | yes | - | - |
+| `ci-lanes-selftest`, `path-classifier-selftest` and `tlc-lane-selftest`: the lane and path classifier self-tests and the TLC lane's rows over a stand-in tlc (`make ci-lanes-selftest`, `make path-classifier-selftest`, `make tlc-lane-selftest`), each in a job of its own beside `fmt-governance`; each target runs its independent parts at once (see [The planner self-tests](#the-planner-self-tests)) | yes | yes | - | - |
 | `ratchets`: schema/SDK/RPC/REST freshness when contract paths changed; machine and protocol drift when machine authority changed; machine poster coverage and freshness when machine authority or a poster input (`scripts/machine-posters-changed`) changed; the runtime authority bypass audit (`runtime-authority-bypass`, which reads every production Rust source of the workspace) when Rust, machine authority or a dogma document changed, and on the same changes the wrapper forwarding gate (`wrapper-forwarding-gate`: every production wrapper of a trait declared in `ci/trait-wrapper-forwarding.toml` forwards each method of the trait or lists it there with a reason) | yes | yes | - | - |
 | `governance-gates`: the typed governance gates (`rmat-audit`, whose three audits run concurrently, and `seam-inventory`), and beside it `governance-docs-gate` (`machine-authority-docs-gate`), when machine authority or a dogma document changed | yes | yes | - | - |
 | `tlc-audits`: the fifty-three hand-written TLC audit shards (`audits-a` through `audits-o`, `audits-q` through `audits-z`, `audits-aa` through `audits-aq`, `audits-as` through `audits-av`, `audits-ax` through `audits-az`, and `audits-ba` through `audits-bd`) on a machine-authority change | yes | yes | bounded TLC sweep (`make machine-verify`) | Bazel graph |
@@ -578,6 +594,17 @@ It lints the library test target of each crate in its
 lane's `CARGO_INCREMENTAL` says: without its dependency graph rustc numbers
 every task of that compilation afresh, and Clippy over that target passes a
 32-bit limit about an hour in (`assertion failed: value <= 0xFFFF_FF00`).
+A build of one unit part of that target has met the same limit, at the end
+of the build, so the wrapper adds the argument to a plain build or check of
+the target too, and every job of `ci.yml` that runs the planner's rows over
+its packages (the unit and main-unit jobs, the integration job, the archived
+main-unit build and the closure check) takes the wrapper in place of sccache
+itself. Every other crate of those jobs reaches sccache unchanged.
+So the wrapper stays when such a job is left without sccache (the release
+could not be downloaded, or its server did not start): the setup action
+empties `RUSTC_WRAPPER` only for a job whose wrapper is sccache itself, and
+gives a job with a wrapper of its own a pass-through at `SCCACHE_PATH` that
+runs each compiler command.
 
 Reader rows. Some tests read files that belong to no crate: the rkat
 doc-example test walks `docs/`, the machine-authority docs alignment test
@@ -621,7 +648,9 @@ part rows compiles and a part row that would select no test of its own.
 `scripts/affected-tests.mjs` prints the same part rows for a local run. The
 `integration` job
 gives a row whose packages name meerkat-meta the unit jobs' steps for it: 12 GiB of
-swap before the build, one build job, and the memory readings after it. A
+swap before the build, the unit jobs' build-job count (one on a runner with
+less than 48 GiB of memory, eight from there on), and the memory readings
+after it. A
 reader whose features need live-provider credentials
 (`integration-real-tests`, `openai-live-e2e`) runs in no CI lane: the plan
 names it (`reader_not_run`) and the `CI gate` prints it. Documentation inside a
@@ -774,7 +803,11 @@ audiences rows take the two binaries by those names only and are skipped
 where one is not named; with the switch they fail instead, so such a lane
 cannot pass without running them. The names are the rows' own: a lane never
 sets `MEERKAT_BIN_PATH` for a whole suite, because the client under test
-reads it in every row that gives it no binary. Each lane's job and steps run
+reads it in every row that gives it no binary. The suites' skill resources
+rows drive the same `rkat-rpc` with a scripted model and need no fixture: the
+same step names the binary to them (`MEERKAT_SKILL_RESOURCES_RPC`) and sets
+their switch (`MEERKAT_REQUIRE_SKILL_RESOURCES_ROWS=1`), and the self-test
+holds the lanes to both. Each lane's job and steps run
 on the conditions the self-test writes down, and the job does not continue on
 an error. The release workflow's validation job runs the suites without those
 rows, and the self-test names it with the reason. A new job that runs a suite
@@ -805,6 +838,162 @@ such attestation.
 `.github/workflows/cargo.yml` remains a separate reusable/manual workflow with
 its own `Cargo lane gate`; it is a diagnostic fallback, not the per-push job
 graph.
+
+### Workflow lint
+
+No pull request runs `nightly.yml`, `release.yml` or another scheduled or
+dispatch-only workflow, and GitHub refuses a whole workflow file for one
+expression that names a context its key does not have (the `runner` context
+in a job-level `env`, for one): the first sign would be a run that does not
+start. `make workflow-lint` runs
+[actionlint](https://github.com/rhysd/actionlint) over every file under
+`.github/workflows`, and through them over the metadata and inputs of the
+local actions they use. It is a step of two jobs: the `format` job of
+`builder-check.yml`, whose `Builder check` a pull request needs to merge, so
+a workflow file that fails the lint cannot merge; and `fmt-governance` of
+`ci.yml`. It fails on such an expression, an unknown key, a
+`needs` on a job that does not exist, an input a local action or a reusable
+workflow does not declare, and a configuration variable
+`.github/actionlint.yaml` does not list: a pull request that adds a `vars.`
+name to a workflow adds it to that list, and a misspelled name, which on
+GitHub evaluates to an empty string without an error, fails here. Before it
+lints the tree, the same command has to fail on each fixture defect under
+`scripts/tests/fixtures/workflow-lint`.
+
+The linter passes over what it cannot find, without a word: it skips a step
+whose local action is not there, the step's `with:` included, and it never
+reads an action no workflow uses. Its debug output does say what it looked
+up for each step, so the target gives it each file alone, with that output
+on, and reads what it says:
+
+- A local action the linter looked up and did not find fails, at the step
+  that uses it, once for each place and path. That holds for every spelling
+  of a step the linter looks an action up for: the linter read the file as
+  YAML, and the target reads the linter, not the file's lines. It looks none
+  up for a `uses` that holds an expression (below).
+- A step of `release.yml` that takes a local action through the job's
+  tooling checkout (`uses: ./.release-tooling/...`) names a directory the
+  tree does not hold. The target gives the linter each file with that prefix
+  removed, so that the step is read against this tree's action. Only a
+  `uses: ./.release-tooling/<path>` on one line is rewritten: a step that
+  takes the checkout in another spelling (flow style, say) fails, since the
+  linter would skip it. A job that calls a workflow file through that prefix
+  is not rewritten: GitHub reads such a call from the repository's own tree,
+  where no such path is, and the linter fails it as a file it cannot read.
+- A local action whose metadata the linter read for no workflow fails:
+  nothing would have read it. A line of a script that names the action is no
+  use of it.
+- `.github/actionlint.yaml` may hold no `paths` entry and no `ignore` list.
+  The lint ignores no finding; each is settled in the workflow file it
+  names.
+
+The linter resolves a local action against the directory it takes for the
+project, the nearest one above the file with a `.git` beside
+`.github/workflows`. When that is not the tree the target runs in, or there
+is none, the target refuses: what the linter read would not be this tree's.
+
+The linter looks nothing up for a `uses` that holds an expression: it gives
+up on such a step, its inputs included, and its debug output says nothing of
+it. GitHub evaluates no expression there. This one thing about what a step
+uses the target reads from the file's lines: it fails `${{` in the value of
+a `uses` key, a step's or a job's, behind a plain or a quoted key. It reads
+the key in two places: at the start of a line's text (after the dashes of a
+sequence and an anchor or a tag), where the value is the rest of that line
+and every line after it that is indented more than the key; and inside a
+flow collection, where the value is the quoted scalar after the key on that
+line. An expression in a `uses` that is written otherwise passes unread: a
+key or a value written with a YAML escape, a complex key, a value that is an
+alias of a scalar anchored elsewhere, a quoted value that runs on to a line
+indented no more than its key, a value in a flow collection on another line
+than its key.
+
+The target also fails a workflow whose `on:` names the `pull_request_target`
+event. In a public repository GitHub
+[blocks that event by default](https://docs.github.com/actions/reference/security/securely-using-pull_request_target#default-policy-for-pull_request_target)
+unless an Actions policy allows it, and this repository has none: such a
+workflow ends every run as a startup failure with no job and no stated
+reason. `pull_request` is the event to use. A pull request from a branch of
+this repository can be given a write token there; one from a fork gets a
+read-only token whatever the workflow asks for. No workflow of the tree is
+started by that event. Should one have to be (with an Actions policy that
+allows the event for that file), the lint script can name it as its one
+exception: it then prints that file as a note, and fails once the file no
+longer names the event.
+
+Two more of the target's checks read lines, not YAML, and each as a closed
+list of forms: the events of `on:` and the configuration. Each reads one
+spelling of what it checks and fails the others a file is written with, so
+that a habit of writing does not pass unread: an event of `on:` is a plain
+name, in the file's first YAML document; a line of `.github/actionlint.yaml`
+is a plain key or a plain list item. What such a reader cannot know: a line
+inside a quoted scalar that only looks like the top-level `on:` is taken for
+it, and a line of a script, another mapping's key `uses` or a comment
+indented under a `uses` that is written like that key and its value is
+reported as one.
+
+When the lint fails on a pull request, the step "Workflow files pass the
+linter" of the `Format` job fails, and with it `Builder check`. The step's
+log names each finding as `path:line:column: message [rule]`, the linter's
+own with the source line and a mark under the place, and ends with
+"workflow-lint: the findings above fail the check". GitHub shows no
+annotation on the changed file; the place is in the log. The same command
+runs locally: `make workflow-lint`.
+
+`scripts/install-actionlint.sh` installs the one release the check runs,
+verified against a pinned sha256, on Linux and macOS; without that binary the
+target fails and says so. The lint script needs Bash 4 or newer (it reads the
+files with `mapfile`) and refuses an older one the same way: on macOS, where
+`/bin/bash` is 3.2, a newer bash has to come first in `PATH`.
+
+What the lint does not read: the steps inside a composite action (the linter
+checks an action's metadata and the inputs passed to it); `run:` scripts
+(its shellcheck and pyflakes integrations are off); the inputs of an action
+from another repository, which the linter knows by release tag while every
+such action here is pinned by commit; and whether a `secrets.` name exists.
+
+### The planner self-tests
+
+Three jobs run on every event beside `fmt-governance`, wait for no plan and
+are required by the `CI gate`: `ci-lanes-selftest` (`make ci-lanes-selftest`),
+`path-classifier-selftest` (`make path-classifier-selftest`) and
+`tlc-lane-selftest` (`make tlc-lane-selftest`). Each counts against a pull
+request's lane execution budget like any lane, so each has to stay well
+inside it. On their first hosted runs as three jobs they took about four to
+seven minutes each, by the runner: the TLC lane job 277 s on a runner from
+AWS and 421 s on one from Azure. Run as one script after another on one
+CPU, the first two had grown to 15 to 23 minutes each, and the gate failed
+pull requests whose every job had passed. What keeps them short:
+
+- Each Make target runs its independent groups of scripts at once, one
+  sub-make job per group. A group that fails fails the target.
+- `scripts/ci-cargo-lanes-selftest.mjs` shares its top-level blocks out over
+  worker processes (`scripts/ci-selftest-sections.mjs`). Each block is a
+  section that exactly one worker runs, and the run passes only when every
+  worker passed, every worker counted the same sections and every section
+  was claimed. A block without the mark runs in every worker.
+  `CI_SELFTEST_JOBS=1` runs the blocks in one process, in order.
+- The planner counts a package's Rust lines in bytes and keeps the count in
+  the selectors' cache directory (`~/.cache/meerkat/rust-line-counts`, one
+  file per checkout), under the directory's listing: every `.rs` file's
+  path, size and modification and change times. A plan reads the
+  workspace's sources only where a listing changed; a fresh runner has no
+  such file, so its first plan counts every package and the plans after it
+  in the same job do not. The count feeds the cost estimate only: how
+  packages are packed into Clippy, unit and feature-check shards, how many
+  unit rows a pull request gets (rows are added until none models over the
+  packing cap), the planner's refusal of a pull-request unit row that models
+  over its cap, and the minutes a plan reports. No lane, package or test is
+  selected by it.
+- The reader guard keeps one shared token for each punctuation mark and
+  identifier of the sources and the tokens' lines beside the list, which
+  halves a scan's time and memory. Its contract test still runs the guard
+  once for every control, two runs at a time.
+- `scripts/tests/xtask_scripts_dogma_gates.sh` runs the TLC lane over a
+  stand-in tlc five times over. Its independent runs start at once, and its
+  lane rows are two groups (`--lane-rows witness|parts`): the path
+  classifier job runs the first, the TLC lane job the second, and `make ci`
+  both. Every row outside the two groups runs in both jobs, and one of those
+  rows fails when a group has no Make target or no CI job.
 
 ### Known limits
 
@@ -876,9 +1065,12 @@ group automatically cancels the older in-progress attempt, even when nobody
 issues an explicit cancel command.
 
 Pushes to `main` share one group (`main-main-superseded`) with
-`cancel-in-progress: true`: a newer main commit supersedes the still-running
-first attempt of an older one, so only the newest main commit is fully tested
-while merges stream in, and its run covers every superseded change. The
+`cancel-in-progress: true`: a newer push that starts a run supersedes the
+still-running first attempt of an older one. Only a candidate's push starts a
+run, so the superseding push is a newer candidate: only the newest candidate
+is fully tested, and its run covers every superseded change, because a main
+push plans every change since the last main commit whose run completed green
+with an attestation. The
 account runs at most 40 hosted jobs at once and a main run starts 35-50 of
 them; in the 2026-10-01 02:27-03:50 UTC merge burst, 46% of the main-run
 job-minutes (806 of 1760) ran after a newer main commit had been pushed, while
@@ -1019,16 +1211,36 @@ checkout: the published `meerkat-meta` 0.9.18 archive omits the `tests/`
 directory and the test-only source files named in its package manifest.
 
 In the release workflows of Meta and Connect the release-mode build runs
-through `scripts/run-memory-limited`: it tops swap up to 16 GiB, runs the
-build in a control group that may hold the runner's memory less 2 GiB, so
-that a build that outgrows a hosted runner pages or fails with its log and
+through `scripts/run-memory-limited`. So do the Windows cross-build of the
+release binaries and three nightly lanes, each of which can need more memory
+than a hosted runner has: the workspace unit lane, clippy across all targets
+and the release packaging dry-run. The script tops swap up to 16 GiB, runs
+the build in a control group that may hold the runner's memory less 2 GiB,
+so that a build that outgrows a hosted runner pages or fails with its log and
 does not take the runner with it, and prints a memory reading into the
 step's log every 60 seconds and once more when the build has ended
 (`scripts/sample-build-memory`). Where the swap cannot be topped up it sets
-no limit either and says so in a warning: the limit takes 2 GiB of the
-runner's memory from the build, and only the swap makes up for it.
+no limit either and says so in a warning and in the step summary, with the
+reason: the limit takes 2 GiB of the runner's memory from the build, and
+only the swap makes up for it.
 `scripts/test_run_memory_limited.py` holds the script's contract and runs
 with the release doctor's contract test on every pull request.
+
+Meta's gateway build legs run without that limit (the Linux legs build in a
+container, where it cannot be set), so they only read: a step before the
+build starts a sampler, and the step after it stops the sampler and prints
+one reading for each minute, the reading for the moment the build ended and
+a summary of the extremes, also when the build failed. The Linux legs use
+`scripts/sample-build-memory` and the macOS legs
+`scripts/sample-build-memory-macos`, which reads `vm_stat`, `sysctl`, `ps`
+and `df` and whose contract is `scripts/test_sample_build_memory_macos.py`.
+Neither step can fail a leg or hold it beyond its own limit of a few
+minutes, and the stop is one the sampler cannot refuse. A reading names a
+process by its name (the kernel's name for it on Linux, at most 15
+characters; the file name of its program on macOS), a compiler by its crate
+and, on Linux, a process that a compiler started by that crate as well
+(`cc for meerkat_meta`), never by a command line. The Windows leg is not
+read.
 
 `rkat`'s docs-examples test parses
 `crates/meerkat-cli/tests/fixtures/doc_examples.txt`, which the package

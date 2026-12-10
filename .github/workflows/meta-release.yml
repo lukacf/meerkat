@@ -176,8 +176,8 @@ jobs:
       # evidence or moves a package. A parent without the reader, or a
       # failure to list the changes, leaves only a green run counting. A run
       # that concluded cancelled is judged as a failed one when it has that
-      # attestation: a run in which a row reached its time cap has it, a run
-      # cancelled before its gate has not.
+      # attestation: a run in which a row reached its time cap has it, an
+      # attempt cancelled before its gate has not.
       - name: Checkout the release commit and its parent
         if: ${{ needs.resolve_release.outputs.ci_bypass != 'true' }}
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -706,10 +706,19 @@ jobs:
                     // limit is cancelled (no matrix of ci.yml cancels its
                     // other rows, each sets fail-fast: false), and so is a
                     // row of a cancelled attempt whose gate ran in a later
-                    // one.
+                    // one. A matrix job listed without its rows is no row:
+                    // GitHub lists it under its name with the matrix
+                    // expression still in it (a dollar sign and two braces,
+                    // put together here so that this workflow does not hold
+                    // such an expression itself). It ran nothing and reached
+                    // no limit, and the record names the rows it stood for
+                    // one by one as rows that did not run.
+                    const unexpanded = "$" + "{{";
                     const jobs = attestation.product_evidence && attestation.product_evidence.jobs;
                     cancelled = Array.isArray(jobs)
-                      ? jobs.filter((job) => job.conclusion === "cancelled").map((job) => job.name)
+                      ? jobs
+                          .filter((job) => job.conclusion === "cancelled" && !String(job.name).includes(unexpanded))
+                          .map((job) => job.name)
                       : [];
                   }
                 }
@@ -740,9 +749,9 @@ jobs:
                 // is. A row that reaches its time cap is cancelled, and
                 // GitHub then concludes the run cancelled although the run
                 // itself was not: its gate ran and attested every job, the
-                // capped row as cancelled. A run cancelled before its gate
-                // (superseded, or cancelled by hand) left no attestation, so
-                // nothing accepts it.
+                // capped row as cancelled. An attempt cancelled before its
+                // gate (superseded, or cancelled by hand) left no
+                // attestation, so nothing accepts it.
                 for (const run of runs.filter(
                   (candidate) => candidate.status === "completed" && ["failure", "cancelled"].includes(candidate.conclusion)
                 )) {
@@ -882,8 +891,9 @@ jobs:
   # unpacked into a scratch workspace whose [patch.crates-io] covers only
   # Meta's own crates, resolve every Core crate from crates.io at the declared
   # version and build. In a lockstep release Core publishes first: this job
-  # waits (bounded) until every Core crate is in the sparse index at the
-  # declared version, so no separate orchestration orders the two releases.
+  # waits (bounded) until the Core crates Meta depends on are in the sparse
+  # index at the declared version, so no separate orchestration orders the
+  # two releases and a promotion can be dispatched while Core still publishes.
   # A candidate may build at the release merge, before Core's crates exist:
   # its core tier reads the index once, with no wait, and builds and binds a
   # floor record (release-candidate.py floor-bind) only when every Core crate
@@ -1009,12 +1019,23 @@ jobs:
           --meta-crate-sha256 "meerkat-meta=${META_SHA256}"
 
       # Core publishes its crates by dependency level, meerkat-core early;
-      # the floor check resolves every Core crate Meta needs, so one that
-      # started while Core was mid-publication would fail at resolution. It
-      # waits until every crate scripts/release-rust-crates.sh lists is in
-      # the sparse index at the declared version. (A candidate never waits,
-      # and a reused record needs no build.)
-      - name: Wait until every Core crate is on crates.io at the declared version
+      # the floor check resolves every Core crate Meta's own crates depend
+      # on, so one that started while Core was mid-publication would fail at
+      # resolution. It waits until each of those crates is in the sparse
+      # index at the declared version, and not for the rest of
+      # scripts/release-rust-crates.sh: the crates Meta does not depend on
+      # include the last ones Core publishes (its servers and its CLI), and
+      # at 0.9.22 the last crate Meta needs was in the index six minutes
+      # before the last of the list. The crates are the ones cargo's
+      # dependency tree of this checkout names for Meta's crates
+      # (published_crates_standalone.py floor-needs, the workflow's own
+      # copy), in the order of that list. A tree that cannot be read, or that
+      # names no crate of the list, waits for the whole list, as every
+      # release before this step read the tree did. A tree that left out a
+      # crate Meta needs could publish nothing: the resolution after the wait
+      # fails on a crate crates.io lacks. (A candidate never waits, and a
+      # reused record needs no build.)
+      - name: Wait until the Core crates Meta depends on are on crates.io at the declared version
         if: >-
           needs.resolve_release.outputs.mode != 'candidate' &&
           steps.reuse.outputs.reuse != 'true'
@@ -1023,10 +1044,24 @@ jobs:
           CORE_VERSION: ${{ steps.declared.outputs.core_version }}
         run: |
           set -euo pipefail
-          mapfile -t crates < <(scripts/release-rust-crates.sh)
-          if [[ ${#crates[@]} -eq 0 ]]; then
+          mapfile -t listed < <(scripts/release-rust-crates.sh)
+          if [[ ${#listed[@]} -eq 0 ]]; then
             echo "::error::scripts/release-rust-crates.sh lists no crate" >&2
             exit 1
+          fi
+          crates=()
+          if needed="$(python3 .release-tools/scripts/published_crates_standalone.py floor-needs --product meta --root "${PWD}")"; then
+            for crate in "${listed[@]}"; do
+              if grep -qxF -- "${crate}" <<<"${needed}"; then
+                crates+=("${crate}")
+              fi
+            done
+          fi
+          if [[ ${#crates[@]} -eq 0 ]]; then
+            echo "::warning title=Floor wait::the Core crates Meta depends on could not be read from the dependency tree of this checkout; waiting for every crate scripts/release-rust-crates.sh lists"
+            crates=("${listed[@]}")
+          else
+            echo "Meta's crates depend on ${#crates[@]} of the ${#listed[@]} crates Core publishes: ${crates[*]}"
           fi
           # The sparse index path of a crate name (lowercase).
           index_path() {
@@ -1053,14 +1088,14 @@ jobs:
               break
             fi
             if (( $(date +%s) >= deadline )); then
-              echo "::error::${#missing[@]} of ${#crates[@]} Core crates are not on crates.io at ${CORE_VERSION} after 60 minutes (${missing[*]}); release Core first (lockstep: tag v${CORE_VERSION} before meta-v)" >&2
+              echo "::error::${#missing[@]} of the ${#crates[@]} awaited Core crates are not on crates.io at ${CORE_VERSION} after 60 minutes (${missing[*]}); release Core first (lockstep: tag v${CORE_VERSION} before meta-v)" >&2
               exit 1
             fi
-            echo "waiting for ${#missing[@]} of ${#crates[@]} Core crates at ${CORE_VERSION} in the crates.io index: ${missing[*]}"
+            echo "waiting for ${#missing[@]} of the ${#crates[@]} awaited Core crates at ${CORE_VERSION} in the crates.io index: ${missing[*]}"
             pending=("${missing[@]}")
             sleep 30
           done
-          echo "every Core crate (${#crates[@]}) is on crates.io at ${CORE_VERSION}"
+          echo "every awaited Core crate (${#crates[@]} of ${#listed[@]}) is on crates.io at ${CORE_VERSION}"
 
       # The floor build compiles Core's whole chain from crates.io and then
       # meerkat-meta, on a 16 GB hosted runner. At 0.9.21 the first attempt
@@ -1091,6 +1126,44 @@ jobs:
         run: >-
           bash .release-tools/scripts/run-memory-limited "Meta floor check"
           python3 scripts/published_crates_standalone.py floor --product meta --mode release --out "${RUNNER_TEMP}/meta-floor"
+
+      # The wait above reads its crates from the dependency tree of the
+      # checkout; the build just resolved against crates.io and its report
+      # lists what that resolution took. At a released commit the two are one
+      # list (at 0.9.22, 38 of Core's 47 crates). This step says so, or says
+      # which crates only one of them names. A crate only the tree names is
+      # no defect and is only printed: the report lists the resolution of
+      # the default features, which leaves out a Meta crate's own optional
+      # dependency that no default feature enables, while the lock holds it.
+      # A crate the resolution took and the tree does not name is the
+      # defect, since the wait did not read it (a dependency's optional
+      # dependency that only a weak dependency feature refers to is such a
+      # crate). Even that fails nothing: the build has resolved and compiled
+      # by now, so it costs this release nothing, and it is a warning to
+      # correct the wait's list before the next one (a tree that names too
+      # few would wait too briefly then).
+      - name: Compare the wait's crates with the crates the floor check resolved
+        if: >-
+          (needs.resolve_release.outputs.mode == 'candidate' &&
+           steps.published.outputs.core_published == 'true') ||
+          (needs.resolve_release.outputs.mode != 'candidate' &&
+           steps.reuse.outputs.reuse != 'true')
+        shell: bash
+        run: |
+          set -euo pipefail
+          if verdict="$(python3 .release-tools/scripts/published_crates_standalone.py floor-needs --product meta --root "${PWD}" --covers-report "${RUNNER_TEMP}/meta-floor/floor.json" 2>&1)"; then
+            echo "${verdict}"
+          else
+            echo "${verdict}"
+            echo "::warning title=Floor wait::the dependency tree the wait step reads was not shown to name the crates this floor check resolved; see this step's log and correct the list before the next release"
+            {
+              echo "### The floor wait's crates were not shown to be the resolution's"
+              echo
+              echo '```'
+              echo "${verdict}"
+              echo '```'
+            } >> "${GITHUB_STEP_SUMMARY}"
+          fi
 
       # The candidate's record of what that build proved; collection adds the
       # Meta crate checksums verify_crate_packages records and binds it.
@@ -1161,6 +1234,37 @@ jobs:
           tar --extract --gzip --file "/tmp/${cmake_tarball}" --directory /opt/cmake --strip-components=1
           echo "/opt/cmake/bin" >> "${GITHUB_PATH}"
 
+      # What the build holds in memory, read beside the build step and
+      # printed by the step after it. These legs are the long ones of a
+      # candidate (at 0.9.22: 75 to 111 minutes for the Meta crate and its
+      # three binaries, and the two macOS legs 147 and 178 minutes in all,
+      # on a runner of 3 CPUs and 7 GB), and until now they printed nothing
+      # about memory: the Linux legs build in a container, where
+      # scripts/run-memory-limited can set no limit, and the macOS legs have
+      # no /proc for scripts/sample-build-memory to read. The readings are
+      # for the next sizing of these legs. The build step is as it was, and
+      # neither step around it can fail the leg or hold it: both continue on
+      # error and end at their own limit. The Windows leg is not read.
+      - name: Start the build memory readings
+        if: runner.os != 'Windows'
+        continue-on-error: true
+        timeout-minutes: 2
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -u
+          sampler=scripts/sample-build-memory
+          if [[ "${RUNNER_OS}" == "macOS" ]]; then
+            sampler=scripts/sample-build-memory-macos
+          fi
+          # Detached from this step: it keeps no stream of the step open and
+          # runs on when the step has ended.
+          nohup bash "${sampler}" run "Gateway build ${TARGET}" "${RUNNER_TEMP}/gateway-memory.samples" 60 \
+            >"${RUNNER_TEMP}/gateway-memory.log" 2>&1 </dev/null &
+          echo "$!" >"${RUNNER_TEMP}/gateway-memory.pid"
+          echo "${sampler} reads the memory every 60 seconds; the step after the build prints the readings"
+
       # The named profile carries Meta's former [profile.release] (opt-level 1;
       # opt-level 0 for meerkat-core, meerkat-runtime, meerkat-mob,
       # meerkat-live and meerkat-machine-schema). Core's own release profile
@@ -1184,6 +1288,40 @@ jobs:
           fi
           "${cargo_cmd[@]}" build -p meerkat-meta --bin meta_gateway --bin rpc_gateway --bin meta_repair \
             --features openai-live --locked --profile release-meta --target "${{ matrix.target }}"
+
+      # Also after a build that failed or was cancelled: that is the build
+      # whose readings are wanted most.
+      - name: Report the build memory readings
+        if: always() && runner.os != 'Windows'
+        continue-on-error: true
+        timeout-minutes: 5
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -u
+          sampler=scripts/sample-build-memory
+          if [[ "${RUNNER_OS}" == "macOS" ]]; then
+            sampler=scripts/sample-build-memory-macos
+          fi
+          samples="${RUNNER_TEMP}/gateway-memory.samples"
+          readings="${RUNNER_TEMP}/gateway-memory.log"
+          # Only the sampler is stopped. Its number was written an hour or
+          # more ago and may be another process's by now, so the process
+          # behind it is ended only when its command line is the one the
+          # start step ran.
+          pid="$(cat "${RUNNER_TEMP}/gateway-memory.pid" 2>/dev/null || true)"
+          running=""
+          if [[ "${pid}" =~ ^[0-9]+$ ]]; then
+            running="$(ps -ww -p "${pid}" -o args= 2>/dev/null || true)"
+          fi
+          if [[ "${running}" == "bash ${sampler} run Gateway build ${TARGET} ${samples} 60"* ]]; then
+            kill -KILL "${pid}" 2>/dev/null || true
+          fi
+          # The reading for the moment the build ended.
+          bash "${sampler}" once "Gateway build ${TARGET}" "${samples}" >>"${readings}" 2>&1 || true
+          cat "${readings}" 2>/dev/null || echo "no memory reading was taken"
+          bash "${sampler}" summary "Gateway build ${TARGET}" "${samples}" >>"${GITHUB_STEP_SUMMARY}" 2>/dev/null || true
 
       - name: Check Linux binary portability
         if: runner.os == 'Linux'

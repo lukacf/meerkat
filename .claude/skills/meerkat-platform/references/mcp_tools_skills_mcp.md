@@ -360,16 +360,39 @@ and schemas total 160 characters or more. In practice a server with two or
 more tools is deferred. The model then gets two control tools instead of the
 deferred schemas:
 
-- `tool_catalog_search {query?, limit?}` (limit 1-50, default 10). Results
-  carry `name`, `description`, `currently_callable` and `visibility_status`
-  (`loaded`, `deferred`, `blocked_by_filter`, `temporarily_unavailable`;
-  `pending_source` while a source is connecting).
+- `tool_catalog_search {query?, limit?}` (limit 1-50, default 10). The query
+  is words separated by spaces: a tool that holds any of them in its name or
+  description is found, the tool that holds the whole query as one phrase
+  first, then the tools that hold more of its words. Results carry `name`,
+  `description`, `currently_callable` and `visibility_status` (`loaded`,
+  `deferred`, `temporarily_unavailable`; `pending_source` while a source is
+  connecting). A tool the session's tool filters do not allow, or that a
+  closed tool grant gate holds back, is not returned and not counted. A
+  search whose tool scope cannot be read returns no result, with
+  `temporarily_unavailable` as its `empty_result_status`, the same for every
+  query. A single turn's tool overlay is not consulted: in a turn whose
+  overlay blocks a deferred tool, a search finds it, the notice offers it and
+  a load is accepted, while no request of that turn carries it and a call of
+  it answers `access_denied`.
 - `tool_catalog_load {names: [...]}`. Accepted names become callable at the
   next boundary. Rejections: `unknown_key`, `not_deferred_eligible`,
-  `not_filterable`, `temporarily_unavailable`.
+  `not_filterable`, `temporarily_unavailable` (also for a name its source
+  brought after this model request was built: load it again in the next
+  step), `held_by_another_source` (the session holds a load of that name
+  from another source: the name cannot be loaded in this session, do not
+  retry it).
 
 A deferred tool called before it is loaded fails `access_denied` ("Tool
 '<name>' is not allowed by policy"). Both control tools are read-only.
+
+A mob member whose profile sets `mob = true` has no deferred catalog unless
+its `[profiles.<name>.tools.discovery]` section sets `mode = "deferred"`.
+Marking an SDK callback tool deferred does not opt the member in. With the
+profile setting, eligible MCP tools and callbacks can wait under the same
+thresholds; permitted mob and comms tools stay inline. Without it, the
+member's tool definitions, requests and absence of catalog controls stay
+unchanged. Meta announcement and remote/upcall tool compositions remain
+unsupported for deferred discovery.
 
 ## MCP Apps
 

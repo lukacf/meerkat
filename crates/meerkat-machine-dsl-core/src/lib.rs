@@ -7,6 +7,7 @@ mod gen_phase;
 mod gen_schema;
 mod gen_state;
 mod parse;
+mod phase_guard_fidelity;
 mod strict_reads;
 #[cfg(test)]
 mod test_machines;

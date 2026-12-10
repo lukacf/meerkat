@@ -2282,3 +2282,138 @@ async fn the_console_answers_no_caller_under_a_removed_or_a_worker_members_name_
     }
     rig.shutdown().await;
 }
+
+/// The access rules of the launch preview's row: an administrator; every
+/// signed-in person may view agents; one person is denied the agents of the
+/// profile `reviewer` and the ones whose label `tier` is `sealed`; and
+/// another is denied the agents of both profiles of the roster.
+const PREVIEW_VIEWS: &str = r#"
+enabled = true
+admins = ["root@example.org"]
+
+[[rules]]
+id = "people"
+actions = ["agent.view"]
+
+[[rules]]
+id = "ann-no-reviewer"
+effect = "deny"
+subjects = ["ann@example.org"]
+actions = ["agent.view"]
+roles = ["reviewer"]
+
+[[rules]]
+id = "ann-nothing-sealed"
+effect = "deny"
+subjects = ["ann@example.org"]
+actions = ["agent.view"]
+match_labels = { tier = "sealed" }
+
+[[rules]]
+id = "bob-no-agent-of-the-roster"
+effect = "deny"
+subjects = ["bob@example.org"]
+actions = ["agent.view"]
+roles = ["worker", "reviewer"]
+"#;
+
+/// The names a launch preview lists to `subject` on the Console, and its
+/// whole answer.
+async fn console_previewed(app: &axum::Router, subject: &str) -> (Vec<String>, Value) {
+    let answer = console_rpc(app, subject, "meta/identity/launch_preview", json!({})).await;
+    let names = console_ok(&answer)["identities"]
+        .as_array()
+        .unwrap_or_else(|| panic!("a preview answers identities: {answer:#}"))
+        .iter()
+        .map(|entry| entry["name"].as_str().expect("a name").to_owned())
+        .collect();
+    (names, answer)
+}
+
+/// The Console answers a launch preview for the agents its caller may view,
+/// by the decision its list of the mob's agents makes, and tells nothing of
+/// any other agent. An administrator reads every agent of the roster and
+/// the revision of the stored definition. A person the rules deny the
+/// reviewers and the sealed agents reads the entry of the one worker that
+/// is not sealed: no entry, no count and no word of the sealed worker or of
+/// the reviewer. A person the rules deny every agent of the roster reads
+/// exactly what a launch with an empty roster answers. Neither person is
+/// told the revision. Each caller is previewed the agents the Console lists
+/// to it.
+///
+/// RED: before the method existed the Console answers it `-32601`. Answer
+/// the preview without the caller's view (hand the handler no view): every
+/// caller reads every agent.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_console_previews_the_next_start_of_the_agents_its_caller_may_view() {
+    let temp = tempfile::tempdir().unwrap();
+    let rig = boot(
+        temp.path(),
+        vec![
+            roster_spec("desk", "worker", &[]),
+            roster_spec("vault", "worker", &[("tier", "sealed")]),
+            roster_spec("judge", "reviewer", &[]),
+        ],
+        Some(PREVIEW_VIEWS),
+    )
+    .await;
+    let app = rig.console();
+
+    let (names, answer) = console_previewed(&app, ROOT).await;
+    assert_eq!(names, ["desk", "judge", "vault"], "{answer:#}");
+    assert_eq!(
+        answer["result"]["revision"],
+        json!(1),
+        "an administrator is told the revision: {answer:#}"
+    );
+    assert_eq!(names, console_listed(&app, ROOT).await);
+
+    let (names, answer) = console_previewed(&app, ANN).await;
+    assert_eq!(
+        names,
+        ["desk"],
+        "the workers that are not sealed: {answer:#}"
+    );
+    assert_eq!(names, console_listed(&app, ANN).await);
+    let text = answer.to_string();
+    for hidden in ["vault", "judge", "reviewer", "sealed", "revision"] {
+        assert!(
+            !text.contains(hidden),
+            "the answer tells nothing of an agent its caller may not view ({hidden}): {answer:#}"
+        );
+    }
+    let desk = &answer["result"]["identities"][0];
+    assert_eq!(
+        desk["change"]["kind"],
+        json!("keep"),
+        "the entry a caller may view is whole: {desk:#}"
+    );
+    assert_eq!(
+        desk["role"],
+        json!({"stored": "worker", "requested": "worker"})
+    );
+
+    let (names, answer) = console_previewed(&app, BOB).await;
+    assert_eq!(names, Vec::<String>::new(), "{answer:#}");
+    assert_eq!(names, console_listed(&app, BOB).await);
+    assert_eq!(
+        answer["result"],
+        json!({"identities": []}),
+        "a caller shown no agent reads what an empty roster answers: {answer:#}"
+    );
+
+    // The preview takes no parameter on the Console either.
+    let refused = console_rpc(
+        &app,
+        ROOT,
+        "meta/identity/launch_preview",
+        json!({"roster": []}),
+    )
+    .await;
+    assert_eq!(
+        console_refused(&refused)["code"],
+        json!(-32602),
+        "{refused:#}"
+    );
+    rig.shutdown().await;
+}

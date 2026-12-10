@@ -970,7 +970,8 @@ fn no_policy_for(change: &IdentityChangeSpec) -> IdentityRefusal {
 /// no identity creation policy (or one whose `enabled` is false).
 fn no_policy(kind: IdentityRefusalKind) -> IdentityRefusal {
     IdentityRefusal::new(kind).with_detail(
-        "This launch gives no identity creation policy, so no agent is created or changed at          run time: nothing was changed. Its agents are still read.",
+        "This launch gives no identity creation policy, so no agent is created or changed at \
+         run time: nothing was changed. Its agents are still read.",
     )
 }
 
@@ -3408,6 +3409,19 @@ impl IdentityFamily for IdentityGate {
                 ),
             );
         }
+        // A requester that is not the host's operator withdraws its own
+        // change, and is told nothing of another requester's: named by an
+        // operation id that is not its own, a change answers what an
+        // operation no decision holds answers. This is asked here, before
+        // the holder looks the decision up, so that nothing of it is read:
+        // the decision itself tells a withdrawer that is not its requester
+        // apart only while it is open, and one that has ended would say how
+        // it ended. Whatever surface the call came through asks no less.
+        if !matches!(requester, ChangeRequester::Host { operator: true, .. })
+            && !request.operation_id.is_of(&requester.recorded())
+        {
+            return Err(IdentityRefusal::new(IdentityRefusalKind::DecisionNotFound));
+        }
         match &self.decisions {
             Some(decisions) => decisions.withdraw(mob, requester, &request),
             None => Err(IdentityRefusal::new(IdentityRefusalKind::DecisionNotFound)),
@@ -4257,14 +4271,16 @@ impl crate::UnifiedRuntime {
                     Err(error) => {
                         tracing::warn!(
                             error = ?error,
-                            "approved changes of agents are not carried out: their driver did                              not start"
+                            "approved changes of agents are not carried out: their driver did \
+                             not start"
                         );
                         None
                     }
                 }
             } else {
                 tracing::warn!(
-                    "approved changes of agents are not carried out: the identity policy was                      attached outside an async runtime"
+                    "approved changes of agents are not carried out: the identity policy was \
+                     attached outside an async runtime"
                 );
                 None
             };
@@ -4483,6 +4499,25 @@ mod tests {
                 member(serde_json::to_value(plan).expect("a plan")),
                 expected,
                 "the plan of a change of it"
+            );
+        }
+    }
+
+    /// The refusal of a change on a launch without an enabled identity
+    /// policy says its sentence with single spaces between the words: a
+    /// caller shows the sentence as it is given.
+    #[test]
+    fn the_refusal_of_a_launch_without_a_policy_says_its_sentence_with_single_spaces() {
+        for kind in [
+            IdentityRefusalKind::ChangeDenied {
+                change: ChangeClass::Create,
+            },
+            IdentityRefusalKind::ToolsChangeDenied,
+        ] {
+            assert_eq!(
+                no_policy(kind).detail(),
+                "This launch gives no identity creation policy, so no agent is created or changed \
+                 at run time: nothing was changed. Its agents are still read."
             );
         }
     }

@@ -1,0 +1,468 @@
+{
+  "version": 1,
+  "schema": "TemporaryCouncilLifecycleMachine",
+  "ci": {
+    "requested_profile": "ci",
+    "admission_profile": "ci",
+    "disposition": "optimized",
+    "model_sha256": "39454fd1bfab3fbbadd4253cc48cb9370647bbc7e602597dd92dcef69133b169",
+    "config_sha256": "48534603531297d64309fc43ea3040a68e10c44beb80c2e702ad574b3c09b907",
+    "incoming_companion_sha256": "90d5d6b86ef2c8c92cbfeb42f09043f7da200eb95439c3c4118e49968a635860",
+    "output_companion_sha256": "3c610e86471e2ff30192360b827a09b9bd07edf7cc0176016c69bc9c5d2a17ba",
+    "admitted_transitions": {
+      "ClaimGrantCleanupDebt": [
+        "StringValues",
+        "BOOLEAN"
+      ],
+      "ClaimGrantConcluded": [
+        "StringValues",
+        "BOOLEAN"
+      ],
+      "ClaimGrantMerging": [
+        "StringValues",
+        "BOOLEAN"
+      ],
+      "ClaimGrantPreparing": [
+        "StringValues",
+        "BOOLEAN"
+      ],
+      "ClaimGrantRunning": [
+        "StringValues",
+        "BOOLEAN"
+      ],
+      "ClaimMalformedCleanupDebt": [
+        "StringValues",
+        "BOOLEAN"
+      ],
+      "ClaimMalformedConcluded": [
+        "StringValues",
+        "BOOLEAN"
+      ],
+      "ClaimMalformedMerging": [
+        "StringValues",
+        "BOOLEAN"
+      ],
+      "ClaimMalformedPreparing": [
+        "StringValues",
+        "BOOLEAN"
+      ],
+      "ClaimMalformedRunning": [
+        "StringValues",
+        "BOOLEAN"
+      ],
+      "ClaimRenewCleanupDebt": [
+        "StringValues",
+        "BOOLEAN"
+      ],
+      "ClaimRenewConcluded": [
+        "StringValues",
+        "BOOLEAN"
+      ],
+      "ClaimRenewMerging": [
+        "StringValues",
+        "BOOLEAN"
+      ],
+      "ClaimRenewPreparing": [
+        "StringValues",
+        "BOOLEAN"
+      ],
+      "ClaimRenewRunning": [
+        "StringValues",
+        "BOOLEAN"
+      ],
+      "SealInterruptedConflictCleanupDebt": [
+        "StringValues",
+        "0..2"
+      ],
+      "SealInterruptedConflictConcluded": [
+        "StringValues",
+        "0..2"
+      ],
+      "SealInterruptedConflictSettled": [
+        "StringValues",
+        "0..2"
+      ],
+      "SealInterruptedReplayCleanupDebt": [
+        "StringValues",
+        "0..2"
+      ],
+      "SealInterruptedReplayConcluded": [
+        "StringValues",
+        "0..2"
+      ],
+      "SealInterruptedReplaySettled": [
+        "StringValues",
+        "0..2"
+      ],
+      "SealResultConflictCleanupDebt": [
+        "StringValues",
+        "0..2"
+      ],
+      "SealResultConflictConcluded": [
+        "StringValues",
+        "0..2"
+      ],
+      "SealResultConflictSettled": [
+        "StringValues",
+        "0..2"
+      ],
+      "SealResultReplayCleanupDebt": [
+        "StringValues",
+        "0..2"
+      ],
+      "SealResultReplayConcluded": [
+        "StringValues",
+        "0..2"
+      ],
+      "SealResultReplaySettled": [
+        "StringValues",
+        "0..2"
+      ]
+    },
+    "domain_recipes": {
+      "cfg:StringValues": "{\"alpha\"}"
+    },
+    "binding_orders": {
+      "ClaimGrantCleanupDebt": [
+        "claim_id",
+        "lease_expired"
+      ],
+      "ClaimGrantConcluded": [
+        "claim_id",
+        "lease_expired"
+      ],
+      "ClaimGrantMerging": [
+        "claim_id",
+        "lease_expired"
+      ],
+      "ClaimGrantPreparing": [
+        "claim_id",
+        "lease_expired"
+      ],
+      "ClaimGrantRunning": [
+        "claim_id",
+        "lease_expired"
+      ],
+      "ClaimMalformedCleanupDebt": [
+        "claim_id",
+        "lease_expired"
+      ],
+      "ClaimMalformedConcluded": [
+        "claim_id",
+        "lease_expired"
+      ],
+      "ClaimMalformedMerging": [
+        "claim_id",
+        "lease_expired"
+      ],
+      "ClaimMalformedPreparing": [
+        "claim_id",
+        "lease_expired"
+      ],
+      "ClaimMalformedRunning": [
+        "claim_id",
+        "lease_expired"
+      ],
+      "ClaimRenewCleanupDebt": [
+        "claim_id",
+        "lease_expired"
+      ],
+      "ClaimRenewConcluded": [
+        "claim_id",
+        "lease_expired"
+      ],
+      "ClaimRenewMerging": [
+        "claim_id",
+        "lease_expired"
+      ],
+      "ClaimRenewPreparing": [
+        "claim_id",
+        "lease_expired"
+      ],
+      "ClaimRenewRunning": [
+        "claim_id",
+        "lease_expired"
+      ],
+      "SealInterruptedConflictCleanupDebt": [
+        "claim_id",
+        "claim_epoch"
+      ],
+      "SealInterruptedConflictConcluded": [
+        "claim_id",
+        "claim_epoch"
+      ],
+      "SealInterruptedConflictSettled": [
+        "claim_id",
+        "claim_epoch"
+      ],
+      "SealInterruptedReplayCleanupDebt": [
+        "claim_id",
+        "claim_epoch"
+      ],
+      "SealInterruptedReplayConcluded": [
+        "claim_id",
+        "claim_epoch"
+      ],
+      "SealInterruptedReplaySettled": [
+        "claim_id",
+        "claim_epoch"
+      ],
+      "SealResultConflictCleanupDebt": [
+        "claim_id",
+        "claim_epoch"
+      ],
+      "SealResultConflictConcluded": [
+        "claim_id",
+        "claim_epoch"
+      ],
+      "SealResultConflictSettled": [
+        "claim_id",
+        "claim_epoch"
+      ],
+      "SealResultReplayCleanupDebt": [
+        "claim_id",
+        "claim_epoch"
+      ],
+      "SealResultReplayConcluded": [
+        "claim_id",
+        "claim_epoch"
+      ],
+      "SealResultReplaySettled": [
+        "claim_id",
+        "claim_epoch"
+      ]
+    }
+  },
+  "deep": {
+    "requested_profile": "deep",
+    "admission_profile": "deep",
+    "disposition": "optimized",
+    "model_sha256": "39454fd1bfab3fbbadd4253cc48cb9370647bbc7e602597dd92dcef69133b169",
+    "config_sha256": "bd030d16c5424c75834b5a0c39dbfadf9c32f7e078a290acb42d93a9c2e81551",
+    "incoming_companion_sha256": "90d5d6b86ef2c8c92cbfeb42f09043f7da200eb95439c3c4118e49968a635860",
+    "output_companion_sha256": "3c610e86471e2ff30192360b827a09b9bd07edf7cc0176016c69bc9c5d2a17ba",
+    "admitted_transitions": {
+      "ClaimGrantCleanupDebt": [
+        "StringValues",
+        "BOOLEAN"
+      ],
+      "ClaimGrantConcluded": [
+        "StringValues",
+        "BOOLEAN"
+      ],
+      "ClaimGrantMerging": [
+        "StringValues",
+        "BOOLEAN"
+      ],
+      "ClaimGrantPreparing": [
+        "StringValues",
+        "BOOLEAN"
+      ],
+      "ClaimGrantRunning": [
+        "StringValues",
+        "BOOLEAN"
+      ],
+      "ClaimMalformedCleanupDebt": [
+        "StringValues",
+        "BOOLEAN"
+      ],
+      "ClaimMalformedConcluded": [
+        "StringValues",
+        "BOOLEAN"
+      ],
+      "ClaimMalformedMerging": [
+        "StringValues",
+        "BOOLEAN"
+      ],
+      "ClaimMalformedPreparing": [
+        "StringValues",
+        "BOOLEAN"
+      ],
+      "ClaimMalformedRunning": [
+        "StringValues",
+        "BOOLEAN"
+      ],
+      "ClaimRenewCleanupDebt": [
+        "StringValues",
+        "BOOLEAN"
+      ],
+      "ClaimRenewConcluded": [
+        "StringValues",
+        "BOOLEAN"
+      ],
+      "ClaimRenewMerging": [
+        "StringValues",
+        "BOOLEAN"
+      ],
+      "ClaimRenewPreparing": [
+        "StringValues",
+        "BOOLEAN"
+      ],
+      "ClaimRenewRunning": [
+        "StringValues",
+        "BOOLEAN"
+      ],
+      "SealInterruptedConflictCleanupDebt": [
+        "StringValues",
+        "0..2"
+      ],
+      "SealInterruptedConflictConcluded": [
+        "StringValues",
+        "0..2"
+      ],
+      "SealInterruptedConflictSettled": [
+        "StringValues",
+        "0..2"
+      ],
+      "SealInterruptedReplayCleanupDebt": [
+        "StringValues",
+        "0..2"
+      ],
+      "SealInterruptedReplayConcluded": [
+        "StringValues",
+        "0..2"
+      ],
+      "SealInterruptedReplaySettled": [
+        "StringValues",
+        "0..2"
+      ],
+      "SealResultConflictCleanupDebt": [
+        "StringValues",
+        "0..2"
+      ],
+      "SealResultConflictConcluded": [
+        "StringValues",
+        "0..2"
+      ],
+      "SealResultConflictSettled": [
+        "StringValues",
+        "0..2"
+      ],
+      "SealResultReplayCleanupDebt": [
+        "StringValues",
+        "0..2"
+      ],
+      "SealResultReplayConcluded": [
+        "StringValues",
+        "0..2"
+      ],
+      "SealResultReplaySettled": [
+        "StringValues",
+        "0..2"
+      ]
+    },
+    "domain_recipes": {
+      "cfg:StringValues": "{\"alpha\", \"beta\", \"\"}"
+    },
+    "binding_orders": {
+      "ClaimGrantCleanupDebt": [
+        "claim_id",
+        "lease_expired"
+      ],
+      "ClaimGrantConcluded": [
+        "claim_id",
+        "lease_expired"
+      ],
+      "ClaimGrantMerging": [
+        "claim_id",
+        "lease_expired"
+      ],
+      "ClaimGrantPreparing": [
+        "claim_id",
+        "lease_expired"
+      ],
+      "ClaimGrantRunning": [
+        "claim_id",
+        "lease_expired"
+      ],
+      "ClaimMalformedCleanupDebt": [
+        "claim_id",
+        "lease_expired"
+      ],
+      "ClaimMalformedConcluded": [
+        "claim_id",
+        "lease_expired"
+      ],
+      "ClaimMalformedMerging": [
+        "claim_id",
+        "lease_expired"
+      ],
+      "ClaimMalformedPreparing": [
+        "claim_id",
+        "lease_expired"
+      ],
+      "ClaimMalformedRunning": [
+        "claim_id",
+        "lease_expired"
+      ],
+      "ClaimRenewCleanupDebt": [
+        "claim_id",
+        "lease_expired"
+      ],
+      "ClaimRenewConcluded": [
+        "claim_id",
+        "lease_expired"
+      ],
+      "ClaimRenewMerging": [
+        "claim_id",
+        "lease_expired"
+      ],
+      "ClaimRenewPreparing": [
+        "claim_id",
+        "lease_expired"
+      ],
+      "ClaimRenewRunning": [
+        "claim_id",
+        "lease_expired"
+      ],
+      "SealInterruptedConflictCleanupDebt": [
+        "claim_id",
+        "claim_epoch"
+      ],
+      "SealInterruptedConflictConcluded": [
+        "claim_id",
+        "claim_epoch"
+      ],
+      "SealInterruptedConflictSettled": [
+        "claim_id",
+        "claim_epoch"
+      ],
+      "SealInterruptedReplayCleanupDebt": [
+        "claim_id",
+        "claim_epoch"
+      ],
+      "SealInterruptedReplayConcluded": [
+        "claim_id",
+        "claim_epoch"
+      ],
+      "SealInterruptedReplaySettled": [
+        "claim_id",
+        "claim_epoch"
+      ],
+      "SealResultConflictCleanupDebt": [
+        "claim_id",
+        "claim_epoch"
+      ],
+      "SealResultConflictConcluded": [
+        "claim_id",
+        "claim_epoch"
+      ],
+      "SealResultConflictSettled": [
+        "claim_id",
+        "claim_epoch"
+      ],
+      "SealResultReplayCleanupDebt": [
+        "claim_id",
+        "claim_epoch"
+      ],
+      "SealResultReplayConcluded": [
+        "claim_id",
+        "claim_epoch"
+      ],
+      "SealResultReplaySettled": [
+        "claim_id",
+        "claim_epoch"
+      ]
+    }
+  }
+}

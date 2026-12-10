@@ -385,6 +385,20 @@ describe("MetaRuntime", () => {
     assert.equal(params.runtime_options.console_list_nested_mobs, false);
   });
 
+  it("builds console_log runtime option only when a retention is set", () => {
+    const { rt } = createMockRuntime();
+
+    const unset = (rt as any)._buildInitParams();
+    assert.equal("console_log" in (unset.runtime_options ?? {}), false);
+
+    (rt as any)._config.consoleLogRetentionMs = 2_592_000_000;
+    const params = (rt as any)._buildInitParams();
+
+    assert.deepEqual(params.runtime_options.console_log, {
+      retention_ms: 2_592_000_000,
+    });
+  });
+
   it("builds access_config_path runtime option", () => {
     const { rt } = createMockRuntime();
     (rt as any)._config.accessConfigPath = "config/access.toml";
@@ -2456,6 +2470,185 @@ describe("MobHandle.purgeAgentMemory()", () => {
   });
 });
 
+describe("MobHandle.listAgentMemoryVerdicts()", () => {
+  const record = {
+    record_id: "mem-1",
+    memory_id: "mem-2",
+    kind: "fact",
+    title: "Watering day",
+    description: "",
+    body: "The beds are watered on Fridays.",
+    tags: ["beds"],
+    trust: "agent_observed",
+    created_at_ms: 10,
+    updated_at_ms: 20,
+    usage: {
+      injected_count: 3,
+      turn_injections: 2,
+      last_injected_at_ms: 15,
+      explicit_recall_count: 1,
+      last_recalled_at_ms: null,
+      judged_useful_count: 0,
+      last_useful_at_ms: null,
+    },
+    verdicts: [
+      {
+        run_id: "dream-1",
+        verdict: "dead_weight",
+        rationale: "no reply depended on it",
+        created_at_ms: 30,
+      },
+    ],
+  };
+
+  it("sends meta/agent_memory/verdicts and parses a page whole", async () => {
+    const { handle, calls, setResponse } = createMockRuntime();
+    setResponse(() => ({ records: [record], next_cursor: "30:mem-2" }));
+
+    const page = await handle.listAgentMemoryVerdicts("identity:desk", {
+      realm: "example",
+      cursor: "7:mem-0",
+      limit: 8,
+    });
+    await handle.listAgentMemoryVerdicts("identity:desk");
+
+    assert.equal(calls[0].method, "meta/agent_memory/verdicts");
+    assert.deepEqual(calls[0].params, {
+      identity: "identity:desk",
+      realm: "example",
+      cursor: "7:mem-0",
+      limit: 8,
+    });
+    assert.deepEqual(calls[1].params, { identity: "identity:desk" });
+    assert.equal(page.nextCursor, "30:mem-2");
+    assert.equal(page.records.length, 1);
+    const under = page.records[0];
+    assert.equal(under.recordId, "mem-1");
+    assert.equal(under.memoryId, "mem-2");
+    assert.equal(under.body, "The beds are watered on Fridays.");
+    assert.deepEqual(under.tags, ["beds"]);
+    assert.equal(under.createdAtMs, 10);
+    assert.equal(under.updatedAtMs, 20);
+    assert.deepEqual(under.usage, {
+      injectedCount: 3,
+      turnInjections: 2,
+      explicitRecallCount: 1,
+      judgedUsefulCount: 0,
+      lastInjectedAtMs: 15,
+      lastRecalledAtMs: null,
+      lastUsefulAtMs: null,
+    });
+    assert.deepEqual(under.verdicts, [
+      {
+        runId: "dream-1",
+        verdict: "dead_weight",
+        rationale: "no reply depended on it",
+        createdAtMs: 30,
+      },
+    ]);
+  });
+
+  it("reads a last page without a cursor and refuses a page that is none", async () => {
+    const { handle, setResponse } = createMockRuntime();
+    setResponse(() => ({ records: [], next_cursor: null }));
+    const last = await handle.listAgentMemoryVerdicts("identity:desk");
+    assert.deepEqual(last.records, []);
+    assert.equal(last.nextCursor, null);
+
+    setResponse(() => ({ records: [{ record_id: "mem-1" }] }));
+    await assert.rejects(handle.listAgentMemoryVerdicts("identity:desk"));
+  });
+});
+
+describe("MobHandle.keepAgentMemory()", () => {
+  it("sends meta/agent_memory/keep and parses the result", async () => {
+    const { handle, calls, setResponse } = createMockRuntime();
+    setResponse(() => ({ record_id: "mem-1", memory_id: "mem-2", kept: true, settled: 2 }));
+
+    const kept = await handle.keepAgentMemory("identity:desk", "mem-1", {
+      reason: "still how the beds are watered",
+      resolver: "member",
+      realm: "example",
+    });
+    await handle.keepAgentMemory("identity:desk", "mem-1", { reason: "still true" });
+
+    assert.equal(calls[0].method, "meta/agent_memory/keep");
+    assert.deepEqual(calls[0].params, {
+      identity: "identity:desk",
+      record_id: "mem-1",
+      reason: "still how the beds are watered",
+      resolver: "member",
+      realm: "example",
+    });
+    assert.deepEqual(calls[1].params, {
+      identity: "identity:desk",
+      record_id: "mem-1",
+      reason: "still true",
+    });
+    assert.deepEqual(kept, { recordId: "mem-1", kept: true, settled: 2, memoryId: "mem-2" });
+
+    setResponse(() => ({ record_id: "mem-9", kept: false, settled: 0 }));
+    const missing = await handle.keepAgentMemory("identity:desk", "mem-9", { reason: "mine" });
+    assert.deepEqual(missing, { recordId: "mem-9", kept: false, settled: 0 });
+  });
+
+  it("reads why a keep was not applied", async () => {
+    const { handle, setResponse } = createMockRuntime();
+    setResponse(() => ({
+      record_id: "mem-1",
+      memory_id: "mem-2",
+      kept: false,
+      settled: 0,
+      not_applied: { kind: "writes_held", reason: "session tainted by an untrusted page" },
+    }));
+    const held = await handle.keepAgentMemory("identity:desk", "mem-1", {
+      reason: "still true",
+      resolver: "member",
+    });
+    assert.deepEqual(held, {
+      recordId: "mem-1",
+      kept: false,
+      settled: 0,
+      memoryId: "mem-2",
+      notApplied: { kind: "writes_held", reason: "session tainted by an untrusted page" },
+    });
+
+    // A kind this SDK does not know is kept as it came: the keep was not
+    // applied, whatever the kind.
+    setResponse(() => ({
+      record_id: "mem-1",
+      memory_id: "mem-2",
+      kept: false,
+      settled: 0,
+      not_applied: { kind: "a_kind_of_a_later_release", reason: "" },
+    }));
+    const later = await handle.keepAgentMemory("identity:desk", "mem-1", { reason: "still true" });
+    assert.equal(later.kept, false);
+    assert.deepEqual(later.notApplied, { kind: "a_kind_of_a_later_release", reason: "" });
+
+    const refused: unknown[] = [
+      // Applied and not applied at once.
+      {
+        record_id: "mem-1",
+        memory_id: "mem-2",
+        kept: true,
+        settled: 1,
+        not_applied: { kind: "writes_held", reason: "held" },
+      },
+      { record_id: "mem-1", kept: false, settled: 0, not_applied: "held" },
+      { record_id: "mem-1", kept: false, settled: 0, not_applied: [] },
+      { record_id: "mem-1", kept: false, settled: 0, not_applied: {} },
+      { record_id: "mem-1", kept: false, settled: 0, not_applied: { kind: "writes_held" } },
+    ];
+    for (const answer of refused) {
+      setResponse(() => answer);
+      await assert.rejects(
+        handle.keepAgentMemory("identity:desk", "mem-1", { reason: "still true" }),
+      );
+    }
+  });
+});
+
 describe("MobHandle.updateAgentMemory()", () => {
   it("sends meta/agent_memory/update and parses the result", async () => {
     const { handle, calls, setResponse } = createMockRuntime();
@@ -2533,6 +2726,198 @@ describe("MobHandle.updateAgentMemory()", () => {
   });
 });
 
+describe("a review-by time on the agent memory calls", () => {
+  // A review-by time in milliseconds since the Unix epoch, and a later one.
+  const reviewByMs = 1_935_878_399_999;
+  const laterReviewByMs = 1_956_528_000_000;
+  const record = {
+    memory_id: "mem-1",
+    title: "Harbour rota",
+    body: "The harbour rota changes in May.",
+    tags: [],
+    created_at_ms: 1,
+    updated_at_ms: 1,
+    record_id: "mem-1",
+  };
+
+  it("leaves only when the call names it, and is read where answered", async () => {
+    const { handle, calls, setResponse } = createMockRuntime();
+
+    setResponse(() => ({ ...record, review_by_ms: reviewByMs }));
+    const remembered = await handle.rememberAgentMemory("identity:desk", {
+      title: "Harbour rota",
+      body: "The harbour rota changes in May.",
+      reviewByMs,
+    });
+    assert.deepEqual(calls[0].params, {
+      identity: "identity:desk",
+      title: "Harbour rota",
+      body: "The harbour rota changes in May.",
+      review_by_ms: reviewByMs,
+    });
+    assert.equal(remembered.reviewByMs, reviewByMs);
+    assert.equal(remembered.reviewByNotStored, undefined);
+
+    setResponse(() => ({
+      memory_id: "mem-2",
+      supersedes: "mem-1",
+      record_id: "mem-1",
+      review_by_ms: laterReviewByMs,
+    }));
+    const moved = await handle.updateAgentMemory("identity:desk", null, {
+      recordId: "mem-1",
+      title: "Harbour rota",
+      body: "The harbour rota changes in June.",
+      reviewByMs: laterReviewByMs,
+    });
+    assert.deepEqual(calls[1].params, {
+      identity: "identity:desk",
+      record_id: "mem-1",
+      title: "Harbour rota",
+      body: "The harbour rota changes in June.",
+      review_by_ms: laterReviewByMs,
+    });
+    assert.equal(moved.reviewByMs, laterReviewByMs);
+
+    setResponse(() => ({
+      records: [{ ...record, memory_id: "mem-2", review_by_ms: laterReviewByMs }],
+    }));
+    const recalled = await handle.recallAgentMemory("identity:desk", { recordId: "mem-1" });
+    assert.equal(recalled[0]!.reviewByMs, laterReviewByMs);
+
+    setResponse(() => ({
+      records: [
+        { id: "mem-9", kind: "fact", title: "Harbour office", age_days: 0 },
+        {
+          id: "mem-2",
+          kind: "fact",
+          title: "Harbour rota",
+          age_days: 0,
+          record_id: "mem-1",
+          review_by_ms: laterReviewByMs,
+        },
+      ],
+    }));
+    const manifest = await handle.manifestAgentMemory("identity:desk", { tier: "full" });
+    // A row of a record that holds no time carries no member of one.
+    assert.equal("reviewByMs" in manifest[0]!, false);
+    assert.equal(manifest[1]!.reviewByMs, laterReviewByMs);
+  });
+
+  it("is kept by an update that names none, cleared by null, and reported when not stored", async () => {
+    const { handle, calls, setResponse } = createMockRuntime();
+    const edit = { title: "T", body: "B" };
+
+    // Kept: no member of a time leaves, and the answer carries none.
+    setResponse(() => ({ memory_id: "mem-2", supersedes: "mem-1" }));
+    const kept = await handle.updateAgentMemory("identity:desk", "mem-1", edit);
+    assert.deepEqual(calls[0].params, {
+      identity: "identity:desk",
+      memory_id: "mem-1",
+      title: "T",
+      body: "B",
+    });
+    assert.equal("reviewByMs" in kept, false);
+    assert.equal("reviewByNotStored" in kept, false);
+
+    // Cleared: null leaves, and the answer's null is the record holding no time.
+    setResponse(() => ({ memory_id: "mem-3", supersedes: "mem-2", review_by_ms: null }));
+    const cleared = await handle.updateAgentMemory("identity:desk", "mem-2", {
+      ...edit,
+      reviewByMs: null,
+    });
+    assert.deepEqual(calls[1].params, {
+      identity: "identity:desk",
+      memory_id: "mem-2",
+      title: "T",
+      body: "B",
+      review_by_ms: null,
+    });
+    assert.equal(cleared.reviewByMs, null);
+
+    // Not stored: the update stands and the answer says why its time does
+    // not, in words and as a token.
+    setResponse(() => ({
+      memory_id: "mem-4",
+      supersedes: "mem-3",
+      review_by_not_stored: "agent memory unsupported operation: no times",
+      review_by_not_stored_kind: "not_supported",
+    }));
+    const notStored = await handle.updateAgentMemory("identity:desk", "mem-3", {
+      ...edit,
+      reviewByMs,
+    });
+    assert.equal(notStored.memoryId, "mem-4");
+    assert.equal("reviewByMs" in notStored, false);
+    assert.equal(
+      notStored.reviewByNotStored,
+      "agent memory unsupported operation: no times",
+    );
+    assert.equal(notStored.reviewByNotStoredKind, "not_supported");
+
+    // A storage of a later version than the gateway knows: the same form,
+    // on a remember as on an update. A token this SDK does not know is kept.
+    setResponse(() => ({
+      ...record,
+      memory_id: "mem-5",
+      review_by_not_stored: "the storage is of version 2, later than version 1",
+      review_by_not_stored_kind: "storage_of_a_later_version",
+    }));
+    const later = await handle.rememberAgentMemory("identity:desk", {
+      title: "T",
+      body: "B",
+      reviewByMs,
+    });
+    assert.equal("reviewByMs" in later, false);
+    assert.equal(later.reviewByNotStoredKind, "storage_of_a_later_version");
+    setResponse(() => ({
+      memory_id: "mem-6",
+      supersedes: "mem-5",
+      review_by_not_stored: "a reason of a later gateway",
+      review_by_not_stored_kind: "a_token_of_a_later_gateway",
+    }));
+    const unknown = await handle.updateAgentMemory("identity:desk", "mem-5", {
+      ...edit,
+      reviewByMs,
+    });
+    assert.equal(unknown.reviewByNotStoredKind, "a_token_of_a_later_gateway");
+  });
+
+  it("is not read from an answer whose review_by_ms is no time", async () => {
+    const { handle, setResponse } = createMockRuntime();
+    for (const noTime of ["2031-05-06", 1.5, -5, true]) {
+      setResponse(() => ({ ...record, review_by_ms: noTime }));
+      await assert.rejects(
+        handle.rememberAgentMemory("identity:desk", { title: "T", body: "B" }),
+        /review_by_ms/,
+      );
+      setResponse(() => ({ memory_id: "mem-2", supersedes: "mem-1", review_by_ms: noTime }));
+      await assert.rejects(
+        handle.updateAgentMemory("identity:desk", "mem-1", { title: "T", body: "B" }),
+        /review_by_ms/,
+      );
+      setResponse(() => ({
+        records: [{ id: "mem-1", kind: "fact", title: "T", age_days: 0, review_by_ms: noTime }],
+      }));
+      await assert.rejects(handle.manifestAgentMemory("identity:desk"), /review_by_ms/);
+    }
+    setResponse(() => ({ memory_id: "mem-2", supersedes: "mem-1", review_by_not_stored: 7 }));
+    await assert.rejects(
+      handle.updateAgentMemory("identity:desk", "mem-1", { title: "T", body: "B" }),
+      /review_by_not_stored/,
+    );
+    setResponse(() => ({
+      memory_id: "mem-2",
+      supersedes: "mem-1",
+      review_by_not_stored_kind: 7,
+    }));
+    await assert.rejects(
+      handle.updateAgentMemory("identity:desk", "mem-1", { title: "T", body: "B" }),
+      /review_by_not_stored_kind/,
+    );
+  });
+});
+
 describe("MobHandle.manifestAgentMemory()", () => {
   it("sends meta/agent_memory/manifest and parses record metas", async () => {
     const { handle, calls, setResponse } = createMockRuntime();
@@ -2584,6 +2969,92 @@ describe("MobHandle.manifestAgentMemory()", () => {
     assert.deepEqual(calls[0].params, { identity: "identity:luka" });
     assert.equal(result[0]!.rank, null);
     assert.equal(result[0]!.description, "");
+  });
+});
+
+describe("MobHandle.pendingAgentMemoryPromotions()", () => {
+  it("sends meta/agent_memory/pending_promotions and parses the promotions that wait", async () => {
+    const { handle, calls, setResponse } = createMockRuntime();
+    setResponse(() => ({
+      realm: "example",
+      promotions: [
+        {
+          pending_id: "gate-pending-v2-abc-000001",
+          record_id: "mem-7",
+          scope_kind: "mob",
+          scope_key: "front-desk",
+          rationale: "every agent hands requests to that desk",
+          created_at_ms: 1_700_000_000_000,
+          gate: {
+            requested_approver: "archivist",
+            deadline_at_ms: 1_700_000_060_000,
+            added_later: 1,
+          },
+          source: {
+            form: "record",
+            scope_kind: "identity",
+            scope_key: "clerk",
+            owner: "clerk",
+            kind: "fact",
+            title: "The archive desk closes at noon on Fridays",
+            description: "",
+            body: "Requests handed in later wait until Monday.",
+            quarantine_reason: "llm_writes=quarantined policy",
+          },
+          added_later: true,
+        },
+        // A promotion whose gate has ended and whose source is gone.
+        {
+          pending_id: "gate-pending-v2-abc-000004",
+          record_id: "prop-2",
+          scope_kind: "mob",
+          scope_key: "front-desk",
+          rationale: null,
+          created_at_ms: 1_700_000_000_500,
+          gate: null,
+          source: null,
+        },
+      ],
+    }));
+
+    const waiting = await handle.pendingAgentMemoryPromotions({ realm: "example" });
+    await handle.pendingAgentMemoryPromotions();
+
+    assert.equal(calls[0].method, "meta/agent_memory/pending_promotions");
+    assert.deepEqual(calls[0].params, { realm: "example" });
+    assert.deepEqual(calls[1].params, {});
+    assert.deepEqual(waiting, [
+      {
+        pendingId: "gate-pending-v2-abc-000001",
+        recordId: "mem-7",
+        scopeKind: "mob",
+        scopeKey: "front-desk",
+        rationale: "every agent hands requests to that desk",
+        createdAtMs: 1_700_000_000_000,
+        gate: { requestedApprover: "archivist", deadlineAtMs: 1_700_000_060_000 },
+        source: {
+          form: "record",
+          scopeKind: "identity",
+          scopeKey: "clerk",
+          owner: "clerk",
+          kind: "fact",
+          title: "The archive desk closes at noon on Fridays",
+          description: "",
+          body: "Requests handed in later wait until Monday.",
+          quarantineReason: "llm_writes=quarantined policy",
+        },
+      },
+      {
+        pendingId: "gate-pending-v2-abc-000004",
+        recordId: "prop-2",
+        scopeKind: "mob",
+        scopeKey: "front-desk",
+        rationale: null,
+        createdAtMs: 1_700_000_000_500,
+        gate: null,
+        source: null,
+      },
+    ]);
   });
 });
 

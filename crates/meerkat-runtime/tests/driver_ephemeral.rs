@@ -8,7 +8,7 @@ use meerkat_runtime::{
     InputLifecycleEvent, InputLifecycleState, InputOrigin, InputVisibility, LogicalRuntimeId,
     MeerkatMachine, PeerConvention, PeerInput, PostAdmissionSignal, PromptInput,
     ResponseProgressPhase, ResponseTerminalStatus, RuntimeControlPlane, RuntimeDriver,
-    RuntimeDriverError, RuntimeEvent, RuntimeState, SessionServiceRuntimeExt,
+    RuntimeDriverError, RuntimeEvent, RuntimeEventEnvelope, RuntimeState, SessionServiceRuntimeExt,
     classify_runtime_lifecycle_state,
 };
 
@@ -472,6 +472,102 @@ async fn events_emitted_for_lifecycle() {
     });
     assert!(has_accepted);
     assert!(has_queued);
+}
+
+/// How many undrained events a driver keeps, as `drain_events` documents.
+const UNDRAINED_EVENT_BOUND: usize = 256;
+
+/// Each event's payload as JSON. Envelope ids and timestamps differ from one
+/// driver to the next; the payloads of the same admissions do not.
+fn event_payloads(events: &[RuntimeEventEnvelope]) -> Vec<serde_json::Value> {
+    events
+        .iter()
+        .map(|envelope| serde_json::to_value(&envelope.event).unwrap())
+        .collect()
+}
+
+/// A driver nobody drains keeps a bounded record of its events, the newest
+/// ones, however many inputs it admitted.
+#[tokio::test]
+async fn undrained_events_stay_bounded_when_nobody_drains() {
+    let mut driver = EphemeralRuntimeDriver::new(LogicalRuntimeId::new("test"));
+    let mut admitted = Vec::new();
+    for index in 0..400 {
+        let input = make_prompt_input(&format!("prompt {index}"));
+        admitted.push(serde_json::to_value(input.id()).unwrap());
+        driver.accept_input(input).await.unwrap();
+    }
+
+    let events = driver.drain_events();
+    assert!(
+        events.len() <= UNDRAINED_EVENT_BOUND,
+        "400 admissions without a drain left {} undrained events; the bound is {UNDRAINED_EVENT_BOUND}",
+        events.len()
+    );
+
+    // Every admission records at least one event, so the newest events can
+    // only name the newest admissions, and the last of them names the last.
+    let newest_admitted = &admitted[admitted.len() - UNDRAINED_EVENT_BOUND..];
+    let payloads = event_payloads(&events);
+    for payload in &payloads {
+        let named = &payload["data"]["input_id"];
+        assert!(
+            named.is_null() || newest_admitted.contains(named),
+            "a kept event names an input that is not among the newest admissions: {payload}"
+        );
+    }
+    assert_eq!(
+        payloads.last().map(|payload| &payload["data"]["input_id"]),
+        admitted.last(),
+        "the newest kept event names the last admitted input"
+    );
+}
+
+/// A drain after more events than the bound returns exactly the newest
+/// `UNDRAINED_EVENT_BOUND` of them, oldest first, and a second drain returns
+/// nothing.
+#[tokio::test]
+async fn a_drain_returns_the_newest_events_oldest_first_and_then_nothing() {
+    let inputs: Vec<Input> = (0..150)
+        .map(|index| make_prompt_input(&format!("prompt {index}")))
+        .collect();
+
+    // What the same admissions record, read one admission at a time, so that
+    // no drain of this driver comes near the bound.
+    let mut reference = EphemeralRuntimeDriver::new(LogicalRuntimeId::new("test"));
+    let mut recorded = Vec::new();
+    for input in &inputs {
+        reference.accept_input(input.clone()).await.unwrap();
+        recorded.extend(event_payloads(&reference.drain_events()));
+    }
+    assert!(
+        recorded.len() > UNDRAINED_EVENT_BOUND,
+        "the admissions record {} events, which must pass the bound of {UNDRAINED_EVENT_BOUND}",
+        recorded.len()
+    );
+
+    let mut driver = EphemeralRuntimeDriver::new(LogicalRuntimeId::new("test"));
+    for input in inputs {
+        driver.accept_input(input).await.unwrap();
+    }
+
+    let drained = event_payloads(&driver.drain_events());
+    assert_eq!(
+        drained.len(),
+        UNDRAINED_EVENT_BOUND,
+        "a drain returns exactly the bound when more events were recorded"
+    );
+    let newest_recorded = &recorded[recorded.len() - UNDRAINED_EVENT_BOUND..];
+    for (index, (drained, recorded)) in drained.iter().zip(newest_recorded).enumerate() {
+        assert_eq!(
+            drained, recorded,
+            "drained event {index} is the newest recorded one at its place, oldest first"
+        );
+    }
+    assert!(
+        driver.drain_events().is_empty(),
+        "a second drain returns nothing"
+    );
 }
 
 #[tokio::test]

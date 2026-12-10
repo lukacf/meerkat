@@ -46,11 +46,16 @@ final round, in which the model answers without calling tools, ends the run
 with the usual end-of-run save, which also removes the cursor.
 Structured-output extraction takes no round commits.
 
-The one exception is a round whose model response contains an image: the run
-cursor cannot hold images, so that round takes only the second commit. If the
-process stops during its tools, the run asks the model again for that round,
-as it does when the process stops during a model call, and the new
-response's tool calls are dispatched as new calls.
+Two kinds of round take only the second commit. The first is a round whose
+model response contains an image: the run cursor cannot hold images. The
+second is a round with a tool call whose arguments are refused where they
+enter, because they use a reserved key (an object key that begins with
+`$serde_json::private::`) or nest arrays and objects more than 96 deep: that
+call is answered with a tool error and is not run, and the run cursor cannot
+hold the refusal.
+If the process stops during the tools of such a round, the run asks the model
+again for that round, as it does when the process stops during a model call,
+and the new response's tool calls are dispatched as new calls.
 
 If a round commit fails, the run ends with the error. When the first commit
 fails, none of the round's tools has run.
@@ -77,12 +82,22 @@ store, so its cost depends on the backend:
 |-------|---------------|------------------------|
 | `sqlite` | HeadCanonical | The rows the round added |
 | `jsonl` | WholeBlob | The whole session document |
-| host store | WholeBlob | The whole session document |
+| host store | WholeBlob | The whole session document, or the parts of it the round changed when the store declares segmented session documents |
 
 A WholeBlob realm writes the whole document twice per tool round, so over a
 run of N rounds the bytes it writes grow with N squared. Long, tool-heavy
 runs are cheapest on a `sqlite` realm. A round without tool calls adds no
 commit.
+
+A host store can declare segmented session documents
+(`HostStore::session_document_layout`, from 0.9.22). Core then keeps a
+session's document as segments in the session's own scope, and a commit
+writes the segments the round changed and a small manifest, in one batch,
+however long the session is. The declaration is off by default, because
+0.9.21 and earlier cannot read a session saved that way. A host that
+declared it and goes back to such a release first withdraws the declaration
+and saves every session document whole again with one call: see
+[Going Back To A Release Without Segments](/reference/host-store-spi#going-back-to-a-release-without-segments).
 
 ## After A Crash
 
@@ -548,7 +563,9 @@ the round's tool calls are dispatched again under the same call ids. Each one
 goes through authorization, approval review and pre- and post-tool hooks
 again; no approval given before the crash is reused. MCP tools and host callback tools
 are dispatched again the same way, and a callback request to a client is
-sent again.
+sent again. The calls that are not dispatched again, a staged call whose
+arguments use a reserved key among them, are listed under
+[Calls Answered As Interrupted](#calls-answered-as-interrupted).
 
 A run that a store fence gap suspends (see
 [One writer, fenced](#one-writer-fenced)) resumes the same way, in the same
@@ -634,7 +651,19 @@ This applies to:
 - a call to one of Core's comms tools that sends to another agent (every
   comms tool except the roster read);
 - a call that would run as a detached job under a runner that declares it
-  cannot resume or repeat work.
+  cannot resume or repeat work;
+- a call whose staged arguments use a reserved key (an object key that
+  begins with `$serde_json::private::`) or nest arrays and objects more
+  than 96 deep, whatever its tool, also where the process custody records
+  say that its process never started. The error names the namespace or
+  the bound. A round with such a call takes no first
+  commit (see [What A Round Commits](#what-a-round-commits)), so only a
+  run that a release without that check staged holds one, and that run may
+  have run the call.
+
+Process custody records are not kept on every host. Where there are none,
+the first case does not apply and a foreground shell call is dispatched
+again (see [What A Restart Repeats](#what-a-restart-repeats)).
 
 Process custody still stops the earlier process before the agent is rebuilt.
 A foreground shell call answered this way, whether the run continues or is
@@ -646,6 +675,70 @@ not say how the process ended.
 
 Meerkat does not provide exactly-once external effects. A tool whose effect
 must not happen twice deduplicates on the key above.
+
+## What A Restart Repeats
+
+After a restart Meerkat repeats work only under the identity it had before:
+a tool call under its call id and dedupe key, a turn sent to a member on
+another host under its input id, a schedule occurrence under its delivery
+identity. Delivery is at least once, so the receiver of a repeat tells it
+from new work by that identity. Three kinds of call are not repeated,
+because no key would make the repeat safe: a call whose process may have
+run, a message to another agent, and a detached job whose runner cannot
+resume or repeat work. The model is told that their outcome is uncertain
+(see [Calls Answered As Interrupted](#calls-answered-as-interrupted)). Two
+things run that are not a repeat of an interrupted call: the notice a mob's
+orchestrator receives when its mob resumes, which is new work at every
+resume, and a monitor whose owner declared that it may be run again, which
+is started again as the same job.
+
+| What the restart found | What Meerkat does | Repeated under |
+|------------------------|-------------------|----------------|
+| The tool calls of a round whose results were not committed | Dispatches them again when the session is next opened (see [Tools That Run Again](#tools-that-run-again)) | The same call id and dedupe key |
+| Among them, a call whose process may have run by Core's process custody records, a message to another agent, a detached job whose runner cannot resume | Does not dispatch it again; the model gets `outcome_uncertain` | Not repeated |
+| An input whose run had committed no round | Runs it again as a new run, and asks the model again. Not so when that run had started a tool process (a shell command, a background job, a monitor, a command hook) on a host that keeps process custody records: its inputs are then ended as interrupted and do not run again, and the model is told, with the run's requests | The same input id; the new run's tool calls carry new dedupe keys |
+| A turn sent to a member on another host, whose outcome is not yet recorded | Delivers the same directive again; a host that already accepted the input starts no second turn | The same input id |
+| A schedule occurrence whose executor was lost | Reclaims it once its lease has lapsed, under the schedule's misfire policy. Where the earlier attempt's admission is recorded, a session or mob target finds that admission and starts no second run; a host runnable keeps no admission record and runs again (see [Executor Lease And Crash Recovery](/guides/scheduling#executor-lease-and-crash-recovery)) | The same delivery identity (`delivery_idempotency_key` for a host runnable) |
+| A monitor declared `replayable`, or `checkpoint_resumable` with a recorded checkpoint | Runs it again at its session's next shell job call, while that session may still start a monitor (see [Shell tools](/reference/builtin-tools#shell-tools)) | The same job |
+| A background shell command, a `non_resumable` monitor | Does not run it again; it ends as `worker_lost` | Not repeated |
+| A flow run that was active | Does not continue it. A step whose turn went to a member on another host is settled first, as the row on such a turn says: the directive is delivered again and its outcome awaited, and a recorded failure of it ends the run `Failed`. Otherwise every unfinished step is cancelled and the run ends `Canceled` with the cancel cause `execution_custody_lost`. No step is dispatched again as new work | Not repeated |
+| A mob with an orchestrator, at every resume | Tells the orchestrator that the mob resumed, as a message in its inbox or as a turn; an orchestrator that could not be restored gets none, and a mob built with `notify_orchestrator_on_resume(false)` sends none | New work: a new input at every resume |
+
+A detached job other than a monitor follows its runner's restart class (see
+[Lifecycle And Restart Contract](/guides/durable-jobs#lifecycle-and-restart-contract)).
+
+Two of these need a host's attention, because the repeat can cause a second
+effect that the dedupe key does not catch.
+
+**Process custody records are not kept on every host.** Core records the
+processes a session's shell calls start on Linux and macOS, when the agent
+factory has a runtime root (`AgentFactory::runtime_root`; the CLI, the RPC,
+REST and MCP servers and Meerkat Meta's gateways set one). On Windows, and
+in a Rust embedding whose factory has no runtime root, Core holds no record
+that a call's process may have run. A foreground shell call of the
+interrupted round is then dispatched again like any other call, under the
+same call id and dedupe key. A command whose effect must not happen twice
+has to be safe to repeat on such a host.
+
+**A new run has new keys.** An input runs again as a new run when its run
+had committed no round: the process stopped during the run's first model
+call, or during the tools of a first round that took no first commit, as a
+round whose model response contains an image does (see
+[What A Round Commits](#what-a-round-commits)). The new run has a new run
+id and the model answers again, so its tool calls carry new call ids and new
+dedupe keys. A tool cannot match them to the calls of the run that was
+lost; only the input id is the same. One case is caught: where the host
+keeps process custody records and the lost run had started a tool process
+(a shell command, a background job, a monitor or a command hook), the
+run's inputs are ended as interrupted and do not run again, and the model
+is told that the run was interrupted, with the requests it had been given.
+A tool that starts no such process, an MCP tool for one, is not caught this
+way, and neither is any tool on a host without those records. A restart
+does not start a run that had committed a round again this way: that run
+continues, or it is closed as interrupted and its inputs do not run again
+(see [When A Run Does Not Continue](#when-a-run-does-not-continue)). The
+same holds for the new run of an ordinary run that failed and whose inputs
+were queued for another attempt: its calls carry new keys too.
 
 ## Durable Workers
 
@@ -947,7 +1040,9 @@ lists every read and the re-base rule.
   restart or a takeover, start the login again. Completed credentials are not
   affected.
 - **Write volume.** A host-store realm's runtime store is WholeBlob (see
-  [Cost By Realm Backend](#cost-by-realm-backend)).
+  [Cost By Realm Backend](#cost-by-realm-backend)): unless the store declares
+  segmented session documents, every commit writes the whole session
+  document.
 
 Before you run a host store in production, run the host store chapter of the
 `meerkat-store-conformance` crate against it (see
@@ -961,15 +1056,18 @@ Before you run a host store in production, run the host store chapter of the
   dedupe key.
 - A run that crashes before its first commit runs its input again as a new
   run.
-- A round whose model response contains an image takes no first commit; a
-  crash during its tools asks the model again for that round.
+- A round whose model response contains an image, or a tool call whose
+  arguments use a reserved key, takes no first commit; a crash during its
+  tools asks the model again for that round.
 - Round commits serve crash recovery only. A run that fails and whose inputs
   are queued for another attempt discards its round commits and starts again
   from its inputs, as before 0.9.5. On a WholeBlob realm, once a round
   commit after a compaction has made the compacted document the committed
   base, the run's inputs are committed with it, so a later failure ends the
   run without running its inputs again.
-- A WholeBlob realm writes the whole session document at every commit.
+- A WholeBlob realm writes the whole session document at every commit,
+  except a host store that declares segmented session documents (see
+  [Cost By Realm Backend](#cost-by-realm-backend)).
 - On a `jsonl` or host-store realm, a run whose final save follows a
   compaction with no round commit since, and whose process stops before the
   run ends, is closed as interrupted although its transcript is whole: it

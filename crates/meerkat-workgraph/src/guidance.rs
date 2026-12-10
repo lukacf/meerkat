@@ -5,7 +5,9 @@
 //! (`skills/work-orders/SKILL.md`), compiled into this crate. It is the
 //! product's own guidance, matched to a session by the session's own build:
 //! the agent factory gives it to a build whose composed tools include the
-//! order tools ([`work_order_tools_composed`]), as the product guidance
+//! order tools ([`work_order_tools_composed`]) and that shows the model at
+//! least one of them (its tool policy and its session's inherited tool
+//! ceiling leave one), as the product guidance
 //! [`work_order_product_guidance`]. No host, operator or caller passes it.
 //!
 //! The version is typed here, not read from the text. Every version that
@@ -65,6 +67,13 @@ pub const WORK_ORDER_GUIDANCE_VERSIONS: &[WorkOrderGuidanceVersion] = &[
         version: 4,
         content_sha256: "sha256:a1b5cb57ee4120546c2a733c8bad96456caadda66b52a126817d99a952ee9b36",
     },
+    // Version 5 bounds an acceptor's read of its pending offers as version
+    // 2 bounded an offerer's read of its order: once when a turn begins and
+    // when a party tells of an order, never in a loop.
+    WorkOrderGuidanceVersion {
+        version: 5,
+        content_sha256: "sha256:b3c10c649bde25824152d949aa2e1b5608288ec022080b4ae12b6a1f49ab463d",
+    },
 ];
 
 /// The version of the guidance this build holds: the last row of
@@ -96,7 +105,12 @@ const GUIDANCE_TOOLS: [&str; 8] = [
 /// Whether this build composes the native WorkGraph tools that the automatic
 /// guidance tells the agent to use. Hosts can mount individual tools. A
 /// missing, ambiguous or differently sourced name does not match the skill.
-/// This does not decide which operations a particular turn may perform.
+/// This does not decide which operations a particular turn may perform, and
+/// it reads what is mounted, not what the model is shown: the agent factory
+/// also asks whether the build's tool policy and its session's inherited
+/// tool ceiling show the model any of the order tools
+/// ([`crate::work_order_tool_names`]), and gives the text to no build that
+/// hides them all.
 pub fn work_order_tools_composed(tools: &[Arc<ToolDef>]) -> bool {
     GUIDANCE_TOOLS.iter().all(|&name| {
         let mut matching = tools.iter().filter(|tool| tool.name == name);
@@ -387,12 +401,17 @@ mod tests {
     #[test]
     fn the_text_states_how_work_is_taken_and_closed() {
         let text = text();
+        // An offer wakes nobody: an acceptor that looks for one by reading
+        // its pending offers again and again spends its turn on reads that
+        // answer nothing. The read has its two occasions and is never made
+        // in a loop, as the offerer's read of its order is not.
+        let pending = WorkOrderToolContract::Pending.name();
         assert!(
-            text.contains(
-                "When you start work, and whenever a party tells you of an order, call \
-                 `workgraph_order_pending`."
-            ),
-            "the text says when to read the pending offers"
+            text.contains(&format!(
+                "Call `{pending}` once when your turn begins and when a party tells you of an \
+                 order, never in a loop."
+            )),
+            "the text says when to read the pending offers, and that the read is no loop"
         );
         assert!(
             text.contains("do not start ordered work before you accepted it"),

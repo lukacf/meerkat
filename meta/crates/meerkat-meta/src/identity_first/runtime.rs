@@ -335,6 +335,18 @@ enum DeliveryStep {
     Tracked(super::bridge::BridgeTurnReceipt),
 }
 
+/// Which bind of one delivery asks the delivery door for the member's seat
+/// (`IdentityRuntime::seat_for_admission`). Every door asks once, as the
+/// delivery's first bind. The governed door asks again each time its binder
+/// answered "not now" and the bind is made once more.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeliveryBind {
+    /// The delivery's first bind.
+    First,
+    /// A later bind of the same delivery.
+    Again,
+}
+
 /// Why a tracked delivery's turn cannot be tracked, or `None` to attempt the
 /// tracked lane. Decided from typed state before anything is delivered, so
 /// these untrackable turns go to the ingress lane without a tracked attempt.
@@ -9287,6 +9299,7 @@ impl IdentityRuntime {
         identity: &AgentIdentity,
         expected_alias: Option<&str>,
         expected_spec_digest: Option<&str>,
+        _bind: DeliveryBind,
     ) -> Result<(), IdentityRuntimeError> {
         self.ensure_registered(identity).await?;
         // A compaction floor that a maintenance call left on the member's
@@ -12036,7 +12049,7 @@ impl IdentityRuntime {
         };
         // A target Core does not hold yet (or whose first-boot row is still
         // to carry out) is seated first; Core's dispatch materializes it.
-        self.seat_for_admission(identity, expected_alias, None)
+        self.seat_for_admission(identity, expected_alias, None, DeliveryBind::First)
             .await?;
         let lifecycle_lock = self.lifecycle_lock_for(identity).await;
         let _lifecycle_guard = lifecycle_lock.lock().await;
@@ -12543,7 +12556,7 @@ impl IdentityRuntime {
             // A target Core does not hold yet (or whose first-boot row is
             // still to carry out) is seated first, and woken below before its
             // binding is read.
-            self.seat_for_admission(identity, expected_alias, None)
+            self.seat_for_admission(identity, expected_alias, None, DeliveryBind::First)
                 .await?;
             let lifecycle_guard = self.lifecycle_lock_for(identity).await.lock_owned().await;
             if let Some(expected_alias) = expected_alias {
@@ -13494,8 +13507,13 @@ impl IdentityRuntime {
             .await;
         // A target Core does not hold yet (or whose first-boot row is still
         // to carry out) is seated first; Core's dispatch materializes it.
-        self.seat_for_admission(identity, expected_alias, expected_spec_digest)
-            .await?;
+        self.seat_for_admission(
+            identity,
+            expected_alias,
+            expected_spec_digest,
+            DeliveryBind::First,
+        )
+        .await?;
 
         let lifecycle_lock = self.lifecycle_lock_for(identity).await;
         let _lifecycle_guard = lifecycle_lock.lock().await;
@@ -14906,7 +14924,7 @@ impl IdentityRuntime {
         // to carry out) is seated first; Core's dispatch materializes it. A
         // maintenance dispatch bound to a captured incarnation seats nothing.
         if expected.is_none() {
-            self.seat_for_admission(identity, expected_alias, None)
+            self.seat_for_admission(identity, expected_alias, None, DeliveryBind::First)
                 .await?;
         }
 

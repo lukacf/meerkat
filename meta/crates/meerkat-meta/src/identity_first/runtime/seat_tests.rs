@@ -213,6 +213,12 @@ struct SeatCore {
     /// ([`SessionBridge::member_session_holds_work`]): `None`, the default,
     /// when it cannot say.
     holds_work: StdMutex<Option<bool>>,
+    /// Answers to the next asks of that question, in order, before
+    /// [`Self::holds_work`] answers the rest: what a member that takes up
+    /// work between two asks looks like.
+    holds_work_next: StdMutex<std::collections::VecDeque<Option<bool>>>,
+    /// How often the runtime asked that question.
+    holds_work_asked: AtomicUsize,
     /// Core answers the next same-session successor with this error. A
     /// typed refusal comes before the step started. Any other error comes
     /// after the retirement that seats the successor started and recorded
@@ -947,7 +953,12 @@ impl SessionBridge for SeatCore {
     }
 
     async fn member_session_holds_work(&self, _session_id: &SessionId) -> Option<bool> {
-        *lock(&self.holds_work)
+        self.holds_work_asked.fetch_add(1, Ordering::SeqCst);
+        let scripted = lock(&self.holds_work_next).pop_front();
+        match scripted {
+            Some(answer) => answer,
+            None => *lock(&self.holds_work),
+        }
     }
 
     async fn deliver_admitted(
@@ -13293,10 +13304,12 @@ async fn an_owed_floor_removal_a_host_refuses_at_a_delivery_is_tried_again_at_th
 /// A bridge that cannot say whether the member's session holds work (the
 /// default of [`SessionBridge::member_session_holds_work`]): no delivery
 /// tries the removal. Nothing is asked of the host or of Core, and the
-/// removal stays owed for the verb's next call.
+/// removal stays owed for the verb's next call. The first delivery asks the
+/// bridge once and leaves the removal to the verb; the second asks nothing.
 ///
 /// Not red before this change, which adds the door: it pins that a
-/// missing read is not taken for "no work".
+/// missing read is not taken for "no work", and that the member is left to
+/// the verb once, not at every delivery.
 #[tokio::test]
 async fn an_owed_floor_removal_is_left_to_the_verb_when_the_members_work_cannot_be_read() {
     let alice = identity("personal:alice");
@@ -13316,11 +13329,14 @@ async fn an_owed_floor_removal_is_left_to_the_verb_when_the_members_work_cannot_
     }
 
     assert_eq!(
-        owed.facts(&core, &alice),
-        (0, Some(rebuild_floor()), 0, 0, 2),
-        "(the removals Core was asked for, the removal still owed, the builds the host was \
-         asked for, the seats Core was asked for, the deliveries admitted) after two \
-         deliveries"
+        (
+            owed.facts(&core, &alice),
+            core.holds_work_asked.load(Ordering::SeqCst)
+        ),
+        ((0, Some(rebuild_floor()), 0, 0, 2), 1),
+        "((the removals Core was asked for, the removal still owed, the builds the host was \
+         asked for, the seats Core was asked for, the deliveries admitted), how often the \
+         bridge was asked whether the member holds work) after two deliveries"
     );
 }
 
@@ -13394,11 +13410,115 @@ async fn an_owed_floor_removal_of_a_member_retired_without_a_build_is_not_made_a
     }
 
     assert_eq!(
-        (owed.facts(&core, &alice), held_on(&core, &alice, &session)),
-        ((0, Some(rebuild_floor()), 0, 0, 2), (true, true)),
+        (
+            owed.facts(&core, &alice),
+            held_on(&core, &alice, &session),
+            core.holds_work_asked.load(Ordering::SeqCst)
+        ),
+        ((0, Some(rebuild_floor()), 0, 0, 2), (true, true), 1),
         "((the removals Core was asked for, the removal still owed, the builds the host was \
          asked for, the seats Core was asked for, the deliveries admitted), (whether Core \
-         holds a member, whether it holds it on its session)) after two deliveries"
+         holds a member, whether it holds it on its session), how often the bridge was asked \
+         whether the member holds work: the first delivery left the member to the verb) after \
+         two deliveries"
+    );
+}
+
+/// A member that takes up work while the host composes the build of its
+/// seat without the floor: the door asks whether the member holds work once
+/// more, after the compose and right before Core is asked, and leaves the
+/// member as it is. Core is asked for nothing, the delivery is admitted and
+/// the removal stays owed. The next delivery, which finds no work at either
+/// ask, takes the floor off.
+///
+/// Not red before this change, which adds the door. It is red when the ask
+/// after the compose is taken out: the first delivery then asks Core for
+/// the successor of a member that holds work.
+#[tokio::test]
+async fn an_owed_floor_removal_is_not_made_for_a_member_that_takes_up_work_during_the_compose() {
+    let alice = identity("personal:alice");
+    let session = SessionId::new();
+    let core = Arc::new(SeatCore {
+        one_step_successor: true,
+        admits_deliveries: true,
+        holds_work: StdMutex::new(Some(false)),
+        ..SeatCore::default()
+    });
+    let owed = OwedFloorRemoval::of(&core, &alice, &session).await;
+    // No work before the host is asked for the build, work after it.
+    lock(&core.holds_work_next).extend([Some(false), Some(true)]);
+
+    owed.runtime
+        .send(&alice, &text("while the member takes up work"))
+        .await
+        .expect("the member that kept its seat answers a delivery");
+    let took_up_work = (owed.facts(&core, &alice), held_on(&core, &alice, &session));
+
+    owed.runtime
+        .send(&alice, &text("after the work"))
+        .await
+        .expect("the delivery after the work is admitted");
+    let after_the_work = owed.facts(&core, &alice);
+
+    assert_eq!(
+        (took_up_work, after_the_work),
+        (
+            ((0, Some(rebuild_floor()), 1, 0, 1), (true, true)),
+            (1, None, 2, 0, 2)
+        ),
+        "(((the removals Core was asked for, the removal still owed, the builds the host was \
+         asked for, the seats Core was asked for, the deliveries admitted), (whether Core \
+         holds a member, whether it holds it on its session)) after a delivery during whose \
+         compose the member took up work, and the first five after the next delivery)"
+    );
+}
+
+/// One delivery that asks the door for the member's seat more than once
+/// (the governed door asks again at every bind, after its binder answered
+/// "not now") tries an owed removal at its first bind alone: a later bind
+/// asks the host for no build and warns of nothing.
+///
+/// RED before the door told a delivery's first bind from a later one: the
+/// later bind asked the host for a second build. The row asks the door
+/// itself; that the governed door names its later binds as such is read in
+/// its loop, since this fixture has no controller for a governed bind.
+#[tokio::test]
+async fn an_owed_floor_removal_is_tried_at_the_first_bind_of_a_delivery_alone() {
+    let alice = identity("personal:alice");
+    let session = SessionId::new();
+    let core = Arc::new(SeatCore {
+        one_step_successor: true,
+        admits_deliveries: true,
+        holds_work: StdMutex::new(Some(false)),
+        ..SeatCore::default()
+    });
+    let owed = OwedFloorRemoval::of(&core, &alice, &session).await;
+    // The host refuses every build from here on, so the removal stays owed
+    // and a second try would ask it again.
+    owed.customizer
+        .refuses_from
+        .store(owed.asked_before, Ordering::SeqCst);
+
+    owed.runtime
+        .seat_for_admission(&alice, None, None, super::DeliveryBind::First)
+        .await
+        .expect("the door seats nothing and answers the delivery's first bind");
+    let first_bind = owed.facts(&core, &alice);
+    owed.runtime
+        .seat_for_admission(&alice, None, None, super::DeliveryBind::Again)
+        .await
+        .expect("the door seats nothing and answers the delivery's later bind");
+    let later_bind = owed.facts(&core, &alice);
+
+    assert_eq!(
+        (first_bind, later_bind),
+        (
+            (0, Some(rebuild_floor()), 1, 0, 0),
+            (0, Some(rebuild_floor()), 1, 0, 0)
+        ),
+        "(the removals Core was asked for, the removal still owed, the builds the host was \
+         asked for, the seats Core was asked for, the deliveries admitted) after the first \
+         bind of one delivery and after a later bind of it"
     );
 }
 

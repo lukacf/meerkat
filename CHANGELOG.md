@@ -37,6 +37,45 @@ them.
 
 ### Breaking
 
+- **Rust hosts that write `GeminiProviderTag` in full, or match it field by
+  field:** `meerkat_core::lifecycle::run_primitive::GeminiProviderTag` gains
+  the public field `resolved_thinking_level`, an
+  `Option<GeminiResolvedThinkingLevel>`: the request-local thinking level
+  that the provider-neutral `reasoning_effort` writes on one request's own
+  copy of the tag for `xhigh` on Gemini 4 Hydrogen (see Added). A struct
+  literal that names every field no longer compiles until it names the new
+  one (`resolved_thinking_level: None`) or ends in `..Default::default()`,
+  and a pattern that names every field needs the new one or `..`; a literal
+  or a pattern that already ends that way is unaffected. Nothing serialized
+  changes: the field is never written to a wire form, a stored form or a
+  schema, a serialized tag that names it is refused as an unknown field, and
+  `GeminiThinkingLevel` keeps its four values. A custom LLM client that
+  reports a generateContent route on the Gemini API or on Vertex AI is
+  handed the level in this field and is the one to send it as
+  `thinkingLevel`; a client that reports no route is never handed it.
+
+- **Rust hosts that hold a session's operations registry or build a job
+  delivery sink (behavior change):** a
+  `meerkat_runtime::RuntimeOpsLifecycleRegistry` whose registration left its
+  session without an unregister (`owner_admission()` answers `Sealed`) now
+  refuses every change of an operation with
+  `OpsLifecycleError::OwnerRetired`. Up to 0.9.22 it applied the change in
+  memory and answered `Ok`. Its reads are unchanged.
+  `meerkat::JobAwaitCoordinator::apply_terminal` answers the new
+  `JobCompositionError::RegistryNotLive` when its registry is sealed or
+  retired and holds no wait on the job, where it answered `Ok`. A
+  `JobAwaitDeliverySink` built with the released constructor `new` answers
+  `JobDeliveryApplyError::Infrastructure` for that, so it now leaves
+  pending a delivery it used to acknowledge. The commonest case is a
+  delivery routed before its session was unregistered, for a job the
+  session does not await: the unregistered registry holds no wait on it.
+  A host that builds its sink for each route sees one pending pass, and
+  the route it builds next answers. The stock delivery hosts build their
+  sink with the new `JobAwaitDeliverySink::with_registration_now`, which
+  has the job's end told to the session's registration now and lets a
+  delivery for an unregistered session go on (see Fixed). No signature
+  changes, and `JobCompositionError` is `#[non_exhaustive]`.
+
 - **Rust hosts matching `ToolCatalogLoadRejectedReason` exhaustively:**
   `meerkat_core::ToolCatalogLoadRejectedReason` gains `HeldByAnotherSource`,
   after the last variant already published, `TemporarilyUnavailable`. No
@@ -45,6 +84,19 @@ them.
   `held_by_another_source` in a resolution of `tool_catalog_load`. It is the
   reason for a name the session already holds a load of from another source
   (see Fixed). The enum is in no wire schema and in no SDK type.
+
+- Behaviour-only (not measured by the gate), Rust API of `meerkat-runtime`:
+  `EphemeralRuntimeDriver::drain_events` and
+  `PersistentRuntimeDriver::drain_events` keep their signatures and return
+  the undrained runtime events oldest first, as before, but a driver now
+  keeps at most the newest 256 undrained events. With more than 256 events
+  undrained, a drain returns the newest 256 and the older ones are gone: a
+  caller that needs every event drains before more than 256 are undrained.
+  An operation of the driver that fails and rolls its state back still
+  removes the events it recorded; it does not bring back an event the bound
+  dropped in between. The doc comments of both methods state the bound.
+  Until now the record grew without bound for the life of a session, by
+  about 3 KiB a turn, and nothing in a stock host reads it.
 
 ### Added
 
@@ -57,9 +109,62 @@ them.
   refused run is reported once and no remote turn outcome is owed. Tests
   only; no product line changes.
 
+- Gemini 4 Hydrogen takes the `xhigh` reasoning effort. Google documents
+  four thinking levels for `gemini-4-hydrogen`: low, medium, high (its
+  default) and xhigh. A session, a turn or a mob profile that sets the
+  provider-neutral `reasoning_effort` to `xhigh` on that model is now sent
+  with `thinkingLevel: "xhigh"` on the Gemini API and on Vertex AI, and the
+  run reports the level as it reports any other. For Vertex AI the level is
+  documented for the model on Google Cloud's model page, while the API
+  reference's list of the field's values does not name it, and it is not
+  confirmed by a live request. If Google Cloud does not take the value, it
+  answers the request with an HTTP 400, which ends the turn as a provider
+  error that is not retried (`llm_failure`, `-32010` on JSON-RPC, with the
+  reason `llm_provider_error`, `provider_error_kind` `invalid_request` and
+  Google's message); choosing `high` avoids it. The level is chosen with
+  `reasoning_effort` only, on every surface that takes that setting (CLI,
+  JSON-RPC, REST, MCP, the Python, TypeScript and Web SDKs, mob profiles);
+  `models/catalog` lists it among the model's `reasoning_effort_levels`.
+  The Gemini `provider_tag` is not a way to choose it: its `thinking_level`
+  keeps the values `minimal`, `low`, `medium` and `high`, a tag that names
+  `xhigh` is still rejected when it is read, and the model's parameter
+  schema lists no `xhigh` for the tag. On the Code Assist backend, for
+  which Google publishes no thinking levels, `xhigh` on the model stays
+  refused as `unsupported_level` with `low`, `medium` and `high`. On GitHub
+  Copilot the level is never sent: the refusal's reason and list come from
+  the account's entry for the model, as for every level on that route
+  (`unsupported_level` with the levels the entry states among `low`,
+  `medium` and `high`; `supported_levels_unknown` or
+  `supported_levels_unavailable` when the entry states none or the
+  account's list is not loaded). A model fallback of a session at `xhigh`
+  skips a `gemini-4-hydrogen` target on either of those two routes. A turn
+  reasoning preference of `xhigh` is applied on the Gemini API and on
+  Vertex AI and recorded as not applied elsewhere. A turn that prefers
+  `xhigh` and falls back to `gemini-4-hydrogen` sends the retry itself
+  without it; the requests that follow on the target, in the same turn and
+  in later ones, are judged on the target's own route.
+  Nothing changes for a session that names no level (it sends no
+  thinking config, and the model thinks at its default) or for any other
+  Gemini model: `gemini-4-neon`, for which Google also documents `xhigh`,
+  keeps `low`, `medium` and `high`. For Rust hosts,
+  `GeminiResolvedThinkingLevel`, `GeminiThinkingLevel::from_effort_level`
+  and `GoogleBackendKind::documents_extended_thinking_levels` are new in
+  `meerkat-core` (see Breaking for the tag's new field).
+
 - Recovery controls cover terminal supervisor rotations alongside
   distinct-ID terminal history and verify rejection of malformed stored
   rotation receipts.
+
+- Python SDK: `MeerkatClient.present_decision` takes the generated
+  `DecisionPresentationRequest` of `meerkat.generated.types` beside the
+  mapping it took before, as the TypeScript client's `presentDecision`
+  already takes the generated type. The typed value is sent as the same
+  request a mapping sends, its `WireCanonicalPart` parts and its
+  `WirePresentationLink` as objects, with `link` and `max_part_bytes` left
+  out when they are `None`. Before this a typed value raised `TypeError`
+  when the request was encoded, because the client put the value itself
+  into the request. A mapping is sent as it is, as before. The client
+  checks neither form: the server answers for both.
 
 - RPC and Mob recovery controls verify that invalid host-constructed
   finite-routing state is refused and valid recovery remains accepted.
@@ -70,6 +175,91 @@ them.
   domains to 81 and neither-seen pairs to 6, using the completed Ci census.
   Deep limits remain unchanged.
 
+- WorkGraph waits: a holder that a claim names by the session owner key of a
+  mob member's session is woken as that member (see Fixed), which changes
+  what a deployment reads for such a holder. A holder that is a session no
+  member has, and every waiter that is a session, is woken as before.
+  - **In another realm.** Such a holder is woken only in the realm of the
+    member's own mob, and no longer in every realm. In the realm of another
+    mob, and in a realm that is no mob's, nobody is woken: the wait is told,
+    `owner_wake` reads `owed`, and the wake ends as `undeliverable` at the
+    wait's deadline plus seven days, as for a holder named by a member owner
+    key there.
+  - **After the member moved.** The member is woken in the session it is in
+    when the wake arrives, and no longer in the session the claim names. A
+    claim that names a session that has since ended no longer ends the wake
+    as `undeliverable` while the member goes on in another session. One
+    surface differs: the JSON-RPC server's session host answers nothing for
+    an archived session, as it does for a schedule's session target, so
+    there the wake of an archived session ends as before.
+  - **The form of the wake.** It is a member's wake: it is delivered by the
+    mob's host inside a fired occurrence of the wait's timer or its carrier,
+    its facts are the last line of the prompt, and a host that binds an
+    agent judges it by its schedule mandate as it judges a member's wake.
+  - **What the wake says.** On a store that keeps named audiences the wake
+    is judged for the key the claim wrote, as before, and once more for the
+    member under its member owner key: the member is told why the wait
+    ended only where the host gives the item to both, and otherwise only
+    that a wait on the item ended.
+  - **For a host.** A session host that implements
+    `SurfaceScheduleSessionHost::recover_session_target_identity` is now
+    asked by the wait host too, with a resumable session target, for each
+    holder named by a session owner key. The wait host keeps an answer that
+    names a member in memory for as long as the wake stays owed and its
+    passes reach the wake, and does not ask again; where the answer names
+    none, it asks again at each pass. The runtime-backed session host
+    answers from the member binding of the stored session. A session host
+    that keeps the trait's default states nothing, and its sessions are
+    woken as sessions, as before. `SurfaceScheduleMobHost::member_keyed` is
+    asked with the id that record names.
+
+- Generated TLA `OperationSource` samples now include optional `realm_id`
+  and `job_id` fields used by recovery helpers, preserving existing sample
+  order and counts.
+
+- Canonical TLC exclusivity checks evaluate proved guard prefixes before
+  unrelated bindings and order independent inputs by first guard use. The
+  compiler stays private to `xtask`; digest manifests and drift checks guard
+  the rescheduled companion, and failed checks retain exact inputs for
+  reproduction.
+
+- `meerkat-runtime`: mark the recovery fault-injection types
+  `RecoveryCandidateObservation` and `RecoveryCandidateHook` with `#[doc(hidden)]`.
+  These internal test-support helpers were introduced on main by #3526 and are
+  absent from published 0.9.22. Rust accessibility, fields, method signatures
+  and callback behavior are unchanged.
+
+- Web SDK (`@rkat/web`): an event whose `type` is outside the generated
+  inventory is refused with the SDK's `MeerkatError` and the code
+  `UNKNOWN_EVENT_TYPE`, the code the Python and TypeScript SDKs give the
+  same case. `Session.pollEvents()`, `Session.subscribe()`, a member's
+  `subscribe()`, `Mob.subscribeMemberEvents()` and `Mob.subscribeEvents()`
+  threw a plain `Error` for it, so a caller could tell it from another
+  refused frame only by the message text. The message is unchanged and the
+  value is still an `Error`. Its `name` is `MeerkatError` where it was
+  `Error`, so its string form starts with `MeerkatError:`. The read is
+  refused as before: the call still throws and returns no event. An event
+  without a `type`, and a `skills_resolved` or `skill_resolution_failed`
+  event whose payload fails its structural checks, still throw a plain
+  `Error` without a code.
+
+- A job delivery that meets the operations registry of a registration
+  removed without an unregister, while its session shows no other
+  registration, is applied one pass of the delivery owner later than
+  before (see Fixed). The pass that meets the registry applies nothing for
+  it and reports the session in `RuntimeDeliveryPass::blocked_sessions`,
+  and the owner applies the delivery at its next pass over it. The owner
+  runs no timer for this, and a registration alone starts no pass. It
+  takes a blocked session up again when an executor attachment is
+  committed as serving or the runtime signals that a run may have ended
+  (after each iteration and each exit of a runtime loop), for any session
+  of the runtime; when its continuation sources or the continuations it
+  owes change; when another delivery is committed for the same session's
+  runtime; and at a reconcile. On an idle runtime the delivery waits for
+  the first of these. The removal of a registration by an archive is the
+  case in which no registration follows: a delivery routed while the
+  archive held its recovered registration is applied at that next pass.
+
 - Finite-routing persistence tests replay captured fixtures without waiting
   for a host lease to expire, preserving the existing recovery checks.
 
@@ -79,6 +269,162 @@ them.
   field names with different payload types, including terminal-operation
   receipts. Distinct variant markers prevent TLC comparison errors without
   dropping samples; Rust kernels and stored formats are unchanged.
+
+- WorkGraph waits: at a wait's deadline, a holder that its claim names by
+  the session owner key of a mob member's session is woken as that member,
+  by the rule a holder named by a member owner key
+  (`mob/<mob_id>/agent/<id>`) already has. The session host's own stored
+  record of the session says whose member's session it is; the key, and who
+  wrote it, decide nothing. The member's mob host is asked which member it
+  wakes as a holder under the member's id, before the wake is delivered:
+  where it wakes none, nobody takes a turn, the wait is told, `owner_wake`
+  reads `owed`, and the wake ends as `undeliverable` at the wait's deadline
+  plus seven days.
+  - While the record of the session cannot be read, no member is woken and
+    the session is not woken in a member's place: the wake stays owed and
+    the host asks again, unless the session has ended, which ends the wake
+    as before.
+
+- On a GPT Live voice channel, a typed message no longer makes the previous
+  spoken request run again when the voice model then hands off with nothing
+  spoken. The voice model can create a delegation when the user has said
+  nothing since its previous delegation; the request handed to the member is
+  then that delegation's spoken request again, which is right while the
+  conversation is still about that request, and was also done when the user's
+  turn since then had been typed in the text chat. The member then did the
+  earlier spoken work a second time and the voice read its result out. A typed
+  turn now ends that: a delegation created after a typed turn is refused when
+  the user has spoken nothing since the previous delegation, like one on a
+  channel that has heard no request (nothing runs for it and the call
+  continues), and a request spoken after the typed turn runs once, as before.
+  Earlier releases with the public GPT Live channel are affected. Not covered,
+  so the earlier spoken request can still run again there: a reply that a
+  peer's message drove and that reached the voice as spoken commentary,
+  followed by a delegation with nothing spoken; a delegation created while a
+  typed turn is still running and none of its rows has been handed to the
+  voice channel yet (a row held behind the model's speech already counts); and
+  a delegation with nothing spoken where no turn was typed at all. Not covered
+  either: words the user spoke after the previous delegation and before a
+  typed turn are still handed to the member, as a request, by a delegation
+  created after the typed turn, whether the voice model had answered them
+  itself or they had joined the earlier request as the rest of its sentence.
+  In the other direction, when a typed turn's reply row arrives after the user
+  has spoken a newer request and that request's delegation was created, a
+  later delegation with nothing spoken is refused instead of running the newer
+  request again: nothing runs twice, and the user has to ask again. A refused
+  delegation gets no answer on the voice channel; how the voice model carries
+  on after one is not established.
+
+- On a GPT Live voice channel, words the user speaks later in a call no longer
+  count as the rest of an earlier request. When the voice model delegates what
+  the user has just said without having spoken since those words (the usual
+  shape of a delegation), the next thing the user said was treated as the rest
+  of that request if the voice model answered those words itself instead of
+  delegating them; if the job started for the earlier request was still
+  running or waiting to start, those words were also passed to it as part of
+  its request. There was no time limit, and a text turn in between changed
+  nothing, so the job could act on words that were not meant for it. Now only
+  the rest of the same sentence continues a request. The measure is the
+  provider's transcript, which gives each piece of the user's speech a
+  position, in steps of 0.2 s, that in recordings marks where the piece ends:
+  a piece positioned more than 2.2 s after the previous one is a new turn. The
+  ends of two such pieces are about 2.5 s apart, which leaves room for an
+  audible pause of up to about 1.6 s before words that take up to about 0.8 s
+  to say. The voice model answers the new turn or delegates it as a request of
+  its own, and none of it reaches the earlier job. Words inside that gap still
+  join the request, which is what carries on a request that was delegated at a
+  pause in mid-sentence. A transcript fragment without words (the transcriber
+  can deliver a lone space) is no word: it neither ends the sentence nor
+  counts as the user's previous word. A delegation that is refused for want of
+  a request now also ends an earlier request's continuation, as an accepted
+  one does. Earlier releases are affected. Not covered: two requests spoken
+  less than that apart are joined into one, since a request begun that quickly
+  cannot be told from the rest of the sentence; a longer pause inside one
+  request, or as much speech dropped by the transcript, splits the request, so
+  the rest is a new turn and the user may have to say it again; the bound of
+  2.2 s is derived from recordings of one provider model, in which a position
+  added at most 0.6 s to a pause, so before a longer piece of speech than any
+  recorded a shorter pause already splits a request; if a provider stream
+  reported positions that do not advance, the earlier behaviour would remain;
+  a word of the delegated sentence that the provider delivers out of order,
+  after the first word of something the user said after such a gap, is part of
+  that later turn and does not join the request (no recording shows that
+  order); and words of the same sentence that are still in an unfinished turn
+  when the user speaks again after such a gap (the voice model said nothing in
+  between) do not join the request either, because a turn joins a request
+  whole or not at all.
+
+- A job's end is no longer told to the operations registry of a
+  registration its session no longer has, and that registry no longer
+  replaces the session's stored operations row. Two paths take a
+  registration out of a session without unregistering it: a predecessor
+  settlement removes the registration it published for its drain, and an
+  archive removes the one it recovered. Neither closed that registration's
+  operations registry or ended its persistence worker. A job's delivery
+  routed while the registration stood kept the registry, told it the job's
+  end afterwards and was answered `Ok`, and the registry stored a snapshot
+  of its own over the session's operations row. Where the session had
+  registered again by then, the row lost what the new registration had
+  stored, and the new registration still held the wait as running, so its
+  next stored end took the job's end out of the row again: the end of an
+  awaited job was acknowledged and then lost. Both removals now seal the
+  registry before the registration leaves, which takes its persistence
+  worker's producer, and wait for that worker to end before the session
+  can register again. A caller that drops an archive's lease release or
+  terminal convergence during that wait lets the session register sooner;
+  the worker has nothing left to write by then. A sealed registry keeps
+  what it held readable, stores nothing and refuses every change of an
+  operation (see Breaking). That also holds for a registry sealed by a
+  durability reload: inside a run that the reload is tearing down, a
+  shell job call (a start, or a status, list or cancel call that has an
+  ended job's end still to apply), `mob_wait_ready` and `await_job` can
+  now be refused where they were answered. A run that goes on belongs to
+  a registration that stands, whose registry is open, so none of its
+  calls is answered differently. A delivery that meets a registry that is
+  no longer its session's is not acknowledged on that registry's word.
+  The stock delivery hosts ask the runtime for the registry of the
+  session's registration now and tell the job's end to the wait held
+  there, at most three times
+  (`JobAwaitDeliverySink::with_registration_now`, with the new
+  `SessionOperationsSource`). While the session shows no other registry, a
+  delivery routed with an unregistered registration goes on as before,
+  since an unregistered registry holds no running wait. One routed with a
+  sealed registration is left pending by that application, for one pass of
+  the delivery owner: the owner applies it again at its next pass over it,
+  through a route built then (see Changed). A registration the session has
+  by then is told the job's end. If the session still has none, the
+  delivery is acknowledged as any delivery for a session without a
+  registration is. The two removals are in the source since 0.9.0 (the
+  archive's) and 0.9.6 (the settlement's).
+
+- `meerkat-mob-mcp`: a healthy mob store is no longer quarantined by an
+  earlier load's late answer. A load of a mob's store books its result at
+  the end of its task, after the step that made the mob managed, and the
+  store's record was found by the store's path and judged by its phase
+  alone. When the mob was unloaded and its load admitted again in between,
+  the first load's result was booked against the second load's record: that
+  load was failed and the store was quarantined as `store_unavailable`,
+  with the cause
+  `the restore of this mob store ended without registering its mob`,
+  although the store was fine, and the second load's own completion was
+  then refused. One operation leads there: redefining a stopped mob
+  (`MobMcpState::mob_redefine`, which unloads its mob with no quiet time
+  and takes the next load itself) while another load of that mob, a
+  request's or the start's, has made the mob managed and has not booked its
+  result yet. The redefinition then answered
+  `MobMcpRedefineError::LoadFailed` with its new definition committed, and
+  the mob was listed as quarantined until the next lookup of it by id,
+  which re-attempts the restore and served the mob with the new definition.
+  The same booking held when the record had moved on to a re-attempt, and
+  an earlier attempt's late failure would have quarantined the store under
+  the class that failure carried (`resume_refused`, for one); no order of
+  the product is known in which an attempt fails that late. A load's or a
+  re-attempt's result is now booked only for the attempt the record
+  admitted last; an earlier attempt's result is returned to its caller and
+  changes nothing. Affected: 0.9.18 through 0.9.22. This does not bring
+  back a mob that is already quarantined this way in a running process: a
+  lookup of the mob by id re-attempts its restore, as for any store that
+  could not serve. No error code, wire shape or public type changes.
 
 - A session that had loaded a tool from the catalog (`tool_catalog_load`) is
   built again on a runtime registration that outlived its session's task.
@@ -143,6 +489,59 @@ them.
   as the entry above says), and on `held_by_another_source` the model
   should not retry the name. A session that had not loaded the name loads
   the other source's tool as usual.
+
+### Upgrade notes
+
+- Rolling back with `xhigh` on Gemini 4 Hydrogen. A session, a mob profile
+  or a member spec that holds `gemini-4-hydrogen` with `reasoning_effort`
+  `xhigh` is a form the releases before this one read and refuse: on
+  Google's own routes they answer `unsupported_level` with `supported`
+  `low`, `medium` and `high` when such a session is created or resumed and
+  when such a member is built. Nothing stored changes shape, and nothing
+  needs converting: where a rollback must stay possible, set the level of
+  those sessions and profiles to `high`, or clear it, before rolling back.
+
+### Known issues
+
+- Since 0.9.20, a WorkGraph wait with a near-zero timeout or a process stall
+  between timer arming and wait insertion can return successfully yet miss
+  its deadline wake. `workgraph_wait` arms the wait's timer, a one-off
+  schedule of the host due at `deadline_at`, and then stores the wait. A
+  timer that becomes due before the wait is stored can run first: its run
+  reads the due waits of the store, finds no such wait and completes, and a
+  timer has one run. The call still returns a valid receipt, and the wait
+  stays `waiting` with no wake owed. A `deadline_at` only milliseconds
+  ahead is enough for this, and so is a stall of the process between the
+  two steps that lasts past the deadline. A second cause has the same
+  result with the wait stored and no stall: a `deadline_at` with a part
+  below the millisecond. The timer is due at the deadline rounded down to
+  the millisecond, and the wait counts as due at the deadline rounded up.
+  A timer run that reads the clock inside the deadline's own millisecond
+  finds no wait due and completes, and the wait stays `waiting` with no
+  wake owed. A `deadline_at` given to the second or to the millisecond has
+  no such part and is not affected; a caller that sends the present time
+  plus a timeout at a finer precision usually sends one. Measured on one
+  host, with 300 such waits a second ahead in each run: on a release build
+  with in-memory stores 2 of 300 waits were left waiting, about 1 in 150;
+  on the same build over SQLite stores none of 300, the run reading its
+  clock about ten milliseconds after the due time there. No other host was
+  measured. In both cases the wait is not lost for good. A write of its
+  item that meets its condition ends it as before. A host also observes
+  every due wait of the store when it starts and at every run of any wait
+  schedule (another wait's timer, or a carrier), so the wait is timed out
+  then, later than its deadline, and owes its wakes from then on. A host
+  that binds an agent judges a wake by its wait's timer schedule, and a
+  host deletes a timer that has run while the store holds no wait under its
+  name: where the timer was deleted before the wait was stored, such a host
+  refuses the wait's wakes and they stay owed (the limit "A timer that is
+  gone, on a host that binds an agent" of the WorkGraph reference). No
+  stock host binds an agent. Until this is repaired, do not open a wait
+  whose `deadline_at` is only milliseconds ahead, send `deadline_at` at
+  whole-millisecond precision, and treat a wait that still reads `waiting`
+  after its `deadline_at` (`workgraph_wait_status`, `workgraph/waits`,
+  `rkat workgraph waits`) as one whose deadline wake may have been missed:
+  read the item itself. The 0.9.22 notes name neither cause, although both
+  apply to 0.9.20, 0.9.21 and 0.9.22. The repair is planned.
 
 ## [0.9.22] - 2026-12-10
 

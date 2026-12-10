@@ -1,0 +1,902 @@
+{
+  "version": 1,
+  "schema": "HostStoreWriterFenceMachine",
+  "ci": {
+    "requested_profile": "ci",
+    "admission_profile": "ci",
+    "disposition": "optimized",
+    "model_sha256": "e399dcf730177151f75b42021bcd84f7634f3b1269362f9265ef491561558530",
+    "config_sha256": "3234be5f9cf96ef5860095beb17ae538b75e715eb674a6543ccebee039b743c0",
+    "incoming_companion_sha256": "cd41a5e447663bc0a2f9cccc24e63af67dc109174922e0379e9bc395cb256a84",
+    "output_companion_sha256": "f8846b6cf52784630ecd50a0e9204f631e7bbe9c72ad242a51f4bf824cb358f0",
+    "admitted_transitions": {
+      "AcquireFailed": [
+        "WriterFenceAcquireOutcomeValues",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "AcquireGranted": [
+        "WriterFenceAcquireOutcomeValues",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "AcquireGrantedOutOfOrder": [
+        "WriterFenceAcquireOutcomeValues",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "AcquireHeldAtTakeover": [
+        "WriterFenceAcquireOutcomeValues",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "AcquireHeldByAnother": [
+        "WriterFenceAcquireOutcomeValues",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "AcquireHeldByOwnLease": [
+        "WriterFenceAcquireOutcomeValues",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "AcquireHeldByPossibleLateGrant": [
+        "WriterFenceAcquireOutcomeValues",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "AcquireHeldByRenewedHolder": [
+        "WriterFenceAcquireOutcomeValues",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "AcquireHeldByUnrenewedHolder": [
+        "WriterFenceAcquireOutcomeValues",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "AcquireTimedOut": [
+        "WriterFenceAcquireOutcomeValues",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "ListingClean": [
+        "WriterFenceListingOutcomeValues",
+        "0..2"
+      ],
+      "ListingFailed": [
+        "WriterFenceListingOutcomeValues",
+        "0..2"
+      ],
+      "ListingForeign": [
+        "WriterFenceListingOutcomeValues",
+        "0..2"
+      ],
+      "ListingOtherGrant": [
+        "WriterFenceListingOutcomeValues",
+        "0..2"
+      ],
+      "RenewAnsweredStopped": [
+        "WriterFenceRenewOutcomeValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "RenewFailedLive": [
+        "WriterFenceRenewOutcomeValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "RenewFencedOutLive": [
+        "WriterFenceRenewOutcomeValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "RenewFencedOutStopped": [
+        "WriterFenceRenewOutcomeValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "RenewStaleLive": [
+        "WriterFenceRenewOutcomeValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "RenewStaleStopped": [
+        "WriterFenceRenewOutcomeValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "RenewTimedOutLive": [
+        "WriterFenceRenewOutcomeValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "RenewedAfterTheWindow": [
+        "WriterFenceRenewOutcomeValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "RenewedInWindow": [
+        "WriterFenceRenewOutcomeValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "ResumeFencedOut": [
+        "WriterFenceRenewOutcomeValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "ResumeRenewFailed": [
+        "WriterFenceRenewOutcomeValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "ResumeRenewTimedOut": [
+        "WriterFenceRenewOutcomeValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "ResumeRenewed": [
+        "WriterFenceRenewOutcomeValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "ScopePoisonedAcquiring": [
+        "StringValues",
+        "ScopePoisonCauseValues"
+      ],
+      "ScopePoisonedAgainAcquiring": [
+        "StringValues",
+        "ScopePoisonCauseValues"
+      ],
+      "ScopePoisonedAgainLive": [
+        "StringValues",
+        "ScopePoisonCauseValues"
+      ],
+      "ScopePoisonedAgainProving": [
+        "StringValues",
+        "ScopePoisonCauseValues"
+      ],
+      "ScopePoisonedAgainResuming": [
+        "StringValues",
+        "ScopePoisonCauseValues"
+      ],
+      "ScopePoisonedAgainStopped": [
+        "StringValues",
+        "ScopePoisonCauseValues"
+      ],
+      "ScopePoisonedAgainWaitingOut": [
+        "StringValues",
+        "ScopePoisonCauseValues"
+      ],
+      "ScopePoisonedLive": [
+        "StringValues",
+        "ScopePoisonCauseValues"
+      ],
+      "ScopePoisonedProving": [
+        "StringValues",
+        "ScopePoisonCauseValues"
+      ],
+      "ScopePoisonedQuarantinedAcquiring": [
+        "StringValues",
+        "ScopePoisonCauseValues"
+      ],
+      "ScopePoisonedQuarantinedLive": [
+        "StringValues",
+        "ScopePoisonCauseValues"
+      ],
+      "ScopePoisonedQuarantinedProving": [
+        "StringValues",
+        "ScopePoisonCauseValues"
+      ],
+      "ScopePoisonedQuarantinedResuming": [
+        "StringValues",
+        "ScopePoisonCauseValues"
+      ],
+      "ScopePoisonedQuarantinedStopped": [
+        "StringValues",
+        "ScopePoisonCauseValues"
+      ],
+      "ScopePoisonedQuarantinedWaitingOut": [
+        "StringValues",
+        "ScopePoisonCauseValues"
+      ],
+      "ScopePoisonedResuming": [
+        "StringValues",
+        "ScopePoisonCauseValues"
+      ],
+      "ScopePoisonedStopped": [
+        "StringValues",
+        "ScopePoisonCauseValues"
+      ],
+      "ScopePoisonedWaitingOut": [
+        "StringValues",
+        "ScopePoisonCauseValues"
+      ]
+    },
+    "domain_recipes": {
+      "cfg:ScopePoisonCauseValues": "{\"PlanFailed\", \"Unsettled\", \"Refused\", \"Dropped\", \"PrepareFailed\", \"ImportFailed\", \"StrayTouch\", \"Adapter\"}",
+      "cfg:StringValues": "{\"alpha\"}",
+      "cfg:WriterFenceAcquireOutcomeValues": "{\"Granted\", \"Held\", \"Failed\", \"TimedOut\"}",
+      "cfg:WriterFenceListingOutcomeValues": "{\"Clean\", \"ForeignBatch\", \"Failed\"}",
+      "cfg:WriterFenceLostCauseValues": "{\"FencedOutRenew\", \"FencedOutCommit\", \"HeldByAnother\", \"HolderRenewed\", \"ForeignBatch\", \"FencedOutAfterReacquire\", \"TokenOrder\", \"AdapterRule\"}",
+      "cfg:WriterFenceRenewOutcomeValues": "{\"Renewed\", \"FencedOut\", \"Failed\", \"TimedOut\"}"
+    },
+    "binding_orders": {
+      "AcquireFailed": [
+        "outcome",
+        "token",
+        "lease_moved"
+      ],
+      "AcquireGranted": [
+        "outcome",
+        "token",
+        "lease_moved"
+      ],
+      "AcquireGrantedOutOfOrder": [
+        "outcome",
+        "token",
+        "lease_moved"
+      ],
+      "AcquireHeldAtTakeover": [
+        "outcome",
+        "token",
+        "lease_moved"
+      ],
+      "AcquireHeldByAnother": [
+        "outcome",
+        "token",
+        "lease_moved"
+      ],
+      "AcquireHeldByOwnLease": [
+        "outcome",
+        "token",
+        "lease_moved"
+      ],
+      "AcquireHeldByPossibleLateGrant": [
+        "outcome",
+        "token",
+        "lease_moved"
+      ],
+      "AcquireHeldByRenewedHolder": [
+        "outcome",
+        "token"
+      ],
+      "AcquireHeldByUnrenewedHolder": [
+        "outcome",
+        "token"
+      ],
+      "AcquireTimedOut": [
+        "outcome",
+        "token",
+        "lease_moved"
+      ],
+      "ListingClean": [
+        "token",
+        "outcome"
+      ],
+      "ListingFailed": [
+        "token",
+        "outcome"
+      ],
+      "ListingForeign": [
+        "token",
+        "outcome"
+      ],
+      "ListingOtherGrant": [
+        "token",
+        "outcome"
+      ],
+      "RenewAnsweredStopped": [
+        "outcome",
+        "renewed",
+        "current",
+        "in_window"
+      ],
+      "RenewFailedLive": [
+        "outcome",
+        "renewed",
+        "current",
+        "in_window"
+      ],
+      "RenewFencedOutLive": [
+        "outcome",
+        "renewed",
+        "current",
+        "in_window"
+      ],
+      "RenewFencedOutStopped": [
+        "outcome",
+        "renewed",
+        "current",
+        "in_window"
+      ],
+      "RenewStaleLive": [
+        "outcome",
+        "renewed",
+        "current",
+        "in_window"
+      ],
+      "RenewStaleStopped": [
+        "outcome",
+        "renewed",
+        "current",
+        "in_window"
+      ],
+      "RenewTimedOutLive": [
+        "outcome",
+        "renewed",
+        "current",
+        "in_window"
+      ],
+      "RenewedAfterTheWindow": [
+        "outcome",
+        "renewed",
+        "current"
+      ],
+      "RenewedInWindow": [
+        "outcome",
+        "renewed",
+        "current"
+      ],
+      "ResumeFencedOut": [
+        "outcome",
+        "renewed",
+        "current",
+        "in_window"
+      ],
+      "ResumeRenewFailed": [
+        "outcome",
+        "renewed",
+        "current",
+        "in_window"
+      ],
+      "ResumeRenewTimedOut": [
+        "outcome",
+        "renewed",
+        "current",
+        "in_window"
+      ],
+      "ResumeRenewed": [
+        "outcome",
+        "renewed",
+        "current",
+        "in_window"
+      ],
+      "ScopePoisonedAcquiring": [
+        "scope",
+        "cause"
+      ],
+      "ScopePoisonedAgainAcquiring": [
+        "scope",
+        "cause"
+      ],
+      "ScopePoisonedAgainLive": [
+        "scope",
+        "cause"
+      ],
+      "ScopePoisonedAgainProving": [
+        "scope",
+        "cause"
+      ],
+      "ScopePoisonedAgainResuming": [
+        "scope",
+        "cause"
+      ],
+      "ScopePoisonedAgainStopped": [
+        "scope",
+        "cause"
+      ],
+      "ScopePoisonedAgainWaitingOut": [
+        "scope",
+        "cause"
+      ],
+      "ScopePoisonedLive": [
+        "scope",
+        "cause"
+      ],
+      "ScopePoisonedProving": [
+        "scope",
+        "cause"
+      ],
+      "ScopePoisonedQuarantinedAcquiring": [
+        "scope",
+        "cause"
+      ],
+      "ScopePoisonedQuarantinedLive": [
+        "scope",
+        "cause"
+      ],
+      "ScopePoisonedQuarantinedProving": [
+        "scope",
+        "cause"
+      ],
+      "ScopePoisonedQuarantinedResuming": [
+        "scope",
+        "cause"
+      ],
+      "ScopePoisonedQuarantinedStopped": [
+        "scope",
+        "cause"
+      ],
+      "ScopePoisonedQuarantinedWaitingOut": [
+        "scope",
+        "cause"
+      ],
+      "ScopePoisonedResuming": [
+        "scope",
+        "cause"
+      ],
+      "ScopePoisonedStopped": [
+        "scope",
+        "cause"
+      ],
+      "ScopePoisonedWaitingOut": [
+        "scope",
+        "cause"
+      ]
+    }
+  },
+  "deep": {
+    "requested_profile": "deep",
+    "admission_profile": "deep",
+    "disposition": "optimized",
+    "model_sha256": "e399dcf730177151f75b42021bcd84f7634f3b1269362f9265ef491561558530",
+    "config_sha256": "b25c1bdadc0ce055b287eedbcaf43711eff4eb46dc96bb2e897270011e009499",
+    "incoming_companion_sha256": "cd41a5e447663bc0a2f9cccc24e63af67dc109174922e0379e9bc395cb256a84",
+    "output_companion_sha256": "f8846b6cf52784630ecd50a0e9204f631e7bbe9c72ad242a51f4bf824cb358f0",
+    "admitted_transitions": {
+      "AcquireFailed": [
+        "WriterFenceAcquireOutcomeValues",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "AcquireGranted": [
+        "WriterFenceAcquireOutcomeValues",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "AcquireGrantedOutOfOrder": [
+        "WriterFenceAcquireOutcomeValues",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "AcquireHeldAtTakeover": [
+        "WriterFenceAcquireOutcomeValues",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "AcquireHeldByAnother": [
+        "WriterFenceAcquireOutcomeValues",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "AcquireHeldByOwnLease": [
+        "WriterFenceAcquireOutcomeValues",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "AcquireHeldByPossibleLateGrant": [
+        "WriterFenceAcquireOutcomeValues",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "AcquireHeldByRenewedHolder": [
+        "WriterFenceAcquireOutcomeValues",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "AcquireHeldByUnrenewedHolder": [
+        "WriterFenceAcquireOutcomeValues",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "AcquireTimedOut": [
+        "WriterFenceAcquireOutcomeValues",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "ListingClean": [
+        "WriterFenceListingOutcomeValues",
+        "0..2"
+      ],
+      "ListingFailed": [
+        "WriterFenceListingOutcomeValues",
+        "0..2"
+      ],
+      "ListingForeign": [
+        "WriterFenceListingOutcomeValues",
+        "0..2"
+      ],
+      "ListingOtherGrant": [
+        "WriterFenceListingOutcomeValues",
+        "0..2"
+      ],
+      "RenewAnsweredStopped": [
+        "WriterFenceRenewOutcomeValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "RenewFailedLive": [
+        "WriterFenceRenewOutcomeValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "RenewFencedOutLive": [
+        "WriterFenceRenewOutcomeValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "RenewFencedOutStopped": [
+        "WriterFenceRenewOutcomeValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "RenewStaleLive": [
+        "WriterFenceRenewOutcomeValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "RenewStaleStopped": [
+        "WriterFenceRenewOutcomeValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "RenewTimedOutLive": [
+        "WriterFenceRenewOutcomeValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "RenewedAfterTheWindow": [
+        "WriterFenceRenewOutcomeValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "RenewedInWindow": [
+        "WriterFenceRenewOutcomeValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "ResumeFencedOut": [
+        "WriterFenceRenewOutcomeValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "ResumeRenewFailed": [
+        "WriterFenceRenewOutcomeValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "ResumeRenewTimedOut": [
+        "WriterFenceRenewOutcomeValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "ResumeRenewed": [
+        "WriterFenceRenewOutcomeValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "ScopePoisonedAcquiring": [
+        "StringValues",
+        "ScopePoisonCauseValues"
+      ],
+      "ScopePoisonedAgainAcquiring": [
+        "StringValues",
+        "ScopePoisonCauseValues"
+      ],
+      "ScopePoisonedAgainLive": [
+        "StringValues",
+        "ScopePoisonCauseValues"
+      ],
+      "ScopePoisonedAgainProving": [
+        "StringValues",
+        "ScopePoisonCauseValues"
+      ],
+      "ScopePoisonedAgainResuming": [
+        "StringValues",
+        "ScopePoisonCauseValues"
+      ],
+      "ScopePoisonedAgainStopped": [
+        "StringValues",
+        "ScopePoisonCauseValues"
+      ],
+      "ScopePoisonedAgainWaitingOut": [
+        "StringValues",
+        "ScopePoisonCauseValues"
+      ],
+      "ScopePoisonedLive": [
+        "StringValues",
+        "ScopePoisonCauseValues"
+      ],
+      "ScopePoisonedProving": [
+        "StringValues",
+        "ScopePoisonCauseValues"
+      ],
+      "ScopePoisonedQuarantinedAcquiring": [
+        "StringValues",
+        "ScopePoisonCauseValues"
+      ],
+      "ScopePoisonedQuarantinedLive": [
+        "StringValues",
+        "ScopePoisonCauseValues"
+      ],
+      "ScopePoisonedQuarantinedProving": [
+        "StringValues",
+        "ScopePoisonCauseValues"
+      ],
+      "ScopePoisonedQuarantinedResuming": [
+        "StringValues",
+        "ScopePoisonCauseValues"
+      ],
+      "ScopePoisonedQuarantinedStopped": [
+        "StringValues",
+        "ScopePoisonCauseValues"
+      ],
+      "ScopePoisonedQuarantinedWaitingOut": [
+        "StringValues",
+        "ScopePoisonCauseValues"
+      ],
+      "ScopePoisonedResuming": [
+        "StringValues",
+        "ScopePoisonCauseValues"
+      ],
+      "ScopePoisonedStopped": [
+        "StringValues",
+        "ScopePoisonCauseValues"
+      ],
+      "ScopePoisonedWaitingOut": [
+        "StringValues",
+        "ScopePoisonCauseValues"
+      ]
+    },
+    "domain_recipes": {
+      "cfg:ScopePoisonCauseValues": "{\"PlanFailed\", \"Unsettled\", \"Refused\", \"Dropped\", \"PrepareFailed\", \"ImportFailed\", \"StrayTouch\", \"Adapter\"}",
+      "cfg:StringValues": "{\"alpha\", \"beta\"}",
+      "cfg:WriterFenceAcquireOutcomeValues": "{\"Granted\", \"Held\", \"Failed\", \"TimedOut\"}",
+      "cfg:WriterFenceListingOutcomeValues": "{\"Clean\", \"ForeignBatch\", \"Failed\"}",
+      "cfg:WriterFenceLostCauseValues": "{\"FencedOutRenew\", \"FencedOutCommit\", \"HeldByAnother\", \"HolderRenewed\", \"ForeignBatch\", \"FencedOutAfterReacquire\", \"TokenOrder\", \"AdapterRule\"}",
+      "cfg:WriterFenceRenewOutcomeValues": "{\"Renewed\", \"FencedOut\", \"Failed\", \"TimedOut\"}"
+    },
+    "binding_orders": {
+      "AcquireFailed": [
+        "outcome",
+        "token",
+        "lease_moved"
+      ],
+      "AcquireGranted": [
+        "outcome",
+        "token",
+        "lease_moved"
+      ],
+      "AcquireGrantedOutOfOrder": [
+        "outcome",
+        "token",
+        "lease_moved"
+      ],
+      "AcquireHeldAtTakeover": [
+        "outcome",
+        "token",
+        "lease_moved"
+      ],
+      "AcquireHeldByAnother": [
+        "outcome",
+        "token",
+        "lease_moved"
+      ],
+      "AcquireHeldByOwnLease": [
+        "outcome",
+        "token",
+        "lease_moved"
+      ],
+      "AcquireHeldByPossibleLateGrant": [
+        "outcome",
+        "token",
+        "lease_moved"
+      ],
+      "AcquireHeldByRenewedHolder": [
+        "outcome",
+        "token"
+      ],
+      "AcquireHeldByUnrenewedHolder": [
+        "outcome",
+        "token"
+      ],
+      "AcquireTimedOut": [
+        "outcome",
+        "token",
+        "lease_moved"
+      ],
+      "ListingClean": [
+        "token",
+        "outcome"
+      ],
+      "ListingFailed": [
+        "token",
+        "outcome"
+      ],
+      "ListingForeign": [
+        "token",
+        "outcome"
+      ],
+      "ListingOtherGrant": [
+        "token",
+        "outcome"
+      ],
+      "RenewAnsweredStopped": [
+        "outcome",
+        "renewed",
+        "current",
+        "in_window"
+      ],
+      "RenewFailedLive": [
+        "outcome",
+        "renewed",
+        "current",
+        "in_window"
+      ],
+      "RenewFencedOutLive": [
+        "outcome",
+        "renewed",
+        "current",
+        "in_window"
+      ],
+      "RenewFencedOutStopped": [
+        "outcome",
+        "renewed",
+        "current",
+        "in_window"
+      ],
+      "RenewStaleLive": [
+        "outcome",
+        "renewed",
+        "current",
+        "in_window"
+      ],
+      "RenewStaleStopped": [
+        "outcome",
+        "renewed",
+        "current",
+        "in_window"
+      ],
+      "RenewTimedOutLive": [
+        "outcome",
+        "renewed",
+        "current",
+        "in_window"
+      ],
+      "RenewedAfterTheWindow": [
+        "outcome",
+        "renewed",
+        "current"
+      ],
+      "RenewedInWindow": [
+        "outcome",
+        "renewed",
+        "current"
+      ],
+      "ResumeFencedOut": [
+        "outcome",
+        "renewed",
+        "current",
+        "in_window"
+      ],
+      "ResumeRenewFailed": [
+        "outcome",
+        "renewed",
+        "current",
+        "in_window"
+      ],
+      "ResumeRenewTimedOut": [
+        "outcome",
+        "renewed",
+        "current",
+        "in_window"
+      ],
+      "ResumeRenewed": [
+        "outcome",
+        "renewed",
+        "current",
+        "in_window"
+      ],
+      "ScopePoisonedAcquiring": [
+        "scope",
+        "cause"
+      ],
+      "ScopePoisonedAgainAcquiring": [
+        "scope",
+        "cause"
+      ],
+      "ScopePoisonedAgainLive": [
+        "scope",
+        "cause"
+      ],
+      "ScopePoisonedAgainProving": [
+        "scope",
+        "cause"
+      ],
+      "ScopePoisonedAgainResuming": [
+        "scope",
+        "cause"
+      ],
+      "ScopePoisonedAgainStopped": [
+        "scope",
+        "cause"
+      ],
+      "ScopePoisonedAgainWaitingOut": [
+        "scope",
+        "cause"
+      ],
+      "ScopePoisonedLive": [
+        "scope",
+        "cause"
+      ],
+      "ScopePoisonedProving": [
+        "scope",
+        "cause"
+      ],
+      "ScopePoisonedQuarantinedAcquiring": [
+        "scope",
+        "cause"
+      ],
+      "ScopePoisonedQuarantinedLive": [
+        "scope",
+        "cause"
+      ],
+      "ScopePoisonedQuarantinedProving": [
+        "scope",
+        "cause"
+      ],
+      "ScopePoisonedQuarantinedResuming": [
+        "scope",
+        "cause"
+      ],
+      "ScopePoisonedQuarantinedStopped": [
+        "scope",
+        "cause"
+      ],
+      "ScopePoisonedQuarantinedWaitingOut": [
+        "scope",
+        "cause"
+      ],
+      "ScopePoisonedResuming": [
+        "scope",
+        "cause"
+      ],
+      "ScopePoisonedStopped": [
+        "scope",
+        "cause"
+      ],
+      "ScopePoisonedWaitingOut": [
+        "scope",
+        "cause"
+      ]
+    }
+  }
+}

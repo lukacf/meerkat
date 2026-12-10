@@ -82,11 +82,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `after_seq` and falls behind the rows kept is refused with `-32063`
   until it reads on from the oldest row kept (`resume_after_seq`), where
   it was answered every row before. And a request without a cursor is
-  answered the rows kept, not every row since the gateway started. The
-  Python and TypeScript SDKs of earlier releases do not know `-32063`:
-  they raise their plain `RpcError` with the `code` and the `data`, so
-  such a reader fails where it was answered before, and must catch that
-  error and read on from `data.resume_after_seq`. To keep the
+  answered the rows kept, not every row since the gateway started: once
+  the log has passed a limit that answer is short, and nothing in it says
+  so unless the request asks with `require_complete`. The Python and
+  TypeScript SDKs of earlier releases do not know `-32063`: they raise
+  their plain `RpcError` with the `code` and the `data`, so a reader that
+  fell behind fails where it was answered before, and must catch that
+  error and read on from `data.resume_after_seq`. Their `query_events`
+  cannot send `require_complete` either: a reader on an earlier SDK that
+  needs every row declares the log in the raw form,
+  `{"storage": "memory", "unbounded": true}`, or upgrades. To keep the
   earlier behaviour on this release's gateway, launch with
   `"unbounded": true` (`event_log.memory(unbounded=True)`,
   `eventLog.memory({ unbounded: true })`). An earlier gateway keeps every
@@ -99,7 +104,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   the new log had grown past its cursor, and then rows of the new log as
   if they followed the old ones. It is still answered that way once the
   new log is longer than the old cursor: compare `source_epoch` to notice
-  a restart.
+  a restart. An earlier SDK raises its plain `RpcError` for this refusal
+  too, where it returned an empty list.
 
 ### Fixed
 

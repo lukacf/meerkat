@@ -1496,10 +1496,7 @@ fn where_the_numbers_of_an_event_log_start() {
     assert!(first_seq_when(true, at(1_796_000_000)) < in_december_2026);
     // Never 0, which as a cursor means "no cursor".
     assert_eq!(first_seq_when(true, UNIX_EPOCH), 1);
-    assert_eq!(
-        first_seq_when(true, UNIX_EPOCH - Duration::from_secs(60)),
-        1
-    );
+    assert_eq!(first_seq_when(true, UNIX_EPOCH - Duration::from_mins(1)), 1);
 
     // A number given late in 2241 is below 2^53 and survives a double.
     let late_in_2241 = first_seq_when(true, at(8_580_000_000)) + 1_000_000;

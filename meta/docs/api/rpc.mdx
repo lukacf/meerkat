@@ -11175,7 +11175,11 @@ until it is within both; the newest row is always kept. The bytes are
 counted as the gateway holds a row in memory, which is several times the
 row's JSON: a short text delta row of about 430 bytes of JSON counts about
 1,400. A launch with `unbounded: true` keeps every row until the gateway
-stops, as every gateway before 0.9.23 did. A gateway that bounds its log
+stops, as every gateway before 0.9.23 did. A request reads the rows after
+its cursor until `limit` rows match, and copies only the rows it answers:
+one that selects few rows still reads every row kept, and an append waits
+while it reads. The limits bound that; `unbounded: true` does not. A
+gateway that bounds its log
 lists the feature capability `event_log_retention` in `meta/capabilities`;
 one that does not list it keeps every row, ignores `max_events`,
 `max_bytes`, `unbounded` and `require_complete`, and never answers `-32063`.
@@ -11208,7 +11212,9 @@ to have seen nothing: it is answered the rows the log holds, whether or not
 older rows were dropped. A reader that needs its selection whole sends
 `require_complete: true`; the request is then refused with the same `-32063`
 (`after_seq` is 0 in `data`) when rows of its selection were dropped, and
-`resume_after_seq` names where the rows kept start. A gateway from before
+`resume_after_seq` names where the rows kept start. Complete means every
+row this log took, the log of this gateway process: it holds no row of an
+earlier process (see **Across a restart**). A gateway from before
 0.9.23 ignores the key and keeps every row, so its answer is complete.
 
 **A cursor that is not of this log.** A request whose `after_seq` is greater

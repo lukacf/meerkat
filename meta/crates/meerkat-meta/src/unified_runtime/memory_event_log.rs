@@ -305,19 +305,20 @@ struct State {
 
 impl State {
     /// Take one appended row: keep it, unless the log holds its id or it
-    /// lies at or before the newest row dropped.
-    fn take(&mut self, event: PersistedEvent, bytes: u64) {
+    /// lies at or before the newest row dropped. A row that is not kept is
+    /// handed back, to be freed once the lock is released.
+    fn take(&mut self, event: PersistedEvent, bytes: u64) -> Option<PersistedEvent> {
         if self.ids.contains(event.id.as_str()) {
             // The ingestion engine sends a row again when it could not tell
             // that the store took it: the row is here.
-            return;
+            return Some(event);
         }
         if self.dropped_through.is_some_and(|mark| event.seq <= mark) {
             // Before the rows kept: a dropped row sent again, or a row that
             // arrives after rows above it were dropped. It is not kept, and
             // a reader of its selection is told so.
             self.note_dropped(&event);
-            return;
+            return Some(event);
         }
         let event = Arc::new(event);
         self.ids.insert(HeldId(Arc::clone(&event)));
@@ -328,9 +329,16 @@ impl State {
         if self.rows.back().is_none_or(|newest| newest.event.seq < seq) {
             self.rows.push_back(row);
         } else {
+            // A row below the newest one held. One engine hands a store its
+            // rows in rising order, and the rows of a batch it sends again
+            // are held and were ignored above, so a stock gateway does not
+            // come here. A host does when a second engine feeds a store the
+            // host kept (a new event log started over it): each such row is
+            // put in its place, which moves up to half the rows held.
             let at = self.rows.partition_point(|kept| kept.event.seq <= seq);
             self.rows.insert(at, row);
         }
+        None
     }
 
     /// Drop the oldest rows until the log is within `retention`. The newest
@@ -511,13 +519,21 @@ impl State {
 /// allocator takes.
 ///
 /// **Appending.** A row whose `id` the log holds is ignored, and so is a row
-/// at or before the newest row dropped: an append can be sent again.
+/// at or before the newest row dropped: an append can be sent again. An
+/// append works on its own batch and on the rows it drops, and frees both
+/// after it has let go of the lock. One engine sends its rows in rising
+/// `seq` order; a row below the newest row held (a second engine feeding
+/// the same store) is put in its place, which is the one append whose work
+/// grows with the rows held.
 ///
 /// **Querying.** A query selects by its mob and incarnation first, then by
 /// `since_ms`, `until_ms`, `member_id`, `event_types` and `after_seq`, and
 /// cuts to `limit`; it copies the rows it answers and no other, after it
-/// has let go of the lock, so an append does not wait for a copy. The other
-/// filters of [`EventQuery`] are not read.
+/// has let go of the lock, so an append does not wait for a copy. While it
+/// holds the lock it walks the rows after its cursor until `limit` rows
+/// match, comparing and copying nothing: a query that matches little walks
+/// every row held, which the limits bound and `unbounded` does not. The
+/// other filters of [`EventQuery`] are not read.
 ///
 /// **A reader behind the rows kept.** A query whose `after_seq` is 1 or more
 /// is refused with an [`EventLogCursorRefusal`] when a row it could have
@@ -735,15 +751,18 @@ impl EventLogStore for MemoryEventLogStore {
                 .map(|event| row_bytes(event, &mut pending))
                 .collect();
             drop(pending);
+            let mut not_kept = Vec::new();
             let mut freed = Vec::new();
             {
                 let mut state = self.state();
                 for (event, bytes) in events.into_iter().zip(sizes) {
-                    state.take(event, bytes);
+                    not_kept.extend(state.take(event, bytes));
                 }
                 state.trim(&self.retention, &mut freed);
             }
-            // Freed after the lock is released.
+            // Freed after the lock is released: the rows that were not
+            // kept, and the rows that were dropped.
+            drop(not_kept);
             drop(freed);
             Ok(())
         })

@@ -270,6 +270,21 @@ quarantined. `meta_store_conformance::chapters::mob_references` and
 holders in a plain `extension_mob_holders` table beside its ledgered
 tables, which Meta 0.9.2 ignores.
 
+A candidate launch (a mob spec built with
+`CompositionAuthority::NonAuthoritative`) does not open the document store
+for its tool bundles: it makes no store, applies no schema step to one and
+neither records nor replaces a holder. Its tool bundles are still built,
+over a store that refuses every call, and every mob it activates is bound
+quarantined, with `MobIdQuarantineReason::Unverifiable` and an error that
+names the candidate launch. The authoritative launch opens the store and
+decides each mob's holder as described above. What every launch still does
+with a document store that is there is read its schema ledger at startup,
+read-only, to refuse a predecessor's store. A candidate has tool bundle
+factories only: the builder refuses a supplied mob spec together with a
+document binding, a storage provider or a host store realm. See
+[Candidate launch](/reference/configuration#candidate-launch) for the rest
+of what a candidate does and does not do.
+
 The extension resolves the identity behind a session through Core's member
 history, which keeps every binding Core committed for an identity, including
 bindings from before the extension was enabled. A history Core cannot read

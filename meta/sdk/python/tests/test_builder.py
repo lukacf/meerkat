@@ -550,6 +550,23 @@ class TestBuilderChain:
         with pytest.raises(ValueError, match="must not be empty"):
             Meta.builder().provider_credentials_root("  ")
 
+    def test_session_identity_config_root_defaults_to_omitted(self):
+        params = MetaRuntime(Meta.builder()._config)._build_init_params()
+
+        assert "session_identity_config_root" not in params["runtime_options"]
+
+    def test_session_identity_config_root_sets_runtime_option(self, tmp_path):
+        root = tmp_path / "volume" / "meta"
+        b = Meta.builder()
+        assert b.session_identity_config_root(root) is b
+        params = MetaRuntime(b._config)._build_init_params()
+
+        assert params["runtime_options"]["session_identity_config_root"] == str(root)
+
+    def test_session_identity_config_root_rejects_empty_path(self):
+        with pytest.raises(ValueError, match="session_identity_config_root path must not be empty"):
+            Meta.builder().session_identity_config_root("  ")
+
     def test_member_route_defaults_to_omitted(self):
         params = MetaRuntime(Meta.builder()._config)._build_init_params()
 

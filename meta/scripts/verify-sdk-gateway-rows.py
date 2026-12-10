@@ -24,27 +24,38 @@ other:
 
 - a test file that names the gateway variable or the lookup is a named
   case's file, or is listed in the JSON file with a class and a reason;
-- a listed file exists, still reaches a gateway and is not a named case's
-  file as well;
+- a listed file exists and still reaches a gateway. It is not a named
+  case's file as well, with one exception: a file of the class
+  ``needs_more``, some of whose rows need more than a gateway, may have
+  named cases for its rows that need a gateway alone. A lane then requires
+  those rows and lets the file's other rows skip;
 - a named case exists: a Python case is a test function of its file, a
   TypeScript case is a test title in one of the check's files, and every
-  named file holds at least one named case.
+  named file holds at least one named case. A case of a parametrized Python
+  test carries its parameter in brackets, as its test id does
+  (``test_x[first]``); the function is what is looked up, not the parameter.
+  A TypeScript title is a whole string literal, or a template literal that
+  gives the case when its placeholders are filled.
 
 A file is judged by its text, not by what it runs: the JSON file's class
 ``no_gateway_row`` is for a file that names the variable and starts no
 gateway. ``--selftest`` runs the same check over small trees it writes and
 fails unless each of these defects is reported and a consistent tree passes.
+It checks each of its trees by a run of this script with ``--tree DIR``,
+the option that checks a meta directory other than the one that holds this
+script, and reads that run's exit status and output.
 
 The limits of that reading. A test file reaches a gateway, for this check,
 when its text names the variable or the lookup, or, in Python, when it
-imports from a test file that does (``from .test_x import name``). A Python
+imports from a test file that does (``from .test_x import name``, at the top
+of the file or inside a function, by a path of any length). A Python
 test file is one that pytest collects by its default patterns, ``test_*.py``
 and ``*_test.py``. The check does not see a gateway that a file reaches in
 another way:
 
 - through a helper it takes otherwise: from a module that is not a test
-  file, by ``import`` in place of ``from ... import``, or, in TypeScript,
-  from another test file;
+  file, by importing the test module itself (``import tests.test_x``,
+  ``from . import test_x``), or, in TypeScript, from another test file;
 - through a fixture of a ``conftest.py``;
 - through a fixture host: a process the test starts, which reads the
   variable itself;
@@ -52,16 +63,23 @@ another way:
 
 A file that reaches a gateway in one of these ways is named or listed by
 hand; nothing here asks for it.
+
+A named case is held only so far. The check does not see whether a Python
+case's parameter is one its test is given, or whether a TypeScript template
+is filled as a registration fills it: a case with a parameter no test has,
+or with a filling no registration gives, passes here and fails in its lane.
+Nor does it see which rows of a ``needs_more`` file need more than a
+gateway: a row of such a file that needs a gateway alone and is not named
+passes here, and no lane requires it.
 """
 
 from __future__ import annotations
 
 import argparse
 import ast
-import contextlib
-import io
 import json
 import re
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -212,19 +230,26 @@ def judge(
     tests: Path,
     readers: set[str],
     named: set[str],
-    listed: set[str],
+    listed: dict[str, dict],
     names_cases: str,
     problems: list[str],
 ) -> None:
     """One SDK's files against its named cases and its listed files."""
-    for file in sorted(readers - named - listed):
+    for file in sorted(readers - named - set(listed)):
         problems.append(
             f"{sdk}: {file} reaches a gateway and is neither a named case's file ({names_cases}) "
             f"nor listed in {LIST_NAME} with a class and a reason"
         )
-    for file in sorted(named & listed):
-        problems.append(f"{sdk}: {file} is a named case's file and is still listed in {LIST_NAME}")
-    for file in sorted(listed - readers):
+    for file in sorted(named & set(listed)):
+        # A file some of whose rows need more than a gateway may have named
+        # cases for the rows that need a gateway alone. A file of any other
+        # class is named or listed, not both.
+        if listed[file]["class"] != "needs_more":
+            problems.append(
+                f"{sdk}: {file} is a named case's file and is still listed in {LIST_NAME} "
+                f"with the class {listed[file]['class']}: only a needs_more file may be both"
+            )
+    for file in sorted(set(listed) - readers):
         state = "does not reach a gateway" if (tests / file).is_file() else "does not exist"
         problems.append(f"{sdk}: {file} is listed in {LIST_NAME} and {state}")
     for file in sorted(named):
@@ -245,7 +270,7 @@ def check(meta: Path) -> tuple[list[str], str]:
     except Unreadable as error:
         problems.append(str(error))
         cases_of = {}
-    judge("python", tests, set(readers), set(cases_of), set(listed["python"]), f"_GATEWAY_CASES in {PYTHON_NAMED}", problems)
+    judge("python", tests, set(readers), set(cases_of), listed["python"], f"_GATEWAY_CASES in {PYTHON_NAMED}", problems)
     for file, cases in sorted(cases_of.items()):
         if not cases:
             problems.append(f"python: {file} is in _GATEWAY_CASES with no case")
@@ -253,8 +278,10 @@ def check(meta: Path) -> tuple[list[str], str]:
             continue
         text = (tests / file).read_text(encoding="utf-8")
         for case in cases:
-            if not re.search(rf"^\s*(?:async\s+)?def {re.escape(case)}\(", text, flags=re.M):
-                problems.append(f"python: {file} defines no test {case}, which _GATEWAY_CASES names")
+            # The case of a parametrized test names its parameter in brackets.
+            function = case.split("[", 1)[0]
+            if not re.search(rf"^\s*(?:async\s+)?def {re.escape(function)}\(", text, flags=re.M):
+                problems.append(f"python: {file} defines no test {function}, which _GATEWAY_CASES names")
     parts.append(_summary("python", readers, cases_of, sum(len(cases) for cases in cases_of.values()), listed["python"]))
 
     tests = meta / TYPESCRIPT_TESTS
@@ -265,7 +292,7 @@ def check(meta: Path) -> tuple[list[str], str]:
         problems.append(str(error))
         files, cases = [], []
     judge(
-        "typescript", tests, set(readers), set(files), set(listed["typescript"]),
+        "typescript", tests, set(readers), set(files), listed["typescript"],
         f"runGatewayCases in {TYPESCRIPT_NAMED}", problems,
     )
     texts = {file: (tests / file).read_text(encoding="utf-8") for file in files if (tests / file).is_file()}
@@ -280,23 +307,45 @@ def check(meta: Path) -> tuple[list[str], str]:
     return problems, "Meta SDK gateway rows: " + "; ".join(parts)
 
 
+_TEMPLATE = re.compile(r"`([^`\n]*\$\{[^`\n]*)`")
+_PLACEHOLDER = re.compile(r"(\$\{[^}]*\})")
+
+
 def _titles(text: str, case: str) -> bool:
-    """Whether `text` holds `case` as a whole string literal, as a test title is."""
-    return any(f"{quote}{case}{quote}" in text for quote in "\"'`")
+    """Whether `text` holds `case` as a test title: a whole string literal, or
+    a template literal that gives `case` when its placeholders are filled. A
+    template with fewer than ten characters of its own is not taken: a bare
+    placeholder would stand for every title."""
+    if any(f"{quote}{case}{quote}" in text for quote in "\"'`"):
+        return True
+    for template in _TEMPLATE.findall(text):
+        pieces = _PLACEHOLDER.split(template)
+        if sum(len(piece) for piece in pieces[::2]) < 10:
+            continue
+        pattern = "".join(".+" if index % 2 else re.escape(piece) for index, piece in enumerate(pieces))
+        if re.fullmatch(pattern, case):
+            return True
+    return False
 
 
 def _summary(sdk: str, readers, named_files, case_count: int, listed: dict[str, dict]) -> str:
     classes = [entry["class"] for entry in listed.values()]
     counts = ", ".join(f"{classes.count(name)} {name}" for name in CLASSES if name in classes) or "none"
+    # The listed files that are named cases' files as well: the rows of such
+    # a file that need a gateway alone are named, the others are not.
+    both = sum(1 for file in listed if file in named_files)
+    in_part = f", {both} of them named in part" if both else ""
     return (
         f"{sdk}: {len(readers)} test files reach a gateway, {len(named_files)} named with "
-        f"{case_count} cases, {len(listed)} listed ({counts})"
+        f"{case_count} cases, {len(listed)} listed ({counts}){in_part}"
     )
 
 
 # --- self-test ---------------------------------------------------------------
 
 _ENTRY = {"class": "not_named_yet", "reason": "Needs only a built gateway."}
+# A file that is listed and named: one of its rows needs more than a gateway.
+_MIXED = {"class": "needs_more", "reason": "One of its two rows needs more; the other is a named case."}
 
 
 def _base() -> dict:
@@ -304,12 +353,17 @@ def _base() -> dict:
     reader = 'import os\n_GATEWAY_BIN = os.environ.get("META_GATEWAY_BIN", "")\n\n\ndef {name}():\n    pass\n'
     return {
         "python": {
-            "test_named_real_gateway.py": reader.format(name="test_one"),
+            "test_named_real_gateway.py": (
+                reader.format(name="test_one")
+                + '\n\n@pytest.mark.parametrize("kind", ["first", "second"])\ndef test_each(kind):\n    pass\n'
+            ),
             "test_listed_real_gateway.py": reader.format(name="test_two"),
             # Reaches the gateway by another module's name for the variable.
             "test_through_import.py": "from .shared import _GATEWAY_BIN\n\n\nasync def test_three():\n    pass\n",
             "live/test_deep.py": reader.format(name="test_four"),
             "test_plain.py": "def test_five():\n    pass\n",
+            # Imports from a test file that reaches no gateway: reaches none.
+            "test_through_plain.py": "from .test_plain import thing\n\n\ndef test_nine():\n    pass\n",
             # Reaches the gateway by the lookup, without naming the variable.
             "test_through_lookup.py": (
                 "from .gateway_lookup import find_gateway_as_written\n\n\ndef test_six():\n    pass\n"
@@ -320,13 +374,28 @@ def _base() -> dict:
             "other_real_gateway_test.py": reader.format(name="test_seven"),
             # Reaches the gateway by a helper of a test file that reaches one.
             "test_through_helper.py": (
-                "from .test_named_real_gateway import helper\n\n\ndef test_eight():\n    pass\n"
+                "from .shared import thing\nfrom .test_named_real_gateway import helper\n\n\n"
+                "def test_eight():\n    pass\n"
             ),
+            # One row needs a gateway alone and is named; the other needs
+            # more, so the file is listed as well, as `needs_more`.
+            "test_mixed_real_gateway.py": reader.format(name="test_alone") + "\n\ndef test_with_more():\n    pass\n",
         },
-        "cases": {"test_named_real_gateway.py": ("test_one",)},
+        "cases": {
+            "test_named_real_gateway.py": ("test_one", "test_each[first]", "test_each[second]"),
+            "test_mixed_real_gateway.py": ("test_alone",),
+        },
         "typescript": {
             "named-real-gateway.test.ts": (
                 'const gateway = process.env.META_RPC_GATEWAY_BIN;\nit("does the thing", { skip: !gateway }, () => {});\n'
+                # One title template for two registrations, and a template
+                # that is a bare placeholder and stands for no title.
+                'for (const kind of ["a builder", "a customizer"]) {\n'
+                "  it(`cuts the call of ${kind} at the limit`, { skip: !gateway }, () => {});\n"
+                # A template whose own text follows its placeholder, and is
+                # the ten characters a template needs at the least.
+                "  it(`${kind} goes away`, { skip: !gateway }, () => {});\n}\n"
+                "const label = `${gateway}`;\n"
             ),
             "listed-real-gateway.test.ts": (
                 'const gateway = process.env.META_RPC_GATEWAY_BIN;\nit("does another thing", { skip: !gateway }, () => {});\n'
@@ -339,9 +408,22 @@ def _base() -> dict:
             "plain.test.ts": 'it("needs nothing", () => {});\n',
             # Not a test file: the lookup itself.
             "gateway-lookup.ts": "export const NAME = process.env.META_RPC_GATEWAY_BIN;\n",
+            # One row needs a gateway alone and is named; the other needs
+            # more, so the file is listed as well, as `needs_more`.
+            "mixed-real-gateway.test.ts": (
+                'const gateway = process.env.META_RPC_GATEWAY_BIN;\nit("does a thing alone", { skip: !gateway }, () => {});\n'
+                'it("does a thing with more", { skip: !gateway || !process.env.MORE }, () => {});\n'
+            ),
         },
-        "check_files": ["named-real-gateway.test.ts"],
-        "check_cases": ["does the thing"],
+        "check_files": ["named-real-gateway.test.ts", "mixed-real-gateway.test.ts"],
+        "check_cases": [
+            "does the thing",
+            "cuts the call of a builder at the limit",
+            "cuts the call of a customizer at the limit",
+            "a builder goes away",
+            "a customizer goes away",
+            "does a thing alone",
+        ],
         "check": None,
         "list": {
             "description": ["A list for the self-test."],
@@ -352,11 +434,13 @@ def _base() -> dict:
                 "test_through_lookup.py": {"class": "no_gateway_row", "reason": "Rows of the lookup."},
                 "other_real_gateway_test.py": dict(_ENTRY),
                 "test_through_helper.py": dict(_ENTRY),
+                "test_mixed_real_gateway.py": dict(_MIXED),
             },
             "typescript": {
                 "listed-real-gateway.test.ts": dict(_ENTRY),
                 "through-lookup.test.ts": {"class": "no_gateway_row", "reason": "Rows of the lookup."},
                 "nested/deep-real-gateway.test.ts": {"class": "own_runner", "reason": "Run by its own runner."},
+                "mixed-real-gateway.test.ts": dict(_MIXED),
             },
         },
         "list_text": None,
@@ -410,8 +494,22 @@ def _defects() -> list[tuple[str, callable, str]]:
     def unlisted_helper(spec):
         del spec["list"]["python"]["test_through_helper.py"]
 
+    def unlisted_helper_in_a_function(spec):
+        spec["python"]["test_through_inner.py"] = (
+            "def test_ten():\n    from .test_named_real_gateway import helper\n\n    helper()\n"
+        )
+
+    def unlisted_helper_by_a_path(spec):
+        spec["python"]["test_through_path.py"] = "from .live.test_deep import helper\n\n\ndef test_eleven():\n    pass\n"
+
     def named_and_listed(spec):
         spec["list"]["python"]["test_named_real_gateway.py"] = dict(_ENTRY)
+
+    def named_and_listed_without_a_gateway_row(spec):
+        spec["list"]["python"]["test_mixed_real_gateway.py"]["class"] = "no_gateway_row"
+
+    def named_and_listed_for_its_own_runner(spec):
+        spec["list"]["typescript"]["mixed-real-gateway.test.ts"]["class"] = "own_runner"
 
     def listed_and_gone(spec):
         spec["list"]["python"]["test_gone.py"] = dict(_ENTRY)
@@ -429,10 +527,13 @@ def _defects() -> list[tuple[str, callable, str]]:
         spec["list"]["typescript"]["listed-real-gateway.test.ts"]["owner"] = "someone"
 
     def case_not_defined(spec):
-        spec["cases"] = {"test_named_real_gateway.py": ("test_one", "test_renamed_away")}
+        spec["cases"]["test_named_real_gateway.py"] = ("test_one", "test_renamed_away")
+
+    def parametrized_case_not_defined(spec):
+        spec["cases"]["test_named_real_gateway.py"] = ("test_one", "test_each_gone[first]")
 
     def no_case(spec):
-        spec["cases"] = {"test_named_real_gateway.py": ()}
+        spec["cases"]["test_named_real_gateway.py"] = ()
 
     def named_file_gone(spec):
         spec["cases"]["test_absent_real_gateway.py"] = ("test_six",)
@@ -453,7 +554,30 @@ def _defects() -> list[tuple[str, callable, str]]:
         spec["check_cases"].append("does a thing no file holds")
 
     def title_only_in_part(spec):
-        spec["check_cases"] = ["does the"]
+        spec["check_cases"] = ["does the", "does a thing alone"]
+
+    def title_only_part_of_a_template(spec):
+        spec["check_cases"] = ["does the thing", "cuts the call of a builder", "does a thing alone"]
+
+    def title_goes_on_after_a_template(spec):
+        spec["check_cases"].append("cuts the call of a builder at the limit and more")
+
+    def title_fills_a_placeholder_with_nothing(spec):
+        spec["check_cases"].append("cuts the call of  at the limit")
+
+    def title_from_a_template_with_too_little_text(spec):
+        # Nine characters of its own, one fewer than a template needs.
+        spec["typescript"]["named-real-gateway.test.ts"] += (
+            "it(`${kind} is short`, { skip: !gateway }, () => {});\n"
+        )
+        spec["check_cases"].append("a builder is short")
+
+    def title_differs_where_a_template_has_a_full_stop(spec):
+        # A template's own text is taken as it is written, not as a pattern.
+        spec["typescript"]["named-real-gateway.test.ts"] += (
+            "it(`${kind} ends here.`, { skip: !gateway }, () => {});\n"
+        )
+        spec["check_cases"].append("a builder ends here!")
 
     def check_file_without_a_case(spec):
         del spec["list"]["typescript"]["listed-real-gateway.test.ts"]
@@ -490,8 +614,19 @@ def _defects() -> list[tuple[str, callable, str]]:
          "python: other_real_gateway_test.py reaches a gateway and is neither"),
         ("a Python file that imports a helper of a test file that reaches a gateway", unlisted_helper,
          "python: test_through_helper.py reaches a gateway and is neither"),
-        ("a named file is still listed", named_and_listed,
-         "python: test_named_real_gateway.py is a named case's file and is still listed"),
+        ("a Python file that imports such a helper inside a function", unlisted_helper_in_a_function,
+         "python: test_through_inner.py reaches a gateway and is neither"),
+        ("a Python file that imports such a helper by a longer path", unlisted_helper_by_a_path,
+         "python: test_through_path.py reaches a gateway and is neither"),
+        ("a named file is still listed as not named yet", named_and_listed,
+         "python: test_named_real_gateway.py is a named case's file and is still listed in "
+         "scripts/sdk-gateway-rows.json with the class not_named_yet: only a needs_more file may be both"),
+        ("a named file is listed as one that starts no gateway", named_and_listed_without_a_gateway_row,
+         "python: test_mixed_real_gateway.py is a named case's file and is still listed in "
+         "scripts/sdk-gateway-rows.json with the class no_gateway_row: only a needs_more file may be both"),
+        ("a named file is listed as one its own runner runs", named_and_listed_for_its_own_runner,
+         "typescript: mixed-real-gateway.test.ts is a named case's file and is still listed in "
+         "scripts/sdk-gateway-rows.json with the class own_runner: only a needs_more file may be both"),
         ("a listed file does not exist", listed_and_gone, "python: test_gone.py is listed in scripts/sdk-gateway-rows.json and does not exist"),
         ("a listed file reaches no gateway", listed_without_a_gateway,
          "python: test_plain.py is listed in scripts/sdk-gateway-rows.json and does not reach a gateway"),
@@ -502,6 +637,8 @@ def _defects() -> list[tuple[str, callable, str]]:
          "typescript: listed-real-gateway.test.ts reaches a gateway and is neither"),
         ("a Python named case is not a test of its file", case_not_defined,
          "python: test_named_real_gateway.py defines no test test_renamed_away"),
+        ("a parametrized Python named case whose function is not a test of its file", parametrized_case_not_defined,
+         "python: test_named_real_gateway.py defines no test test_each_gone, which"),
         ("a Python named file has no case", no_case, "python: test_named_real_gateway.py is in _GATEWAY_CASES with no case"),
         ("a Python named file does not exist", named_file_gone,
          "python: test_absent_real_gateway.py is named (_GATEWAY_CASES in sdk/python/tests/conftest.py) and does not exist"),
@@ -516,6 +653,18 @@ def _defects() -> list[tuple[str, callable, str]]:
          'typescript: no file of the gateway check holds a test titled "does a thing no file holds"'),
         ("a TypeScript named case is only a part of a title", title_only_in_part,
          'typescript: no file of the gateway check holds a test titled "does the"'),
+        ("a TypeScript named case fills only a part of a title template", title_only_part_of_a_template,
+         'typescript: no file of the gateway check holds a test titled "cuts the call of a builder"'),
+        ("a TypeScript named case goes on after its title template ends", title_goes_on_after_a_template,
+         'typescript: no file of the gateway check holds a test titled "cuts the call of a builder at the limit and more"'),
+        ("a TypeScript named case fills a placeholder with nothing", title_fills_a_placeholder_with_nothing,
+         'typescript: no file of the gateway check holds a test titled "cuts the call of  at the limit"'),
+        ("a TypeScript named case fills a template with nine characters of its own",
+         title_from_a_template_with_too_little_text,
+         'typescript: no file of the gateway check holds a test titled "a builder is short"'),
+        ("a TypeScript named case differs where its template has a full stop",
+         title_differs_where_a_template_has_a_full_stop,
+         'typescript: no file of the gateway check holds a test titled "a builder ends here!"'),
         ("a file of the check holds none of its cases", check_file_without_a_case,
          "typescript: listed-real-gateway.test.ts is run by the gateway check and holds none of its named cases"),
         ("a file of the check does not exist", check_file_gone, "typescript: absent-real-gateway.test.ts is named"),
@@ -527,17 +676,31 @@ def _defects() -> list[tuple[str, callable, str]]:
     ]
 
 
+def _run(*arguments: str) -> tuple[int, str, str]:
+    """What a run of this script with `arguments` does: its exit status,
+    what it prints, and what it prints to the error stream. The run is a
+    process of its own, so that the status is the one a caller gets."""
+    run = subprocess.run(
+        [sys.executable, str(Path(__file__).resolve()), *arguments],
+        capture_output=True,
+        encoding="utf-8",
+        check=False,
+    )
+    return run.returncode, run.stdout, run.stderr
+
+
 def _reported(root: Path) -> tuple[int, str, str]:
-    """What a run of the check does with the tree under `root`: its exit
-    status, what it prints, and what it prints to the error stream."""
-    printed, errors = io.StringIO(), io.StringIO()
-    with contextlib.redirect_stdout(printed), contextlib.redirect_stderr(errors):
-        status = report(root)
-    return status, printed.getvalue(), errors.getvalue()
+    """What a run of this script does with the tree under `root`."""
+    return _run("--tree", str(root))
 
 
 def selftest() -> int:
     failures = []
+    # The status is read from the run, not taken from what the run printed:
+    # a run that ends over an option the script does not have has status 2.
+    status, _, errors = _run("--no-such-option")
+    if status != 2 or not errors:
+        failures.append(f"a run with an option the script does not have: the exit status is {status}")
     with tempfile.TemporaryDirectory(prefix="meta-sdk-gateway-rows-") as scratch:
         root = Path(scratch) / "consistent"
         _write(root, _base())
@@ -545,9 +708,10 @@ def selftest() -> int:
         if status != 0 or errors:
             failures.append(f"the consistent tree: the exit status is {status} and the reports are {errors!r}")
         expected = (
-            "Meta SDK gateway rows: python: 7 test files reach a gateway, 1 named with 1 cases, 6 listed "
-            "(1 no_gateway_row, 1 own_runner, 4 not_named_yet); typescript: 4 test files reach a gateway, "
-            "1 named with 1 cases, 3 listed (1 no_gateway_row, 1 own_runner, 1 not_named_yet)\n"
+            "Meta SDK gateway rows: python: 8 test files reach a gateway, 2 named with 4 cases, 7 listed "
+            "(1 no_gateway_row, 1 own_runner, 1 needs_more, 4 not_named_yet), 1 of them named in part; "
+            "typescript: 5 test files reach a gateway, 2 named with 6 cases, 4 listed "
+            "(1 no_gateway_row, 1 own_runner, 1 needs_more, 1 not_named_yet), 1 of them named in part\n"
         )
         if printed != expected:
             failures.append(f"the consistent tree's summary is {printed!r}")
@@ -565,7 +729,9 @@ def selftest() -> int:
     for failure in failures:
         print(f"error: {failure}", file=sys.stderr)
     if failures:
-        return 1
+        # Leaves here: the self-test's own failure does not pass through the
+        # entry below, whose exit status is one of the things it holds.
+        sys.exit(1)
     print(f"Meta SDK gateway rows self-test: the consistent tree passed and each of {len(defects)} defects was reported")
     return 0
 
@@ -593,8 +759,12 @@ def main(argv: list[str]) -> int:
         f"file or is listed in meta/{LIST_NAME} with a class and a reason."
     )
     parser.add_argument("--selftest", action="store_true", help="run the check over trees with one defect each")
+    parser.add_argument(
+        "--tree", type=Path, default=META, metavar="DIR",
+        help="the meta directory to check (default: the one that holds this script)",
+    )
     args = parser.parse_args(argv)
-    return selftest() if args.selftest else report(META)
+    return selftest() if args.selftest else report(args.tree)
 
 
 if __name__ == "__main__":

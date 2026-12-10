@@ -2676,8 +2676,7 @@ where
         // the operator-instruction lowering derives from it.
         self.operator_instruction_lowering = None;
         self.session = pending.next_session;
-        self.tool_application_observations
-            .refresh(self.session.messages());
+        self.tool_application_observations.refresh(&self.session);
         self.durable_row_floor = self.session.messages().len();
         tracing::warn!(model = %self.client.model(), provider = %self.client.provider().as_str(), "model fallback committed");
         let _ = crate::event_tap::tap_emit(
@@ -3262,8 +3261,7 @@ where
             // the operator-instruction lowering derives from it.
             self.operator_instruction_lowering = None;
             self.session = next_session;
-            self.tool_application_observations
-                .refresh(self.session.messages());
+            self.tool_application_observations.refresh(&self.session);
             self.durable_row_floor = self.session.messages().len();
             let _ = crate::event_tap::tap_emit(
                 &self.event_tap,
@@ -4885,6 +4883,7 @@ where
             self.pending_compaction_boundary_index = None;
             self.pending_compaction_request_pressure = None;
             self.pending_compaction_request_budget = None;
+            self.composed_boundary_measures = None;
             self.post_compaction_pressure_check = None;
         }
         let Some(handle) = self.turn_state_handle.as_deref() else {
@@ -5000,6 +4999,30 @@ where
         }
     }
 
+    /// Test builds check every measure a compaction check takes from the
+    /// request composition against a projection made again, as they check
+    /// every witness-served transcript digest: a fact of the session that
+    /// the projection reads and [`crate::session::ModelBoundaryInputs`]
+    /// does not name fails here, in whichever test meets it. The repeated
+    /// passes are not counted.
+    #[cfg(test)]
+    fn cross_check_composed_boundary_measures(
+        &self,
+        measures: &crate::agent::compact::BoundaryMeasures,
+    ) {
+        let _uncounted = crate::digest_observability::pause_transcript_pass_counting();
+        let projected = self
+            .session
+            .messages_for_model_boundary()
+            .map(|projection| crate::agent::compact::BoundaryMeasures::of(&projection));
+        assert_eq!(
+            projected.as_ref(),
+            Ok(measures),
+            "a compaction check took the measures of a model boundary projection the session \
+             no longer makes"
+        );
+    }
+
     /// Tell the model that a compaction is near, once per compaction cycle
     /// and only when the handover tool is in the session's surface: one
     /// `Generic` notice whose runtime-notice block (category
@@ -5010,6 +5033,9 @@ where
     /// model cannot call. A notice counts for the current cycle when its
     /// boundary is past the session's last compaction, so the cycle is read
     /// from the transcript and the cadence and nothing else is stored.
+    ///
+    /// The caller asks only for an agent whose host has the notice on
+    /// (`tells_compaction_is_near`).
     fn tell_compaction_is_near(&mut self, session_boundary_index: u64) {
         let handover_tool = crate::compact::COMPACTION_HANDOVER_TOOL_NAME;
         if !self
@@ -5151,6 +5177,7 @@ where
                 };
                 let provider_request_pressure = self.pending_compaction_request_pressure.take();
                 let request_context_budget = self.pending_compaction_request_budget.take();
+                let composed_boundary_measures = self.composed_boundary_measures.take();
                 if let Some(compactor) = self.compactor.clone() {
                     // No checkpoint here. The round's second commit, which
                     // precedes this boundary, moved a HeadCanonical session's
@@ -5160,7 +5187,57 @@ where
                     // the run wrote after that rewrite; the next round's
                     // first commit, which follows the response, carries the
                     // cursor that names the run.
-                    let model_messages = self.session.messages_for_model_boundary()?;
+                    //
+                    // The check reads two things of the session's model
+                    // boundary projection: how many rows it holds and what
+                    // they weigh. The request of this boundary was composed
+                    // from that projection and measured it, so the check
+                    // takes those measures while the session still projects
+                    // the same boundary, and makes no second projection.
+                    // Otherwise it projects here as before.
+                    //
+                    // Two things can stand between a composition and the
+                    // check that takes its measures. Within a run, one
+                    // write of the session: a refused model operation
+                    // appends its notice. And a drop of the run's future: a
+                    // run dropped between its composition and its check, at
+                    // the hydration await for one, leaves its parked check
+                    // and its measures, because a suspension clears neither
+                    // and a cancellation clears them only through the
+                    // terminal effect of a run the turn authority still
+                    // holds. The next run's first check then runs before
+                    // any composition of its own and takes them, and the
+                    // same comparison decides whether they serve it.
+                    //
+                    // A check that finds no measures projects as well: the
+                    // retry loop's, which runs after the boundary's check
+                    // took them. A fallback installs another session only
+                    // there, in its switch, or afterwards, when a switch
+                    // whose run was dropped inside it is settled; the
+                    // measures were taken before either.
+                    //
+                    // The projection itself is needed only by a check that
+                    // compacts, which makes it below.
+                    let (boundary_measures, model_messages) = match composed_boundary_measures
+                        .and_then(|composed| composed.for_session(&self.session))
+                    {
+                        Some(measures) => {
+                            #[cfg(test)]
+                            self.cross_check_composed_boundary_measures(&measures);
+                            (measures, None)
+                        }
+                        None => {
+                            let model_messages = self.session.messages_for_model_boundary()?;
+                            (
+                                crate::agent::compact::BoundaryMeasures::of(&model_messages),
+                                Some(model_messages),
+                            )
+                        }
+                    };
+                    // What the model's view is made from as the check begins,
+                    // for the comparison a check that compacts makes below.
+                    #[cfg(test)]
+                    let boundary_at_check_start = self.session.model_boundary_inputs();
                     let last_guarded_boundary = [
                         self.compaction_cadence.last_compaction_boundary_index,
                         self.compaction_cadence
@@ -5193,8 +5270,8 @@ where
                                 appended_rows: self.session.messages().get(rows..)?,
                             })
                         });
-                    let mut ctx = crate::agent::compact::build_compaction_context(
-                        &model_messages,
+                    let mut ctx = crate::agent::compact::build_compaction_context_from_measures(
+                        &boundary_measures,
                         self.last_input_tokens,
                         answered_request,
                         request_context_budget,
@@ -5247,8 +5324,14 @@ where
                     // A check that does not compact tells the model, once
                     // per compaction cycle, when a compaction is near: what
                     // it must not lose it can still write down from the
-                    // turns it has in front of it.
-                    if !compacts && compactor.compaction_is_near(&ctx) {
+                    // turns it has in front of it. A host that switched the
+                    // notice off is asked nothing here: the handover tool
+                    // and the carry of what it recorded do not depend on
+                    // the notice.
+                    if !compacts
+                        && self.tells_compaction_is_near
+                        && compactor.compaction_is_near(&ctx)
+                    {
                         self.tell_compaction_is_near(current_boundary_index);
                     }
                     if compacts {
@@ -5301,6 +5384,27 @@ where
                                 ))
                             })?;
                             continue;
+                        };
+                        // The model's view of the transcript as this check
+                        // found it, which the summary is written from. A
+                        // check that took the composition's measures makes
+                        // it here: nothing the projection reads changed
+                        // since the check began (test builds compare), and
+                        // it stands before everything below that changes a
+                        // row (the media externalization does), where the
+                        // check's own projection stood.
+                        let model_messages = match model_messages {
+                            Some(model_messages) => model_messages,
+                            None => {
+                                #[cfg(test)]
+                                assert_eq!(
+                                    self.session.model_boundary_inputs(),
+                                    boundary_at_check_start,
+                                    "a compaction check changed what the model's view is made \
+                                     from before it projected the transcript it summarizes"
+                                );
+                                self.session.messages_for_model_boundary()?
+                            }
                         };
                         self.tool_application_observations.invalidate();
                         let rollback_state = crate::agent::CompactionRollbackState {
@@ -5825,7 +5929,7 @@ where
                                         None => {
                                             self.session = compacted_session;
                                             self.tool_application_observations
-                                                .refresh(self.session.messages());
+                                                .refresh(&self.session);
                                             self.durable_row_floor = self.session.messages().len();
                                             (true, true)
                                         }
@@ -5960,7 +6064,7 @@ where
                                                                 if adopted {
                                                                     self.session = compacted_session;
                                                                     self.tool_application_observations
-                                                                        .refresh(self.session.messages());
+                                                                        .refresh(&self.session);
                                                                     self.durable_row_floor = self.session.messages().len();
                                                                     if self
                                                                         .in_flight_compaction_stage
@@ -6102,8 +6206,7 @@ where
                                     ),
                                 );
                             }
-                            self.tool_application_observations
-                                .refresh(self.session.messages());
+                            self.tool_application_observations.refresh(&self.session);
                             if rewrite_committed {
                                 // The rewrite may have folded the run's own
                                 // completed rounds into a summary (when nothing
@@ -6591,8 +6694,7 @@ where
         // A committed rewrite that folded away the block of a product
         // guidance given at a run start returns that guidance to deferred.
         self.observe_guidance_folds();
-        self.tool_application_observations
-            .refresh(self.session.messages());
+        self.tool_application_observations.refresh(&self.session);
         self.durable_row_floor = self.session.messages().len();
         if let Some(transaction) = self.compaction_transaction.as_mut() {
             transaction.phase = crate::agent::CompactionTransactionPhase::RuntimeCommitted {
@@ -6838,8 +6940,7 @@ where
             restored_cadence.last_context_refusal_boundary_index =
                 attempted_cadence.last_context_refusal_boundary_index;
             self.session = restored_session;
-            self.tool_application_observations
-                .refresh(self.session.messages());
+            self.tool_application_observations.refresh(&self.session);
             // Durable boundary appends applied after the capture are gone
             // from the restored image.
             self.transient_turn_context_state
@@ -7677,7 +7778,7 @@ where
         } else {
             Some(
                 self.tool_application_observations
-                    .begin_run(run_id.clone(), self.session.messages()),
+                    .begin_run(run_id.clone(), &self.session),
             )
         };
         // Open the first actor-local boundary generation before the first
@@ -9529,8 +9630,7 @@ where
             .reserved_assistant_message
             .get_or_insert_with(crate::types::AssistantMessageId::mint);
 
-        self.tool_application_observations
-            .refresh(self.session.messages());
+        self.tool_application_observations.refresh(&self.session);
         if !in_extraction {
             emit_phase_event!(
                 self,
@@ -9815,7 +9915,7 @@ where
             .collect::<Vec<_>>();
         let base_context_count = self.active_turn_request_contexts.len();
         self.active_turn_request_contexts.extend(boundary_contexts);
-        let request_messages = self.llm_messages_for_boundary(!prepared.in_extraction);
+        let composed = self.llm_messages_for_boundary(!prepared.in_extraction);
         self.active_turn_request_contexts
             .truncate(base_context_count);
         for event in applied_durable.into_iter().flatten() {
@@ -9823,9 +9923,17 @@ where
             // can no longer split the write from its witness.
             emit_phase_event!(self, ctx, event);
         }
-        let request_messages = match request_messages {
-            Ok(messages) => messages,
+        let request_messages = match composed {
+            Ok((messages, boundary_measures)) => {
+                // What the parked compaction check reads of the projection
+                // this request was composed from. The check takes it, and
+                // projects for itself when the session no longer projects
+                // that boundary.
+                self.composed_boundary_measures = boundary_measures;
+                messages
+            }
             Err(error) => {
+                self.composed_boundary_measures = None;
                 return self
                     .complete_calling_llm_request_failure(ctx, prepared.in_extraction, error)
                     .await;
@@ -12076,8 +12184,7 @@ where
                 return Err(error);
             }
             self.session = staged_session;
-            self.tool_application_observations
-                .refresh(self.session.messages());
+            self.tool_application_observations.refresh(&self.session);
         } else {
             self.session
                 .push(Message::BlockAssistant(assistant_msg.clone()));
@@ -12129,8 +12236,7 @@ where
         if !callback_batch_pending && !tool_results.is_empty() {
             self.session
                 .push(Message::tool_results(tool_results.clone()));
-            self.tool_application_observations
-                .refresh(self.session.messages());
+            self.tool_application_observations.refresh(&self.session);
         }
 
         // Each effect-appended assistant message has its own occurrence id,
@@ -47049,6 +47155,109 @@ mod tests {
                     );
                     assert_completed_without_failure(&mut rx);
                 }
+            }
+        }
+
+        /// A refused model operation writes its notice into the session after
+        /// the request of that boundary was composed and before the
+        /// compaction check parked at the boundary runs. It is the one writer
+        /// of the session between the two. The check then stands on rows the
+        /// composition never measured, so it reads the measures of the
+        /// model's view of the session with the notice: the request the
+        /// retained controller receives is that view.
+        #[cfg(feature = "workspace-tests")]
+        #[tokio::test]
+        async fn a_compaction_check_after_a_refused_model_operation_measures_the_notice_too() {
+            for boundary in [RefusalBoundary::Prepare, RefusalBoundary::Pressure] {
+                let alternate = Arc::new(RefusedAlternate {
+                    boundary,
+                    kind: OperationRefusalKind::Denied,
+                    unavailable: false,
+                    preparations: AtomicUsize::new(0),
+                    attempts: AtomicUsize::new(0),
+                    ids: Mutex::new(Vec::new()),
+                });
+                let controller = Arc::new(FixtureClient {
+                    requests: Mutex::new(Vec::new()),
+                    tool_first: false,
+                    authorizations: Mutex::new(Vec::new()),
+                    hosted_default: true,
+                });
+                let policy = Arc::new(FixturePolicy {
+                    hosted_denials: AtomicUsize::new(0),
+                    compaction_denials: AtomicUsize::new(0),
+                });
+                let compactor = Arc::new(TrackingCompactor::new(None));
+                let mut agent =
+                    with_test_turn_state_handle(AgentBuilder::new().model("alternate-model"))
+                        .compactor(compactor.clone())
+                        .build_standalone(
+                            alternate.clone(),
+                            Arc::new(IndeterminateDispatcher),
+                            Arc::new(NoopStore),
+                        )
+                        .await;
+                let (tx, mut rx) = mpsc::channel(128);
+                agent
+                    .run_with_events_and_work_authorization(
+                        "attempt the requested action".to_string().into(),
+                        vec![],
+                        vec![],
+                        None,
+                        tx,
+                        Some(work(policy, controller.clone())),
+                    )
+                    .await
+                    .expect("the refusal returns to the retained controller");
+                assert_completed_without_failure(&mut rx);
+                assert_eq!(
+                    alternate.preparations.load(Ordering::Relaxed),
+                    1,
+                    "{boundary:?}: the session's model was asked once and refused"
+                );
+
+                let requests = controller.requests.lock().unwrap();
+                assert_eq!(
+                    requests.len(),
+                    1,
+                    "{boundary:?}: the controller answers the one request"
+                );
+                let view = &requests[0];
+                assert!(
+                    matches!(view.last(), Some(Message::SystemNotice(_)))
+                        && serde_json::to_string(view)
+                            .unwrap()
+                            .contains("operation_refused"),
+                    "{boundary:?}: the request ends with the refusal's notice"
+                );
+                assert_eq!(
+                    view.as_slice(),
+                    &agent.session().messages()[..view.len()],
+                    "{boundary:?}: the request is the session's rows up to the notice"
+                );
+
+                let checks = compactor.seen_contexts();
+                assert_eq!(
+                    checks.len(),
+                    1,
+                    "{boundary:?}: the run's one boundary is checked once"
+                );
+                assert_eq!(
+                    checks[0].message_count,
+                    view.len(),
+                    "{boundary:?}: the check counts the notice among the rows"
+                );
+                assert_eq!(
+                    checks[0].estimated_history_tokens,
+                    crate::agent::compact::estimate_tokens(view).unwrap(),
+                    "{boundary:?}: the check reads the token estimate of the rows with the notice"
+                );
+                assert_eq!(
+                    checks[0].estimated_request_bytes,
+                    crate::agent::compact::estimate_request_bytes(view).unwrap(),
+                    "{boundary:?}: the check reads the request size estimate of the rows with \
+                     the notice"
+                );
             }
         }
 

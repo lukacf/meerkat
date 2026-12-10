@@ -37,6 +37,26 @@
     the typed path for an instance of `DecisionPresentation` only: a
     camelCase object that was not passed through its constructor is a
     record, and the gateway refuses its members.
+- `MetaBuilder.onInitProgress(handler)`, with the types `InitProgress` and
+  `InitProgressHandler`: a host observes the gateway's startup phases while
+  `connect()` waits. The handler is called once for each
+  `meta/init_progress` phase the gateway names (`storage`,
+  `owner_publication`, `prepare`, `roster`, `register_owners`, `activate`,
+  `restore`, `schedules`, `serve`, and `cleanup` before a failed settlement)
+  with an `InitProgress` holding `initId` and `phase` as the gateway sent
+  them. Calls come in the gateway's order, all before `connect()` resolves
+  or rejects.
+  - The handler only observes. Its return value is ignored; what it throws,
+    or a promise it returns that rejects, is reported with `console.warn`
+    and dropped; and the gateway never waits for it: a handler that blocks
+    holds up only the host's own event loop.
+  - If the wait ends with `InitOutcomeUnknownError`, the error's `lastPhase`
+    is the last phase the handler was given.
+  - `null` removes it. A config written by hand takes the same value as the
+    optional `initProgressHandler`, and `connect()` refuses a value that is
+    no function before it starts a gateway.
+  - An older gateway that answers `meta/init` once sends no phases, so the
+    handler is never called.
 
 ### Changed
 

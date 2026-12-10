@@ -31,6 +31,26 @@ All notable changes to the Python SDK are documented here.
     principal key, and whether the presentation counts for the held decision
     (`data["decision_refusal"]["kind"]`).
   - A mapping is sent as it is, with none of these checks.
+- `MetaBuilder.on_init_progress(handler)`, with `InitProgress`: a host
+  observes the gateway's startup phases while `connect()` waits. The handler
+  is called once for each `meta/init_progress` phase the gateway names
+  (`storage`, `owner_publication`, `prepare`, `roster`, `register_owners`,
+  `activate`, `restore`, `schedules`, `serve`, and `cleanup` before a failed
+  settlement) with an `InitProgress` holding `init_id` and `phase` as the
+  gateway sent them. Calls come in the gateway's order, on the event loop
+  that runs `connect()`, all before `connect()` returns or raises.
+  - The handler only observes. Its return value is ignored, an exception it
+    raises is logged as a warning and dropped, and the gateway never waits
+    for it: a handler that blocks holds up only the host's own event loop.
+  - If the wait ends with `InitOutcomeUnknownError`, the error's
+    `last_phase` is the last phase the handler was given.
+  - It is a plain function: a coroutine function is refused with
+    `TypeError`, since nothing would await it. `None` removes it. A config
+    built without the builder takes the same value as
+    `MetaBuilderConfig.init_progress_handler`, and `connect()` refuses a
+    value that is no function before it starts a gateway.
+  - An older gateway that answers `meta/init` once sends no phases, so the
+    handler is never called.
 
 ### Changed
 

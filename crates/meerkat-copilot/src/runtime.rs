@@ -7,8 +7,8 @@ use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use futures::StreamExt;
 use meerkat_auth_core::auth_oauth::{
-    OAuthEndpoints, OAuthTokenResult, TokenRequestFailure, exchange_refresh_token_with_progress,
-    oauth_refresh_error,
+    CREDENTIAL_REQUEST_TIMEOUT, OAuthEndpoints, OAuthError, OAuthTokenResult, TokenRequestFailure,
+    TokenRequestProgress, exchange_refresh_token_with_progress, oauth_refresh_error,
 };
 use meerkat_auth_core::resolver::{
     LockedManagedStoreOAuthRefresh, ManagedStoreLifecycle, ManagedStoreOAuthRefreshPreparationSlot,
@@ -401,6 +401,156 @@ impl CopilotExchangeUnavailable {
     }
 }
 
+/// What a token is wanted for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TokenUse {
+    /// To build a client: a resolution, which reports the account's state as
+    /// it is.
+    Build,
+    /// To send a request of a client that is built.
+    Request,
+}
+
+/// One stored record of a device sign-in: its marker generation and its
+/// publication time, which together name it
+/// ([`CachedCopilotToken::source_published_at_millis`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SourceRecord {
+    generation: Option<u64>,
+    published_at_millis: Option<u64>,
+}
+
+impl SourceRecord {
+    fn of(tokens: &PersistedTokens) -> Self {
+        Self {
+            generation: meerkat_core::tokens_lifecycle_published_generation(tokens),
+            published_at_millis: CopilotAuthorizer::device_source_published_at(tokens),
+        }
+    }
+
+    /// Whether `cached` was minted from this record.
+    fn minted(&self, cached: &CachedCopilotToken) -> bool {
+        self.generation == Some(cached.source_generation)
+            && self.published_at_millis == cached.source_published_at_millis
+    }
+}
+
+/// The device sign-in's own refresh grant, when an attempt at it got no
+/// answer its endpoint decided: no status arrived (the request passed its
+/// bound, or failed on the network), or GitHub's token endpoint answered
+/// 408, 429 or a 5xx. Only such a grant keeps the derived token serving
+/// ([`CopilotAuthorizer::serve_through_source_outage`]). A refusal, a
+/// redirect, a destination the host egress profile refused, an answer that
+/// could not be used and a refresh that failed without asking the grant keep
+/// nothing serving.
+#[derive(Clone)]
+struct UnreachableSourceGrant {
+    /// The sign-in record the grant was asked for.
+    record: SourceRecord,
+    /// The retryable class a turn fails with once no valid token is left:
+    /// the class the token exchange gives the same failure.
+    retryable: meerkat_llm_core::LlmError,
+}
+
+impl UnreachableSourceGrant {
+    /// `failure` as that fact, or `None` for every failure that is not one.
+    fn observe(record: SourceRecord, failure: &TokenRequestFailure) -> Option<Self> {
+        let message = || format!("GitHub sign-in refresh failed: {}", failure.error);
+        let retryable = match (&failure.error, failure.progress) {
+            (
+                OAuthError::Timeout,
+                TokenRequestProgress::NoConnection | TokenRequestProgress::NoStatus,
+            ) => source_refresh_timeout(),
+            (OAuthError::Network(_), TokenRequestProgress::NoConnection) => {
+                meerkat_llm_core::LlmError::ConnectionReset
+            }
+            (OAuthError::Network(_), TokenRequestProgress::NoStatus) => {
+                meerkat_llm_core::LlmError::Unknown { message: message() }
+            }
+            (OAuthError::TokenEndpoint { .. }, TokenRequestProgress::Status(429)) => {
+                meerkat_llm_core::LlmError::RateLimited {
+                    retry_after_ms: None,
+                }
+            }
+            (OAuthError::TokenEndpoint { .. }, TokenRequestProgress::Status(408)) => {
+                source_refresh_timeout()
+            }
+            (
+                OAuthError::TokenEndpoint { .. },
+                TokenRequestProgress::Status(status @ 500..=599),
+            ) => meerkat_llm_core::LlmError::ServerError {
+                status,
+                message: message(),
+            },
+            _ => return None,
+        };
+        Some(Self { record, retryable })
+    }
+}
+
+/// The class of a sign-in refresh that timed out: on its request bound, or
+/// with HTTP 408 from GitHub's token endpoint.
+fn source_refresh_timeout() -> meerkat_llm_core::LlmError {
+    meerkat_llm_core::LlmError::NetworkTimeout {
+        duration_ms: CREDENTIAL_REQUEST_TIMEOUT.as_millis() as u64,
+    }
+}
+
+/// What the attempts at the sign-in's refresh grant showed. A refresh is
+/// coordinated: the request that ran an attempt and the requests that waited
+/// for its result receive the same failure, so the fact that the grant got
+/// no answer is kept on the account for all of them.
+#[derive(Default)]
+struct SourceGrantAttempts {
+    /// How many attempts ended. A request reads `last` only from an attempt
+    /// that ended after it asked for the refresh.
+    ended: u64,
+    /// What the last attempt showed, when its grant got no answer the
+    /// endpoint decided.
+    last: Option<UnreachableSourceGrant>,
+}
+
+/// The outage of a device sign-in's own refresh: its last grant got no
+/// answer the endpoint decided.
+#[derive(Clone)]
+struct SourceRefreshOutage {
+    grant: UnreachableSourceGrant,
+    /// The failure as the refresh reported it.
+    reason: String,
+    /// While the derived token serves, the grant is not asked again before
+    /// this instant.
+    retry_at: DateTime<Utc>,
+}
+
+impl SourceRefreshOutage {
+    /// The outage as a resolution sees it: a credential source that cannot
+    /// answer now, which clears on its own.
+    fn source_unavailable(&self) -> ProviderAuthError {
+        ProviderAuthError::Auth(AuthError::SourceUnavailable {
+            reason: self.reason.clone(),
+        })
+    }
+}
+
+/// Why the device sign-in's stored tokens could not be given.
+enum SourceLoadFailure {
+    /// The sign-in is due for its own refresh and the grant got no answer
+    /// the endpoint decided. `error` is the refresh's failure as a
+    /// resolution sees it.
+    Unreachable {
+        error: ProviderAuthError,
+        grant: UnreachableSourceGrant,
+    },
+    /// Every other failure.
+    Failed(ProviderAuthError),
+}
+
+impl From<ProviderAuthError> for SourceLoadFailure {
+    fn from(error: ProviderAuthError) -> Self {
+        Self::Failed(error)
+    }
+}
+
 #[async_trait]
 trait CopilotHttpTransport: Send + Sync {
     async fn get(
@@ -699,7 +849,7 @@ impl CopilotRuntime {
         // retryable error while the outage lasts. Any other resolution fails
         // during the outage, and every other failure, an account action
         // included, fails it as before.
-        let primed = match authorizer.ensure_token().await {
+        let primed = match authorizer.ensure_token(TokenUse::Build).await {
             Ok(primed) => Some(primed),
             Err(CopilotTokenError::ExchangeUnavailable(..))
                 if env.admits_pending_account_limits() =>
@@ -855,6 +1005,18 @@ impl CopilotRuntime {
             .exchange_unavailable
             .as_ref()
             .map(|unavailable| unavailable.retryable.clone())
+    }
+
+    /// The retryable class of the outage of the account's sign-in refresh,
+    /// while its last grant got no answer the endpoint decided
+    /// ([`SourceRefreshOutage`]).
+    fn source_refresh_unreachable(
+        &self,
+        connection: &meerkat_llm_core::provider_runtime::ResolvedConnection,
+    ) -> Option<meerkat_llm_core::LlmError> {
+        let state = self.connection_state(connection)?;
+        let outage = state.source_refresh_outage.lock();
+        outage.as_ref().map(|outage| outage.grant.retryable.clone())
     }
 
     /// What the AuthMachine lease of `connection`'s account holds for a
@@ -1641,8 +1803,10 @@ impl CopilotRoutedClient {
 
     /// A Copilot authorization failure as a turn sees it: while the account's
     /// token exchange is temporarily unavailable and no token is left to
-    /// serve, the exchange failure's retryable class; otherwise the
-    /// authorizer's own error. The authorizer reports that outage as
+    /// serve, the exchange failure's retryable class; while the device
+    /// sign-in's own refresh gets no answer its endpoint decided and no
+    /// token is left to serve, that outage's retryable class; otherwise the
+    /// authorizer's own error. The authorizer reports both outages as
     /// `SourceUnavailable`, and any other failure it cannot type as
     /// `RefreshFailed`.
     fn authorization_error(&self, error: AuthError) -> meerkat_llm_core::LlmError {
@@ -1650,6 +1814,11 @@ impl CopilotRoutedClient {
             error,
             AuthError::RefreshFailed(_) | AuthError::SourceUnavailable { .. }
         ) && let Some(retryable) = self.runtime.exchange_unavailable(&self.connection)
+        {
+            return retryable;
+        }
+        if matches!(error, AuthError::SourceUnavailable { .. })
+            && let Some(retryable) = self.runtime.source_refresh_unreachable(&self.connection)
         {
             return retryable;
         }
@@ -1889,7 +2058,11 @@ impl meerkat_llm_core::LlmClient for CopilotRoutedClient {
                     // The provider client reports its own authorization
                     // failure (after a 401, minting a new token) this way.
                     Err(error @ meerkat_llm_core::LlmError::AuthenticationFailed { .. }) => {
-                    Err(self.runtime.exchange_unavailable(&self.connection).unwrap_or(error))?;
+                    Err(self
+                        .runtime
+                        .exchange_unavailable(&self.connection)
+                        .or_else(|| self.runtime.source_refresh_unreachable(&self.connection))
+                        .unwrap_or(error))?;
                     }
                     Err(error) => Err(error)?,
                 }
@@ -2271,6 +2444,14 @@ struct CopilotAccountState {
     /// level source up to date before a run is refused for a list that is
     /// not loaded: it waits for the listing its own preparation started.
     model_discoveries_in_flight: tokio::sync::watch::Sender<usize>,
+    /// Device sign-in: what the attempts at the sign-in's own refresh grant
+    /// showed ([`SourceGrantAttempts`]).
+    source_grant_attempts: Mutex<SourceGrantAttempts>,
+    /// Device sign-in: the outage of the sign-in's own refresh, while its
+    /// last grant got no answer the endpoint decided
+    /// ([`SourceRefreshOutage`]). Ended by the first load of the sign-in
+    /// that ends another way.
+    source_refresh_outage: Mutex<Option<SourceRefreshOutage>>,
 }
 
 /// Whether the AuthMachine's verdict on the use of a device sign-in's
@@ -2422,7 +2603,18 @@ impl CopilotAccountState {
             source: Mutex::new(None),
             lease: Mutex::new(None),
             model_discoveries_in_flight: tokio::sync::watch::channel(0).0,
+            source_grant_attempts: Mutex::default(),
+            source_refresh_outage: Mutex::new(None),
         }
+    }
+
+    /// One attempt at the sign-in's refresh grant ended and showed
+    /// `unreachable`: the fact that its grant got no answer the endpoint
+    /// decided, or nothing.
+    fn source_grant_attempt_ended(&self, unreachable: Option<UnreachableSourceGrant>) {
+        let mut attempts = self.source_grant_attempts.lock();
+        attempts.ended += 1;
+        attempts.last = unreachable;
     }
 
     /// Keep `bearer`, the value a request was just signed with, for
@@ -2613,7 +2805,7 @@ pub struct CopilotAuthorizer {
 
 impl CopilotAuthorizer {
     pub async fn prime(&self) -> Result<(), ProviderAuthError> {
-        self.ensure_token()
+        self.ensure_token(TokenUse::Build)
             .await
             .map(|_| ())
             .map_err(CopilotTokenError::into_provider)
@@ -2662,7 +2854,10 @@ impl CopilotAuthorizer {
         }
     }
 
-    async fn ensure_token(&self) -> Result<CachedTokenView, CopilotTokenError> {
+    async fn ensure_token(
+        &self,
+        token_use: TokenUse,
+    ) -> Result<CachedTokenView, CopilotTokenError> {
         let entry_flight_id = self
             .state
             .last_refresh_outcome
@@ -2672,7 +2867,13 @@ impl CopilotAuthorizer {
         loop {
             let (source_generation, task) = match self.state.mode {
                 CopilotCredentialMode::DeviceSignIn => {
-                    let source = self.load_source_tokens().await?;
+                    let source = match self.load_source_tokens(token_use).await {
+                        Ok(source) => source,
+                        Err(SourceLoadFailure::Unreachable { error, grant }) => {
+                            return self.serve_through_source_outage(token_use, error, grant);
+                        }
+                        Err(SourceLoadFailure::Failed(error)) => return Err(error.into()),
+                    };
                     let source_generation = meerkat_core::tokens_lifecycle_published_generation(
                         &source,
                     )
@@ -3049,7 +3250,25 @@ impl CopilotAuthorizer {
             .and_then(|publication| publication.credential_published_at_millis)
     }
 
-    async fn load_source_tokens(&self) -> Result<PersistedTokens, ProviderAuthError> {
+    /// The sign-in's stored tokens, refreshed first when the sign-in is due
+    /// for its own refresh. A refresh whose grant got no answer the endpoint
+    /// decided is [`SourceLoadFailure::Unreachable`]. Every other outcome
+    /// ends the outage the account holds for the refresh.
+    async fn load_source_tokens(
+        &self,
+        token_use: TokenUse,
+    ) -> Result<PersistedTokens, SourceLoadFailure> {
+        let loaded = self.load_or_refresh_source_tokens(token_use).await;
+        if !matches!(loaded, Err(SourceLoadFailure::Unreachable { .. })) {
+            *self.state.source_refresh_outage.lock() = None;
+        }
+        loaded
+    }
+
+    async fn load_or_refresh_source_tokens(
+        &self,
+        token_use: TokenUse,
+    ) -> Result<PersistedTokens, SourceLoadFailure> {
         let mut managed =
             load_managed_store_tokens_with_lifecycle(&self.env, &self.binding).await?;
         match resolve_oauth_login_credential_disposition(
@@ -3059,16 +3278,137 @@ impl CopilotAuthorizer {
         )? {
             OAuthLoginCredentialAdmission::UseCached => Ok(managed.tokens),
             OAuthLoginCredentialAdmission::BeginRefresh => {
+                let record = SourceRecord::of(&managed.tokens);
+                if let Some(paused) = self.paused_source_refresh(token_use, record) {
+                    return Err(paused);
+                }
                 managed.release_prelock_lifecycle_guard();
-                self.refresh_source_token(managed).await
+                self.refresh_source_token(managed, record).await
             }
+        }
+    }
+
+    /// The outage the account holds for the sign-in's refresh, while it
+    /// answers in place of the grant: for a request of a built client, when
+    /// the outage is of the sign-in record `record`, its retry instant is
+    /// still ahead and the token minted from that record still serves
+    /// ([`Self::serving_through_source_outage`]). The grant is then not
+    /// asked again for every request. A build always asks it.
+    fn paused_source_refresh(
+        &self,
+        token_use: TokenUse,
+        record: SourceRecord,
+    ) -> Option<SourceLoadFailure> {
+        if token_use != TokenUse::Request {
+            return None;
+        }
+        let now = (self.env.now)();
+        let outage = self.state.source_refresh_outage.lock().clone()?;
+        if outage.grant.record != record || now >= outage.retry_at {
+            return None;
+        }
+        self.serving_through_source_outage(record, now)?;
+        Some(SourceLoadFailure::Unreachable {
+            error: outage.source_unavailable(),
+            grant: outage.grant,
+        })
+    }
+
+    /// The cached token and its expiry, while it serves requests of the
+    /// sign-in record `record` through an outage of that sign-in's refresh:
+    /// it was minted from that record and has not expired (Copilot refusing
+    /// it expires it). Its own exchange may be due: the sign-in it would be
+    /// exchanged from cannot be refreshed now.
+    fn serving_through_source_outage(
+        &self,
+        record: SourceRecord,
+        now: DateTime<Utc>,
+    ) -> Option<(CachedTokenView, DateTime<Utc>)> {
+        let cache = self.state.cache.read();
+        let cached = cache.as_ref()?;
+        (record.minted(cached) && now < cached.expires_at).then(|| {
+            (
+                CachedTokenView {
+                    generation: cached.generation,
+                    token: cached.token.clone(),
+                    api_base: cached.api_base.clone(),
+                    model_discovery_due: false,
+                    identity: cached.identity.clone(),
+                },
+                cached.expires_at,
+            )
+        })
+    }
+
+    /// The sign-in's own refresh got no answer its endpoint decided
+    /// (`grant`). A request of a built client keeps the token minted from
+    /// that sign-in record until the token expires, as during a token
+    /// exchange outage, and the grant is asked again after a short delay,
+    /// not for every request. Once no such token is left, the refresh's
+    /// failure `error` is returned and the account holds the outage, so the
+    /// turn fails with its retryable class
+    /// ([`CopilotRuntime::source_refresh_unreachable`]) and the next request
+    /// asks the grant again. A build is answered `error`, as before: it
+    /// reports the sign-in's state as it is.
+    fn serve_through_source_outage(
+        &self,
+        token_use: TokenUse,
+        error: ProviderAuthError,
+        grant: UnreachableSourceGrant,
+    ) -> Result<CachedTokenView, CopilotTokenError> {
+        if token_use != TokenUse::Request {
+            return Err(CopilotTokenError::Failed(error));
+        }
+        let now = (self.env.now)();
+        let serving = self.serving_through_source_outage(grant.record, now);
+        let reason = match &error {
+            ProviderAuthError::Auth(AuthError::SourceUnavailable { reason }) => reason.clone(),
+            other => other.to_string(),
+        };
+        let mut outage = self.state.source_refresh_outage.lock();
+        let standing = outage.as_ref().and_then(|standing| {
+            (serving.is_some() && standing.grant.record == grant.record && now < standing.retry_at)
+                .then_some(standing.retry_at)
+        });
+        let retry_at = match (standing, &serving) {
+            // The pause a grant attempt began is not extended by the
+            // requests it answers.
+            (Some(retry_at), _) => retry_at,
+            (None, Some((_, expires_at))) => {
+                tracing::warn!(
+                    credential_identity = %self.binding.credential_identity(),
+                    error = %reason,
+                    "GitHub sign-in refresh got no answer; the current Copilot token serves until it expires"
+                );
+                exchange_retry_at(now, None, *expires_at)
+            }
+            (None, None) => {
+                tracing::warn!(
+                    credential_identity = %self.binding.credential_identity(),
+                    error = %reason,
+                    retryable = %grant.retryable,
+                    "GitHub sign-in refresh got no answer and no valid Copilot token is left; the turn fails with the retryable error and is retried"
+                );
+                now
+            }
+        };
+        *outage = Some(SourceRefreshOutage {
+            grant,
+            reason,
+            retry_at,
+        });
+        drop(outage);
+        match serving {
+            Some((view, _)) => Ok(view),
+            None => Err(CopilotTokenError::Failed(error)),
         }
     }
 
     async fn refresh_source_token(
         &self,
         managed: meerkat_auth_core::resolver::ManagedStoreTokens,
-    ) -> Result<PersistedTokens, ProviderAuthError> {
+        record: SourceRecord,
+    ) -> Result<PersistedTokens, SourceLoadFailure> {
         let persistence = self
             .env
             .provider_auth_persistence()
@@ -3095,16 +3435,40 @@ impl CopilotAuthorizer {
                     .map_err(meerkat_auth_core::resolver::refresh_error_from_provider)
                 })
             });
-        refresh_github_tokens(
+        let attempts_ended_before = self.state.source_grant_attempts.lock().ended;
+        let refresh_error = match refresh_github_tokens(
             persistence,
             preparation,
             self.binding.credential_identity().clone(),
-            self.state.config.clone(),
+            Arc::clone(&self.state),
             Arc::clone(&self.transport),
             self.env.force_refresh,
         )
         .await
-        .map_err(|error| ProviderAuthError::Auth(auth_error_from_refresh(error)))
+        {
+            Ok(refreshed) => return Ok(refreshed),
+            Err(refresh_error) => refresh_error,
+        };
+        // An outage needs both: the lifecycle judged the failure transient,
+        // and an attempt that ended after this request asked for the refresh
+        // showed that the grant for this sign-in record got no answer its
+        // endpoint decided. The verdict alone is not that fact: it is also
+        // the lifecycle's answer to failures that say nothing about the
+        // endpoint.
+        let transient = refresh_error.refresh_failure_disposition()
+            == Some(meerkat_core::auth::RefreshFailureDisposition::Transient);
+        let grant = {
+            let attempts = self.state.source_grant_attempts.lock();
+            (transient && attempts.ended > attempts_ended_before)
+                .then(|| attempts.last.clone())
+                .flatten()
+                .filter(|grant| grant.record == record)
+        };
+        let error = ProviderAuthError::Auth(auth_error_from_refresh(refresh_error));
+        Err(match grant {
+            Some(grant) => SourceLoadFailure::Unreachable { error, grant },
+            None => SourceLoadFailure::Failed(error),
+        })
     }
 
     fn mark_account_reauth_required(&self) -> Result<(), ProviderAuthError> {
@@ -3915,7 +4279,7 @@ impl CopilotAuthorizer {
 #[async_trait]
 impl HttpAuthorizer for CopilotAuthorizer {
     async fn prepare_request(&self) -> Result<(), AuthError> {
-        self.ensure_token()
+        self.ensure_token(TokenUse::Request)
             .await
             .map(|_| ())
             .map_err(|error| auth_error_from_provider(error.into_provider()))
@@ -4078,7 +4442,7 @@ impl CopilotAuthorizer {
         request: &mut HttpAuthorizationRequest<'_>,
     ) -> Result<u64, AuthError> {
         let token = self
-            .ensure_token()
+            .ensure_token(TokenUse::Request)
             .await
             .map_err(|error| auth_error_from_provider(error.into_provider()))?;
         if !url_is_within_api_base(request.url, &token.api_base) {
@@ -4994,7 +5358,7 @@ async fn refresh_github_tokens(
     persistence: ProviderAuthPersistence,
     prepare: meerkat_auth_core::resolver::ManagedStoreOAuthRefreshPrepareFn,
     credential_identity: AuthCredentialIdentity,
-    config: CopilotBackendConfig,
+    account: Arc<CopilotAccountState>,
     transport: Arc<dyn CopilotHttpTransport>,
     force_refresh: bool,
 ) -> Result<PersistedTokens, RefreshError> {
@@ -5011,7 +5375,7 @@ async fn refresh_github_tokens(
         let token_store = token_store.clone();
         let key = refresh_key.clone();
         let preparation = preparation_for_refresh.clone();
-        let config = config.clone();
+        let account = Arc::clone(&account);
         let http = http.clone();
         let transport = Arc::clone(&transport);
         Box::pin(async move {
@@ -5030,9 +5394,14 @@ async fn refresh_github_tokens(
             {
                 LockedManagedStoreOAuthRefresh::UseCached(cached) => Ok(cached),
                 LockedManagedStoreOAuthRefresh::Refresh(transaction) => {
+                    // What this attempt's grant shows is recorded on the
+                    // account when the attempt ends
+                    // ([`SourceGrantAttempts`]).
+                    let record = SourceRecord::of(&current);
                     let refresh_token = match current.refresh_token.clone() {
                         Some(refresh_token) => refresh_token,
                         None => {
+                            account.source_grant_attempt_ended(None);
                             return Err(transaction.fail(RefreshError::Observed {
                             message: "GitHub credential has no refresh token".to_string(),
                             observation:
@@ -5044,9 +5413,10 @@ async fn refresh_github_tokens(
                         meerkat_core::OAuthProviderIdentity::GitHubCopilot,
                         "",
                     );
-                    let configured = match config.endpoints() {
+                    let configured = match account.config.endpoints() {
                         Ok(configured) => configured,
                         Err(error) => {
+                            account.source_grant_attempt_ended(None);
                             return Err(transaction
                                 .fail(RefreshError::Refresh(error.to_string()))
                                 .await);
@@ -5057,8 +5427,14 @@ async fn refresh_github_tokens(
                         .refresh_grant(&http, &endpoints, &refresh_token)
                         .await
                     {
-                        Ok(result) => result,
+                        Ok(result) => {
+                            account.source_grant_attempt_ended(None);
+                            result
+                        }
                         Err(failure) => {
+                            account.source_grant_attempt_ended(UnreachableSourceGrant::observe(
+                                record, &failure,
+                            ));
                             return Err(transaction.fail(oauth_refresh_error(failure.error)).await);
                         }
                     };
@@ -17394,8 +17770,6 @@ mod tests {
         // ------------------------------------------------------------------
         // The sign-in's own refresh
         // ------------------------------------------------------------------
-
-        use meerkat_auth_core::auth_oauth::{OAuthError, TokenRequestProgress};
 
         /// The refresh token the rows' sign-in holds.
         const SOURCE_REFRESH_TOKEN: &str = "github-refresh-token";

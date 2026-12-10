@@ -10243,6 +10243,17 @@ where
         } else {
             crate::TurnErrorMetadata::from_agent_error(error)
         };
+        // A credential the provider refused: when the AuthMachine's own
+        // verdict on the session's credential is that a new sign-in is
+        // required, the turn error names the session's binding in place of
+        // the bare refusal. Read before the terminal is committed, so the
+        // witness and every surface's answer carry the one reason; a read
+        // that gives nothing leaves the reason of the LLM failure.
+        if let Some(reason) = self.required_sign_in_reason(error)
+            && let Some(metadata) = self.terminal_error_metadata.as_mut()
+        {
+            metadata.reason = Some(reason);
+        }
         let transition = self.apply_turn_input(TurnExecutionInput::FatalFailure {
             run_id: ctx.run_id.clone(),
             failure,
@@ -10252,6 +10263,38 @@ where
         Ok(CallingLlmGate::Done(
             self.build_result(ctx.turn_count, ctx.tool_call_count).await,
         ))
+    }
+
+    /// The reason `auth_reauth_required` for `error`, a turn-ending LLM
+    /// failure, when the provider refused the credential and the
+    /// AuthMachine's verdict on the session's credential is that a new
+    /// sign-in is required
+    /// ([`super::sign_in_reason::required_sign_in_reason`]). It names the
+    /// binding the session records. `None` for any other failure, and for a
+    /// session whose metadata cannot be read or names no binding.
+    /// Synchronous and kept out of line: the session-metadata decode and its
+    /// temporaries never sit in the turn loop's poll frame.
+    #[inline(never)]
+    fn required_sign_in_reason(
+        &self,
+        error: &AgentError,
+    ) -> Option<crate::event::AgentErrorReason> {
+        if !matches!(
+            error.primary_error(),
+            AgentError::Llm {
+                reason: LlmFailureReason::AuthError,
+                ..
+            }
+        ) {
+            return None;
+        }
+        let metadata = self.session.try_session_metadata().ok().flatten()?;
+        super::sign_in_reason::required_sign_in_reason(
+            self.auth_lease_handle.as_ref(),
+            self.auth_credential_identity.as_ref(),
+            metadata.auth_binding.as_ref(),
+            metadata.provider,
+        )
     }
 
     /// Anchor the projection of the next request's input on the request the

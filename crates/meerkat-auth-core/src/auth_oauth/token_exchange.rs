@@ -352,9 +352,18 @@ async fn send_token_request_with_progress(
             answered,
         ));
     }
-    let wire: TokenResponseWire = resp.json().await.map_err(|error| {
+    let body = resp.bytes().await.map_err(|error| {
         TokenRequestFailure::new(super::credential_decode_error(error), answered)
     })?;
+    let wire: TokenResponseWire = match serde_json::from_slice(&body) {
+        Ok(wire) => wire,
+        Err(_) => {
+            return Err(TokenRequestFailure::new(
+                undecoded_success_answer(status, &body),
+                answered,
+            ));
+        }
+    };
     Ok(OAuthTokenResult {
         access_token: wire.access_token,
         refresh_token: wire.refresh_token,
@@ -362,6 +371,26 @@ async fn send_token_request_with_progress(
         expires_in_secs: wire.expires_in,
         scope: wire.scope,
     })
+}
+
+/// A success status whose body is no token response. Some authorization
+/// servers answer a refused grant that way, with the RFC 6749 section 5.2
+/// `error` member: that answer is the endpoint's refusal
+/// ([`OAuthError::TokenEndpoint`] with the status it came with), so that a
+/// refresh reports the code to the credential lifecycle and not a network
+/// failure. Only the code is kept of such a body. Any other body could not
+/// be decoded; nothing of it is kept or rendered.
+fn undecoded_success_answer(status: reqwest::StatusCode, body: &[u8]) -> OAuthError {
+    let refusal = std::str::from_utf8(body)
+        .ok()
+        .and_then(super::oauth_token_endpoint_error_code);
+    match refusal {
+        Some(code) => OAuthError::TokenEndpoint {
+            status: status.as_u16(),
+            body: serde_json::json!({ "error": code }).to_string(),
+        },
+        None => OAuthError::Network("decode: error decoding response body".to_string()),
+    }
 }
 
 /// Whether a request failed because no connection carried it to a status:

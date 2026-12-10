@@ -467,10 +467,13 @@ export type { BinaryIntegrityFailure } from "./binary-errors.js";
 
 export { CONTRACT_VERSION } from "./generated/types.js";
 export {
+  AUTH_REAUTH_REQUIRED_REASON,
   WIRE_AUTH_ERROR_DETAILS,
   WIRE_AUTH_ERROR_REASONS,
   authErrorDetail,
   authErrorReason,
+  signInRequired,
+  type SignInRequired,
 } from "./auth-errors.js";
 export type { WireAuthErrorDetail, WireAuthErrorReason } from "./generated/types.js";
 export { INSTRUCTION_SET_ERROR_CODES, instructionSetCode } from "./instructions.js";

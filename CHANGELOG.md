@@ -46,6 +46,14 @@ them.
   refused run is reported once and no remote turn outcome is owed. Tests
   only; no product line changes.
 
+- `meerkat-auth-core` can say how far a failed refresh request got.
+  `exchange_refresh_token_with_progress` sends the same request as
+  `exchange_refresh_token` and returns the same error inside a
+  `TokenRequestFailure`, beside a `TokenRequestProgress`: no connection, no
+  response status, or the status the endpoint answered. Both types are open
+  (`#[non_exhaustive]`). The existing functions and `OAuthError` are
+  unchanged.
+
 - Recovery controls cover terminal supervisor rotations alongside
   distinct-ID terminal history and verify rejection of malformed stored
   rotation receipts.
@@ -58,6 +66,38 @@ them.
 - The Ci transition-exclusivity audit limits MeerkatMachine's empty pair
   domains to 81 and neither-seen pairs to 6, using the completed Ci census.
   Deep limits remain unchanged.
+
+- A failed turn says in its typed reason when a sign-in has to be made
+  again. When a turn's provider request fails on authentication and
+  Meerkat's own record of the session's sign-in says that a new one is
+  required, the turn error's `reason` is `auth_reauth_required`, with
+  `binding_key` (the session's binding as `<realm>/<binding>`) and
+  `message`. It was `llm_auth_error`: a caller that matched that reason for
+  this case sees the other one. Nothing else of the answer changes: the
+  kind stays `llm_failure`, `retryable` stays `false`, and JSON-RPC answers
+  `-32010`, REST `TURN_ABANDONED` (HTTP 500), the CLI's failure document
+  `PROVIDER_ERROR` with exit status 1, and the MCP server `-32603` with its
+  text, as before. The MCP server's answer now also carries the turn error
+  as `data.error`, and `rkat run` prints one more line on stderr that names
+  the binding and the command to sign in. The reason names the binding
+  alone: it holds no provider text, no auth profile and no account. A
+  credential the provider refuses while that record still holds it as
+  usable (a rejected API key, for one) keeps `llm_auth_error`, and so does a
+  session whose host keeps no such record. The run's failed event is
+  unchanged. New readers: `sign_in_required(error)` in the Python SDK and
+  `signInRequired(error)` in the TypeScript and Web SDKs.
+
+- Turns on a GitHub Copilot device sign-in keep running while the sign-in's
+  own renewal gets no answer. When the renewal request timed out or failed
+  on the network before any answer, or GitHub's token endpoint answered
+  408, 429 or a 5xx, the Copilot token already minted from the sign-in
+  keeps serving until it expires, and the renewal is tried again 30 seconds
+  later. Such a turn used to fail on authentication and was not retried.
+  Once no valid token is left, the turn fails with a retryable error
+  (network timeout, connection reset, rate limited or server error), which
+  the agent loop retries. A refused renewal still requires a new sign-in
+  and keeps no token serving, and a session build during the outage still
+  fails as `source_unavailable`.
 
 - Finite-routing persistence tests replay captured fixtures without waiting
   for a host lease to expire, preserving the existing recovery checks.

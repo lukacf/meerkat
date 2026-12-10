@@ -553,8 +553,8 @@ the `reasoning_effort` block of a run result (the level requested and one
 `run_resumed` and `request_reasoning_effort_resolved` carry.
 
 **A Copilot account that needs a new sign-in.** When a GitHub Copilot device
-sign-in has to be renewed, a call rejects in one of two typed forms. Both
-mean that a person has to sign in again:
+sign-in has to be renewed, a call rejects in one of three typed forms. All
+three mean that a person has to sign in again:
 
 - **The level refusal with its cause.** `reasoningEffortRefusal(error)`
   returns a refusal whose `cause` is `REASONING_CAUSE_NEW_SIGN_IN_REQUIRED`
@@ -577,18 +577,34 @@ mean that a person has to sign in again:
   (GitHub refused the Copilot token exchange without naming a reason): it
   may pass by itself, and if it keeps coming back a person signs in again
   or checks the account's access.
+- **The failed turn that names the binding.** A turn of a live session that
+  reaches its provider request on such a sign-in fails there on
+  authentication. `error.code` is `"-32010"`, as for every provider failure
+  of a turn, and `error.details.error` is the turn's error: `kind:
+  "llm_failure"`, `retryable: false`, and a `reason` whose `reason_type` is
+  `AUTH_REAUTH_REQUIRED_REASON` (`"auth_reauth_required"`).
+  `signInRequired(error)` returns a `SignInRequired` (`bindingKey`, the
+  session's binding as `<realm>/<binding>`, and `message`), or `undefined`
+  for any other error. This form is not specific to Copilot: a turn on any
+  sign-in kept in the managed store answers it. A credential the provider
+  refuses while Meerkat still holds it as usable (a rejected API key, for
+  one) keeps the reason `llm_auth_error`, and a server from an earlier
+  release answers that reason in every case: `signInRequired(error)`
+  returns `undefined` for both. `@rkat/web` exports `signInRequired` too.
 
 ```typescript
 import {
   MeerkatError,
   REASONING_CAUSE_NEW_SIGN_IN_REQUIRED,
   reasoningEffortRefusal,
+  signInRequired,
 } from "@rkat/sdk";
 
 try {
   await session.turn("Continue");
 } catch (error) {
   const refusal = reasoningEffortRefusal(error);
+  const signIn = signInRequired(error);
   const raw = error instanceof MeerkatError ? error.details : undefined;
   const details =
     typeof raw === "object" && raw !== null ? (raw as Record<string, unknown>) : {};
@@ -596,6 +612,8 @@ try {
     // A live session's level was judged: ask the person to sign in again.
   } else if (details.cause === "provider_auth" && details.kind === "user_reauth_required") {
     // No client could be built: ask the person to sign in again.
+  } else if (signIn !== undefined) {
+    // A provider request failed: sign in again for signIn.bindingKey.
   } else {
     throw error;
   }
@@ -630,7 +648,9 @@ included. The provider-auth failure is not a reason: no `reason_type` names
 it, and a failed turn's error holds the failure's sentence in `detail`, not
 typed data. The typed failure is the error of the request that waits on the
 turn (a `MeerkatError` whose `details` hold `cause: "provider_auth"`, `kind`
-and `provider`), as for a session build.
+and `provider`), as for a session build. The failed turn that names the
+binding is read from the request's error too: the `run_failed` event names
+the failure's cause kind and does not carry `auth_reauth_required`.
 
 A turn that would change the model identity of a session that has unfinished
 work is not queued behind that work (the rule of the JSON-RPC turn requests:

@@ -3135,6 +3135,12 @@ fn typed_session_tool_error(error: &SessionError) -> Option<ToolCallError> {
 /// - A level refused inside the turn (at the run's start, or between two
 ///   of its requests): the typed refusal, as a build answers it
 ///   ([`reasoning_effort_refused_tool_error`]).
+/// - A provider request that failed on a credential whose sign-in has to be
+///   made again (the reason `auth_reauth_required`, which names the
+///   session's binding): the code (-32603) and the message this failure
+///   always had here, and the turn error as data, `{"error": <turn error>}`,
+///   as JSON-RPC carries it. A host reads the binding from the data and
+///   never from the text.
 ///
 /// `None` for a turn error with any other reason, or none: the turn is
 /// answered from `error` alone, as before. That includes a turn whose build
@@ -3143,13 +3149,19 @@ fn typed_session_tool_error(error: &SessionError) -> Option<ToolCallError> {
 /// did (the builds this server answers before a turn stay typed, see
 /// [`provider_auth_tool_error`]).
 fn failed_live_turn_tool_error(
-    _error: &SessionError,
+    error: &SessionError,
     turn_error: &meerkat_core::TurnErrorMetadata,
 ) -> Option<ToolCallError> {
     match turn_error.reason.as_ref()? {
         meerkat_core::event::AgentErrorReason::ReasoningEffortRefused { refusal } => {
             reasoning_effort_refused_tool_error(&SessionError::Agent(
                 meerkat::AgentError::ReasoningEffortRefused(refusal.clone()),
+            ))
+        }
+        meerkat_core::event::AgentErrorReason::AuthReauthRequired { .. } => {
+            Some(ToolCallError::internal_with_data(
+                format!("Agent error: {error}"),
+                json!({ "error": turn_error }),
             ))
         }
         _ => None,

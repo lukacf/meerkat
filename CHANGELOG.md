@@ -270,13 +270,6 @@ them.
 
 ### Fixed
 
-- `meerkat-machine-kernels` with `test-oracle`: the public oracle now
-  evaluates the peer projection and host/peer comparison used by
-  `RecoverCommittedPlacedSpawnRunning`, fixing an unknown-helper error for
-  valid placed-member recovery. Duplicate member peers and host IDs used
-  as member peers remain refused; production transitions and stored formats
-  are unchanged.
-
 - TLA model generation preserves structural enum domains whose variants share
   field names with different payload types, including terminal-operation
   receipts. Distinct variant markers prevent TLC comparison errors without
@@ -311,6 +304,13 @@ them.
   in 0.9.22. The oracle follows the existing production guard: pending or
   resolved kickoff custody for the host blocks revocation, regardless of
   binding generation.
+
+- `meerkat-machine-kernels` with `test-oracle`: the public oracle now
+  evaluates the peer projection and host/peer comparison used by
+  `RecoverCommittedPlacedSpawnRunning`, fixing an unknown-helper error for
+  valid placed-member recovery. Duplicate member peers and host IDs used
+  as member peers remain refused; production transitions and stored formats
+  are unchanged.
 
 - WorkGraph waits: at a wait's deadline, a holder that its claim names by
   the session owner key of a mob member's session is woken as that member,

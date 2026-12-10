@@ -38,6 +38,12 @@ START_TIMEOUT = 240
 # does when STARTUP_STEPS_VARIABLE is set for it) may stay silent this long
 # after a step, and take this long in all before it reports readiness. An
 # application that reports no step is held to START_TIMEOUT, as before.
+# One stretch has no silence limit: the agent runtime's own start, from the
+# step that announces it to the step that reports it ready. A restart there
+# restores every agent that was at work when the runtime last ended, in one
+# piece and for as long as their histories need, and the application has
+# nothing it could report meanwhile. Only the end of the whole start ends a
+# start in that stretch.
 STARTUP_STEP_SILENCE = START_TIMEOUT
 STARTUP_STEPS_TIMEOUT = FOLLOWED_STARTUP_TIMEOUT
 # A step line is short and a start has a bounded number of them. A longer
@@ -1580,6 +1586,11 @@ class Supervisor:
             deadline = clock() + START_TIMEOUT
             limit = clock() + STARTUP_STEPS_TIMEOUT
             reported_steps, last_step, agents_reported, admission_pending = 0, None, [], False
+            # The agent runtime's own start: "ahead" until the first step
+            # that announces it, "under way" until the step that reports it
+            # ready, "over" from then on. It is entered once. While it is
+            # under way the wait has no silence limit and ends at `limit`.
+            runtime_start, runtime_phase = "ahead", None
             pending_budget_attempted = False
             while True:
                 done, _ = await asyncio.wait({started, exited, stopped}, timeout=max(0, deadline - clock()),
@@ -1593,6 +1604,9 @@ class Supervisor:
                 if started not in done:
                     if last_step is None or admission_pending:
                         raise TimeoutError("The application did not finish native startup verification in time. Rebuild a package with the current host if it lacks Forge readiness reporting.")
+                    if runtime_start == "under way":
+                        phase = "" if runtime_phase is None else f" Its last startup phase: {runtime_phase}."
+                        raise TimeoutError(f"The agent runtime did not finish starting within {STARTUP_STEPS_TIMEOUT} seconds, the limit of a whole start.{phase}")
                     if deadline >= limit:
                         raise TimeoutError(f"The application did not finish starting within {STARTUP_STEPS_TIMEOUT} seconds. Its last reported step: {last_step}")
                     raise TimeoutError(f"The application reported nothing for {STARTUP_STEP_SILENCE} seconds after this step: {last_step}")
@@ -1610,16 +1624,25 @@ class Supervisor:
                     if len(payload) != 1:
                         # A step carries nothing else, least of all readiness.
                         raise ValueError("The application returned invalid startup evidence. Inspect the runtime logs and rebuild the checked package.")
+                    record = payload["progress"]
+                    # A line past the size or the count of steps is read and
+                    # changes nothing, the agent runtime's start included.
                     sentence = (None if admission_pending or len(startup) > MAX_STARTUP_STEP_BYTES
                                 or reported_steps >= MAX_STARTUP_STEPS
-                                else startup_step(payload["progress"], definition, agents_reported))
+                                else startup_step(record, definition, agents_reported))
                     started = asyncio.create_task(reader.readline())
                     if sentence is None:
                         continue
                     reported_steps, last_step = reported_steps + 1, sentence
                     journal(self.directory, sentence, status="starting", phase="start",
                             runtime_pid=process.pid, process_live=True)
-                    deadline = min(clock() + STARTUP_STEP_SILENCE, limit)
+                    if record["step"] == "runtime_starting" and runtime_start == "ahead":
+                        runtime_start = "under way"
+                    elif record["step"] == "runtime_ready" and runtime_start == "under way":
+                        runtime_start = "over"
+                    elif record["step"] == "gateway_phase" and runtime_start == "under way":
+                        runtime_phase = record["phase"]
+                    deadline = limit if runtime_start == "under way" else min(clock() + STARTUP_STEP_SILENCE, limit)
                     continue
                 try:
                     bootstrap, url = readiness(payload, definition, process.pid, self.port)

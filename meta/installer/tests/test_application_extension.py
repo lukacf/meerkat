@@ -944,10 +944,12 @@ async def test_application_lifecycle_uses_native_builder_and_cleans_up_failed_st
         assert selection_calls == [(agent["identity"], ("notes_search",)) for agent in spec["agents"]]
 
 
-@pytest.mark.parametrize("follows_steps,sdk_names_phases", [(True, True), (True, False), (False, True)],
-                         ids=["steps-and-phases", "steps-sdk-without-phases", "launcher-follows-no-steps"])
+@pytest.mark.parametrize("follows_steps,sdk_names_phases,runtime_ends", [
+    (True, True, False), (True, False, False), (False, True, False), (True, True, True)],
+    ids=["steps-and-phases", "steps-sdk-without-phases", "launcher-follows-no-steps",
+         "the-runtime-ends-while-it-starts"])
 async def test_a_start_reports_each_step_it_reaches_and_then_readiness(tmp_path, monkeypatch, follows_steps,
-        sdk_names_phases):
+        sdk_names_phases, runtime_ends):
     import meerkat_mobkit.builder as sdk_builder
 
     module = load_host(monkeypatch, tmp_path)
@@ -1007,6 +1009,9 @@ async def test_a_start_reports_each_step_it_reaches_and_then_readiness(tmp_path,
             for phase in ("storage", "restore"):
                 if named is not None:
                     named(SimpleNamespace(init_id="init-1", phase=phase))
+                if runtime_ends:
+                    # What the SDK raises when its gateway ends during startup.
+                    raise RuntimeError("the gateway ended while it started")
             for agent in spec["agents"]:
                 draft = SimpleNamespace(profile_name=agent["profile"], resume_session_id=None,
                                         additional_instructions=[], register_tool=lambda *args, **kwargs: None)
@@ -1047,6 +1052,20 @@ async def test_a_start_reports_each_step_it_reaches_and_then_readiness(tmp_path,
                            list_flows=False, run_flow=None, smoke=False)
     running = asyncio.create_task(module.run(spec, args))
     try:
+        if runtime_ends:
+            # The start ends with the runtime's error, at once. What it had
+            # reached is on the pipe, and neither "ready" nor readiness is.
+            with pytest.raises(RuntimeError, match="the gateway ended while it started"):
+                await asyncio.wait_for(running, 30)
+            assert [json.loads(line) for line in os.read(reader, 65536).decode().splitlines()] == [
+                {"progress": {"step": "application_loaded"}},
+                {"progress": {"step": "tool_connection", "index": 1, "total": 2, "id": "tracker"}},
+                {"progress": {"step": "tool_connection", "index": 2, "total": 2, "id": "notes"}},
+                {"progress": {"step": "runtime_starting"}},
+                {"progress": {"step": "gateway_phase", "phase": "storage"}},
+            ]
+            assert os.environ["MOBKIT_LAUNCH_READY_FD"] == str(writer)
+            return
         # Readiness closes the application's end of the pipe: read to its end.
         received = b""
         for _ in range(3000):

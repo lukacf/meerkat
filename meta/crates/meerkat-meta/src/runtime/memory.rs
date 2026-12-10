@@ -280,6 +280,27 @@ impl MetaRuntimeHandle {
         &mut self,
         request: MemoryIndexRequest,
     ) -> Result<MemoryIndexResult, MemoryIndexError> {
+        // This is the one place that writes an assertion into the ledger,
+        // and the ledger is read whole when a runtime starts. An
+        // assertion's metadata is a free value. The method's doors refuse a
+        // request whose JSON uses a key the JSON layer reserves for itself
+        // or nests deeper than the bound before it reaches this writer; a
+        // host in process hands over a typed request and passes no door.
+        // So the writer asks the same check itself, of the metadata counted
+        // alone, in front of everything it changes: with a fault nothing is
+        // indexed and nothing is written. The error is the existing form
+        // for a write the store did not make.
+        if let Some(found) = request
+            .metadata
+            .as_ref()
+            .and_then(meerkat_core::JsonEntryFault::in_json_value)
+        {
+            return Err(MemoryIndexError::BackendPersistFailed(
+                LocalJsonMemoryStoreError::Serialize(format!(
+                    "the assertion's metadata uses {found}; nothing was written"
+                )),
+            ));
+        }
         let entity = Self::canonical_memory_token(&request.entity)
             .ok_or(MemoryIndexError::EntityRequired)?;
         let topic =

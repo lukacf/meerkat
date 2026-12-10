@@ -321,6 +321,10 @@ pub use machines::mob_host_binding_authority::{
 /// selection without depending on the authorization contracts crate itself.
 #[cfg(feature = "runtime-adapter")]
 pub use meerkat_authorization_contracts::{constraints::AudienceRef, evidence::EvidenceId};
+/// The mode a profile's `tools.discovery` sub-table states
+/// ([`ToolDiscoveryConfig::mode`]), so that a host that writes a typed
+/// profile names it through this crate.
+pub use meerkat_core::ToolDiscoveryMode;
 /// The answer of [`MobSessionService::removed_actor_exits_read`], re-exported
 /// so that a wrapper of a session service in another crate can name it.
 ///
@@ -330,7 +334,7 @@ pub use meerkat_authorization_contracts::{constraints::AudienceRef, evidence::Ev
 pub use meerkat_session::RemovedActorExitsRead;
 pub use profile::{
     Profile, ProfileBinding, ProfileSource, ResumeOverrideField, SpawnTooling, ToolConfig,
-    UnsupportedProfileKey,
+    ToolDiscoveryConfig, UnsupportedProfileKey,
 };
 pub use roster::{MobMemberKickoffPhase, MobMemberKickoffSnapshot};
 pub use run::{
@@ -509,8 +513,9 @@ pub use runtime::{
     explicit_resume_served_bindings_for_test, fail_stop_next_actor_start_for_test,
     fault_next_restore_tuple_for_test, helper_tool_bound_slot_for_test,
     hold_delegation_limit_for_test, hold_delegation_retirement_for_test,
-    hold_delegation_start_for_test, lose_delegation_run_for_test,
-    member_operator_tool_defs_for_test, member_status_deadline_after_snapshot_wait_for_test,
+    hold_delegation_start_for_test, hold_delegation_terminal_for_test,
+    lose_delegation_run_for_test, member_operator_tool_defs_for_test,
+    member_status_deadline_after_snapshot_wait_for_test,
 };
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 pub use runtime::{HeldSpawn, HeldSpawnSettlement, HeldSpawnStart, abort_all_held};
@@ -602,6 +607,8 @@ pub type ExternalToolsProvider = std::sync::Arc<
     dyn Fn() -> Option<std::sync::Arc<dyn meerkat_core::agent::AgentToolDispatcher>> + Send + Sync,
 >;
 
+#[cfg(test)]
+mod profile_tool_discovery_rows;
 #[cfg(test)]
 mod profile_web_search_rows;
 #[cfg(test)]

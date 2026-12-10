@@ -329,15 +329,20 @@ lint-feature-matrix:
 	$(CARGO) clippy -p rkat --no-default-features --features session-store,mcp
 	$(CARGO) clippy -p meerkat-rpc --no-default-features
 
-# Check formatting
+# Check formatting. `cargo fmt` goes from each crate's root through `mod`
+# declarations only: a Rust source that a crate mounts with `include!` is
+# checked by scripts/fmt-included-sources.mjs, which names those sources and
+# refuses to run when one is missing from its list.
 fmt-check:
 	@echo "$(GREEN)Checking formatting...$(NC)"
 	$(CARGO) fmt --all -- --check
+	node scripts/fmt-included-sources.mjs --check
 
-# Fix formatting
+# Fix formatting (the sources mounted with `include!` too, see fmt-check)
 fmt:
 	@echo "$(GREEN)Fixing formatting...$(NC)"
 	$(CARGO) fmt --all
+	node scripts/fmt-included-sources.mjs
 
 # Security audit using cargo-deny, over every feature set the releases ship:
 # the whole workspace with default features (each of Core's four binaries
@@ -423,7 +428,7 @@ ci-lanes-selftest-evidence:
 	@node scripts/ci-release-projection-selftest.mjs
 	@echo "$(GREEN)Checking that the CI gate requires exactly the lanes the job conditions run...$(NC)"
 	@node scripts/ci-gate-consistency-selftest.mjs
-	@echo "$(GREEN)Checking that every lane that runs the SDK suites builds and requires their WorkGraph named audiences rows...$(NC)"
+	@echo "$(GREEN)Checking that every lane that runs the SDK suites builds and requires their WorkGraph named audiences rows and their skill resources rows...$(NC)"
 	@node scripts/ci-sdk-workgraph-audience-rows-selftest.mjs
 	@echo "$(GREEN)Self-testing the product-scoped CI evidence the release gates read...$(NC)"
 	@node scripts/ci-product-evidence-selftest.mjs
@@ -433,6 +438,8 @@ ci-lanes-selftest-evidence:
 	@node scripts/ci-push-base-selftest.mjs
 	@echo "$(GREEN)Self-testing the sections a self-test shares out over worker processes...$(NC)"
 	@node scripts/ci-selftest-sections-selftest.mjs
+	@echo "$(GREEN)Self-testing the format step for the Rust sources mounted with include! (its list fits the workspace; an unlisted mount stops it)...$(NC)"
+	@node scripts/fmt-included-sources-selftest.mjs
 	@scripts/test-ci-clippy-sccache-wrapper.sh
 	@scripts/test-setup-sccache-ci.sh
 	@scripts/test-ci-release-downloads.sh
@@ -497,6 +504,7 @@ path-classifier-selftest-classifiers:
 tlc-lane-selftest:
 	@echo "$(GREEN)Self-testing the TLC lane's parts over a stand-in tlc...$(NC)"
 	@bash scripts/tests/xtask_scripts_dogma_gates.sh --lane-rows parts
+	@python3 scripts/tests/test_exclusivity_guard_prefix.py
 
 buildbuddy-install:
 	@echo "$(GREEN)Installing pinned BuildBuddy CLI...$(NC)"
@@ -733,8 +741,9 @@ machine-verify: xtask-build
 	./crates/xtask/tests/machine_verify_all_tlc_test.sh $(XTASK_BIN) $(if $(MACHINE_VERIFY_PART),--part $(MACHINE_VERIFY_PART))
 
 # Every group validates the whole nightly partition before its model sweep.
-# Generic real TLC controls run once, in session_document; without a group
-# the local target still runs every companion and all the generic controls.
+# Generic semantic/enum/OOM controls run once in session_document. Generic
+# guard-prefix and permutation controls run once in workgraph for scheduling;
+# they are generic controls. With no group, every companion and control runs once.
 machine-verify-exclusivity: xtask-build
 	./scripts/repo-cargo test \
 		$$(node scripts/core-workspace-args.mjs --tests -p meerkat-machine-schema) \
@@ -746,13 +755,55 @@ machine-verify-exclusivity: xtask-build
 			$$(node scripts/core-workspace-args.mjs --tests -p meerkat-machine-codegen) \
 			--test artifacts_semantic_model exclusivity_ && \
 		MEERKAT_EXCLUSIVITY_TLC=1 ./scripts/repo-cargo nextest run --no-tests=fail --test-threads=1 \
+			$$(node scripts/core-workspace-args.mjs --tests -p meerkat-machine-codegen) \
+			--test structural_enum_domains structural_enum_domains_preserve_values_and_reject_marker_erasure && \
+		MEERKAT_EXCLUSIVITY_TLC=1 ./scripts/repo-cargo nextest run --no-tests=fail --test-threads=1 \
+			$$(node scripts/core-workspace-args.mjs --tests -p meerkat-machine-codegen) \
+			--test operation_source_domains operation_source_domains_validate_complete_records_and_reject_field_erasure && \
+		MEERKAT_EXCLUSIVITY_TLC=1 ./scripts/repo-cargo nextest run --no-tests=fail --test-threads=1 \
 			$$(node scripts/core-workspace-args.mjs --tests -p xtask) --features machine-authority \
 			--lib exclusivity_tlc_oom_is_a_visible_failure; \
 	fi
 	@if [ -z "$(MACHINE_EXCLUSIVITY_GROUP)" ] || [ "$(MACHINE_EXCLUSIVITY_GROUP)" = workgraph ]; then \
+		guard_prefix_root=; \
 		MEERKAT_EXCLUSIVITY_TLC=1 ./scripts/repo-cargo nextest run --no-tests=fail --test-threads=1 \
 			$$(node scripts/core-workspace-args.mjs --tests -p xtask) --features machine-authority \
-			--lib workgraph_claim_witness_tlc_controls; \
+			--lib workgraph_claim_witness_tlc_controls && \
+		python3 scripts/tests/test_exclusivity_guard_prefix.py && \
+		guard_prefix_root=$$(mktemp -d "$${TMPDIR:-/tmp}/meerkat-guard-prefix-controls.XXXXXX") && \
+		MEERKAT_GUARD_PREFIX_CONTROLS="$$guard_prefix_root/exports" ./scripts/repo-cargo nextest run --no-tests=fail --test-threads=1 \
+			$$(node scripts/core-workspace-args.mjs --tests -p xtask) --features machine-authority \
+			--lib guard_prefix_controls:: && \
+		python3 scripts/verify-exclusivity-guard-prefix.py --suite guard-prefix \
+			--exports "$$guard_prefix_root/exports" --output "$$guard_prefix_root/tlc"; \
+		guard_prefix_status=$$?; \
+		if [ -n "$${guard_prefix_root:-}" ]; then \
+			if [ "$$guard_prefix_status" -eq 0 ]; then \
+				rm -rf -- "$$guard_prefix_root" || exit $$?; \
+			else \
+				printf 'Guard-prefix controls failed (status %s); inputs and results retained at %s\n' "$$guard_prefix_status" "$$guard_prefix_root" >&2; \
+			fi; \
+		fi; \
+		[ "$$guard_prefix_status" -eq 0 ] || exit "$$guard_prefix_status"; \
+	fi
+
+	@if [ -z "$(MACHINE_EXCLUSIVITY_GROUP)" ] || [ "$(MACHINE_EXCLUSIVITY_GROUP)" = workgraph ]; then \
+		guard_permutation_root=; \
+		guard_permutation_root=$$(mktemp -d "$${TMPDIR:-/tmp}/meerkat-guard-permutation-controls.XXXXXX") && \
+		MEERKAT_GUARD_PERMUTATION_CONTROLS="$$guard_permutation_root/exports" ./scripts/repo-cargo nextest run --no-tests=fail --test-threads=1 \
+			$$(node scripts/core-workspace-args.mjs --tests -p xtask) --features machine-authority \
+			--lib guard_permutation_controls:: && \
+		python3 scripts/verify-exclusivity-guard-prefix.py --suite guard-permutation \
+			--exports "$$guard_permutation_root/exports" --output "$$guard_permutation_root/tlc"; \
+		guard_permutation_status=$$?; \
+		if [ -n "$${guard_permutation_root:-}" ]; then \
+			if [ "$$guard_permutation_status" -eq 0 ]; then \
+				rm -rf -- "$$guard_permutation_root" || exit $$?; \
+			else \
+				printf 'Guard-permutation controls failed (status %s); inputs and results retained at %s\n' "$$guard_permutation_status" "$$guard_permutation_root" >&2; \
+			fi; \
+		fi; \
+		[ "$$guard_permutation_status" -eq 0 ] || exit "$$guard_permutation_status"; \
 	fi
 
 	@if [ -z "$(MACHINE_EXCLUSIVITY_GROUP)" ] || [ "$(MACHINE_EXCLUSIVITY_GROUP)" = mob ]; then \
@@ -783,6 +834,12 @@ machine-verify-exclusivity: xtask-build
 		MEERKAT_EXCLUSIVITY_TLC=1 ./scripts/repo-cargo nextest run --no-tests=fail --test-threads=1 \
 			$$(node scripts/core-workspace-args.mjs --tests -p xtask) --features machine-authority \
 			--lib image_admission_tlc_controls; \
+	fi
+
+	@if [ -z "$(MACHINE_EXCLUSIVITY_GROUP)" ] || [ "$(MACHINE_EXCLUSIVITY_GROUP)" = meerkat ]; then \
+		MEERKAT_EXCLUSIVITY_TLC=1 ./scripts/repo-cargo nextest run --no-tests=fail --test-threads=1 \
+			$$(node scripts/core-workspace-args.mjs --tests -p xtask) --features machine-authority \
+			--lib finite_switch_approval_tlc_controls; \
 	fi
 
 	@if [ -z "$(MACHINE_EXCLUSIVITY_GROUP)" ] || [ "$(MACHINE_EXCLUSIVITY_GROUP)" = meerkat ]; then \

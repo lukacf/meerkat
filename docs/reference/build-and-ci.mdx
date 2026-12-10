@@ -594,7 +594,13 @@ It lints the library test target of each crate in its
 lane's `CARGO_INCREMENTAL` says: without its dependency graph rustc numbers
 every task of that compilation afresh, and Clippy over that target passes a
 32-bit limit about an hour in (`assertion failed: value <= 0xFFFF_FF00`).
-So the wrapper stays when a Clippy job is left without sccache (the release
+A build of one unit part of that target has met the same limit, at the end
+of the build, so the wrapper adds the argument to a plain build or check of
+the target too, and every job of `ci.yml` that runs the planner's rows over
+its packages (the unit and main-unit jobs, the integration job, the archived
+main-unit build and the closure check) takes the wrapper in place of sccache
+itself. Every other crate of those jobs reaches sccache unchanged.
+So the wrapper stays when such a job is left without sccache (the release
 could not be downloaded, or its server did not start): the setup action
 empties `RUSTC_WRAPPER` only for a job whose wrapper is sccache itself, and
 gives a job with a wrapper of its own a pass-through at `SCCACHE_PATH` that
@@ -797,7 +803,11 @@ audiences rows take the two binaries by those names only and are skipped
 where one is not named; with the switch they fail instead, so such a lane
 cannot pass without running them. The names are the rows' own: a lane never
 sets `MEERKAT_BIN_PATH` for a whole suite, because the client under test
-reads it in every row that gives it no binary. Each lane's job and steps run
+reads it in every row that gives it no binary. The suites' skill resources
+rows drive the same `rkat-rpc` with a scripted model and need no fixture: the
+same step names the binary to them (`MEERKAT_SKILL_RESOURCES_RPC`) and sets
+their switch (`MEERKAT_REQUIRE_SKILL_RESOURCES_ROWS=1`), and the self-test
+holds the lanes to both. Each lane's job and steps run
 on the conditions the self-test writes down, and the job does not continue on
 an error. The release workflow's validation job runs the suites without those
 rows, and the self-test names it with the reason. A new job that runs a suite
@@ -904,9 +914,10 @@ unless an Actions policy allows it, and this repository has none: such a
 workflow ends every run as a startup failure with no job and no stated
 reason. `pull_request` is the event to use. A pull request from a branch of
 this repository can be given a write token there; one from a fork gets a
-read-only token whatever the workflow asks for. One workflow of the tree is
-still started by that event and does not start; the lint script names it as
-its one exception, prints it as a note, and fails once that workflow no
+read-only token whatever the workflow asks for. No workflow of the tree is
+started by that event. Should one have to be (with an Actions policy that
+allows the event for that file), the lint script can name it as its one
+exception: it then prints that file as a note, and fails once the file no
 longer names the event.
 
 Two more of the target's checks read lines, not YAML, and each as a closed
@@ -1200,9 +1211,12 @@ checkout: the published `meerkat-meta` 0.9.18 archive omits the `tests/`
 directory and the test-only source files named in its package manifest.
 
 In the release workflows of Meta and Connect the release-mode build runs
-through `scripts/run-memory-limited`: it tops swap up to 16 GiB, runs the
-build in a control group that may hold the runner's memory less 2 GiB, so
-that a build that outgrows a hosted runner pages or fails with its log and
+through `scripts/run-memory-limited`. So do the Windows cross-build of the
+release binaries and three nightly lanes, each of which can need more memory
+than a hosted runner has: the workspace unit lane, clippy across all targets
+and the release packaging dry-run. The script tops swap up to 16 GiB, runs
+the build in a control group that may hold the runner's memory less 2 GiB,
+so that a build that outgrows a hosted runner pages or fails with its log and
 does not take the runner with it, and prints a memory reading into the
 step's log every 60 seconds and once more when the build has ended
 (`scripts/sample-build-memory`). Where the swap cannot be topped up it sets

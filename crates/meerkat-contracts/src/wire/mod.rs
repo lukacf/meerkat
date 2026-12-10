@@ -69,10 +69,11 @@ pub use compaction_request::{
 #[cfg(not(target_arch = "wasm32"))]
 pub use config::ConfigWriteResult;
 pub use config::{
-    ConfigPatchParams, ConfigSetParams, WireConfigWriteRefusal, WireLiveChannelCloseFailure,
-    WireLiveChannelRefreshFailure, WireLiveCloseFailure, WireLiveConfigPropagationReport,
-    WireLiveHotSwapSkip, WireLiveHotSwapSkipReason, WireLiveRefreshFailure, WireLiveSwapFailure,
-    check_config_member_names, check_config_patch, read_config_patch_body, require_config_object,
+    ConfigPatchParams, ConfigSetParams, WireConfigDeclarationRefusal, WireConfigWriteRefusal,
+    WireLiveChannelCloseFailure, WireLiveChannelRefreshFailure, WireLiveCloseFailure,
+    WireLiveConfigPropagationReport, WireLiveHotSwapSkip, WireLiveHotSwapSkipReason,
+    WireLiveRefreshFailure, WireLiveSwapFailure, check_config_member_names, check_config_patch,
+    read_config_patch_body, require_config_object,
 };
 pub use connection::{
     AuthLogoutParams, AuthStatusParams, BindingIdParams, ConnectorLoginCancelParams,

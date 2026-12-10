@@ -2615,14 +2615,15 @@ impl IdentityFirstRuntimeContext {
         &self,
     ) -> Result<(Vec<DurableAgentSpec>, Vec<ManagedPeerEdge>), IdentityRuntimeError> {
         let previous_identities = self.runtime.registered_identities().await;
-        let roster = self
-            .roster_provider
-            .roster(&RosterContext {
+        let roster = super::contracts::taken_roster(
+            self.roster_provider.as_ref(),
+            &RosterContext {
                 mob_definition: self.mob_definition.clone(),
                 previous_identities,
-            })
-            .await
-            .map_err(|error| IdentityRuntimeError::Internal(format!("roster provider: {error}")))?;
+            },
+        )
+        .await
+        .map_err(|error| IdentityRuntimeError::Internal(format!("roster provider: {error}")))?;
         // Every identity the runtime serves: the roster's, and the ones
         // registered from their rows in the mob's identity store, each once
         // (a row is its identity's one owner, also while the roster still
@@ -3594,13 +3595,14 @@ impl IdentityFirstRuntimeContext {
             self.runtime.fail_identity_bootstrap(generation, &error);
             return Err(error);
         }
-        let roster = match self
-            .roster_provider
-            .roster(&RosterContext {
+        let roster = match super::contracts::taken_roster(
+            self.roster_provider.as_ref(),
+            &RosterContext {
                 mob_definition: self.mob_definition.clone(),
                 previous_identities: Vec::new(),
-            })
-            .await
+            },
+        )
+        .await
         {
             Ok(roster) => roster,
             Err(err) => {
@@ -4049,6 +4051,17 @@ pub struct IdentityRuntime {
     /// The records of [`Self::identity_records`] for a runtime without a
     /// durable store, and the rotation intents this process is driving.
     process_identity_records: Arc<crate::runtime::InMemoryMetadataStore>,
+    /// What this runtime remembers of the tool records it wrote for each
+    /// identity while a build preparer was bound to it, kept in this process
+    /// only: the record a warm answers at once for a member inside a run,
+    /// when it is of the member's session (`tool_record_of_session`), and
+    /// how often it was dropped because the member was built again or its
+    /// customizer tools were published (`forget_written_tools`). The store
+    /// is not read for that answer. Other processes over the same state
+    /// directory write it too (the launch before this one, a candidate
+    /// launch), and a record of theirs describes a member this process did
+    /// not build.
+    written_tools: StdMutex<BTreeMap<AgentIdentity, records::WrittenTools>>,
     /// Test seam: runs in a held bootstrap right after its freshness read.
     #[cfg(test)]
     held_after_freshness_hook: StdMutex<Option<HeldFreshnessHook>>,
@@ -4413,6 +4426,36 @@ pub(crate) struct DispatchOutcome {
     pub(crate) incarnation: CapturedIncarnation,
     /// `Some` exactly when the dispatch asked to track its turn.
     turn: Option<TurnTracking>,
+}
+
+/// A reader of one delivery to an identity's member, asked before the
+/// delivery is prepared or admitted
+/// ([`IdentityRuntime::dispatch_member_alias_read_before_admission`]).
+///
+/// The reader is asked under the identity's lifecycle lock, once Core's
+/// member for the delivery is known: the member the delivery is then made
+/// to, by its runtime id. So what the reader says of that member holds for
+/// the member the delivery reaches, or Core refuses the delivery.
+#[async_trait::async_trait]
+pub(crate) trait DeliveryReader: Send + Sync {
+    /// Whether the delivery goes on to the member seated at `generation`.
+    /// `None`: Core binds the member to no session scope, so its
+    /// generation is not told here. A reader that answers `false` keeps
+    /// why itself: nothing is prepared or admitted for the delivery.
+    async fn lets_through(&self, generation: Option<meerkat_mob::Generation>) -> bool;
+}
+
+/// What became of a delivery a [`DeliveryReader`] was asked about.
+pub(crate) enum ReadDelivery<T> {
+    /// The reader let it through and it was made.
+    Made(T),
+    /// The reader stopped it: nothing was prepared or admitted.
+    Stopped,
+    /// Core's member for the delivery changed while it was read (the scope
+    /// Core answered is another member's than the member the delivery is
+    /// bound to): the reader was not asked, and nothing was prepared or
+    /// admitted.
+    MemberChanged,
 }
 
 /// Exact result of the one wake door shared by eager boot, lazy foreground
@@ -5039,6 +5082,7 @@ impl IdentityRuntime {
             first_boot_status: StdMutex::new(Vec::new()),
             identity_records: StdRwLock::new(None),
             process_identity_records: Arc::new(crate::runtime::InMemoryMetadataStore::new()),
+            written_tools: StdMutex::new(BTreeMap::new()),
             #[cfg(test)]
             held_after_freshness_hook: StdMutex::new(None),
             #[cfg(test)]
@@ -6042,6 +6086,24 @@ impl IdentityRuntime {
         identity: &AgentIdentity,
         draft: &mut AgentBuildDraft,
     ) {
+        self.publish_customizer_tools_recording(identity, draft, None)
+            .await;
+    }
+
+    /// [`Self::publish_customizer_tools`] for a member Core built on
+    /// `held_session`: when Core holds the member for unpublished tools, what
+    /// the member offers now that they are published is written to its tool
+    /// record before the hold is released (the build preparer's
+    /// `record_live_tools`). A held member starts no run, so its session
+    /// takes that read; once released, its session takes no read until the
+    /// run the release let start has ended, so a read made after the release
+    /// could wait for that whole run.
+    async fn publish_customizer_tools_recording(
+        &self,
+        identity: &AgentIdentity,
+        draft: &mut AgentBuildDraft,
+        held_session: Option<&SessionId>,
+    ) {
         self.publish_customizer_tools_unreleased(identity, draft)
             .await;
         // A candidate launch releases nothing: its members' runs belong to
@@ -6076,6 +6138,15 @@ impl IdentityRuntime {
             }
         };
         if held && let Some(bridge) = self.bridge.as_ref() {
+            // Before the release: the member is held, so its session is not
+            // inside a run and answers the read.
+            if let Some(session_id) = held_session
+                && let Some(preparer) = self.member_build_preparer()
+            {
+                preparer
+                    .record_live_tools(self, identity, session_id.clone())
+                    .await;
+            }
             let member_id = crate::member_comms_id::mob_member_id(identity.as_str());
             if let Err(error) = bridge
                 .release_member_run_starts_for_published_tools(&member_id)
@@ -6100,7 +6171,10 @@ impl IdentityRuntime {
 
     /// [`Self::publish_customizer_tools`] without the release: for a build
     /// Core is about to perform, which starts with no hold. The publication
-    /// clears the identity's last customizer failure.
+    /// clears the identity's last customizer failure, and drops the tool
+    /// record this runtime remembered writing for the identity
+    /// ([`Self::forget_written_tools`]): what the member offers changed with
+    /// the publication.
     async fn publish_customizer_tools_unreleased(
         &self,
         identity: &AgentIdentity,
@@ -6110,6 +6184,7 @@ impl IdentityRuntime {
             return;
         };
         let entry = registry.publish(identity, draft.local_external_tools.dispatcher());
+        self.forget_written_tools(identity);
         draft.local_external_tools = super::types::LocalExternalToolOverlay::new(entry);
         self.customizer_failures
             .write()
@@ -6227,7 +6302,10 @@ impl IdentityRuntime {
     /// yet. Core holds its run starts until they are published, and nothing
     /// rebuilds a live member, so no build preparation reaches it: the next
     /// composition, its build's report, or its wake or delivery here,
-    /// publishes them. The publication releases the hold.
+    /// publishes them. The publication writes what the member then offers to
+    /// its tool record, when `session_id` names the member's session, and
+    /// releases the hold after that
+    /// ([`Self::publish_customizer_tools_recording`]).
     ///
     /// While they cannot be published the wake or delivery is refused, so
     /// nothing is admitted behind the hold: a refused build answers
@@ -6319,7 +6397,8 @@ impl IdentityRuntime {
         };
         match customize_result {
             Ok(()) => {
-                self.publish_customizer_tools(identity, &mut draft).await;
+                self.publish_customizer_tools_recording(identity, &mut draft, session_id)
+                    .await;
                 // A release that failed keeps the identity pending (and the
                 // member held): nothing is admitted behind it.
                 match self.customizer_tools_pending_for(identity) {
@@ -11459,12 +11538,14 @@ impl IdentityRuntime {
         identity: &AgentIdentity,
         mob_definition: Option<meerkat_mob::MobDefinition>,
     ) -> Result<(), IdentityRuntimeError> {
-        match roster_provider
-            .roster(&RosterContext {
+        match super::contracts::taken_roster(
+            roster_provider.as_ref(),
+            &RosterContext {
                 mob_definition,
                 previous_identities: Vec::new(),
-            })
-            .await
+            },
+        )
+        .await
         {
             Ok(specs) => {
                 if let Some(spec) = specs.into_iter().find(|s| &s.identity == identity)
@@ -11478,8 +11559,9 @@ impl IdentityRuntime {
                 }
             }
             // An authoritative refusal (a prepared application's projection
-            // failed) must not rebuild on the stored spec: that could
-            // revive a member the application removed.
+            // failed, or the answer holds a row that is not taken) must not
+            // rebuild on the stored spec: that could revive a member the
+            // application removed.
             Err(super::types::RosterError::Refused(detail)) => {
                 return Err(IdentityRuntimeError::Internal(format!(
                     "roster provider refused the reset of {identity}: {detail}"
@@ -14716,19 +14798,39 @@ impl IdentityRuntime {
         track_turn: bool,
         wake_context: Option<&meerkat_core::lifecycle::TurnRequestContext>,
     ) -> Result<DispatchOutcome, IdentityRuntimeError> {
-        self.dispatch_core_admit(
-            identity,
-            expected_alias,
-            expected,
-            input,
-            track_turn,
-            wake_context,
-        )
-        .await
+        match self
+            .dispatch_core_admit(
+                identity,
+                expected_alias,
+                expected,
+                input,
+                track_turn,
+                wake_context,
+                None,
+            )
+            .await?
+        {
+            ReadDelivery::Made(outcome) => Ok(outcome),
+            // Only a reader stops a delivery before its admission, and this
+            // door hands none in.
+            ReadDelivery::Stopped | ReadDelivery::MemberChanged => {
+                Err(IdentityRuntimeError::Internal(
+                    "a dispatch with no reader was stopped before its admission".to_string(),
+                ))
+            }
+        }
     }
 
     /// Admission for [`Self::dispatch_core`]; the same admission-first
     /// contract as [`Self::send_core_admit`].
+    ///
+    /// With `reader`, the delivery is read before anything is prepared or
+    /// admitted for it ([`DeliveryReader`]): once Core's member for the
+    /// delivery is known, under the identity's lifecycle lock. The delivery
+    /// is made to that member by its runtime id, so a member seated under
+    /// the identity's name since is not reached by a delivery the reader
+    /// let through for another.
+    #[allow(clippy::too_many_arguments)]
     async fn dispatch_core_admit(
         &self,
         identity: &AgentIdentity,
@@ -14737,7 +14839,8 @@ impl IdentityRuntime {
         input: &DispatchInput,
         track_turn: bool,
         wake_context: Option<&meerkat_core::lifecycle::TurnRequestContext>,
-    ) -> Result<DispatchOutcome, IdentityRuntimeError> {
+        reader: Option<&dyn DeliveryReader>,
+    ) -> Result<ReadDelivery<DispatchOutcome>, IdentityRuntimeError> {
         // An identity created at runtime that this runtime has not registered
         // yet is registered from its row, and one it registered is read again
         // from its row; any other name it has not registered is answered with
@@ -14771,6 +14874,23 @@ impl IdentityRuntime {
                 .await?;
         }
         let (live, scope) = self.live_delivery_target(identity, "dispatch").await?;
+        // The delivery is bound to `live` from here on: it is made to that
+        // member by its runtime id. A reader of the delivery is asked about
+        // that member now, before anything is prepared or admitted for it.
+        if let Some(reader) = reader {
+            let generation = match scope.as_ref() {
+                Some(scope) if meta_runtime_id(scope.runtime_id())? == live.agent_runtime_id => {
+                    Some(scope.generation())
+                }
+                // The scope Core answered is another member's: Core's member
+                // changed between its two reads.
+                Some(_) => return Ok(ReadDelivery::MemberChanged),
+                None => None,
+            };
+            if !reader.lets_through(generation).await {
+                return Ok(ReadDelivery::Stopped);
+            }
+        }
         let mut token = Self::scope_fence(scope.as_ref());
         // Same pre-delivery baseline contract as the send path - see
         // `send_with_mode_and_interaction_with_expected_member_alias`.
@@ -15021,7 +15141,7 @@ impl IdentityRuntime {
                                 .unwrap_or("no session was resolved"),
                         )
                         .await;
-                        return Ok(DispatchOutcome {
+                        return Ok(ReadDelivery::Made(DispatchOutcome {
                             admission: DispatchAdmission {
                                 fencing_token: token,
                                 durable: is_durable,
@@ -15030,7 +15150,7 @@ impl IdentityRuntime {
                             session_id: None,
                             incarnation: self.capture_incarnation(identity).await?,
                             turn,
-                        });
+                        }));
                     }
                 }
             } else {
@@ -15114,7 +15234,7 @@ impl IdentityRuntime {
             }
         }
 
-        Ok(DispatchOutcome {
+        Ok(ReadDelivery::Made(DispatchOutcome {
             admission: DispatchAdmission {
                 fencing_token: token,
                 durable: is_durable,
@@ -15123,7 +15243,7 @@ impl IdentityRuntime {
             session_id: dispatched_session_id,
             incarnation: self.capture_incarnation(identity).await?,
             turn,
-        })
+        }))
     }
 
     /// Cancellation-safe dispatch for RPC/host request boundaries.
@@ -15250,6 +15370,46 @@ impl IdentityRuntime {
                 )
                 .await
                 .map(|outcome| outcome.session_id)
+        })
+        .await
+    }
+
+    /// [`Self::dispatch_member_alias_with_session_tracked_and_wake`] with a
+    /// reader of the delivery ([`DeliveryReader`]): the reader is asked
+    /// about the member the delivery is bound to, under the identity's
+    /// lifecycle lock, before anything is prepared or admitted for it.
+    /// `Made` carries the bridge session that accepted the work.
+    pub(crate) async fn dispatch_member_alias_read_before_admission(
+        self: &Arc<Self>,
+        identity: &AgentIdentity,
+        expected_alias: &str,
+        input: &DispatchInput,
+        wake_context: Option<meerkat_core::lifecycle::TurnRequestContext>,
+        reader: Arc<dyn DeliveryReader>,
+    ) -> Result<ReadDelivery<Option<SessionId>>, IdentityRuntimeError> {
+        let runtime = Arc::clone(self);
+        let identity = identity.clone();
+        let expected_alias = expected_alias.to_string();
+        let input = input.clone();
+        self.run_tracked_foreground(async move {
+            Ok(
+                match runtime
+                    .dispatch_core_admit(
+                        &identity,
+                        Some(&expected_alias),
+                        None,
+                        &input,
+                        false,
+                        wake_context.as_ref(),
+                        Some(reader.as_ref()),
+                    )
+                    .await?
+                {
+                    ReadDelivery::Made(outcome) => ReadDelivery::Made(outcome.session_id),
+                    ReadDelivery::Stopped => ReadDelivery::Stopped,
+                    ReadDelivery::MemberChanged => ReadDelivery::MemberChanged,
+                },
+            )
         })
         .await
     }
@@ -20696,6 +20856,94 @@ mod retire_held_name_tests {
             bridge.releases(),
             vec![held],
             "the retire of an identity the runtime holds releases its member"
+        );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
+mod candidate_tool_record_tests {
+    use super::*;
+    use crate::identity_first::{LocalContinuityStore, LocalLeaseProvider};
+    use crate::runtime::{InMemoryMetadataStore, PersistentMetadataStore};
+
+    const MOB: &str = "tool-record-mob";
+
+    /// An identity runtime that keeps its identity records in `store`, as
+    /// every launch of one state directory does.
+    fn runtime_over(
+        store: &Arc<dyn PersistentMetadataStore>,
+        instance: &str,
+    ) -> Result<IdentityRuntime, Box<dyn std::error::Error>> {
+        let runtime = IdentityRuntime::new(IdentityRuntimeConfig {
+            continuity_store: Arc::new(LocalContinuityStore::in_memory()?),
+            lease_provider: Arc::new(LocalLeaseProvider::new()),
+            runtime_instance_id: instance.to_string(),
+            has_runtime_store: true,
+            durability_policy: DurabilityPolicy::SyncWriteThrough,
+            bridge: None,
+            default_timeout: None,
+        });
+        runtime.set_identity_records(Arc::clone(store), MOB.to_string());
+        Ok(runtime)
+    }
+
+    /// A candidate launch records no build of a member, and no tools read
+    /// from one: the tool record is kept in the metadata store it shares
+    /// with the authoritative launch, and it stays as that launch's last
+    /// build wrote it, with its revision and its time. The launch that
+    /// speaks for the composition records the build.
+    #[tokio::test]
+    async fn a_candidate_launch_records_no_build_of_a_member()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let store: Arc<dyn PersistentMetadataStore> = Arc::new(InMemoryMetadataStore::new());
+        let identity = AgentIdentity::parse("agent:desk")?;
+        let session = SessionId::new();
+
+        let speaks = runtime_over(&store, "tool-record-speaks")?;
+        speaks
+            .record_built_tools(&identity, &session, vec!["lookup".to_string()], true)
+            .await;
+        let written = store
+            .identity_tool_record(MOB, identity.as_str())
+            .await?
+            .ok_or("control: the launch that speaks records the build")?;
+        assert_eq!(written.tools, vec!["lookup".to_string()]);
+
+        let candidate = runtime_over(&store, "tool-record-candidate")?;
+        candidate.mark_candidate_launch();
+        // The report of a build, and the tools read from a member once its
+        // customizer tools are published: the two doors a record is written
+        // through without an answer.
+        candidate
+            .record_built_tools(&identity, &session, vec!["lookup_other".to_string()], true)
+            .await;
+        let read_at = candidate.tools_read_mark(&identity);
+        candidate
+            .record_tools_read_at(
+                &identity,
+                &session,
+                vec!["lookup_other".to_string()],
+                read_at,
+            )
+            .await;
+        // What a warm calls with the tools it read from a live member: the
+        // answer is the record as it would be written.
+        let read_at = candidate.tools_read_mark(&identity);
+        let answered = candidate
+            .write_tools_read_at(
+                &identity,
+                &session,
+                vec!["lookup_other".to_string()],
+                read_at,
+            )
+            .await?;
+        assert_eq!(answered.tools, vec!["lookup_other".to_string()]);
+        assert_eq!(
+            store.identity_tool_record(MOB, identity.as_str()).await?,
+            Some(written),
+            "a candidate launch wrote a member's tool record"
         );
         Ok(())
     }

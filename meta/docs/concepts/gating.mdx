@@ -76,7 +76,7 @@ The stock gateways (`meta_gateway` and `rpc_gateway`) keep that state in the rea
 not a software release candidate, and previewing a stopped mob does not
 select this mode.
 
-On main after Meta 0.9.21, a candidate reads the stored approval state
+In Meta 0.9.22, a candidate reads the stored approval state
 without writing it, including at shutdown. Its pending list and audit show
 that snapshot: an overdue request can still appear pending until the
 authoritative gateway processes its timeout. The candidate also leaves the
@@ -144,7 +144,7 @@ Escalation goes to a configured successor approver. Withdrawing the original pen
 }
 ```
 
-Approval by the original `actor_id` is rejected. When `requested_approver` is set, every decision must come from that approver: a decision made as another id is refused and changes nothing, over stdio with `-32602` (on main after Meta 0.9.21 with `data.kind` `approver_mismatch`). Escalation creates a successor pending entry and returns its ID in `next_pending_id`; routing is described above.
+Approval by the original `actor_id` is rejected. When `requested_approver` is set, every decision must come from that approver: a decision made as another id is refused and changes nothing, over stdio with `-32602` (in Meta 0.9.22 with `data.kind` `approver_mismatch`). Escalation creates a successor pending entry and returns its ID in `next_pending_id`; routing is described above.
 
 ## Withdrawal
 

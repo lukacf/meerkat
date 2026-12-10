@@ -2658,6 +2658,22 @@ if (section()) {
       `${job}: ${timeout?.trim() ?? "no timeout-minutes"}, not 120 (a feature row that is cold after a version bump takes over 60 minutes, and a longer cap only delays a hung row)`,
     );
   }
+  // A product's rustdoc row documents the product's whole dependency graph,
+  // and that graph grows with the products. `Rustdoc (connect 1/2, 5 crates,
+  // all features)` took 55m57s on main push 48281723968 and was cancelled at
+  // the old 60-minute cap on the next one, 48319089466, with no finding
+  // printed: a row without a verdict, where the round's product evidence
+  // needs one. Its neighbour ended 107 seconds under that cap. The job runs
+  // on a push or a dispatch only and allows exactly 90 minutes: room for such
+  // a row, and no more, so a hung row still fails.
+  {
+    const timeout = jobLines(workflow, "rustdoc").find((line) => /^    timeout-minutes: /.test(line));
+    assert.equal(
+      timeout,
+      "    timeout-minutes: 90",
+      `rustdoc: ${timeout?.trim() ?? "no timeout-minutes"}, not 90 (a product's row that took 56 minutes one push was cancelled at 60 on the next, and a longer cap only delays a hung row)`,
+    );
+  }
   // The integration suites, the example web suites and the confinement lane
   // compile cold on the first push or dispatch of a tree that changes
   // meerkat-core: a pull request keeps its caps, a push or dispatch gets
@@ -2665,7 +2681,7 @@ if (section()) {
   // published floor compiles cold on the first push after a Core release,
   // when the registry copies of the new version are in no cache yet.
   for (const [job, pullRequest, push] of [
-    ["integration", 30, 110],
+    ["integration", 30, 150],
     ["example-web", 25, 100],
     ["mcp-confinement-positive", 40, 50],
     ["published-floor", 60, 180],
@@ -3042,48 +3058,113 @@ if (section()) {
 
 // A job that sets up sccache through the repository's action names its
 // compiler wrapper itself, in a RUSTC_WRAPPER of the job: sccache, or, in the
-// two Clippy jobs, scripts/ci-clippy-sccache-wrapper. The action reads that
-// name when it has to leave a job without sccache (the release could not be
-// downloaded, or its server did not start): sccache becomes an empty wrapper,
-// and the Clippy jobs' wrapper stays, over a pass-through, because the lint
-// of meerkat-meta's library test target aborts without the dependency graph
+// jobs of ci.yml that run the planner's rows over its packages (the two
+// Clippy jobs and the six that build or check those rows),
+// scripts/ci-clippy-sccache-wrapper. The action reads that name when it has
+// to leave a job without sccache (the release could not be downloaded, or its
+// server did not start): sccache becomes an empty wrapper, and the other
+// wrapper stays, over a pass-through, because a lint, a build or a check of
+// meerkat-meta's library test target aborts without the dependency graph
 // that wrapper gives it (scripts/test-setup-sccache-ci.sh runs both). So a
-// third kind of wrapper fails here until the action's fallback knows it, the
-// two Clippy jobs must name the Clippy wrapper, and no step of a workflow
-// that uses the action may write a RUSTC_WRAPPER of its own.
+// third kind of wrapper fails here until the action's fallback knows it,
+// those jobs must name that wrapper, and no step of a workflow that uses the
+// action may write a RUSTC_WRAPPER of its own. meta-ci.yml's three jobs that
+// build one part of the same target on a pull request keep sccache itself:
+// with the graph that compilation held 13.8 and 14.7 GiB on two hosts, too
+// much for their runner's 16 GiB. This row reads lines, so such a workflow
+// may name the variable in one spelling only, `RUSTC_WRAPPER: <wrapper>` on a
+// line of an `env`: a key in quotes, a flow mapping or a line of a script
+// that sets or unsets it would name or write a wrapper that was never
+// compared here, and fails for that. A line may read the variable, in the
+// forms `reads` lists: a read names no wrapper.
 if (section()) {
   const workflows = resolve(root, ".github/workflows");
   const clippyWrapper = "${{ github.workspace }}/scripts/ci-clippy-sccache-wrapper";
+  // `${RUSTC_WRAPPER}` and `${RUSTC_WRAPPER:-<word>}` in a script, and
+  // `env.RUSTC_WRAPPER` in an expression. A mention that is left on a line
+  // once these are taken out names, sets or unsets the variable (`:=` assigns)
+  // or reads it in a form that is not read here: `$RUSTC_WRAPPER`, or a
+  // default that is more than a word, since a command in it could write.
+  const reads = /\$\{RUSTC_WRAPPER(?::-[\w./-]*)?\}|\benv\.RUSTC_WRAPPER\b/g;
+  const withoutReads = (line) => line.replace(reads, "");
+  const namesTheVariable = (line) => !line.trim().startsWith("#") && withoutReads(line).includes("RUSTC_WRAPPER");
+  // The reading itself, on lines no workflow has today.
+  for (const [line, named] of [
+    ['echo "wrapper: ${RUSTC_WRAPPER}"', false],
+    ['echo "wrapper: ${RUSTC_WRAPPER:-none}"', false],
+    ['echo "${RUSTC_WRAPPER}" "${RUSTC_WRAPPER:-/usr/bin/sccache}"', false],
+    ["if: ${{ env.RUSTC_WRAPPER == 'sccache' }}", false],
+    ["# RUSTC_WRAPPER: sccache", false],
+    ['echo "wrapper: $RUSTC_WRAPPER"', true],
+    ['echo "wrapper: ${RUSTC_WRAPPER:-not set}"', true],
+    ['echo "wrapper: ${RUSTC_WRAPPER:-$(date)}"', true],
+    ['echo "${RUSTC_WRAPPER:+set}"', true],
+    [': "${RUSTC_WRAPPER:=sccache}"', true],
+    ["unset RUSTC_WRAPPER", true],
+    ["RUSTC_WRAPPER= cargo clippy", true],
+    ['"RUSTC_WRAPPER": sccache', true],
+    ["'RUSTC_WRAPPER': sccache", true],
+    ["env: { RUSTC_WRAPPER: sccache }", true],
+    ["CARGO_BUILD_RUSTC_WRAPPER: sccache", true],
+    ["RUSTC_WRAPPER: ${{ env.RUSTC_WRAPPER }}", true],
+    ["DIR: ${{ env.RUSTC_WRAPPER_DIR }}", true],
+  ]) {
+    assert.equal(
+      namesTheVariable(`          ${line}`),
+      named,
+      `${line}: ${named ? "names, sets or unsets the variable, or reads it in a form that is not read here" : "only reads the variable, or is a comment"}`,
+    );
+  }
   const users = readdirSync(workflows)
     .filter((name) => /\.ya?ml$/.test(name))
     .map((name) => ({ name, text: readFileSync(join(workflows, name), "utf8") }))
     .filter(({ text }) => text.includes("uses: ./.github/actions/setup-sccache-ci"));
   assert.ok(users.some(({ name }) => name === "ci.yml"), "ci.yml sets up sccache through the repository's action");
   for (const { name, text } of users) {
-    const lines = text.split("\n").filter((line) => !line.trim().startsWith("#"));
-    const wrappers = lines
-      .filter((line) => /^\s*RUSTC_WRAPPER:/.test(line))
-      .map((line) => line.trim().slice("RUSTC_WRAPPER:".length).trim());
+    const mentions = text.split("\n").filter((line) => namesTheVariable(line));
+    assert.deepEqual(
+      mentions.filter((line) => withoutReads(line).includes("RUSTC_WRAPPER=")).map((line) => line.trim()),
+      [],
+      `${name}: no step of a workflow that uses the sccache action writes RUSTC_WRAPPER itself; a line that only prints it must not spell \`RUSTC_WRAPPER=\``,
+    );
+    assert.deepEqual(
+      mentions.filter((line) => !/^ +RUSTC_WRAPPER: \S/.test(line)).map((line) => line.trim()),
+      [],
+      `${name}: a workflow that uses the sccache action names RUSTC_WRAPPER only as \`RUSTC_WRAPPER: <wrapper>\` on a line of an env, and reads it only as \${RUSTC_WRAPPER}, \${RUSTC_WRAPPER:-<word>} or env.RUSTC_WRAPPER`,
+    );
+    const wrappers = mentions.map((line) => line.trim().slice("RUSTC_WRAPPER: ".length));
     assert.ok(wrappers.length > 0, `${name}: a job that sets up sccache names its RUSTC_WRAPPER`);
     assert.deepEqual(
       [...new Set(wrappers.filter((wrapper) => wrapper !== "sccache" && wrapper !== clippyWrapper))],
       [],
       `${name}: a RUSTC_WRAPPER beside the sccache action is sccache or the Clippy wrapper`,
     );
-    assert.deepEqual(
-      lines.filter((line) => line.includes("RUSTC_WRAPPER=")).map((line) => line.trim()),
-      [],
-      `${name}: no step of a workflow that uses the sccache action writes RUSTC_WRAPPER itself`,
-    );
   }
   const ci = users.find(({ name }) => name === "ci.yml").text;
-  for (const job of ["clippy", "clippy-rest"]) {
+  // The same wrapper gives meerkat-meta's library test target rustc's
+  // dependency graph in a build and in a check too: without it that one
+  // compilation passes the compiler's 32-bit task limit, as a unit row's did.
+  // So every job that runs the planner's rows over `${PACKAGES}` or
+  // `${CLOSURE}`, and so can be handed that package, names the wrapper.
+  const rowJobs = [...ci.matchAll(/^ {2}([a-z0-9-]+):$/gm)]
+    .map(([, job]) => job)
+    .filter((job) =>
+      jobLines(ci, job).some((line) => /repo-cargo (?:nextest (?:run|archive)|clippy|check) \$\{(?:PACKAGES|CLOSURE)\}/.test(line)),
+    );
+  assert.deepEqual(
+    rowJobs,
+    ["clippy", "clippy-rest", "unit", "integration", "main-unit", "main-unit-rest", "main-unit-archive-build", "closure-check"],
+    "the jobs of ci.yml that run the planner's rows over its packages",
+  );
+  for (const job of rowJobs) {
     const lines = jobLines(ci, job);
     assert.ok(lines.includes(`      RUSTC_WRAPPER: ${clippyWrapper}`), `${job}: the job's RUSTC_WRAPPER is the Clippy wrapper`);
     // Once, for the whole job: a step that named a wrapper of its own, were
-    // it sccache itself, would lint without the Clippy wrapper.
+    // it sccache itself, would lint, build or check without that wrapper.
+    // Every line of the job that names the variable counts, whatever its
+    // spelling.
     assert.deepEqual(
-      lines.filter((line) => /^\s*RUSTC_WRAPPER:/.test(line)),
+      lines.filter((line) => namesTheVariable(line)),
       [`      RUSTC_WRAPPER: ${clippyWrapper}`],
       `${job}: the job names its RUSTC_WRAPPER once, for the whole job, and no step of it names another`,
     );
@@ -5612,6 +5693,61 @@ if (section()) {
     const rendered = Object.entries(lanes).flatMap(([lane, rows]) => rows.map((row) => LANE_JOBS[lane].name(row)));
     const repeated = rendered.filter((name, index) => rendered.indexOf(name) !== index);
     assert.deepEqual(repeated, [], `${paths}: rows of the plan share a job name`);
+  }
+  // The gate's record takes row_products for the rows the matrices hold: a
+  // planned row that no listed job stands for is recorded from it as one
+  // that did not run, and from nothing else, so a row a matrix holds and
+  // row_products lacks could fail to run unseen. Lane by lane, row_products
+  // therefore names exactly the rows of the matrices that the lane's jobs in
+  // ci.yml expand: both waves of a two-wave lane together, the placeholder
+  // of an empty matrix left out, by the job name each row renders, on a push
+  // and on a pull request. Which output a job expands is read from the job.
+  {
+    const workflow = readFileSync(resolve(root, ".github/workflows/ci.yml"), "utf8");
+    const expandedBy = (job) => {
+      const expanded = jobLines(workflow, job)
+        .map((line) => /^ {6}matrix: \$\{\{ fromJSON\(needs\.changes\.outputs\.(\w+)\) \}\}$/.exec(line))
+        .filter(Boolean);
+      assert.equal(expanded.length, 1, `ci.yml's ${job} job expands one matrix of the plan`);
+      return expanded[0][1];
+    };
+    const matrices = Object.fromEntries(Object.entries(LANE_JOBS).map(([lane, { jobs }]) => [lane, jobs.map(expandedBy)]));
+    const every = Object.values(matrices).flat();
+    assert.equal(new Set(every).size, every.length, "no two jobs of the planned lanes expand one matrix");
+    const withRows = new Set();
+    for (const paths of [
+      ["crates/meerkat-core/src/lib.rs"],
+      ["meta/crates/meerkat-meta/src/lib.rs"],
+      ["connect/crates/meerkat-connect/src/lib.rs"],
+      ["Cargo.lock", "Makefile"],
+    ]) {
+      for (const event of ["push", "pull_request"]) {
+        const github = run(["--format", "github", "--event", event, "--", ...paths]);
+        assert.equal(github.status, 0, github.stderr);
+        const lines = Object.fromEntries(
+          github.stdout.trim().split("\n").map((line) => [line.slice(0, line.indexOf("=")), line.slice(line.indexOf("=") + 1)]),
+        );
+        const lanes = JSON.parse(lines.row_products);
+        assert.deepEqual(
+          Object.keys(lanes).sort(),
+          Object.keys(LANE_JOBS).sort(),
+          `${paths} on ${event}: row_products has the lanes of the gate's record, and no other`,
+        );
+        for (const [lane, outputs] of Object.entries(matrices)) {
+          const held = outputs
+            .flatMap((output) => JSON.parse(lines[output]).include)
+            .filter((row) => row.name !== "none")
+            .map((row) => LANE_JOBS[lane].name(row))
+            .sort();
+          const named = lanes[lane].map((row) => LANE_JOBS[lane].name(row)).sort();
+          assert.deepEqual(named, held, `${paths} on ${event}: row_products.${lane} names the rows of ${outputs.join(" and ")}`);
+          if (held.length > 0) withRows.add(lane);
+        }
+      }
+    }
+    // An empty list beside an empty matrix holds nothing: each lane has rows
+    // in one of those plans.
+    assert.deepEqual([...withRows].sort(), Object.keys(LANE_JOBS).sort(), "each planned lane has rows in one of the plans compared");
   }
   // A push runs no downstream Clippy row: the products' closure-check rows
   // type-check them against a changed Core, so those are the downstream

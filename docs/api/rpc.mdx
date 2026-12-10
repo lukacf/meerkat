@@ -677,9 +677,9 @@ Handshake. Returns server capabilities.
   "result": {
     "server_info": {
       "name": "meerkat-rpc",
-      "version": "0.9.21"
+      "version": "0.9.22"
     },
-    "contract_version": "0.9.21",
+    "contract_version": "0.9.22",
     "methods": [
       "initialize", "initialized",
       "session/create", "session/list", "session/read",
@@ -1009,7 +1009,7 @@ Trajectory Interchange Format) v1.7 trajectory document.
   "params": {
     "session_id": "01936f8a-7b2c-7000-8000-000000000001",
     "agent_name": "meerkat",
-    "agent_version": "0.9.21",
+    "agent_version": "0.9.22",
     "model_name": "claude-opus-5"
   }
 }
@@ -5096,7 +5096,7 @@ Return the curated model catalog with provider profiles, capability metadata, an
   "jsonrpc": "2.0",
   "id": 17,
   "result": {
-    "contract_version": {"major": 0, "minor": 9, "patch": 21},
+    "contract_version": {"major": 0, "minor": 9, "patch": 22},
     "providers": [
       {
         "provider": "anthropic",
@@ -5160,7 +5160,7 @@ synthesized with that status.
   "jsonrpc": "2.0",
   "id": 8,
   "result": {
-    "contract_version": {"major": 0, "minor": 9, "patch": 21},
+    "contract_version": {"major": 0, "minor": 9, "patch": 22},
     "capabilities": [
       {
         "id": "sessions",
@@ -5414,6 +5414,30 @@ written. The error's `data.type` names the section:
 
 A refusal for changed realm sections names the change and the realm in its
 message, for example `removing [realm.global] would change the [governance] section a realm whose own document states no parent and no [realm.global] composes`.
+
+A config write after which the document would hold a skill resource
+declaration (`skills.resources`) which is wrong without a look at the file
+system is refused with `-32602` too, and nothing is written. The check reads
+the whole document the write would store, so the write need not state the
+declaration: while a document holds one (written by hand, for example),
+every `config/set` and `config/patch` is refused, whatever it changes, until
+a write takes the declaration out or it is taken out of the document by
+hand. The error's `data` names the declaration and the reason:
+
+```json
+{
+  "type": "skill_resource_declaration_refused",
+  "key": "skills.resources.shared_documents[1]",
+  "reason": "plugin_root_not_absolute"
+}
+```
+
+`key` is the configuration key of the first refused declaration; the index
+counts from zero in the list the write would store. `reason` is one of
+`no_skill`, `plugin_root_not_absolute`, `document_path_refused`,
+`listing_name_taken` and `too_many_shared_documents`. More reasons can be
+added: read an unknown one as a refusal of the named key. See
+[Declaring resources in configuration](/guides/skills#declaring-resources-in-configuration).
 
 See [governance settings](/concepts/configuration#governance-settings) and
 [OS process confinement](/concepts/configuration#os-process-confinement).
@@ -5771,7 +5795,7 @@ and `data`, never on the message text.
 | Code | Name | Description |
 |------|------|-------------|
 | -32700 | Parse error | Invalid JSON |
-| -32600 | Invalid request | Not a valid JSON-RPC request, or a request the target's current state does not admit (for example a `turn/start` on a retired runtime) |
+| -32600 | Invalid request | Not a valid JSON-RPC request, or a request the target's current state does not admit (for example a `turn/start` on a retired runtime). Also a message in which an object uses a key that begins with `$serde_json::private::`, a namespace the JSON layer keeps for itself: it is refused before it is parsed, under its own `id` when that can be read and with a null `id` otherwise; such a notification gets no answer. A message whose arrays and objects nest more than 96 deep, counted from the message's own root, is refused the same way: a value nested near the depth the JSON layer reads would be kept inside a stored document that cannot be read back |
 | -32601 | Method not found | Unknown method |
 | -32602 | Invalid params | Missing or invalid parameters. An input idempotency conflict has `data.code` `INPUT_IDEMPOTENCY_CONFLICT` and names the input the key is bound to in `data.existing_id`; a keyed `mob/member_send` conflict has `data.kind` `input_idempotency_conflict` and `data.delivery_id` |
 | -32603 | Internal error | Server error. Also a `schedule/update`, `schedule/pause`, `schedule/resume` or `schedule/delete` that another writer of the same store overtook at every one of the service's four attempts: the message is the store's text (`concurrency error: ...`), nothing was written, and the request can be made again. JSON-RPC has no conflict code for it; `schedule/call` answers that case with the schedule tools' internal error (`-32000`). A schedule write the store refuses although no other writer changed the schedule answers the same code with other words (`internal error: the schedule store refused the write ... although no other writer changed the schedule ...`); a repeat does not cure that one. See "Schedule lifecycle" in the [scheduling guide](/guides/scheduling) |
@@ -6134,12 +6158,12 @@ variant also carries a `message`.
 | `member_retiring` | The member is being retired | no |
 | `mob_not_running` | The member's mob is stopped, completed or destroyed. A live member of a stopped mob answers the same way | yes, after the mob resumes |
 | `admission_closed` | The member's mob is shutting down | yes, after a restart |
-| `wake_timed_out` | The sender's `ack_timeout_secs`, or the mob's wake bound, ended before the member was ready | yes |
+| `wake_timed_out` | The sender's `ack_timeout_secs`, or the mob's wake bound, ended before the member was ready; or the member's readiness check at a mob start or an explicit resume did not finish within its five seconds, which leaves the member dormant with its session kept, not broken: the next delivery wakes it, and so does the mob's own retry where the member owes its boot work | yes |
 | `mob_unavailable` | The member's mob actor exited while the wake waited | yes, after a restart |
 | `materialization_lost` | The member was woken, but its inbox was gone again before the hand-off | yes |
 | `non_authoritative_composition` | The member belongs to a candidate composition, which never materializes members | no |
 | `host_preparation_pending` | The member's host has preparation pending for it | yes |
-| `resume_gate_unavailable` | The member's durable resume gate was unavailable, or its session could not be built now for a cause that clears on its own (for example a provider credential whose source or store cannot answer: `source_unavailable`, `credential_store_unavailable`, `credential_access_pending`; a session that is busy; runtime authority that is held or stale now; an external write authority that could not be checked without waiting; a store that cannot serve the build now, a store failure of unknown kind included; a stored session that was written again under every resume verdict the member's restore took). The token is the same for all of them and names none, and the member is not recorded broken. Where the restore of the member's session ends this way (a session or a store that cannot serve it now, a session written again), the host's log names the cause: a WARN line with the member, the cause and the error's text, each time. A cause that never clears is refused again at every wake, without end | yes |
+| `resume_gate_unavailable` | The member's durable resume gate was unavailable, or its session could not be built now for a cause that clears on its own (for example a provider credential whose source or store cannot answer: `source_unavailable`, `credential_store_unavailable`, `credential_access_pending`; a session that is busy; runtime authority that is held or stale now; an external write authority that could not be checked without waiting; a store that cannot serve the build now, a store failure of unknown kind included; a stored session that was written again under every resume verdict the member's restore took; from 0.9.22, a wake opened for a delivery or a host's request, of a member the mob owes no boot work, that found every place under the session service's limit on sessions with live work taken, `Max sessions reached`, which clears when such work ends). The token is the same for all of them and names none, and the member is not recorded broken. Where the restore of the member's session ends this way (a session or a store that cannot serve it now, a session written again, the session limit at such a wake), the host's log names the cause: a WARN line with the member, the cause and the error's text, each time. A cause that never clears is refused again at every wake, without end | yes |
 | `host_owned` | The member is placed on a member host, which owns its materialization | no |
 | `lifecycle_origin_fenced` | The member's mob is quiescing its lifecycle | no |
 | `sender_waking` | The sender is itself being woken (it sent from inside its own build) and the recipient was not live; the send is refused instead of waiting on another wake | yes, once the sender is live |

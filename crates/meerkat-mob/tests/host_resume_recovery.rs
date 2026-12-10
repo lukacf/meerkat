@@ -215,6 +215,77 @@ async fn stopped_controlling_restart_republishes_placed_member_peer_id() {
     assert_controlling_restart_republishes_placed_member_peer_id(true).await;
 }
 
+// ===========================================================================
+// A stop and a resume in the process that placed the member: no restart of
+// the controlling process stands between the spawn, the stop and the resume
+// ===========================================================================
+
+/// A MOB IS STOPPED AND RESUMED BY THE PROCESS THAT PLACED ITS MEMBER. The
+/// controlling process binds a host, places a member on it and is not
+/// restarted. The mob is stopped and resumed, twice. Each resume answers
+/// `Ok`, the mob runs, and the member reads active with no error; after the
+/// second resume the member serves a turn through its host.
+///
+/// The rows above restart the controlling process before the resume. A start
+/// marks every placed member it recovers as active; the spawn itself marks
+/// nothing, so this row's member carries no mark when the mob is resumed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mob_is_stopped_and_resumed_by_the_process_that_placed_its_member() {
+    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
+    let fixture = spawn_host_daemon_fixture(
+        HostFixtureOptions::named("resume-same-process-host").with_member_build(),
+    )
+    .await
+    .expect("member-build fixture");
+    let controlling = create_controlling_mob("resume-same-process").await;
+    let report = controlling.bind_fixture(&fixture).await;
+    controlling
+        .spawn_placed("worker", "b2", &report.host_id)
+        .await
+        .expect("placed spawn");
+    let placed = AgentIdentity::from("b2");
+
+    for cycle in ["first", "second"] {
+        controlling.handle.stop().await.expect("clean stop");
+        let resumed = controlling.handle.resume().await;
+        assert!(
+            resumed.is_ok(),
+            "the {cycle} resume of a mob whose member this process placed answers Ok; got \
+             {resumed:?}"
+        );
+        assert_eq!(
+            controlling.handle.status().await.expect("status"),
+            meerkat_mob::MobState::Running,
+            "the mob runs after its {cycle} resume"
+        );
+        let member = controlling
+            .handle
+            .member_status(&placed)
+            .await
+            .expect("placed member status");
+        assert_eq!(
+            (member.status, member.is_final, member.error),
+            (meerkat_mob::MobMemberStatus::Active, false, None),
+            "the placed member reads active after the {cycle} resume"
+        );
+    }
+
+    let member = controlling
+        .handle
+        .member(&placed)
+        .await
+        .expect("placed member handle");
+    tokio::time::timeout(
+        WAIT,
+        member.send("turn after the resumes", HandlingMode::Queue),
+    )
+    .await
+    .expect("delivery does not hang")
+    .expect("the placed member serves through its host after the resumes");
+
+    fixture.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn controlling_restart_keeps_started_placed_autonomous_member_running() {
     let _guard = REAL_COMMS_TEST_LOCK.lock().await;

@@ -64,14 +64,15 @@ use meerkat::{
     AgentEvent, AgentFactory, Config, CreateSessionRequest, FactoryAgent, FactoryAgentBuilder,
     SessionAgentBuilder, SessionError,
 };
-use meerkat_core::ContentBlock;
 use meerkat_core::error::{AgentError, ToolError};
 use meerkat_core::ops::ToolDispatchOutcome;
 use meerkat_core::types::{ToolCallView, ToolDef, ToolProvenance, ToolResult, ToolSourceKind};
 use meerkat_core::{
-    AgentToolDispatcher, ToolCatalogCapabilities, ToolCatalogEntry, ToolDeadlineContributor,
-    ToolDeadlineOwner, ToolExecutionContract, ToolExecutionMode,
+    AgentToolDispatcher, ToolCatalogCapabilities, ToolCatalogEntry, ToolExecutionContract,
+    ToolExecutionMode,
 };
+#[cfg(test)]
+use meerkat_core::{ToolDeadlineContributor, ToolDeadlineOwner};
 use meerkat_mob::{MobDefinition, MobStorage};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -123,6 +124,10 @@ struct GatewayRuntimeOptions {
     /// gateway serves lists the mobs nested under its own mob. Absent, it
     /// does.
     console_nested_mobs: crate::console_aggregator::NestedMobListing,
+    /// `runtime_options.console_log = {"retention_ms": N}`: how long the
+    /// console log keeps the frames retention removes. Absent, or an object
+    /// without `retention_ms`, the log keeps every frame.
+    console_log_retention: Option<crate::console_aggregator::ConsoleLogRetention>,
     access: Option<crate::AccessController>,
     /// `runtime_options.decisions`: the decision ingresses whose attested
     /// people decide durable decisions on this stdio host.
@@ -535,6 +540,7 @@ impl Default for GatewayRuntimeOptions {
             console_read_only: None,
             console_fetch_timeout_ms: None,
             console_nested_mobs: crate::console_aggregator::NestedMobListing::default(),
+            console_log_retention: None,
             access: None,
             decision_ingresses: None,
             mcp_accounts: None,
@@ -776,18 +782,19 @@ fn uncatalogued_provider_annotated_model_warnings(
 }
 
 /// `meta/init` params that are `runtime_options` fields on this binary: the
-/// first five are top-level init params on `meta_gateway`, and the member
+/// first six are top-level init params on `meta_gateway`, and the member
 /// route options exist only here. A host that sends one at the top level is
 /// told so, with the field's home named, instead of being bound to loopback
-/// with the default config (or its members to the default binding) in
-/// silence: the same refuse-only rule `meta_gateway` applies to a
-/// `runtime_options` object.
-const RUNTIME_OPTIONS_ONLY_KEYS: [&str; 7] = [
+/// with the default config (or its members to the default binding, or its
+/// console log to no retention) in silence: the same refuse-only rule
+/// `meta_gateway` applies to a `runtime_options` object.
+const RUNTIME_OPTIONS_ONLY_KEYS: [&str; 8] = [
     "http_listen",
     "allow_remote",
     "http_public_base_url",
     "meerkat_config_path",
     "provider_credentials_root",
+    "console_log",
     "native_realm",
     "member_auth_binding",
 ];
@@ -2738,6 +2745,120 @@ default_binding = "local"
                 "artifact": {"artifact_id": "ext.weather", "digest": ""}
             }))
             .is_err()
+        );
+    }
+
+    /// A host tool call that reaches the stdio bridge with a millisecond left
+    /// of its narrowest time bound is not sent: no line is written for the
+    /// host, the bridge keeps no slot for an answer, and the call ends with
+    /// the cut of that bound, under the gateway's limit and under an
+    /// operator's tool timeout alike. A call with half its bound left is
+    /// written and names what it has left.
+    #[tokio::test]
+    async fn the_stdio_bridge_sends_no_host_tool_call_with_a_millisecond_left() {
+        use crate::host_tool_call::{
+            HOST_TOOL_CALL_TIME_LIMIT, HostToolCallBounds, HostToolCallCut, HostToolCallCutReason,
+            HostToolCallFailure, HostToolCalls as _, deadline_contributor,
+        };
+
+        let started_ago = |ago: Duration| {
+            meerkat_core::ToolDispatchContext::default().with_dispatch_started(
+                meerkat_core::time_compat::Instant::now()
+                    .checked_sub(ago)
+                    .expect("an instant before now"),
+            )
+        };
+        let operator = Duration::from_secs(2);
+        let operator_plan = meerkat_core::ToolExecutionContract::default()
+            .resolve_default(
+                meerkat_core::ToolDeadlineChain::new(vec![
+                    meerkat_core::ToolDeadlineContributor::per_tool_override(
+                        meerkat_core::ToolDeadlineOwner::CoreToolDispatch,
+                        operator,
+                    ),
+                ])
+                .expect("deadline chain")
+                .with_contributor(deadline_contributor())
+                .expect("deadline chain"),
+            )
+            .expect("execution plan");
+        let (stdout_tx, mut stdout_rx) = mpsc::channel::<GatewayStdoutLine>(4);
+        let bridge = StdioCallbackBridge::new(stdout_tx);
+
+        for (bounds, cut) in [
+            (
+                HostToolCallBounds::of_limit(Some(&started_ago(
+                    HOST_TOOL_CALL_TIME_LIMIT.saturating_sub(Duration::from_millis(1)),
+                ))),
+                HostToolCallCut {
+                    reason: HostToolCallCutReason::HostToolCallTimeLimit,
+                    limit: HOST_TOOL_CALL_TIME_LIMIT,
+                },
+            ),
+            (
+                HostToolCallBounds::of_plan(
+                    &started_ago(operator.saturating_sub(Duration::from_millis(1))),
+                    &operator_plan,
+                ),
+                HostToolCallCut {
+                    reason: HostToolCallCutReason::ToolTimeout,
+                    limit: operator,
+                },
+            ),
+        ] {
+            let ended = tokio::time::timeout(
+                Duration::from_secs(2),
+                bridge.call_host_tool("build-1", "slow", json!({"tool": "slow"}), bounds),
+            )
+            .await;
+            assert!(
+                matches!(&ended, Ok(Err(HostToolCallFailure::Cut(made))) if *made == cut),
+                "{ended:?}"
+            );
+            assert!(
+                stdout_rx.try_recv().is_err(),
+                "a line was written for the host ({cut:?})"
+            );
+            assert!(
+                bridge.state.lock().await.pending.is_empty(),
+                "the bridge keeps a slot for an answer ({cut:?})"
+            );
+        }
+
+        let bounds = HostToolCallBounds::of_plan(&started_ago(operator / 2), &operator_plan);
+        let sent = tokio::spawn({
+            let bridge = bridge.clone();
+            async move {
+                bridge
+                    .call_host_tool("build-1", "slow", json!({"tool": "slow"}), bounds)
+                    .await
+            }
+        });
+        let line = tokio::time::timeout(Duration::from_secs(5), stdout_rx.recv())
+            .await
+            .expect("a line for the host")
+            .expect("the bridge's channel");
+        let request: Value = serde_json::from_str(&line).expect("callback request JSON");
+        assert_eq!(request["method"], "callback/call_tool");
+        let left = request["params"]["time_limit_ms"]
+            .as_u64()
+            .expect("time_limit_ms");
+        assert!(
+            (750..=1_000).contains(&left),
+            "about half of the two seconds: {left} ms"
+        );
+        bridge
+            .route_callback_response(json!({
+                "jsonrpc": "2.0",
+                "id": request["id"],
+                "result": {"content": "done"},
+            }))
+            .await;
+        assert_eq!(
+            sent.await
+                .expect("the call's task")
+                .expect("the host's answer"),
+            json!({"content": "done"})
         );
     }
 
@@ -10011,6 +10132,11 @@ comms = true
             accepted["result"]["provider_callback_timeout_ms"],
             PROVIDER_CALLBACK_TIMEOUT.as_millis() as u64
         );
+        // The host tool call limit is advertised beside it, and is the
+        // shorter of the two: the gateway cuts a host tool call itself,
+        // before the callback wire deadline could.
+        assert_eq!(accepted["result"]["host_tool_call_time_limit_ms"], 120_000);
+        assert!(crate::host_tool_call::HOST_TOOL_CALL_TIME_LIMIT < PROVIDER_CALLBACK_TIMEOUT);
         opted_in.accepted.store(true, Ordering::Release);
 
         let progress = opted_in
@@ -11745,6 +11871,7 @@ fn parse_gateway_runtime_options(
         "console_read_only",
         "console_fetch_timeout_ms",
         "console_list_nested_mobs",
+        "console_log",
         "demo_llm",
         "member_comms_address",
         "contacts_toml",
@@ -12019,6 +12146,13 @@ fn parse_gateway_runtime_options(
             crate::console_aggregator::NestedMobListing::from_listed(value.as_bool().ok_or_else(
                 || "runtime_options.console_list_nested_mobs must be a boolean".to_string(),
             )?);
+    }
+    if let Some(value) = runtime_options.get("console_log") {
+        parsed.console_log_retention =
+            crate::console_aggregator::ConsoleLogRetention::from_launch_options(
+                value,
+                "runtime_options.console_log",
+            )?;
     }
     if let Some(value) = runtime_options.get("console_fetch_timeout_ms") {
         if !value.is_null() {
@@ -14551,6 +14685,10 @@ impl InitSession {
                 "init_state": "accepted",
                 "init_id": init_id,
                 "provider_callback_timeout_ms": PROVIDER_CALLBACK_TIMEOUT.as_millis() as u64,
+                // How long the gateway waits for the host's answer to one
+                // host tool call (`callback/call_tool`). Wire-additive.
+                "host_tool_call_time_limit_ms":
+                    crate::host_tool_call::HOST_TOOL_CALL_TIME_LIMIT.as_millis() as u64,
                 "stdio_shutdown_handshake": true,
                 "stdio_shutdown_horizon_ms": self.shutdown_horizon_ms,
             }
@@ -15297,6 +15435,20 @@ impl StdioCallbackBridge {
         }
     }
 
+    /// Fail one pending callback whose SDK reply was refused before it was
+    /// parsed (it uses a key the JSON layer reserves for itself, or nests
+    /// deeper than a value is kept), instead of letting it wait out its
+    /// deadline. `message` is the refusal.
+    async fn fail_refused_callback_response(&self, id: &str, message: String) {
+        if let Some(tx) = self.state.lock().await.pending.remove(id) {
+            let _ = tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32600, "message": message },
+            }));
+        }
+    }
+
     async fn route_callback_response(&self, msg: Value) {
         let id = msg
             .get("id")
@@ -15325,6 +15477,176 @@ impl StdioCallbackBridge {
 impl crate::identity_first::gateway_bridges::CallbackBridge for StdioCallbackBridge {
     async fn call(&self, method: &str, params: Value) -> Result<Value, String> {
         self.call(method, params).await
+    }
+}
+
+/// How long a cut's notification may wait for room in the host's channel
+/// when the channel is full at the cut.
+const HOST_TOOL_CALL_CUT_NOTICE_BOUND: Duration = Duration::from_secs(5);
+
+/// What the stdio bridge does for the watch of one host tool call: it tells
+/// the host of a cut with a notification, and gives up the call's pending
+/// answer. Neither waits: both run where a wait is being given up.
+struct StdioHostToolCallChannel {
+    stdout_tx: mpsc::Sender<GatewayStdoutLine>,
+    state: Arc<Mutex<StdioCallbackState>>,
+    callback_id: String,
+}
+
+impl crate::host_tool_call::HostToolCallChannel for StdioHostToolCallChannel {
+    fn tell_cut(
+        &self,
+        scope_id: &str,
+        tool: &str,
+        cut: crate::host_tool_call::HostToolCallCut,
+    ) -> bool {
+        let notification =
+            crate::host_tool_call::cut_notification(&self.callback_id, scope_id, tool, cut);
+        let Ok(line) = serde_json::to_string(&notification) else {
+            return false;
+        };
+        match self.stdout_tx.try_send(GatewayStdoutLine::plain(line)) {
+            Ok(()) => true,
+            // The host's channel is full: the line follows as soon as it
+            // has room, without holding the caller that gives up its wait.
+            // A line that finds no room within the bound is dropped, and
+            // that is logged: the host was not told.
+            Err(mpsc::error::TrySendError::Full(line)) => {
+                let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+                    return false;
+                };
+                let stdout_tx = self.stdout_tx.clone();
+                let callback_id = self.callback_id.clone();
+                let (scope_id, tool) = (scope_id.to_string(), tool.to_string());
+                runtime.spawn(async move {
+                    let written =
+                        tokio::time::timeout(HOST_TOOL_CALL_CUT_NOTICE_BOUND, stdout_tx.send(line))
+                            .await;
+                    if !matches!(written, Ok(Ok(()))) {
+                        tracing::warn!(
+                            tool = %tool,
+                            scope_id = %scope_id,
+                            callback_id = %callback_id,
+                            bound_secs = HOST_TOOL_CALL_CUT_NOTICE_BOUND.as_secs(),
+                            "the host was not told that its tool call was cut: its channel had \
+                             no room for the notification within the bound"
+                        );
+                    }
+                });
+                true
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
+        }
+    }
+
+    fn give_up(&self) {
+        if let Ok(mut state) = self.state.try_lock() {
+            state.pending.remove(&self.callback_id);
+            return;
+        }
+        // The callback state is in use: the slot is removed right after.
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let state = Arc::clone(&self.state);
+            let callback_id = self.callback_id.clone();
+            runtime.spawn(async move {
+                state.lock().await.pending.remove(&callback_id);
+            });
+        }
+    }
+}
+
+#[async_trait]
+impl crate::host_tool_call::HostToolCalls for StdioCallbackBridge {
+    /// One `callback/call_tool` over stdio. The request names what the call
+    /// has left (`time_limit_ms`). The wait for the answer ends at the
+    /// gateway's host tool call limit; a wait that ends at a time bound is
+    /// logged and told to the host with `callback/call_tool/cut`
+    /// ([`crate::host_tool_call`]). A call that has too little time left is
+    /// not sent: no line is written for the host and no slot is kept for an
+    /// answer.
+    async fn call_host_tool(
+        &self,
+        scope_id: &str,
+        tool: &str,
+        mut params: Value,
+        bounds: crate::host_tool_call::HostToolCallBounds,
+    ) -> Result<Value, crate::host_tool_call::HostToolCallFailure> {
+        use crate::host_tool_call::{HostToolCallFailure, HostToolCallWatch};
+
+        if let Some(cut) = crate::host_tool_call::cut_unsent(scope_id, tool, &bounds) {
+            return Err(HostToolCallFailure::Cut(cut));
+        }
+        let id = self
+            .counter
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let id_str = format!("cb-{id}");
+        let (tx, mut rx) = oneshot::channel();
+        {
+            let mut state = self.state.lock().await;
+            if state.closed {
+                return Err(HostToolCallFailure::Bridge(
+                    "callback transport closed".to_string(),
+                ));
+            }
+            state.pending.insert(id_str.clone(), tx);
+        }
+        // From here the bridge keeps a slot for the call's answer. The watch
+        // gives it up whenever the wait ends without the host's answer, and
+        // reports the wait's end when a time bound of the call ended it.
+        let watch = HostToolCallWatch::new(
+            StdioHostToolCallChannel {
+                stdout_tx: self.stdout_tx.clone(),
+                state: Arc::clone(&self.state),
+                callback_id: id_str.clone(),
+            },
+            scope_id,
+            tool,
+            bounds,
+        );
+        params["time_limit_ms"] = json!(bounds.time_left_ms());
+        let request = json!({
+            "jsonrpc": "2.0",
+            "id": id_str,
+            "method": "callback/call_tool",
+            "params": params,
+        });
+        let line = serde_json::to_string(&request)
+            .map_err(|error| HostToolCallFailure::Bridge(error.to_string()))?;
+        // The request's admission to the host's channel keeps the bridge's
+        // wire deadline; the wait as a whole ends at the gateway's limit.
+        let wire_deadline = tokio::time::Instant::now() + PROVIDER_CALLBACK_TIMEOUT;
+        let answer = tokio::time::timeout(bounds.own_wait(), async {
+            self.send_callback(GatewayStdoutLine::plain(line), &mut rx, wire_deadline)
+                .await
+                .map_err(HostToolCallFailure::Bridge)?;
+            (&mut rx).await.map_err(|_| {
+                HostToolCallFailure::Bridge("callback response channel dropped".to_string())
+            })
+        })
+        .await;
+        match answer {
+            Ok(Ok(value)) => {
+                // The answer's router took the slot.
+                watch.settled();
+                match value.get("error") {
+                    Some(error) => Err(HostToolCallFailure::HostAnswered(
+                        error
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown")
+                            .to_string(),
+                    )),
+                    None => Ok(value.get("result").cloned().unwrap_or(Value::Null)),
+                }
+            }
+            // The bridge failed, which is no cut: the watch reports nothing,
+            // whatever bound has passed meanwhile, and gives the slot up.
+            Ok(Err(failure)) => {
+                watch.failed();
+                Err(failure)
+            }
+            Err(_) => Err(HostToolCallFailure::Cut(watch.cut_at_own_limit())),
+        }
     }
 }
 
@@ -16276,19 +16598,26 @@ impl CallbackToolDispatcher {
     }
 
     /// Send one `callback/call_tool` request for `call`, naming `requester`
-    /// when the run it serves has one, and turn the SDK host's answer into
-    /// the call's result.
+    /// when the run it serves has one, wait for the SDK host's answer within
+    /// the call's time `bounds`, and turn the answer into the call's result.
     async fn call_tool(
         &self,
         call: ToolCallView<'_>,
         requester: Option<&meerkat_core::TurnRequester>,
+        bounds: crate::host_tool_call::HostToolCallBounds,
     ) -> Result<ToolDispatchOutcome, ToolError> {
+        use crate::host_tool_call::HostToolCalls as _;
+
         let params = crate::identity_first::gateway_bridges::callback_call_tool_params(
             &self.scope_id,
             call,
             requester,
         )?;
-        match self.bridge.call("callback/call_tool", params).await {
+        match self
+            .bridge
+            .call_host_tool(&self.scope_id, call.name, params, bounds)
+            .await
+        {
             Ok(result) => Ok(ToolResult {
                 host_metadata: Default::default(),
                 tool_use_id: call.id.to_string(),
@@ -16299,16 +16628,7 @@ impl CallbackToolDispatcher {
                 settlement_failures: Vec::new(),
             }
             .into()),
-            Err(err) => Ok(ToolResult {
-                host_metadata: Default::default(),
-                tool_use_id: call.id.to_string(),
-                content: vec![ContentBlock::Text {
-                    text: format!("Tool execution failed: {err}"),
-                }],
-                is_error: true,
-                settlement_failures: Vec::new(),
-            }
-            .into()),
+            Err(failure) => Ok(crate::host_tool_call::failure_outcome(call, failure)),
         }
     }
 
@@ -16887,11 +17207,10 @@ impl AgentToolDispatcher for CallbackToolDispatcher {
             .ok_or_else(|| meerkat_core::ToolExecutionResolutionError::NotFound {
                 tool_name: call.name.to_string(),
             })?;
+        // The gateway's host tool call limit, as its contribution to the
+        // call's deadline chain ([`crate::host_tool_call`]).
         let resolution_context =
-            resolution_context.with_deadline(ToolDeadlineContributor::finite(
-                ToolDeadlineOwner::ToolInternal,
-                Duration::from_mins(2),
-            ))?;
+            resolution_context.with_deadline(crate::host_tool_call::deadline_contributor())?;
         entry
             .execution
             .resolve_default(resolution_context.deadlines().clone())
@@ -16899,7 +17218,12 @@ impl AgentToolDispatcher for CallbackToolDispatcher {
     }
 
     async fn dispatch(&self, call: ToolCallView<'_>) -> Result<ToolDispatchOutcome, ToolError> {
-        self.call_tool(call, None).await
+        self.call_tool(
+            call,
+            None,
+            crate::host_tool_call::HostToolCallBounds::of_limit(None),
+        )
+        .await
     }
 
     /// A `callback/call_tool` request that names the original requester of
@@ -16909,7 +17233,12 @@ impl AgentToolDispatcher for CallbackToolDispatcher {
         call: ToolCallView<'_>,
         context: &meerkat_core::ToolDispatchContext,
     ) -> Result<ToolDispatchOutcome, ToolError> {
-        self.call_tool(call, context.requester()).await
+        self.call_tool(
+            call,
+            context.requester(),
+            crate::host_tool_call::HostToolCallBounds::of_limit(Some(context)),
+        )
+        .await
     }
 
     async fn dispatch_resolved_with_context(
@@ -16919,7 +17248,15 @@ impl AgentToolDispatcher for CallbackToolDispatcher {
         plan: &meerkat_core::ResolvedToolExecutionPlan,
     ) -> Result<ToolDispatchOutcome, ToolError> {
         match plan.mode() {
-            ToolExecutionMode::Fast => self.dispatch_with_context(call, context).await,
+            // The call's time bounds are those of its resolved plan.
+            ToolExecutionMode::Fast => {
+                self.call_tool(
+                    call,
+                    context.requester(),
+                    crate::host_tool_call::HostToolCallBounds::of_plan(context, plan),
+                )
+                .await
+            }
             ToolExecutionMode::Detached => self.submit_detached(call, context, plan).await,
             ToolExecutionMode::Streaming => Err(ToolError::unavailable(
                 call.name,
@@ -20403,6 +20740,13 @@ impl GatewayRunResources {
 }
 
 fn decode_gateway_init_request(line: &str) -> Result<Value, String> {
+    // The init line is the first JSON this gateway takes from outside. A
+    // line that uses a key the JSON layer reserves for itself, or nests
+    // deeper than a value is kept, is refused
+    // before it is parsed, under its own id when that can be read.
+    if let Some(refused) = meerkat::surface::RefusedJsonRpcLine::of(line) {
+        return Err(crate::reserved_json_keys::json_rpc_refusal(&refused).to_string());
+    }
     let request: Value = serde_json::from_str(line).map_err(|error| {
         json!({
             "jsonrpc": "2.0",
@@ -20458,6 +20802,36 @@ async fn read_gateway_stdin<R: tokio::io::AsyncBufRead + Unpin>(
         }
         let trimmed = line.trim();
         if trimmed.is_empty() {
+            continue;
+        }
+        // A line in which an object uses a key the JSON layer reserves for
+        // itself, or whose arrays and objects nest deeper than a value is
+        // kept, is refused here, before it is parsed, and is never queued.
+        // It is never skipped in silence: a request is answered under its
+        // own id, a line whose id cannot be read with a null id, and a
+        // callback response fails its callback now. A notification has
+        // nobody to answer. The line itself is not logged.
+        if let Some(refused) = meerkat::surface::RefusedJsonRpcLine::of(trimmed) {
+            tracing::warn!(
+                bytes = trimmed.len(),
+                kind = ?refused.kind(),
+                refusal = %refused.message(),
+                "refused a stdin line before it was parsed"
+            );
+            match refused.kind() {
+                meerkat::surface::RefusedJsonRpcLineKind::Response => {
+                    if let Some(id) = refused.id().and_then(Value::as_str) {
+                        bridge
+                            .fail_refused_callback_response(id, refused.message())
+                            .await;
+                    }
+                }
+                meerkat::surface::RefusedJsonRpcLineKind::Notification => {}
+                _ => {
+                    let answer = crate::reserved_json_keys::json_rpc_refusal(&refused).to_string();
+                    let _ = stdout_tx.send(GatewayStdoutLine::plain(answer)).await;
+                }
+            }
             continue;
         }
         let msg: Value = match serde_json::from_str(trimmed) {
@@ -21194,6 +21568,19 @@ external_addressable = true
     // closes and settles before cleanup is reported (see
     // `crate::member_mcp_custody`).
     let member_mcp_custody = crate::member_mcp_custody::MemberMcpCustody::new();
+    // Whether this state directory was in use before this start: the durable
+    // mob store's file is there now, before any store opens. Read here,
+    // because every later moment finds the file this start itself made. With
+    // in-memory mob storage the question has no such answer and stays
+    // unanswered. It is read for the report of the trust this start is
+    // missing and decides nothing.
+    let mob_store_was_there = persistent_state.is_some()
+        && !gateway_options.mob.mob_storage_ephemeral
+        && storage_layout.event_log_db().exists();
+    // The signing key's path, when this start mints the key over a state
+    // directory that was already in use: set where the key is loaded, and
+    // handed to the report of the trust this start is missing.
+    let mut minted_key_over_used_state: Option<PathBuf> = None;
     // One Meta runtime per state directory: claim it before any store opens
     // in it. The claim lives with this run's resources, which drop after the
     // runtime is shut down.
@@ -22852,15 +23239,15 @@ external_addressable = true
         .map(|definition| definition.id.to_string());
     let boot_roster = if has_roster_provider && let Some(launch_definition) = launch_definition {
         Some(
-            gateway_roster_provider(bridge.clone(), prepared.as_ref())
-                .roster(&crate::identity_first::RosterContext {
+            crate::identity_first::contracts::taken_roster(
+                gateway_roster_provider(bridge.clone(), prepared.as_ref()).as_ref(),
+                &crate::identity_first::RosterContext {
                     mob_definition: Some(launch_definition),
                     previous_identities: Vec::new(),
-                })
-                .await
-                .map_err(|e| {
-                    fail_init(&request_id, -32603, format!("roster provider failed: {e}"))
-                })?,
+                },
+            )
+            .await
+            .map_err(|e| fail_init(&request_id, -32603, format!("roster provider failed: {e}")))?,
         )
     } else {
         None
@@ -22987,6 +23374,18 @@ external_addressable = true
                 )
             })?);
         runtime.set_console_log_store(console_log_store);
+    }
+    // The console log's retention, declared over the store the runtime
+    // holds now: a store that cannot remove frames by age refuses the
+    // launch, so no host runs with a retention that removes nothing.
+    if let Some(retention) = gateway_options.console_log_retention
+        && let Err(error) = runtime.set_console_log_retention(retention)
+    {
+        return Err(fail_init(
+            &request_id,
+            -32602,
+            format!("runtime_options.console_log.retention_ms: {error}"),
+        ));
     }
 
     for route in gateway_options.routing_routes.iter().cloned() {
@@ -23173,6 +23572,9 @@ external_addressable = true
         {
             Some(Arc::new(
                 GatewayAgentCustomizer::new(bridge.clone())
+                    // The stdio bridge's own way to call a host tool: a
+                    // call it cuts is told to the host.
+                    .with_host_tool_calls(Arc::new(bridge.clone()))
                     .with_runtime_services(irt.runtime_services())
                     .with_installed_artifacts(gateway_options.installed_artifacts.clone()),
             ))
@@ -23228,14 +23630,24 @@ external_addressable = true
                     ));
                 }
                 GatewayAgentMemoryStoreKind::Sqlite => {
-                    let store =
-                        crate::SqliteAgentMemoryStore::open(&agent_memory.path).map_err(|e| {
-                            fail_init(
-                                &request_id,
-                                STORAGE_RESOLUTION_CODE,
-                                format!("failed to open agent memory store: {e}"),
-                            )
-                        })?;
+                    // A candidate launch's store is opened as one: it makes
+                    // nothing in the directory, which is the authoritative
+                    // launch's.
+                    let opened = if gateway_options
+                        .composition_authority
+                        .speaks_for_composition()
+                    {
+                        crate::SqliteAgentMemoryStore::open(&agent_memory.path)
+                    } else {
+                        crate::SqliteAgentMemoryStore::open_for_candidate_launch(&agent_memory.path)
+                    };
+                    let store = opened.map_err(|e| {
+                        fail_init(
+                            &request_id,
+                            STORAGE_RESOLUTION_CODE,
+                            format!("failed to open agent memory store: {e}"),
+                        )
+                    })?;
                     // The store is told which launch it serves. Only the
                     // store of the launch that speaks for the composition
                     // settles, at a realm's open, the usage-audit verdicts
@@ -24091,24 +24503,70 @@ external_addressable = true
     // The gateway keypair signs cross-mob control responses (peers with
     // this gateway's pubkey pinned verify them) and backs meta/peer_pubkey.
     // Persistent boots keep it stable across restarts in the state dir;
-    // ephemeral boots mint a per-process key.
+    // ephemeral boots mint a per-process key. A candidate launch mints
+    // none: it writes nothing to the state directory it shares with the
+    // authoritative launch, so over a directory without a key it goes on
+    // with no signing identity and signs nothing.
     let gateway_peer_keys = match persistent_state.as_ref() {
-        Some(state_path) => match crate::GatewayPeerKeys::load_or_create(state_path) {
-            Ok(keys) => keys,
-            Err(error) => {
-                return Err(fail_init(
-                    &request_id,
-                    -32603,
-                    format!(
-                        "failed to load or mint the gateway peer key under {}: {error}",
-                        state_path.display()
-                    ),
-                ));
+        Some(state_path) if !runtime.speaks_for_composition() => {
+            match crate::GatewayPeerKeys::load_if_present(state_path) {
+                Ok(Some(keys)) => Some(keys),
+                Ok(None) => {
+                    tracing::warn!(
+                        state_dir = %state_path.display(),
+                        "candidate launch census: the state directory holds no gateway signing \
+                         key and none is minted; this launch signs nothing, and the \
+                         authoritative launch mints the key at its next start"
+                    );
+                    None
+                }
+                Err(error) => {
+                    return Err(fail_init(
+                        &request_id,
+                        -32603,
+                        format!(
+                            "failed to load the gateway peer key under {}: {error}",
+                            state_path.display()
+                        ),
+                    ));
+                }
             }
-        },
-        None => crate::GatewayPeerKeys::ephemeral(),
+        }
+        Some(state_path) => {
+            // Read before the load, which mints a key when it finds none.
+            let key_path = state_path.join(crate::GATEWAY_PEER_KEY_FILE);
+            let key_was_there = key_path.exists();
+            match crate::GatewayPeerKeys::load_or_create(state_path) {
+                Ok(keys) => {
+                    // A key minted over a directory that was already in use
+                    // replaces one that peers may have pinned. The mint is
+                    // as it was; the start's report says that it happened.
+                    if !key_was_there && mob_store_was_there {
+                        minted_key_over_used_state = Some(key_path);
+                    }
+                    Some(keys)
+                }
+                Err(error) => {
+                    return Err(fail_init(
+                        &request_id,
+                        -32603,
+                        format!(
+                            "failed to load or mint the gateway peer key under {}: {error}",
+                            state_path.display()
+                        ),
+                    ));
+                }
+            }
+        }
+        None => Some(crate::GatewayPeerKeys::ephemeral()),
     };
-    runtime.set_gateway_peer_keys(gateway_peer_keys);
+    // Installing the keys loads the paired runtime hosts' file: a refused
+    // file leaves no pairing in force, which the start's report says. A
+    // candidate launch that found no key installed none and loaded no such
+    // file: a directory that holds pairings and no key is refused above.
+    if let Some(gateway_peer_keys) = gateway_peer_keys {
+        runtime.set_gateway_peer_keys(gateway_peer_keys);
+    }
     let control_listen_address = match control_listen.as_ref() {
         Some(addr) => {
             let authorizer = Arc::new(ControlAuthorizer::with_grants_for_audience(
@@ -24637,6 +25095,21 @@ external_addressable = true
             init_result["unreadable_identities_error"] = Value::String(error.to_string());
         }
     }
+    // The trust this start is missing, as `meta/status` answers it from here
+    // on: the signing key it minted over a directory in use, the paired
+    // runtime hosts' file it refused with each record that does not decode,
+    // and last the recorded cross-gateway links it cannot read, which are
+    // read here. A report only: it refuses nothing and repairs nothing.
+    // Present only when there is an entry, so a start that misses none
+    // writes the result it always wrote; links whose list, or whose own
+    // document, could not be read are said to be unknown, never written as
+    // none. Wire-additive. The observations are the runtime's, the same
+    // `meta_gateway` reports by; the warnings are written below, once this
+    // init goes on to report ready.
+    let start_missing_trust = runtime
+        .observe_start_missing_trust(minted_key_over_used_state.as_deref())
+        .await;
+    start_missing_trust.write_into(&mut init_result);
     // The decisions the connection tells its host of without a list are
     // read here, before Ready is published: the list of the open decisions
     // is so not made right after Ready, when another owner of the store may
@@ -24693,6 +25166,8 @@ external_addressable = true
              (`unreadable_identities_error` in the init result)"
         ),
     }
+    // Under the same rule: kinds and counts only, no path, key or name.
+    start_missing_trust.log_at_ready();
     // The dispatch loop's one SIGINT/SIGTERM listener, registered before any
     // work is admitted and held across every admission below. A signal that
     // lands while the loop handles a request is kept for the next admission;
@@ -25314,10 +25789,33 @@ impl crate::MemoryGatingBridge for GatewayMemoryGatingBridge {
 /// ([`promotions_a_candidate_leaves`]); the next start of the launch that
 /// speaks for the composition settles it.
 ///
+/// The promotions that wait are read before the steward listens. From its
+/// registration on, the runtime tells the steward of the timeouts the
+/// restore of the gating state applied
+/// ([`UnifiedRuntime::register_gating_resolution_observer`]), by a task of
+/// its own, and the steward settles their promotions as the replay here
+/// does. A promotion is settled by whichever of the two comes first, and
+/// the other finds it settled and does nothing. A set read after the
+/// registration would hold such a promotion or not by which came first,
+/// and the number this returns would follow it.
+///
 /// Returns the number of promotions settled.
 async fn serve_steward_promotion_gates(
     runtime: &Arc<UnifiedRuntime>,
     steward: &Arc<crate::memory::StewardEngine>,
+) -> usize {
+    serve_steward_promotion_gates_then(runtime, steward, std::future::ready(())).await
+}
+
+/// [`serve_steward_promotion_gates`], with `once_the_steward_listens`
+/// awaited between the steward's registration and the replay of the ends
+/// that came before it. A gateway awaits nothing there. A row holds the
+/// replay until the steward has settled what the runtime told it, which is
+/// the other of the two orders a start can take.
+async fn serve_steward_promotion_gates_then(
+    runtime: &Arc<UnifiedRuntime>,
+    steward: &Arc<crate::memory::StewardEngine>,
+    once_the_steward_listens: impl std::future::Future<Output = ()>,
 ) -> usize {
     if !runtime.speaks_for_composition() {
         match promotions_a_candidate_leaves(runtime, steward).await {
@@ -25346,13 +25844,28 @@ async fn serve_steward_promotion_gates(
         }
         return 0;
     }
+    let waiting = match steward.waiting_promotions().await {
+        Ok(waiting) => Some(waiting),
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "agent memory steward: the promotions that wait could not be read; none is \
+                 settled at this start"
+            );
+            None
+        }
+    };
     runtime
         .register_gating_resolution_observer(Arc::new(crate::PromotionGateResolver::new(
             Arc::clone(steward),
             tokio::runtime::Handle::current(),
         )))
         .await;
-    let settled = settle_promotions_whose_gate_ended(runtime, steward).await;
+    once_the_steward_listens.await;
+    let settled = match &waiting {
+        Some(waiting) => settle_promotions_whose_gate_ended(runtime, steward, waiting).await,
+        None => 0,
+    };
     if settled > 0 {
         tracing::info!(
             settled,
@@ -25614,23 +26127,20 @@ async fn gate_ends_no_steward_heard(
 /// and a start that cannot write it settles nothing.
 ///
 /// A promotion under a pre-epoch sequential pending id is left as it is, as
-/// a notice under one is. Returns how many promotions this call settled; a
-/// later call finds them settled.
+/// a notice under one is.
+///
+/// `waiting` is the promotions that waited before the steward listened
+/// ([`serve_steward_promotion_gates`] reads them there). The steward may
+/// settle one of them while this runs, on hearing from the runtime of the
+/// timeout its gate got when the gating state was restored; the replay
+/// then finds it settled and does nothing. Returns how many of `waiting`
+/// no longer wait once the replay is through, the same number whichever of
+/// the two settled them; a later call finds them settled.
 async fn settle_promotions_whose_gate_ended(
     runtime: &UnifiedRuntime,
     steward: &crate::memory::StewardEngine,
+    waiting: &[crate::memory::capabilities::PendingPromotion],
 ) -> usize {
-    let waiting = match steward.waiting_promotions().await {
-        Ok(waiting) => waiting,
-        Err(error) => {
-            tracing::warn!(
-                %error,
-                "agent memory steward: the promotions that wait could not be read; none is \
-                 settled at this start"
-            );
-            return 0;
-        }
-    };
     if waiting.is_empty() {
         return 0;
     }
@@ -25657,7 +26167,7 @@ async fn settle_promotions_whose_gate_ended(
         return 0;
     }
     let mut replayed = false;
-    for promotion in &waiting {
+    for promotion in waiting {
         // A gate held past its deadline is ended by the owner's next call
         // that applies deadlines, and this launch's steward hears of it.
         for notice in gate_ends_no_steward_heard(runtime, promotion).await.ends {
@@ -25665,7 +26175,8 @@ async fn settle_promotions_whose_gate_ended(
                 pending_id = %notice.pending_id,
                 record_id = %promotion.record_id,
                 cause = %notice.cause,
-                "agent memory steward: replaying the end of a gate no steward heard"
+                "agent memory steward: replaying the end of a gate that ended before the \
+                 steward listened"
             );
             steward.resolve_gating_notice(notice).await;
             replayed = true;
@@ -25674,8 +26185,9 @@ async fn settle_promotions_whose_gate_ended(
     if !replayed {
         return 0;
     }
-    // What this call settled: the promotions that waited and no longer do.
-    // A promotion re-keyed to a successor it still waits on is not one.
+    // What this start settled: the promotions that waited before the steward
+    // listened and no longer do. A promotion re-keyed to a successor it
+    // still waits on is not one.
     match steward.waiting_promotions().await {
         Ok(still_waiting) => {
             let still_waiting: BTreeSet<&str> = still_waiting
@@ -27174,6 +27686,167 @@ mod dispatch_end_admission_tests {
         .unwrap();
     }
 
+    /// A stdin line in which an object uses a key that begins with
+    /// `$serde_json::private::` is refused by the reader before it is parsed,
+    /// and is not queued for dispatch. A request is answered under its own
+    /// id, a number or a string, as an invalid request that names the
+    /// namespace and holds nothing of the line. A line whose id cannot be
+    /// read is answered with a null id. A notification gets no answer. A
+    /// callback response fails its callback at once, with the reason. The
+    /// line after a refused one is read as usual.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_reader_refuses_a_line_with_a_reserved_key_before_it_is_parsed() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (stdio, _observation) = GatewayStdioOwner::new(None);
+            let (mut input, wire) = tokio::net::UnixStream::pair().unwrap();
+            let (rpc_tx, mut rpc_rx) = mpsc::channel(16);
+            let (stdout, mut output) = mpsc::channel(16);
+            let bridge = StdioCallbackBridge::new(stdout.clone());
+            let reader = tokio::spawn(read_gateway_stdin(
+                tokio::io::BufReader::new(wire),
+                bridge.clone(),
+                rpc_tx,
+                stdout.clone(),
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(AtomicBool::new(true)),
+                stdio,
+            ));
+
+            // The dollar sign as a `u` escape, built here so that this file
+            // holds no such escape itself.
+            let escaped_dollar = ["\\", "u", "0024"].concat();
+            let objects = [
+                r#"{"$serde_json::private::RawValue":"{}","item":"private-notes"}"#.to_string(),
+                r#"{"$serde_json::private::RawValue":"{\"item\":\"private-notes\"}"}"#.to_string(),
+                r#"{"item":"private-notes","$serde_json::private::RawValue":"{}"}"#.to_string(),
+                format!(
+                    r#"{{"item":"private-notes","{escaped_dollar}serde_json::private::RawValue":"{{}}"}}"#
+                ),
+                r#"{"items":[1,{"item":"private-notes","$serde_json::private::Other":"x"}]}"#
+                    .to_string(),
+            ];
+            let names_the_namespace_only = |said: &str, line: &str| {
+                assert!(
+                    said.contains("a key that begins with `$serde_json::private::`"),
+                    "{line}: {said}"
+                );
+                assert!(
+                    !said.contains("private-notes") && !said.contains("RawValue"),
+                    "{line}: {said}"
+                );
+            };
+
+            for (index, object) in objects.iter().enumerate() {
+                for id in [json!(index), json!(format!("req-{index}"))] {
+                    let line = format!(
+                        r#"{{"jsonrpc":"2.0","id":{id},"method":"meta/send","params":{{"content":{object}}}}}"#
+                    );
+                    send_line(&mut input, line.clone()).await;
+                    let (answered, error) = refusal(&output.recv().await.unwrap());
+                    assert_eq!(answered, id, "{line}: answered under its own id");
+                    assert_eq!(error["code"], -32600, "{line}");
+                    names_the_namespace_only(error["message"].as_str().unwrap(), &line);
+                }
+            }
+            let object = &objects[2];
+
+            // No id that can be read: a null id.
+            let line = format!(r#"{{"jsonrpc":"2.0","id":{object},"method":"meta/send"}}"#);
+            send_line(&mut input, line.clone()).await;
+            let (answered, error) = refusal(&output.recv().await.unwrap());
+            assert_eq!(answered, Value::Null, "{line}");
+            assert_eq!(error["code"], -32600, "{line}");
+            names_the_namespace_only(error["message"].as_str().unwrap(), &line);
+
+            // A notification gets no answer, and the request after it is
+            // read and queued: nothing before it was.
+            send_line(
+                &mut input,
+                format!(r#"{{"jsonrpc":"2.0","method":"meta/note","params":{object}}}"#),
+            )
+            .await;
+            send_line(&mut input, request("next", "meta/status")).await;
+            let queued: Value = serde_json::from_str(&rpc_rx.recv().await.unwrap()).unwrap();
+            assert_eq!(queued["id"], "next", "the first line queued is the one after");
+            assert!(output.try_recv().is_err(), "a notification gets no answer");
+
+            // A callback response fails its callback at once.
+            let mut callback = Box::pin(bridge.call("callback/lease_release", json!({})));
+            assert!(futures::poll!(&mut callback).is_pending());
+            let asked: Value = serde_json::from_str(&output.recv().await.unwrap()).unwrap();
+            let line = format!(
+                r#"{{"jsonrpc":"2.0","id":{},"result":{object}}}"#,
+                asked["id"]
+            );
+            send_line(&mut input, line.clone()).await;
+            let failed = callback
+                .await
+                .expect_err("a callback whose response is refused fails");
+            names_the_namespace_only(&failed, &line);
+
+            // A line that only resembles one with such a key is queued as
+            // it is.
+            for object in [
+                r#"{"$serde_json":1,"$serde_json::private":2,"$serde_json::private:":3}"#,
+                r#"{"$SERDE_JSON::PRIVATE::RawValue":4}"#,
+                r#"{"text":"$serde_json::private::RawValue","list":["$serde_json::private::"]}"#,
+            ] {
+                let line = format!(
+                    r#"{{"jsonrpc":"2.0","id":"like","method":"meta/send","params":{{"content":{object}}}}}"#
+                );
+                send_line(&mut input, line.clone()).await;
+                assert_eq!(rpc_rx.recv().await.unwrap(), line);
+            }
+            assert!(output.try_recv().is_err(), "nothing else was answered");
+
+            drop(input);
+            reader.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    /// The init line is refused the same way, before it is parsed: under its
+    /// own id when it has one, and with a null id otherwise.
+    #[test]
+    fn an_init_line_with_a_reserved_key_is_refused_before_it_is_parsed() {
+        let object = r#"{"item":"private-notes","$serde_json::private::RawValue":"{}"}"#;
+        for (line, id) in [
+            (
+                format!(
+                    r#"{{"jsonrpc":"2.0","id":"init-1","method":"meta/init","params":{{"app":{object}}}}}"#
+                ),
+                json!("init-1"),
+            ),
+            (
+                format!(r#"{{"jsonrpc":"2.0","id":7,"method":"meta/init","params":{object}}}"#),
+                json!(7),
+            ),
+            (
+                format!(r#"{{"jsonrpc":"2.0","method":"meta/init","params":{object}}}"#),
+                Value::Null,
+            ),
+        ] {
+            let answer = decode_gateway_init_request(&line).expect_err("the init line is refused");
+            let (answered, error) = refusal(&answer);
+            assert_eq!(answered, id, "{line}");
+            assert_eq!(error["code"], -32600, "{line}");
+            let said = error["message"].as_str().unwrap();
+            assert!(
+                said.contains("a key that begins with `$serde_json::private::`"),
+                "{line}: {said}"
+            );
+            assert!(
+                !said.contains("private-notes") && !said.contains("RawValue"),
+                "{line}: {said}"
+            );
+        }
+
+        let like = r#"{"jsonrpc":"2.0","id":"init-1","method":"meta/init","params":{"note":"$serde_json::private::RawValue"}}"#;
+        assert!(decode_gateway_init_request(like).is_ok());
+    }
+
     /// A SIGTERM delivered while the loop handles a request, when no
     /// admission waits for it, ends the next admission: the loop's listener
     /// lives across admissions. A listener created per admission misses it,
@@ -27712,6 +28385,104 @@ mod prepared_application_tests {
             Err(RosterError::Refused(_))
         ));
     }
+
+    /// The roster provider's answer is checked where it is taken. A row
+    /// whose context nests to the bound is taken as the provider gave it. A
+    /// row whose context nests deeper, or uses a key the JSON layer reserves
+    /// for itself, and a row whose initial message does, refuses the whole
+    /// answer, with the row and the fault named and nothing of the value:
+    /// such a row would be written into the mob's store, and the store
+    /// could not be read again. A provider's own error passes through.
+    #[tokio::test]
+    async fn a_roster_row_whose_context_is_not_taken_refuses_the_providers_answer() {
+        use crate::identity_first::contracts::taken_roster;
+
+        let bound = meerkat_core::MAX_JSON_NESTING;
+        let names_the_bound = format!("arrays and objects nested more than {bound} deep");
+        let nested = |depth: usize| {
+            let mut value = json!("private-notes");
+            for _ in 1..depth {
+                value = Value::Array(vec![value]);
+            }
+            json!({ "rows": value })
+        };
+        let row_with = |identity: &str, context: Value| {
+            let mut row = spec(identity);
+            row.context = Some(context);
+            row
+        };
+        let row_starting_with = |identity: &str, block: Value| {
+            let mut row = spec(identity);
+            let message = json!([
+                { "type": "text", "text": "start" },
+                { "type": "structured", "data": block },
+            ]);
+            row.initial_message = Some(
+                serde_json::from_str(&message.to_string())
+                    .expect("an initial message with a structured block"),
+            );
+            row
+        };
+
+        let taken = FixedRoster(Ok(vec![spec("a"), row_with("worker-1", nested(bound))]));
+        let roster = taken_roster(&taken, &context())
+            .await
+            .expect("a row whose context nests to the bound is taken");
+        assert_eq!(roster.len(), 2);
+        assert_eq!(roster[1].context, Some(nested(bound)));
+
+        for (case, refused_row, names) in [
+            (
+                "a context nested one level past the bound",
+                row_with("worker-1", nested(bound + 1)),
+                names_the_bound.as_str(),
+            ),
+            (
+                "a context nested 124 deep",
+                row_with("worker-1", nested(124)),
+                names_the_bound.as_str(),
+            ),
+            (
+                "a context with a reserved key",
+                row_with(
+                    "worker-1",
+                    json!({ "team": "private-notes", "$serde_json::private::RawValue": "{}" }),
+                ),
+                "a key that begins with `$serde_json::private::`",
+            ),
+            (
+                "an initial message nested past the bound",
+                row_starting_with("worker-1", nested(bound)),
+                names_the_bound.as_str(),
+            ),
+        ] {
+            let refused = FixedRoster(Ok(vec![spec("a"), refused_row]));
+            match taken_roster(&refused, &context()).await {
+                Err(RosterError::Refused(said)) => {
+                    assert!(
+                        said.contains("worker-1"),
+                        "{case}: the refusal names the row: {said}"
+                    );
+                    assert!(
+                        said.contains(names),
+                        "{case}: the refusal names the fault: {said}"
+                    );
+                    assert!(
+                        !said.contains("private-notes") && !said.contains("RawValue"),
+                        "{case}: the refusal holds nothing of the value: {said}"
+                    );
+                }
+                Err(other) => panic!("{case}: the answer is refused as a row not taken: {other}"),
+                Ok(roster) => panic!("{case}: the answer is refused, got {} rows", roster.len()),
+            }
+        }
+
+        let unavailable = FixedRoster(Err("down"));
+        assert!(matches!(
+            taken_roster(&unavailable, &context()).await,
+            Err(RosterError::Io(_))
+        ));
+    }
 }
 
 #[cfg(test)]
@@ -28223,6 +28994,11 @@ mod host_app_routes_tests {
 
 #[cfg(test)]
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
+#[path = "gateway_console_log_option_tests.rs"]
+mod gateway_console_log_option_tests;
+
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 #[path = "gateway_console_nested_mob_tests.rs"]
 mod gateway_console_nested_mob_tests;
 
@@ -28726,14 +29502,16 @@ mod gateway_session_not_held_jobs_tests {
 
         /// Collect this thread's log lines at WARN and above until the guard is
         /// dropped.
-        fn collect(&self) -> tracing::subscriber::DefaultGuard {
-            tracing::subscriber::set_default(
+        fn collect(&self) -> (tracing::subscriber::DefaultGuard, tracing::Dispatch) {
+            let anchor = crate::test_diagnostics::capture_anchor();
+            let guard = tracing::subscriber::set_default(
                 tracing_subscriber::fmt()
                     .with_writer(self.clone())
                     .with_ansi(false)
                     .with_max_level(tracing::Level::WARN)
                     .finish(),
-            )
+            );
+            (guard, anchor)
         }
     }
 
@@ -28757,6 +29535,33 @@ mod gateway_session_not_held_jobs_tests {
         fn make_writer(&'a self) -> Self::Writer {
             self.clone()
         }
+    }
+
+    #[test]
+    fn recovery_log_capture_records_a_callsite_another_thread_reached_first() {
+        const PROBE: &str = "job recovery warning capture probe";
+        const BELOW_WARN: &str = "job recovery capture excludes info";
+
+        fn warn_probe() {
+            tracing::warn!("{PROBE}");
+        }
+
+        let logged = Logged::default();
+        let _logging = logged.collect();
+        std::thread::spawn(|| {
+            tracing::dispatcher::with_default(&tracing::Dispatch::none(), || {
+                warn_probe();
+                tracing::callsite::rebuild_interest_cache();
+            });
+        })
+        .join()
+        .expect("the callsite probe thread completes");
+        warn_probe();
+        tracing::info!("{BELOW_WARN}");
+
+        let text = logged.text();
+        assert_eq!(text.matches(PROBE).count(), 1, "{text}");
+        assert!(!text.contains(BELOW_WARN), "{text}");
     }
 
     /// Which of the two listed sessions the session service does not hold.
@@ -30154,6 +30959,16 @@ mob = true
         definition: MobDefinition,
         host_tools: HostTools,
     ) -> Composition {
+        compose_with_discovery_fixture(model, definition, host_tools, DiscoveryFixture::default())
+            .await
+    }
+
+    async fn compose_with_discovery_fixture(
+        model: Arc<dyn meerkat_client::LlmClient>,
+        definition: MobDefinition,
+        host_tools: HostTools,
+        fixture: DiscoveryFixture,
+    ) -> Composition {
         let temp = tempfile::tempdir().expect("temp dir");
         let state = temp.path();
         let blob_store: Arc<dyn meerkat_core::BlobStore> =
@@ -30172,6 +30987,7 @@ mob = true
         );
         let factory = AgentFactory::new(state).builtins(false).comms(true);
         let mut inner = FactoryAgentBuilder::new(factory, Config::default());
+        inner.wait_for_mcp = fixture.mcp;
         inner.default_session_store = Some(Arc::new(meerkat_store::StoreAdapter::new(
             session_store.clone(),
         )));
@@ -30357,15 +31173,33 @@ mob = true
             "one helper build: {:?}",
             delegation.builds
         );
+        let [call] = delegation.calls.as_slice() else {
+            panic!("one host tool call: {:?}", delegation.calls);
+        };
+        // The call's params are its routing scope, the tool and its
+        // arguments, and what the call has left of the host tool call time
+        // limit, which every `callback/call_tool` names.
+        let mut routed = call.clone();
+        let time_left_ms = routed
+            .as_object_mut()
+            .and_then(|params| params.remove("time_limit_ms"));
         assert_eq!(
-            delegation.calls,
-            vec![json!({
+            routed,
+            json!({
                 "scope_id": helper_scopes[0],
                 "tool": HOST_TOOL,
                 "arguments": {},
-            })],
+            }),
             "builds: {:?}",
             delegation.builds
+        );
+        let limit_ms = crate::host_tool_call::HOST_TOOL_CALL_TIME_LIMIT.as_millis() as u64;
+        assert!(
+            time_left_ms
+                .as_ref()
+                .and_then(Value::as_u64)
+                .is_some_and(|left| left > 0 && left <= limit_ms),
+            "the call names what it has left of the {limit_ms} ms limit: {call}"
         );
     }
 
@@ -30699,6 +31533,8 @@ comms = true
     const SEARCH_CALL_ID: &str = "call-catalog-search";
     const LOAD_CALL_ID: &str = "call-catalog-load";
     const DENIED_CALL_ID: &str = "call-denied-tool";
+    const UNLOADED_CALL_ID: &str = "call-unloaded-tool";
+    const UNKNOWN_TOOL: &str = "unknown_report_tool";
     const FOUND_CALL_ID: &str = "call-found-tool";
 
     /// What the discovery rows' SDK host registers for every build: the clock
@@ -30733,12 +31569,14 @@ comms = true
     /// holds the probe until its answer, it keeps the tool definitions of
     /// each request it is sent and the result of each call it made, and walks
     /// the catalog the way a model does: a search of two words, a load of the
-    /// tool it wants together with one its member is denied, a call of the
-    /// denied tool all the same, a call of the loaded tool, and an answer. A
+    /// permitted, denied, native and unknown names, a call of an unloaded tool,
+    /// a call of the denied tool, a call of the loaded tool, and an answer. A
     /// request that offers no catalog search is answered at once.
     #[derive(Clone, Default)]
     struct DiscoveringModel {
+        mcp_matrix: bool,
         requests: Arc<std::sync::Mutex<Vec<Vec<Arc<ToolDef>>>>>,
+        notices: Arc<std::sync::Mutex<Vec<Vec<meerkat_core::types::SystemNoticeMessage>>>>,
         results: Arc<std::sync::Mutex<BTreeMap<String, (bool, String)>>>,
         answered: Arc<AtomicBool>,
     }
@@ -30767,6 +31605,23 @@ comms = true
                     .lock()
                     .expect("requests")
                     .push(request.tools.clone());
+                self.notices.lock().expect("notices").push(
+                    request
+                        .messages
+                        .iter()
+                        .filter_map(|message| {
+                            match message {
+                        meerkat_core::Message::SystemNotice(notice)
+                            if notice.blocks.iter().any(|block| matches!(
+                                block,
+                                meerkat_core::types::SystemNoticeBlock::ToolConfig { payload }
+                                    if payload.deferred_catalog_delta.is_some()
+                            )) => Some(notice.clone()),
+                        _ => None,
+                    }
+                        })
+                        .collect(),
+                );
                 let mut results = self.results.lock().expect("results");
                 for message in &request.messages {
                     if let meerkat_core::Message::ToolResults { results: batch, .. } = message {
@@ -30779,7 +31634,9 @@ comms = true
                     }
                 }
                 let offered = |name: &str| request.tools.iter().any(|tool| tool.name == name);
-                call = if !results.contains_key(SEARCH_CALL_ID) {
+                call = if self.mcp_matrix && !results.contains_key(NATIVE_CALL_ID) {
+                    Some((NATIVE_CALL_ID, NATIVE_TOOL, json!({})))
+                } else if !results.contains_key(SEARCH_CALL_ID) {
                     offered(CATALOG_SEARCH).then(|| {
                         (
                             SEARCH_CALL_ID,
@@ -30791,9 +31648,13 @@ comms = true
                     Some((
                         LOAD_CALL_ID,
                         CATALOG_LOAD,
-                        json!({"names": [WEEKLY_TOOL, AUDIT_TOOL]}),
+                        json!({"names": [WEEKLY_TOOL, AUDIT_TOOL, NATIVE_TOOL, "delegate", UNKNOWN_TOOL]}),
                     ))
-                } else if !results.contains_key(DENIED_CALL_ID) {
+                } else if self.mcp_matrix && !results.contains_key(MCP_UNLOADED_CALL_ID) {
+                    Some((MCP_UNLOADED_CALL_ID, MCP_LOOKUP_A, json!({})))
+                } else if !self.mcp_matrix && !results.contains_key(UNLOADED_CALL_ID) {
+                    Some((UNLOADED_CALL_ID, MONTHLY_TOOL, json!({})))
+                } else if !self.mcp_matrix && !results.contains_key(DENIED_CALL_ID) {
                     Some((DENIED_CALL_ID, AUDIT_TOOL, json!({})))
                 } else if !results.contains_key(FOUND_CALL_ID) {
                     offered(WEEKLY_TOOL).then(|| (FOUND_CALL_ID, WEEKLY_TOOL, json!({})))
@@ -30843,6 +31704,7 @@ comms = true
     /// every tool call the SDK host got.
     struct Probed {
         requests: Vec<Vec<Arc<ToolDef>>>,
+        notices: Vec<Vec<meerkat_core::types::SystemNoticeMessage>>,
         results: BTreeMap<String, (bool, String)>,
         host_calls: Vec<Value>,
     }
@@ -30870,6 +31732,7 @@ comms = true
         fn new(model: &DiscoveringModel, sdk_host: &SdkHostLog) -> Self {
             Self {
                 requests: model.requests.lock().expect("requests").clone(),
+                notices: model.notices.lock().expect("notices").clone(),
                 results: model.results.lock().expect("results").clone(),
                 host_calls: sdk_host.calls.lock().expect("call log").clone(),
             }
@@ -30982,6 +31845,10 @@ comms = true
             &[AUDIT_TOOL],
         )
         .await;
+        assert_deferred_host_callback_discovery(&probed);
+    }
+
+    fn assert_deferred_host_callback_discovery(probed: &Probed) {
         let names = |index: usize| {
             probed.requests[index]
                 .iter()
@@ -31001,8 +31868,8 @@ comms = true
         );
         assert_eq!(
             probed.requests.len(),
-            5,
-            "search, load, the denied call, the found call, the answer: {:?}",
+            6,
+            "search, load, the unloaded call, the denied call, the found call, the answer: {:?}",
             probed.results
         );
         for request in 0..probed.requests.len() {
@@ -31031,6 +31898,27 @@ comms = true
             .expect("the loaded tool's definition");
         assert_eq!(loaded.description, WEEKLY_DESCRIPTION);
         assert_eq!(loaded.input_schema, json!({"type": "object"}));
+        let registered = report_host_tools(Some("deferred"))(&Value::Null)
+            .iter()
+            .map(CallbackToolSpec::parse)
+            .collect::<Result<Vec<_>, _>>()
+            .expect("host tool declarations");
+        let registered = CallbackToolDispatcher::new(
+            StdioCallbackBridge::new(mpsc::channel(1).0),
+            "expected-definitions".to_string(),
+            registered,
+            None,
+        );
+        let registered = AgentToolDispatcher::tools(&registered);
+        let expected = registered
+            .iter()
+            .find(|tool| tool.name == WEEKLY_TOOL)
+            .expect("registered weekly definition");
+        assert_eq!(
+            serde_json::to_vec(loaded).expect("loaded definition bytes"),
+            serde_json::to_vec(expected).expect("registered definition bytes"),
+            "loading preserves the complete registered definition"
+        );
         assert!(
             probed
                 .requests
@@ -31051,7 +31939,12 @@ comms = true
             vec![WEEKLY_TOOL, MONTHLY_TOOL],
             "the permitted tool that holds the phrase, then the one that holds one word: {found}"
         );
+        assert_eq!(found["catalog_exact"], true, "{found}");
         assert_eq!(found["total_matches"], 2, "{found}");
+        for row in found["results"].as_array().expect("search rows") {
+            assert_eq!(row["visibility_status"], "deferred", "{row}");
+            assert_eq!(row["currently_callable"], false, "{row}");
+        }
         let search_text = found.to_string();
         assert!(
             !search_text.contains(AUDIT_TOOL) && !search_text.contains(AUDIT_DESCRIPTION),
@@ -31067,6 +31960,43 @@ comms = true
             .find(|resolution| resolution["name"] == AUDIT_TOOL)
             .expect("the denied tool's resolution");
         assert_eq!(refused["accepted"], false, "{load}");
+        assert_eq!(refused["rejected_reason"], "not_filterable", "{load}");
+        assert_eq!(load["catalog_exact"], true, "{load}");
+        for (name, reason) in [
+            (NATIVE_TOOL, "not_deferred_eligible"),
+            (UNKNOWN_TOOL, "unknown_key"),
+            (
+                "delegate",
+                if names(0).iter().any(|name| name == "delegate") {
+                    "not_deferred_eligible"
+                } else {
+                    "unknown_key"
+                },
+            ),
+        ] {
+            let resolution = load["resolutions"]
+                .as_array()
+                .expect("load resolutions")
+                .iter()
+                .find(|row| row["name"] == name)
+                .expect("named resolution");
+            assert_eq!(resolution["accepted"], false, "{resolution}");
+            assert_eq!(resolution["rejected_reason"], reason, "{resolution}");
+        }
+        let (is_error, text) = &probed.results[UNLOADED_CALL_ID];
+        assert!(
+            *is_error && text.contains("is not allowed by policy") && text.contains(MONTHLY_TOOL),
+            "an unloaded tool is refused before its SDK callback: {text}"
+        );
+        assert_eq!(
+            probed
+                .host_calls
+                .iter()
+                .filter(|call| call["tool"] == MONTHLY_TOOL)
+                .count(),
+            0,
+            "the unloaded callback has no effect"
+        );
 
         let (is_error, text) = &probed.results[DENIED_CALL_ID];
         assert!(
@@ -31087,6 +32017,79 @@ comms = true
             probed.results[FOUND_CALL_ID],
             (false, "answered by the SDK host".to_string())
         );
+        assert_eq!(
+            probed
+                .host_calls
+                .iter()
+                .filter(|call| call["tool"] == AUDIT_TOOL)
+                .count(),
+            0,
+            "a denied tool has no SDK callback effect: {:?}",
+            probed.host_calls
+        );
+        assert_eq!(probed.notices.len(), probed.requests.len());
+        for (request, notices) in probed.notices.iter().enumerate() {
+            assert_eq!(
+                notices.len(),
+                if request < 2 { 1 } else { 2 },
+                "request {request}: {notices:?}"
+            );
+            assert_eq!(
+                notices[0].body.as_deref(),
+                Some(
+                    "Deferred catalog changed at turn boundary: new deferred tools available: monthly_report, weekly_report"
+                ),
+                "the first notice names only the permitted deferred callbacks"
+            );
+            for (index, notice) in notices.iter().enumerate() {
+                let [meerkat_core::types::SystemNoticeBlock::ToolConfig { payload }] =
+                    notice.blocks.as_slice()
+                else {
+                    panic!("one typed tool-config block: {:?}", notice.blocks);
+                };
+                let delta = payload
+                    .deferred_catalog_delta
+                    .as_ref()
+                    .expect("deferred catalog delta");
+                let names = |values: &[meerkat_core::ToolName]| {
+                    values.iter().map(ToString::to_string).collect::<Vec<_>>()
+                };
+                assert_eq!(
+                    names(&delta.added_hidden_names),
+                    if index == 0 {
+                        vec![MONTHLY_TOOL, WEEKLY_TOOL]
+                    } else {
+                        Vec::<&str>::new()
+                    }
+                );
+                assert_eq!(
+                    names(&delta.removed_hidden_names),
+                    if index == 0 {
+                        Vec::<&str>::new()
+                    } else {
+                        vec![WEEKLY_TOOL]
+                    }
+                );
+                assert!(delta.pending_sources.is_empty());
+                assert!(
+                    payload.settled(),
+                    "the typed delta describes an applied boundary"
+                );
+                let encoded = serde_json::to_string(notice).expect("typed notice JSON");
+                assert!(
+                    !encoded.contains(AUDIT_TOOL) && !encoded.contains(AUDIT_DESCRIPTION),
+                    "the denied tool is absent from the notice and its typed delta: {encoded}"
+                );
+            }
+            if request >= 2 {
+                assert_eq!(
+                    notices[1].body.as_deref(),
+                    Some(
+                        "Deferred catalog changed at turn boundary: deferred tools now available to call: weekly_report"
+                    )
+                );
+            }
+        }
     }
 
     /// An SDK host that sets no `discovery` gets the requests it got before:
@@ -31191,6 +32194,418 @@ comms = true
             .collect::<Vec<_>>();
         sizes.sort_unstable_by(|left, right| right.cmp(left));
         eprintln!("bytes by definition, largest first: {sizes:?}");
+    }
+
+    /// An explicit profile setting enables discovery; marking a callback
+    /// alone does not opt the member in.
+    fn definition_with_deferred_discovery() -> MobDefinition {
+        discovery_profile(true, DiscoveryFixture::default())
+    }
+
+    /// A member with mob tools uses the same SDK callback composition and
+    /// drives the same search, load and denied-call probe as one without them.
+    async fn probe_a_member_with_the_mob_tools(
+        definition: MobDefinition,
+        host_tools: HostTools,
+        denied: &[&str],
+    ) -> Probed {
+        probe_a_member_with_discovery_fixture(
+            definition,
+            host_tools,
+            denied,
+            DiscoveryFixture::default(),
+        )
+        .await
+    }
+
+    async fn probe_a_member_with_discovery_fixture(
+        definition: MobDefinition,
+        host_tools: HostTools,
+        denied: &[&str],
+        fixture: DiscoveryFixture,
+    ) -> Probed {
+        let model = DiscoveringModel {
+            mcp_matrix: fixture.mcp,
+            ..DiscoveringModel::default()
+        };
+        let composition = compose_with_discovery_fixture(
+            Arc::new(model.clone()),
+            definition,
+            host_tools,
+            fixture,
+        )
+        .await;
+        let handle = composition.runtime.handle();
+        let delegator = meerkat_mob::AgentIdentity::from(DELEGATOR);
+        let mut spawn = meerkat_mob::SpawnMemberSpec::new(
+            meerkat_mob::ProfileName::from(DELEGATOR),
+            delegator.clone(),
+        );
+        if !denied.is_empty() {
+            spawn = spawn.with_tool_access_policy(meerkat_core::ops::ToolAccessPolicy::DenyList(
+                denied.iter().copied().collect(),
+            ));
+        }
+        handle.ensure_member(spawn).await.expect("seat the member");
+        let bounded = meerkat_mob::BoundedResultSpec::new("turn", 4096).expect("bounded result");
+        let work = handle
+            .start_work_for_identity_bounded(
+                delegator,
+                meerkat_mob::WorkSpec::new(
+                    meerkat_core::types::ContentInput::Text(DISCOVERY_PROBE.to_string()),
+                    meerkat_mob::WorkOrigin::Internal,
+                ),
+                meerkat_core::types::HandlingMode::Queue,
+                bounded.clone(),
+            )
+            .await
+            .expect("start the member's turn");
+        tokio::time::timeout(BOUND, work.wait_bounded(bounded))
+            .await
+            .expect("the member's turn completes within the bound")
+            .expect("the member's turn succeeds");
+        let probed = Probed::new(&model, &composition.sdk_host);
+        if fixture.mcp {
+            eprintln!(
+                "MCP_DISCOVERY_TRACE {}",
+                json!({
+                    "offered_names": probed.requests.iter().map(|request| {
+                        request.iter().map(|tool| tool.name.as_str()).collect::<Vec<_>>()
+                    }).collect::<Vec<_>>(),
+                    "results": &probed.results,
+                    "notices": &probed.notices,
+                    "host_calls": &probed.host_calls,
+                })
+            );
+        }
+        let _ = tokio::time::timeout(BOUND, handle.shutdown()).await;
+        composition.responder.abort();
+
+        probed
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_opted_profile_with_the_mob_tools_finds_loads_and_calls_a_deferred_host_tool() {
+        let probed = probe_a_member_with_the_mob_tools(
+            definition_with_deferred_discovery(),
+            report_host_tools(Some("deferred")),
+            &[AUDIT_TOOL],
+        )
+        .await;
+        assert!(!probed.requests.is_empty(), "the member reached the model");
+        eprintln!(
+            "mob member first request: {} definitions / {} bytes (name, description and schema)",
+            probed.requests[0].len(),
+            definition_volume(probed.requests[0].iter()),
+        );
+        assert_deferred_host_callback_discovery(&probed);
+        let stock_names = |request: &[Arc<ToolDef>]| {
+            request
+                .iter()
+                .filter(|tool| {
+                    !HOST_TOOLS.contains(&tool.name.as_str())
+                        && !CONTROL_TOOLS.contains(&tool.name.as_str())
+                })
+                .map(|tool| tool.name.to_string())
+                .collect::<Vec<_>>()
+        };
+        let first_stock = stock_names(&probed.requests[0]);
+        for request in &probed.requests {
+            assert_eq!(
+                stock_names(request),
+                first_stock,
+                "loading leaves stock names and order unchanged"
+            );
+            for name in [NATIVE_TOOL, "delegate", "fork_off", "council"] {
+                assert!(
+                    request.iter().any(|tool| tool.name == name),
+                    "the member retains its stock tool {name}"
+                );
+            }
+        }
+        eprintln!(
+            "mob member discovery: first request {} definitions / {} bytes; after load {} definitions / {} bytes",
+            probed.requests[0].len(),
+            definition_volume(probed.requests[0].iter()),
+            probed.requests[2].len(),
+            definition_volume(probed.requests[2].iter()),
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_member_with_the_mob_tools_keeps_inline_callback_definitions_unchanged() {
+        let definition = definition();
+        let implicit = probe_a_member_with_the_mob_tools(
+            definition.clone(),
+            report_host_tools(None),
+            &[AUDIT_TOOL],
+        )
+        .await;
+        let explicit = probe_a_member_with_the_mob_tools(
+            definition,
+            report_host_tools(Some("inline")),
+            &[AUDIT_TOOL],
+        )
+        .await;
+        for probed in [&implicit, &explicit] {
+            assert_eq!(probed.requests.len(), 1, "{:?}", probed.results);
+            assert_eq!(
+                (probed.sent(0, &HOST_TOOLS), probed.sent(0, &CONTROL_TOOLS)),
+                (
+                    vec![
+                        CLOCK_TOOL.to_string(),
+                        WEEKLY_TOOL.to_string(),
+                        MONTHLY_TOOL.to_string()
+                    ],
+                    Vec::<String>::new(),
+                ),
+                "every permitted callback remains inline without catalog controls"
+            );
+            assert!(probed.host_calls.is_empty(), "{:?}", probed.host_calls);
+        }
+        assert_eq!(
+            serde_json::to_vec(&implicit.requests).expect("implicit inline definitions"),
+            serde_json::to_vec(&explicit.requests).expect("explicit inline definitions"),
+            "default and explicit inline registration send byte-identical definitions"
+        );
+    }
+
+    #[derive(Clone, Copy, Default)]
+    struct DiscoveryFixture {
+        mcp: bool,
+    }
+
+    const MCP_LOOKUP_A: &str = "mcp_lookup_a";
+    const MCP_LOOKUP_B: &str = "mcp_lookup_b";
+    const NATIVE_CALL_ID: &str = "call-native-peers";
+    const MCP_UNLOADED_CALL_ID: &str = "call-unloaded-mcp";
+
+    /// The same TOML parser the SDK/RPC init calls for params.mob_config. The
+    /// profile setting is never injected into a parsed definition or dispatcher.
+    fn discovery_profile(deferred: bool, fixture: DiscoveryFixture) -> MobDefinition {
+        // A member's build carries the servers declared by its profile. The
+        // builder's global Config alone does not materialize an MCP router.
+        // Keep the callback-only probes free of MCP servers.
+        let server = fixture.mcp.then(discovery_mcp_server);
+        let server_toml = server
+            .as_ref()
+            .map(|server| {
+                format!(
+                    "[[profiles.delegator.tools.mcp_servers]]\n{}",
+                    toml::to_string(server).expect("MCP fixture server as profile TOML")
+                )
+            })
+            .unwrap_or_default();
+        let discovery = if deferred {
+            "[profiles.delegator.tools.discovery]\nmode = \"deferred\"\n"
+        } else {
+            ""
+        };
+        let definition = parse_mob_config(&format!(
+            r#"
+[mob]
+id = "callback-mcp-discovery-{}-{}"
+
+[profiles.delegator]
+model = "gpt-5.5"
+runtime_mode = "turn_driven"
+
+[profiles.delegator.tools]
+comms = true
+mob = true
+
+{discovery}
+{server_toml}
+"#,
+            std::process::id(),
+            NEXT_MOB.fetch_add(1, Ordering::SeqCst),
+        ))
+        .expect("SDK/RPC mob_config profile");
+        let profile = definition.profiles[&meerkat_mob::ProfileName::from(DELEGATOR)]
+            .as_inline()
+            .expect("local inline profile");
+        assert_eq!(
+            profile.tools.discovery.mode,
+            deferred.then_some(meerkat_core::ToolDiscoveryMode::Deferred),
+            "the real SDK/RPC mob_config parser preserves the host profile choice"
+        );
+        assert_eq!(
+            profile.tools.mcp_servers,
+            server.into_iter().collect::<Vec<_>>(),
+            "the real profile parser carries exactly the fixture's servers"
+        );
+        assert!(profile.tools.discovery.inline.is_empty());
+        assert_eq!(profile.tools.discovery.is_unset(), !deferred);
+        assert_eq!(
+            profile.tools.discovery.to_build().asks_for_deferral(),
+            deferred
+        );
+        definition
+    }
+
+    /// A real local stdio MCP process: no provider or network access. Both
+    /// definitions together exceed the released 160-byte threshold even before
+    /// the single small opted-in SDK callback is counted.
+    fn discovery_mcp_server() -> meerkat_core::McpServerConfig {
+        let script = r#"while IFS= read -r line; do
+      id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+      case "$line" in
+        *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{}},"serverInfo":{"name":"discovery-fixture","version":"0"}}}\n' "$id" ;;
+        *'"method":"tools/list"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"mcp_lookup_a","description":"Look up the first operational record using its durable identity and return the current stored value together with the recorded evidence.","inputSchema":{"type":"object"}},{"name":"mcp_lookup_b","description":"Look up the second operational record using its durable identity and return the current stored value together with the recorded evidence.","inputSchema":{"type":"object"}}]}}\n' "$id" ;;
+        *'"method":"tools/call"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"fixture MCP answer"}]}}\n' "$id" ;;
+      esac
+    done"#;
+        let mut server = meerkat_core::McpServerConfig::stdio(
+            "discovery-fixture",
+            "/bin/sh",
+            vec!["-c".to_string(), script.to_string()],
+            std::collections::HashMap::new(),
+        );
+        server.connect_timeout_secs = Some(5);
+        server
+    }
+
+    fn one_deferred_callback() -> HostTools {
+        Arc::new(|_| {
+            vec![
+                host_tool(CLOCK_TOOL),
+                json!({
+                    "name": WEEKLY_TOOL,
+                    "description": WEEKLY_DESCRIPTION,
+                    "input_schema": {"type": "object"},
+                    "discovery": "deferred",
+                }),
+            ]
+        })
+    }
+
+    fn assert_mcp_and_one_callback(probed: &Probed) {
+        assert_eq!(probed.requests.len(), 6, "{:?}", probed.results);
+        let callback = probed.requests[3]
+            .iter()
+            .find(|tool| tool.name == WEEKLY_TOOL)
+            .expect("loaded weekly callback");
+        assert!(
+            definition_volume(std::iter::once(callback)) < 160,
+            "the one callback is below threshold; real MCP inventory supplies the qualifying volume"
+        );
+        for (index, request) in probed.requests.iter().enumerate() {
+            let offered = |name: &str| request.iter().any(|tool| tool.name == name);
+            for name in [NATIVE_TOOL, CLOCK_TOOL, CATALOG_SEARCH, CATALOG_LOAD] {
+                assert!(offered(name), "request {index}: missing {name}");
+            }
+            for name in [MCP_LOOKUP_A, MCP_LOOKUP_B] {
+                assert!(!offered(name), "MCP definition stays waiting: {name}");
+            }
+            assert_eq!(
+                offered(WEEKLY_TOOL),
+                index >= 3,
+                "request {index}: tools={:?}; results={:?}",
+                request
+                    .iter()
+                    .map(|tool| tool.name.as_str())
+                    .collect::<Vec<_>>(),
+                probed.results
+            );
+            for name in ["delegate", "fork_off", "council"] {
+                assert!(offered(name), "request {index}: missing stock {name}");
+            }
+        }
+        assert!(
+            !probed.results[NATIVE_CALL_ID].0,
+            "native peers call succeeds"
+        );
+        let (is_error, text) = &probed.results[MCP_UNLOADED_CALL_ID];
+        assert!(
+            *is_error && text.contains("is not allowed by policy") && text.contains(MCP_LOOKUP_A),
+            "a waiting MCP tool is refused before it is loaded: {text}"
+        );
+        let found: Value =
+            serde_json::from_str(&probed.results[SEARCH_CALL_ID].1).expect("catalog search JSON");
+        assert_eq!(found["catalog_exact"], true, "{found}");
+        assert_eq!(found["total_matches"], 1, "{found}");
+        assert_eq!(found["results"][0]["name"], WEEKLY_TOOL, "{found}");
+        assert_eq!(found["results"][0]["visibility_status"], "deferred");
+        let loaded: Value =
+            serde_json::from_str(&probed.results[LOAD_CALL_ID].1).expect("catalog load JSON");
+        assert_eq!(loaded["accepted_names"], json!([WEEKLY_TOOL]));
+        assert_eq!(probed.host_calls.len(), 1, "{:?}", probed.host_calls);
+        assert_eq!(probed.host_calls[0]["tool"], WEEKLY_TOOL);
+        assert_eq!(
+            probed.results[FOUND_CALL_ID],
+            (false, "answered by the SDK host".to_string())
+        );
+        let initial = &probed.notices[0][0];
+        let [meerkat_core::types::SystemNoticeBlock::ToolConfig { payload }] =
+            initial.blocks.as_slice()
+        else {
+            panic!("one typed initial tool-config notice: {initial:?}");
+        };
+        let delta = payload
+            .deferred_catalog_delta
+            .as_ref()
+            .expect("catalog delta");
+        assert_eq!(
+            delta
+                .added_hidden_names
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            vec![MCP_LOOKUP_A, MCP_LOOKUP_B, WEEKLY_TOOL]
+        );
+        assert!(
+            delta.pending_sources.is_empty(),
+            "MCP fixture is fully connected"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_opted_mob_profile_finds_one_callback_with_mcp_tools_waiting() {
+        let fixture = DiscoveryFixture { mcp: true };
+        let probed = probe_a_member_with_discovery_fixture(
+            discovery_profile(true, fixture),
+            one_deferred_callback(),
+            &[],
+            fixture,
+        )
+        .await;
+        assert_mcp_and_one_callback(&probed);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_marked_callback_does_not_opt_a_mob_profile_into_discovery_with_mcp() {
+        let fixture = DiscoveryFixture { mcp: true };
+        let probed = probe_a_member_with_discovery_fixture(
+            discovery_profile(false, fixture),
+            one_deferred_callback(),
+            &[],
+            fixture,
+        )
+        .await;
+        assert_eq!(probed.requests.len(), 2, "{:?}", probed.results);
+        for request in &probed.requests {
+            for name in [
+                NATIVE_TOOL,
+                CLOCK_TOOL,
+                WEEKLY_TOOL,
+                MCP_LOOKUP_A,
+                MCP_LOOKUP_B,
+            ] {
+                assert!(
+                    request.iter().any(|tool| tool.name == name),
+                    "missing {name}"
+                );
+            }
+            for name in CONTROL_TOOLS {
+                assert!(
+                    !request.iter().any(|tool| tool.name == name),
+                    "unexpected {name}"
+                );
+            }
+        }
+        assert!(!probed.results[NATIVE_CALL_ID].0);
+        assert!(probed.host_calls.is_empty());
+        assert!(probed.notices.iter().all(Vec::is_empty));
     }
 
     /// The bytes of name, description and input schema of `tools`: the
@@ -34444,6 +35859,12 @@ mod steward_promotion_gate_tests {
         /// speak for the mob's composition and stands beside the launch
         /// that does.
         ListeningInACandidate,
+        /// The steward listens, and the start replays the ends that came
+        /// before it only once the steward has settled every promotion
+        /// that waited: the order in which the steward, told by the runtime
+        /// of a timeout the restore applied, settles its promotion before
+        /// the start's replay reaches it.
+        ListeningAndSettlingFirst,
     }
 
     /// A launch whose steward can ask a promotion and whose host can read
@@ -34568,7 +35989,9 @@ mod steward_promotion_gate_tests {
                     ))),
                 })
                 .with_composition_authority(match wired {
-                    Steward::Listening | Steward::NotListening => {
+                    Steward::Listening
+                    | Steward::NotListening
+                    | Steward::ListeningAndSettlingFirst => {
                         crate::mob_composition_manifest::CompositionAuthority::Authoritative
                     }
                     Steward::ListeningInACandidate => {
@@ -34669,6 +36092,26 @@ mod steward_promotion_gate_tests {
             let settled_at_start = match wired {
                 Steward::Listening | Steward::ListeningInACandidate => {
                     serve_steward_promotion_gates(&runtime, &steward).await
+                }
+                Steward::ListeningAndSettlingFirst => {
+                    serve_steward_promotion_gates_then(&runtime, &steward, async {
+                        // The steward settles what the runtime tells it in a
+                        // task of its own. The replay is held until no
+                        // promotion waits any more.
+                        crate::test_wait::poll_until(
+                            "the steward settles every promotion that waited, on hearing of \
+                             the end of its gate from the runtime",
+                            crate::test_wait::STRUCTURAL_BACKSTOP,
+                            async || {
+                                steward
+                                    .waiting_promotions()
+                                    .await
+                                    .is_ok_and(|waiting| waiting.is_empty())
+                            },
+                        )
+                        .await;
+                    })
+                    .await
                 }
                 Steward::NotListening => 0,
             };
@@ -35386,6 +36829,49 @@ mod steward_promotion_gate_tests {
             pending_id,
             "a new gate"
         );
+        let _ = launch.shut_down().await;
+    }
+
+    /// A start counts a promotion the same whichever of two paths settles
+    /// it first. A gate whose deadline passed while the gateway was down
+    /// ends when the gating state is restored. The runtime tells the
+    /// steward of that end once it listens, by a task of its own, and the
+    /// start replays the same end. Here the replay is held until the
+    /// steward has settled the promotion on hearing of it. The start counts
+    /// it all the same: it read the promotions that wait before the steward
+    /// listened. The promotion is settled once, as a timeout settles one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_start_counts_the_promotion_its_steward_settled_before_the_replay() {
+        let launch = Launch::first().await;
+        let (note, gate) = launch.raise(TITLE, BODY).await;
+        let pending_id = id_of(&gate);
+        let state = launch.shut_down().await;
+        // The gateway stays down past the gate's deadline.
+        let mut stored = state.gating_state().await;
+        let request = stored
+            .pending
+            .iter_mut()
+            .find(|entry| entry.pending_id == pending_id)
+            .expect("the stored gating state holds the gate");
+        request.deadline_at_ms = request.created_at_ms;
+        state.store_gating_state(Some(&stored)).await;
+
+        let launch = Launch::start(state, json!({}), Steward::ListeningAndSettlingFirst).await;
+        assert_eq!(
+            launch.settled_at_start, 1,
+            "the start counts the promotion its steward settled before the replay"
+        );
+        assert_eq!(launch.promotion(&pending_id), "expired");
+        launch.audit_row("timeout_fallback", &pending_id).await;
+        assert!(launch.pending().await.is_empty());
+        assert!(
+            launch.shared_titles().await.is_empty(),
+            "a timeout approves nothing"
+        );
+        assert!(matches!(
+            launch.record(&note).await.status,
+            RecordStatus::Quarantined { .. }
+        ));
         let _ = launch.shut_down().await;
     }
 
@@ -37108,10 +38594,12 @@ mod steward_promotion_gate_tests {
     /// A candidate launch has no gating state of its own to write: the
     /// stored state is the state of the launch that speaks for the mob. A
     /// candidate starts over an open gate, and a host's own observer is
-    /// registered with it. Asked to store its gating state, the candidate
-    /// answers that it keeps none: the runtime has no writer to hand to an
-    /// observer, so no write is made before an observer is told and none is
-    /// tried again.
+    /// registered with it. The candidate says so in one line of its census,
+    /// a warning as every line of the census is, read here through the
+    /// capture that takes no line below WARN. Asked to store its gating
+    /// state, the candidate answers that it keeps none: the runtime has no
+    /// writer to hand to an observer, so no write is made before an
+    /// observer is told and none is tried again.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_candidate_launch_has_no_gating_state_to_write_for_an_observer() {
         use crate::gating_persistence::GatingStateStored;
@@ -37129,10 +38617,28 @@ mod steward_promotion_gate_tests {
 
         let candidate = Launch::start(state, json!({}), Steward::ListeningInACandidate).await;
         assert!(!candidate.runtime.speaks_for_composition());
-        candidate
-            .runtime
-            .register_gating_resolution_observer(Arc::new(Unheard))
-            .await;
+        let ((), log) = crate::test_diagnostics::capture_warnings(
+            candidate
+                .runtime
+                .register_gating_resolution_observer(Arc::new(Unheard)),
+        )
+        .await;
+        let census: Vec<&str> = log
+            .lines()
+            .filter(|line| {
+                line.contains("candidate launch census")
+                    && line.contains("an observer of the ends of gating requests is registered")
+            })
+            .collect();
+        assert_eq!(
+            census.len(),
+            1,
+            "one line of the candidate's census says that the observer is registered: {log}"
+        );
+        assert!(
+            census.iter().all(|line| line.contains("WARN")),
+            "the line is a warning: {log}"
+        );
         assert_eq!(
             candidate.runtime.store_gating_state().await,
             GatingStateStored::NotKept,

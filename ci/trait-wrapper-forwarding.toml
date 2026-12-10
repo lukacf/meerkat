@@ -98,6 +98,15 @@ name = "SurfaceScheduleMobHost"
 file = "crates/meerkat/src/surface/schedule_host.rs"
 min_methods = 9
 
+# A session's durable event log. The file store answers for itself. A store
+# that hands its calls to it and keeps `unreadable_row` at the default would
+# answer that it declines no row while the store behind it declines one, and
+# the projection of a session's events would end where it should go on.
+[[trait]]
+name = "EventStore"
+file = "crates/meerkat-session/src/event_store.rs"
+min_methods = 15
+
 [[impl]]
 trait = "CommsRuntime"
 target = "CommsRuntime"
@@ -447,6 +456,7 @@ keeps_default = [
   { method = "identity_holding", also_default_in = "NoopScheduleMobHost", reason = "the one implementor it holds is the refusing host for ordinary mob targets, which keeps this method at the default as well: a forward would state no fact, as the default does" },
   { method = "deliver_owned_occurrence_with_wake", also_default_in = "NoopScheduleMobHost", reason = "the default delivers through this impl's own deliver_mob_target and deliver_identity_target: a mob target goes to the refusing host it holds, which keeps this method at the default as well, and an identity target is answered by this impl itself, so that the session host delivers it with its wake; a forward would carry nothing more" },
   { method = "member_named", reason = "the refusing host it holds answers that no member holds the name, which is false of a member host, whose residents are members of mobs whose membership their controlling host records, and which would end the wake of a holder named by its name as one no member takes: the default, which states no fact, is this host's true answer" },
+  { method = "member_keyed", also_default_in = "NoopScheduleMobHost", reason = "the one implementor it holds is the refusing host for ordinary mob targets, which keeps this method at the default as well: a forward would state no fact, as the default does" },
 ]
 
 [[impl]]
@@ -454,6 +464,9 @@ trait = "SurfaceScheduleMobHost"
 target = "RpcScheduleMobHost"
 file = "crates/meerkat-rpc/src/session_runtime/schedule_host.rs"
 role = "wrapper"
+keeps_default = [
+  { method = "member_keyed", also_default_in = "MobMcpScheduleHost", reason = "the mob surface's host this wrapper asks keeps this method at the default as well: a forward would state no fact, as the default does, and a holder named by a member owner key is delivered by the key either way" },
+]
 
 [[impl]]
 trait = "SurfaceScheduleMobHost"
@@ -462,6 +475,7 @@ file = "crates/meerkat-cli/src/main.rs"
 role = "wrapper"
 keeps_default = [
   { method = "resolve_identity_target", also_default_in = "MobMcpScheduleHost", reason = "the mob surface's host this wrapper asks keeps this method at the default as well, and the wrapper reaches it only by loading the CLI's mob state: a forward would load a mob for the answer the default already gives" },
+  { method = "member_keyed", also_default_in = "MobMcpScheduleHost", reason = "the mob surface's host this wrapper asks keeps this method at the default as well, and the wrapper reaches it only by loading the CLI's mob state: a forward would load a mob for the answer the default already gives" },
 ]
 
 [[impl]]
@@ -490,6 +504,13 @@ trait = "WorkGraphStore"
 target = "SqliteWorkGraphStore"
 file = "crates/meerkat-workgraph/src/store/sqlite_hand_over.rs"
 role = "wrapper"
+
+[[impl]]
+trait = "EventStore"
+target = "FileEventStore"
+file = "crates/meerkat-session/src/event_store.rs"
+role = "base"
+reason = "the file store itself, over its own log files: it holds no other implementor of the trait"
 
 [[trait]]
 name = "CoreExecutor"

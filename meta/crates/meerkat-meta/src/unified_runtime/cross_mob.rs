@@ -2857,11 +2857,20 @@ impl UnifiedRuntime {
             return;
         };
         let path = state_root.join(crate::runtime::remote_host::HOST_PAIRING_FILE_NAME);
-        match crate::runtime::remote_host::RemoteHostLifecycle::load(
-            path,
-            crate::runtime::remote_host::HostReconnectPolicy::default(),
-        ) {
+        // A launch that does not speak for its composition (a candidate)
+        // sends nothing and writes nothing: it reads the pairings, probes
+        // no paired host and never saves the pairing file, which is the
+        // authoritative launch's.
+        let speaks = self.speaks_for_composition();
+        let policy = crate::runtime::remote_host::HostReconnectPolicy::default();
+        let loaded = if speaks {
+            crate::runtime::remote_host::RemoteHostLifecycle::load(path, policy)
+        } else {
+            crate::runtime::remote_host::RemoteHostLifecycle::load_read_only(path, policy)
+        };
+        match loaded {
             Ok(lifecycle) => {
+                let paired_hosts = lifecycle.paired_at_load();
                 let lifecycle = std::sync::Arc::new(lifecycle);
                 *self
                     .remote_host_lifecycle
@@ -2872,7 +2881,16 @@ impl UnifiedRuntime {
                     .remote_host_lifecycle_error
                     .write()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-                self.start_remote_host_reconnect_task(lifecycle);
+                if speaks {
+                    self.start_remote_host_reconnect_task(lifecycle);
+                } else if paired_hosts > 0 {
+                    tracing::warn!(
+                        paired_hosts,
+                        "candidate launch census: the runtime-host pairings are read and not \
+                         written, and no paired host is probed; the authoritative launch probes \
+                         them at its next start"
+                    );
+                }
             }
             Err(error) => {
                 *self
@@ -3004,6 +3022,148 @@ impl UnifiedRuntime {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    /// What the load of the paired runtime hosts' file left missing when the
+    /// gateway's keys were installed, or found that this build does not
+    /// know.
+    ///
+    /// When the load was refused: the file, with the load's own error, and
+    /// after it each record of the file that does not decode. When the file
+    /// loaded: the file, when it holds members of its own that this build
+    /// does not know, and after it each record that holds such members, by
+    /// host key, with the members' names. The store keeps those members and
+    /// writes them back unchanged, and this build does not honour them.
+    ///
+    /// Empty when the file loaded with nothing this build does not know, or
+    /// was absent, and for a gateway that keeps no state root. It only
+    /// reads: the load's refusal stands as it is.
+    pub(crate) fn runtime_host_pairings_missing_trust(&self) -> Vec<MissingTrust> {
+        let Some(path) = self.gateway_peer_keys().and_then(|keys| {
+            keys.state_root()
+                .map(|root| root.join(crate::runtime::remote_host::HOST_PAIRING_FILE_NAME))
+        }) else {
+            return Vec::new();
+        };
+        let refused = self
+            .remote_host_lifecycle_error
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let Some(error) = refused else {
+            let Some(lifecycle) = self
+                .remote_host_lifecycle
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+            else {
+                return Vec::new();
+            };
+            let not_known = lifecycle.members_not_known_at_load();
+            let mut kept = Vec::new();
+            if !not_known.file.is_empty() {
+                kept.push(MissingTrust::RuntimeHostPairingsMembersUnknown {
+                    path: path.display().to_string(),
+                    members: not_known.file.clone(),
+                });
+            }
+            kept.extend(not_known.records.iter().map(|(host_key, members)| {
+                MissingTrust::RuntimeHostPairingMembersUnknown {
+                    host_key: host_key.clone(),
+                    members: members.clone(),
+                }
+            }));
+            return kept;
+        };
+        let mut missing = vec![MissingTrust::RuntimeHostPairingsUnreadable {
+            path: path.display().to_string(),
+            detail: error.to_string(),
+        }];
+        missing.extend(
+            crate::runtime::remote_host::undecodable_pairing_records(&path)
+                .into_iter()
+                .map(|record| MissingTrust::RuntimeHostPairingUnreadable {
+                    host_key: record.host_key,
+                    detail: record.reason,
+                }),
+        );
+        missing
+    }
+
+    /// Keep what this start found of the trust it is missing, for
+    /// `meta/status` to answer with what the init result carried. The
+    /// first report stays: a start reports once.
+    fn record_start_missing_trust(&self, report: StartMissingTrust) {
+        let _ = self.start_missing_trust.set(report);
+    }
+
+    /// What this start found of the trust it is missing, when a gateway
+    /// recorded it: `None` for a runtime no gateway start reported for.
+    pub(crate) fn start_missing_trust(&self) -> Option<&StartMissingTrust> {
+        self.start_missing_trust.get()
+    }
+
+    /// Report the trust this gateway's start is missing: the call a gateway
+    /// binary makes once, when it is ready to answer its launcher, after
+    /// [`Self::set_gateway_peer_keys`].
+    ///
+    /// `minted_key_over_used_state` is the path of the gateway's signing key
+    /// when this start minted the key although its state directory was
+    /// already in use, and `None` otherwise. The caller reads both facts
+    /// itself, before it loads the key and before any store opens: the
+    /// runtime cannot tell a key this start minted from one it found.
+    ///
+    /// The call adds what the load of the paired runtime hosts' file left
+    /// missing when the keys were installed, and the recorded cross-gateway
+    /// links this build cannot read. It keeps the report for `meta/status`,
+    /// writes the ready-time warnings (one with each kind and its count,
+    /// and one more when the store refused a read of the links), and
+    /// answers the members a gateway adds to its init answer:
+    /// `missing_trust` when there is an entry, `missing_trust_error` when
+    /// the read of the links is not whole, and no member for a start that
+    /// is missing nothing.
+    ///
+    /// It is a report: nothing is refused, repaired, paired or sent again
+    /// because of it. A start reports once: a second call answers the first
+    /// call's report and writes its warnings again.
+    pub async fn report_start_missing_trust(
+        &self,
+        minted_key_over_used_state: Option<&std::path::Path>,
+    ) -> serde_json::Map<String, serde_json::Value> {
+        let report = self
+            .observe_start_missing_trust(minted_key_over_used_state)
+            .await;
+        report.log_at_ready();
+        report.members()
+    }
+
+    /// The observations of [`Self::report_start_missing_trust`], kept for
+    /// `meta/status` and answered as the report, with no warning written:
+    /// the stdio gateway writes the warnings itself, once its init goes on
+    /// to report ready.
+    pub(crate) async fn observe_start_missing_trust(
+        &self,
+        minted_key_over_used_state: Option<&std::path::Path>,
+    ) -> StartMissingTrust {
+        if let Some(recorded) = self.start_missing_trust() {
+            return recorded.clone();
+        }
+        let mut report = StartMissingTrust::default();
+        if let Some(path) = minted_key_over_used_state {
+            report
+                .entries
+                .push(MissingTrust::GatewayKeyMintedOverExistingState {
+                    path: path.display().to_string(),
+                });
+        }
+        report
+            .entries
+            .extend(self.runtime_host_pairings_missing_trust());
+        let links = unreadable_cross_gateway_links(self.persistent_metadata()).await;
+        report.entries.extend(links.links);
+        report.links_not_read = links.not_read;
+        self.record_start_missing_trust(report.clone());
+        report
     }
 
     /// Wire a local member to a member in an external mob.
@@ -3803,6 +3963,337 @@ pub(super) async fn supply_recorded_wake_contacts(
         }
     }
     true
+}
+
+// ---------------------------------------------------------------------------
+// Trust a start found missing
+// ---------------------------------------------------------------------------
+
+/// What the key of a cross-gateway link's document says: the mob, the local
+/// member and the remote member's comms name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CrossGatewayLinkName {
+    pub(crate) mob_id: String,
+    pub(crate) member: String,
+    pub(crate) peer_name: String,
+}
+
+/// The names a link document's key holds, when the key has the form
+/// [`cross_gateway_link_key`] writes. `None` for any other key: nothing is
+/// guessed from one.
+pub(crate) fn cross_gateway_link_name_of(key: &str) -> Option<CrossGatewayLinkName> {
+    let rest = key.strip_prefix(CROSS_GATEWAY_LINK_PREFIX)?;
+    let (mob_id, rest) = length_prefixed(rest)?;
+    let rest = rest.strip_prefix('/')?;
+    let (member, rest) = length_prefixed(rest)?;
+    let peer_name = rest.strip_prefix('/')?;
+    Some(CrossGatewayLinkName {
+        mob_id: mob_id.to_string(),
+        member: member.to_string(),
+        peer_name: peer_name.to_string(),
+    })
+}
+
+/// Split `text` of the form `<length>:<that many bytes><rest>` into those
+/// bytes and the rest.
+fn length_prefixed(text: &str) -> Option<(&str, &str)> {
+    let (length, rest) = text.split_once(':')?;
+    let length: usize = length.parse().ok()?;
+    Some((rest.get(..length)?, rest.get(length..)?))
+}
+
+/// One piece of trust a gateway's start found missing, or holds and cannot
+/// honour: the two kinds of members a later build wrote into the pairing
+/// file are of the second sort.
+///
+/// A report only: no start is refused for one, and nothing is repaired,
+/// paired or sent again because of one. Each entry says what the start
+/// itself observed and nothing it would have to guess.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum MissingTrust {
+    /// The start found no signing key in a state directory that was already
+    /// in use, and minted a new one at `path`. A peer that pinned the key
+    /// the gateway had refuses this gateway until it is paired again.
+    GatewayKeyMintedOverExistingState { path: String },
+    /// The file of paired runtime hosts at `path` did not load, with the
+    /// load's own error as `detail`: no pairing is in force.
+    RuntimeHostPairingsUnreadable { path: String, detail: String },
+    /// One record of that file does not decode in this build: its host key
+    /// as the file writes it, and the decode's own reason.
+    RuntimeHostPairingUnreadable { host_key: String, detail: String },
+    /// The file of paired runtime hosts at `path` loaded, and holds members
+    /// of its own, beside its table of hosts, that this build does not
+    /// know: their names. A later build wrote them. This build keeps them
+    /// and writes them back unchanged, and does not honour them.
+    RuntimeHostPairingsMembersUnknown { path: String, members: Vec<String> },
+    /// One record of that file reads, so its pairing is in force, and holds
+    /// members this build does not know: its host key and the members'
+    /// names. Kept and written back unchanged, and not honoured, as above.
+    RuntimeHostPairingMembersUnknown {
+        host_key: String,
+        members: Vec<String>,
+    },
+    /// A recorded cross-gateway link this build cannot read, by the key of
+    /// its document: its wake contact is not given to its mob. `link` holds
+    /// what the key says, when it has the form this build writes.
+    CrossGatewayLinkUnreadable {
+        key: String,
+        link: Option<CrossGatewayLinkName>,
+    },
+}
+
+impl MissingTrust {
+    /// The entry's kind, as the report spells it.
+    pub(crate) fn kind(&self) -> &'static str {
+        match self {
+            Self::GatewayKeyMintedOverExistingState { .. } => {
+                "gateway_key_minted_over_existing_state"
+            }
+            Self::RuntimeHostPairingsUnreadable { .. } => "runtime_host_pairings_unreadable",
+            Self::RuntimeHostPairingUnreadable { .. } => "runtime_host_pairing_unreadable",
+            Self::RuntimeHostPairingsMembersUnknown { .. } => {
+                "runtime_host_pairings_members_unknown"
+            }
+            Self::RuntimeHostPairingMembersUnknown { .. } => "runtime_host_pairing_members_unknown",
+            Self::CrossGatewayLinkUnreadable { .. } => "cross_gateway_link_unreadable",
+        }
+    }
+
+    /// The entry as the init result and `meta/status` carry it.
+    pub(crate) fn to_json(&self) -> serde_json::Value {
+        let kind = self.kind();
+        match self {
+            Self::GatewayKeyMintedOverExistingState { path } => {
+                serde_json::json!({ "kind": kind, "path": path })
+            }
+            Self::RuntimeHostPairingsUnreadable { path, detail } => {
+                serde_json::json!({ "kind": kind, "path": path, "detail": detail })
+            }
+            Self::RuntimeHostPairingUnreadable { host_key, detail } => {
+                serde_json::json!({ "kind": kind, "host_key": host_key, "detail": detail })
+            }
+            Self::RuntimeHostPairingsMembersUnknown { path, members } => {
+                serde_json::json!({ "kind": kind, "path": path, "members": members })
+            }
+            Self::RuntimeHostPairingMembersUnknown { host_key, members } => {
+                serde_json::json!({ "kind": kind, "host_key": host_key, "members": members })
+            }
+            Self::CrossGatewayLinkUnreadable { key, link } => {
+                let mut entry = serde_json::json!({ "kind": kind, "key": key });
+                if let Some(link) = link {
+                    entry["mob_id"] = serde_json::Value::String(link.mob_id.clone());
+                    entry["member"] = serde_json::Value::String(link.member.clone());
+                    entry["peer_name"] = serde_json::Value::String(link.peer_name.clone());
+                }
+                entry
+            }
+        }
+    }
+}
+
+/// Why a read of the recorded cross-gateway links is not whole. Whether a
+/// link it did not read is unreadable is then not known, which is not the
+/// same as none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LinksNotRead {
+    /// The store refused the list of the link documents, with `error`: no
+    /// document was read.
+    List { error: String },
+    /// The store refused `documents` documents of the list; `first_error`
+    /// is its error for the first of them in key order. Every other
+    /// document was read and judged.
+    Documents {
+        documents: usize,
+        first_error: String,
+    },
+}
+
+impl std::fmt::Display for LinksNotRead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            // The store's own text and nothing more: what a refused list
+            // has read as since the report was added.
+            Self::List { error } => f.write_str(error),
+            Self::Documents {
+                documents,
+                first_error,
+            } => write!(
+                f,
+                "recorded cross-gateway link documents that could not be read: {documents}; \
+                 the first read's error: {first_error}"
+            ),
+        }
+    }
+}
+
+/// What a gateway's start found of the trust it is missing: the entries it
+/// could establish, and why its read of the recorded cross-gateway links
+/// is not whole when the list of them, or a document of it, could not be
+/// read (whether one of them is unreadable is then not known, which is not
+/// the same as none).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct StartMissingTrust {
+    pub(crate) entries: Vec<MissingTrust>,
+    pub(crate) links_not_read: Option<LinksNotRead>,
+}
+
+impl StartMissingTrust {
+    /// The report's members, as a gateway adds them to its init answer and
+    /// as `meta/status` answers them: `missing_trust` only when there is an
+    /// entry, `missing_trust_error` only when the read of the links is not
+    /// whole. A start that has nothing to report has no member.
+    pub(crate) fn members(&self) -> serde_json::Map<String, serde_json::Value> {
+        let mut members = serde_json::Map::new();
+        if !self.entries.is_empty() {
+            members.insert(
+                "missing_trust".to_string(),
+                serde_json::Value::Array(self.entries.iter().map(MissingTrust::to_json).collect()),
+            );
+        }
+        if let Some(not_read) = &self.links_not_read {
+            members.insert(
+                "missing_trust_error".to_string(),
+                serde_json::Value::String(not_read.to_string()),
+            );
+        }
+        members
+    }
+
+    /// Add the report's members ([`Self::members`]) to `result`, the init
+    /// result or the `meta/status` answer.
+    pub(crate) fn write_into(&self, result: &mut serde_json::Value) {
+        for (name, value) in self.members() {
+            result[name.as_str()] = value;
+        }
+    }
+
+    /// Write the report's ready-time warnings: one for the entries, with
+    /// each kind and its count and nothing of an entry's path, key or name,
+    /// and one when the store refused a read of the recorded links. A start
+    /// that has nothing to report writes none.
+    pub(crate) fn log_at_ready(&self) {
+        if !self.entries.is_empty() {
+            tracing::warn!(
+                missing_trust_count = self.entries.len(),
+                kinds = %self.kinds_for_log(),
+                "the start found trust it is missing: nothing is refused, repaired or sent again \
+                 for it (`missing_trust` in the init result names each)"
+            );
+        }
+        match &self.links_not_read {
+            None => {}
+            Some(LinksNotRead::List { error }) => tracing::warn!(
+                %error,
+                "the recorded cross-gateway links could not be listed at ready: whether one of them \
+                 is unreadable is not known (`missing_trust_error` in the init result)"
+            ),
+            Some(LinksNotRead::Documents {
+                documents,
+                first_error,
+            }) => tracing::warn!(
+                documents,
+                error = %first_error,
+                "recorded cross-gateway link documents could not be read at ready: whether one of \
+                 them is unreadable is not known (`missing_trust_error` in the init result)"
+            ),
+        }
+    }
+
+    /// The entries' kinds with their counts, for a log line that carries
+    /// no path, key or name: `kind=count`, in the order the kinds first
+    /// appear.
+    pub(crate) fn kinds_for_log(&self) -> String {
+        let mut counts: Vec<(&'static str, usize)> = Vec::new();
+        for entry in &self.entries {
+            match counts.iter_mut().find(|(kind, _)| *kind == entry.kind()) {
+                Some((_, count)) => *count += 1,
+                None => counts.push((entry.kind(), 1)),
+            }
+        }
+        counts
+            .iter()
+            .map(|(kind, count)| format!("{kind}={count}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+/// What a read of the recorded cross-gateway links established
+/// ([`unreadable_cross_gateway_links`]).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct UnreadableCrossGatewayLinks {
+    /// The links this build cannot read, sorted by key.
+    pub(crate) links: Vec<MissingTrust>,
+    /// Why the read is not whole, when it is not.
+    pub(crate) not_read: Option<LinksNotRead>,
+}
+
+/// The recorded cross-gateway links of `store` that this build cannot read:
+/// a document that does not decode as a [`CrossGatewayLink`], one of another
+/// format version, or one that names another mob than its key, which is how
+/// [`supply_recorded_wake_contacts`] judges a document before it hands the
+/// mob its contact, for every key of the form this build writes. (A key
+/// under a mob's prefix that lacks the member part, which no write of this
+/// build makes, is read as naming no mob here, while the supply still
+/// compares its document's mob with the prefix's.) Sorted by key.
+///
+/// It only reads. A read the store refuses is said, never passed over: a
+/// refused list leaves every link not known, and a refused document leaves
+/// that link not known beside whatever the other documents established (the
+/// supply warns and goes on; a report that went on in silence would write
+/// not known as none). A document that is gone by the time it is read
+/// records no link, and a store that keeps no realm documents holds none.
+pub(crate) async fn unreadable_cross_gateway_links(
+    store: &Arc<dyn crate::runtime::PersistentMetadataStore>,
+) -> UnreadableCrossGatewayLinks {
+    let mut read = UnreadableCrossGatewayLinks::default();
+    if store.realm_document_retention().is_none() {
+        return read;
+    }
+    let mut keys = match store.realm_document_keys(CROSS_GATEWAY_LINK_PREFIX).await {
+        Ok(keys) => keys,
+        Err(error) => {
+            read.not_read = Some(LinksNotRead::List {
+                error: error.to_string(),
+            });
+            return read;
+        }
+    };
+    keys.sort();
+    for key in keys {
+        let document = match store.realm_document(&key).await {
+            Ok(Some(document)) => document,
+            Ok(None) => continue,
+            Err(error) => {
+                read.not_read = Some(match read.not_read.take() {
+                    Some(LinksNotRead::Documents {
+                        documents,
+                        first_error,
+                    }) => LinksNotRead::Documents {
+                        documents: documents + 1,
+                        first_error,
+                    },
+                    _ => LinksNotRead::Documents {
+                        documents: 1,
+                        first_error: error.to_string(),
+                    },
+                });
+                continue;
+            }
+        };
+        let link = cross_gateway_link_name_of(&key);
+        let readable = serde_json::from_str::<CrossGatewayLink>(&document).is_ok_and(|stored| {
+            stored.v == CROSS_GATEWAY_LINK_VERSION
+                && link
+                    .as_ref()
+                    .is_none_or(|name| name.mob_id == stored.mob_id)
+        });
+        if !readable {
+            read.links
+                .push(MissingTrust::CrossGatewayLinkUnreadable { key, link });
+        }
+    }
+    read
 }
 
 /// Build a [`TrustedPeerDescriptor`] for an external (non-inproc) peer.
@@ -4610,7 +5101,7 @@ impl crate::runtime::cross_mob_control::ControlHostedMobRouter for HostedControl
 
 #[cfg(test)]
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
 
@@ -4643,6 +5134,425 @@ mod tests {
             )
             .expect("placed descriptor"),
         )
+    }
+
+    /// A link record as a wire with a wake contact writes it.
+    fn a_link(mob_id: &str, member: &str, peer_name: &str) -> CrossGatewayLink {
+        let pubkey = [7u8; 32];
+        let contact = TrustedPeerDescriptor::unsigned_with_pubkey(
+            "remote-mob/worker/wake",
+            meerkat_core::comms::PeerId::from_ed25519_pubkey(&pubkey).to_string(),
+            pubkey,
+            "tcp://remote-host.test:4200",
+        )
+        .expect("a wake contact");
+        CrossGatewayLink {
+            v: CROSS_GATEWAY_LINK_VERSION,
+            mob_id: mob_id.to_string(),
+            member: member.to_string(),
+            peer_name: peer_name.to_string(),
+            peer_id: contact.peer_id,
+            peer_address: contact.address.clone(),
+            contact,
+        }
+    }
+
+    /// The key of a link's document is read back into the names it was made
+    /// of, whatever those names hold, and no other key is read as one.
+    #[test]
+    fn a_link_documents_key_is_read_back_into_its_names_and_no_other_key_is() {
+        for (mob_id, member, peer_name) in [
+            ("ops", "lead", "remote-mob/worker/b2"),
+            (
+                "a/mob:with/marks",
+                "a:member/7",
+                "peer/with/slashes:and:colons",
+            ),
+            ("möb", "mëmber", "pëer"),
+        ] {
+            assert_eq!(
+                cross_gateway_link_name_of(&cross_gateway_link_key(mob_id, member, peer_name)),
+                Some(CrossGatewayLinkName {
+                    mob_id: mob_id.to_string(),
+                    member: member.to_string(),
+                    peer_name: peer_name.to_string(),
+                })
+            );
+        }
+        for key in [
+            "another_prefix/3:ops/4:lead/peer",
+            "cross_gateway_link/ops/lead/peer",
+            "cross_gateway_link/9:ops/4:lead/peer",
+            "cross_gateway_link/3:ops/4:lead",
+            "cross_gateway_link/3:ops-4:lead/peer",
+        ] {
+            assert_eq!(cross_gateway_link_name_of(key), None, "{key}");
+        }
+    }
+
+    /// Each kind of missing trust is written with its kind and exactly the
+    /// facts the start observed; a link whose key is not of this build's
+    /// form carries the key alone.
+    #[test]
+    fn a_missing_trust_entry_carries_its_kind_and_what_the_start_observed() {
+        assert_eq!(
+            MissingTrust::GatewayKeyMintedOverExistingState {
+                path: "/state/peer_key.ed25519".to_string(),
+            }
+            .to_json(),
+            serde_json::json!({
+                "kind": "gateway_key_minted_over_existing_state",
+                "path": "/state/peer_key.ed25519",
+            })
+        );
+        assert_eq!(
+            MissingTrust::RuntimeHostPairingsUnreadable {
+                path: "/state/runtime-host-pairings.json".to_string(),
+                detail: "why".to_string(),
+            }
+            .to_json(),
+            serde_json::json!({
+                "kind": "runtime_host_pairings_unreadable",
+                "path": "/state/runtime-host-pairings.json",
+                "detail": "why",
+            })
+        );
+        assert_eq!(
+            MissingTrust::RuntimeHostPairingUnreadable {
+                host_key: "a-key".to_string(),
+                detail: "why".to_string(),
+            }
+            .to_json(),
+            serde_json::json!({
+                "kind": "runtime_host_pairing_unreadable",
+                "host_key": "a-key",
+                "detail": "why",
+            })
+        );
+        assert_eq!(
+            MissingTrust::RuntimeHostPairingsMembersUnknown {
+                path: "/state/runtime-host-pairings.json".to_string(),
+                members: vec!["a_member".to_string()],
+            }
+            .to_json(),
+            serde_json::json!({
+                "kind": "runtime_host_pairings_members_unknown",
+                "path": "/state/runtime-host-pairings.json",
+                "members": ["a_member"],
+            })
+        );
+        assert_eq!(
+            MissingTrust::RuntimeHostPairingMembersUnknown {
+                host_key: "a-key".to_string(),
+                members: vec!["a_member".to_string(), "another".to_string()],
+            }
+            .to_json(),
+            serde_json::json!({
+                "kind": "runtime_host_pairing_members_unknown",
+                "host_key": "a-key",
+                "members": ["a_member", "another"],
+            })
+        );
+        let key = cross_gateway_link_key("ops", "lead", "peer");
+        assert_eq!(
+            MissingTrust::CrossGatewayLinkUnreadable {
+                link: cross_gateway_link_name_of(&key),
+                key: key.clone(),
+            }
+            .to_json(),
+            serde_json::json!({
+                "kind": "cross_gateway_link_unreadable",
+                "key": key,
+                "mob_id": "ops",
+                "member": "lead",
+                "peer_name": "peer",
+            })
+        );
+        assert_eq!(
+            MissingTrust::CrossGatewayLinkUnreadable {
+                key: "cross_gateway_link/odd".to_string(),
+                link: None,
+            }
+            .to_json(),
+            serde_json::json!({
+                "kind": "cross_gateway_link_unreadable",
+                "key": "cross_gateway_link/odd",
+            })
+        );
+    }
+
+    /// A start with nothing to report writes no member; one with entries
+    /// writes them in order; links that could not be read are said to be
+    /// unknown beside whatever was established, with the store's own text
+    /// for a refused list and the count of the refused documents with the
+    /// first one's error. The log line carries kinds and counts and nothing
+    /// of an entry's facts.
+    #[test]
+    fn a_starts_report_writes_its_members_only_when_it_has_something_to_say() {
+        let mut result = serde_json::json!({ "kept": true });
+        let nothing = StartMissingTrust::default();
+        nothing.write_into(&mut result);
+        assert_eq!(result, serde_json::json!({ "kept": true }));
+        assert_eq!(nothing.kinds_for_log(), "");
+
+        let list_refused = LinksNotRead::List {
+            error: "the list was refused".to_string(),
+        };
+        let report = StartMissingTrust {
+            entries: vec![
+                MissingTrust::RuntimeHostPairingsUnreadable {
+                    path: "/state/runtime-host-pairings.json".to_string(),
+                    detail: "why".to_string(),
+                },
+                MissingTrust::RuntimeHostPairingUnreadable {
+                    host_key: "key-one".to_string(),
+                    detail: "why".to_string(),
+                },
+                MissingTrust::RuntimeHostPairingUnreadable {
+                    host_key: "key-two".to_string(),
+                    detail: "why".to_string(),
+                },
+            ],
+            links_not_read: Some(list_refused.clone()),
+        };
+        report.write_into(&mut result);
+        assert_eq!(result["kept"], true);
+        assert_eq!(
+            result["missing_trust"].as_array().map(|entries| entries
+                .iter()
+                .map(|entry| entry["kind"].clone())
+                .collect::<Vec<_>>()),
+            Some(vec![
+                serde_json::json!("runtime_host_pairings_unreadable"),
+                serde_json::json!("runtime_host_pairing_unreadable"),
+                serde_json::json!("runtime_host_pairing_unreadable"),
+            ])
+        );
+        assert_eq!(result["missing_trust_error"], "the list was refused");
+        let line = report.kinds_for_log();
+        assert_eq!(
+            line,
+            "runtime_host_pairings_unreadable=1, runtime_host_pairing_unreadable=2"
+        );
+        assert!(!line.contains("key-one") && !line.contains("/state"));
+
+        let unknown_only = StartMissingTrust {
+            entries: Vec::new(),
+            links_not_read: Some(list_refused),
+        };
+        let mut result = serde_json::json!({});
+        unknown_only.write_into(&mut result);
+        assert_eq!(
+            result,
+            serde_json::json!({ "missing_trust_error": "the list was refused" }),
+            "links that could not be listed are never written as none"
+        );
+
+        let documents_refused = StartMissingTrust {
+            entries: Vec::new(),
+            links_not_read: Some(LinksNotRead::Documents {
+                documents: 2,
+                first_error: "the read was refused".to_string(),
+            }),
+        };
+        let mut result = serde_json::json!({});
+        documents_refused.write_into(&mut result);
+        assert_eq!(
+            result,
+            serde_json::json!({
+                "missing_trust_error": "recorded cross-gateway link documents that could not be \
+                                        read: 2; the first read's error: the read was refused"
+            }),
+            "link documents that could not be read are never written as none"
+        );
+    }
+
+    /// The scan of the recorded cross-gateway links names the documents this
+    /// build cannot read (one that does not decode, one of another format
+    /// version, one that names another mob than its key) and no document it
+    /// reads, changes none of them, and finds none in a store that holds no
+    /// link.
+    #[tokio::test]
+    async fn the_scan_names_the_link_documents_this_build_cannot_read_and_changes_none() {
+        let store: Arc<dyn crate::runtime::PersistentMetadataStore> =
+            Arc::new(crate::runtime::InMemoryMetadataStore::new());
+        assert_eq!(
+            unreadable_cross_gateway_links(&store).await,
+            UnreadableCrossGatewayLinks::default(),
+            "a store that holds no link holds none unreadable, and its read is whole"
+        );
+
+        keep_cross_gateway_link(&store, &a_link("ops", "lead", "readable"))
+            .await
+            .expect("keep the readable link");
+        let undecodable = cross_gateway_link_key("ops", "lead", "undecodable");
+        store
+            .set_realm_document(&undecodable, Some(r#"{"v":1,"a_later_form":true}"#))
+            .await
+            .expect("write");
+        let mut later_version = a_link("ops", "lead", "later-version");
+        later_version.v = CROSS_GATEWAY_LINK_VERSION + 1;
+        let later_version_key = cross_gateway_link_key("ops", "lead", "later-version");
+        store
+            .set_realm_document(
+                &later_version_key,
+                Some(&serde_json::to_string(&later_version).expect("encode")),
+            )
+            .await
+            .expect("write");
+        let other_mob_key = cross_gateway_link_key("ops", "lead", "other-mob");
+        store
+            .set_realm_document(
+                &other_mob_key,
+                Some(
+                    &serde_json::to_string(&a_link("sales", "lead", "other-mob")).expect("encode"),
+                ),
+            )
+            .await
+            .expect("write");
+        let before = store
+            .realm_document_keys(CROSS_GATEWAY_LINK_PREFIX)
+            .await
+            .expect("keys");
+
+        let read = unreadable_cross_gateway_links(&store).await;
+        assert_eq!(read.not_read, None, "every read was answered");
+        let mut expected = vec![later_version_key, other_mob_key, undecodable];
+        expected.sort();
+        assert_eq!(
+            read.links
+                .iter()
+                .map(|entry| match entry {
+                    MissingTrust::CrossGatewayLinkUnreadable { key, link } => {
+                        assert_eq!(link.as_ref(), cross_gateway_link_name_of(key).as_ref());
+                        key.clone()
+                    }
+                    other => panic!("the scan answers links only: {other:?}"),
+                })
+                .collect::<Vec<_>>(),
+            expected,
+            "the three documents this build cannot read, sorted by key, and not the readable one"
+        );
+        assert_eq!(
+            store
+                .realm_document_keys(CROSS_GATEWAY_LINK_PREFIX)
+                .await
+                .expect("keys"),
+            before,
+            "the scan removed and wrote no document"
+        );
+    }
+
+    /// Write the row of a realm document into the SQLite metadata store at
+    /// `path` from outside the store, with the row's key and value given as
+    /// SQLite stores them: what a damaged file holds, which the store's own
+    /// writes cannot make.
+    fn write_a_realm_document_row(
+        path: &std::path::Path,
+        key: rusqlite::types::Value,
+        value: rusqlite::types::Value,
+    ) {
+        let connection = rusqlite::Connection::open(path).expect("open the store's file");
+        connection
+            .busy_timeout(std::time::Duration::from_secs(10))
+            .expect("set a busy timeout");
+        let written = connection
+            .execute(
+                "INSERT INTO meta_metadata (mob_id, key, value) VALUES ('', ?1, ?2)",
+                rusqlite::params![key, value],
+            )
+            .expect("write the row");
+        assert_eq!(written, 1, "one row written");
+    }
+
+    /// A read the store refuses is said, never passed over. A document
+    /// whose own read is refused leaves that link not known, beside the
+    /// links the other documents established: the scan counts it and gives
+    /// the store's error for the first. A refused list leaves every link
+    /// not known. Shown over the SQLite store a gateway keeps, with rows
+    /// only a damaged file holds: a document that is not text, and a key
+    /// that is not UTF-8.
+    #[tokio::test]
+    async fn the_scan_says_which_read_the_store_refused_and_passes_over_none() {
+        let home = tempfile::tempdir().expect("a directory for the store");
+        let path = home.path().join("meta_metadata.sqlite3");
+        let store: Arc<dyn crate::runtime::PersistentMetadataStore> =
+            Arc::new(crate::runtime::SqliteMetadataStore::open(&path).expect("open the store"));
+        keep_cross_gateway_link(&store, &a_link("ops", "lead", "readable"))
+            .await
+            .expect("keep the readable link");
+        let mut later_version = a_link("ops", "lead", "later-version");
+        later_version.v = CROSS_GATEWAY_LINK_VERSION + 1;
+        let later_version_key = cross_gateway_link_key("ops", "lead", "later-version");
+        store
+            .set_realm_document(
+                &later_version_key,
+                Some(&serde_json::to_string(&later_version).expect("encode")),
+            )
+            .await
+            .expect("write");
+        for peer_name in ["not-text-one", "not-text-two"] {
+            write_a_realm_document_row(
+                &path,
+                rusqlite::types::Value::Text(format!(
+                    "realm_document/{}",
+                    cross_gateway_link_key("ops", "lead", peer_name)
+                )),
+                rusqlite::types::Value::Blob(vec![0xff, 0xfe]),
+            );
+        }
+
+        let read = unreadable_cross_gateway_links(&store).await;
+        assert_eq!(
+            read.links,
+            vec![MissingTrust::CrossGatewayLinkUnreadable {
+                link: cross_gateway_link_name_of(&later_version_key),
+                key: later_version_key,
+            }],
+            "the documents that were read are judged as before: the one of a later version is \
+             named, the readable one is not"
+        );
+        match &read.not_read {
+            Some(LinksNotRead::Documents {
+                documents,
+                first_error,
+            }) => {
+                assert_eq!(*documents, 2, "both refused documents are counted");
+                assert!(
+                    first_error.contains("metadata store io"),
+                    "the store's own error for the first: {first_error}"
+                );
+            }
+            other => panic!("two document reads were refused: {other:?}"),
+        }
+
+        // A key that is not UTF-8 under the links' prefix: the list of the
+        // link documents is refused, and no document is read.
+        let connection = rusqlite::Connection::open(&path).expect("open the store's file");
+        let written = connection
+            .execute(
+                "INSERT INTO meta_metadata (mob_id, key, value) \
+                 VALUES ('', CAST(?1 AS TEXT), 'a document')",
+                rusqlite::params![
+                    [
+                        format!("realm_document/{CROSS_GATEWAY_LINK_PREFIX}").as_bytes(),
+                        &[0xff, 0xfe][..]
+                    ]
+                    .concat()
+                ],
+            )
+            .expect("write the row");
+        assert_eq!(written, 1, "one row written");
+        drop(connection);
+        let read = unreadable_cross_gateway_links(&store).await;
+        assert_eq!(read.links, Vec::new(), "no document was read");
+        match &read.not_read {
+            Some(LinksNotRead::List { error }) => assert!(
+                error.contains("metadata store io"),
+                "the store's own error for the list: {error}"
+            ),
+            other => panic!("the list was refused: {other:?}"),
+        }
     }
 
     #[test]

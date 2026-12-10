@@ -903,6 +903,39 @@ impl SessionError {
         )
     }
 
+    /// Structured-data `kind` of [`Self::session_limit_reached`].
+    pub const SESSION_LIMIT_REACHED_KIND: &'static str = "session_limit_reached";
+
+    /// A session service refused work for its limit on sessions with live
+    /// work: `active` of its `max_sessions` places were taken (by a session
+    /// being created, a first turn that waits to start, a turn that runs or
+    /// has been admitted). Nothing was created and nothing ran. A place is
+    /// free again when such work ends, so the same request can succeed
+    /// later; whether a caller asks again is the caller's decision. The
+    /// structured data carries the kind and both counts, so a host never
+    /// reads the message. The refusal keeps the codes it had as an agent
+    /// error ([`Self::code`], and the wire codes a surface answers it with).
+    pub fn session_limit_reached(active: usize, max_sessions: usize) -> Self {
+        Self::FailedWithData {
+            message: format!("Max sessions reached ({active}/{max_sessions})"),
+            data: serde_json::json!({
+                "kind": Self::SESSION_LIMIT_REACHED_KIND,
+                "active": active,
+                "max_sessions": max_sessions,
+            }),
+        }
+    }
+
+    /// Whether this error is a [`Self::session_limit_reached`].
+    pub fn is_session_limit_reached(&self) -> bool {
+        matches!(
+            self.primary_error(),
+            Self::FailedWithData { data, .. }
+                if data.get("kind").and_then(serde_json::Value::as_str)
+                    == Some(Self::SESSION_LIMIT_REACHED_KIND)
+        )
+    }
+
     /// Structured-data `kind` of [`Self::fork_source_build_state_missing`].
     pub const FORK_SOURCE_BUILD_STATE_MISSING_KIND: &'static str =
         "fork_source_build_state_missing";
@@ -1110,6 +1143,9 @@ impl SessionError {
             Self::ExternalWriteFenceBackoff { .. } => "SESSION_EXTERNAL_WRITE_FENCE_BACKOFF",
             Self::ForkInstructionRefused(_) => "FORK_INSTRUCTION_REFUSED",
             Self::Agent(_) => "AGENT_ERROR",
+            // A refusal for the session limit was an agent error before it
+            // was typed, and keeps that code.
+            Self::FailedWithData { .. } if self.is_session_limit_reached() => "AGENT_ERROR",
             Self::FailedWithData { .. } => "SESSION_ERROR",
             Self::CapabilityUnavailable(_) => "CAPABILITY_UNAVAILABLE",
         }
@@ -1856,6 +1892,14 @@ pub struct SessionBuildOptions {
     /// and recomputed on every build rather than persisted into the launch
     /// policy. Process-local like the build request itself.
     pub declared_tool_restriction: Option<crate::ops::DeclaredToolRestriction>,
+    /// What the host of this build says about tool discovery: whether the
+    /// build's tools may wait behind the deferred tool catalog, and which of
+    /// them are sent with every request all the same. Set by host code only
+    /// (a mob's member build sets it from the member's profile): it has no
+    /// wire form, no tool sets it, and nothing a model writes reaches it.
+    /// The default states nothing, and a build then does what it did before
+    /// the field existed. Recomputed on every build rather than persisted.
+    pub tool_discovery: crate::ToolDiscovery,
     /// Process-local authority awaited at the outermost actual tool-dispatch
     /// boundary. This carrier is intentionally absent from serialized
     /// contracts and durable metadata; its owner must reconstruct it from
@@ -2737,6 +2781,11 @@ pub struct MobToolsBuildArgs {
     pub comms_runtime: Option<Arc<dyn crate::agent::CommsRuntime>>,
     /// Context for capturing a snapshot of the parent agent's visible tools.
     pub snapshot_context: MobToolSnapshotContext,
+    /// What the owning agent's build says about tool discovery
+    /// ([`SessionBuildOptions::tool_discovery`]), so that a mob tool surface
+    /// built for the agent reads the same choice as the rest of its build.
+    /// Host-set, like the build's own value.
+    pub tool_discovery: crate::ToolDiscovery,
 }
 
 /// Factory trait for late-binding mob tool construction.
@@ -2935,6 +2984,7 @@ impl Default for SessionBuildOptions {
             initial_tool_visibility_state: None,
             tool_access_policy: None,
             declared_tool_restriction: None,
+            tool_discovery: crate::ToolDiscovery::default(),
             tool_dispatch_admission: None,
             grant_gated_tools: None,
             grant_gated_tools_where_mounted: None,
@@ -5550,6 +5600,45 @@ mod tests {
                 data: serde_json::json!({"kind": "something_else"}),
             }
             .is_runtime_teardown_in_progress()
+        );
+    }
+
+    /// A refusal for the session limit is typed: its data names the kind
+    /// and both counts, its message is the limit's sentence, and its code is
+    /// the one it had as an agent error. The settlement diagnostics it may
+    /// carry change neither. Another structured failure is not this
+    /// refusal and keeps the structured failures' code.
+    #[test]
+    fn a_session_limit_refusal_is_typed_and_keeps_its_agent_error_code() {
+        let error = SessionError::session_limit_reached(16, 16);
+        assert!(error.is_session_limit_reached());
+        assert_eq!(
+            error.structured_data(),
+            Some(serde_json::json!({
+                "kind": SessionError::SESSION_LIMIT_REACHED_KIND,
+                "active": 16,
+                "max_sessions": 16,
+            }))
+        );
+        assert_eq!(error.to_string(), "Max sessions reached (16/16)");
+        assert_eq!(error.code(), "AGENT_ERROR");
+
+        let settled = error.with_settlement_failures(vec![settlement_marker()]);
+        assert!(settled.is_session_limit_reached());
+        assert_eq!(settled.code(), "AGENT_ERROR");
+
+        let other = SessionError::FailedWithData {
+            message: "other".to_string(),
+            data: serde_json::json!({"kind": "something_else"}),
+        };
+        assert!(!other.is_session_limit_reached());
+        assert_eq!(other.code(), "SESSION_ERROR");
+        assert!(
+            !SessionError::Agent(crate::error::AgentError::InternalError(
+                "Max sessions reached (16/16)".to_string()
+            ))
+            .is_session_limit_reached(),
+            "the refusal is read from its data, never from a message"
         );
     }
 

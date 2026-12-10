@@ -1284,6 +1284,19 @@
         ]
       }
     ],
+    "crates/meerkat-machine-codegen/src/artifacts.rs": [
+      {
+        "package": "xtask",
+        "target": "lib",
+        "scope": "package",
+        "features": [
+          "machine-authority"
+        ],
+        "sources": [
+          "crates/xtask/src/private_machine_codegen.rs"
+        ]
+      }
+    ],
     "crates/meerkat-machine-kernels/src/generated/meerkat.rs": [
       {
         "package": "meerkat-machine-codegen",
@@ -1413,6 +1426,14 @@
         "sources": [
           "tests/integration/tests/e2e_fast_lane.rs"
         ]
+      },
+      {
+        "package": "meerkat-integration-tests",
+        "target": "test:host_council_ceiling",
+        "scope": "target",
+        "sources": [
+          "tests/integration/tests/host_council_ceiling.rs"
+        ]
       }
     ],
     "crates/meerkat-mob/src/": [
@@ -1454,6 +1475,16 @@
         ]
       }
     ],
+    "crates/meerkat-mob/tests/forked_participant_host_ceiling.rs": [
+      {
+        "package": "meerkat-integration-tests",
+        "target": "test:host_council_ceiling",
+        "scope": "target",
+        "sources": [
+          "tests/integration/tests/host_council_ceiling.rs"
+        ]
+      }
+    ],
     "crates/meerkat-mob/tests/support/live_plane.rs": [
       {
         "package": "meerkat-integration-tests",
@@ -1471,6 +1502,14 @@
         "scope": "target",
         "sources": [
           "tests/integration/tests/e2e_fast_lane.rs"
+        ]
+      },
+      {
+        "package": "meerkat-integration-tests",
+        "target": "test:host_council_ceiling",
+        "scope": "target",
+        "sources": [
+          "crates/meerkat-mob/tests/forked_participant_host_ceiling.rs"
         ]
       }
     ],
@@ -1493,6 +1532,14 @@
       {
         "package": "meerkat-integration-tests",
         "target": "test:e2e_fast_lane",
+        "scope": "target",
+        "sources": [
+          "crates/meerkat-mob/tests/support/shared.rs"
+        ]
+      },
+      {
+        "package": "meerkat-integration-tests",
+        "target": "test:host_council_ceiling",
         "scope": "target",
         "sources": [
           "crates/meerkat-mob/tests/support/shared.rs"
@@ -3466,6 +3513,21 @@
       "why": "The schema emitter (make regen-schemas) writes artifacts/schemas; no test reads it through this binary."
     },
     {
+      "source": "crates/meerkat-mcp-server/src/tests/skill_resources_config_tests.rs",
+      "literal": "docs",
+      "why": "The documents directory of a plugin fixture that Plugin::new builds below a tempdir; the skill resource rows write and read only that fixture, not the repository's docs."
+    },
+    {
+      "source": "crates/meerkat-rest/src/tests/skill_resources_config_tests.rs",
+      "literal": "docs",
+      "why": "The documents directory of a plugin fixture that Plugin::new builds below a tempdir; the skill resource rows write and read only that fixture, not the repository's docs."
+    },
+    {
+      "source": "crates/meerkat-rpc/src/router.rs",
+      "literal": "docs",
+      "why": "The documents directory of a plugin fixture that SkillResourcePlugin::new builds below a tempdir in the router's skill resource rows; they write and read only that fixture, not the repository's docs."
+    },
+    {
       "source": "crates/meerkat-workgraph/src/store/attention_weighing/witness.rs",
       "literal": "../x/..",
       "why": "A store label handed to the witness location, chosen because it is no file name: the row asserts that it still names one file inside the witness directory. Nothing is read through it."
@@ -3514,6 +3576,21 @@
       "source": "crates/xtask/tests/ci_gate_requires_rmat.rs",
       "literal": "scripts/core-workspace-args.mjs",
       "why": "Writes a fake argument helper inside the temporary Make fixture; the repository helper is not read or invoked."
+    },
+    {
+      "source": "crates/xtask/tests/ci_gate_requires_rmat.rs",
+      "literal": "scripts/tests",
+      "why": "Creates a scripts/tests directory only inside the temporary Make fixture; no directory in the checkout is read."
+    },
+    {
+      "source": "crates/xtask/tests/ci_gate_requires_rmat.rs",
+      "literal": "scripts/verify-exclusivity-guard-prefix.py",
+      "why": "Writes and invokes a fake Python driver inside the temporary Make fixture; the repository driver is not read or invoked."
+    },
+    {
+      "source": "crates/xtask/tests/ci_gate_requires_rmat.rs",
+      "literal": "scripts/tests/test_exclusivity_guard_prefix.py",
+      "why": "Writes and invokes a fake Python parser test inside the temporary Make fixture; the repository test script is not read or invoked."
     }
   ]
 }

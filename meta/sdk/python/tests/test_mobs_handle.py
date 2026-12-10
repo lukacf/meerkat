@@ -41,6 +41,11 @@ import meerkat_meta
 import meerkat_meta.errors as errors_module
 import meerkat_meta.runtime as runtime_module
 import meerkat_meta.types as types_module
+from meerkat_meta.decisions import (
+    DecisionApproverAudience,
+    DecisionCanonicalPart,
+    DecisionPresentation,
+)
 from meerkat_meta.errors import (
     CapabilityUnavailableError,
     ContractMismatchError,
@@ -126,6 +131,7 @@ WIRE_METHODS = frozenset(
     meta/mob_announcements/subscriptions/put
     meta/mob_announcements/subscriptions/resume
     meta/mob_events/query meta/mob_events/subscribe
+    meta/mob_hosts/bind meta/mob_hosts/list meta/mob_hosts/revoke
     meta/mob_labels/delete meta/mob_labels/get meta/mob_labels/set
     meta/mobpacks/apply_operation meta/mobpacks/catalogs meta/mobpacks/create
     meta/mobpacks/delete meta/mobpacks/deploy meta/mobpacks/deploy_command
@@ -405,6 +411,16 @@ def _typed_values(handle: MobHandle) -> dict[str, Any]:
         "bytes": b"png",
         "CompletionCursor": CompletionCursor(epoch=1, turns=1),
         "WorkOrderOffer": WorkOrderOffer.transfer("worker-1", "item-1", 1),
+        # The first member of the type `decisions_present` takes: the typed
+        # presentation, so the sweep drives that call with the typed form.
+        "DecisionPresentation": DecisionPresentation(
+            audience=DecisionApproverAudience("team:owners"),
+            subject_digest="sha256:" + "b" * 64,
+            parts_shown=[DecisionCanonicalPart(0, 1, "sha256:" + "b" * 64)],
+            channel_ref="chat:owners",
+            message_ref="message-1",
+            at_ms=1,
+        ),
         "IdentityChangeRequest": AgentRef(
             name="worker-1", expected_spec_digest="digest-1", request_id="request-1"
         ),
@@ -670,7 +686,7 @@ async def test_every_wire_method_leaves_through_the_one_seam(
 
     assert by_multipart == MULTIPART_ALWAYS | MULTIPART_WITH_ATTACHMENTS
     assert through_seam == (WIRE_METHODS | IDENTITY_FIRST_WIRE_METHODS) - MULTIPART_ALWAYS
-    assert len(WIRE_METHODS) == 180
+    assert len(WIRE_METHODS) == 183
     assert len(IDENTITY_FIRST_WIRE_METHODS) == 30
     assert not WIRE_METHODS & IDENTITY_FIRST_WIRE_METHODS
 

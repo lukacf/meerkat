@@ -102,6 +102,22 @@
 \* driven.
 EXTENDS model
 
+VARIABLE audit_admission
+
+AuditNoAdmission == audit_admission' = None
+
+\* This receipt is part of each actual successor, not a PrintT candidate.
+AuditRecordedAdmission(Arm(_, _, _, _, _, _, _, _, _, _, _, _), name,
+                       input, binding, key, kind, lane, continuation, shape,
+                       silent, existing, running, boundary, without_wake) ==
+    /\ Arm(input, binding, key, kind, lane, continuation, shape, silent, existing,
+           running, boundary, without_wake)
+    /\ audit_admission' =
+         [arm |-> name, phase |-> phase, input |-> input, binding |-> binding,
+          key |-> key, kind |-> kind, lane |-> lane, continuation |-> continuation,
+          shape |-> shape, silent |-> silent, existing |-> existing,
+          running |-> running, boundary |-> boundary, without_wake |-> without_wake]
+
 \* Upper bound on model_step_count, including the deterministic prefix.
 CONSTANT AuditMaxSteps
 
@@ -155,14 +171,14 @@ AuditArmAllowed(arm) == AuditArmName = "all" \/ AuditArmName = arm
 AuditAdmission(input, key_name, kind, existing) ==
     \E shape \in AdmissionTurnAppendShapeValues : \E running \in BOOLEAN : \E boundary \in BOOLEAN : \E without_wake \in BOOLEAN :
         \/ /\ AuditArmAllowed("queue")
-           /\ \/ ResolveAdmissionPlanRequestedQueueIdle(input, None, AuditKey(key_name), kind, Some("Queue"), "Ordinary", shape, FALSE, existing, running, boundary, without_wake)
-              \/ ResolveAdmissionPlanRequestedQueueRunning(input, None, AuditKey(key_name), kind, Some("Queue"), "Ordinary", shape, FALSE, existing, running, boundary, without_wake)
+           /\ \/ AuditRecordedAdmission(ResolveAdmissionPlanRequestedQueueIdle, "ResolveAdmissionPlanRequestedQueueIdle", input, None, AuditKey(key_name), kind, Some("Queue"), "Ordinary", shape, FALSE, existing, running, boundary, without_wake)
+              \/ AuditRecordedAdmission(ResolveAdmissionPlanRequestedQueueRunning, "ResolveAdmissionPlanRequestedQueueRunning", input, None, AuditKey(key_name), kind, Some("Queue"), "Ordinary", shape, FALSE, existing, running, boundary, without_wake)
         \/ /\ AuditArmAllowed("steer")
-           /\ \/ ResolveAdmissionPlanRequestedSteerIdle(input, None, AuditKey(key_name), kind, Some("Steer"), "Ordinary", shape, FALSE, existing, running, boundary, without_wake)
-              \/ ResolveAdmissionPlanRequestedSteerRunning(input, None, AuditKey(key_name), kind, Some("Steer"), "Ordinary", shape, FALSE, existing, running, boundary, without_wake)
+           /\ \/ AuditRecordedAdmission(ResolveAdmissionPlanRequestedSteerIdle, "ResolveAdmissionPlanRequestedSteerIdle", input, None, AuditKey(key_name), kind, Some("Steer"), "Ordinary", shape, FALSE, existing, running, boundary, without_wake)
+              \/ AuditRecordedAdmission(ResolveAdmissionPlanRequestedSteerRunning, "ResolveAdmissionPlanRequestedSteerRunning", input, None, AuditKey(key_name), kind, Some("Steer"), "Ordinary", shape, FALSE, existing, running, boundary, without_wake)
         \/ /\ AuditArmAllowed("default")
-           /\ \/ ResolveAdmissionPlanDefaultPeerMessageOrRequestIdle(input, None, AuditKey(key_name), kind, None, "Ordinary", shape, FALSE, existing, running, boundary, without_wake)
-              \/ ResolveAdmissionPlanDefaultPeerMessageOrRequestRunning(input, None, AuditKey(key_name), kind, None, "Ordinary", shape, FALSE, existing, running, boundary, without_wake)
+           /\ \/ AuditRecordedAdmission(ResolveAdmissionPlanDefaultPeerMessageOrRequestIdle, "ResolveAdmissionPlanDefaultPeerMessageOrRequestIdle", input, None, AuditKey(key_name), kind, None, "Ordinary", shape, FALSE, existing, running, boundary, without_wake)
+              \/ AuditRecordedAdmission(ResolveAdmissionPlanDefaultPeerMessageOrRequestRunning, "ResolveAdmissionPlanDefaultPeerMessageOrRequestRunning", input, None, AuditKey(key_name), kind, None, "Ordinary", shape, FALSE, existing, running, boundary, without_wake)
 
 AuditAccept(input) ==
     \/ QueueAcceptedIdle(input)
@@ -176,28 +192,28 @@ AuditAccept(input) ==
 \* nothing) and accepted into its lane. Idle: the earlier peer message is
 \* admitted and accepted into the Queue lane of an idle registered session.
 AuditPrefix ==
-    \/ model_step_count = 0 /\ Initialize
-    \/ model_step_count = 1 /\ RegisterSessionIdle(AuditSession, None, {})
-    \/ ~AuditIsRunning /\ model_step_count = 2 /\ ResolveAdmissionPlanDefaultPeerMessageOrRequestIdle(AuditEarly, None, AuditKey(AuditEarlyKeyName), "PeerMessage", None, "Ordinary", "InTurnEligible", FALSE, None, FALSE, FALSE, FALSE)
-    \/ ~AuditIsRunning /\ model_step_count = 3 /\ QueueAcceptedIdle(AuditEarly)
-    \/ AuditIsRunning /\ model_step_count = 2 /\ ResolveAdmissionPlanDefaultQueueKindIdle(AuditBatch, None, AuditKey(AuditEarlyKeyName), "Prompt", None, "Ordinary", "InTurnEligible", FALSE, None, FALSE, FALSE, FALSE)
-    \/ AuditIsRunning /\ model_step_count = 3 /\ QueueAcceptedIdle(AuditBatch)
-    \/ AuditIsRunning /\ model_step_count = 4 /\ PrepareIdle(AuditSession, AuditRun)
-    \/ AuditIsRunning /\ model_step_count = 5 /\ StageForRunRunning(AuditBatch, AuditRun)
-    \/ AuditIsRunning /\ model_step_count = 6 /\ StartConversationRunRunning(AuditRun, "ConversationTurn", "conversation", FALSE, FALSE, 0)
-    \/ AuditIsRunning /\ model_step_count = 7 /\ PrimitiveAppliedConversation(AuditRun)
-    \/ AuditIsRunning /\ AuditEarlyLaneName = "Steer" /\ model_step_count = 8 /\ ResolveAdmissionPlanRequestedSteerRunning(AuditEarly, None, AuditKey(AuditEarlyKeyName), "PeerMessage", Some("Steer"), "Ordinary", "InTurnEligible", FALSE, None, TRUE, TRUE, FALSE)
-    \/ AuditIsRunning /\ AuditEarlyLaneName = "Steer" /\ model_step_count = 9 /\ SteerAcceptedRunning(AuditEarly)
-    \/ AuditIsRunning /\ AuditEarlyLaneName = "Queue" /\ model_step_count = 8 /\ ResolveAdmissionPlanRequestedQueueRunning(AuditEarly, None, AuditKey(AuditEarlyKeyName), "PeerMessage", Some("Queue"), "Ordinary", "InTurnEligible", FALSE, None, TRUE, TRUE, FALSE)
-    \/ AuditIsRunning /\ AuditEarlyLaneName = "Queue" /\ model_step_count = 9 /\ QueueAcceptedRunning(AuditEarly)
+    \/ model_step_count = 0 /\ Initialize /\ AuditNoAdmission
+    \/ model_step_count = 1 /\ RegisterSessionIdle(AuditSession, None, {}) /\ AuditNoAdmission
+    \/ ~AuditIsRunning /\ model_step_count = 2 /\ AuditRecordedAdmission(ResolveAdmissionPlanDefaultPeerMessageOrRequestIdle, "ResolveAdmissionPlanDefaultPeerMessageOrRequestIdle", AuditEarly, None, AuditKey(AuditEarlyKeyName), "PeerMessage", None, "Ordinary", "InTurnEligible", FALSE, None, FALSE, FALSE, FALSE)
+    \/ ~AuditIsRunning /\ model_step_count = 3 /\ QueueAcceptedIdle(AuditEarly) /\ AuditNoAdmission
+    \/ AuditIsRunning /\ model_step_count = 2 /\ AuditRecordedAdmission(ResolveAdmissionPlanDefaultQueueKindIdle, "ResolveAdmissionPlanDefaultQueueKindIdle", AuditBatch, None, AuditKey(AuditEarlyKeyName), "Prompt", None, "Ordinary", "InTurnEligible", FALSE, None, FALSE, FALSE, FALSE)
+    \/ AuditIsRunning /\ model_step_count = 3 /\ QueueAcceptedIdle(AuditBatch) /\ AuditNoAdmission
+    \/ AuditIsRunning /\ model_step_count = 4 /\ PrepareIdle(AuditSession, AuditRun) /\ AuditNoAdmission
+    \/ AuditIsRunning /\ model_step_count = 5 /\ StageForRunRunning(AuditBatch, AuditRun) /\ AuditNoAdmission
+    \/ AuditIsRunning /\ model_step_count = 6 /\ StartConversationRunRunning(AuditRun, "ConversationTurn", "conversation", FALSE, FALSE, 0) /\ AuditNoAdmission
+    \/ AuditIsRunning /\ model_step_count = 7 /\ PrimitiveAppliedConversation(AuditRun) /\ AuditNoAdmission
+    \/ AuditIsRunning /\ AuditEarlyLaneName = "Steer" /\ model_step_count = 8 /\ AuditRecordedAdmission(ResolveAdmissionPlanRequestedSteerRunning, "ResolveAdmissionPlanRequestedSteerRunning", AuditEarly, None, AuditKey(AuditEarlyKeyName), "PeerMessage", Some("Steer"), "Ordinary", "InTurnEligible", FALSE, None, TRUE, TRUE, FALSE)
+    \/ AuditIsRunning /\ AuditEarlyLaneName = "Steer" /\ model_step_count = 9 /\ SteerAcceptedRunning(AuditEarly) /\ AuditNoAdmission
+    \/ AuditIsRunning /\ AuditEarlyLaneName = "Queue" /\ model_step_count = 8 /\ AuditRecordedAdmission(ResolveAdmissionPlanRequestedQueueRunning, "ResolveAdmissionPlanRequestedQueueRunning", AuditEarly, None, AuditKey(AuditEarlyKeyName), "PeerMessage", Some("Queue"), "Ordinary", "InTurnEligible", FALSE, None, TRUE, TRUE, FALSE)
+    \/ AuditIsRunning /\ AuditEarlyLaneName = "Queue" /\ model_step_count = 9 /\ QueueAcceptedRunning(AuditEarly) /\ AuditNoAdmission
 
 AuditLateArrival ==
     \/ \E existing \in AuditOffers : AuditAdmission(AuditLate, AuditLateKeyName, AuditLateKindName, existing)
-    \/ AuditAccept(AuditLate)
+    \/ (AuditAccept(AuditLate) /\ AuditNoAdmission)
     \/ /\ AuditChainName = "three"
        /\ \/ \E existing \in {None, Some(AuditEarly), Some(AuditLate)} :
                 AuditAdmission(AuditNewest, AuditLateKeyName, "PeerMessage", existing)
-          \/ AuditAccept(AuditNewest)
+          \/ (AuditAccept(AuditNewest) /\ AuditNoAdmission)
 
 AuditSupersede ==
     \E target \in AuditMessages : \E by \in AuditMessages :
@@ -234,17 +250,33 @@ AuditLiveBoundary ==
 
 AuditBody ==
     \/ AuditLateArrival
-    \/ AuditSupersede
-    \/ AuditTaking
-    \/ AuditReturning
-    \/ AuditEnding
-    \/ AuditLiveBoundary
+    \/ (AuditSupersede /\ AuditNoAdmission)
+    \/ (AuditTaking /\ AuditNoAdmission)
+    \/ (AuditReturning /\ AuditNoAdmission)
+    \/ (AuditEnding /\ AuditNoAdmission)
+    \/ (AuditLiveBoundary /\ AuditNoAdmission)
 
 AuditNext ==
     \/ AuditPrefix
     \/ (model_step_count >= AuditPrefixLength /\ AuditBody)
 
-AuditSpec == Init /\ [][AuditNext]_vars
+AuditInit == Init /\ audit_admission = None
+AuditSpec == AuditInit /\ [][AuditNext]_<<vars, audit_admission>>
+
+AuditAdmissionRuntimeMatchesPhase ==
+    audit_admission = None
+    \/ audit_admission.running = (audit_admission.phase = "Running")
+
+\* The safety search identifies states by the complete generated machine
+\* state and the receipt's phase check. No action reads the previous receipt:
+\* every action replaces it or clears it. All other checked properties and
+\* the step bound read only vars. Equal views therefore have equal projected
+\* successors and equal checked properties, without restricting any argument,
+\* action or bound. Keep the boolean: a kernel-refused runtime/phase pair must
+\* remain distinguishable from a valid receipt for the same machine state.
+\* Witness configurations do not select this view; their full receipts are
+\* still checked against each actual predecessor by audit_admission_trace.py.
+AuditSafetyView == <<vars, AuditAdmissionRuntimeMatchesPhase>>
 
 AuditStateConstraint == model_step_count <= AuditMaxSteps
 

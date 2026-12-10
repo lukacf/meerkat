@@ -4165,6 +4165,19 @@ async fn run_member_readiness_step(
     drain_required: bool,
 ) -> Result<(), MobError> {
     let work = async {
+        #[cfg(test)]
+        wait_for_bounded_readiness_release_for_test(
+            &context.mob_id,
+            agent_identity,
+            BoundedReadinessHoldPoint::BeforeWork,
+        )
+        .await;
+        #[cfg(test)]
+        if bounded_readiness_fault_for_test(&context.mob_id, agent_identity) {
+            return Err(MobError::Internal(
+                "injected member readiness failure".to_string(),
+            ));
+        }
         match stage {
             super::state::LifecycleProgressStage::AutonomousRuntimeReadiness => {
                 context
@@ -4181,6 +4194,17 @@ async fn run_member_readiness_step(
                     .await
             }
         }
+    };
+    #[cfg(test)]
+    let work = async {
+        let result = work.await;
+        wait_for_bounded_readiness_release_for_test(
+            &context.mob_id,
+            agent_identity,
+            BoundedReadinessHoldPoint::AfterWork,
+        )
+        .await;
+        result
     };
     match tokio::time::timeout(
         RESUME_MEMBER_READINESS_BOUND,
@@ -4203,6 +4227,144 @@ async fn run_member_readiness_step(
                 pending_member_ids: vec![AgentIdentity::from(agent_identity.as_str())],
             })
         }
+    }
+}
+
+/// Whether `error` says that a member's bounded readiness step
+/// ([`run_member_readiness_step`]) outlasted
+/// [`RESUME_MEMBER_READINESS_BOUND`]. Of everything a readiness outcome
+/// carries, only the step's own bound answers
+/// [`MobError::ReadyWaitTimedOut`]: none of the step's work does.
+///
+/// A step that did not finish in time, on a slow host, says nothing about
+/// the member, so no caller records the member Broken for it. A member held
+/// Waking for its first readiness is left Dormant with its session kept: its
+/// next wake binds that session, and the mob retries the wake itself where
+/// the member owes its boot work. A Live member is woken again on its live
+/// session. Every other readiness failure stays the member's own.
+fn readiness_step_outlasted_its_bound(error: &MobError) -> bool {
+    matches!(error, MobError::ReadyWaitTimedOut { .. })
+}
+
+/// Test seam: members whose bounded readiness step
+/// ([`run_member_readiness_step`]) answers a failure of its own, which is
+/// not its bound, after the first `skip` steps (the third member of an
+/// entry).
+#[cfg(test)]
+static BOUNDED_READINESS_FAULTS_FOR_TEST: std::sync::Mutex<Vec<(MobId, AgentIdentity, usize)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Make the bounded readiness step of `identity` in mob `mob_id` answer a
+/// failure of its own, after its first `skip` steps: every later step of
+/// the member fails the same way.
+#[cfg(test)]
+pub(in crate::runtime) fn fail_bounded_member_readiness_for_test(
+    mob_id: &MobId,
+    identity: &AgentIdentity,
+    skip: usize,
+) {
+    BOUNDED_READINESS_FAULTS_FOR_TEST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push((mob_id.clone(), identity.clone(), skip));
+}
+
+#[cfg(test)]
+fn bounded_readiness_fault_for_test(mob_id: &MobId, identity: &AgentIdentity) -> bool {
+    let mut faults = BOUNDED_READINESS_FAULTS_FOR_TEST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match faults
+        .iter_mut()
+        .find(|(fault_mob, fault_identity, _)| fault_mob == mob_id && fault_identity == identity)
+    {
+        Some((_, _, skip)) if *skip > 0 => {
+            *skip -= 1;
+            false
+        }
+        Some(_) => true,
+        None => false,
+    }
+}
+
+/// Test seam: members whose bounded readiness step
+/// ([`run_member_readiness_step`]) waits until the test releases it, so a
+/// row can hold one member's readiness past
+/// [`RESUME_MEMBER_READINESS_BOUND`]. An entry lets its first `skip` steps
+/// through and holds every later one at its `point`.
+#[cfg(test)]
+static BOUNDED_READINESS_HOLDS_FOR_TEST: std::sync::Mutex<Vec<BoundedReadinessHoldForTest>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Where a held bounded readiness step waits.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::runtime) enum BoundedReadinessHoldPoint {
+    /// Before the step does any of its work.
+    BeforeWork,
+    /// After the step did all of its work, before it answers.
+    AfterWork,
+}
+
+#[cfg(test)]
+struct BoundedReadinessHoldForTest {
+    mob_id: MobId,
+    identity: AgentIdentity,
+    point: BoundedReadinessHoldPoint,
+    /// The steps still let through before the hold applies.
+    skip: usize,
+    released: crate::tokio::sync::watch::Receiver<bool>,
+}
+
+/// Hold the bounded readiness step of `identity` in mob `mob_id` at `point`,
+/// after its first `skip` steps, until the returned sender sends `true`.
+#[cfg(test)]
+pub(in crate::runtime) fn hold_bounded_member_readiness_for_test(
+    mob_id: &MobId,
+    identity: &AgentIdentity,
+    skip: usize,
+    point: BoundedReadinessHoldPoint,
+) -> crate::tokio::sync::watch::Sender<bool> {
+    let (released_tx, released_rx) = crate::tokio::sync::watch::channel(false);
+    BOUNDED_READINESS_HOLDS_FOR_TEST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(BoundedReadinessHoldForTest {
+            mob_id: mob_id.clone(),
+            identity: identity.clone(),
+            point,
+            skip,
+            released: released_rx,
+        });
+    released_tx
+}
+
+#[cfg(test)]
+async fn wait_for_bounded_readiness_release_for_test(
+    mob_id: &MobId,
+    identity: &AgentIdentity,
+    point: BoundedReadinessHoldPoint,
+) {
+    let held = {
+        let mut holds = BOUNDED_READINESS_HOLDS_FOR_TEST
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        holds
+            .iter_mut()
+            .find(|hold| {
+                &hold.mob_id == mob_id && &hold.identity == identity && hold.point == point
+            })
+            .and_then(|hold| {
+                if hold.skip > 0 {
+                    hold.skip -= 1;
+                    None
+                } else {
+                    Some(hold.released.clone())
+                }
+            })
+    };
+    if let Some(mut released) = held {
+        let _ = released.wait_for(|released| *released).await;
     }
 }
 
@@ -6449,6 +6611,30 @@ pub(super) fn startup_recovery_failures_for_test(mob_id: &MobId, member: &AgentI
         .and_then(|counts| counts.get(&(mob_id.clone(), member.clone())).copied())
         .unwrap_or_default()
 }
+
+/// How many times a member's readiness step that outlasted its bound left
+/// the member wakeable (not broken), per mob.
+#[cfg(test)]
+static READINESS_BOUND_WAKEABLE_FOR_TEST: std::sync::Mutex<BTreeMap<(MobId, AgentIdentity), u64>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+#[cfg(test)]
+fn record_readiness_bound_wakeable_for_test(mob_id: &MobId, member: &AgentIdentity) {
+    if let Ok(mut counts) = READINESS_BOUND_WAKEABLE_FOR_TEST.lock() {
+        *counts.entry((mob_id.clone(), member.clone())).or_default() += 1;
+    }
+}
+
+/// Test read: how many times `member`'s readiness step in `mob_id` outlasted
+/// its bound and left the member wakeable.
+#[cfg(test)]
+pub(super) fn readiness_bound_wakeable_for_test(mob_id: &MobId, member: &AgentIdentity) -> u64 {
+    READINESS_BOUND_WAKEABLE_FOR_TEST
+        .lock()
+        .ok()
+        .and_then(|counts| counts.get(&(mob_id.clone(), member.clone())).copied())
+        .unwrap_or_default()
+}
 #[cfg(test)]
 static FAIL_AFTER_DESTROY_MEMBER_ARCHIVE_FOR_IDENTITY: std::sync::Mutex<Option<AgentIdentity>> =
     std::sync::Mutex::new(None);
@@ -7116,6 +7302,138 @@ struct PreparedDslInput {
 struct PreparedDslTransition {
     authority: mob_dsl::MobMachinePreparedAuthority,
     transition: mob_dsl::MobMachineTransition,
+}
+
+/// What one authenticated same-binding host fact declaration came to
+/// ([`MobActor::refresh_current_host_facts`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HostFactsRefresh {
+    /// MobMachine and the store already hold the declared record.
+    Unchanged,
+    /// The declared record was written and MobMachine committed it.
+    Refreshed,
+    /// MobMachine takes a bound host's record only while the mob runs, and
+    /// refused the declared one in `phase`. Nothing was written: the
+    /// recorded record stays, and the first refresh after the mob runs again
+    /// takes the declaration.
+    Deferred { phase: mob_dsl::MobPhase },
+}
+
+/// What a host facts refresh read and asked of MobMachine before anything
+/// is written ([`MobActor::plan_host_facts_refresh`]).
+enum HostFactsRefreshPlan {
+    Unchanged,
+    Deferred {
+        phase: mob_dsl::MobPhase,
+        declared: Box<crate::store::MobHostAuthorityRecord>,
+    },
+    Write(Box<PlannedHostFactsWrite>),
+}
+
+/// The write a host facts refresh planned: the record the store holds, the
+/// declared one, and MobMachine's prepared transition with the persistence
+/// authority its witness gives.
+struct PlannedHostFactsWrite {
+    durable: Option<crate::store::MobHostAuthorityRecord>,
+    record: crate::store::MobHostAuthorityRecord,
+    authority: crate::store::MobHostAuthorityPersistenceAuthority,
+    prepared: PreparedDslTransition,
+}
+
+/// The declared host records whose refresh MobMachine deferred, by host:
+/// what the log has said once already.
+///
+/// Log-only and volatile. A deferred refresh repeats at every status poll
+/// for as long as the mob does not run; its first report for a declared
+/// record is a warning, the ones after it are not. No decision reads it.
+#[derive(Debug, Default)]
+pub(super) struct DeferredHostFactsRefreshes {
+    declared: BTreeMap<mob_dsl::HostId, crate::store::MobHostAuthorityRecord>,
+}
+
+impl DeferredHostFactsRefreshes {
+    /// Note that the refresh of `declared` for `host_id` was deferred:
+    /// `true` for the first deferral of that exact record.
+    fn note(
+        &mut self,
+        host_id: &mob_dsl::HostId,
+        declared: &crate::store::MobHostAuthorityRecord,
+    ) -> bool {
+        if self.declared.get(host_id) == Some(declared) {
+            return false;
+        }
+        self.declared.insert(host_id.clone(), declared.clone());
+        true
+    }
+
+    /// The host's record converged: its next deferral is a first one again.
+    fn clear(&mut self, host_id: &mob_dsl::HostId) {
+        self.declared.remove(host_id);
+    }
+}
+
+#[cfg(test)]
+mod deferred_host_facts_refreshes_tests {
+    use super::*;
+
+    fn declared(engine_version: &str) -> crate::store::MobHostAuthorityRecord {
+        crate::store::MobHostAuthorityRecord {
+            host_id: "host".to_string(),
+            peer_id: "host".to_string(),
+            signing_key: [7; 32],
+            endpoint: "tcp://127.0.0.1:1".to_string(),
+            authority_epoch: 0,
+            binding_generation: 1,
+            bind_phase: crate::store::MobHostBindPhaseRecord::Bound,
+            capabilities: crate::store::MobHostCapabilityRecord {
+                protocol_min: 2,
+                protocol_max: 6,
+                engine_version: engine_version.to_string(),
+                durable_sessions: true,
+                autonomous_members: true,
+                hard_cancel_member: false,
+                tracked_input_cancel: true,
+                memory_store: false,
+                mcp: false,
+                resolvable_providers: std::collections::BTreeSet::new(),
+                approval_forwarding: false,
+            },
+            live_endpoint: None,
+        }
+    }
+
+    /// The log rule of a deferred refresh: a warning for the first deferral
+    /// of a declared record, none for its repeats at the polls after it,
+    /// and a first one again once the record changed or was taken.
+    #[test]
+    fn a_deferral_is_a_first_one_once_for_each_declared_record() {
+        let host = mob_dsl::HostId::from("host-a".to_string());
+        let other = mob_dsl::HostId::from("host-b".to_string());
+        let mut deferred = DeferredHostFactsRefreshes::default();
+
+        assert!(deferred.note(&host, &declared("0.9.22")));
+        assert!(!deferred.note(&host, &declared("0.9.22")));
+        assert!(!deferred.note(&host, &declared("0.9.22")));
+        assert!(
+            deferred.note(&other, &declared("0.9.22")),
+            "another host's first deferral is its own"
+        );
+        assert!(
+            deferred.note(&host, &declared("0.9.23")),
+            "the declared record changed again"
+        );
+        assert!(!deferred.note(&host, &declared("0.9.23")));
+
+        deferred.clear(&host);
+        assert!(
+            deferred.note(&host, &declared("0.9.23")),
+            "after the record was taken a deferral is a first one again"
+        );
+        assert!(
+            !deferred.note(&other, &declared("0.9.22")),
+            "clearing one host leaves the other's"
+        );
+    }
 }
 
 /// One seat spec's probes from its chunk's one fork
@@ -8035,6 +8353,10 @@ struct DeferredResumeProvision {
     agent_identity: AgentIdentity,
     profile: crate::profile::Profile,
     external_tools: Option<Arc<dyn AgentToolDispatcher>>,
+    /// The tool discovery choice `external_tools` was composed under. The
+    /// build carries it, so the composition and the build hold one choice
+    /// whatever is written to the role's realm profile before the build.
+    tool_discovery: crate::build::MemberToolDiscovery,
     /// The deny vocabularies of the bundles the profile resolved when
     /// `external_tools` was composed, for the declared tool restriction.
     bundle_tools:
@@ -8166,6 +8488,7 @@ impl DeferredResumeProvision {
             agent_identity,
             profile,
             external_tools,
+            tool_discovery,
             bundle_tools,
             compaction_curator_override,
             context,
@@ -8207,30 +8530,33 @@ impl DeferredResumeProvision {
             tool_handoff.for_session(&authorized_resume.session, &resume_id)?;
         let stored_session = *authorized_resume.session.clone();
 
-        let mut config = build::build_resumed_agent_config(build::BuildResumedAgentConfigParams {
-            base: build::BuildAgentConfigParams {
-                mob_id: &definition.id,
-                profile_name: &profile_name,
-                agent_identity: &agent_identity,
-                profile: &profile,
-                definition: &definition,
-                realm_profile_store: realm_profile_store.as_ref(),
-                external_tools,
-                compaction_curator_override,
-                context,
-                labels,
-                additional_instructions,
-                shell_env,
-                mob_tool_authority_context: None,
-                mob_incarnation: Some(mob_incarnation),
-                inherited_tool_filter,
-                tool_access_policy,
-                system_prompt_override,
+        let mut config = build::build_resumed_agent_config_under(
+            build::BuildResumedAgentConfigParams {
+                base: build::BuildAgentConfigParams {
+                    mob_id: &definition.id,
+                    profile_name: &profile_name,
+                    agent_identity: &agent_identity,
+                    profile: &profile,
+                    definition: &definition,
+                    realm_profile_store: realm_profile_store.as_ref(),
+                    external_tools,
+                    compaction_curator_override,
+                    context,
+                    labels,
+                    additional_instructions,
+                    shell_env,
+                    mob_tool_authority_context: None,
+                    mob_incarnation: Some(mob_incarnation),
+                    inherited_tool_filter,
+                    tool_access_policy,
+                    system_prompt_override,
+                },
+                expected_session_id: &resume_id,
+                resume_from_role: resume_from_role.as_ref(),
+                resumed_session: stored_session,
             },
-            expected_session_id: &resume_id,
-            resume_from_role: resume_from_role.as_ref(),
-            resumed_session: stored_session,
-        })
+            &tool_discovery,
+        )
         .await?;
         super::tools::attach_declared_bundle_tools(&mut config, bundle_tools);
         config.tool_dispatch_admission = tool_dispatch_admission;
@@ -10658,6 +10984,11 @@ pub(super) struct MobActor {
     /// sole source of route intent.
     pub(super) host_runtime_incarnations:
         BTreeMap<mob_dsl::HostId, super::bridge_protocol::BridgeHostRuntimeIncarnation>,
+    /// The declared host records whose capability refresh MobMachine
+    /// deferred because the mob does not run, by host. Log-only and
+    /// volatile: it says whether a deferral is reported as a warning (the
+    /// first for that record) or not (its repeats at the status polls).
+    pub(super) deferred_host_facts_refreshes: DeferredHostFactsRefreshes,
     pub(super) next_peer_delivery_ticket: PeerDeliveryId,
     pub(super) peer_delivery_tasks: tokio::task::JoinSet<PeerDeliveryCompletion>,
     pub(super) peer_delivery_inflight: BTreeMap<PeerDeliveryId, PeerDeliveryInflight>,
@@ -28734,14 +29065,15 @@ impl MobActor {
     /// The reconcile queue's only writer. A composition that holds
     /// reconciliation back queues nothing, whatever asks for a pass: the
     /// start scan, the safety scan, a host's command or a retry. It says so
-    /// once per start.
+    /// once per start, in a warning, as every line of a candidate's census
+    /// is: an operator who reads warnings alone sees what it held back.
     fn enqueue_identity_reconcile(&mut self, identity: AgentIdentity) {
         if self.identity_reconcile_withheld() {
             if !std::mem::replace(
                 &mut self.identity_reconcile_withheld_census.reconcile_said,
                 true,
             ) {
-                tracing::info!(
+                tracing::warn!(
                     mob_id = %self.definition.id,
                     agent_identity = %identity,
                     "identity reconciliation held back: this composition of the mob does not \
@@ -29055,13 +29387,14 @@ impl MobActor {
     ) {
         // The status rows are the speaking composition's. A composition that
         // holds reconciliation back records no decision, an intent row its
-        // scans cannot read included, and says so once per start.
+        // scans cannot read included, and says so once per start, in a
+        // warning.
         if self.identity_reconcile_withheld() {
             if !std::mem::replace(
                 &mut self.identity_reconcile_withheld_census.status_said,
                 true,
             ) {
-                tracing::info!(
+                tracing::warn!(
                     mob_id = %self.definition.id,
                     agent_identity = %identity,
                     decision = ?decision,
@@ -36904,18 +37237,36 @@ impl MobActor {
                 entry.role.as_str(),
                 entry.agent_identity.as_str(),
             )?;
-            let recovery_expectation = match self.dsl_authority.state().member_state_markers.get(
-                &mob_dsl::AgentRuntimeId::from_domain(&entry.agent_runtime_id),
-            ) {
+            // MobMachine marks a placed member `Retiring` when its retirement
+            // starts and `Active` when a start replays its committed spawn.
+            // The spawn itself marks nothing, so a member placed since this
+            // process started carries no mark until it retires. Where
+            // MobMachine holds this incarnation as its identity's live
+            // runtime, no mark is an active member, which is how every other
+            // reader of the marks takes it. No mark on anything else stays
+            // refused.
+            let runtime_id = mob_dsl::AgentRuntimeId::from_domain(&entry.agent_runtime_id);
+            let machine = self.machine_projection_for_identity(&entry.agent_identity);
+            let live_incarnation =
+                machine.live_runtime && machine.runtime_id.as_ref() == Some(&runtime_id);
+            let recovery_expectation = match self
+                .dsl_authority
+                .state()
+                .member_state_markers
+                .get(&runtime_id)
+            {
                 Some(mob_dsl::MobMemberState::Active) => {
                     super::provisioner::PlacedOperationRecoveryExpectation::Active
                 }
                 Some(mob_dsl::MobMemberState::Retiring) => {
                     super::provisioner::PlacedOperationRecoveryExpectation::Retiring
                 }
-                marker => {
+                None if live_incarnation => {
+                    super::provisioner::PlacedOperationRecoveryExpectation::Active
+                }
+                None => {
                     return Err(MobError::Internal(format!(
-                        "restore: placed member '{}' has incompatible machine state marker {marker:?}",
+                        "restore: placed member '{}' has incompatible machine state marker None",
                         entry.agent_identity
                     )));
                 }
@@ -38459,6 +38810,20 @@ impl MobActor {
         }
         let entry = outcome.entry.clone();
         if let Err(error) = self.apply_member_readiness_outcomes(vec![outcome]).await {
+            // The recovery's own readiness step outlasted its bound: the
+            // member it revived is Live and is woken again on its live
+            // session, as the readiness passes wake such a member. Where
+            // MobMachine authorizes no revival, the failure is recorded as
+            // any other.
+            if readiness_step_outlasted_its_bound(&error)
+                && self.wake_live_member_again_after_readiness_bound(
+                    &entry,
+                    &error,
+                    "right after the start",
+                )
+            {
+                return;
+            }
             self.record_startup_recovery_failure(cause, &entry, &error)
                 .await;
         }
@@ -39581,10 +39946,11 @@ impl MobActor {
             None => None,
         };
         let mounts = spawn_preparation::LocalToolMounts::prepare(
-            self, &profile,
+            self, &profile_name, &profile,
             matches!(&profile_inputs, spawn_preparation::LocalProfileInputs::StoreOwnedResume(_)),
             per_spawn_external_tools.clone(),
-        );
+        )
+        .await;
         let fallback_prompt = self.fallback_spawn_prompt(&profile_name, &agent_identity);
         // A held setup whose bound ended while this command waited for the
         // actor, or during the inline preparation above, stops before any
@@ -39946,9 +40312,19 @@ impl MobActor {
                         agent_identity.as_str(),
                     )?;
 
-                    let (external_tools, bundle_tools) = mounts.resolve(&profile);
+                    let (local_tools, bundle_tools) = mounts
+                        .resolve(
+                            &preparation_context.definition,
+                            preparation_context.realm_profile_store.as_ref(),
+                            &profile_name,
+                            &profile,
+                        )
+                        .await;
                     if matches!(&selected_binding, crate::RuntimeBinding::Session) {
-                        let external_tools = external_tools?;
+                        let spawn_preparation::LocalTools {
+                            external_tools,
+                            tool_discovery,
+                        } = local_tools?;
                         let deferred = DeferredResumeProvision {
                             definition: preparation_context.definition.clone(),
                             mob_incarnation: preparation_context.incarnation,
@@ -39957,6 +40333,7 @@ impl MobActor {
                             agent_identity: agent_identity.clone(),
                             profile,
                             external_tools,
+                            tool_discovery,
                             bundle_tools,
                             compaction_curator_override: compaction_curator_override.clone(),
                             context,
@@ -40032,8 +40409,11 @@ impl MobActor {
                     let inherited_tool_filter = tool_handoff.for_session(&authorized_resume.session, &resume_id)?;
                     let stored_session = *authorized_resume.session.clone();
 
-                    let external_tools = external_tools?;
-                    let mut config = build::build_resumed_agent_config(
+                    let spawn_preparation::LocalTools {
+                        external_tools,
+                        tool_discovery,
+                    } = local_tools?;
+                    let mut config = build::build_resumed_agent_config_under(
                         build::BuildResumedAgentConfigParams {
                             base: build::BuildAgentConfigParams {
                                 mob_id: &preparation_context.definition.id,
@@ -40060,6 +40440,7 @@ impl MobActor {
                             resume_from_role: resume_from_role.as_ref(),
                             resumed_session: stored_session,
                         },
+                        &tool_discovery,
                     )
                     .await?;
                     super::tools::attach_declared_bundle_tools(&mut config, bundle_tools);
@@ -40133,33 +40514,46 @@ impl MobActor {
                 )));
             }
 
-            let (external_tools, bundle_tools) = mounts.resolve(&profile);
-            let external_tools = external_tools?;
+            let (local_tools, bundle_tools) = mounts
+                .resolve(
+                    &preparation_context.definition,
+                    preparation_context.realm_profile_store.as_ref(),
+                    &profile_name,
+                    &profile,
+                )
+                .await;
+            let spawn_preparation::LocalTools {
+                external_tools,
+                tool_discovery,
+            } = local_tools?;
             tracing::debug!(
                 mob_id = %preparation_context.definition.id,
                 agent_identity = %agent_identity,
                 profile = %profile_name,
                 "MobActor::enqueue_spawn external tools resolved"
             );
-            let mut config = build::build_agent_config(build::BuildAgentConfigParams {
-                mob_id: &preparation_context.definition.id,
-                profile_name: &profile_name,
-                agent_identity: &agent_identity,
-                profile: &profile,
-                definition: &preparation_context.definition,
-                realm_profile_store: preparation_context.realm_profile_store.as_ref(),
-                external_tools,
-                compaction_curator_override,
-                context,
-                labels: labels.clone(),
-                additional_instructions,
-                shell_env,
-                mob_tool_authority_context: None,
-                mob_incarnation: Some(preparation_context.incarnation),
-                inherited_tool_filter,
-                tool_access_policy,
-                system_prompt_override,
-            })
+            let mut config = build::build_agent_config_under(
+                build::BuildAgentConfigParams {
+                    mob_id: &preparation_context.definition.id,
+                    profile_name: &profile_name,
+                    agent_identity: &agent_identity,
+                    profile: &profile,
+                    definition: &preparation_context.definition,
+                    realm_profile_store: preparation_context.realm_profile_store.as_ref(),
+                    external_tools,
+                    compaction_curator_override,
+                    context,
+                    labels: labels.clone(),
+                    additional_instructions,
+                    shell_env,
+                    mob_tool_authority_context: None,
+                    mob_incarnation: Some(preparation_context.incarnation),
+                    inherited_tool_filter,
+                    tool_access_policy,
+                    system_prompt_override,
+                },
+                &tool_discovery,
+            )
             .await?;
             super::tools::attach_declared_bundle_tools(&mut config, bundle_tools);
             config.tool_dispatch_admission = tool_dispatch_admission.clone();
@@ -43963,8 +44357,12 @@ impl MobActor {
             agent_identity,
         )?;
         let runtime_mode = normalize_runtime_mode_for_binding(runtime_mode, &selected_binding);
-        let external_tools =
-            self.external_tools_for_profile(&profile, per_spawn_external_tools.clone())?;
+        let tool_discovery = self.member_tool_discovery(&profile_name, &profile).await?;
+        let external_tools = self.external_tools_for_profile(
+            &profile,
+            &tool_discovery,
+            per_spawn_external_tools.clone(),
+        )?;
         let labels = labels.unwrap_or_default();
         let build_profile = super::member_grant_gate::member_build_profile(
             self.identity.as_ref(),
@@ -43975,25 +44373,28 @@ impl MobActor {
             &profile,
         )
         .await?;
-        let mut config = build::build_agent_config(build::BuildAgentConfigParams {
-            mob_id: &self.definition.id,
-            profile_name: &profile_name,
-            agent_identity,
-            profile: &build_profile,
-            definition: &self.definition,
-            realm_profile_store: self.realm_profile_store.as_ref(),
-            external_tools,
-            compaction_curator_override,
-            context,
-            labels: Some(labels.clone()),
-            additional_instructions,
-            shell_env,
-            mob_tool_authority_context: None,
-            mob_incarnation: Some(self.incarnation),
-            inherited_tool_filter,
-            tool_access_policy,
-            system_prompt_override,
-        })
+        let mut config = build::build_agent_config_under(
+            build::BuildAgentConfigParams {
+                mob_id: &self.definition.id,
+                profile_name: &profile_name,
+                agent_identity,
+                profile: &build_profile,
+                definition: &self.definition,
+                realm_profile_store: self.realm_profile_store.as_ref(),
+                external_tools,
+                compaction_curator_override,
+                context,
+                labels: Some(labels.clone()),
+                additional_instructions,
+                shell_env,
+                mob_tool_authority_context: None,
+                mob_incarnation: Some(self.incarnation),
+                inherited_tool_filter,
+                tool_access_policy,
+                system_prompt_override,
+            },
+            &tool_discovery,
+        )
         .await?;
         super::tools::attach_declared_bundle_tools(
             &mut config,
@@ -61684,17 +62085,41 @@ impl MobActor {
     /// generated persistence witness. Exact machine+store replay is pure;
     /// drift writes durable truth by CAS/reread before publishing the prepared
     /// machine transition.
+    ///
+    /// The actor ends only from the durable write on. Everything before it
+    /// (the reads, MobMachine's answer to the input, its witness) has written
+    /// nothing: a failure there is an ordinary error of the caller's
+    /// observation or command, and MobMachine's refusal of the input in a mob
+    /// that does not run is no error but a refresh that waits
+    /// ([`HostFactsRefresh::Deferred`]).
     async fn refresh_current_host_facts(
         &mut self,
         host_id: &mob_dsl::HostId,
         capabilities: &super::handle::HostCapabilityReport,
         context: &'static str,
-    ) -> Result<bool, MobError> {
+    ) -> Result<HostFactsRefresh, MobError> {
+        let write = match self
+            .plan_host_facts_refresh(host_id, capabilities, context)
+            .await?
+        {
+            HostFactsRefreshPlan::Unchanged => {
+                self.deferred_host_facts_refreshes.clear(host_id);
+                return Ok(HostFactsRefresh::Unchanged);
+            }
+            HostFactsRefreshPlan::Deferred { phase, declared } => {
+                self.report_deferred_host_facts_refresh(host_id, phase, &declared, context);
+                return Ok(HostFactsRefresh::Deferred { phase });
+            }
+            HostFactsRefreshPlan::Write(write) => write,
+        };
         match self
-            .refresh_current_host_facts_inner(host_id, capabilities, context)
+            .write_planned_host_facts(host_id, *write, context)
             .await
         {
-            Ok(changed) => Ok(changed),
+            Ok(()) => {
+                self.deferred_host_facts_refreshes.clear(host_id);
+                Ok(HostFactsRefresh::Refreshed)
+            }
             Err(error) => {
                 Err(self.durable_uncertainty_fail_stop.record(MobError::Internal(format!(
                     "{context}: authenticated host facts for '{}' could not converge durably: {error}; actor is fail-stopping for cold recovery",
@@ -61704,12 +62129,47 @@ impl MobActor {
         }
     }
 
-    async fn refresh_current_host_facts_inner(
+    /// Say that a host facts refresh waits for the mob to run: at WARN for
+    /// the first deferral of a declared record, at DEBUG for its repeats
+    /// (the status poll meets the same record every few seconds for as long
+    /// as the mob does not run).
+    fn report_deferred_host_facts_refresh(
         &mut self,
+        host_id: &mob_dsl::HostId,
+        phase: mob_dsl::MobPhase,
+        declared: &crate::store::MobHostAuthorityRecord,
+        context: &'static str,
+    ) {
+        if self.deferred_host_facts_refreshes.note(host_id, declared) {
+            tracing::warn!(
+                mob_id = %self.definition.id,
+                host = %host_id.as_str(),
+                phase = ?phase,
+                context,
+                "bound host declares another capability record than the recorded one; \
+                 a host's record is taken only while the mob runs, so the recorded one \
+                 stays until the first status poll after the mob runs again"
+            );
+        } else {
+            tracing::debug!(
+                mob_id = %self.definition.id,
+                host = %host_id.as_str(),
+                phase = ?phase,
+                context,
+                "host capability refresh still waits for the mob to run"
+            );
+        }
+    }
+
+    /// The first half of a host facts refresh: read the binding and the
+    /// stored record, and ask MobMachine for the transition. It writes
+    /// nothing, so every error it returns is an ordinary one.
+    async fn plan_host_facts_refresh(
+        &self,
         host_id: &mob_dsl::HostId,
         capabilities: &super::handle::HostCapabilityReport,
         context: &'static str,
-    ) -> Result<bool, MobError> {
+    ) -> Result<HostFactsRefreshPlan, MobError> {
         let (pubkey, endpoint, epoch, binding_generation) = {
             let state = self.dsl_authority.state();
             (
@@ -61758,7 +62218,7 @@ impl MobActor {
         if durable.as_ref() == Some(&record)
             && Self::machine_host_facts_match_record(self.dsl_authority.state(), host_id, &record)
         {
-            return Ok(false);
+            return Ok(HostFactsRefreshPlan::Unchanged);
         }
 
         let live_endpoint = capabilities
@@ -61766,26 +62226,51 @@ impl MobActor {
             .as_deref()
             .map(Self::live_ws_endpoint_from_wire)
             .transpose()?;
-        let prepared = self.prepare_dsl_input_transition(
-            mob_dsl::MobMachineInput::RefreshHostCapabilities {
-                host_id: host_id.clone(),
-                epoch,
-                binding_generation,
-                protocol_min: capabilities.protocol_min,
-                protocol_max: capabilities.protocol_max,
-                engine_version: capabilities.engine_version.clone(),
-                durable_sessions: capabilities.durable_sessions,
-                autonomous_members: capabilities.autonomous_members,
-                hard_cancel_member: capabilities.hard_cancel_member,
-                tracked_input_cancel: capabilities.tracked_input_cancel,
-                memory_store: capabilities.memory_store,
-                mcp: capabilities.mcp,
-                resolvable_providers: capabilities.resolvable_providers.clone(),
-                approval_forwarding: capabilities.approval_forwarding,
-                live_endpoint,
-            },
-            context,
-        )?;
+        let input = mob_dsl::MobMachineInput::RefreshHostCapabilities {
+            host_id: host_id.clone(),
+            epoch,
+            binding_generation,
+            protocol_min: capabilities.protocol_min,
+            protocol_max: capabilities.protocol_max,
+            engine_version: capabilities.engine_version.clone(),
+            durable_sessions: capabilities.durable_sessions,
+            autonomous_members: capabilities.autonomous_members,
+            hard_cancel_member: capabilities.hard_cancel_member,
+            tracked_input_cancel: capabilities.tracked_input_cancel,
+            memory_store: capabilities.memory_store,
+            mcp: capabilities.mcp,
+            resolvable_providers: capabilities.resolvable_providers.clone(),
+            approval_forwarding: capabilities.approval_forwarding,
+            live_endpoint,
+        };
+        let input_debug = format!("{input:?}");
+        let mut authority = self.dsl_authority.prepare_authority();
+        let transition = match mob_dsl::MobMachineMutator::apply(&mut authority, input) {
+            Ok(transition) => transition,
+            // MobMachine declares this input for a running mob only, so its
+            // refusal in another phase says that the mob does not run,
+            // whatever its other guards would say. The phase is MobMachine's
+            // own, from its typed answer: the shell reads none. Once the
+            // input has an arm in another phase, a refusal in that phase is
+            // another guard's and this arm must no longer take it.
+            Err(mob_dsl::MobMachineTransitionError::GuardRejected { phase, .. })
+                if phase != mob_dsl::MobPhase::Running =>
+            {
+                return Ok(HostFactsRefreshPlan::Deferred {
+                    phase,
+                    declared: Box::new(record),
+                });
+            }
+            Err(error) => {
+                return Err(MobError::Internal(format!(
+                    "DSL authority prepare ({context}) rejected {input_debug}: {error}"
+                )));
+            }
+        };
+        let prepared = PreparedDslTransition {
+            authority,
+            transition,
+        };
         let witnessed = prepared.transition.effects().iter().any(|effect| {
             matches!(
                 effect,
@@ -61807,6 +62292,32 @@ impl MobActor {
             &record,
             &prepared.transition,
         )?;
+        Ok(HostFactsRefreshPlan::Write(Box::new(
+            PlannedHostFactsWrite {
+                durable,
+                record,
+                authority,
+                prepared,
+            },
+        )))
+    }
+
+    /// The second half of a host facts refresh: the durable write, then
+    /// MobMachine's commit. From its first statement on the store may hold
+    /// either record, so every error it returns ends the actor (the caller
+    /// records it).
+    async fn write_planned_host_facts(
+        &mut self,
+        host_id: &mob_dsl::HostId,
+        write: PlannedHostFactsWrite,
+        context: &'static str,
+    ) -> Result<(), MobError> {
+        let PlannedHostFactsWrite {
+            durable,
+            record,
+            authority,
+            prepared,
+        } = write;
         let written = match durable.as_ref() {
             Some(expected) => {
                 self.runtime_metadata
@@ -61837,7 +62348,7 @@ impl MobActor {
             }
         }
         self.commit_prepared_dsl_transition(prepared)?;
-        Ok(true)
+        Ok(())
     }
 
     /// §7.2 step 2: bind a member-host daemon to this mob.
@@ -62025,12 +62536,24 @@ impl MobActor {
                 bind.live_endpoint.clone(),
             )?;
             Self::enforce_host_capability_contract(&host_id, required_capabilities, &capabilities)?;
-            self.refresh_current_host_facts(
-                &host_id,
-                &capabilities,
-                "bound BindHost replay fact convergence",
-            )
-            .await?;
+            if let HostFactsRefresh::Deferred { phase } = self
+                .refresh_current_host_facts(
+                    &host_id,
+                    &capabilities,
+                    "bound BindHost replay fact convergence",
+                )
+                .await?
+            {
+                // The host is bound and answered, and it declares another
+                // record than the recorded one, which a mob that does not run
+                // cannot take. This bind's report would name facts the mob
+                // does not hold, so the bind is refused. Nothing was written,
+                // and the status poll takes the record once the mob runs.
+                return Err(MobError::WiringError(format!(
+                    "host '{}' is bound and declares another capability record than the recorded one; the mob is {phase:?}, and a bound host's record is taken only while the mob runs, at its next status poll",
+                    host_id.as_str()
+                )));
+            }
             if let Err(sweep_error) = self.observe_host_status(&host_id).await {
                 tracing::warn!(
                     mob_id = %self.definition.id,
@@ -63235,6 +63758,11 @@ impl MobActor {
             // is the only boundary allowed to re-establish the contract.
             return Err(self.durable_uncertainty_fail_stop.record(error));
         }
+        // A refresh MobMachine deferred (the mob does not run) is no failure
+        // of this observation: the host answered and authenticated, the
+        // recorded record stays, and nothing below reads a capability fact.
+        // The inventory goes on as it does for a host that declares the
+        // recorded record.
         self.refresh_current_host_facts(host_id, &capabilities, "periodic host capability refresh")
             .await?;
 
@@ -63654,10 +64182,28 @@ impl MobActor {
     /// Requested-only windows never reached a host binding and clear locally.
     /// Placed members keep `member_placement`; the §9 revival ladder owns
     /// re-placement.
+    ///
+    /// A stopped mob revokes as a running one does. A completed mob revokes
+    /// only inside its destroy: its history takes no revoke record after
+    /// `MobCompleted` unless `MobDestroying` stands before it
+    /// (`validate_host_authority_anchor_epoch_boundaries` refuses that
+    /// history at the next start), and a destroy journals `MobDestroying`
+    /// at its admission, before it revokes. MobMachine says the same: its
+    /// arm for a completed mob takes the revoke only once the destroy is
+    /// admitted. An operator's revoke of a completed mob is therefore
+    /// refused here, before a record is written and before anything is
+    /// sent, where the machine would refuse it after the host has answered.
+    /// The host is freed by the mob's destroy, or by a reset and a revoke
+    /// after it.
     async fn handle_revoke_host(
         &mut self,
         host_id_raw: &str,
     ) -> Result<super::handle::HostRevokeReport, MobError> {
+        // `state()` answers Destroyed from the destroy's admission on, so a
+        // destroy's own revokes of a completed mob pass this.
+        if self.state() == MobState::Completed {
+            return Err(self.invalid_transition_to(MobState::Running));
+        }
         let host_id = mob_dsl::HostId::from(host_id_raw.to_string());
         if let Some(anchor) = self
             .current_pending_host_bind_anchors()
@@ -64368,12 +64914,22 @@ impl MobActor {
             // the attempted epoch in the machine and the durable record. This
             // is fact-preserving, so it must not advance the actor-local
             // incarnation or invalidate legitimate in-flight orphan releases.
-            self.refresh_current_host_facts(
-                host_id,
-                &capabilities,
-                "same-epoch HostRebound replay fact convergence",
-            )
-            .await?;
+            if let HostFactsRefresh::Deferred { phase } = self
+                .refresh_current_host_facts(
+                    host_id,
+                    &capabilities,
+                    "same-epoch HostRebound replay fact convergence",
+                )
+                .await?
+            {
+                // Unchanged in effect: the caller ends the actor on every
+                // error of this absorption, one before the refresh's write
+                // included.
+                return Err(MobError::Internal(format!(
+                    "same-epoch HostRebound replay for host '{}' declares another capability record than the recorded one, which MobMachine does not take in phase {phase:?}",
+                    host_id.as_str()
+                )));
+            }
             if let Err(sweep_error) = self
                 .observe_host_status_as_authority(host_id, peer, next)
                 .await
@@ -69872,10 +70428,30 @@ impl MobActor {
         self.start_spawn_rollback(custody, material, owner).await
     }
 
-    /// Resolve profile-declared rust tool bundles to a dispatcher.
+    /// The tool discovery choice the build of a member of `role` carries on
+    /// `profile` (see [`crate::build::member_tool_discovery`]), for the
+    /// composition of that member's local tool sources.
+    async fn member_tool_discovery(
+        &self,
+        role: &ProfileName,
+        profile: &crate::profile::Profile,
+    ) -> Result<crate::build::MemberToolDiscovery, MobError> {
+        crate::build::member_tool_discovery(
+            &self.definition,
+            role,
+            profile,
+            self.realm_profile_store.as_ref(),
+        )
+        .await
+    }
+
+    /// Resolve profile-declared rust tool bundles to a dispatcher, under the
+    /// member build's own tool discovery choice
+    /// ([`Self::member_tool_discovery`]).
     fn external_tools_for_profile(
         &self,
         profile: &crate::profile::Profile,
+        tool_discovery: &crate::build::MemberToolDiscovery,
         per_spawn_external_tools: Option<Arc<dyn AgentToolDispatcher>>,
     ) -> Result<Option<Arc<dyn AgentToolDispatcher>>, MobError> {
         let default_tools = self
@@ -69884,6 +70460,7 @@ impl MobActor {
             .and_then(|p| p());
         compose_external_tools_for_profile(
             profile,
+            tool_discovery,
             &self.tool_bundles,
             self.mob_handle_for_tools(),
             default_tools,

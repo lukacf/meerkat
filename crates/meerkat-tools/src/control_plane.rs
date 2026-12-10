@@ -165,13 +165,6 @@ impl CatalogControlVisibilityProvider {
         let scope = guard.as_ref().ok_or(NoToolScope)?;
         scope.staged_session_filters().map_err(|_| NoToolScope)
     }
-
-    /// Whether the bound scope's staged session filters allow one name: one
-    /// read of [`Self::staged_session_filters`], for the load path, which
-    /// answers each name it is asked for by itself.
-    fn staged_session_filters_allow_name(&self, name: &str) -> Result<bool, NoToolScope> {
-        Ok(self.staged_session_filters()?.allows(name))
-    }
 }
 
 pub struct CatalogControlDispatcher {
@@ -300,6 +293,29 @@ impl CatalogControlDispatcher {
         Some(ToolVisibilityWitness {
             last_seen_provenance: Some(tool_provenance.clone()),
         })
+    }
+
+    /// Whether the session holds a load of `name`, applied at a boundary or
+    /// still staged, that was witnessed with another source than
+    /// `provenance` names. The comparison is the one tool visibility makes:
+    /// the source's kind and id, not the artifact. A load whose witness
+    /// names no source binds the name to none.
+    fn held_by_another_source(
+        visibility_state: &SessionToolVisibilityState,
+        name: &str,
+        provenance: &ToolProvenance,
+    ) -> bool {
+        let held = visibility_state
+            .active_requested_deferred_names
+            .contains(name)
+            || visibility_state
+                .staged_requested_deferred_names
+                .contains(name);
+        held && visibility_state
+            .requested_witnesses
+            .get(name)
+            .and_then(|witness| witness.last_seen_provenance.as_ref())
+            .is_some_and(|held_from| !held_from.same_source(provenance))
     }
 
     fn search_results(&self, args: SearchArgs) -> SearchResponse {
@@ -456,6 +472,13 @@ impl CatalogControlDispatcher {
         let mut accepted_authorities = BTreeMap::new();
         let mut noop_names = BTreeSet::new();
         let mut resolutions = Vec::new();
+        // The session's filters, composed at most once for the whole load:
+        // when the first name needs them, and not at all when no name does
+        // (a load of names that are unknown, inline or already asked for
+        // reads nothing). What that one read answered, an unreadable scope
+        // included, is what every name of this load is held against.
+        let mut session_filters: Option<Result<meerkat_core::ComposedToolFilter, NoToolScope>> =
+            None;
 
         for name in args.names {
             let Some(entry) = catalog
@@ -519,10 +542,11 @@ impl CatalogControlDispatcher {
                         });
                         continue;
                     }
-                    match self
-                        .visibility_provider
-                        .staged_session_filters_allow_name(&name)
-                    {
+                    let allowed = session_filters
+                        .get_or_insert_with(|| self.visibility_provider.staged_session_filters())
+                        .as_ref()
+                        .map(|filters| filters.allows(&name));
+                    match allowed {
                         Ok(true) => {}
                         Ok(false) => {
                             resolutions.push(ToolCatalogLoadResolution {
@@ -535,7 +559,7 @@ impl CatalogControlDispatcher {
                         }
                         // The scope authority could not project filter truth:
                         // fail closed, never compose a local fallback filter.
-                        Err(NoToolScope) => {
+                        Err(_) => {
                             resolutions.push(ToolCatalogLoadResolution {
                                 name,
                                 accepted: false,
@@ -554,6 +578,24 @@ impl CatalogControlDispatcher {
                             accepted_noop: false,
                             rejected_reason: Some(
                                 ToolCatalogLoadRejectedReason::TemporarilyUnavailable,
+                            ),
+                        });
+                        continue;
+                    }
+                    // A name the session holds a load of stays bound to the
+                    // source that load was witnessed with, and the generated
+                    // authority refuses a request for it from another source.
+                    // The name is refused here with its own reason, so that
+                    // the authority is not asked for a change it refuses and
+                    // the run goes on. The other names of this load are
+                    // still judged.
+                    if Self::held_by_another_source(&visibility_state, name.as_str(), provenance) {
+                        resolutions.push(ToolCatalogLoadResolution {
+                            name,
+                            accepted: false,
+                            accepted_noop: false,
+                            rejected_reason: Some(
+                                ToolCatalogLoadRejectedReason::HeldByAnotherSource,
                             ),
                         });
                         continue;
@@ -2142,6 +2184,52 @@ mod tests {
         );
     }
 
+    /// A load reads the session's filters once, however many names it is
+    /// asked for. With one read allowed, a load of all three deferred tools
+    /// accepts all three; the next load needs a read of its own and gets
+    /// none, so its name is refused as temporarily unavailable.
+    #[tokio::test]
+    async fn load_reads_the_session_filters_once() {
+        let (control, visibility_provider) = control_over_three_deferred();
+        visibility_provider.fail_filter_reads_after_for_test(1);
+        let names = [
+            "first_deferred_tool",
+            "second_deferred_tool",
+            "third_deferred_tool",
+        ];
+
+        let outcome = control
+            .dispatch(search_call(LOAD_TOOL_NAME, json!({ "names": names })))
+            .await
+            .unwrap();
+        let answer = outcome.result.text_content();
+        let response: LoadResponse = serde_json::from_str(&answer).unwrap();
+        assert_eq!(
+            response.accepted_names, names,
+            "one read of the filters serves the whole load: {answer}"
+        );
+
+        let outcome = control
+            .dispatch(search_call(
+                LOAD_TOOL_NAME,
+                json!({ "names": ["first_deferred_tool"] }),
+            ))
+            .await
+            .unwrap();
+        let answer = outcome.result.text_content();
+        let response: LoadResponse = serde_json::from_str(&answer).unwrap();
+        assert_eq!(
+            response.resolutions,
+            vec![ToolCatalogLoadResolution {
+                name: "first_deferred_tool".to_string(),
+                accepted: false,
+                accepted_noop: false,
+                rejected_reason: Some(ToolCatalogLoadRejectedReason::TemporarilyUnavailable),
+            }],
+            "the next load reads the filters again: {answer}"
+        );
+    }
+
     /// Gate (#201): with a `ToolScope` bound, behavior is unchanged — a valid
     /// deferred load is accepted and the `RequestDeferredTools` effect is
     /// emitted as before.
@@ -2335,6 +2423,179 @@ mod tests {
             outcome.session_effects.is_empty(),
             "mismatched deferred owner/provenance authority must not be staged"
         );
+    }
+
+    fn session_tool_of(name: &str, source: &str) -> Arc<ToolDef> {
+        Arc::new(ToolDef {
+            audience: Default::default(),
+            name: name.into(),
+            description: format!("{name} of {source}"),
+            input_schema: json!({ "type": "object" }),
+            provenance: Some(callback_provenance(source)),
+        })
+    }
+
+    /// A session that holds a load of a name from one source does not load a
+    /// same-name tool of another source: the name stays with its first
+    /// source. The control tool refuses that name itself with
+    /// `held_by_another_source`, for a load a boundary applied and for one
+    /// still staged. It still judges the other names of the same load, and
+    /// its effect does not carry the refused name, so the machine is never
+    /// asked for a change it refuses.
+    #[tokio::test]
+    async fn load_refuses_a_name_the_session_holds_from_another_source() {
+        for applied in [true, false] {
+            let first = session_tool_of("orders_lookup", "first");
+            let second = session_tool_of("orders_lookup", "second");
+            let beside = session_tool_of("stock_count", "first");
+            let scope = generated_visibility_scope(
+                vec![Arc::clone(&first), Arc::clone(&beside)].into(),
+                ["orders_lookup".into(), "stock_count".into()]
+                    .into_iter()
+                    .collect(),
+            );
+            scope
+                .add_requested_deferred_authorities(&[
+                    meerkat_core::DeferredToolLoadAuthority::new(
+                        "orders_lookup",
+                        meerkat_core::ToolVisibilityWitness {
+                            last_seen_provenance: first.provenance.clone(),
+                        },
+                    ),
+                ])
+                .expect("the load from the first source is accepted");
+            if applied {
+                scope
+                    .apply_staged(vec![Arc::clone(&first), Arc::clone(&beside)].into())
+                    .expect("a boundary applies the load");
+                scope
+                    .apply_staged(vec![Arc::clone(&second), Arc::clone(&beside)].into())
+                    .expect("a boundary takes the second source's tool");
+            }
+            let dispatcher = Arc::new(ExactCatalogDispatcher {
+                tools: vec![Arc::clone(&second), Arc::clone(&beside)].into(),
+                catalog: vec![
+                    ToolCatalogEntry::session_deferred(
+                        Arc::clone(&second),
+                        true,
+                        callback_provenance("second"),
+                    ),
+                    ToolCatalogEntry::session_deferred(
+                        Arc::clone(&beside),
+                        true,
+                        callback_provenance("first"),
+                    ),
+                ]
+                .into(),
+                pending_sources: Arc::from([]),
+                may_require_control_plane: false,
+            });
+            let visibility_provider = Arc::new(CatalogControlVisibilityProvider::new());
+            visibility_provider.set_scope(scope);
+            let control = CatalogControlDispatcher::new(dispatcher, visibility_provider);
+
+            let outcome = control
+                .dispatch(search_call(
+                    LOAD_TOOL_NAME,
+                    json!({ "names": ["orders_lookup", "stock_count"] }),
+                ))
+                .await
+                .unwrap();
+            let answer: serde_json::Value =
+                serde_json::from_str(&outcome.result.text_content()).unwrap();
+
+            assert_eq!(
+                answer["accepted_names"],
+                json!(["stock_count"]),
+                "applied {applied}: only the other name of the load is accepted: {answer}"
+            );
+            assert_eq!(
+                answer["resolutions"],
+                json!([
+                    {
+                        "name": "orders_lookup",
+                        "accepted": false,
+                        "rejected_reason": "held_by_another_source"
+                    },
+                    { "name": "stock_count", "accepted": true }
+                ]),
+                "applied {applied}: the held name is refused with its cause, the other is judged"
+            );
+            assert_eq!(outcome.session_effects.len(), 1, "applied {applied}");
+            let effect = serde_json::to_value(&outcome.session_effects[0]).unwrap();
+            assert_eq!(effect["effect_type"], "request_deferred_tools");
+            let asked = effect["authorities"]
+                .as_array()
+                .expect("the effect lists its authorities")
+                .iter()
+                .map(|authority| authority["name"].clone())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                asked,
+                vec![json!("stock_count")],
+                "applied {applied}: the machine is not asked for the refused name"
+            );
+        }
+    }
+
+    /// A CONTROL for the comparison the refusal makes: the source's kind and
+    /// id, not the artifact. A name the session holds a staged load of from
+    /// the same source, witnessed before that source named an artifact, is
+    /// not refused as held by another source: the load is accepted with the
+    /// witness of the tool as it is mounted now.
+    #[tokio::test]
+    async fn load_does_not_refuse_a_name_held_from_the_same_source_under_another_artifact() {
+        let loaded = session_tool_of("orders_lookup", "first");
+        let mut mounted = (*loaded).clone();
+        mounted.provenance = mounted.provenance.map(|provenance| {
+            provenance.with_artifact(
+                meerkat_core::types::ToolArtifactRef::new("pkg.orders", "sha256:aa").unwrap(),
+            )
+        });
+        let mounted = Arc::new(mounted);
+        let scope = generated_visibility_scope(
+            vec![Arc::clone(&loaded)].into(),
+            ["orders_lookup".into()].into_iter().collect(),
+        );
+        scope
+            .add_requested_deferred_authorities(&[meerkat_core::DeferredToolLoadAuthority::new(
+                "orders_lookup",
+                meerkat_core::ToolVisibilityWitness {
+                    last_seen_provenance: loaded.provenance.clone(),
+                },
+            )])
+            .expect("the load is accepted");
+        let dispatcher = Arc::new(ExactCatalogDispatcher {
+            tools: vec![Arc::clone(&mounted)].into(),
+            catalog: vec![ToolCatalogEntry::session_deferred(
+                Arc::clone(&mounted),
+                true,
+                mounted.provenance.clone().expect("a sourced tool"),
+            )]
+            .into(),
+            pending_sources: Arc::from([]),
+            may_require_control_plane: false,
+        });
+        let visibility_provider = Arc::new(CatalogControlVisibilityProvider::new());
+        visibility_provider.set_scope(scope);
+        let control = CatalogControlDispatcher::new(dispatcher, visibility_provider);
+
+        let outcome = control
+            .dispatch(search_call(
+                LOAD_TOOL_NAME,
+                json!({ "names": ["orders_lookup"] }),
+            ))
+            .await
+            .unwrap();
+        let answer: serde_json::Value =
+            serde_json::from_str(&outcome.result.text_content()).unwrap();
+
+        assert_eq!(
+            answer["resolutions"],
+            json!([{ "name": "orders_lookup", "accepted": true }]),
+            "the same source under another artifact is not another source: {answer}"
+        );
+        assert_eq!(outcome.session_effects.len(), 1);
     }
 
     #[tokio::test]

@@ -813,6 +813,283 @@ async fn a_filter_blocked_deferred_tool_is_refused_at_load_and_at_call() {
     );
 }
 
+const OVERLAY_TOOL: &str = "ledger_export";
+const OVERLAY_OTHER_TOOL: &str = "ledger_import";
+const OVERLAY_THIRD_TOOL: &str = "mail_send";
+
+/// One scripted answer: the tool calls the model makes, as (id, name,
+/// arguments).
+type ScriptedCalls = Vec<(&'static str, &'static str, serde_json::Value)>;
+
+/// A scripted model that answers each request with the next list of tool
+/// calls, or with a final text once none is left, and keeps the tool names
+/// each request offered.
+struct ScriptedCallsClient {
+    steps: Mutex<std::collections::VecDeque<ScriptedCalls>>,
+    seen_tools: Mutex<Vec<Vec<String>>>,
+}
+
+impl ScriptedCallsClient {
+    fn new() -> Self {
+        Self {
+            steps: Mutex::new(std::collections::VecDeque::new()),
+            seen_tools: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn push(&self, calls: ScriptedCalls) {
+        self.steps.lock().unwrap().push_back(calls);
+    }
+
+    /// The tool names of every request since the last take.
+    fn take_seen(&self) -> Vec<Vec<String>> {
+        std::mem::take(&mut *self.seen_tools.lock().unwrap())
+    }
+}
+
+#[async_trait]
+impl AgentLlmClient for ScriptedCallsClient {
+    async fn stream_response(
+        &self,
+        _messages: &[meerkat_core::Message],
+        tools: &[Arc<ToolDef>],
+        _max_tokens: u32,
+        _temperature: Option<f32>,
+        _provider_params: Option<&meerkat_core::lifecycle::run_primitive::ProviderParamsOverride>,
+    ) -> Result<LlmStreamResult, AgentError> {
+        self.seen_tools.lock().unwrap().push(
+            tools
+                .iter()
+                .map(|tool| tool.name.to_string())
+                .collect::<Vec<_>>(),
+        );
+        let calls = self.steps.lock().unwrap().pop_front().unwrap_or_default();
+        if calls.is_empty() {
+            return Ok(LlmStreamResult::new(
+                vec![AssistantBlock::Text {
+                    text: "done".to_string(),
+                    meta: None,
+                }],
+                StopReason::EndTurn,
+                normalized_catalog_usage(),
+            ));
+        }
+        Ok(LlmStreamResult::new(
+            calls
+                .into_iter()
+                .map(|(id, name, args)| AssistantBlock::ToolUse {
+                    id: id.to_string(),
+                    name: name.into(),
+                    args: RawValue::from_string(args.to_string()).unwrap(),
+                    meta: None,
+                })
+                .collect(),
+            StopReason::ToolUse,
+            normalized_catalog_usage(),
+        ))
+    }
+
+    fn provider(&self) -> meerkat::Provider {
+        meerkat::Provider::Other
+    }
+
+    fn model(&self) -> &str {
+        "mock-model"
+    }
+}
+
+/// Whether the tool result for `id` is an error, and its text.
+fn tool_result_of(session: &Session, id: &str) -> (bool, String) {
+    session
+        .messages()
+        .iter()
+        .find_map(|message| match message {
+            meerkat_core::Message::ToolResults { results, .. } => {
+                results.iter().find(|result| result.tool_use_id == id)
+            }
+            _ => None,
+        })
+        .map(|result| (result.is_error, result.text_content()))
+        .unwrap_or_else(|| panic!("a tool result for {id}"))
+}
+
+/// A stated limit, pinned: a single turn's overlay is not one of the
+/// session's standing filters, and neither the search, the notice nor the
+/// load consults it. In a turn whose overlay blocks a deferred tool (by a
+/// deny list, or by an allow list that leaves it out) a search still finds
+/// the tool, the notice still offers it and a load of it is accepted, while
+/// no request of that turn carries its definition and a call of it in that
+/// turn is refused by the tool policy. The turn after it, without the
+/// overlay, sends the loaded tool and runs its call.
+#[tokio::test]
+async fn a_turn_overlay_that_blocks_a_deferred_tool_is_not_consulted_by_search_notice_or_load() {
+    for allow_list in [false, true] {
+        let tools = [
+            session_tool(OVERLAY_TOOL, "Export the ledger of an account"),
+            session_tool(OVERLAY_OTHER_TOOL, "Import a ledger file"),
+            session_tool(OVERLAY_THIRD_TOOL, "Send a mail message"),
+        ];
+        let session_dispatcher: Arc<dyn AgentToolDispatcher> = Arc::new(ExactCatalogDispatcher {
+            tools: tools.to_vec().into(),
+            catalog: tools
+                .iter()
+                .map(|tool| {
+                    ToolCatalogEntry::session_deferred(
+                        Arc::clone(tool),
+                        true,
+                        ToolProvenance {
+                            kind: ToolSourceKind::Callback,
+                            source_id: "test".into(),
+                            artifact: None,
+                        },
+                    )
+                })
+                .collect::<Vec<_>>()
+                .into(),
+        });
+        let visibility_provider = Arc::new(CatalogControlVisibilityProvider::new());
+        let control_dispatcher: Arc<dyn AgentToolDispatcher> =
+            Arc::new(CatalogControlDispatcher::new(
+                Arc::clone(&session_dispatcher),
+                Arc::clone(&visibility_provider),
+            ));
+        let composed: Arc<dyn AgentToolDispatcher> = Arc::new(DynamicToolComposite::new(vec![
+            session_dispatcher,
+            control_dispatcher,
+        ]));
+        let client = Arc::new(ScriptedCallsClient::new());
+        let build_client: Arc<dyn AgentLlmClient> = client.clone();
+        let store: Arc<dyn AgentSessionStore> = Arc::new(NoopAgentStore);
+        let mut agent = FacadeAgentBuilder::new()
+            .model("mock-model")
+            .provider(Provider::Other)
+            .build(build_client, composed, store)
+            .await
+            .expect("facade builder should route through AgentFactory");
+        visibility_provider.set_scope(agent.tool_scope().clone());
+
+        // The overlay of one turn: a deny list that names the tool, or an
+        // allow list that leaves it out.
+        let overlay = if allow_list {
+            meerkat_core::service::TurnToolOverlay {
+                allowed_tools: Some(vec![OVERLAY_OTHER_TOOL.into()]),
+                ..Default::default()
+            }
+        } else {
+            meerkat_core::service::TurnToolOverlay {
+                blocked_tools: Some(vec![OVERLAY_TOOL.into()]),
+                ..Default::default()
+            }
+        };
+        agent
+            .set_turn_tool_overlay(Some(overlay))
+            .expect("set the overlay of the turn");
+        client.push(vec![
+            ("search-all", SEARCH_TOOL_NAME, serde_json::json!({})),
+            (
+                "load-overlaid",
+                LOAD_TOOL_NAME,
+                serde_json::json!({ "names": [OVERLAY_TOOL] }),
+            ),
+            ("call-first", OVERLAY_TOOL, serde_json::json!({})),
+        ]);
+        client.push(vec![("call-second", OVERLAY_TOOL, serde_json::json!({}))]);
+        let result = agent.run("overlay turn".to_string().into()).await.unwrap();
+        assert_eq!(result.text, "done");
+
+        let overlay_turn = client.take_seen();
+        assert_eq!(
+            overlay_turn.len(),
+            3,
+            "allow list {allow_list}: two tool rounds, then the end"
+        );
+        assert!(
+            overlay_turn
+                .iter()
+                .all(|request| !request.iter().any(|name| name == OVERLAY_TOOL)),
+            "allow list {allow_list}: no request of the overlay turn carries the tool: \
+             {overlay_turn:?}"
+        );
+
+        let (search_failed, search_text) = tool_result_of(agent.session(), "search-all");
+        assert!(!search_failed, "{search_text}");
+        let found: serde_json::Value = serde_json::from_str(&search_text).unwrap();
+        assert_eq!(
+            found["results"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row["name"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            vec![OVERLAY_TOOL, OVERLAY_OTHER_TOOL, OVERLAY_THIRD_TOOL],
+            "allow list {allow_list}: the search still finds the tool: {search_text}"
+        );
+        assert_eq!(found["total_matches"], 3, "{search_text}");
+
+        let (load_failed, load_text) = tool_result_of(agent.session(), "load-overlaid");
+        assert!(!load_failed, "{load_text}");
+        assert_eq!(
+            load_text,
+            format!(
+                r#"{{"catalog_exact":true,"accepted_names":["{OVERLAY_TOOL}"],"noop_names":[],"resolutions":[{{"name":"{OVERLAY_TOOL}","accepted":true}}]}}"#
+            ),
+            "allow list {allow_list}: a load made in the overlay turn is accepted"
+        );
+
+        for id in ["call-first", "call-second"] {
+            let (failed, text) = tool_result_of(agent.session(), id);
+            assert!(
+                failed
+                    && text.contains("access_denied")
+                    && text.contains(&format!("Tool '{OVERLAY_TOOL}' is not allowed by policy")),
+                "allow list {allow_list}: {id} is refused by the tool policy: {text}"
+            );
+        }
+
+        let notices = agent
+            .session()
+            .messages()
+            .iter()
+            .filter_map(|message| match message {
+                meerkat_core::Message::SystemNotice(notice) => notice.body.clone(),
+                _ => None,
+            })
+            .filter(|body| body.starts_with("Deferred catalog changed at turn boundary:"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            notices,
+            vec![format!(
+                "Deferred catalog changed at turn boundary: new deferred tools available: \
+                 {OVERLAY_TOOL}, {OVERLAY_OTHER_TOOL}, {OVERLAY_THIRD_TOOL}"
+            )],
+            "allow list {allow_list}: the notice still offers the tool"
+        );
+
+        // The turn after it, without the overlay: the loaded tool is sent
+        // and its call runs.
+        agent
+            .set_turn_tool_overlay(None)
+            .expect("clear the overlay");
+        client.push(vec![("call-after", OVERLAY_TOOL, serde_json::json!({}))]);
+        let result = agent.run("next turn".to_string().into()).await.unwrap();
+        assert_eq!(result.text, "done");
+        let next_turn = client.take_seen();
+        assert!(
+            !next_turn.is_empty()
+                && next_turn
+                    .iter()
+                    .all(|request| request.iter().any(|name| name == OVERLAY_TOOL)),
+            "allow list {allow_list}: the turn after the overlay sends the loaded tool: \
+             {next_turn:?}"
+        );
+        let (failed, text) = tool_result_of(agent.session(), "call-after");
+        assert!(
+            !failed,
+            "allow list {allow_list}: the call after the overlay turn runs: {text}"
+        );
+    }
+}
+
 const FOUND_TOOL: &str = "calendar_create_event";
 const FOUND_DESCRIPTION: &str = "Create an event on a calendar";
 const DENIED_TOOL: &str = "calendar_delete_event";
@@ -1060,5 +1337,293 @@ async fn a_search_of_several_words_finds_a_permitted_tool_and_its_load_sends_the
             .flatten()
             .all(|tool| tool.name != DENIED_TOOL && tool.description != DENIED_DESCRIPTION),
         "no request carries the denied tool's definition: {seen:?}"
+    );
+}
+
+const SHADOWED_TOOL: &str = "orders_lookup";
+const BESIDE_TOOL: &str = "stock_count";
+
+fn tool_of_source(name: &str, source: &str) -> Arc<ToolDef> {
+    Arc::new(ToolDef {
+        audience: Default::default(),
+        name: name.into(),
+        description: format!("{name} of the {source} source"),
+        input_schema: serde_json::json!({ "type": "object" }),
+        provenance: Some(ToolProvenance {
+            kind: ToolSourceKind::Callback,
+            source_id: source.into(),
+            artifact: None,
+        }),
+    })
+}
+
+/// A session dispatcher with an exact catalog whose source of one name a host
+/// can change while the session lives. `orders_lookup` waits behind the
+/// catalog and is carried by the source `source` names; `stock_count` waits
+/// beside it, so that the catalog keeps deferring.
+struct SwappableSourceDispatcher {
+    source: Mutex<&'static str>,
+}
+
+impl SwappableSourceDispatcher {
+    fn tools_now(&self) -> Vec<Arc<ToolDef>> {
+        let source = *self.source.lock().unwrap();
+        vec![
+            tool_of_source(SHADOWED_TOOL, source),
+            tool_of_source(BESIDE_TOOL, "first"),
+        ]
+    }
+}
+
+#[async_trait]
+impl AgentToolDispatcher for SwappableSourceDispatcher {
+    fn tools(&self) -> Arc<[Arc<ToolDef>]> {
+        self.tools_now().into()
+    }
+
+    fn tool_catalog_capabilities(&self) -> ToolCatalogCapabilities {
+        ToolCatalogCapabilities {
+            exact_catalog: true,
+            may_require_catalog_control_plane: false,
+        }
+    }
+
+    fn tool_catalog(&self) -> Arc<[ToolCatalogEntry]> {
+        self.tools_now()
+            .into_iter()
+            .map(|tool| {
+                let provenance = tool.provenance.clone().expect("a sourced tool");
+                ToolCatalogEntry::session_deferred(tool, true, provenance)
+            })
+            .collect::<Vec<_>>()
+            .into()
+    }
+
+    async fn dispatch(
+        &self,
+        call: meerkat_core::ToolCallView<'_>,
+    ) -> Result<meerkat_core::ToolDispatchOutcome, meerkat_core::ToolError> {
+        Ok(ToolResult::new(
+            call.id.to_string(),
+            serde_json::json!({ "ran": call.name }).to_string(),
+            false,
+        )
+        .into())
+    }
+}
+
+/// An agent over a [`SwappableSourceDispatcher`] and the catalog control
+/// tools, with a scripted model, built from `session` when one is given and
+/// on a runtime registration when `on_registration` holds its bindings.
+async fn agent_over_a_swappable_source(
+    source: &Arc<SwappableSourceDispatcher>,
+    client: &Arc<ScriptedCallsClient>,
+    session: Option<Session>,
+    on_registration: Option<meerkat_core::RuntimeBuildMode>,
+) -> Result<meerkat::DynAgent, String> {
+    let session_dispatcher: Arc<dyn AgentToolDispatcher> = source.clone();
+    let visibility_provider = Arc::new(CatalogControlVisibilityProvider::new());
+    let control_dispatcher: Arc<dyn AgentToolDispatcher> = Arc::new(CatalogControlDispatcher::new(
+        Arc::clone(&session_dispatcher),
+        Arc::clone(&visibility_provider),
+    ));
+    let tools: Arc<dyn AgentToolDispatcher> = Arc::new(DynamicToolComposite::new(vec![
+        session_dispatcher,
+        control_dispatcher,
+    ]));
+    let build_client: Arc<dyn AgentLlmClient> = client.clone();
+    let store: Arc<dyn AgentSessionStore> = Arc::new(NoopAgentStore);
+    let mut builder = FacadeAgentBuilder::new()
+        .model("mock-model")
+        .provider(Provider::Other);
+    if let Some(session) = session {
+        builder = builder.resume_session(session);
+    }
+    if let Some(mode) = on_registration {
+        builder = builder.runtime_build_mode(mode);
+    }
+    let agent = builder
+        .build(build_client, tools, store)
+        .await
+        .map_err(|err| err.to_string())?;
+    visibility_provider.set_scope(agent.tool_scope().clone());
+    Ok(agent)
+}
+
+/// The next run of an agent built on a runtime registration is stamped as
+/// the runtime stamps the run of a content turn.
+fn stamp_the_next_run_as_a_runtime_turn(agent: &mut meerkat::DynAgent) {
+    agent.set_runtime_execution_kind(Some(
+        meerkat_core::lifecycle::RuntimeExecutionKind::ContentTurn,
+    ));
+}
+
+/// The turn in which the session loads `orders_lookup` from the source that
+/// carries it then, and is sent it.
+async fn load_from_the_first_source(agent: &mut meerkat::DynAgent, client: &ScriptedCallsClient) {
+    client.push(vec![(
+        "load-first",
+        LOAD_TOOL_NAME,
+        serde_json::json!({ "names": [SHADOWED_TOOL] }),
+    )]);
+    let result = agent.run("load it".to_string().into()).await.unwrap();
+    assert_eq!(result.text, "done");
+    let seen = client.take_seen();
+    assert!(
+        seen.last()
+            .is_some_and(|request| request.iter().any(|name| name == SHADOWED_TOOL)),
+        "the session is sent the tool it loaded from the first source: {seen:?}"
+    );
+}
+
+/// The turn after another source took the name: the model asks to load
+/// `orders_lookup` again, with `stock_count` in the same load, and then calls
+/// `orders_lookup`. Neither fails the run. The load refuses the held name
+/// with `held_by_another_source` and still accepts the other name; the call
+/// is refused like any call of a tool that is not offered; no request
+/// carries the other source's tool; the other name of the load is sent; and
+/// the turn ends.
+async fn the_shadowed_name_is_refused_and_the_run_goes_on(
+    agent: &mut meerkat::DynAgent,
+    client: &ScriptedCallsClient,
+) {
+    client.push(vec![(
+        "load-second",
+        LOAD_TOOL_NAME,
+        serde_json::json!({ "names": [SHADOWED_TOOL, BESIDE_TOOL] }),
+    )]);
+    client.push(vec![("call-second", SHADOWED_TOOL, serde_json::json!({}))]);
+    let result = agent
+        .run("load it again and call it".to_string().into())
+        .await
+        .expect("the run goes on after the refused load");
+    assert_eq!(result.text, "done");
+
+    let (load_failed, load_text) = tool_result_of(agent.session(), "load-second");
+    assert!(!load_failed, "the load answers as a load does: {load_text}");
+    let load: serde_json::Value = serde_json::from_str(&load_text).expect("the load answers JSON");
+    assert_eq!(
+        load["accepted_names"],
+        serde_json::json!([BESIDE_TOOL]),
+        "{load_text}"
+    );
+    assert_eq!(
+        load["resolutions"],
+        serde_json::json!([
+            {
+                "name": SHADOWED_TOOL,
+                "accepted": false,
+                "rejected_reason": "held_by_another_source"
+            },
+            { "name": BESIDE_TOOL, "accepted": true }
+        ]),
+        "the held name is refused with its cause and the other name is judged: {load_text}"
+    );
+
+    let (call_failed, call_text) = tool_result_of(agent.session(), "call-second");
+    assert!(
+        call_failed,
+        "a call of the other source's tool is refused: {call_text}"
+    );
+    let seen = client.take_seen();
+    assert!(
+        seen.iter().flatten().all(|name| name != SHADOWED_TOOL),
+        "no request carries the other source's tool: {seen:?}"
+    );
+    assert!(
+        seen.last()
+            .is_some_and(|request| request.iter().any(|name| name == BESIDE_TOOL)),
+        "the other name of the load is sent: {seen:?}"
+    );
+}
+
+/// A live change of the mounted tools. The session loads `orders_lookup`
+/// from one source; the host then mounts a same-name tool of another source
+/// in its place. The load stays with the first source, and the model's next
+/// load of the name does not fail the run.
+#[tokio::test]
+async fn a_load_of_a_name_another_source_took_is_refused_and_the_run_goes_on() {
+    let source = Arc::new(SwappableSourceDispatcher {
+        source: Mutex::new("first"),
+    });
+    let client = Arc::new(ScriptedCallsClient::new());
+    let mut agent = agent_over_a_swappable_source(&source, &client, None, None)
+        .await
+        .expect("the session builds");
+    load_from_the_first_source(&mut agent, &client).await;
+
+    *source.source.lock().unwrap() = "second";
+    the_shadowed_name_is_refused_and_the_run_goes_on(&mut agent, &client).await;
+}
+
+/// The same after the session is built again on the runtime registration it
+/// loaded the tool on, as a recovery path leaves one: the agent ends, the
+/// registration stays, and the session is built again from what it stored
+/// over tools in which another source carries the name. The registration
+/// holds the load, so the build is not refused, and the model's load of the
+/// name does not fail the run.
+#[tokio::test]
+async fn a_session_built_again_on_its_registration_beside_another_source_refuses_its_name() {
+    let source = Arc::new(SwappableSourceDispatcher {
+        source: Mutex::new("first"),
+    });
+    let client = Arc::new(ScriptedCallsClient::new());
+    let machine = meerkat_runtime::MeerkatMachine::ephemeral();
+    let session = Session::new();
+    let bindings = machine
+        .prepare_bindings(session.id().clone())
+        .await
+        .expect("the session's runtime registration");
+    let on_registration = || {
+        Some(meerkat_core::RuntimeBuildMode::SessionOwned(
+            bindings.clone(),
+        ))
+    };
+
+    let mut agent =
+        agent_over_a_swappable_source(&source, &client, Some(session), on_registration())
+            .await
+            .expect("the session builds on its registration");
+    stamp_the_next_run_as_a_runtime_turn(&mut agent);
+    load_from_the_first_source(&mut agent, &client).await;
+    let stored = agent.session().clone();
+    drop(agent);
+
+    *source.source.lock().unwrap() = "second";
+    let mut rebuilt =
+        agent_over_a_swappable_source(&source, &client, Some(stored), on_registration())
+            .await
+            .expect("the session is built again on its registration beside the other source");
+    stamp_the_next_run_as_a_runtime_turn(&mut rebuilt);
+    the_shadowed_name_is_refused_and_the_run_goes_on(&mut rebuilt, &client).await;
+}
+
+/// A cold start is another matter, and stays as it was. A new owner holds no
+/// load, so the load the session stored is held against the tool the build
+/// mounts: built again from what it stored over tools in which another
+/// source carries the name behind the catalog, the session is refused at the
+/// restore of its tool visibility.
+#[tokio::test]
+async fn a_session_built_again_at_a_cold_start_beside_another_source_is_refused() {
+    let source = Arc::new(SwappableSourceDispatcher {
+        source: Mutex::new("first"),
+    });
+    let client = Arc::new(ScriptedCallsClient::new());
+    let mut agent = agent_over_a_swappable_source(&source, &client, None, None)
+        .await
+        .expect("the session builds");
+    load_from_the_first_source(&mut agent, &client).await;
+    let stored = agent.session().clone();
+    drop(agent);
+
+    *source.source.lock().unwrap() = "second";
+    let refusal = agent_over_a_swappable_source(&source, &client, Some(stored), None)
+        .await
+        .err()
+        .expect("a cold start beside the other source's waiting tool is refused");
+    assert!(
+        refusal.contains("failed to restore canonical tool visibility state")
+            && refusal.contains("ReplaceVisibilityState"),
+        "the refusal is the restore's: {refusal}"
     );
 }

@@ -75,6 +75,7 @@ import {
   IconButton,
   KitGlyph,
   cx,
+  drawerLayoutCoversMain,
   formatAbsoluteTime,
   humanizeEnum,
   plural,
@@ -1032,6 +1033,15 @@ export function WorkGraphPanel({
     setSelectedId(itemId);
     if (itemId) setActivityOpen(false);
   };
+  // An item's dependencies, opened from its drawer. They are a picture, so
+  // the drawer gives way where it does not sit beside the picture: on a pane
+  // too narrow for both the drawer lies over the picture's right, or over
+  // all of it. Where there is room the drawer stays beside it. A card of the
+  // picture opens its item's drawer again.
+  const showDependencies = (itemId: string | null) => {
+    if (itemId !== null && drawerLayoutCoversMain(measureRef.current?.closest(".workgraph"))) select(null);
+    setFocusChoice(itemId);
+  };
   // A link elsewhere opened an item (spec A4.7): the Graph shows it selected,
   // with its drawer, and pans it into view.
   const [revealRequest, setRevealRequest] = React.useState<{ id: string } | null>(null);
@@ -1104,6 +1114,16 @@ export function WorkGraphPanel({
   const visibleSet = shownView.shown;
   const contextSet = shownView.context;
   const openedGoals = React.useMemo(() => new Set(filter.openedGoals), [filter.openedGoals]);
+  const narrowed = workGraphFilterNarrows(filter);
+  // The goals drawn open although every item under them is finished: the
+  // ones a person opened and, while a filter narrows what is shown, all of
+  // them. The views then hold the matches and their goals alone, and a
+  // folded goal would count its matches and show none of them. (With every
+  // other hook of the panel, this one stands before the returns below.)
+  const unfoldedGoals = React.useMemo(
+    () => (narrowed ? new Set(model.frames.map((frame) => frame.id)) : openedGoals),
+    [narrowed, model, openedGoals],
+  );
 
   const shellProps = {
     className: "workgraph",
@@ -1168,7 +1188,6 @@ export function WorkGraphPanel({
   /// Finished rows were asked for and are not held yet.
   const finishedPending = wantFinished && !finishedHeld;
   const showFigures = !data.denied && !loading && ledgerHasItems;
-  const narrowed = workGraphFilterNarrows(filter);
   const nothingShown = shownView.shown.size === 0;
   /// The body shows items (a view of them), not a state on its own.
   const showsItems = !data.denied && !loading && model.items.size > 0 && !nothingShown;
@@ -1204,9 +1223,9 @@ export function WorkGraphPanel({
   const frameById = new Map(model.frames.map((frame) => [frame.id, frame]));
   const isContext = (itemId: string) => contextSet.has(itemId);
   /// A finished goal is listed by its card alone, also once finished items
-  /// are shown, until the person opens it.
+  /// are shown, until the person opens it or a filter narrows the list.
   const goalFolded = (goalId: string) =>
-    filter.showFinished && frameById.get(goalId)?.state === "done" && !openedGoals.has(goalId);
+    filter.showFinished && frameById.get(goalId)?.state === "done" && !unfoldedGoals.has(goalId);
   /// What a goal's card offers for the finished items under it: nothing
   /// while a filter narrows the list (they would not match it anyway).
   /// `hidden` is null while the finished rows are not held: the card then
@@ -1348,10 +1367,10 @@ export function WorkGraphPanel({
         onSelect={select}
         visible={visibleSet}
         context={contextSet}
-        openedGoals={openedGoals}
+        openedGoals={unfoldedGoals}
         onToggleGoal={(goalId) => setFilter(workGraphFilterToggle(filter, "openedGoals", goalId, !openedGoals.has(goalId)))}
         focusId={focusId}
-        onFocus={setFocusChoice}
+        onFocus={showDependencies}
         crossFrameLinks={allLinks ? "all" : "selected"}
         highlightCriticalPath={highlightCriticalPath}
         // Narrow panes draw compact cards (168 x 36) whatever the density.
@@ -1488,8 +1507,8 @@ export function WorkGraphPanel({
             onSelect={select}
             // The dependencies are a picture: the Graph draws them.
             onFocus={(itemId) => {
+              showDependencies(itemId);
               setViewMode("graph");
-              setFocusChoice(itemId);
             }}
           />
         ) : null}

@@ -2157,7 +2157,8 @@ async fn the_host_says_a_seat_ended_only_where_the_mob_knows_it() {
 
 /// The host door's caller is an operator of the host: it reads ONE order it
 /// is no party of by its id, and ends it where the host knows the holder's
-/// seat has ended. It lists nothing it is no party of, and it ends nothing
+/// seat has ended. Its own lists hold nothing it is no party of (the list
+/// of every order is another read, which says `all`), and it ends nothing
 /// while the holder sits in its seat.
 #[tokio::test]
 async fn the_host_door_reads_and_ends_an_order_between_two_members_as_an_operator() {
@@ -2229,7 +2230,7 @@ async fn the_host_door_reads_and_ends_an_order_between_two_members_as_an_operato
         "{accepted:?}"
     );
 
-    // The operator lists nothing it is no party of, in either part.
+    // The operator's own lists hold nothing it is no party of, in either part.
     for role in ["offerer", "acceptor"] {
         let listed = stdio(&host, LIST, json!({ "mine": role })).await;
         assert_eq!(result(&listed)["orders"], json!([]), "{role}: {listed}");

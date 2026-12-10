@@ -2147,8 +2147,9 @@ class MetaReleaseJobGraphTests(unittest.TestCase):
         "Re-resolve the packaged Meta crates against crates.io without building",
         "Package the Meta crates without a patch",
         "Reuse the candidate's floor record only if everything it binds still holds",
-        "Wait until every Core crate is on crates.io at the declared version",
+        "Wait until the Core crates Meta depends on are on crates.io at the declared version",
         "Build the packaged Meta crates against published Core",
+        "Compare the wait's crates with the crates the floor check resolved",
         "Bind the floor record",
     )
 
@@ -2178,14 +2179,17 @@ class MetaReleaseJobGraphTests(unittest.TestCase):
     def test_a_candidate_builds_and_binds_only_when_cores_crates_are_published(self):
         published = self.floor_steps("candidate", published="true")
         self.assertEqual(published, ["Check once whether every Core crate is on crates.io",
-                                     "Build the packaged Meta crates against published Core", "Bind the floor record"])
+                                     "Build the packaged Meta crates against published Core",
+                                     "Compare the wait's crates with the crates the floor check resolved",
+                                     "Bind the floor record"])
         self.assertEqual(self.floor_steps("candidate", published="false"),
                          ["Check once whether every Core crate is on crates.io"])
 
     def test_a_promotion_builds_unless_the_record_holds(self):
         full = ["Read the accepted candidate's floor record",
-                "Wait until every Core crate is on crates.io at the declared version",
-                "Build the packaged Meta crates against published Core"]
+                "Wait until the Core crates Meta depends on are on crates.io at the declared version",
+                "Build the packaged Meta crates against published Core",
+                "Compare the wait's crates with the crates the floor check resolved"]
         checks = ["Re-resolve the packaged Meta crates against crates.io without building",
                   "Package the Meta crates without a patch",
                   "Reuse the candidate's floor record only if everything it binds still holds"]
@@ -2858,7 +2862,7 @@ class MetaCiGateTests(unittest.TestCase):
                   for name, product in failed.items()),
                 *extra]
         return {"schema_version": 4, "validation_result": "failure", "plan": {"mode": "workspace"},
-                "product_evidence": {"version": 1, "plan_errors": 0, "failed_lanes": ["Main unit tests"], "jobs": jobs}}
+                "product_evidence": {"version": 2, "plan_errors": 0, "failed_lanes": ["Main unit tests"], "jobs": jobs}}
 
     def test_a_run_that_concluded_cancelled_counts_through_its_attestation(self):
         """A row that reaches its time cap is cancelled, and GitHub concludes
@@ -2887,6 +2891,26 @@ class MetaCiGateTests(unittest.TestCase):
         self.assertIn("concluded cancelled", result["warnings"][0])
         self.assertIn("connect[console]", result["warnings"][0])
         self.assertIn("Its gate ran and attested it; the attestation records no cancelled row", result["warnings"][0])
+        # A lane job listed without its rows is no row. GitHub lists it under
+        # its name with the matrix expression still in it when its rows were
+        # never made, and the record names the rows it stood for one by one
+        # as rows that did not run. It ran nothing and reached no time limit,
+        # so the warning does not name it among the rows cancelled.
+        wave = ({"name": "Main unit tests (${{ matrix.name }})", "conclusion": "cancelled", "product": None,
+                 "downstream": False},
+                {"name": "Main unit tests (connect[host])", "conclusion": "not_run", "product": "connect",
+                 "downstream": False})
+        for case, conclusion, ends in (
+                ("no row cancelled", "failure", "the attestation records no cancelled row"),
+                ("a Connect row at its cap", "cancelled",
+                 "cancelled in the attestation, as a row at its time limit is: Main unit tests (connect[console])")):
+            with self.subTest(case=case):
+                result = self.gate([[capped]], attestations=((42, 1, self.scoped(connect, conclusion, extra=wave)),),
+                                   reader=True)
+                self.accepted(result)
+                self.assertEqual(len(result["warnings"]), 1)
+                self.assertTrue(result["warnings"][0].endswith(f". Its gate ran and attested it; {ends}"),
+                                result["warnings"][0])
         for case, failed in (("a Meta row at its cap", {"Main unit tests (meta)": "meta"}),
                              ("a Core row at its cap", {"Clippy (core)": "core"})):
             with self.subTest(case=case):
@@ -2913,10 +2937,13 @@ class MetaCiGateTests(unittest.TestCase):
         # A job Meta depends on that had not concluded when the gate listed
         # the jobs, and a wave that never ran because the row it needs did
         # not succeed: GitHub lists it once, skipped, under its unexpanded
-        # matrix name, which names no row and no product.
+        # matrix name, which names no row, and the record holds each row the
+        # plan gave the wave as one that did not run.
         pending = {"name": "Clippy (core)", "conclusion": "pending", "product": "core", "downstream": False}
-        wave = {"name": "Main unit tests (${{ matrix.name }})", "conclusion": "skipped", "product": None,
-                "downstream": False}
+        wave = ({"name": "Main unit tests (${{ matrix.name }})", "conclusion": "skipped", "product": None,
+                 "downstream": False},
+                {"name": "Main unit tests (core 1/2)", "conclusion": "not_run", "product": "core",
+                 "downstream": False})
         bare = {key: value for key, value in self.scoped(connect).items() if key != "product_evidence"}
         for case, options, reason in (
                 ("the parent's copy refuses", {"attestations": good, "parent_reader": "refusing"}, "this copy refuses"),
@@ -2935,8 +2962,8 @@ class MetaCiGateTests(unittest.TestCase):
                  {"attestations": ((42, 1, self.scoped(connect, extra=(pending,))),)},
                  "meta depends on job Clippy (core) (pending)"),
                 ("a wave skipped behind the row that did not succeed",
-                 {"attestations": ((42, 1, self.scoped(connect, extra=(wave,))),)},
-                 "meta depends on job Main unit tests (${{ matrix.name }}) (skipped)"),
+                 {"attestations": ((42, 1, self.scoped(connect, extra=wave)),)},
+                 "meta depends on job Main unit tests (core 1/2) (not_run)"),
                 ("an attestation of another attempt only", {"attestations": ((42, 2, self.scoped(connect)),)},
                  "the attempt has no exact-tree attestation"),
                 ("no attestation", {}, "the attempt has no exact-tree attestation")):
@@ -3418,7 +3445,7 @@ class MetaCiGateTests(unittest.TestCase):
             ("a record that is a list", [good], shape + "(it is not a JSON object)"),
             # A part missing is the judge's own verdict, as before.
             ("no product evidence", {key: value for key, value in good.items() if key != "product_evidence"},
-             "no product evidence of version 1"))
+             "no product evidence of version 2"))
         for case, record, reason in cases:
             with self.subTest(case=case):
                 result = self.gate([[red], [rerun], [{**self.CI, "run_attempt": 2}]],
@@ -3632,23 +3659,35 @@ class MetaCiGateTests(unittest.TestCase):
                         self.assertLessEqual(changed, set(listed or []), f"the changes of {name}: {listed}")
 
 
-def run_floor_wait(crates, index, *, version="0.8.31", appear_after=None):
-    """Run floor_check's wait step, verbatim, with stub curl, date and sleep
-    and the real jq. `index` maps a crate name to the versions its sparse
-    index file lists (absent: the file does not exist); `appear_after` maps
-    a crate to the fake second from which `version` joins them. Returns the
-    process result, the index paths read, and the sleeps."""
-    script = step_script("Wait until every Core crate is on crates.io at the declared version", "floor_check",
-                         META_RELEASE_WORKFLOW)
+def run_floor_wait(crates, index, *, version="0.8.31", appear_after=None, needs=None):
+    """Run floor_check's wait step, verbatim, with stub curl, date and sleep,
+    a stand-in for the workflow's copy of the floor script and the real jq.
+    `index` maps a crate name to the versions its sparse index file lists
+    (absent: the file does not exist); `appear_after` maps a crate to the
+    fake second from which `version` joins them; `needs` is what the
+    dependency tree names (None: it cannot be read). Returns the process
+    result, the index paths read, and the sleeps."""
+    script = step_script("Wait until the Core crates Meta depends on are on crates.io at the declared version",
+                         "floor_check", META_RELEASE_WORKFLOW)
     with fixture_directory() as root:
-        bin_dir, scripts = root / "bin", root / "scripts"
+        bin_dir, scripts, tools = root / "bin", root / "scripts", root / ".release-tools" / "scripts"
         bin_dir.mkdir()
         scripts.mkdir()
+        tools.mkdir(parents=True)
         state = root / "state.json"
         state.write_text(json.dumps({"now": 1000, "reads": [], "sleeps": []}))
         listing = scripts / "release-rust-crates.sh"
         listing.write_text("#!/usr/bin/env bash\n" + "".join(f"echo {name}\n" for name in crates))
         listing.chmod(0o755)
+        (tools / "published_crates_standalone.py").write_text(
+            "import json, os, sys\n"
+            "assert sys.argv[1:] == ['floor-needs', '--product', 'meta', '--root', os.getcwd()], sys.argv\n"
+            "needs = json.loads(os.environ['FLOOR_NEEDS'])\n"
+            "if needs is None:\n"
+            "    print('published_crates_standalone: `tree --locked` fails: no lock', file=sys.stderr)\n"
+            "    sys.exit(2)\n"
+            "print('\\n'.join(needs))\n"
+        )
         stub = (
             f"#!{sys.executable}\n"
             "import json, os, sys\n"
@@ -3687,26 +3726,77 @@ def run_floor_wait(crates, index, *, version="0.8.31", appear_after=None):
             ["bash", "-c", script], cwd=root, capture_output=True, text=True,
             env={**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "FLOOR_STATE": str(state),
                  "FLOOR_INDEX": json.dumps(index), "FLOOR_AFTER": json.dumps(appear_after or {}),
-                 "CORE_VERSION": version},
+                 "FLOOR_NEEDS": json.dumps(needs), "CORE_VERSION": version},
         )
         recorded = json.loads(state.read_text())
         return result, recorded["reads"], recorded["sleeps"]
 
 
 class MetaFloorWaitTests(unittest.TestCase):
-    """floor_check waits for every crate scripts/release-rust-crates.sh lists,
-    at the declared version, before it resolves against crates.io: Core
-    publishes by dependency level, meerkat-core early."""
+    """floor_check waits, before it resolves against crates.io, for the Core
+    crates Meta's own crates depend on, at the declared version: the crates
+    the dependency tree of the checkout names, in the order of
+    scripts/release-rust-crates.sh. Core publishes by dependency level,
+    meerkat-core early and its servers and CLI last. A tree that cannot be
+    read, or names no listed crate, waits for every listed crate."""
 
     CRATES = ["meerkat-sqlite", "meerkat-core", "meerkat-mob", "rkat"]
+    # What the tree names, sorted as the floor script prints it: not rkat.
+    NEEDS = ["meerkat-core", "meerkat-mob", "meerkat-sqlite"]
 
     def published(self, *, but=()):
         return {name: (["0.8.30"] if name in but else ["0.8.30", "0.8.31"]) for name in self.CRATES}
 
+    def test_only_the_crates_meta_depends_on_are_awaited(self):
+        """rkat, the last crate Core publishes, is not yet in the index."""
+        result, reads, sleeps = run_floor_wait(self.CRATES, self.published(but={"rkat"}), needs=self.NEEDS)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(reads, ["me/er/meerkat-sqlite", "me/er/meerkat-core", "me/er/meerkat-mob"])
+        self.assertEqual(sleeps, [])
+        self.assertIn("Meta's crates depend on 3 of the 4 crates Core publishes: "
+                      "meerkat-sqlite meerkat-core meerkat-mob", result.stdout)
+        self.assertIn("every awaited Core crate (3 of 4) is on crates.io at 0.8.31", result.stdout)
+        self.assertNotIn("::warning", result.stdout)
+
+    def test_a_crate_meta_depends_on_is_awaited_until_it_is_published(self):
+        result, reads, sleeps = run_floor_wait(self.CRATES, self.published(but={"meerkat-mob", "rkat"}),
+                                               appear_after={"meerkat-mob": 1060}, needs=self.NEEDS)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(sleeps, [30, 30])
+        self.assertEqual(reads[3:], ["me/er/meerkat-mob", "me/er/meerkat-mob"])
+        self.assertIn("waiting for 1 of 3 Core crates at 0.8.31 in the crates.io index: meerkat-mob", result.stdout)
+
+    def test_a_crate_meta_depends_on_that_never_appears_fails_the_wait(self):
+        result, _, sleeps = run_floor_wait(self.CRATES, self.published(but={"meerkat-mob"}), needs=self.NEEDS)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual((len(sleeps), sum(sleeps)), (120, 3600))
+        self.assertIn("1 of 3 Core crates are not on crates.io at 0.8.31 after 60 minutes (meerkat-mob)",
+                      result.stderr)
+
+    def test_a_named_crate_core_does_not_publish_is_not_awaited(self):
+        """The tree may name an in-repo crate outside Core's publish list (a
+        development dependency by path alone): it is in no index."""
+        result, reads, _ = run_floor_wait(self.CRATES, self.published(), needs=["meerkat-core", "meerkat-test-rows"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(reads, ["me/er/meerkat-core"])
+        self.assertIn("every awaited Core crate (1 of 4) is on crates.io at 0.8.31", result.stdout)
+
+    def test_a_tree_that_cannot_be_read_waits_for_every_crate(self):
+        for needs in (None, [], ["meerkat-test-rows"]):
+            with self.subTest(needs=needs):
+                result, reads, sleeps = run_floor_wait(self.CRATES, self.published(), needs=needs)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("::warning title=Floor wait::the Core crates Meta depends on could not be read",
+                              result.stdout)
+                self.assertEqual(reads,
+                                 ["me/er/meerkat-sqlite", "me/er/meerkat-core", "me/er/meerkat-mob", "rk/at/rkat"])
+                self.assertEqual(sleeps, [])
+                self.assertIn("every awaited Core crate (4 of 4) is on crates.io at 0.8.31", result.stdout)
+
     def test_every_crate_at_the_version_ends_the_wait_at_once(self):
         result, reads, sleeps = run_floor_wait(self.CRATES, self.published())
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("every Core crate (4) is on crates.io at 0.8.31", result.stdout)
+        self.assertIn("every awaited Core crate (4 of 4) is on crates.io at 0.8.31", result.stdout)
         self.assertEqual(reads, ["me/er/meerkat-sqlite", "me/er/meerkat-core", "me/er/meerkat-mob", "rk/at/rkat"])
         self.assertEqual(sleeps, [])
 
@@ -3744,6 +3834,77 @@ class MetaFloorWaitTests(unittest.TestCase):
         result, reads, _ = run_floor_wait(names, {name.lower(): ["0.8.31"] for name in names})
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(reads, ["1/a", "2/ab", "3/a/abc", "ab/cd/abcd"])
+
+
+def run_floor_compare(status, verdict):
+    """Run floor_check's comparison step, verbatim, with a stand-in for the
+    workflow's copy of the floor script that prints `verdict` and exits with
+    `status`. Returns the process result and the step summary's text."""
+    script = step_script("Compare the wait's crates with the crates the floor check resolved", "floor_check",
+                         META_RELEASE_WORKFLOW)
+    with fixture_directory() as root:
+        tools, temp = root / ".release-tools" / "scripts", root / "temp"
+        tools.mkdir(parents=True)
+        temp.mkdir()
+        summary = root / "summary.md"
+        summary.write_text("")
+        (tools / "published_crates_standalone.py").write_text(
+            "import os, sys\n"
+            "report = os.path.join(os.environ['RUNNER_TEMP'], 'meta-floor', 'floor.json')\n"
+            "assert sys.argv[1:] == ['floor-needs', '--product', 'meta', '--root', os.getcwd(),\n"
+            "                        '--equals-report', report], sys.argv\n"
+            "print(os.environ['FLOOR_VERDICT'], file=sys.stderr if os.environ['FLOOR_STATUS'] == '2' else sys.stdout)\n"
+            "sys.exit(int(os.environ['FLOOR_STATUS']))\n"
+        )
+        result = subprocess.run(
+            ["bash", "-c", script], cwd=root, capture_output=True, text=True,
+            env={**os.environ, "RUNNER_TEMP": str(temp), "GITHUB_STEP_SUMMARY": str(summary),
+                 "FLOOR_STATUS": str(status), "FLOOR_VERDICT": verdict},
+        )
+        return result, summary.read_text()
+
+
+class MetaFloorCompareTests(unittest.TestCase):
+    """After the floor build, floor_check compares the crates the wait read
+    from the dependency tree with the crates the build's resolution lists.
+    Equal is one line. A difference, or a tree that cannot be read, is a
+    warning and a step summary, never a failure: the build has resolved and
+    compiled by then."""
+
+    def test_the_same_crates_are_one_line(self):
+        verdict = "meta: the dependency tree names the 38 crates the floor resolution lists"
+        result, summary = run_floor_compare(0, verdict)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, verdict + "\n")
+        self.assertEqual(summary, "")
+
+    def test_a_difference_warns_and_fails_nothing(self):
+        verdict = ("meta: the dependency tree and the floor resolution list different crates\n"
+                   "  only the floor resolution lists: meerkat-atif")
+        result, summary = run_floor_compare(1, verdict)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("only the floor resolution lists: meerkat-atif", result.stdout)
+        self.assertIn("::warning title=Floor wait::", result.stdout)
+        self.assertIn("only the floor resolution lists: meerkat-atif", summary)
+
+    def test_a_tree_that_cannot_be_read_warns_and_fails_nothing(self):
+        verdict = "published_crates_standalone: `tree --locked` fails: no lock"
+        result, summary = run_floor_compare(2, verdict)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("::warning title=Floor wait::", result.stdout)
+        self.assertIn(verdict, summary)
+
+    def test_the_step_runs_where_the_build_ran_and_holds_no_secret(self):
+        block = step_block("Compare the wait's crates with the crates the floor check resolved", "floor_check",
+                           META_RELEASE_WORKFLOW)
+        build = step_block("Build the packaged Meta crates against published Core", "floor_check",
+                           META_RELEASE_WORKFLOW)
+        condition = "(needs.resolve_release.outputs.mode == 'candidate' &&"
+        self.assertIn(condition, block)
+        self.assertIn(condition, build)
+        self.assertNotIn("exit 1", block)
+        self.assertNotIn("secrets.", block)
+        self.assertNotIn("GH_TOKEN", block)
 
 
 # The packer of one release binary: the archive depends on the binary's bytes,

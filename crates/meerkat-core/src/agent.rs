@@ -769,17 +769,32 @@ impl StickyModelFallbackActivationProof {
 /// the staged blocks of a round its run resumes.
 ///
 /// A block whose call is already in `refused`, and every block whose
-/// arguments use a key the JSON layer reserves for itself, keeps its id and
-/// name with an empty argument object, so nothing refused is stored, replayed
-/// or dispatched. A call found here is added to `refused` under its id, and
-/// one warning is logged for it: the fact and the size of its arguments.
+/// arguments use a key the JSON layer reserves for itself or nest deeper
+/// than a session keeps, keeps its id and name with an empty argument
+/// object, so nothing refused is stored, replayed or dispatched. A call
+/// found here is added to `refused` under its id, and one warning is logged
+/// for it: the fact and the size of its arguments.
+///
+/// Provider tool content of the same message that has such a fault cannot be
+/// refused: the provider has run its tool. It is kept as its JSON text
+/// ([`crate::JsonEntryFault::keep_provider_tool_content_as_text`]), with one
+/// warning, so the message is stored and read back as it is.
 pub(crate) fn settle_refused_tool_use_blocks(
     blocks: &mut [AssistantBlock],
     refused: &mut std::collections::BTreeMap<String, crate::ToolArgumentsRefusal>,
 ) -> Result<(), serde_json::Error> {
     for block in blocks {
-        let AssistantBlock::ToolUse { id, args, .. } = block else {
-            continue;
+        let (id, args) = match block {
+            AssistantBlock::ToolUse { id, args, .. } => (id, args),
+            AssistantBlock::ServerToolContent { kind, content, .. } => {
+                if let Some((fault, content_bytes)) =
+                    crate::JsonEntryFault::keep_provider_tool_content_as_text(content)?
+                {
+                    fault.warn_provider_tool_content_kept_as_text(kind, content_bytes);
+                }
+                continue;
+            }
+            _ => continue,
         };
         if !refused.contains_key(id.as_str()) {
             let Some(found) = crate::RefusedToolArguments::of_raw_json(id.as_str(), args) else {
@@ -1948,9 +1963,11 @@ impl ToolDispatchContext {
     /// When the dispatcher of this call started the timer its deadline
     /// counts from: the agent loop sets it for every call it dispatches,
     /// before the call's plan is resolved and before the call waits for a
-    /// dispatch slot. A tool that owns its wait reads it to end before that
-    /// deadline, whatever time the call spent before it reached the tool.
-    /// `None` when the dispatcher did not say.
+    /// dispatch slot. It is one instant for all the calls the loop
+    /// dispatches together (the tool calls of one answer of the model). A
+    /// tool that owns its wait reads it to end before that deadline,
+    /// whatever time the call spent before it reached the tool. `None` when
+    /// the dispatcher did not say.
     pub const fn dispatch_started(&self) -> Option<crate::time_compat::Instant> {
         self.dispatch_started
     }

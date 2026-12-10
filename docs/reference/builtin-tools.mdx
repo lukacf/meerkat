@@ -258,7 +258,7 @@ the internal `dispatch_context` field.
 
 ## Deferred tool catalog control plane
 
-On main after 0.9.21, the deferred catalog notice and its typed delta name
+In 0.9.22, the deferred catalog notice and its typed delta name
 only session tools eligible for deferred loading whose audience includes the
 model and whose definitions are not already visible in the request. In
 0.9.21, the notice could name a tool excluded from the model's audience;
@@ -270,11 +270,49 @@ selector enters deferred mode when a source is still pending, at least two
 eligible tools exist, or their combined name, description, and schema volume
 reaches 160 bytes. These tools are not part of the general builtins gate.
 A session has a deferred catalog only while every tool source composed into
-it reports an exact catalog, and the mob tools report none: a mob member
-whose profile sets `mob = true`, like any other session that mounts the mob
-operator tools or the agent mob tools (`delegate`, `fork_off`, `council`,
-`mob_*`), is sent every tool definition in every request and has no control
-tools. Nothing in this section changes what such a session is sent.
+it reports an exact catalog. A mob member whose profile sets `mob = true`
+has no deferred catalog unless its `[profiles.<name>.tools.discovery]`
+section sets `mode = "deferred"`. Marking an SDK callback tool deferred does
+not opt the member in: without the profile setting its tool definitions,
+requests and absence of catalog controls stay unchanged.
+
+With the profile setting, eligible MCP tools and callbacks can wait under
+the thresholds above. This applies to locally hosted mob members; Meta
+announcement and remote/upcall tool compositions remain unsupported for
+deferred discovery. Custom host session hooks that rewrite the discovery
+choice after member composition are also outside this support: local operator
+tools retain the role profile's choice, while the factory honors a final
+`inline` choice. Permitted mob and comms tools stay inline; search
+finds only deferred-eligible tools the member may use. See the Meta SDK
+guides for [Python](/meta/sdks/python) and [TypeScript](/meta/sdks/typescript).
+
+In 0.9.22, a fork child starts without the deferred tools its source loaded.
+The child can search and load tools from its own permitted catalog.
+
+For supported local members, the deferred opt-in makes the stock member
+sources exact. When every composed source reports an exact catalog, live
+bridge admission checks the execution contract of every usable tool. It
+refuses the bridge if any tool is not Fast-only, including a shell tool
+that supports both Fast and Detached execution. Keeping a tool inline or
+pinning it does not make its execution contract Fast-only.
+
+A 0.9.22 recovery limit also applies after removing the deferred opt-in:
+a member with mob tools that loaded a deferred tool cannot be rebuilt on
+a kept runtime registration after `mode = "deferred"` is removed. As with
+a rebuild under `mode = "inline"` or a pin of the loaded tool, that build
+is refused by the catalog until the process restarts; a cold start builds
+it. These kept registrations arise on recovery paths after the session's
+task has ended, such as a fault or a failed hot-swap rollback.
+
+A mob profile states how its members' tools are offered in its
+`tools.discovery` sub-table. `mode = "inline"` sends every tool a member
+may use with every request and mounts no control tool, whatever its tool
+sources report. `inline = [...]` names tools that are sent with every
+request: a pinned tool counts as a tool that never waits, so the selector
+above judges only what is left. `mode = "deferred"` opts supported locally
+hosted mob members into the deferred catalog described above. None of these
+choices changes who may use a tool. See
+[Tool discovery per profile](/guides/mobs#tool-discovery-per-profile).
 
 A Rust host can read this projection for a live session without a model
 request: `EphemeralSessionService::tool_catalog_view` and
@@ -347,9 +385,26 @@ authoritative visibility state.
 
 The response contains `catalog_exact`, `accepted_names`, `noop_names`, and one
 resolution per requested name. Rejection reasons are `unknown_key`,
-`not_deferred_eligible`, `not_filterable`, or `temporarily_unavailable`.
-Already staged or visible names are successful no-ops. Accepted loads take
-effect at the next boundary, not during the current tool call.
+`not_deferred_eligible`, `not_filterable`, `temporarily_unavailable`, or
+`held_by_another_source`. Already staged or visible names are successful
+no-ops. Accepted loads take effect at the next boundary, not during the
+current tool call.
+
+`held_by_another_source` answers a name the session already holds a load of
+from another source than the one that carries the name now. A name a session
+loaded stays bound to the source it was loaded from for the session's life,
+so the name cannot be loaded in this session: do not retry it. The other
+names of the same load are judged as usual, and the run goes on. On 0.9.22
+such a load was accepted and then failed the run.
+
+A Rust host's own tool source that lists a tool as deferrable
+(`ToolCatalogEntry::session_deferred`) must put the same provenance on the
+tool's definition as on its catalog entry. Where the definition carries none,
+or another, every load of the tool is refused as `temporarily_unavailable`,
+while the notice and `tool_catalog_search` still list it as a tool that
+waits. The tool sources Meerkat ships (MCP servers, callback tools,
+WorkGraph, Meta's identity tools) put one provenance on both and cannot
+meet this.
 
 **Source:** `crates/meerkat-tools/src/control_plane.rs`,
 `crates/meerkat-core/src/tool_catalog.rs`
@@ -525,7 +580,10 @@ bounded result, and retires the helper. The tool owns its wait:
   exact member the call seated: the caller's other work, the helper of another
   call, and a later member under the same member id are not touched. A helper
   whose turn completed before the cancel reached it is answered as a completed
-  call.
+  call, whenever the call learns of it while it still waits: the call goes on
+  waiting for the turn's end beside the cleanup, and once the helper is gone
+  for as long as it waits for a helper's end. A call whose own wait ends
+  first answers the typed error with what became of the helper.
 - **A slow retirement does not cost a completed turn.** Once the helper's
   turn has completed, the call returns its result, whatever the helper's
   retirement then does. The call waits for that retirement as long as it
@@ -3517,9 +3575,14 @@ started) answers exactly `{"state": "not_recorded"}`. See the
 The five skill tools are registered only when a `SkillRuntime` is present.
 Each has `default_enabled: false`, so an embedding that constructs the builtin
 dispatcher must explicitly enable the desired names in `BuiltinToolConfig`.
-Current factory-built CLI, REST, and JSON-RPC sessions register the set but do
-not add that policy enable; preload and typed `skill_refs` still work, but the
-interactive skill tools are not advertised there.
+Factory-built CLI, REST, JSON-RPC and MCP server sessions register the set and
+add that policy enable for two of them only, `skill_list_resources` and
+`skill_read_resource`, and only when the session is built with the builtin
+tools on and its realm's configuration declares a skill resource
+(`[skills.resources]`, see
+[Declaring resources in configuration](/guides/skills#declaring-resources-in-configuration)).
+Preload and typed `skill_refs` work without them; the other three skill tools
+are not advertised there.
 
 Every skill identity is a typed pair of `source_uuid` and `skill_name`. The
 runtime canonicalizes source-lineage remaps before reading or invoking it.
@@ -3543,6 +3606,17 @@ a skill the skill listing shows, the call fails with an error that says the
 skill is listed and that no source returned a resource listing for it, not
 with `skill not found` and not with an empty list. `skill_read_resource` adds
 a required `path` and returns that artifact's content.
+
+For a filesystem skill the listing holds what is declared for the source, in
+the realm's configuration (`[skills.resources]`) or by the Rust code that
+builds it: the skill's own `references/<name>.md` files, then each
+shared document of its plugin declared for the skill, as
+`shared/<path inside the plugin root>`. A read takes exactly a listed path.
+A declared shared document that is not served (missing, not a regular file,
+behind a link, the skill outside the plugin root) is left out of the
+listing, and a read of its path fails with an error that names the cause.
+See
+[Filesystem skill resources](/guides/skills#filesystem-skill-resources).
 
 `skill_invoke_function` takes `source_uuid`, `skill_name`, `function_name`, and
 optional JSON-object `arguments`. Its success response echoes the canonical

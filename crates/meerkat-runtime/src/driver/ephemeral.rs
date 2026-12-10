@@ -6875,6 +6875,7 @@ impl EphemeralRuntimeDriver {
         active_turn_boundary_available: bool,
     ) -> Result<ResolvedAdmission, RuntimeDriverError> {
         self.authenticate_work(input)?;
+        crate::input::refuse_reserved_json_key(input)?;
         crate::input::validated_directed_interaction_id(input)
             .map_err(|reason| RuntimeDriverError::ValidationFailed { reason })?;
         let existing_superseded_id = self.existing_superseded_input(input).map(|(id, _)| id);

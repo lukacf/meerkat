@@ -4,6 +4,53 @@
 
 ### Added
 
+- `DecisionPresentation`: what a host showed of a durable decision, as a
+  typed value built from a camelCase `DecisionPresentationOptions` (with the
+  types `DecisionAudience`, `DecisionApproverAudience`,
+  `DecisionReviewerAudience`, `DecisionCanonicalPart` and
+  `DecisionPresentationLink`). `MobHandle.decisionsPresent` and
+  `DecisionAttestation.presentation` take it beside the record they took
+  before; `toDict()` gives the request object in the gateway's snake_case
+  names.
+  - `DecisionPresentation.fromRendering(rendering, { audience, channelRef,
+    messageRef, atMs, link })` builds the presentation of a rendering that
+    was shown whole from the answer of `decisionsRendering` (its second
+    argument is a `DecisionRenderingShown`). The answer's `subject_digest`,
+    `max_part_bytes` and `parts` are carried over as they are, and none of
+    the three is taken beside the answer. It adds nothing: an answer that
+    holds no part builds a presentation that shows none.
+  - The value is checked when it is built, before anything is sent, and
+    cannot be changed afterwards. Each fault is a `TypeError` whose message
+    begins with the member at fault: a member that is missing, unknown or
+    of the wrong type, an integer outside the range the request carries, a
+    digest that is not `sha256:` and 64 lowercase hex digits, an empty
+    `approverId`, `reviewer`, `channelRef`, `messageRef` or link
+    `reference`, and a `maxPartBytes` of `0`.
+  - `atMs` stops at `Number.MAX_SAFE_INTEGER` (2^53 - 1): a later time
+    cannot be given as a number. That is the bound of a JavaScript number,
+    not a rule of the gateway.
+  - The gateway decides the rest, as before, and answers with an `RpcError`:
+    the length and the characters of a text, the form of a reviewer's
+    principal key, and whether the presentation counts for the held decision
+    (`data.decision_refusal.kind`).
+  - A record is sent as it is, with none of these checks. The calls take
+    the typed path for an instance of `DecisionPresentation` only: a
+    camelCase object that was not passed through its constructor is a
+    record, and the gateway refuses its members.
+
+### Changed
+
+- `DecisionAttestation.presentation` is typed
+  `DecisionPresentation | Record<string, unknown>`. Passing a record is
+  unchanged, and nothing changes at run time. Code that reads `presentation`
+  back from an attestation it built narrows it first, for example with
+  `presentation instanceof DecisionPresentation`: under `strict` the
+  compiler refuses the read of a record member without that.
+
+## 0.9.22
+
+### Added
+
 - `RunCompletedEvent` and `TurnCompletedEvent` gain an optional `usage`
   member. On `run_completed` it is the session's total to date, not this
   run's share: a `CumulativeUsage` (`inputTokens`, `outputTokens` and the
@@ -64,6 +111,22 @@
   - An answer that says both `kept` and `notApplied` is refused.
   - The six types are exported, with `ListAgentMemoryVerdictsOptions` and
     `KeepAgentMemoryOptions`.
+- The time limit of a host tool call is readable and its cut is typed.
+  `MetaRuntime.hostToolCallTimeLimitMs` is the limit the gateway advertised
+  (120000 with the stock gateway; `null` from a gateway that advertises
+  none). A tool handler's optional third argument is a `HostToolCall`:
+  `tool`, `timeLimitMs` (what the call had left when the gateway sent it)
+  and `signal`. When the gateway tells the host that it stopped waiting for
+  a call (`callback/call_tool/cut`), the SDK aborts `call.signal` with a
+  `HostToolCallCutError` (`reason`, `limitMs`, `tool`) and writes no answer,
+  not even a late one. The SDK's own 125-second wait for a handler stays as
+  the backstop under a gateway that tells of no cut, and aborts the signal
+  with the reason `host_completion_deadline`. `HostToolCallCutError`,
+  `HOST_TOOL_CALL_CUT_REASONS`, `parseHostToolCallCut` and the types
+  `HostToolCall` and `HostToolCallCut` are exported. Every tool handler is
+  now called with that third positional argument: a JavaScript handler that
+  declares an optional third parameter of its own receives the call there,
+  and TypeScript reports the mismatch at compile time.
 
 - `identities.launchPreview()` reads what the next start of the mob would
   do with each agent of the launch's roster, without starting anything
@@ -85,6 +148,46 @@
   agents only: a stored agent the roster no longer lists is not in it. The
   call takes no roster. A candidate launch answers it too; it wakes no
   agent and writes nothing.
+- `MobHandle.hosts()`, `MobHandle.bindHost(descriptor)` and
+  `MobHandle.revokeHost(hostId)` list, bind and revoke the member hosts
+  (`rkat mob host`) of a running mob (`meta/mob_hosts/list`,
+  `meta/mob_hosts/bind` and `meta/mob_hosts/revoke`), on the handle of the
+  launch's mob and on the handle of a named mob. The mob is not recreated
+  and its agents keep their sessions. They need a gateway that serves the
+  three methods.
+  - `hosts()` resolves a `MobHostStatus` for each host a bind was started
+    for: `hostId`, `bindPhase` (`"bound"` or `"requested"`), `bound`,
+    `materializedMemberCount`, and for a bound host `endpoint`,
+    `authorityEpoch`, `capabilities` (a `MobHostCapabilities`) and what the
+    mob observed of it (`controlReachability`, `lastSeenMs`,
+    `freshnessReason`).
+  - `bindHost` takes the object of the binding descriptor file the member
+    host wrote and resolves a `MobBindHostResult` (`hostId`, `capabilities`,
+    `authorityEpoch`); `hostId` is the `placement` of an agent to be placed
+    on the host. `revokeHost` resolves a `MobRevokeHostResult` (`hostId`,
+    `releasedMembers`).
+  - The descriptor holds the host's one-time bootstrap token. It is sent
+    once, in the bind request, and nothing of it is kept or quoted: no
+    property, no cache, no log line, no error.
+  - What the mob answers rejects with the `RpcError` the gateway answered,
+    with the mob's code, data and message: `-32026` with the host named
+    when the request made no connection to the host's address, `-32602`
+    when the host rejected the bind, `-32028` when the host has since ended
+    the binding the mob's entry names. The mob keeps running after each. A
+    candidate launch's refusal of a bind or a revoke rejects with
+    `AnnouncementRefusedError` (`candidate_launch`).
+  - `MobHostOutcomeUncertainError` (an `RpcError`, `-32602` with data
+    `kind` `MOB_HOST_OUTCOME_UNCERTAIN_KIND`) is thrown when the host's
+    address took a bind or a revoke and no usable answer came: the outcome
+    is not known, and the mob's actor has stopped until the gateway is
+    started again. It has `command`, `hostId` and `actorStopped`.
+  - The transport waits at least 90 seconds for the answer of a bind and
+    150 for that of a revoke. `PersistentTransport.requestTimeoutMs` reads
+    the transport's own request timeout.
+  - The types `MobHostBindPhase`, `MobHostCapabilities`, `MobHostStatus`,
+    `MobBindHostResult` and `MobRevokeHostResult` and their parsers
+    (`parseMobHosts`, `parseMobHostStatus`, `parseMobHostCapabilities`,
+    `parseMobBindHostResult`, `parseMobRevokeHostResult`) are exported.
 - `DecisionFieldInvalidError`: `gatingAnswer()`, `gatingDismiss()` and
   `gatingAcknowledge()` reject with it when the gateway refuses a request
   for an open question set or alert that is at fault in one field

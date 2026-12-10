@@ -28,6 +28,7 @@
 
 pub mod allowed_origins;
 pub mod auth_endpoints;
+mod reserved_json_keys;
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod resumed_run_tests;
@@ -2967,20 +2968,6 @@ pub fn router(state: AppState) -> Router {
         .route("/sessions/{id}/system_context", post(append_system_context))
         .route("/sessions/{id}/system_prompt", post(update_system_prompt))
         .route("/sessions/{id}/messages", post(continue_session))
-        .route(
-            "/sessions/{id}/external-events",
-            post(post_external_event).route_layer(axum::middleware::from_fn_with_state(
-                state.clone(),
-                webhook_secret_before_body,
-            )),
-        )
-        .route(
-            "/sessions/{id}/peer-response-terminal",
-            post(post_peer_response_terminal).route_layer(axum::middleware::from_fn_with_state(
-                state.clone(),
-                webhook_secret_before_body,
-            )),
-        )
         .route("/sessions/{id}/events", get(session_events))
         .route("/schedule/tools", get(schedule_tools))
         .route("/schedule/call", post(schedule_call))
@@ -3115,9 +3102,43 @@ pub fn router(state: AppState) -> Router {
 
     // Every route, and the answers to a path or a method the router does not
     // know, pass the caller checks: they are layers over the finished router.
+    // Inside them, one layer reads a request's body once and refuses a
+    // request that uses a reserved JSON key before any handler parses it.
+    //
+    // The two webhook routes are added behind that layer, which wraps the
+    // routes it finds, and carry the same walk themselves, inside their
+    // secret check: where a secret is configured, a webhook `POST` without
+    // it is answered `401` with its body unread, whatever the body holds.
+    let r = r
+        .layer(axum::middleware::from_fn(
+            reserved_json_keys::refuse_reserved_json_keys,
+        ))
+        .route(
+            "/sessions/{id}/external-events",
+            post(post_external_event)
+                .route_layer(axum::middleware::from_fn(
+                    reserved_json_keys::refuse_reserved_json_keys,
+                ))
+                .route_layer(axum::middleware::from_fn_with_state(
+                    state.clone(),
+                    webhook_secret_before_body,
+                )),
+        )
+        .route(
+            "/sessions/{id}/peer-response-terminal",
+            post(post_peer_response_terminal)
+                .route_layer(axum::middleware::from_fn(
+                    reserved_json_keys::refuse_reserved_json_keys,
+                ))
+                .route_layer(axum::middleware::from_fn_with_state(
+                    state.clone(),
+                    webhook_secret_before_body,
+                )),
+        );
     let origins = state.rest_allowed_origins.clone();
     let hosts = state.rest_served_hosts.clone();
-    allowed_origins::answering_allowed_origins_only(r.with_state(state), origins).layer(
+    let r = r.with_state(state);
+    allowed_origins::answering_allowed_origins_only(r, origins).layer(
         axum::middleware::from_fn_with_state(hosts, served_hosts::refuse_host_not_served),
     )
 }
@@ -5372,6 +5393,22 @@ fn validate_config_for_commit_with_roots(
         .skills
         .build_source_identity_registry()
         .map_err(|e| ApiError::BadRequest(format!("Invalid skills source-identity config: {e}")))?;
+    // A skill resource declaration that is wrong without a look at the
+    // file system is refused here; nothing was written. The refusal's
+    // details name the configuration key and the reason code, as the data
+    // of the same refusal does on JSON-RPC.
+    meerkat::validate_skill_resource_declarations(config).map_err(|refused| {
+        match serde_json::to_value(refused.wire()) {
+            Ok(details) => ApiError::BadRequestWithData {
+                message: format!("Invalid config: {refused}"),
+                code: "CONFIG_WRITE_REFUSED".to_string(),
+                details,
+            },
+            Err(serialize_error) => ApiError::Internal(format!(
+                "failed to serialize config refusal details: {serialize_error}"
+            )),
+        }
+    })?;
     Ok(())
 }
 
@@ -6491,6 +6528,8 @@ async fn create_session_inner(
         model_fallback: None,
         tool_access_policy: help_tool_access_policy,
         declared_tool_restriction: None,
+        // No tool discovery choice: the build does what it did before.
+        tool_discovery: Default::default(),
         tool_dispatch_admission: None,
         application_tool_policy: meerkat_core::ApplicationToolPolicyBinding::Unmanaged,
         tool_consequence_policy_registry: None,
@@ -7947,6 +7986,8 @@ async fn continue_session_inner(
             model_fallback: None,
             tool_access_policy: None,
             declared_tool_restriction: None,
+            // No tool discovery choice: the build does what it did before.
+            tool_discovery: Default::default(),
             tool_dispatch_admission: None,
             application_tool_policy: meerkat_core::ApplicationToolPolicyBinding::Unmanaged,
             tool_consequence_policy_registry: None,
@@ -10123,6 +10164,7 @@ mod tests {
     mod copilot_sign_in_at_the_door_tests;
     mod default_context_root_tests;
     mod served_hosts_tests;
+    mod skill_resources_config_tests;
     mod webhook_secret_order_tests;
     use futures::stream;
     use meerkat::{OccurrenceFailureClass, OccurrencePhase, ScheduleId};

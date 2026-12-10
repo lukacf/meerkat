@@ -141,9 +141,9 @@ AuditRestrictions(edges, expires) ==
      resource_domains |-> "unrestricted_resources",
      processors |-> "unrestricted_processors",
      audiences |-> "unrestricted_audiences",
-     lifetime |-> [bound |-> [tag |-> "Window", not_before_ms |-> 0, expires_at_ms |-> expires],
+     lifetime |-> [bound |-> [__meerkat_enum_variant_57696e646f77 |-> TRUE, tag |-> "Window", not_before_ms |-> 0, expires_at_ms |-> expires],
                    not_before_ms |-> 0, expires_at_ms |-> expires, unresolved |-> {}],
-     delegation_depth |-> [bound |-> [tag |-> "Remaining", edges |-> edges],
+     delegation_depth |-> [bound |-> [__meerkat_enum_variant_52656d61696e696e67 |-> TRUE, tag |-> "Remaining", edges |-> edges],
                            remaining_edges |-> edges, unresolved |-> {}]]
 
 \* The parent is current at every reading; a child's window ends at 2.

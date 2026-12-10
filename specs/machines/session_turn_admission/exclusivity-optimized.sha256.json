@@ -8,7 +8,7 @@
     "model_sha256": "08b1930ea5d5a8b5741a4231d3b25963fb3422d1bc49ab43c621025ea748045d",
     "config_sha256": "e713a5a22181f39672dd1cb62722e8a9dc4ae8df8278a8ddacecd1c6e02fb527",
     "incoming_companion_sha256": "960711064f98f5a9fe4a80286fef7feca049b53f6ea2d648690286c4d381669d",
-    "output_companion_sha256": "bf76e10486804d6393fccba2c3b68773ea3ef908293e163b6fbddd1b3b801fcc",
+    "output_companion_sha256": "7c197460ec936ebd30d37899c73d55f1ee4a3b845e9b8bc5b6dce8981a2669c8",
     "admitted_transitions": {
       "ResolveDispositionContentTurn": [
         "BOOLEAN",
@@ -32,6 +32,16 @@
         "PendingContinuationDispositionValues"
       ],
       "ResolveDispositionResumeRun": [
+        "BOOLEAN",
+        "StartTurnExecutionKindValues",
+        "0..2",
+        "0..2",
+        "PendingContinuationDispositionValues"
+      ],
+      "ResolveRuntimeKeepAliveShuttingDown": [
+        "RuntimeKeepAliveRequestValues"
+      ],
+      "ResolveStartTurnDispositionShuttingDown": [
         "BOOLEAN",
         "StartTurnExecutionKindValues",
         "0..2",
@@ -68,6 +78,28 @@
         "prompt_trimmed_text_byte_count",
         "prompt_non_text_block_count",
         "pending_continuation"
+      ],
+      "ResolveRuntimeKeepAliveShuttingDown": [
+        "keep_alive_request"
+      ],
+      "ResolveStartTurnDispositionShuttingDown": [
+        "execution_kind_present",
+        "execution_kind",
+        "prompt_trimmed_text_byte_count",
+        "prompt_non_text_block_count",
+        "pending_continuation"
+      ]
+    },
+    "dead_bindings": {
+      "ResolveRuntimeKeepAliveShuttingDown": [
+        "keep_alive_request"
+      ],
+      "ResolveStartTurnDispositionShuttingDown": [
+        "execution_kind",
+        "execution_kind_present",
+        "pending_continuation",
+        "prompt_non_text_block_count",
+        "prompt_trimmed_text_byte_count"
       ]
     }
   },
@@ -78,7 +110,7 @@
     "model_sha256": "08b1930ea5d5a8b5741a4231d3b25963fb3422d1bc49ab43c621025ea748045d",
     "config_sha256": "0c39560bcda4d0fd02c25302a0bf59096f17cc336a53c6800fcc4cf9076df51b",
     "incoming_companion_sha256": "960711064f98f5a9fe4a80286fef7feca049b53f6ea2d648690286c4d381669d",
-    "output_companion_sha256": "bf76e10486804d6393fccba2c3b68773ea3ef908293e163b6fbddd1b3b801fcc",
+    "output_companion_sha256": "7c197460ec936ebd30d37899c73d55f1ee4a3b845e9b8bc5b6dce8981a2669c8",
     "admitted_transitions": {
       "ResolveDispositionContentTurn": [
         "BOOLEAN",
@@ -102,6 +134,16 @@
         "PendingContinuationDispositionValues"
       ],
       "ResolveDispositionResumeRun": [
+        "BOOLEAN",
+        "StartTurnExecutionKindValues",
+        "0..2",
+        "0..2",
+        "PendingContinuationDispositionValues"
+      ],
+      "ResolveRuntimeKeepAliveShuttingDown": [
+        "RuntimeKeepAliveRequestValues"
+      ],
+      "ResolveStartTurnDispositionShuttingDown": [
         "BOOLEAN",
         "StartTurnExecutionKindValues",
         "0..2",
@@ -138,6 +180,28 @@
         "prompt_trimmed_text_byte_count",
         "prompt_non_text_block_count",
         "pending_continuation"
+      ],
+      "ResolveRuntimeKeepAliveShuttingDown": [
+        "keep_alive_request"
+      ],
+      "ResolveStartTurnDispositionShuttingDown": [
+        "execution_kind_present",
+        "execution_kind",
+        "prompt_trimmed_text_byte_count",
+        "prompt_non_text_block_count",
+        "pending_continuation"
+      ]
+    },
+    "dead_bindings": {
+      "ResolveRuntimeKeepAliveShuttingDown": [
+        "keep_alive_request"
+      ],
+      "ResolveStartTurnDispositionShuttingDown": [
+        "execution_kind",
+        "execution_kind_present",
+        "pending_continuation",
+        "prompt_non_text_block_count",
+        "prompt_trimmed_text_byte_count"
       ]
     }
   }

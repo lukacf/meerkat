@@ -1381,7 +1381,7 @@ class CandidateProtocolTests(unittest.TestCase):
                   "repository": REPO, "commit_sha": SHA, "tree_sha": SOURCE_TREE, "workflow": "CI",
                   "workflow_run_id": str(CI), "workflow_run_attempt": "1", "event": "push",
                   "ref": "refs/heads/main", "plan": {"mode": "workspace"},
-                  "product_evidence": {"version": 1, "plan_errors": 0, "failed_lanes": ["Main unit tests"],
+                  "product_evidence": {"version": 2, "plan_errors": 0, "failed_lanes": ["Main unit tests"],
                                        "jobs": jobs},
                   **overrides}
         folder = self.fresh("ci-attestation")
@@ -1438,6 +1438,32 @@ class CandidateProtocolTests(unittest.TestCase):
         self.assertIn("Its gate ran and attested it; cancelled in the attestation, as a row at its time limit is: "
                       "Main unit tests (connect[console])", said)
 
+    def test_the_notice_of_a_cancelled_run_names_no_lane_job_listed_without_its_rows(self):
+        """GitHub lists a lane job whose rows were never made under its name
+        with the matrix expression still in it. It ran nothing and reached no
+        time limit, and the record names the rows it stood for one by one as
+        rows that did not run. The notice of a run that concluded cancelled
+        names the rows the record has as cancelled, and such a job is none."""
+        connect = {"Main unit tests (connect[console])": "connect"}
+        wave = ({"name": "Main unit tests (${{ matrix.name }})", "conclusion": "cancelled", "product": None,
+                 "downstream": False},
+                {"name": "Main unit tests (connect[host])", "conclusion": "not_run", "product": "connect",
+                 "downstream": False})
+        self.red_ci(connect, run_conclusion="cancelled", job_conclusion="cancelled", extra=wave)
+        self.promote_core()
+        os.environ.update(RELEASE_MODE="existing", ARTIFACT_SELECTION="")
+        for case, job_conclusion, ends in (
+                ("a Connect row at its cap", "cancelled",
+                 "cancelled in the attestation, as a row at its time limit is: Main unit tests (connect[console])"),
+                ("no row cancelled", "failure", "the attestation records no cancelled row")):
+            with self.subTest(case=case):
+                self.red_ci(connect, run_conclusion="cancelled", job_conclusion=job_conclusion, extra=wave)
+                _, said = self.command("verify-published")
+                notices = [line for line in said.splitlines() if "which concluded cancelled, counts for Meta: " in line]
+                self.assertTrue(notices, said)
+                for notice in notices:
+                    self.assertTrue(notice.endswith(f". Its gate ran and attested it; {ends}"), notice)
+
     def test_a_cancelled_ci_run_with_a_capped_row_meta_depends_on_refuses_the_candidate(self):
         for case, failed, reason in (
                 ("a Meta row at its cap", {"Main unit tests (meta)": "meta"},
@@ -1457,10 +1483,13 @@ class CandidateProtocolTests(unittest.TestCase):
         # A job Meta depends on that had not concluded when the gate listed
         # the jobs, and a wave that never ran because the row it needs did
         # not succeed: GitHub lists it once, skipped, under its unexpanded
-        # matrix name, which names no row and no product.
+        # matrix name, which names no row, and the record holds each row the
+        # plan gave the wave as one that did not run.
         pending = {"name": "Clippy (core)", "conclusion": "pending", "product": "core", "downstream": False}
-        wave = {"name": "Main unit tests (${{ matrix.name }})", "conclusion": "skipped", "product": None,
-                "downstream": False}
+        wave = ({"name": "Main unit tests (${{ matrix.name }})", "conclusion": "skipped", "product": None,
+                 "downstream": False},
+                {"name": "Main unit tests (core 1/2)", "conclusion": "not_run", "product": "core",
+                 "downstream": False})
         unbound = "CI attestation does not bind this run attempt, the source commit and its tree on main"
         for case, failed, setup, reason, attestation in (
                 ("a Meta row failed", {"Main unit tests (meta)": "meta"}, None,
@@ -1486,7 +1515,7 @@ class CandidateProtocolTests(unittest.TestCase):
                 ("a Core row had not concluded", connect, None, "meta depends on job Clippy (core) (pending)",
                  {"extra": (pending,)}),
                 ("a wave was skipped behind the row that did not succeed", connect, None,
-                 "meta depends on job Main unit tests (${{ matrix.name }}) (skipped)", {"extra": (wave,)})):
+                 "meta depends on job Main unit tests (core 1/2) (not_run)", {"extra": wave})):
             verdicts = []
             for run_conclusion in ("failure", "cancelled"):
                 with self.subTest(case=case, run=run_conclusion):

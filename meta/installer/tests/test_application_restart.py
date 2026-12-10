@@ -18,6 +18,7 @@ import pytest
 
 from launchkit import connect_application_startup as module
 from launchkit.connect_installer_caller import CustodyError, ExactFile
+from path_identity import path_identity
 from test_application_callbacks import Fixture as CallbackFixture
 
 
@@ -129,7 +130,8 @@ class RestartFixture:
 @pytest.mark.asyncio
 async def test_exact_completed_carrier_and_providers_restore_in_one_runtime(tmp_path, monkeypatch):
     f = RestartFixture(tmp_path, monkeypatch)
-    before = os.lstat(tmp_path / 'current')
+    # The restart reads the link's target, which moves its access time.
+    before = path_identity(tmp_path / 'current')
     await f.owner.prepare(f.app)
     config = f.config()
     runtime = await f.owner.connect(config, f.app)
@@ -146,7 +148,7 @@ async def test_exact_completed_carrier_and_providers_restore_in_one_runtime(tmp_
         assert {'path': artifact.path, 'sha256': artifact.sha256} == f.selection[name]
     assert runtime.selection.deployment_root == str(tmp_path)
     assert f.app._application_callbacks is f.owner.callbacks
-    assert os.lstat(tmp_path / 'current') == before
+    assert path_identity(tmp_path / 'current') == before
     with pytest.raises(CustodyError, match='already selected'):
         await f.owner.prepare(f.app)
     with pytest.raises(CustodyError, match='already entered'):
@@ -169,7 +171,7 @@ async def test_final_input_worker_handoff_rechecks_owner_before_returning_runtim
     reads = 0
     pins = (f.gateway, f.plan, f.setup, f.selection_file,
             f.activation, f.manifest, f.policy)
-    before = tuple(item.read() for item in pins), os.lstat(tmp_path / 'current')
+    before = tuple(item.read() for item in pins), path_identity(tmp_path / 'current')
 
     def invalidate():
         if changed == 'owner':
@@ -200,7 +202,7 @@ async def test_final_input_worker_handoff_rechecks_owner_before_returning_runtim
     assert reads == 2
     assert f.events == ['construct', 'bind schedules', 'connect', 'shutdown']
     assert f.app.context.runtime is None and f.owner.runtime is not None
-    assert before == (tuple(item.read() for item in pins), os.lstat(tmp_path / 'current'))
+    assert before == (tuple(item.read() for item in pins), path_identity(tmp_path / 'current'))
 
 
 @pytest.mark.asyncio
@@ -557,7 +559,8 @@ async def test_cancelled_observation_joins_original_read_without_binding_runtime
 @pytest.mark.asyncio
 async def test_restore_does_not_launch_commands_or_mutate_retained_files(tmp_path, monkeypatch):
     f = RestartFixture(tmp_path, monkeypatch)
-    before = {path: path.lstat() for path in tmp_path.rglob('*')}
+    # The restart reads the retained files and the link, which moves their access times.
+    before = {path: path_identity(path) for path in tmp_path.rglob('*')}
 
     def forbidden(*args, **kwargs):
         pytest.fail('Restart attempted an installer, subprocess or filesystem mutation.')
@@ -581,4 +584,4 @@ async def test_restore_does_not_launch_commands_or_mutate_retained_files(tmp_pat
     await f.owner.prepare(f.app)
     runtime = await f.owner.connect(f.config(), f.app)
     await f.owner.shutdown(runtime)
-    assert {path: path.lstat() for path in tmp_path.rglob('*')} == before
+    assert {path: path_identity(path) for path in tmp_path.rglob('*')} == before

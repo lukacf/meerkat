@@ -984,6 +984,31 @@ pub(crate) fn stock_event_log_store_in_tests() -> Box<dyn EventLogStore> {
     Box::new(InMemoryEventLogStore::default())
 }
 
+/// The event log store a stock gateway builds for the `event_log`
+/// declaration of its runtime options, for a row that reads what the
+/// declaration keeps.
+#[cfg(test)]
+pub(crate) fn declared_event_log_store_in_tests(
+    declaration: &Value,
+) -> Result<Box<dyn EventLogStore>, String> {
+    parse_gateway_event_log_config(declaration).map(|config| config.store)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Rows the queries of the stock event log store copied out of it on
+    /// this thread, for a row that counts what a query copies.
+    static ROWS_COPIED_BY_EVENT_LOG_QUERIES: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+/// The rows the queries of the stock event log store copied out of it on
+/// this thread so far.
+#[cfg(test)]
+pub(crate) fn rows_copied_by_event_log_queries_in_tests() -> usize {
+    ROWS_COPIED_BY_EVENT_LOG_QUERIES.with(std::cell::Cell::get)
+}
+
 impl EventLogStore for InMemoryEventLogStore {
     fn append_batch(
         &self,
@@ -1007,6 +1032,8 @@ impl EventLogStore for InMemoryEventLogStore {
     > {
         Box::pin(async move {
             let mut events = self.events.lock().unwrap().clone();
+            #[cfg(test)]
+            ROWS_COPIED_BY_EVENT_LOG_QUERIES.with(|copied| copied.set(copied.get() + events.len()));
             // The rows of the query's mob are selected before the limit
             // cuts the answer: a query that names a mob is answered the
             // rows that name it at the incarnation the query names, a

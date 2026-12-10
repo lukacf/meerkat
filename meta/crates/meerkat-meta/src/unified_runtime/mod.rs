@@ -109,6 +109,9 @@ pub mod live_compose;
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 mod live_raw_session_tests;
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
+mod memory_event_log_tests;
+#[cfg(test)]
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 mod mob_ask_user_tests;
 mod mob_console_log;

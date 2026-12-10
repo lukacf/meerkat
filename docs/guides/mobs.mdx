@@ -4541,9 +4541,10 @@ Both hosts choose it, and a deployment that chooses nothing behaves as before:
   for its WorkGraph tools (`WorkGraph tools enabled without a host-issued
   namespace grant`).
 - The member host states that it serves the tools: it is started with member
-  work orders declared, `MobHostActorOptions::with_member_work_orders(true)`
-  passed to `spawn_mob_host_actor_with_options` (`spawn_mob_host_actor`
-  declares nothing). The one option does both things: the host states the
+  work orders declared, `rkat mob host --member-work-orders`, or in a Rust
+  host `MobHostActorOptions::with_member_work_orders(true)` passed to
+  `spawn_mob_host_actor_with_options` (`spawn_mob_host_actor` declares
+  nothing). The one option does both things: the host states the
   capability in every bind, rebind and status answer, and it builds the
   members that were given the tools with them. The controlling host refuses
   to place a member of a named profile on a host that did not state it,
@@ -4605,6 +4606,19 @@ handler. What follows from it:
   the four requests and answers each `unsupported`; nothing runs. A member
   host of an earlier release never states the capability, so no member of a
   named profile is placed on it.
+- **A member host keeps the option while it holds such a member.** Retire a
+  member that was given the tools before its host is started without the
+  option for good, or taken back to an earlier release. The controlling
+  host keeps the host's declaration as it was recorded: while the host no
+  longer states it, every status poll of that host records a capability
+  violation that names `member_work_orders` (a bind or a supervisor
+  rotation is refused for the same reason, see `--member-work-orders` in
+  the [CLI reference](/cli/commands)), and the retire still works. A
+  revival of that member is refused by its host (a host of an earlier
+  release cannot decode the command and answers it `unsupported`). The
+  refusal breaks that member alone: it reads `broken` with the refusal as
+  its error, it is not tried again, and the mob runs on. Retire it, and
+  spawn it again once its host states the option.
 
 ## External Members
 

@@ -8,8 +8,10 @@
 //! - The loopback model ([`start_model`]): a chat-completions server that
 //!   records every request and answers `ok`, or one tool call where a user
 //!   message the request ends on asks for it with [`CALL_TOOL`], or the same
-//!   call twice in one answer where it asks with [`CALL_TOOL_TWICE`]. No
-//!   provider is called and no provider key reaches the gateway.
+//!   call twice in one answer where it asks with [`CALL_TOOL_TWICE`]. The
+//!   first request that ends on a message with [`SLOW_ANSWER`] is answered
+//!   only after a long wait, so a row can meet a run while it waits for its
+//!   model. No provider is called and no provider key reaches the gateway.
 //! - The host configuration that binds a mob's realm to that model
 //!   ([`host_config_text`]).
 //!
@@ -213,16 +215,39 @@ fn scripted_calls(request: &Value) -> Vec<(String, Value)> {
     }
 }
 
+/// A user message that holds this marker makes the model wait
+/// [`SLOW_ANSWER_DELAY`] before it answers the first request that ends on
+/// that message; a later request that ends on the same message is answered
+/// at once. The request is logged when it arrives, so a row can end a
+/// gateway while a member's run waits for its model, and the run can end
+/// under the next gateway.
+pub const SLOW_ANSWER: &str = "SLOW-ANSWER";
+
+/// How long the model waits before it answers a request that asks for a slow
+/// answer: longer than any row keeps a gateway that waits for it.
+const SLOW_ANSWER_DELAY: Duration = Duration::from_mins(10);
+
 async fn chat_completions(
     axum::extract::State(log): axum::extract::State<ModelLog>,
     axum::Json(request): axum::Json<Value>,
 ) -> impl axum::response::IntoResponse {
     let calls = scripted_calls(&request);
-    let number = {
+    let asked = trailing_user_texts(&request);
+    let (number, slow) = {
         let mut log = log.lock().unwrap();
+        // Slow only the first time a request ends on the message.
+        let slow = asked.iter().any(|text| {
+            text.contains(SLOW_ANSWER)
+                && !log
+                    .iter()
+                    .any(|earlier| trailing_user_texts(earlier).contains(text))
+        });
         log.push(request);
-        log.len()
+        (log.len(), slow)
     };
+    if slow {
+        tokio::time::sleep(SLOW_ANSWER_DELAY).await;
+    }
     let payload = if calls.is_empty() {
         concat!(
             "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n",
@@ -323,6 +348,9 @@ pub struct Launch<'a> {
     /// Whether the launch is a candidate: one that does not speak for the
     /// composition (`runtime_options.mob_composition.authority`).
     pub candidate: bool,
+    /// More members of `runtime_options`, laid over the launch's own; `None`
+    /// for none.
+    pub runtime_options: Option<Value>,
 }
 
 pub struct Gateway {
@@ -334,6 +362,7 @@ pub struct Gateway {
     next_id: u64,
     roster: Vec<Value>,
     http_base_url: String,
+    init_result: Value,
 }
 
 impl Gateway {
@@ -394,6 +423,7 @@ impl Gateway {
             next_id: 0,
             roster,
             http_base_url: String::new(),
+            init_result: Value::Null,
         }
     }
 
@@ -416,6 +446,11 @@ impl Gateway {
         if launch.candidate {
             runtime_options["mob_composition"] = json!({ "authority": "candidate" });
         }
+        if let Some(Value::Object(more)) = launch.runtime_options {
+            for (key, value) in more {
+                runtime_options[key.as_str()] = value;
+            }
+        }
         let response = gateway.request(
             "meta/init",
             json!({
@@ -437,7 +472,24 @@ impl Gateway {
             .expect("HTTP base URL")
             .trim_end_matches('/')
             .to_string();
+        gateway.init_result = response["result"].clone();
         gateway
+    }
+
+    /// The result of the launch's `meta/init`.
+    pub fn init_result(&self) -> &Value {
+        &self.init_result
+    }
+
+    /// The lines of the gateway's standard error so far that hold `needle`.
+    pub fn stderr_lines_with(&self, needle: &str) -> Vec<String> {
+        let Ok(sink) = self.stderr.lock() else {
+            return Vec::new();
+        };
+        sink.iter()
+            .filter(|line| line.contains(needle))
+            .cloned()
+            .collect()
     }
 
     fn send(&mut self, value: &Value) {

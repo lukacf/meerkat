@@ -304,6 +304,7 @@ mod deny_names_tests {
     use meerkat_core::service::{
         CreateSessionRequest, DeferredPromptPolicy, InitialTurnPolicy, SessionBuildOptions,
     };
+    use meerkat_core::tool_grant::{GrantGateRefusal, GrantGatedTools};
     use meerkat_core::{
         AgentToolDispatcher, ToolCallView, ToolDef, ToolDispatchOutcome, ToolError,
         ToolVocabularySource,
@@ -446,7 +447,8 @@ mod deny_names_tests {
     }
 
     /// Build an agent with Core's factory from what the hook left on `req`: its
-    /// declared restriction and its host tools, with `mounted` beside them when
+    /// declared restriction, its grant gate (the own entries and the
+    /// where-mounted ones) and its host tools, with `mounted` beside them when
     /// given, and no other tool of the host.
     async fn built_by_the_factory(
         req: CreateSessionRequest,
@@ -473,6 +475,8 @@ mod deny_names_tests {
                     llm_client_override: Some(Arc::new(meerkat_client::TestClient::default())),
                     host_tools,
                     declared_tool_restriction: build.declared_tool_restriction,
+                    grant_gated_tools: build.grant_gated_tools,
+                    grant_gated_tools_where_mounted: build.grant_gated_tools_where_mounted,
                     ..meerkat::AgentBuildConfig::new("claude-sonnet-4-5")
                 },
                 &meerkat_core::Config::default(),
@@ -668,6 +672,287 @@ mod deny_names_tests {
                 );
             }
         }
+    }
+
+    // -----------------------------------------------------------------
+    // The same build and a grant gate that names an identity tool.
+    //
+    // A member's own gate refuses its build for a gated tool name that the
+    // build mounts nowhere: such a name is one an operator got wrong. An
+    // identity tool is no such name, and a member build can come without it
+    // (the top of this module says when). The hook therefore hands Core each
+    // identity tool name of the own gate as an entry the gate installs where
+    // the build mounts it, which never refuses the build and gates the tool
+    // from the moment it appears. Every other name stays an own entry.
+    // -----------------------------------------------------------------
+
+    /// A grant gate of the individually gated tools `names`.
+    fn a_gate_of(names: &[&str]) -> GrantGatedTools {
+        GrantGatedTools {
+            tools: names.iter().copied().collect(),
+            ..GrantGatedTools::default()
+        }
+    }
+
+    /// The names of the individually gated tools of `gate`, sorted.
+    fn gated_tool_names(gate: Option<&GrantGatedTools>) -> Vec<String> {
+        let mut names: Vec<String> = gate
+            .map(|gate| {
+                gate.tools
+                    .iter()
+                    .map(|name| name.as_str().to_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        names.sort();
+        names
+    }
+
+    /// A build request whose own gate is `own` and whose role entries are
+    /// `role`: of a mob member when `member`, with `restriction` as its
+    /// declared tool restriction, as the hook every member build passes
+    /// leaves it.
+    fn a_gated_build_after_the_hook(
+        member: bool,
+        restriction: Option<DeclaredToolRestriction>,
+        own: GrantGatedTools,
+        role: Option<GrantGatedTools>,
+    ) -> CreateSessionRequest {
+        let mut req = a_build_request(member, restriction);
+        if let Some(build) = req.build.as_mut() {
+            build.grant_gated_tools = Some(own);
+            build.grant_gated_tools_where_mounted = role;
+        }
+        AskUserSlot::default().mount(&mut req);
+        req
+    }
+
+    /// The build options the hook left on `req`.
+    fn build_of(req: &CreateSessionRequest) -> &SessionBuildOptions {
+        match req.build.as_ref() {
+            Some(build) => build,
+            None => panic!("the row's request has no build options"),
+        }
+    }
+
+    /// The hook moves each identity tool name of a member build's own gate to
+    /// the build's where-mounted entries, beside what the member's role put
+    /// there, and leaves every other entry of both gates where it was.
+    #[test]
+    fn a_member_builds_own_gate_of_an_identity_tool_becomes_a_where_mounted_entry() {
+        let mut own = a_gate_of(&["identity_archive", "identity_list", "notes_probe"]);
+        own.families.insert("shell".to_owned());
+        own.mcp_servers.insert("records".to_owned());
+        let mut role = a_gate_of(&["role_probe"]);
+        role.families.insert("schedule".to_owned());
+        let req = a_gated_build_after_the_hook(true, None, own, Some(role));
+        let build = build_of(&req);
+
+        assert_eq!(
+            gated_tool_names(build.grant_gated_tools.as_ref()),
+            ["notes_probe"],
+            "the own gate after the hook"
+        );
+        assert_eq!(
+            gated_tool_names(build.grant_gated_tools_where_mounted.as_ref()),
+            ["identity_archive", "identity_list", "role_probe"],
+            "the where-mounted entries after the hook"
+        );
+        let Some(own) = build.grant_gated_tools.as_ref() else {
+            panic!("the hook took the own gate away");
+        };
+        assert!(own.families.contains("shell"), "{own:?}");
+        assert!(own.mcp_servers.contains("records"), "{own:?}");
+        assert!(!own.unconfigured_mcp_servers, "{own:?}");
+        let Some(role) = build.grant_gated_tools_where_mounted.as_ref() else {
+            panic!("the hook took the role entries away");
+        };
+        assert!(role.families.contains("schedule"), "{role:?}");
+        assert!(role.mcp_servers.is_empty(), "{role:?}");
+        assert!(!role.unconfigured_mcp_servers, "{role:?}");
+    }
+
+    /// All eight identity tool names move, and a member build whose role put
+    /// no entry on it gets its where-mounted entries from the hook.
+    #[test]
+    fn every_identity_tool_name_of_the_own_gate_moves() {
+        let req = a_gated_build_after_the_hook(true, None, a_gate_of(&IDENTITY_TOOLS), None);
+        let build = build_of(&req);
+        assert!(
+            gated_tool_names(build.grant_gated_tools.as_ref()).is_empty(),
+            "the own gate after the hook: {:?}",
+            build.grant_gated_tools
+        );
+        let mut expected: Vec<String> = IDENTITY_TOOLS
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect();
+        expected.sort();
+        assert_eq!(
+            gated_tool_names(build.grant_gated_tools_where_mounted.as_ref()),
+            expected
+        );
+    }
+
+    /// A gate that names no identity tool is left as it is: the hook makes no
+    /// where-mounted entry for it, and a stock tool's name stays an own entry.
+    #[test]
+    fn a_gate_that_names_no_identity_tool_is_left_as_it_is() {
+        let own = a_gate_of(&["notes_probe", ASK_USER_TOOL, ALERT_USER_TOOL]);
+        let req = a_gated_build_after_the_hook(true, None, own.clone(), None);
+        let build = build_of(&req);
+        assert_eq!(build.grant_gated_tools.as_ref(), Some(&own));
+        assert!(
+            build.grant_gated_tools_where_mounted.is_none(),
+            "{:?}",
+            build.grant_gated_tools_where_mounted
+        );
+    }
+
+    /// A build that is no member build keeps its gate whole: an identity tool
+    /// name stays an own entry there.
+    #[test]
+    fn a_build_of_no_member_keeps_its_gate() {
+        let own = a_gate_of(&["identity_archive", "notes_probe"]);
+        let req = a_gated_build_after_the_hook(false, None, own.clone(), None);
+        let build = build_of(&req);
+        assert_eq!(build.grant_gated_tools.as_ref(), Some(&own));
+        assert!(
+            build.grant_gated_tools_where_mounted.is_none(),
+            "{:?}",
+            build.grant_gated_tools_where_mounted
+        );
+    }
+
+    /// A member build that carries no identity tool is not refused for a gate
+    /// of each of the eight. The row's factory has no runtime, so the gate it
+    /// resolved cannot be installed and the build ends there, with the gate's
+    /// own answer for that: the names were judged and found gateable, and
+    /// what is missing is the grant service a runtime carries.
+    #[tokio::test]
+    async fn a_member_build_without_the_identity_tools_takes_a_gate_of_each() {
+        for gated in [&["identity_archive"][..], &IDENTITY_TOOLS[..]] {
+            let req = a_gated_build_after_the_hook(true, None, a_gate_of(gated), None);
+            match built_by_the_factory(req, None).await {
+                Err(meerkat::BuildAgentError::GrantGate(GrantGateRefusal::NoGrantService)) => {}
+                Err(other) => panic!(
+                    "a member build without the identity tools refused a gate of {gated:?}: {other}"
+                ),
+                Ok(_) => panic!("a build without a runtime installed a gate of {gated:?}"),
+            }
+        }
+    }
+
+    /// The refusal of a gate of `gated` by a member build that carries none of
+    /// its names: the name the gate was refused for.
+    async fn the_name_a_gate_is_refused_for(gated: &[&str]) -> String {
+        let req = a_gated_build_after_the_hook(true, None, a_gate_of(gated), None);
+        match built_by_the_factory(req, None).await {
+            Err(meerkat::BuildAgentError::GrantGate(GrantGateRefusal::UnknownTool { tool })) => {
+                tool
+            }
+            Err(other) => {
+                panic!(
+                    "expected the gate of {gated:?} to be refused for an unknown name, got: {other}"
+                )
+            }
+            Ok(_) => panic!("a gate of {gated:?} built"),
+        }
+    }
+
+    /// The same build still refuses a gate of a name that nothing provides: a
+    /// misspelt identity tool name, and a name of no vocabulary. The names
+    /// the hook hands over are the eight identity tools' and no more.
+    #[tokio::test]
+    async fn a_member_build_still_refuses_a_gate_of_a_name_nothing_provides() {
+        assert_eq!(
+            the_name_a_gate_is_refused_for(&["identity_archived"]).await,
+            "identity_archived"
+        );
+        assert_eq!(
+            the_name_a_gate_is_refused_for(&["notes_probe"]).await,
+            "notes_probe"
+        );
+    }
+
+    /// A gate that names identity tools and a misspelt name beside them is
+    /// refused for the misspelt name, never for an identity tool: the
+    /// identity tool that sorts before it does not hide it.
+    #[tokio::test]
+    async fn a_misspelt_name_beside_identity_tools_is_the_name_the_gate_refuses() {
+        assert_eq!(
+            the_name_a_gate_is_refused_for(&[
+                "identity_archive",
+                "identity_archived",
+                "identity_list"
+            ])
+            .await,
+            "identity_archived"
+        );
+    }
+
+    /// A profile that denies an identity tool and gates it too: the deny
+    /// wins. The build is not refused for the pair, with the tool mounted or
+    /// without it; the tool is not offered, and a call of it is refused by
+    /// the deny before it reaches the tool.
+    #[tokio::test]
+    async fn a_deny_of_a_gated_identity_tool_wins() {
+        let a_build = || {
+            a_gated_build_after_the_hook(
+                true,
+                Some(a_profile_that_denies(&["identity_archive"])),
+                a_gate_of(&["identity_archive"]),
+                None,
+            )
+        };
+
+        let agent = match built_by_the_factory(a_build(), None).await {
+            Ok(agent) => agent,
+            Err(error) => panic!("the build without the tool was refused: {error}"),
+        };
+        assert!(
+            !offered(&agent).contains("identity_archive"),
+            "{:?}",
+            offered(&agent)
+        );
+
+        let tools = Arc::new(ToolsByName::new(&["identity_archive", "notes_probe"]));
+        let reached = Arc::clone(&tools.reached);
+        let mut agent = match built_by_the_factory(a_build(), Some(tools)).await {
+            Ok(agent) => agent,
+            Err(error) => panic!("the build with the tool mounted was refused: {error}"),
+        };
+        let offered = offered(&agent);
+        assert!(!offered.contains("identity_archive"), "{offered:?}");
+        assert!(offered.contains("notes_probe"), "{offered:?}");
+        let outcome = match agent
+            .dispatch_external_tool_call(meerkat_core::ToolCall::new(
+                "call-identity_archive".to_string(),
+                "identity_archive".to_string(),
+                json!({}),
+            ))
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(error) => panic!("the call of the denied tool was no tool result: {error:?}"),
+        };
+        assert!(
+            outcome.result.is_error,
+            "the call of a denied and gated tool was let through: {:?}",
+            outcome.result
+        );
+        let answered = format!("{:?}", outcome.result);
+        assert!(
+            answered.contains("access_denied"),
+            "the refusal of the call is not the deny's: {answered}"
+        );
+        assert!(
+            reached
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_empty(),
+            "the denied call reached the tool"
+        );
     }
 }
 

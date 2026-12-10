@@ -384,13 +384,14 @@ them.
   file reaches a release through the release action or the semver
   baseline's upload alone, that a publisher's read runs this repository's
   check from the job's one checkout under no `BASH_ENV` or `PYTHON*`
-  variable, on an Ubuntu image GitHub hosts (in no container) and on that
-  runner's own search path, that a publisher's steps
+  variable, in a job whose `runs-on` is the label of an Ubuntu image GitHub
+  hosts and that sets no container, and on the runner's own search path,
+  that a publisher's steps
   before its read are the ones the check holds by name, and that no
   archive is written again after its read by `tar` in any spelling or by
   `zip`. Where a list of what to refuse kept growing, the check holds a
   list of what is there: a publisher's job keys (no container, service,
-  matrix or job-level `env`) and its runner, the names under the
+  matrix or job-level `env`) and its `runs-on` label, the names under the
   workflow's own `env`, and a publisher's steps after its upload as well as
   before its read; a step, a key or a name added to the workflow is added
   to the check's list in the same change. It reads an action's input by

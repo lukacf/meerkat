@@ -5505,8 +5505,9 @@ PUBLISHER_JOB_KEYS = (
     "outputs",
 )
 PUBLISHER_JOB_KEYS_RULED_ELSEWHERE = ("continue-on-error", "defaults")
-# Where a publisher runs: an Ubuntu image GitHub hosts, whose `python3` the
-# read runs.
+# The label a publisher runs under: that of an Ubuntu image GitHub hosts,
+# whose `python3` the read runs. The check reads the label, not the runners
+# the repository has registered.
 PUBLISHER_RUNNER = re.compile(r"ubuntu-(?:latest|[0-9]+\.[0-9]+)")
 # The names under the workflow's own `env`: each is in the environment of
 # every job, the publishers' reads included, so a name added there is added
@@ -5772,9 +5773,9 @@ def _publisher_later_step_faults(job: str, names: list[str]) -> list[str]:
 
 def _publisher_job_faults(text: str, job: str) -> list[str]:
     """A publisher's job keys other than the ones the check names
-    (PUBLISHER_JOB_KEYS), and a runner other than an Ubuntu image GitHub
-    hosts (PUBLISHER_RUNNER): either changes what the job's read of the
-    archives runs, or what it runs in."""
+    (PUBLISHER_JOB_KEYS), and a `runs-on` other than the one label of an
+    Ubuntu image GitHub hosts (PUBLISHER_RUNNER): either changes what the
+    job's read of the archives runs, or what it runs in."""
     fields = parse_mapping(job_block(text, job), 4)
     faults: list[str] = []
     extra = [key for key in fields if key not in (*PUBLISHER_JOB_KEYS, *PUBLISHER_JOB_KEYS_RULED_ELSEWHERE)]
@@ -6020,13 +6021,13 @@ def check_archive_shape(text: str) -> list[str]:
     Where a list of what to refuse kept growing, the check holds a list of
     what is there. A publisher's job keys are the ones it names
     (PUBLISHER_JOB_KEYS: no container, service, matrix or job-level `env`),
-    and it runs on an Ubuntu image GitHub hosts. The names under the
-    workflow's own `env`, which every job's environment holds, are the ones
-    it names (WORKFLOW_ENV_NAMES). A publisher's steps before its read and
-    after its upload are the ones it holds by name, in order
-    (PUBLISHER_STEPS_BEFORE_READ, PUBLISHER_STEPS_AFTER_UPLOAD): a step
-    before the read runs in the tree and the environment the read runs in,
-    and a step after the upload runs with a token that writes to the
+    and its `runs-on` is the one label of an Ubuntu image GitHub hosts. The
+    names under the workflow's own `env`, which every job's environment
+    holds, are the ones it names (WORKFLOW_ENV_NAMES). A publisher's steps
+    before its read and after its upload are the ones it holds by name, in
+    order (PUBLISHER_STEPS_BEFORE_READ, PUBLISHER_STEPS_AFTER_UPLOAD): a
+    step before the read runs in the tree and the environment the read runs
+    in, and a step after the upload runs with a token that writes to the
     release. A step, a key or a name added there is added to the list in
     the change that adds it.
 

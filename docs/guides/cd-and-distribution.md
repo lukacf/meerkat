@@ -402,9 +402,9 @@ check's list in the change that adds it:
   takes only the options that leave it this repository's tree at the
   workflow's own commit;
 - a publisher's job keys are the ones the check names (no container, service,
-  matrix or job-level `env`), it runs on an Ubuntu image GitHub hosts, and
-  the names under the workflow's own `env`, which every job's environment
-  holds, are the ones the check names;
+  matrix or job-level `env`), its `runs-on` is the one label of an Ubuntu
+  image GitHub hosts, and the names under the workflow's own `env`, which
+  every job's environment holds, are the ones the check names;
 - a publisher's steps before its read and after its upload are the ones the
   check holds by name: a step before the read runs in the tree and the
   environment the read runs in, and a step after the upload runs with a
@@ -427,7 +427,9 @@ rewrites the check before the read, or one that uploads with a quoted or a
 computed `gh`, is shell, which no rule reads. The publisher's
 read is the one held whole: its step is
 the strict mode line and the read, and nothing else. What a reusable
-workflow of this repository does is not read by this check. The release action's
+workflow of this repository does is not read by this check, and of where a
+publisher runs it reads the `runs-on` label, not the runners the repository
+has registered. The release action's
 patterns also match dot-named files, which the shell's do not; the step
 before each publisher's read fills its directory with exactly the expected
 names.

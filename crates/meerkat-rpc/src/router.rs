@@ -13173,6 +13173,341 @@ mod tests {
         }
     }
 
+    /// Requests that reach a session after its first turn was admitted and
+    /// before that turn has built the session. A session created with
+    /// `initial_turn: "deferred"` is staged, and its first `turn/start`
+    /// builds it; a create that runs its first turn itself lists its session
+    /// while that turn builds it.
+    mod first_turn_build_window {
+        use super::create_with_a_refused_level::{assert_refused_for_its_level, only_high_router};
+        use super::*;
+
+        // Bounds a failure only; the passing paths never wait for it.
+        const FAILURE_BOUND: Duration = Duration::from_secs(30);
+        /// How long a request sent into the window is watched for an answer.
+        /// While the first turn is held before its build nothing can answer
+        /// it, so a row waits this long once and races nothing.
+        const WATCHED: Duration = Duration::from_millis(300);
+
+        async fn call(
+            router: &MethodRouter,
+            method: &str,
+            params: serde_json::Value,
+        ) -> RpcResponse {
+            router
+                .dispatch(make_request(method, params))
+                .await
+                .expect("response")
+        }
+
+        /// Send `method`; the task holds its answer.
+        fn send(
+            router: &MethodRouter,
+            method: &'static str,
+            params: serde_json::Value,
+        ) -> tokio::task::JoinHandle<RpcResponse> {
+            let router = router.clone();
+            tokio::spawn(async move { call(&router, method, params).await })
+        }
+
+        /// Send a `turn/start` with `prompt`; the task holds its answer.
+        fn turn(
+            router: &MethodRouter,
+            session_id: &str,
+            prompt: &str,
+        ) -> tokio::task::JoinHandle<RpcResponse> {
+            send(
+                router,
+                "turn/start",
+                serde_json::json!({ "session_id": session_id, "prompt": prompt }),
+            )
+        }
+
+        async fn answer_of(
+            request: tokio::task::JoinHandle<RpcResponse>,
+            context: &str,
+        ) -> RpcResponse {
+            tokio::time::timeout(FAILURE_BOUND, request)
+                .await
+                .unwrap_or_else(|_| panic!("{context}: no answer"))
+                .unwrap_or_else(|error| panic!("{context}: request task: {error}"))
+        }
+
+        /// `request` is not answered while the first turn is held before
+        /// its build.
+        async fn assert_waits_for_the_build(
+            request: &mut tokio::task::JoinHandle<RpcResponse>,
+            context: &str,
+        ) {
+            let early = tokio::time::timeout(WATCHED, request).await;
+            assert!(
+                early.is_err(),
+                "{context} waits for the first turn's build; it was answered while the build \
+                 was held: {early:?}"
+            );
+        }
+
+        /// A deferred session on `router`.
+        async fn deferred_create(router: &MethodRouter, create: serde_json::Value) -> String {
+            let created = call(router, "session/create", create).await;
+            assert!(created.error.is_none(), "{created:?}");
+            result_value(&created)["session_id"]
+                .as_str()
+                .expect("a deferred create returns its session id")
+                .to_string()
+        }
+
+        /// A router whose provider holds every call until the row releases
+        /// it, with one deferred session on it.
+        struct Deferred {
+            router: MethodRouter,
+            _notifications: mpsc::Receiver<RpcNotification>,
+            session_id: String,
+            calls: Arc<tokio::sync::watch::Sender<usize>>,
+            release: Arc<tokio::sync::Semaphore>,
+            requests: Arc<StdMutex<Vec<String>>>,
+        }
+
+        async fn deferred_session() -> Deferred {
+            let calls = Arc::new(tokio::sync::watch::channel(0usize).0);
+            let release = Arc::new(tokio::sync::Semaphore::new(0));
+            let requests = Arc::new(StdMutex::new(Vec::new()));
+            let (router, notifications) = test_router_with_llm(Arc::new(GatedLlmClient {
+                calls: Arc::clone(&calls),
+                release: Arc::clone(&release),
+                requests: Arc::clone(&requests),
+            }))
+            .await;
+            let session_id = deferred_create(
+                &router,
+                serde_json::json!({"prompt": "seed", "initial_turn": "deferred"}),
+            )
+            .await;
+            Deferred {
+                router,
+                _notifications: notifications,
+                session_id,
+                calls,
+                release,
+                requests,
+            }
+        }
+
+        impl Deferred {
+            fn turn(&self, prompt: &str) -> tokio::task::JoinHandle<RpcResponse> {
+                turn(&self.router, &self.session_id, prompt)
+            }
+
+            /// Wait until the provider has been called `count` times.
+            async fn provider_calls(&self, count: usize) {
+                let mut seen = self.calls.subscribe();
+                tokio::time::timeout(FAILURE_BOUND, seen.wait_for(|calls| *calls >= count))
+                    .await
+                    .expect("the provider is called")
+                    .expect("the provider's call count stays readable");
+            }
+
+            /// The transcripts the provider was called with, in order.
+            fn provider_requests(&self) -> Vec<String> {
+                self.requests
+                    .lock()
+                    .expect("recorded requests lock poisoned")
+                    .clone()
+            }
+        }
+
+        /// A second `turn/start` that reaches a deferred session while its
+        /// first turn is admitted and has not built the session yet is not
+        /// answered that the session does not exist. It waits for that
+        /// build and is admitted behind the first turn, as a request sent
+        /// once the session is built is: both requests are answered, each
+        /// with a turn of its own.
+        #[tokio::test]
+        async fn a_second_turn_start_waits_for_the_first_turns_build() {
+            let deferred = deferred_session().await;
+            let pause = deferred.router.runtime.pause_first_turns_before_promotion();
+            let first = deferred.turn("first prompt");
+            tokio::time::timeout(FAILURE_BOUND, pause.reached())
+                .await
+                .expect("the first turn reaches the pause before its build");
+
+            let mut second = deferred.turn("second prompt");
+            assert_waits_for_the_build(&mut second, "a second turn/start").await;
+            pause.release();
+
+            // The first turn builds the session and waits at its provider;
+            // the second is admitted behind it and runs once it has ended.
+            deferred.provider_calls(1).await;
+            deferred.release.add_permits(1);
+            deferred.provider_calls(2).await;
+            deferred.release.add_permits(1);
+            let first = answer_of(first, "the first turn").await;
+            let second = answer_of(second, "the second turn").await;
+            assert!(first.error.is_none(), "the first turn: {first:?}");
+            assert!(second.error.is_none(), "the second turn: {second:?}");
+            let requests = deferred.provider_requests();
+            assert_eq!(
+                requests.len(),
+                2,
+                "each request ran a turn of its own: {requests:?}"
+            );
+            assert!(
+                requests[0].contains("first prompt") && !requests[0].contains("second prompt"),
+                "the first turn's request holds the first prompt alone: {requests:?}"
+            );
+            assert!(
+                requests[1].contains("second prompt"),
+                "the second turn's request holds the second prompt: {requests:?}"
+            );
+        }
+
+        /// When the first turn's build fails, the session is staged again
+        /// and the waiting request becomes its first turn. Here the route
+        /// takes `high` alone and the session holds `low`, so every build is
+        /// refused for the level: the first request is answered that
+        /// refusal, the waiting request is answered the same refusal by a
+        /// build of its own, and the session stays, for a turn that names a
+        /// level the route takes.
+        #[tokio::test]
+        async fn a_second_turn_start_is_the_first_turn_when_the_first_build_fails() {
+            let (router, _notifications) = only_high_router().await;
+            let session_id = deferred_create(
+                &router,
+                serde_json::json!({
+                    "prompt": "seed",
+                    "initial_turn": "deferred",
+                    "reasoning_effort": "low",
+                }),
+            )
+            .await;
+            let sid = meerkat_core::SessionId::parse(&session_id).expect("session id parses");
+            let pause = router.runtime.pause_first_turns_before_promotion();
+            let first = turn(&router, &session_id, "first prompt");
+            tokio::time::timeout(FAILURE_BOUND, pause.reached())
+                .await
+                .expect("the first turn reaches the pause before its build");
+
+            let mut second = turn(&router, &session_id, "second prompt");
+            assert_waits_for_the_build(&mut second, "a second turn/start").await;
+            pause.release();
+
+            let first = answer_of(first, "the first turn").await;
+            assert_refused_for_its_level(&first, "low", "the first turn");
+            let second = answer_of(second, "the second turn").await;
+            assert_refused_for_its_level(&second, "low", "the second turn");
+
+            assert!(
+                router.runtime.pending_session_exists(&sid).await,
+                "the session is staged again after both refused builds"
+            );
+            let ran = call(
+                &router,
+                "turn/start",
+                serde_json::json!({
+                    "session_id": session_id,
+                    "prompt": "third prompt",
+                    "reasoning_effort": "high",
+                }),
+            )
+            .await;
+            assert!(
+                ran.error.is_none(),
+                "a turn naming `high` after the two refused turns: {ran:?}"
+            );
+        }
+
+        /// The session of a create that runs its first turn is listed while
+        /// that turn builds it. A `turn/start` sent to it then waits like
+        /// one sent to a deferred session. When the create's build is
+        /// refused for the level, the create leaves no session, as it does
+        /// when nothing waits, and the waiting request is answered that
+        /// there is none.
+        #[tokio::test]
+        async fn a_turn_start_waiting_on_a_refused_create_is_answered_not_found() {
+            let (router, _notifications) = only_high_router().await;
+            let pause = router.runtime.pause_first_turns_before_promotion();
+            let creating = send(
+                &router,
+                "session/create",
+                serde_json::json!({"prompt": "hello", "reasoning_effort": "low"}),
+            );
+            tokio::time::timeout(FAILURE_BOUND, pause.reached())
+                .await
+                .expect("the create's first turn reaches the pause before its build");
+            let listed = call(&router, "session/list", serde_json::json!({})).await;
+            let session_id = result_value(&listed)["sessions"][0]["session_id"]
+                .as_str()
+                .expect("the create's session is listed while its first turn builds it")
+                .to_string();
+
+            let mut second = turn(&router, &session_id, "second prompt");
+            assert_waits_for_the_build(&mut second, "a turn/start for the create's session").await;
+            pause.release();
+
+            let created = answer_of(creating, "the create").await;
+            assert_refused_for_its_level(&created, "low", "the create");
+            assert!(
+                created
+                    .error
+                    .as_ref()
+                    .is_some_and(|refused| !refused.message.contains("cleanup failed")),
+                "the refused create removed its session: {created:?}"
+            );
+            let second = answer_of(second, "the waiting turn").await;
+            assert_eq!(
+                second.error.as_ref().map(|error| error.code),
+                Some(error::SESSION_NOT_FOUND),
+                "the waiting request after the create left no session: {second:?}"
+            );
+            let listed = call(&router, "session/list", serde_json::json!({})).await;
+            assert_eq!(
+                result_value(&listed)["sessions"],
+                serde_json::json!([]),
+                "a create refused for its level leaves no session"
+            );
+        }
+
+        /// The other request that reserves a session's capacity is a typed
+        /// runtime input, such as a peer response. Its ingress waits for a
+        /// running turn before it reserves, so it does not meet the window:
+        /// sent while the first turn is held before its build, it is not
+        /// answered until that turn lets it in, and is then accepted.
+        #[tokio::test]
+        async fn a_peer_response_terminal_is_accepted_after_the_first_turns_build() {
+            let deferred = deferred_session().await;
+            let pause = deferred.router.runtime.pause_first_turns_before_promotion();
+            let first = deferred.turn("first prompt");
+            tokio::time::timeout(FAILURE_BOUND, pause.reached())
+                .await
+                .expect("the first turn reaches the pause before its build");
+
+            let mut terminal = send(
+                &deferred.router,
+                "session/peer_response_terminal",
+                serde_json::json!({
+                    "session_id": deferred.session_id,
+                    "peer_id": uuid::Uuid::new_v4().to_string(),
+                    "request_id": uuid::Uuid::new_v4().to_string(),
+                    "status": "completed",
+                    "result": {"answer": "done"},
+                }),
+            );
+            assert_waits_for_the_build(&mut terminal, "a peer response").await;
+            pause.release();
+
+            // Every provider call of the first turn, and of a turn the peer
+            // response starts, goes through.
+            deferred.release.add_permits(8);
+            let first = answer_of(first, "the first turn").await;
+            assert!(first.error.is_none(), "the first turn: {first:?}");
+            let terminal = answer_of(terminal, "the peer response").await;
+            assert!(
+                terminal.error.is_none(),
+                "the peer response after the first turn let it in: {terminal:?}"
+            );
+        }
+    }
+
     /// A `session/create` whose reasoning effort level the model's route
     /// does not take. With a first turn the create is refused and leaves no
     /// session; a deferred create has answered its session id before the
@@ -13236,7 +13571,7 @@ mod tests {
             }
         }
 
-        async fn only_high_router() -> (MethodRouter, mpsc::Receiver<RpcNotification>) {
+        pub(super) async fn only_high_router() -> (MethodRouter, mpsc::Receiver<RpcNotification>) {
             test_router_with_llm(Arc::new(OnlyHighLlmClient)).await
         }
 
@@ -13269,7 +13604,11 @@ mod tests {
 
         /// The answer is the typed refusal of `requested`, which the route
         /// that states `high` alone does not take.
-        fn assert_refused_for_its_level(answer: &RpcResponse, requested: &str, context: &str) {
+        pub(super) fn assert_refused_for_its_level(
+            answer: &RpcResponse,
+            requested: &str,
+            context: &str,
+        ) {
             let refused = answer
                 .error
                 .as_ref()

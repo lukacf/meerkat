@@ -649,21 +649,143 @@ async fn the_realm_takes_a_published_view_out_at_an_adopted_batch_at_a_delete_an
 }
 
 // A realm that lost its fence refuses every call, and a read of the list
-// with it: the view is not asked.
+// with it: the view is not asked. The loss takes the view of every session
+// out, and nothing is published after it: a publish under a scope the row
+// takes then leaves no view.
 #[tokio::test(start_paused = true)]
 async fn a_realm_that_lost_its_fence_answers_no_read_from_a_committed_view() {
     let host = Arc::new(TestHost::new());
     let (realm, store) = open_shared(&host).await;
     let (_session, runtime_id, _base) = committed_session(&store).await;
+    let (_other_session, other, _base) = committed_session(&store).await;
     assert!(store.has_committed_session_for_test(&runtime_id));
+    assert!(store.has_committed_session_for_test(&other));
 
     let _ = realm.poison_all("a row's loss of the fence".to_string());
+    assert!(
+        !store.has_committed_session_for_test(&runtime_id)
+            && !store.has_committed_session_for_test(&other),
+        "the loss of the realm takes every view out"
+    );
     let after = committed_reads(&store, &runtime_id).await;
     assert!(
         after
             .values()
             .all(|answer| answer.starts_with("refused: RealmRefused")),
         "every read answers the realm's refusal: {after:?}"
+    );
+
+    {
+        let cell = realm.cell(&ScopeId::new(
+            crate::store::spi::RUNTIME_FAMILY,
+            runtime_id.0.clone(),
+        ));
+        let state = cell.lock().await;
+        store.publish_committed_session_for_test(&state).await;
+    }
+    assert!(
+        !store.has_committed_session_for_test(&runtime_id),
+        "nothing is published once the realm is lost"
+    );
+}
+
+/// The reads of the list, begun while the row has the scope of a session
+/// that has no view, so that each waits for the row; then `refuse` runs
+/// under the row's hold. Answers what the reads answered while the row still
+/// had the scope, and what the same reads answer once the row let it go. A
+/// read that still waits once `refuse` has run fails the row, and so does
+/// one that took time to answer.
+async fn told_to_the_reads_that_wait_when(
+    refuse: impl FnOnce(&SpiRealm, &mut crate::store::spi::ScopeState),
+) -> (
+    BTreeMap<&'static str, String>,
+    BTreeMap<&'static str, String>,
+) {
+    let host = Arc::new(TestHost::new());
+    let (realm, store) = open_shared(&host).await;
+    let (_session, runtime_id, _base) = committed_session(&store).await;
+    let cell = realm.cell(&ScopeId::new(
+        crate::store::spi::RUNTIME_FAMILY,
+        runtime_id.0.clone(),
+    ));
+    let mut taken = cell.lock().await;
+    store.drop_committed_session_for_test(&runtime_id);
+    let waiting: Vec<(&'static str, tokio::task::JoinHandle<String>)> = COMMITTED_READS
+        .iter()
+        .map(|&name| (name, start_read(&store, &runtime_id, name)))
+        .collect();
+    tokio::time::sleep(AT_ONCE).await;
+    for (name, read) in &waiting {
+        assert!(
+            !read.is_finished(),
+            "{name} answered while the session had no view and the row had its scope"
+        );
+    }
+
+    refuse(&realm, &mut taken);
+    let refused = tokio::time::Instant::now();
+    let mut told = BTreeMap::new();
+    for (name, read) in waiting {
+        let answer = tokio::time::timeout(AT_ONCE, read)
+            .await
+            .unwrap_or_else(|_| panic!("{name} still waited for the scope once it refused"))
+            .expect("the read's task");
+        told.insert(name, answer);
+    }
+    assert_eq!(
+        tokio::time::Instant::now(),
+        refused,
+        "a read took time once the refusal had begun"
+    );
+    assert!(
+        !store.has_committed_session_for_test(&runtime_id),
+        "a read of a scope that refuses builds no view"
+    );
+    drop(taken);
+    (told, committed_reads(&store, &runtime_id).await)
+}
+
+// A read that is waiting when its session's scope starts to refuse. The row
+// has the scope and the session has no view, so every read of the list waits
+// for the row. The row then poisons the scope under its hold. The realm
+// wakes the reads, and each answers the scope's refusal while the row still
+// has the scope: the refusal the scope answers under its lock once the row
+// let it go.
+#[tokio::test(start_paused = true)]
+async fn a_read_that_waits_for_a_scope_answers_its_refusal_when_the_scope_starts_to_refuse() {
+    let (told, with_the_scope_free) =
+        told_to_the_reads_that_wait_when(|realm, state| realm.poison(state, "a row's poison"))
+            .await;
+    assert!(
+        told.values()
+            .all(|answer| answer.starts_with("refused: ScopeRefused")),
+        "every read answers the scope's refusal: {told:?}"
+    );
+    assert_eq!(
+        differing(&told, &with_the_scope_free),
+        Vec::<&str>::new(),
+        "the refusal is the one the scope answers under its lock"
+    );
+}
+
+// The same for a realm that loses its fence while reads wait for a scope:
+// the realm wakes them, and each answers the realm's refusal while the row
+// still has the scope.
+#[tokio::test(start_paused = true)]
+async fn a_read_that_waits_for_a_scope_answers_the_realms_refusal_when_the_realm_is_lost() {
+    let (told, with_the_scope_free) = told_to_the_reads_that_wait_when(|realm, _state| {
+        let _ = realm.poison_all("a row's loss of the fence".to_string());
+    })
+    .await;
+    assert!(
+        told.values()
+            .all(|answer| answer.starts_with("refused: RealmRefused")),
+        "every read answers the realm's refusal: {told:?}"
+    );
+    assert_eq!(
+        differing(&told, &with_the_scope_free),
+        Vec::<&str>::new(),
+        "the refusal is the one every call answers once the realm is lost"
     );
 }
 
@@ -919,6 +1041,34 @@ async fn a_committed_view_of_a_long_session_adds_a_few_kilobytes_too() {
     assert!(each < 8 * 1024, "{each} bytes per view");
 }
 
+/// The resident memory one view of the status alone of `runtime_id` adds:
+/// the growth of the process over [`MEASURED_STATUS_VIEWS`] such views,
+/// each built as a read or a call builds the one it publishes, divided by
+/// their number. Printed with `what`, which says what the id names, and
+/// with the time it takes to build one in this build.
+#[cfg(target_os = "linux")]
+async fn resident_bytes_per_status_view(
+    store: &SpiRuntimeStore,
+    runtime_id: &LogicalRuntimeId,
+    what: &str,
+) -> usize {
+    const MEASURED_STATUS_VIEWS: usize = 32 * 1024;
+    let before = resident_bytes();
+    let started = std::time::Instant::now();
+    let views = store
+        .committed_statuses_for_test(runtime_id, MEASURED_STATUS_VIEWS)
+        .await;
+    let building = started.elapsed().as_nanos() / MEASURED_STATUS_VIEWS as u128;
+    assert_eq!(views.len(), MEASURED_STATUS_VIEWS);
+    let each = resident_bytes().saturating_sub(before) / MEASURED_STATUS_VIEWS;
+    eprintln!(
+        "a view of the status alone of {what} adds {each} bytes of resident memory and takes \
+         {building} ns to build (measured over {MEASURED_STATUS_VIEWS} views)"
+    );
+    drop(views);
+    each
+}
+
 // What a session at rest costs once something asks about it: a view of its
 // status alone, built by the first read or call that names the session, its
 // body on the host. The row prints the bytes of resident memory one such
@@ -927,22 +1077,40 @@ async fn a_committed_view_of_a_long_session_adds_a_few_kilobytes_too() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_view_of_the_status_alone_adds_under_a_few_kilobytes() {
-    const MEASURED_VIEWS: usize = 32 * 1024;
     let host = Arc::new(TestHost::new());
     let (_realm, store) = open_shared(&host).await;
     let (_session, runtime_id, _base) = committed_session(&store).await;
-    let before = resident_bytes();
-    let started = std::time::Instant::now();
-    let views = store
-        .committed_statuses_for_test(&runtime_id, MEASURED_VIEWS)
-        .await;
-    let building = started.elapsed().as_nanos() / MEASURED_VIEWS as u128;
-    assert_eq!(views.len(), MEASURED_VIEWS);
-    let each = resident_bytes().saturating_sub(before) / MEASURED_VIEWS;
-    eprintln!(
-        "a view of the status alone adds {each} bytes of resident memory and takes {building} ns \
-         to build (measured over {MEASURED_VIEWS} views)"
-    );
-    drop(views);
+    let each = resident_bytes_per_status_view(&store, &runtime_id, "a session").await;
     assert!(each < 8 * 1024, "{each} bytes per view of the status alone");
+}
+
+// A read that names an id that is no session leaves a view too: what the
+// status reads answer for that id, which is that there is none. The row
+// prints what that view adds, under the same bound. It measures in a
+// process of its own: memory another measurement let go is used again and
+// would not show as growth.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_view_of_an_id_that_names_no_session_adds_under_a_few_kilobytes() {
+    let host = Arc::new(TestHost::new());
+    let (_realm, store) = open_shared(&host).await;
+    // The id of a session nothing was ever saved for.
+    let no_session = LogicalRuntimeId::for_session(meerkat_core::Session::new().id());
+    assert!(
+        store
+            .load_runtime_session_catalog_entry(&no_session)
+            .await
+            .expect("the read of an id that names no session")
+            .is_none()
+    );
+    assert!(
+        store.has_committed_session_for_test(&no_session),
+        "a read that names an id leaves a view of it, a session's or not"
+    );
+    let each =
+        resident_bytes_per_status_view(&store, &no_session, "an id that names no session").await;
+    assert!(
+        each < 8 * 1024,
+        "{each} bytes per view of an id that names no session"
+    );
 }

@@ -9289,6 +9289,13 @@ impl IdentityRuntime {
         expected_spec_digest: Option<&str>,
     ) -> Result<(), IdentityRuntimeError> {
         self.ensure_registered(identity).await?;
+        // A compaction floor that a maintenance call left on the member's
+        // seat, and whose removal the verb's registry still owes, is taken
+        // off first when the member holds no work. The delivery goes on
+        // whatever becomes of that.
+        if self.owes_floor_removal_at_delivery(identity) {
+            Box::pin(self.try_owed_floor_removal_at_delivery(identity)).await;
+        }
         if self.core_live_member(identity).await?.is_some()
             && !self.has_pending_first_boot_row(identity)
             && !self.first_boot_unread()
@@ -16169,6 +16176,122 @@ impl IdentityRuntime {
         }
     }
 
+    /// Whether the verb's registry, where the composition shared it, owes
+    /// the removal of a compaction floor from `identity`'s seat that a
+    /// delivery door may still try
+    /// ([`super::bridge::CompactionFloorRegistry::owed_removal_at_delivery`]).
+    /// One registry read; a runtime that holds no registry owes none.
+    fn owes_floor_removal_at_delivery(&self, identity: &AgentIdentity) -> bool {
+        self.compaction_floors
+            .as_ref()
+            .is_some_and(|floors| floors.owed_removal_at_delivery(identity).is_some())
+    }
+
+    /// At a delivery door ([`Self::seat_for_admission`]): take the
+    /// compaction floor an earlier maintenance call left on `identity`'s
+    /// seat off again, when the verb's registry still owes that removal
+    /// and the member holds no work. The delivery goes on whatever becomes
+    /// of the try, to the seat Core holds then.
+    ///
+    /// The try is made under the identity's lifecycle lock, so the
+    /// deliveries that arrive through this runtime's doors while it runs
+    /// wait for it and find the removal settled. It is not made while a
+    /// maintenance call for the identity is in flight (that call's first
+    /// step is this removal), and a maintenance call that starts while the
+    /// try runs is refused as busy.
+    ///
+    /// A maintenance removal never ends a run that nobody chose to end:
+    /// the runtime that hosts the member's session is asked whether it
+    /// holds work for it before the host is asked for a build, and again
+    /// once the build is composed, right before Core is asked. A member
+    /// that holds work is left as it is, and the removal waits for a later
+    /// delivery. Work that reaches the member without passing these doors
+    /// (a peer's message, which Core delivers) and starts a run between
+    /// that last read and Core's step is ended by the step, as any respawn
+    /// ends a run in flight.
+    ///
+    /// The door asks only for Core's one-step successor, where the member
+    /// holds a seat throughout. A removal that would retire the member
+    /// before its next seat is made is not made here, since a seat that is
+    /// then refused would refuse this very delivery: it is left to the
+    /// verb's next call, and so is the removal of a member whose work
+    /// cannot be read. No later delivery tries either again. A try the
+    /// host or Core refuses changes nothing, is logged once, and is made
+    /// again at the next delivery.
+    async fn try_owed_floor_removal_at_delivery(&self, identity: &AgentIdentity) {
+        let Some(floors) = self.compaction_floors.as_ref() else {
+            return;
+        };
+        let lock = self.lifecycle_lock_for(identity).await;
+        let _guard = lock.lock().await;
+        // Another delivery's try, or the verb's next call, may have settled
+        // the removal while this delivery waited for the lock.
+        if floors.owed_removal_at_delivery(identity).is_none() {
+            return;
+        }
+        let Ok(_operation) = floors.operation_lock(identity).try_lock_owned() else {
+            return;
+        };
+        match self.take_floor_off_at_delivery_locked(identity).await {
+            Ok(None) => {
+                floors.settle_owed_removal(identity);
+                tracing::info!(
+                    %identity,
+                    "the compaction floor an earlier maintenance call left on the member's seat \
+                     was taken off at a delivery; no seat of the member carries it"
+                );
+            }
+            Ok(Some(created::LeftAtDelivery::HoldsWork)) => tracing::debug!(
+                %identity,
+                "the member holds work, so the compaction floor an earlier maintenance call \
+                 left on its seat stays for now; a later delivery tries the removal"
+            ),
+            Ok(Some(left)) => {
+                floors.leave_to_the_verb(identity);
+                tracing::warn!(
+                    %identity,
+                    cause = %left,
+                    "the compaction floor an earlier maintenance call left on the member's seat \
+                     is not taken off at a delivery: the member compacts at it until the next \
+                     compaction call for the identity takes it off"
+                );
+            }
+            Err(error) => tracing::warn!(
+                %identity,
+                %error,
+                "the compaction floor an earlier maintenance call left on the member's seat \
+                 could not be taken off at this delivery: the member keeps its seat with the \
+                 floor, and the next delivery tries again"
+            ),
+        }
+    }
+
+    /// The try of [`Self::try_owed_floor_removal_at_delivery`], while the
+    /// caller holds the identity's lifecycle lock: `Ok(None)` when no seat
+    /// of the member carries the floor any more (Core seated the member's
+    /// successor without it, or holds no member), and why the member was
+    /// left as it was otherwise.
+    async fn take_floor_off_at_delivery_locked(
+        &self,
+        identity: &AgentIdentity,
+    ) -> Result<Option<created::LeftAtDelivery>, IdentityRuntimeError> {
+        let Some(live) = self.core_live_member(identity).await? else {
+            return Ok(None);
+        };
+        // Before the host is asked for a build it would compose for
+        // nothing.
+        if let Some(left) = self.work_holding_a_floor_removal(identity, &live).await {
+            return Ok(Some(left));
+        }
+        let ended = self
+            .retire_locked_with_intent(
+                identity,
+                LifecycleRetireIntent::Reload(created::SuccessorCause::FloorOffAtDelivery),
+            )
+            .await?;
+        Ok(ended.left)
+    }
+
     /// Take the compaction floor an earlier maintenance call left on
     /// `identity`'s seat off again, for the call that finds the removal
     /// owed ([`super::bridge::CompactionFloorRegistry::owed_removal`]).
@@ -16293,6 +16416,11 @@ impl IdentityRuntime {
         let ended = self
             .end_incarnation_for_successor_locked(identity, &live, cause, "retire")
             .await?;
+        // A delivery door's removal that left the member as it was changed
+        // nothing: no incarnation ended, and nothing is announced.
+        if ended.left.is_some() {
+            return Ok(ended);
+        }
         self.clear_wake_notes_of_live_member(identity).await;
         self.entries.notify_binding_changed();
         self.mark_bootstrap_from_lifecycle(identity, IdentityLifecycleState::Dormant, None);

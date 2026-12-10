@@ -7280,12 +7280,19 @@ fn unmasked_resume_divergence(
 /// into `SessionBuildOptions::auto_compact_threshold_override` (the strongest
 /// compaction-threshold authority).
 ///
-/// The registry is in-memory only, and only the verb changes an entry. It
-/// clears the entry once the floor is off the member's seat. It keeps the
-/// entry with the removal owed when the call ended without taking the floor
-/// off although it was entitled to, or when a successor on the same session
-/// replaced the member: the verb's next call for the identity asks for that
-/// removal before anything else. It keeps the entry as it is when the call
+/// The registry is in-memory only. The verb changes an entry, and a
+/// delivery door of the runtime that holds the registry settles an owed
+/// one. The verb clears the entry once the floor is off the member's seat.
+/// It keeps the entry with the removal owed when the call ended without
+/// taking the floor off although it was entitled to, or when a successor
+/// on the same session replaced the member. That removal is asked for by
+/// the member's next delivery that finds it without work, where the
+/// runtime holds this registry
+/// (`IdentityRuntime::try_owed_floor_removal_at_delivery`), and by the
+/// verb's next call for the identity, before anything else. A delivery that
+/// finds it cannot make the removal without retiring the member first, or
+/// cannot read the member's work, leaves it to the verb's next call, and no
+/// later delivery tries it. The verb keeps the entry as it is when the call
 /// ended with no right to rebuild the member (its maintenance turn may still
 /// run): later calls are refused until the process ends. A respawn or a
 /// reset of the identity leaves the entry alone, so an owed removal is still
@@ -7296,8 +7303,8 @@ fn unmasked_resume_divergence(
 /// restart, so a member seated with the floor builds with it until a later
 /// seat is made without it (the verb's restoring rebuild; the seat or the
 /// retirement it asks for when its first rebuild fails; the removal a later
-/// call finishes; a reset; a respawn of an identity the host's roster
-/// declares). A process that ends mid-verb therefore leaves the member
+/// call or a delivery finishes; a reset; a respawn of an identity the host's
+/// roster declares). A process that ends mid-verb therefore leaves the member
 /// compacting at the floor after the next boot, with no entry here, and
 /// nothing at a start takes the floor off.
 #[derive(Debug, Default)]
@@ -7315,13 +7322,20 @@ struct CompactionFloorEntry {
     apply_to_build: bool,
     /// The call that seated the floor ended without taking it off again,
     /// though it was entitled to, or a successor on the same session
-    /// replaced its member: the removal is owed, and the verb's next call
-    /// for the identity asks for it before anything else. An entry that is
+    /// replaced its member: the removal is owed. A delivery that finds the
+    /// member without work asks for it, and the verb's next call for the
+    /// identity asks for it before anything else. An entry that is
     /// neither armed for a build nor owed belongs to a call still in
     /// flight, or to one that ended with no right to rebuild the member
     /// (its turn may still run), and holds the identity until the process
     /// ends.
     removal_owed: bool,
+    /// A delivery door found that it cannot take the owed floor off: the
+    /// removal would retire the member before its next seat is made, or
+    /// the member's work cannot be read
+    /// ([`CompactionFloorRegistry::leave_to_the_verb`]). No later delivery
+    /// tries it; the removal stays owed to the verb's next call.
+    left_to_the_verb: bool,
 }
 
 pub(crate) struct CompactionFloorChange<'a> {
@@ -7347,6 +7361,7 @@ impl CompactionFloorRegistry {
                     operation_id: Some(operation_id.to_string()),
                     apply_to_build: true,
                     removal_owed: false,
+                    left_to_the_verb: false,
                 },
             );
     }
@@ -7371,6 +7386,7 @@ impl CompactionFloorRegistry {
                     operation_id: Some(operation_id.to_string()),
                     apply_to_build: false,
                     removal_owed: true,
+                    left_to_the_verb: false,
                 },
             );
     }
@@ -7384,6 +7400,37 @@ impl CompactionFloorRegistry {
             .get(identity.as_str())
             .filter(|entry| entry.removal_owed)
             .map(|entry| entry.floor)
+    }
+
+    /// The floor whose removal is owed ([`Self::owed_removal`]) and that a
+    /// delivery door may still try to take off: `None` once a door left
+    /// the removal to the verb ([`Self::leave_to_the_verb`]).
+    pub(crate) fn owed_removal_at_delivery(
+        &self,
+        identity: &AgentIdentity,
+    ) -> Option<std::num::NonZeroU64> {
+        self.floors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(identity.as_str())
+            .filter(|entry| entry.removal_owed && !entry.left_to_the_verb)
+            .map(|entry| entry.floor)
+    }
+
+    /// A delivery door found that it cannot take `identity`'s owed floor
+    /// off: later deliveries do not try again. The removal stays owed, and
+    /// the verb's next call for the identity asks for it. An entry that
+    /// owes none stays as it is.
+    pub(crate) fn leave_to_the_verb(&self, identity: &AgentIdentity) {
+        let mut floors = self
+            .floors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = floors.get_mut(identity.as_str())
+            && entry.removal_owed
+        {
+            entry.left_to_the_verb = true;
+        }
     }
 
     /// The removal `identity`'s entry owed is done: the entry goes. An
@@ -7468,6 +7515,7 @@ impl CompactionFloorRegistry {
                     operation_id: None,
                     apply_to_build: true,
                     removal_owed: false,
+                    left_to_the_verb: false,
                 },
             )
             .map(|entry| entry.floor)

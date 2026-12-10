@@ -56,6 +56,11 @@ def keyless_member_gateway(tmp_path: Path, keyless_gateway_transport):
 
 
 _GATEWAY_CASES = {
+    "test_agent_events_real_gateway.py": (
+        "test_a_subscriber_receives_run_completed_with_nothing_sent_after_the_run",
+        "test_a_subscriber_that_connects_after_the_run_receives_it_whole",
+        "test_a_mob_subscriber_receives_run_completed_with_nothing_sent_after_the_run",
+    ),
     "test_agent_memory_real_gateway.py": (
         "test_python_agent_memory_imports_legacy_markdown_and_forgets",
         "test_python_agent_memory_defaults_to_sqlite_store",

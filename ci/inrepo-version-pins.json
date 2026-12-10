@@ -37,7 +37,7 @@
     "forge-service-host": "pypi:meta-forge"
   },
   "published_release_inputs": {
-    "reason": "Forge's release inputs, the VERSION line of the Meta runtime that compiled agent teams install (beside its wheel's SHA-256), the model catalog of that runtime and the recorded release of it that the installer's tests read pin the assets of a published Meta or Connect release by digest, so they are filled in after that release is published and stay behind a version bump until they are refreshed; the list is emptied when Forge's release derives its in-repo inputs at release time.",
+    "reason": "Forge's release inputs, the VERSION line of the Meta runtime that compiled agent teams install (beside its wheel's SHA-256), the model catalog of that runtime, the digests of its gateway archives and the recorded release of it that the installer's tests read pin the assets of a published Meta or Connect release by digest, so they are filled in after that release is published and stay behind a version bump until they are refreshed; the list is emptied when Forge's release derives its in-repo inputs at release time.",
     "paths": [
       "meta/installer/release/**",
       {
@@ -45,6 +45,7 @@
         "match": "^VERSION = "
       },
       "meta/installer/launchkit/meta_model_catalog_*.json",
+      "meta/installer/launchkit/meta_gateway_archives_*.json",
       "meta/installer/tests/fixtures/meta_release_*/**"
     ]
   },

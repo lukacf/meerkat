@@ -1007,11 +1007,11 @@ from there without waiting for the scope:
   [What Core Reads](#what-core-reads)).
 
 While a save is with your store these reads answer the state before it,
-whether or not your store has applied the batch already. They answer the
-save's state once its batch has landed, at the latest when the save's call
-has returned, and not before. What they answer is what your store holds or
-held: a process that opens over the store right after such a read reads the
-same state or a later one, never an older one.
+whether or not your store has applied the batch already. From the moment
+your store has answered the batch they answer the save's state, and not
+before. What they answer is what your store holds or held: a process that
+opens over the store right after such a read reads the same state or a
+later one, never an older one.
 
 A session whose rows were not read yet is loaded by the first call that
 needs them, and a save is such a call: it reads the session's rows from your
@@ -1021,7 +1021,8 @@ the batch still at your store; it does not wait for the batch.
 
 A save whose batch did not land, or whose outcome Core does not know,
 poisons the session's scope (see [Errors](#errors)). From then on these reads
-answer the scope's refusal, as every call on the session does. They do not
+answer the scope's refusal, as every call on the session does, and a read
+that was waiting for the session at that moment answers it too. They do not
 answer the state from before the save, because the batch may have landed.
 A read of another session still answers.
 
@@ -1045,7 +1046,10 @@ unoptimised build:
 
 - About 1.3 KB for the status of each session that a read or a call has
   named since the open, and nothing for a session nothing has asked about.
-  Taking it costs about 28 microseconds at that first read or call.
+  Taking it costs about 28 microseconds at that first read or call. An id
+  that names no session is kept the same way once a read or a call names
+  it: about 0.8 KB, which say that there is no such session. Core keeps
+  these until the realm is closed.
 - About 4 KB in its place for a session whose rows are in memory, whatever
   the length of its document: the document itself is not copied. Taking it
   costs about 55 microseconds at each save.

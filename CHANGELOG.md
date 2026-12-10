@@ -86,12 +86,14 @@ them.
   session waited for that answer. What a reader can rely on now:
   1. A read is never told a state the host did not hold.
   2. While a save's call is outstanding, the session's status answers at
-     once the state before that save: its entry as `list` gives it
-     (`session_summary(id)`, see Added) and the lifecycle record its runtime
-     reads. That holds for every kind of save and in every state of the
-     session, also for a session that has not been loaded since the process
-     started and for one whose stored document is damaged. A status read
-     answers its state or the error it meets.
+     once the state before that save, and from the moment the host has
+     answered the save's batch, that save's state. The status is the
+     session's entry as `list` gives it (`session_summary(id)`, see Added)
+     and the lifecycle record its runtime reads. That holds for every kind
+     of save and in every state of the session, also for a session that has
+     not been loaded since the process started and for one whose stored
+     document is damaged. A status read answers its state or the error it
+     meets.
   3. A read built from the session's document does the same once the
      document is in memory: `read(id)`, which JSON-RPC's `session/read`
      makes, `read_history`, the transcript revisions and the instruction
@@ -101,7 +103,8 @@ them.
   4. Once a save's call has returned successfully, every read that begins
      after it answers that save's state or a later one. After a save that
      failed, or whose outcome is unknown, every read of the session answers
-     the session's typed refusal until the realm is reopened.
+     the session's typed refusal until the realm is reopened, a read that
+     was waiting for the session at that moment included.
   5. After a crash the host holds the state the last read reported or a
      later one, never an older one.
 
@@ -111,16 +114,17 @@ them.
   with an argument of its own (one input's state, one receipt), and every
   call that changes the session. In memory this costs about 1.3 KB for the
   status of each session a read or a call has named since the open, nothing
-  for a session nothing has asked about, and about 4 KB in its place once
-  the session's document is in memory, whatever the document's length. While
-  a save of a new document is outstanding, the previous document stays in
-  memory beside the new one until the batch settled: a whole document of 64
-  KiB or more was kept for that time already, and a whole document under 64
-  KiB and a segmented document are now kept too. The figures were measured
-  on the in-memory test host in an unoptimised build. The session contracts
-  reference (read and list) states the five points, and the host store
-  reference (Reads While A Save Is In Flight) says what Core keeps to
-  answer this way.
+  for a session nothing has asked about, about 0.8 KB for an id that names
+  no session once a read or a call names it, and about 4 KB in the status's
+  place once the session's document is in memory, whatever the document's
+  length. While a save of a new document is outstanding, the previous
+  document stays in memory beside the new one until the batch settled: a
+  whole document of 64 KiB or more was kept for that time already, and a
+  whole document under 64 KiB and a segmented document are now kept too.
+  The figures were measured on the in-memory test host in an unoptimised
+  build. The session contracts reference (read and list) states the five
+  points, and the host store reference (Reads While A Save Is In Flight)
+  says what Core keeps to answer this way.
 
 - Finite-routing persistence tests replay captured fixtures without waiting
   for a host lease to expire, preserving the existing recovery checks.

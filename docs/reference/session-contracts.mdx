@@ -303,25 +303,28 @@ read of that session meanwhile is answered as follows.
 
 1. A read is never told a state the host did not hold.
 2. While a save's call is outstanding, the session's status answers at once
-   the state before that save: its entry as `list` gives it
-   (`session_summary(id)`), and the lifecycle record its runtime reads. That
-   holds for every kind of save and in every state of the session, also for
-   a session that has not been loaded since the process started and for one
-   whose stored document is damaged. A status read answers its state or the
-   error it meets; it never waits for the save.
-3. A read built from the session's document answers the state before the
-   save in the same way once the document is in memory: `read(id)`, which
-   JSON-RPC's `session/read` also makes, `read_history`, the transcript
-   revisions and the instruction activation records. A session's document
-   is in memory from the session's first use in the process until the
-   session is archived. When a save is the first use, it loads the document
-   from the host before it sends its batch, and such a read waits for that
-   load and not for the batch.
+   the state before that save, and from the moment the host has answered the
+   save's batch, that save's state. The status is the session's entry as
+   `list` gives it (`session_summary(id)`) and the lifecycle record its
+   runtime reads. That holds for every kind of save and in every state of
+   the session, also for a session that has not been loaded since the
+   process started and for one whose stored document is damaged. A status
+   read answers its state or the error it meets; it never waits for the
+   save.
+3. A read built from the session's document answers in the same way, the
+   state before the save and then that save's, once the document is in
+   memory: `read(id)`, which JSON-RPC's `session/read` also makes,
+   `read_history`, the transcript revisions and the instruction activation
+   records. A session's document is in memory from the session's first use
+   in the process until the session is archived. When a save is the first
+   use, it loads the document from the host before it sends its batch, and
+   such a read waits for that load and not for the batch.
 4. Once a save's call has returned successfully, every read that begins
    after it answers that save's state or a later one. After a save that
    failed, or whose outcome is unknown, every read of the session answers
    the session's typed refusal until the realm is reopened, not its earlier
-   state.
+   state; a read that was waiting for the session at that moment answers
+   the refusal too.
 5. After a crash the host holds the state the last read reported or a later
    one, never an older one. A later one can be the save that was outstanding
    at that read, or one that began after it.

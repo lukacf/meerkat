@@ -752,6 +752,30 @@ them.
   still waits and refuses that way. The row counts were taken in an
   unoptimised build with a counter that is not in the product.
 
+- A stored session in a run is listed as active. Where sessions are
+  stored, the session list took `is_active` from the session's stored
+  runtime state, and no stored state says that a run is under way: a run
+  is a fact of the live session alone. So `session/list`, `GET /sessions`,
+  the MCP server's session list and the Rust `list` and `session_summary`
+  answered `is_active: false` for a session in the middle of a run, while
+  `session/read` of that session answered `true`. The list and the summary
+  now take the flag from the session's live actor, as the read does:
+  `true` while this process runs a turn of the session and `false`
+  otherwise, also for a session that another process runs. The flag costs
+  no read of the store and waits for no save, so a summary still answers
+  at once while the session's save is outstanding. In Rust,
+  `SessionRuntime::session_state` and `SessionRuntime::list_sessions` of
+  `meerkat-rpc` answer `SessionState::Running` for such a session, where
+  they answered `Idle`. `session/read` of a session in a run answers what
+  it answered. Two reads of one session change with it. A read that
+  answers from the committed document because that outranks the live
+  actor (at the end of a turn, or for an actor that is ahead of the store)
+  asks the live actor for the flag too, and no longer answers `false`
+  while a turn runs. And in a service that stores nothing, a session whose
+  task ended inside a turn together with the runtime that ran it is active
+  until that runtime has dropped the task, and no longer for good. No
+  wire, schema or SDK type changes.
+
 - A session that had loaded a tool from the catalog (`tool_catalog_load`) is
   built again on a runtime registration that outlived its session's task.
   Up to 0.9.22 that build was refused (`failed to install tool visibility

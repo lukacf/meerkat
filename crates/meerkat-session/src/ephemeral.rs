@@ -9538,8 +9538,36 @@ impl<B: SessionAgentBuilder + 'static> EphemeralSessionService<B> {
             .await
     }
 
-    fn is_session_state_active(state: SessionState) -> bool {
-        state.is_active
+    /// Whether a live session's actor runs a turn: its turn activity as the
+    /// actor last published it, and `false` once the actor has gone (its
+    /// command channel is closed), whatever it published last. The one test
+    /// of `is_active` for a live session: this service's read and list ask
+    /// it, and so do the persistent service's read, list and summary.
+    fn handle_runs_a_turn(handle: &SessionHandle) -> bool {
+        !handle.command_tx.is_closed() && handle.state_rx.borrow().is_active
+    }
+
+    /// Whether the live actor of session `id` runs a turn: `false` when no
+    /// actor is registered for it. Read from memory.
+    pub(crate) async fn live_actor_runs_a_turn(&self, id: &SessionId) -> bool {
+        self.sessions
+            .with_handle(id, Self::handle_runs_a_turn)
+            .await
+            .unwrap_or(false)
+    }
+
+    /// The sessions whose live actor runs a turn, in one pass over the
+    /// registry. Read from memory.
+    pub(crate) async fn sessions_running_a_turn(&self) -> std::collections::HashSet<SessionId> {
+        self.sessions
+            .read(|sessions| {
+                sessions
+                    .iter()
+                    .filter(|(_, handle)| Self::handle_runs_a_turn(handle))
+                    .map(|(session_id, _)| session_id.clone())
+                    .collect()
+            })
+            .await
     }
 
     fn claim_start_turn(
@@ -10452,7 +10480,6 @@ impl<B: SessionAgentBuilder + 'static> SessionService for EphemeralSessionServic
                 // Serve live reads from the service-owned summary/watch state instead
                 // of round-tripping through the session task. This keeps read-side
                 // snapshots responsive on sync surfaces such as wasm exports.
-                let state = *handle.state_rx.borrow();
                 let summary = handle.summary_rx.borrow().clone();
                 let live_identity = handle.llm_identity_rx.borrow().clone();
                 SessionView {
@@ -10461,7 +10488,7 @@ impl<B: SessionAgentBuilder + 'static> SessionService for EphemeralSessionServic
                         created_at: handle.created_at,
                         updated_at: summary.updated_at,
                         message_count: summary.message_count,
-                        is_active: Self::is_session_state_active(state),
+                        is_active: Self::handle_runs_a_turn(handle),
                         model: live_identity.model,
                         provider: live_identity.provider,
                         last_assistant_text: summary.last_assistant_text,
@@ -10492,7 +10519,6 @@ impl<B: SessionAgentBuilder + 'static> SessionService for EphemeralSessionServic
                 let mut summaries: Vec<SessionSummary> = sessions
                     .iter()
                     .map(|(session_id, h)| {
-                        let state = *h.state_rx.borrow();
                         let cache = h.summary_rx.borrow();
                         SessionSummary {
                             session_id: session_id.clone(),
@@ -10500,7 +10526,7 @@ impl<B: SessionAgentBuilder + 'static> SessionService for EphemeralSessionServic
                             updated_at: cache.updated_at,
                             message_count: cache.message_count,
                             total_tokens: cache.total_tokens,
-                            is_active: Self::is_session_state_active(state),
+                            is_active: Self::handle_runs_a_turn(h),
                             labels: h.labels.clone(),
                         }
                     })

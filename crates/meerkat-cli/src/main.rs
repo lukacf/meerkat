@@ -20635,9 +20635,14 @@ impl SessionService for MobCliSessionService {
     ) -> Result<Vec<meerkat_core::service::SessionSummary>, meerkat_core::service::SessionError>
     {
         // Mob reconciliation requires live comms runtimes in-process; persisted
-        // snapshots alone are not wire-ready.
+        // snapshots alone are not wire-ready. This listing kept the sessions
+        // the inner list reported as active, and that list reported none, so
+        // it has named no session. It names none still: which sessions a
+        // mob's reconciliation should be shown here is a question of its
+        // own, and the inner list's flag, which now says that a session
+        // runs a turn, does not answer it.
         let mut summaries = self.inner.list(SessionQuery::default()).await?;
-        summaries.retain(|summary| summary.is_active);
+        summaries.clear();
 
         if let Some(offset) = query.offset {
             if offset < summaries.len() {

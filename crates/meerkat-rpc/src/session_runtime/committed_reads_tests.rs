@@ -1684,11 +1684,18 @@ async fn summary_of(runtime: &SessionRuntime, id: &SessionId) -> Option<serde_js
         .map(|summary| serde_json::to_value(summary).expect("a summary is JSON"))
 }
 
-/// Whether the list entry, the summary and `session/read` say that the
-/// session `id` is active, in that order, with what `session/read` answers
-/// for the last assistant text beside them.
-async fn activity_of(runtime: &SessionRuntime, id: &SessionId) -> ([Option<bool>; 3], bool) {
+/// Whether the list entry, the entry of `session/list`, the summary and
+/// `session/read` say that the session `id` is active, in that order, with
+/// what `session/read` answers for the last assistant text beside them.
+async fn activity_of(runtime: &SessionRuntime, id: &SessionId) -> ([Option<bool>; 4], bool) {
     let entry = listed(runtime, id).await.expect("the session is listed");
+    let wire_entry = runtime
+        .list_sessions_rich(SessionQuery::default())
+        .await
+        .expect("session/list")
+        .into_iter()
+        .find(|summary| summary.session_id == *id)
+        .map(|summary| summary.is_active);
     let summary = summary_of(runtime, id)
         .await
         .expect("the session has a summary");
@@ -1699,6 +1706,7 @@ async fn activity_of(runtime: &SessionRuntime, id: &SessionId) -> ([Option<bool>
     (
         [
             entry["is_active"].as_bool(),
+            wire_entry,
             summary["is_active"].as_bool(),
             Some(read.is_active),
         ],
@@ -1762,9 +1770,9 @@ async fn the_session_list_says_that_a_session_in_a_run_is_active(head_canonical:
     let held = HeldRun::start(head_canonical).await;
     assert_eq!(
         activity_of(&held.runtime, &held.session_id).await,
-        ([Some(true); 3], true),
-        "in a run: the list entry, the summary and session/read say that the session is \
-         active, and session/read answers the last assistant text"
+        ([Some(true); 4], true),
+        "in a run: the list entry, the entry of session/list, the summary and session/read \
+         say that the session is active, and session/read answers the last assistant text"
     );
     assert_eq!(
         states_of(&held.runtime, &held.session_id).await,
@@ -1776,12 +1784,27 @@ async fn the_session_list_says_that_a_session_in_a_run_is_active(head_canonical:
         read, full,
         "in a run: session/read answers the session's full read"
     );
+    if head_canonical {
+        // A second runtime over the realm holds no live actor of the session.
+        let elsewhere = sqlite_runtime(held.root.path()).await;
+        let entry = listed(&elsewhere, &held.session_id)
+            .await
+            .expect("the session is listed there");
+        let summary = summary_of(&elsewhere, &held.session_id)
+            .await
+            .expect("the session has a summary there");
+        assert_eq!(
+            (entry["is_active"].as_bool(), summary["is_active"].as_bool()),
+            (Some(false), Some(false)),
+            "a runtime that holds no live actor of the session does not say that it is active"
+        );
+    }
 
     held.model.release();
     let held = held.completes().await;
     assert_eq!(
         activity_of(&held.runtime, &held.session_id).await,
-        ([Some(false); 3], true),
+        ([Some(false); 4], true),
         "after the run: none says that the session is active"
     );
     assert_eq!(
@@ -1797,7 +1820,7 @@ async fn the_session_list_says_that_a_session_in_a_run_is_active(head_canonical:
         .expect("stop the session's live actor");
     assert_eq!(
         activity_of(&held.runtime, &held.session_id).await,
-        ([Some(false); 3], true),
+        ([Some(false); 4], true),
         "with no live actor: none says that the session is active"
     );
 }

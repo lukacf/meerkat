@@ -18,7 +18,7 @@ use meerkat_core::SessionId;
 #[cfg(feature = "mob")]
 use meerkat_mob_mcp::MobMcpScheduleHost;
 
-use super::{SessionRuntime, SessionState};
+use super::SessionRuntime;
 
 /// Project a schedule materialization spec into the spec-derived
 /// [`AgentBuildConfig`] fields.
@@ -101,20 +101,29 @@ impl SurfaceScheduleSessionHost for RpcScheduleTargetAdapter {
             return Ok(TargetProbeOutcome::Ready);
         };
 
-        // Row #98: a store fault on the live session-state read is a typed
-        // failure, not "session absent" -> falling through to load_persisted.
-        if let Some(info) = runtime
-            .session_state(session_id)
-            .await
-            .map_err(rpc_to_schedule)?
-        {
-            return Ok(if info.state == SessionState::Running {
+        // A staged session that is being promoted is busy. A stored session
+        // in a run is answered Ready: this probe never answered Busy for
+        // one, because the state it read never said that a stored session
+        // runs, and the session state saying Running now does not change
+        // what this host delivers.
+        if let Some(staged) = runtime.staged_sessions.project_info(session_id).await {
+            return Ok(if staged.is_promoting {
                 TargetProbeOutcome::Busy {
                     detail: Some(format!("session still running: {session_id}")),
                 }
             } else {
                 TargetProbeOutcome::Ready
             });
+        }
+        // Row #98: a store fault on the live session-state read is a typed
+        // failure, not "session absent" -> falling through to load_persisted.
+        if runtime
+            .session_state(session_id)
+            .await
+            .map_err(rpc_to_schedule)?
+            .is_some()
+        {
+            return Ok(TargetProbeOutcome::Ready);
         }
 
         // Presence and archive state, read body-free: a session another
@@ -1947,6 +1956,42 @@ mod tests {
         );
         let (result, _held) = held.release_and_finish().await;
         assert_eq!(result.expect("the held run completes").text, "held answer");
+    }
+
+    /// A scheduled fire into a session that this runtime is running, its run
+    /// held after a round commit: the probe answers Ready, as it did while
+    /// the state it read never said that a stored session runs. The session
+    /// state says Running there now, and the probe does not follow it, so
+    /// this host delivers what it delivered.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rpc_schedule_fire_into_a_session_in_a_run_of_this_runtime_probes_ready() {
+        use super::super::committed_reads_tests::{HeldRun, mid_run};
+
+        let held = HeldRun::start(true).await;
+        let adapter = RpcScheduleTargetAdapter::new(&held.runtime);
+        let binding = SessionTargetBinding::ResumableSession {
+            session_id: held.session_id.clone(),
+            action: meerkat::ScheduledSessionAction::Prompt {
+                prompt: meerkat_core::ContentInput::Text("scheduled".to_string()),
+                system_prompt: None,
+                render_metadata: None,
+                skill_refs: Vec::new(),
+                additional_instructions: Vec::new(),
+            },
+        };
+        let probe = mid_run(adapter.probe_session_target(&binding)).await;
+        assert!(
+            matches!(probe, Ok(TargetProbeOutcome::Ready)),
+            "the session in a run of this runtime probes ready: {probe:?}"
+        );
+        let (result, held) = held.release_and_finish().await;
+        assert_eq!(result.expect("the held run completes").text, "held answer");
+        let probe = adapter.probe_session_target(&binding).await;
+        assert!(
+            matches!(probe, Ok(TargetProbeOutcome::Ready)),
+            "and after its run: {probe:?}"
+        );
+        drop(held);
     }
 
     /// On the RPC host, the schedule tools a mob member holds judge its

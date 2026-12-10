@@ -1340,8 +1340,9 @@ List sessions.
 
 Each row is a `WireSessionSummary` with `created_at` and `updated_at` in
 Unix seconds. `is_active` is the reported session activity flag, not a
-runtime-state enum. Optional `session_ref` and non-empty `labels` may also be
-present.
+runtime-state enum: `true` while this process runs a turn of the session
+and `false` otherwise, also for a session that another process runs.
+Optional `session_ref` and non-empty `labels` may also be present.
 
 `session/list` is owner-paginated rather than load-all/truncate: omitted
 `limit` defaults to 100, the maximum is 1,000, and `offset` is capped at

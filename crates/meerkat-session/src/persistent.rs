@@ -4691,11 +4691,12 @@ fn listed_session_summary(
         updated_at: entry.updated_at(),
         message_count: entry.message_count(),
         total_tokens: entry.total_tokens(),
-        // `SessionSummary::is_active` means that a turn is in progress, not
-        // merely that the runtime is live and ready. Idle and Attached
-        // remain catalog-visible but must project as inactive so read-side
-        // callers can take the rich idle snapshot path.
-        is_active: matches!(entry.runtime_state(), Some(RuntimeState::Running)),
+        // `SessionSummary::is_active` means that a turn is in progress. The
+        // catalog cannot say so: the runtime state it records is the
+        // committed one, and a run in progress is never committed as
+        // running. The list and the summary set it from the session's live
+        // actor.
+        is_active: false,
         labels: entry.labels().clone(),
     })
 }
@@ -5694,9 +5695,14 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
                      {error}"
                 )))
             })?;
-        Ok(entry
+        let Some(mut summary) = entry
             .filter(|entry| entry.session_id() == id)
-            .and_then(listed_session_summary))
+            .and_then(listed_session_summary)
+        else {
+            return Ok(None);
+        };
+        summary.is_active = self.inner.live_actor_runs_a_turn(id).await;
+        Ok(Some(summary))
     }
 
     fn runtime_id_for_session(id: &SessionId) -> LogicalRuntimeId {
@@ -21197,7 +21203,11 @@ impl<B: SessionAgentBuilder + 'static> SessionService for PersistentSessionServi
                         .await
                         .map_err(crate::control_error_into_session_error)?;
                     retry.finish();
-                    return Ok(view_from_authoritative_session(&session));
+                    // The committed document outranks the live actor for
+                    // what the session holds, not for whether it runs.
+                    let mut view = view_from_authoritative_session(&session);
+                    view.state.is_active = self.inner.live_actor_runs_a_turn(id).await;
+                    return Ok(view);
                 }
                 LiveSessionAuthority::LiveAuthoritative { snapshot } => {
                     let view = match self.inner.read(id).await {
@@ -21245,7 +21255,9 @@ impl<B: SessionAgentBuilder + 'static> SessionService for PersistentSessionServi
                     self.reject_if_archived_session(id, &session)
                         .await
                         .map_err(crate::control_error_into_session_error)?;
-                    return Ok(view_from_authoritative_session(&session));
+                    let mut view = view_from_authoritative_session(&session);
+                    view.state.is_active = self.inner.live_actor_runs_a_turn(id).await;
+                    return Ok(view);
                 }
             }
         }
@@ -21261,9 +21273,16 @@ impl<B: SessionAgentBuilder + 'static> SessionService for PersistentSessionServi
                     "failed to list runtime-owned session catalog: {error}"
                 )))
             })?;
+        // Which sessions run a turn is the live actors' to say: one pass over
+        // the live registry, no read of the store.
+        let running = self.inner.sessions_running_a_turn().await;
         let mut summaries: Vec<SessionSummary> = catalog
             .into_iter()
             .filter_map(listed_session_summary)
+            .map(|mut summary| {
+                summary.is_active = running.contains(&summary.session_id);
+                summary
+            })
             .collect();
 
         // Filter by labels if specified (all k/v pairs must match).

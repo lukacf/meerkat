@@ -14865,27 +14865,25 @@ impl SessionRuntime {
             .await
             .map_err(session_error_to_rpc)?;
         if let Some(summary) = summary {
-            if !summary.is_active {
-                // Idle session: safe to call read() without blocking,
-                // which provides last_assistant_text.
-                match self.service.read(session_id).await {
-                    Ok(view) => {
-                        let mut info = view.state.into();
-                        self.attach_resolved_capabilities_to_wire_info(&mut info)
-                            .await?;
-                        return Ok(Some(info));
-                    }
-                    // The session was archived between the summary and
-                    // read(): fall through to build from the summary below.
-                    Err(SessionError::NotFound { .. }) => {}
-                    // Any other store failure is a genuine control-plane
-                    // fault and must not be laundered into a summary-only
-                    // success or a not-found.
-                    Err(other) => return Err(session_error_to_rpc(other)),
+            // The session's full read, in a run as at rest: `read()` does
+            // not wait for a running turn, and it provides
+            // last_assistant_text.
+            match self.service.read(session_id).await {
+                Ok(view) => {
+                    let mut info = view.state.into();
+                    self.attach_resolved_capabilities_to_wire_info(&mut info)
+                        .await?;
+                    return Ok(Some(info));
                 }
+                // The session was archived between the summary and
+                // read(): fall through to build from the summary below.
+                Err(SessionError::NotFound { .. }) => {}
+                // Any other store failure is a genuine control-plane
+                // fault and must not be laundered into a summary-only
+                // success or a not-found.
+                Err(other) => return Err(session_error_to_rpc(other)),
             }
-            // Active session: return summary without last_assistant_text
-            // to avoid blocking the caller during a running turn.
+            // The summary alone, without last_assistant_text.
             let wire: meerkat_contracts::WireSessionSummary = summary.into();
             let llm_identity = self
                 .service

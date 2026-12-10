@@ -588,7 +588,12 @@ not the session commits per round:
 
 A call dispatched again carries the same key as its first dispatch. A tool
 whose effect must not happen twice records the key with the effect, and
-skips a call whose key it has already seen, comparing all four fields.
+skips a call whose key it has already seen, comparing all four fields. It
+records the call's result with the key too, and answers the repeated call
+with that result: the model is given whatever the repeated call answers, so
+a repeat that only reports what it finds now can mislead it. A tool that
+sent an approved message, for one, would find the approval used up, answer
+that it is waiting for approval, and so have the person asked a second time.
 
 Core delivers the key to every kind of tool, unchanged:
 

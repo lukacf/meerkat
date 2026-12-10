@@ -20,6 +20,12 @@ was given: the tool timeout, after which its turn goes on.
 The tool is registered both ways a host can register one: by its session
 builder (``build_agent``) and by its agent customizer (``customize_build``).
 
+The last rows read the dedupe key of a call. A call an agent's run makes
+carries it. And a call that is in flight when the host application and its
+gateway are killed is sent again by the start that follows: that row runs
+the host as two processes, one that is killed and one that is started again,
+and both read the same key.
+
 No provider key is used: the mob's profile runs on the self-hosted model
 route with no credential, against a local chat-completions fake that answers
 a turn whose text carries ``CALL-TOOL token=<t>`` with one call of the host's
@@ -43,6 +49,9 @@ import hashlib
 import json
 import os
 import re
+import signal
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -429,3 +438,216 @@ async def test_a_host_tool_call_of_a_run_carries_its_dedupe_key(
     assert key.round >= 0, key
     assert key.call_id == "call-one", key
     assert key.call_digest == _core_call_digest(_TOOL, "{}"), key
+
+
+# One host application of the row that starts the host again: a process of
+# its own, run by this interpreter. It declares the one agent, gives it the
+# host's tool by the row's registration, keeps in a file the dedupe key its
+# handler was called with, and serves until its stop file appears. With
+# ``answer`` unset its handler does not answer; with ``send`` set it sends the
+# agent the turn in which the model calls the tool.
+_HOST_APPLICATION = '''\
+import asyncio
+import json
+import os
+import sys
+from pathlib import Path
+
+from meerkat_meta import Meta
+from meerkat_meta.identity_first_models import DurableAgentSpec
+
+settings = json.loads(sys.argv[1])
+
+
+class Roster:
+    async def roster(self, context):
+        return [DurableAgentSpec(identity=settings["agent"], profile="writer")]
+
+
+async def serve(args, call=None):
+    key = call.dedupe_key if call is not None else None
+    seen = {
+        "pid": os.getpid(),
+        "dedupe_key": None
+        if key is None
+        else {
+            "run_id": key.run_id,
+            "round": key.round,
+            "call_id": key.call_id,
+            "call_digest": key.call_digest,
+        },
+    }
+    partial = Path(settings["seen"] + ".partial")
+    partial.write_text(json.dumps(seen))
+    os.replace(partial, settings["seen"])
+    if settings["answer"] is None:
+        await asyncio.sleep(3600)
+    return settings["answer"]
+
+
+def register(target):
+    target.register_tool(
+        settings["tool"],
+        serve,
+        description="Do work on the host.",
+        input_schema={"type": "object", "properties": {}},
+    )
+
+
+class SessionBuilder:
+    async def build_agent(self, options):
+        register(options)
+
+
+class Customizer:
+    async def customize_build(self, context, spec, draft):
+        register(draft)
+
+
+async def main():
+    builder = (
+        Meta.builder()
+        .gateway(settings["gateway"])
+        .mob(settings["mob"])
+        .meerkat_config(settings["config"])
+        .persistent_state(settings["state"])
+        .roster(Roster())
+    )
+    if settings["registration"] == "session_builder":
+        builder = builder.session_service(SessionBuilder())
+    else:
+        builder = builder.agent_customizer(Customizer())
+    runtime = await builder.build()
+    if settings["send"] is not None:
+        await runtime.send(settings["agent"], settings["send"])
+    while not os.path.exists(settings["stop"]):
+        await asyncio.sleep(0.05)
+    await runtime.shutdown()
+
+
+asyncio.run(main())
+'''
+
+
+def _host_application(tmp_path: Path, name: str, settings: dict[str, Any]) -> subprocess.Popen:
+    """Start one host application, in a session of its own so that it and the
+    gateway it starts can be killed together. Its environment is built from
+    an allow list: the homes are directories of the row, and no provider key
+    reaches the application or its gateway."""
+    env = {key: os.environ[key] for key in ("PATH", "LD_LIBRARY_PATH") if key in os.environ}
+    for key in ("HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME"):
+        home = tmp_path / key.lower()
+        home.mkdir(exist_ok=True)
+        env[key] = str(home)
+    env["PYTHONPATH"] = str(Path(meerkat_meta.__file__).resolve().parent.parent)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    with open(tmp_path / f"{name}.log", "wb") as log:
+        return subprocess.Popen(
+            [sys.executable, "-c", _HOST_APPLICATION, json.dumps(settings)],
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+
+
+def _kill_application_and_gateway(application: subprocess.Popen) -> None:
+    """End every process of the application's session at once: the
+    application and the gateway it started, with no chance to stop cleanly."""
+    try:
+        os.killpg(application.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    application.wait(timeout=30)
+
+
+def _application_log(tmp_path: Path, name: str) -> str:
+    """The end of what a host application and its gateway wrote."""
+    try:
+        text = (tmp_path / f"{name}.log").read_text(errors="replace")
+    except OSError:
+        return f"[{name}: no log]"
+    return f"--- {name} ---\n{text[-6000:]}"
+
+
+@pytest.mark.parametrize("registration", _REGISTRATIONS)
+async def test_a_call_sent_again_reaches_a_new_host_process_under_the_same_dedupe_key(
+    tmp_path: Path, registration: str,
+) -> None:
+    """The host application and its gateway are killed while a call of the
+    host's tool is in flight, and the application is started again: a new
+    process, on the same state. That start resumes the agent's run and sends
+    the call again. The new process reads on its call the dedupe key the
+    killed process read at the first sending, so a host that recorded the key
+    with the effect finds the first call's record."""
+    fake = _ToolCallingModel()
+    (tmp_path / "mob.toml").write_text(_mob_toml())
+    (tmp_path / "config.toml").write_text(_config_toml(fake.base_url))
+    first_seen = tmp_path / "first-sending.json"
+    again_seen = tmp_path / "sent-again.json"
+    stop = tmp_path / "stop"
+    settings = {
+        "gateway": _GATEWAY_BIN,
+        "mob": str(tmp_path / "mob.toml"),
+        "config": str(tmp_path / "config.toml"),
+        "state": str(tmp_path / "state"),
+        "registration": registration,
+        "agent": _AGENT,
+        "tool": _TOOL,
+        "stop": str(stop),
+    }
+    killed = resumed = None
+    try:
+        # The application that is killed: its handler never answers.
+        killed = _host_application(
+            tmp_path,
+            "killed",
+            {**settings, "seen": str(first_seen), "answer": None, "send": "CALL-TOOL token=one"},
+        )
+        await _within(120.0, lambda: first_seen.exists() or killed.poll() is not None)
+        assert first_seen.exists(), (
+            "the host's tool was not called in the application that is killed\n"
+            + _application_log(tmp_path, "killed")
+        )
+        first = json.loads(first_seen.read_text())
+        _kill_application_and_gateway(killed)
+
+        # The application started again: a new process, whose handler answers.
+        resumed = _host_application(
+            tmp_path,
+            "resumed",
+            {**settings, "seen": str(again_seen), "answer": "the work is done", "send": None},
+        )
+        await _within(180.0, lambda: again_seen.exists() or resumed.poll() is not None)
+        assert again_seen.exists(), (
+            "the call was not sent again to the application that was started again\n"
+            + _application_log(tmp_path, "resumed")
+        )
+        again = json.loads(again_seen.read_text())
+        # The run goes on with the answer of the call that was sent again.
+        assert await _within(60.0, lambda: fake.tool_results == ["the work is done"]), (
+            fake.tool_results
+        )
+        stop.write_text("")
+        assert await asyncio.to_thread(resumed.wait, 120) == 0, _application_log(
+            tmp_path, "resumed"
+        )
+    finally:
+        for application in (killed, resumed):
+            if application is not None and application.poll() is None:
+                _kill_application_and_gateway(application)
+        fake.close()
+
+    key = first["dedupe_key"]
+    assert key is not None, (
+        "the first sending carried no dedupe key "
+        "(a gateway built from an older tree sends none)"
+    )
+    assert key["run_id"], key
+    assert key["round"] >= 0, key
+    assert key["call_id"] == "call-one", key
+    assert key["call_digest"] == _core_call_digest(_TOOL, "{}"), key
+    # The same key at both sendings, read by two processes.
+    assert again["dedupe_key"] == key, (first, again)
+    assert again["pid"] != first["pid"], (first, again)

@@ -1273,8 +1273,12 @@ the first time. A handler reads it on the call, its third argument, as
 | `callDigest` | `call_digest` | Lowercase hex SHA-256 of the tool's name and the call's arguments in canonical JSON |
 
 A tool whose effect must not happen twice deduplicates on all four members:
-it records the key with the effect, and answers a call whose key it has
-recorded from that record:
+it records the key and the call's result with the effect, and answers a call
+whose key it has recorded with that result. Record the result, not only the
+key: the model is given whatever the repeated call answers, so a repeat that
+only reports what it finds now can mislead it. A tool that sent an approved
+message, for one, would find the approval used up, answer that it is waiting
+for approval, and so have the person asked a second time:
 
 ```typescript
 draft.registerTool("charge", async (args, _requester, call) => {
@@ -1291,16 +1295,19 @@ draft.registerTool("charge", async (args, _requester, call) => {
 
 Nothing else in a request says whether it is the first sending of its call
 or a later one: the key is the same in both, and the host's own record
-tells them apart.
+tells them apart. The key does not withhold the second request: Meerkat
+still delivers at least once, and a tool whose effect must not happen twice
+deduplicates on the key.
 
 A call without a key has no `dedupeKey` member: a call made outside a run's
 tool round, and every call of a gateway that sends none (the gateway sends
 the key from Meta 0.9.23 on). A key that is not complete is left out too:
-the key never fails a call. `parseToolCallDedupeKey` reads the wire object
-for a host that takes requests off the wire itself. A
-[detached tool](#durable-detached-tools) gets no key: the gateway
-deduplicates its submission in the job store, so a call that is sent again
-finds the job it already admitted.
+the key never fails a call. A host that never reads the key is unaffected,
+and a handler that takes fewer arguments is called as before.
+`parseToolCallDedupeKey` reads the wire object for a host that takes
+requests off the wire itself. A [detached tool](#durable-detached-tools)
+gets no key: the gateway deduplicates its submission in the job store, so a
+call that is sent again finds the job it already admitted.
 
 ## Who a tool call serves
 

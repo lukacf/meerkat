@@ -23,7 +23,13 @@ These commands never read, move, or report credential stores. A persistent
 `rkat-rpc` host also keeps approval records in `approvals.json` under its
 resolved persistence store path. That RPC-owned sidecar is not an eighth
 `StorageProvider` domain, and the current storage doctor, migration, and prune
-commands do not inventory, migrate, or delete it. The durable decisions beside
+commands do not inventory, migrate, or delete it. The store syncs every
+directory that leads to `approvals.json` itself: when it creates the file, at
+every host start that finds a record in it, and otherwise before the first
+record that host stores or serves. A directory above the realm directory that
+something other than Meerkat changes later (renamed, moved, restored from a
+backup, a link swapped) is the operator's to make durable; the store syncs the
+path again only at those moments. The durable decisions beside
 it, in `approval_decisions.sqlite3` (created by the first hold), are part of
 the realm's database inventory: the doctor reports the file and its
 `approval-decisions` ledger domain, and migration fences it. The

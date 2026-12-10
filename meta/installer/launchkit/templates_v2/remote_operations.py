@@ -1030,9 +1030,13 @@ async def supervise(operations):
                                          return_when=asyncio.FIRST_COMPLETED)
             if stopped in done:
                 return
-            if exited in done or (ready in done and not ready.result()) or (ready not in done and last_step is None):
+            # The limit is the limit: a line that is waiting when it has
+            # passed is not read, so an application that writes lines without
+            # a pause is ended like one that writes none.
+            overdue = ready not in done or loop.time() >= deadline
+            if exited in done or (ready in done and not ready.result()) or (overdue and last_step is None):
                 raise DestinationError('Native startup did not report readiness before exit or the time limit.')
-            if ready not in done:
+            if overdue:
                 if runtime_start == 'under way':
                     phase = '' if runtime_phase is None else f' Its last startup phase: {runtime_phase}.'
                     raise DestinationError(f'The agent runtime did not finish starting within {STARTUP_STEPS_TIMEOUT} seconds, the limit of a whole start.{phase}')

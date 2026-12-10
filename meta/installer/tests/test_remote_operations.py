@@ -2144,6 +2144,74 @@ async def test_supervisor_refuses_a_step_line_that_carries_readiness(package, tm
     assert_application_ended(children)
 
 
+# An application that writes lines without a pause: a line is always waiting
+# when a limit passes. Each case names what it writes, the limits it runs
+# under and the sentence that must end it; {agent} is the sentence of the
+# first configured agent's step.
+LINES_WITHOUT_A_PAUSE = {
+    'steps-up-to-the-limit-of-the-whole-start': (
+        "while True:\n    step('agent', identity=spec['agents'][0]['identity'])\n", {'STARTUP_STEPS_TIMEOUT': 2},
+        'The application did not finish starting within 2 seconds. Its last reported step: {agent}'),
+    'lines-that-are-no-step': (
+        "step('application_loaded')\nwhile True:\n    step('agent_restored')\n", {'STARTUP_STEP_SILENCE': .5},
+        'The application reported nothing for 0.5 seconds after this step: Your application definition is loaded.'),
+    'steps-past-their-count': (
+        "while True:\n    step('agent', identity=spec['agents'][0]['identity'])\n",
+        {'MAX_STARTUP_STEPS': 3, 'STARTUP_STEP_SILENCE': .5},
+        'The application reported nothing for 0.5 seconds after this step: {agent}'),
+    'phases-while-the-agent-runtime-starts': (
+        "step('runtime_starting')\nwhile True:\n    step('gateway_phase', phase='restore')\n",
+        {'STARTUP_STEPS_TIMEOUT': 2},
+        'The agent runtime did not finish starting within 2 seconds, the limit of a whole start. '
+        'Its last startup phase: restore.'),
+    'lines-that-are-no-step-while-the-agent-runtime-starts': (
+        "step('runtime_starting')\nwhile True:\n    step('agent_restored')\n", {'STARTUP_STEPS_TIMEOUT': 2},
+        'The agent runtime did not finish starting within 2 seconds, the limit of a whole start.'),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('case', list(LINES_WITHOUT_A_PAUSE))
+async def test_supervisor_ends_an_application_that_writes_lines_without_a_pause_at_its_limit(
+        package, tmp_path, monkeypatch, case):
+    module = load_helper()
+    body, limits, said = LINES_WITHOUT_A_PAUSE[case]
+    for name, value in limits.items():
+        monkeypatch.setattr(module, name, value)
+    operations = fixture_supervisor(package, tmp_path, module, stepping_app(body, ready=False))
+    children = tracked_children(module, monkeypatch)
+    identity, count = operations.spec['agents'][0]['identity'], len(operations.spec['agents'])
+    # The supervisor's own limit ends the start. The wait around it is six of
+    # the longest limit here and only keeps a start that is never ended from
+    # holding the row; it ends such a start with another error.
+    with pytest.raises(module.DestinationError) as failure:
+        await asyncio.wait_for(module.supervise(operations), 12)
+    assert str(failure.value) == said.format(agent=f'Agent 1 of {count} is being built: {identity}.')
+    assert_application_ended(children)
+
+
+@pytest.mark.asyncio
+async def test_supervisor_keeps_the_agent_runtimes_start_for_a_starting_after_a_stray_ready(
+        package, tmp_path, monkeypatch):
+    module = load_helper()
+    monkeypatch.setattr(module, 'STARTUP_STEP_SILENCE', .3)
+    # A "ready" before any "starting" does not use up the one stretch: the
+    # "starting" after it still opens it. Four silence limits pass inside it,
+    # then the step that closes it, then silence.
+    operations = fixture_supervisor(package, tmp_path, module, stepping_app(
+        "step('runtime_ready'); step('runtime_starting'); time.sleep(1.2); step('runtime_ready')\n", ready=False))
+    children = tracked_children(module, monkeypatch)
+    began = time.monotonic()
+    with pytest.raises(module.DestinationError) as failure:
+        await asyncio.wait_for(module.supervise(operations), 30)
+    assert str(failure.value) == (
+        'The application reported nothing for 0.3 seconds after this step: The agent runtime is ready.')
+    assert time.monotonic() - began >= 1.2
+    assert json.loads(operations.health_path.read_text())['startup'] == {
+        'steps': 3, 'step': 'The agent runtime is ready.', 'waiting': 'step'}
+    assert_application_ended(children)
+
+
 STEP_READY = {'ready': True, 'console_url': 'http://127.0.0.1:4231/console',
               'bootstrap': {'complete': True, 'ready': True, 'counts': {'broken': 0}, 'identities': {}}}
 

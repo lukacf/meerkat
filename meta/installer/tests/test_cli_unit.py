@@ -11,6 +11,7 @@ import httpx
 import pytest
 
 from cli_support import GUIDE_ID, OTHER_ID, Terminal, cli, leaf_commands
+from launchkit import guide_sdk, public_meta_runtime
 from launchkit.cli import build_parser, duration, global_value, requested_mode, usage_message, without_values
 from launchkit.cli.client import server_url
 from launchkit.cli.commands.host import child_environment, provider_variable
@@ -125,8 +126,12 @@ def test_exit_code_bands_do_not_collide_with_core():
 
 
 def capabilities(version=VERSION):
+    """What a server of this folder's own Forge answers: the same release and the same two runtimes."""
     return {"version": version, "planner": {"available": True, "provider": "openai"},
-            "agent_team_runtime": {"sdk": "meerkat-meta", "version": "0.9.6", "release": "https://example.test/r"},
+            "agent_team_runtime": {"sdk": "meerkat-meta", "version": public_meta_runtime.VERSION,
+                                   "release": "https://example.test/r"},
+            "guide_runtime": {"sdk": "meerkat-meta", "version": guide_sdk.SELECTED_VERSION,
+                              "core_version": guide_sdk.SELECTED_VERSION, "gateway_sha256": "a" * 64},
             "ordinary_runtime": None, "platform": "linux"}
 
 
@@ -220,6 +225,82 @@ async def test_another_forge_release_is_incompatible():
     run = await cli(["setup", "list", "--json"], transport=transport)
     assert run.code == 80 and run.document["error"]["code"] == "server_incompatible"
     assert [call.url.path for call in transport.calls] == ["/api/capabilities"]
+
+
+def answering(answer):
+    """A server that answers /api/capabilities with this answer and the guide routes as usual."""
+    routes = guide_routes()
+    routes[("GET", "/api/capabilities")] = (200, answer)
+    return mock(routes)
+
+
+UNREPORTED = "This server does not report its guide runtime"
+
+
+async def test_version_shows_the_tuple_of_this_folder_and_of_the_server():
+    run = await cli(["version", "--json"], transport=answering(capabilities()))
+    assert run.code == 0, run.text
+    result = run.document["result"]
+    assert result["cli"]["agent_team_runtime"] == {"sdk": "meerkat-meta", "version": public_meta_runtime.VERSION}
+    assert result["cli"]["guide_runtime"] == {"sdk": "meerkat-meta", "version": guide_sdk.SELECTED_VERSION}
+    assert (result["server"]["compatible"], result["server"]["differs"], result["server"]["unreported"]) == (
+        True, [], [])
+    assert result["server"]["capabilities"]["guide_runtime"]["gateway_sha256"] == "a" * 64
+    run = await cli(["version"], transport=answering(capabilities()))
+    assert run.code == 0, run.text
+    assert f"guide runtime meerkat-meta {guide_sdk.SELECTED_VERSION}" in run.stdout.splitlines()[1]
+    assert f"Agent team runtime: meerkat-meta {public_meta_runtime.VERSION}" in run.stdout
+    assert f"Guide runtime: meerkat-meta {guide_sdk.SELECTED_VERSION}, gateway sha256 aaaaaaaaaaaa" in run.stdout
+    assert "(compatible)" in run.stdout
+
+
+@pytest.mark.parametrize("part,words", [("guide_runtime", "runs its own agents on"),
+                                        ("agent_team_runtime", "installs agent teams on")])
+async def test_a_server_that_is_not_the_pair_of_this_folder_is_refused_naming_both_sides(part, words):
+    # The same Forge release built on another Meta release is another build: its records and routes may differ.
+    ours = {"guide_runtime": guide_sdk.SELECTED_VERSION, "agent_team_runtime": public_meta_runtime.VERSION}[part]
+    answer = capabilities()
+    answer[part] = {**answer[part], "version": "0.0.1"}
+    for argv in (["setup", "list"], ["setup", "show", GUIDE_ID], ["plan", "accept", GUIDE_ID]):
+        transport = answering(answer)
+        run = await cli([*argv, "--json"], transport=transport)
+        assert (run.code, run.document["error"]["code"]) == (80, "server_incompatible"), (argv, run.text)
+        detail = run.document["error"]["detail"]
+        assert words in detail and f"meerkat-meta {ours}" in detail and "meerkat-meta 0.0.1" in detail, detail
+        assert [call.url.path for call in transport.calls] == ["/api/capabilities"], "nothing else is asked"
+    # version reports the difference and refuses nothing.
+    run = await cli(["version", "--json"], transport=answering(answer))
+    assert run.code == 0, run.text
+    assert (run.document["result"]["server"]["compatible"], run.document["result"]["server"]["differs"]) == (
+        False, [part])
+    assert "another build of this Forge release" in (await cli(["version"], transport=answering(answer))).stdout
+
+
+async def test_a_server_that_does_not_report_its_guide_runtime_is_told_and_served():
+    # A server of the same Forge release from before the report: a missing key is said, never refused.
+    answer = {key: value for key, value in capabilities().items() if key != "guide_runtime"}
+    run = await cli(["setup", "list"], transport=answering(answer))
+    assert run.code == 0 and UNREPORTED in run.stderr and "Weekly digest" in run.stdout, run.text
+    run = await cli(["setup", "list", "--json"], transport=answering(answer))
+    assert run.code == 0 and run.stdout.count("\n") == 1 and run.stderr == "", run.text
+    assert UNREPORTED not in (await cli(["setup", "list", "-q"], transport=answering(answer))).stderr
+    run = await cli(["version", "--json"], transport=answering(answer))
+    assert run.code == 0, run.text
+    assert (run.document["result"]["server"]["compatible"], run.document["result"]["server"]["unreported"]) == (
+        True, ["guide_runtime"])
+    assert "Guide runtime: not reported" in (await cli(["version"], transport=answering(answer))).stdout
+
+
+async def test_a_server_that_names_no_guide_runtime_or_no_version_is_served_without_a_word():
+    # Its launcher selected no runtime for the guide (null), or a runtime is named without a version.
+    for answer in ({**capabilities(), "guide_runtime": None}, {**capabilities(), "agent_team_runtime": {}}):
+        run = await cli(["setup", "list"], transport=answering(answer))
+        assert run.code == 0 and "does not report" not in run.stderr, run.text
+    answer = {**capabilities(), "guide_runtime": None}
+    assert "Guide runtime: none selected by this launcher" in (await cli(["version"], transport=answering(answer))).stdout
+    run = await cli(["version", "--json"], transport=answering(answer))
+    assert (run.document["result"]["server"]["compatible"], run.document["result"]["server"]["unreported"]) == (
+        True, [])
 
 
 async def test_json_mode_prints_exactly_one_document_also_on_failure():

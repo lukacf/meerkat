@@ -24,6 +24,8 @@ mod event_log_reads;
 #[cfg(feature = "openai-live")]
 mod existing_live_delegation;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
+mod external_member_restart_rows;
+#[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod forked_and_adopted_member_work_in_flight;
 mod historical_metadata;
 mod host_human_input;

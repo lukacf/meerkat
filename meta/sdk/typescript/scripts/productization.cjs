@@ -51,6 +51,7 @@ function runGatewayCases() {
   const tempRoot = realpathSync(tmpdir());
   const home = mkdtempSync(join(tempRoot, "meta-sdk-gateway-home-"));
   let output;
+  let left = null;
   try {
     output = spawnSync(process.execPath, [
       "--import", "tsx", "--test", "--test-concurrency=1", "--test-reporter=tap",
@@ -73,11 +74,20 @@ function runGatewayCases() {
     try {
       rmdirSync(home);
     } catch (error) {
-      if (error.code !== "ENOENT") console.error(`could not remove SDK runner home ${home}: ${error.code}`);
+      if (error.code !== "ENOENT") {
+        left = error.code;
+        console.error(`could not remove SDK runner home ${home}: ${error.code}`);
+      }
     }
   }
   if (output.error) throw output.error;
   assert.equal(output.status, 0, `gateway tests failed (${output.signal ?? output.status}):\n${output.stdout}\n${output.stderr}`);
+  // A gateway writes under the home it is given: each session's comms key
+  // pair goes under the state home. A file of this check gives its gateway
+  // homes of its own (tests/own-homes.ts); one that does not leaves the
+  // gateway's files in this home, and the check fails.
+  assert.equal(left, null,
+    `the gateway tests left files in the runner's home ${home} (${left}): a test file gives its gateway homes of its own`);
 
   const cases = [
     "purges the SQLite revision returned by a successful record-ID forget",

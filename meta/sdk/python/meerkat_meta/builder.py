@@ -87,10 +87,6 @@ class MetaBuilderConfig:
     # fails. Running out raises InitOutcomeUnknownError.
     init_deadline: float | None = None
     gateway_init_timeout: float = 60.0
-    # Observer of the gateway's startup phases (``on_init_progress()``): a
-    # plain function given one InitProgress per meta/init_progress line.
-    # None observes nothing.
-    init_progress_handler: Callable[[InitProgress], None] | None = None
     # The meta/init parameter shutdown_in_flight_drain_ms; None sends nothing.
     shutdown_in_flight_drain_ms: int | None = None
     modules: list[dict[str, Any]] = field(default_factory=list)
@@ -110,6 +106,10 @@ class MetaBuilderConfig:
     experimental_live_config: ExperimentalLiveGatewayConfig | None = None
     openai_live_config: OpenAiLiveGatewayConfig | None = None
     console_voice_config: OpenAiLiveGatewayConfig | None = None
+    # Observer of the gateway's startup phases (``on_init_progress()``): a
+    # plain function given one InitProgress per meta/init_progress line.
+    # None observes nothing. Last, so that it moves no earlier field's place.
+    init_progress_handler: Callable[[InitProgress], None] | None = None
 
 
 class MetaBuilder:
@@ -1256,7 +1256,10 @@ class MetaBuilder:
         exiting, or the reader failing. Set a deadline only when the host has
         its own startup budget: running out raises
         ``InitOutcomeUnknownError``, because the gateway may already have
-        changed native state, and the gateway is asked to shut down.
+        changed native state, and the gateway is asked to shut down. The
+        deadline is noticed on the event loop that runs ``connect()``: if
+        that loop is busy when it passes, an init that has settled by the
+        time the loop is free again is reported as it settled.
         """
         if seconds is not None and (
             isinstance(seconds, bool)
@@ -1291,11 +1294,21 @@ class MetaBuilder:
 
         The handler only observes. Its return value is ignored; an exception
         it raises is logged as a warning and dropped, and the init goes on.
-        The gateway never waits for it: a handler that blocks holds up only
-        this process's own event loop. It must be a plain function (a
-        coroutine function is refused, since nothing would await it), and
-        ``None`` removes it. An older gateway that answers ``meta/init`` with
-        one final response sends no phases, so the handler is never called.
+        It must be a plain function: a coroutine function, or an object whose
+        ``__call__`` is one, is refused, since nothing would await it, and a
+        coroutine that a plain function returns is closed without running,
+        with a warning. ``None`` removes it. An older gateway that answers
+        ``meta/init`` with one final response sends no phases, so the handler
+        is never called.
+
+        Keep it short. The gateway asks for no answer to a progress line, so
+        it never waits for the handler itself. A handler that blocks does
+        hold up the event loop it runs on, which also runs the provider
+        callbacks the gateway makes during startup (one that arrives
+        meanwhile starts only when the handler returns, while the gateway's
+        bound on it keeps running) and notices ``init_deadline`` (a deadline
+        that passes meanwhile is noticed when the handler returns, and an
+        init that has settled by then is reported as it settled).
         """
         self._config.init_progress_handler = checked_init_progress_handler(handler)
         return self

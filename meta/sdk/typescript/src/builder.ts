@@ -1410,7 +1410,9 @@ export class MetaBuilder {
    * reader failing. Set a deadline only when the host has its own startup
    * budget: running out throws `InitOutcomeUnknownError`, because the gateway
    * may already have changed native state, and the gateway is asked to shut
-   * down.
+   * down. The deadline is noticed on this process's event loop: if the loop
+   * is busy when it passes, an init that has settled by the time the loop is
+   * free again is reported as it settled.
    */
   initDeadline(ms: number | null): this {
     if (ms !== null && (typeof ms !== "number" || !Number.isFinite(ms) || ms <= 0)) {
@@ -1442,10 +1444,18 @@ export class MetaBuilder {
    *
    * The handler only observes. Its return value is ignored; what it throws,
    * or a promise it returns that rejects, is reported with `console.warn` and
-   * dropped, and the init goes on. The gateway never waits for it: a handler
-   * that blocks holds up only this process's own event loop. `null` removes
-   * it. An older gateway that answers `meta/init` with one final response
-   * sends no phases, so the handler is never called.
+   * dropped, and the init goes on. `null` removes it. An older gateway that
+   * answers `meta/init` with one final response sends no phases, so the
+   * handler is never called.
+   *
+   * Keep it short. The gateway asks for no answer to a progress line, so it
+   * never waits for the handler itself. A handler that blocks does hold up
+   * this process's event loop, which also runs the provider callbacks the
+   * gateway makes during startup (one that arrives meanwhile starts only
+   * when the handler returns, while the gateway's bound on it keeps running)
+   * and notices `initDeadline` (a deadline that passes meanwhile is noticed
+   * when the handler returns, and an init that has settled by then is
+   * reported as it settled).
    */
   onInitProgress(handler: InitProgressHandler | null): this {
     this._config.initProgressHandler = checkedInitProgressHandler(handler);

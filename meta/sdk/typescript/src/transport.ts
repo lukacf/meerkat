@@ -276,19 +276,34 @@ export class InitWatch {
   /**
    * Wait for `meta/init_settled`. `deadlineMs` is the caller's own cap
    * (`null`: wait until the gateway settles, exits, or the reader fails);
-   * exceeding it rejects with `InitDeadlineExceeded`.
+   * exceeding it rejects with `InitDeadlineExceeded`, unless the settlement
+   * is among the input that was waiting when the deadline was noticed.
    */
   settlement(deadlineMs: number | null): Promise<Record<string, unknown>> {
     if (deadlineMs === null) return this._settlement;
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new InitDeadlineExceeded(deadlineMs)), deadlineMs);
+      // The deadline is noticed on this thread. A thread that was busy while
+      // it passed (an init progress handler at work, say) notices it late,
+      // and the settlement line may have reached the pipe meanwhile. The
+      // event loop reads the input that is waiting after it has run its
+      // timers and before it runs its immediates: the wait is declared over
+      // only then, and a settlement read in between disarms it. An init
+      // that has settled is settled, not of unknown outcome.
+      let late: ReturnType<typeof setImmediate> | null = null;
+      const timer = setTimeout(() => {
+        late = setImmediate(() => reject(new InitDeadlineExceeded(deadlineMs)));
+      }, deadlineMs);
+      const disarm = (): void => {
+        clearTimeout(timer);
+        if (late !== null) clearImmediate(late);
+      };
       this._settlement.then(
         (value) => {
-          clearTimeout(timer);
+          disarm();
           resolve(value);
         },
         (error: unknown) => {
-          clearTimeout(timer);
+          disarm();
           reject(error);
         },
       );

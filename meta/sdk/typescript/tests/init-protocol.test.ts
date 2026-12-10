@@ -9,12 +9,14 @@
  *   refusal;
  * - an older gateway's single response still connects;
  * - an `onInitProgress` handler is handed each startup phase in the gateway's
- *   order before `connect()` resolves, and can fail nothing.
+ *   order before `connect()` resolves; what it throws or returns fails
+ *   nothing, and an init that settled while it held the loop past the
+ *   deadline is settled.
  */
 
 import { afterEach, describe, it, mock } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, stat, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -32,6 +34,7 @@ import {
   isRpcError,
 } from "../dist/index.js";
 import type { InitProgress } from "../dist/index.js";
+import { InitDeadlineExceeded, InitWatch } from "../dist/transport.js";
 
 // Shared prelude: read the init request, record it, expose answer helpers.
 // `steps` is an async function body using them.
@@ -316,6 +319,31 @@ describe("meta/init accepted then settled", () => {
     assert.deepEqual(methods, ["meta/shutdown"]);
   });
 
+  it("does not fail an init that settled meanwhile when the deadline is noticed late", async () => {
+    // The deadline is noticed on this thread. An I/O callback of the host
+    // holds the thread while it passes, and a second one, answered
+    // meanwhile, hands the settlement over as the transport's reader does:
+    // from input that was waiting when the deadline was noticed. That
+    // settlement is the init's outcome.
+    const settled = { init_id: "init-late", outcome: "ready" };
+    const hold = new Int32Array(new SharedArrayBuffer(4));
+    const watch = new InitWatch("init-late");
+    const waiting = watch.settlement(200);
+    stat(tmpdir(), () => {
+      stat(tmpdir(), () => watch.deliver("meta/init_settled", settled));
+      Atomics.wait(hold, 0, 0, 600);
+    });
+    assert.deepEqual(await waiting, settled);
+
+    // Nothing settled: the deadline, noticed just as late, still ends the wait.
+    const silent = new InitWatch("init-silent");
+    const unanswered = silent.settlement(200);
+    stat(tmpdir(), () => {
+      Atomics.wait(hold, 0, 0, 600);
+    });
+    await assert.rejects(unanswered, InitDeadlineExceeded);
+  });
+
   it("ignores a settlement for another init", async () => {
     const { bin } = gateway(`
       accepted();
@@ -473,9 +501,9 @@ describe("onInitProgress: the host observes the gateway's startup phases", () =>
   });
 
   it("does not delay the gateway when the handler is slow", async () => {
-    // The gateway never waits for the host on a progress line: it names its
-    // phases and settles in its own time, while a handler that blocks holds
-    // up only the host's own event loop.
+    // The gateway asks for no answer to a progress line: it names its phases
+    // and settles in its own time, while a handler that blocks holds up the
+    // host's event loop.
     const { bin, record } = gateway(`
       accepted();
       const began = Date.now();
@@ -508,6 +536,43 @@ describe("onInitProgress: the host observes the gateway's startup phases", () =>
     // The gateway had settled before the first handler call returned ...
     assert.ok(settled.settled_after_ms < 1000, `the gateway settled after ${settled.settled_after_ms} ms`);
     // ... and connect() itself waited for the three calls on its loop.
+    assert.ok(connectedAfterMs >= 3000, `connect() resolved after ${connectedAfterMs} ms`);
+  });
+
+  it("does not fail a settled init when the handler is still at work as the deadline passes", async () => {
+    // The gateway settles ready 800 ms after it accepted, far inside the
+    // deadline of 2 s, in a write of its own. The handler holds this thread
+    // for 3 s, so the deadline passes while it is at work. The settlement
+    // reached the host's pipe meanwhile: the init is settled, not of unknown
+    // outcome.
+    const { bin } = gateway(`
+      accepted();
+      await sleep(500);
+      progress("storage");
+      await sleep(300);
+      settled({ outcome: "ready", http_base_url: "http://127.0.0.1:9" });
+      await serveShutdown();
+    `);
+    const seen: string[] = [];
+    const hold = new Int32Array(new SharedArrayBuffer(4));
+    const rt = observing(
+      bin,
+      (progress) => {
+        seen.push(progress.phase);
+        Atomics.wait(hold, 0, 0, 3000);
+      },
+      { initDeadlineMs: 2000 },
+    );
+    const began = Date.now();
+    let connectedAfterMs = 0;
+    try {
+      await rt.connect();
+      connectedAfterMs = Date.now() - began;
+      assert.equal(rt.rustHttpBaseUrl, "http://127.0.0.1:9");
+    } finally {
+      await rt.shutdown();
+    }
+    assert.deepEqual(seen, ["storage"]);
     assert.ok(connectedAfterMs >= 3000, `connect() resolved after ${connectedAfterMs} ms`);
   });
 

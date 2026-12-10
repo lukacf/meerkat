@@ -90,8 +90,11 @@ def checked_init_progress_handler(
 ) -> Callable[[InitProgress], None] | None:
     """Return ``handler`` if it can observe init progress, else refuse it.
 
-    ``None`` means no observer. A coroutine function is refused: the handler
-    is called and its return value ignored, so nothing would await it.
+    ``None`` means no observer. A coroutine function is refused, and so is an
+    object whose own ``__call__`` is one: the handler is called and its
+    return value ignored, so nothing would await it. A plain function that
+    returns a coroutine cannot be told apart here; the call that hands it a
+    phase says so (``InitWatch.observe_progress``).
     """
     if handler is None:
         return None
@@ -99,7 +102,9 @@ def checked_init_progress_handler(
         raise TypeError(
             f"on_init_progress takes a function or None, got {type(handler).__name__}"
         )
-    if inspect.iscoroutinefunction(handler):
+    if inspect.iscoroutinefunction(handler) or inspect.iscoroutinefunction(
+        getattr(type(handler), "__call__", None)
+    ):
         raise TypeError(
             "on_init_progress takes a plain function: nothing awaits a coroutine function"
         )
@@ -133,8 +138,9 @@ class InitWatch:
         self._loop = loop
         self._settlement: asyncio.Future[dict[str, Any]] = loop.create_future()
         # The host's observer of progress, and whether this watch still hands
-        # phases to it: it stops when the watch is retired.
-        self._progress_handler: Callable[[InitProgress], None] | None = None
+        # phases to it: it stops when the watch is retired. Typed by what it
+        # may hand back, which is looked at (a coroutine nobody would await).
+        self._progress_handler: Callable[[InitProgress], object] | None = None
         self._observing = True
 
     def observe_progress(self, handler: Callable[[InitProgress], None] | None) -> None:
@@ -142,10 +148,11 @@ class InitWatch:
 
         The handler is called on the watch's loop, in the gateway's order,
         and only until the watch is closed. It observes: its return value is
-        ignored, and an exception it raises is logged and dropped. With a
-        handler, ``last_phase`` is recorded in the same loop step that hands
-        the phase over, so an error raised on that loop names exactly the
-        last phase the handler was given.
+        ignored, and an exception it raises is logged and dropped. A
+        coroutine it returns unstarted would never run: it is closed, and a
+        warning says so. With a handler, ``last_phase`` is recorded in the
+        same loop step that hands the phase over, so an error raised on that
+        loop names exactly the last phase the handler was given.
         """
         self._progress_handler = checked_init_progress_handler(handler)
 
@@ -155,12 +162,26 @@ class InitWatch:
             return
         self.last_phase = progress.phase
         try:
-            handler(progress)
+            returned = handler(progress)
         except Exception:
             _log.warning(
                 "init progress handler failed for phase %r; the init continues",
                 progress.phase,
                 exc_info=True,
+            )
+            return
+        if (
+            inspect.iscoroutine(returned)
+            and inspect.getcoroutinestate(returned) == inspect.CORO_CREATED
+        ):
+            # Nothing awaits what the handler returns. Closed here, the
+            # coroutine is not reported by Python as never awaited once it is
+            # collected: this warning names the phase instead.
+            returned.close()
+            _log.warning(
+                "init progress handler returned a coroutine for phase %r; nothing "
+                "awaits it, so it was closed without running; the init continues",
+                progress.phase,
             )
 
     def _resolve(self, settle: Callable[[asyncio.Future[dict[str, Any]]], None]) -> None:
@@ -203,8 +224,10 @@ class InitWatch:
     async def settlement(self, deadline: float | None = None) -> dict[str, Any]:
         """Wait for ``meta/init_settled``. ``deadline`` is the caller's own
         cap in seconds (``None``: wait until the gateway settles, exits, or
-        the reader fails); exceeding it raises ``asyncio.TimeoutError``.
-        Neither the deadline nor a cancelled caller ends the settlement."""
+        the reader fails); exceeding it raises ``asyncio.TimeoutError``,
+        unless the settlement is here by the time this loop notices the
+        deadline. Neither the deadline nor a cancelled caller ends the
+        settlement."""
         # asyncio.wait only watches the future. A cancelled shield detaches
         # from it instead, which left a later failure unretrieved (or, on
         # Python 3.14, reported as an exception in a shielded future) before
@@ -213,7 +236,16 @@ class InitWatch:
         if deadline is None:
             await waiting
         else:
-            await asyncio.wait_for(waiting, deadline)
+            try:
+                await asyncio.wait_for(waiting, deadline)
+            except asyncio.TimeoutError:
+                # The deadline is noticed on this loop. A loop that was busy
+                # while it passed (an init progress handler at work, say)
+                # notices it late, and the reader may have delivered the
+                # settlement meanwhile: an init that has settled is settled,
+                # not of unknown outcome.
+                if not self._settlement.done() or self._settlement.cancelled():
+                    raise
         return self._settlement.result()
 
     def _retire(self) -> None:

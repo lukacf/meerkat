@@ -12,19 +12,24 @@ pin the SDK side of every outcome without a real gateway:
   asyncio to report, and the caller's typed error arrives unchanged;
 - an older gateway's single response still connects;
 - an ``on_init_progress`` handler is handed each startup phase in the
-  gateway's order before ``connect()`` returns, and can fail nothing.
+  gateway's order before ``connect()`` returns; what it raises or returns
+  fails nothing, and an init that settled while it held the loop past the
+  deadline is settled.
 The real-gateway counterparts live in ``test_init_protocol_real_gateway.py``.
 """
 from __future__ import annotations
 
 import asyncio
 import functools
+import gc
+import inspect
 import json
 import logging
 import sys
 import textwrap
 import threading
 import time
+import warnings
 import weakref
 from pathlib import Path
 
@@ -507,6 +512,34 @@ async def test_init_deadline_after_acceptance_is_outcome_unknown_and_shuts_down(
 
 
 @pytest.mark.asyncio
+async def test_a_deadline_noticed_late_does_not_fail_an_init_that_settled_meanwhile():
+    # The deadline is noticed on the host loop. Work of the host that holds
+    # the loop while it passes lets the loop notice it late; the reader
+    # thread delivered the settlement meanwhile, and that settlement is the
+    # init's outcome.
+    transport = PersistentTransport("unused")
+    settled = {"init_id": "init-late", "outcome": "ready"}
+    watch = transport.open_init_watch("init-late")
+    waiting = asyncio.ensure_future(watch.settlement(0.2))
+    await asyncio.sleep(0)  # the wait and its deadline are armed
+    reader = threading.Timer(0.05, watch._deliver, ("meta/init_settled", settled))
+    reader.start()
+    time.sleep(0.6)  # the host holds the loop past the deadline
+    reader.join()
+    assert await waiting == settled
+    transport.close_init_watch(watch)
+
+    # Nothing settled: the deadline, noticed just as late, still ends the wait.
+    silent = transport.open_init_watch("init-silent")
+    waiting = asyncio.ensure_future(silent.settlement(0.2))
+    await asyncio.sleep(0)
+    time.sleep(0.6)
+    with pytest.raises(asyncio.TimeoutError):
+        await waiting
+    transport.close_init_watch(silent)
+
+
+@pytest.mark.asyncio
 async def test_settlement_for_another_init_is_ignored(tmp_path):
     script = _gateway(tmp_path, "foreign_then_ready", """
         accepted()
@@ -835,9 +868,9 @@ async def test_an_init_progress_handler_that_raises_fails_nothing(tmp_path, capl
 
 @pytest.mark.asyncio
 async def test_a_slow_init_progress_handler_does_not_delay_the_gateway(tmp_path):
-    # The gateway never waits for the host on a progress line: it names its
-    # phases and settles in its own time, while a handler that blocks holds
-    # up only the host's own event loop.
+    # The gateway asks for no answer to a progress line: it names its phases
+    # and settles in its own time, while a handler that blocks holds up the
+    # host's event loop.
     script = _gateway(tmp_path, "slow_observer", """
         accepted()
         began = time.monotonic()
@@ -870,6 +903,82 @@ async def test_a_slow_init_progress_handler_does_not_delay_the_gateway(tmp_path)
     assert settled_after < 1.0, settled_after
     # ... and connect() itself waited for the three calls on its loop.
     assert connected_after >= 3.0, connected_after
+
+
+@pytest.mark.asyncio
+async def test_a_handler_still_at_work_as_the_deadline_passes_does_not_fail_a_settled_init(tmp_path):
+    # The gateway settles ready half a second after it accepted, far inside
+    # the deadline of 2 s. The handler holds this loop for 3 s, so the
+    # deadline passes while it is at work. The settlement reached the host
+    # meanwhile: the init is settled, not of unknown outcome.
+    script = _gateway(tmp_path, "settled_inside_the_deadline", """
+        accepted()
+        time.sleep(0.5)
+        progress("storage")
+        settled(outcome="ready", http_base_url="http://127.0.0.1:9", stdio_shutdown_handshake=True)
+        serve_shutdown()
+    """)
+    seen: list[str] = []
+
+    def handler(progress: InitProgress) -> None:
+        seen.append(progress.phase)
+        time.sleep(3.0)
+
+    runtime = _observing_runtime(script, handler, init_deadline=2.0)
+    began = time.monotonic()
+    try:
+        await runtime.connect()
+        connected_after = time.monotonic() - began
+        assert runtime.is_running
+        assert runtime.rust_http_base_url == "http://127.0.0.1:9"
+    finally:
+        await runtime.shutdown()
+    assert seen == ["storage"]
+    assert connected_after >= 3.0, connected_after
+
+
+@pytest.mark.asyncio
+async def test_a_handler_that_returns_a_coroutine_is_told_so_and_the_init_goes_on(tmp_path, caplog):
+    # A plain function that returns a coroutine cannot be told from one that
+    # returns nothing until it is called. Nothing awaits what it returns: the
+    # coroutine is closed, a warning says so, and the init goes on.
+    script = _gateway(tmp_path, "observer_returns_a_coroutine", """
+        accepted()
+        progress("storage")
+        progress("serve")
+        settled(outcome="ready", http_base_url="http://127.0.0.1:9", stdio_shutdown_handshake=True)
+        serve_shutdown()
+    """)
+    made: list = []
+    ran: list[str] = []
+
+    async def later(phase: str) -> None:
+        ran.append(phase)
+
+    def handler(progress: InitProgress):
+        made.append(later(progress.phase))
+        return made[-1]
+
+    runtime = _observing_runtime(script, handler)
+    with caplog.at_level(logging.WARNING, logger="meerkat_meta"):
+        with warnings.catch_warnings(record=True) as raised:
+            warnings.simplefilter("always")
+            try:
+                await runtime.connect()
+                assert runtime.is_running
+            finally:
+                await runtime.shutdown()
+            states = [inspect.getcoroutinestate(coroutine) for coroutine in made]
+            made.clear()
+            gc.collect()
+    assert states == [inspect.CORO_CLOSED, inspect.CORO_CLOSED] and ran == []
+    assert not [warning for warning in raised if "never awaited" in str(warning.message)]
+    said = [
+        record.getMessage()
+        for record in caplog.records
+        if "init progress handler returned a coroutine" in record.getMessage()
+    ]
+    assert len(said) == 2 and "'storage'" in said[0] and "'serve'" in said[1]
 
 
 @pytest.mark.asyncio
@@ -997,6 +1106,13 @@ def test_on_init_progress_takes_a_plain_function_or_none():
 
     with pytest.raises(TypeError, match="coroutine"):
         builder.on_init_progress(awaited_by_nobody)
+
+    class AwaitedByNobody:
+        async def __call__(self, progress: InitProgress) -> None:
+            del progress
+
+    with pytest.raises(TypeError, match="coroutine"):
+        builder.on_init_progress(AwaitedByNobody())
     assert builder._config.init_progress_handler is handler, "a refused value changes nothing"
     assert builder.on_init_progress(None)._config.init_progress_handler is None
 

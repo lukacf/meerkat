@@ -1521,6 +1521,11 @@ mod run_failed_crash_error_tests {
 /// ends never cuts a drain off in the middle of an event, and a drain
 /// waiting on a store that never answers keeps neither shutdown nor
 /// `run()`'s shutdown signal from ending.
+///
+/// The last four rows hold the log's end: shutdown returns with the batch
+/// that waited in the log in the store, a flush the store refuses says how
+/// many events it keeps or loses, and a last flush that never answers holds
+/// shutdown only to the end of its drain window.
 #[cfg(test)]
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 #[allow(clippy::expect_used, clippy::panic)]
@@ -1534,8 +1539,8 @@ mod event_log_intake_tests {
 
     use crate::types::{EventEnvelope, ModuleEvent, UnifiedEvent};
     use crate::unified_runtime::{
-        EventLogConfig, EventLogError, EventLogStore, EventQuery, ForwardedMemberEvent,
-        PersistedEvent,
+        ErrorEvent, ErrorHook, EventLogConfig, EventLogError, EventLogStore, EventQuery,
+        ForwardedMemberEvent, PersistedEvent,
     };
 
     type AppendFuture<'a> = Pin<Box<dyn Future<Output = Result<(), EventLogError>> + Send + 'a>>;
@@ -1576,6 +1581,70 @@ mod event_log_intake_tests {
 
         fn query(&self, _query: EventQuery) -> QueryFuture<'_> {
             Box::pin(async { Ok(Vec::new()) })
+        }
+    }
+
+    /// An event log store that refuses every append.
+    struct RefusingStore;
+
+    impl EventLogStore for RefusingStore {
+        fn append_batch(&self, _events: Vec<PersistedEvent>) -> AppendFuture<'_> {
+            Box::pin(async {
+                Err(
+                    Box::new(std::io::Error::other("the store refused the append"))
+                        as EventLogError,
+                )
+            })
+        }
+
+        fn query(&self, _query: EventQuery) -> QueryFuture<'_> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+    }
+
+    /// An event log store that counts the events it is asked to write and
+    /// never answers.
+    #[derive(Clone, Default)]
+    struct AskedThenStalled(Arc<AtomicUsize>);
+
+    impl AskedThenStalled {
+        fn asked(&self) -> usize {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+
+    impl EventLogStore for AskedThenStalled {
+        fn append_batch(&self, events: Vec<PersistedEvent>) -> AppendFuture<'_> {
+            self.0.fetch_add(events.len(), Ordering::SeqCst);
+            Box::pin(std::future::pending())
+        }
+
+        fn query(&self, _query: EventQuery) -> QueryFuture<'_> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+    }
+
+    /// The event log flush failures a runtime told its error hook.
+    #[derive(Clone, Default)]
+    struct FlushFailures(Arc<Mutex<Vec<String>>>);
+
+    impl FlushFailures {
+        /// An error hook that keeps the line of every flush failure.
+        fn hook(&self) -> ErrorHook {
+            let lines = Arc::clone(&self.0);
+            let hook: ErrorHook = Arc::new(move |event| {
+                let lines = Arc::clone(&lines);
+                Box::pin(async move {
+                    if let ErrorEvent::EventLogFlushFailure { error } = event {
+                        lines.lock().expect("flush failure lines").push(error);
+                    }
+                })
+            });
+            hook
+        }
+
+        fn lines(&self) -> Vec<String> {
+            self.0.lock().expect("flush failure lines").clone()
         }
     }
 
@@ -1642,27 +1711,55 @@ mod event_log_intake_tests {
         store: Box<dyn EventLogStore>,
         drain_window: Duration,
     ) -> (UnifiedRuntime, Sender<ForwardedMemberEvent>) {
+        let log = EventLogConfig {
+            store,
+            filter: None,
+            batch_size: 1,
+            flush_interval: Duration::from_millis(50),
+        };
+        runtime_with_log(mob_id, log, drain_window, None).await
+    }
+
+    /// A runtime whose event log is `log`, with `drain_window` as its
+    /// shutdown drain window and `on_error` as its error hook, and the
+    /// sender of the router its drains read.
+    async fn runtime_with_log(
+        mob_id: &str,
+        log: EventLogConfig,
+        drain_window: Duration,
+        on_error: Option<ErrorHook>,
+    ) -> (UnifiedRuntime, Sender<ForwardedMemberEvent>) {
         let definition = meerkat_mob::MobDefinition::from_toml(&format!(
             "[mob]\nid = \"{mob_id}\"\n\n[profiles.worker]\nmodel = \"gpt-5.5\"\n"
         ))
         .expect("definition parses");
-        let runtime = UnifiedRuntime::builder()
+        let mut builder = UnifiedRuntime::builder()
             .definition(definition)
             .default_llm_client(Arc::new(meerkat_client::TestClient::for_provider(
                 meerkat_core::Provider::OpenAI,
             )))
-            .event_log(EventLogConfig {
-                store,
-                filter: None,
-                batch_size: 1,
-                flush_interval: Duration::from_millis(50),
-            })
-            .drain_timeout(drain_window)
-            .build()
-            .await
-            .expect("runtime builds");
+            .event_log(log)
+            .drain_timeout(drain_window);
+        if let Some(on_error) = on_error {
+            builder = builder.on_error(on_error);
+        }
+        let runtime = builder.build().await.expect("runtime builds");
         let router = runtime.install_test_event_ingress().await;
         (runtime, router)
+    }
+
+    /// An event log over `store` that writes only when `batch_size` events
+    /// wait or the log ends: an hour lies between its flush ticks.
+    fn written_when_full_or_ended(
+        store: Box<dyn EventLogStore>,
+        batch_size: usize,
+    ) -> EventLogConfig {
+        EventLogConfig {
+            store,
+            filter: None,
+            batch_size,
+            flush_interval: Duration::from_hours(1),
+        }
     }
 
     /// Queue `count` events named `{prefix}-{n}` on the router.
@@ -1978,6 +2075,158 @@ mod event_log_intake_tests {
              router load: {took:?}"
         );
         let _ = runtime.shutdown().await;
+    }
+
+    /// A batch the event log holds when the runtime stops is in the store
+    /// when `shutdown()` returns. Here three events wait in a log that
+    /// writes only when 64 wait or when it ends. The log's last flush used
+    /// to run only when the runtime was dropped, after `shutdown()` had
+    /// returned and a host may have closed its store's client: the store
+    /// held nothing when the call returned.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn shutdown_returns_with_the_pending_batch_in_the_store() {
+        let log = RecordingStore::default();
+        let (runtime, router) = runtime_with_log(
+            "event-log-last-flush-stored",
+            written_when_full_or_ended(Box::new(log.clone()), 64),
+            Duration::from_secs(20),
+            None,
+        )
+        .await;
+        queue(&router, "evt-pending", 3).await;
+
+        let report = tokio::time::timeout(Duration::from_secs(30), runtime.shutdown())
+            .await
+            .expect("shutdown ends");
+        assert_eq!(
+            log.ids(),
+            ["evt-pending-0", "evt-pending-1", "evt-pending-2"],
+            "the batch that waited at the stop is in the store when shutdown returns"
+        );
+        assert!(
+            report.cleanup_completed(),
+            "shutdown attests cleanup: {report:?}"
+        );
+    }
+
+    /// A flush the store refuses says how many events it keeps for the
+    /// retry it promises. Here the log writes when three events wait, and
+    /// the store refuses the write. The line used to carry no count.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refused_flush_says_how_many_events_it_keeps_for_retry() {
+        let failures = FlushFailures::default();
+        let (runtime, router) = runtime_with_log(
+            "event-log-flush-refused",
+            written_when_full_or_ended(Box::new(RefusingStore), 3),
+            Duration::from_secs(20),
+            Some(failures.hook()),
+        )
+        .await;
+        queue(&router, "evt-refused", 3).await;
+        runtime
+            .drain_mob_agent_events()
+            .await
+            .expect("the drain hands the log its three events");
+
+        until("the refused flush is reported", || {
+            !failures.lines().is_empty()
+        })
+        .await;
+        let lines = failures.lines();
+        let line = lines.first().expect("the refused flush's line");
+        assert!(
+            line.contains("3 events kept for retry") && line.contains("will retry in"),
+            "the line says how many events wait for the retry it promises: {line}"
+        );
+        let _ = runtime.shutdown().await;
+    }
+
+    /// A store that refuses the log's last flush costs the events of that
+    /// flush, since nothing retries once the log has ended: the line says
+    /// how many events are lost and promises no retry, and shutdown returns
+    /// without waiting out its drain window. The last flush used to run
+    /// after `shutdown()` had returned, and its line promised a retry.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refused_last_flush_says_how_many_events_are_lost_and_promises_no_retry() {
+        const DRAIN_WINDOW: Duration = Duration::from_secs(20);
+        let failures = FlushFailures::default();
+        let (runtime, router) = runtime_with_log(
+            "event-log-last-flush-refused",
+            written_when_full_or_ended(Box::new(RefusingStore), 64),
+            DRAIN_WINDOW,
+            Some(failures.hook()),
+        )
+        .await;
+        queue(&router, "evt-lost", 3).await;
+
+        let started = std::time::Instant::now();
+        tokio::time::timeout(Duration::from_secs(30), runtime.shutdown())
+            .await
+            .expect("shutdown ends over a store that refuses the last flush");
+        let took = started.elapsed();
+        until("the refused last flush is reported", || {
+            !failures.lines().is_empty()
+        })
+        .await;
+        let lines = failures.lines();
+        let line = lines.first().expect("the refused last flush's line");
+        assert!(
+            line.contains("3 events lost") && line.contains("no retry"),
+            "the line says how many events are lost and that nothing retries them: {line}"
+        );
+        assert!(
+            !line.contains("will retry"),
+            "the line promises no retry: {line}"
+        );
+        assert!(
+            took < DRAIN_WINDOW,
+            "a refused last flush does not hold shutdown for its drain window: {took:?}"
+        );
+    }
+
+    /// A store that never answers the log's last flush holds shutdown only
+    /// to the end of its event drain window: shutdown stops waiting there,
+    /// says that the flush has not ended, and returns. The store is asked
+    /// for the batch inside the call; it used to be asked only when the
+    /// runtime was dropped.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_last_flush_that_never_answers_holds_shutdown_to_the_end_of_its_drain_window() {
+        const DRAIN_WINDOW: Duration = Duration::from_secs(3);
+        let store = AskedThenStalled::default();
+        let failures = FlushFailures::default();
+        let (runtime, router) = runtime_with_log(
+            "event-log-last-flush-stalled",
+            written_when_full_or_ended(Box::new(store.clone()), 64),
+            DRAIN_WINDOW,
+            Some(failures.hook()),
+        )
+        .await;
+        queue(&router, "evt-stalled", 3).await;
+
+        let started = std::time::Instant::now();
+        tokio::time::timeout(Duration::from_secs(30), runtime.shutdown())
+            .await
+            .expect("shutdown ends although the store never answers the last flush");
+        let took = started.elapsed();
+        assert_eq!(
+            store.asked(),
+            3,
+            "the store was asked for the batch before shutdown returned"
+        );
+        assert!(
+            took >= DRAIN_WINDOW,
+            "shutdown waited for the last flush to the end of its drain window: {took:?}"
+        );
+        until("the unfinished last flush is reported", || {
+            !failures.lines().is_empty()
+        })
+        .await;
+        let lines = failures.lines();
+        let line = lines.first().expect("the unfinished last flush's line");
+        assert!(
+            line.contains("did not end within"),
+            "the line says the last flush did not end within the drain window: {line}"
+        );
     }
 }
 

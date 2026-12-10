@@ -1,6 +1,7 @@
 //! The reason of a turn that ended because its credential needs a new
 //! sign-in.
 
+use crate::error::{AgentError, LlmFailureReason};
 use crate::event::AgentErrorReason;
 use crate::handles::{
     CredentialUseDisposition, CredentialUseIntent, DslTransitionError, GeneratedAuthLeaseHandle,
@@ -8,6 +9,22 @@ use crate::handles::{
 };
 use crate::service::SessionProviderAuthFailure;
 use crate::{AuthBindingRef, AuthCredentialIdentity, AuthErrorKind, Provider};
+
+/// Whether `error` is the failure a refused credential explains: an LLM
+/// failure whose reason is the authentication error. Only such a failure is
+/// asked about the session's sign-in. Every other failure keeps its own
+/// reason whatever the lease says: a rate limit, a timeout or a refused
+/// request on a session whose sign-in also needs a new one did not fail on
+/// the sign-in.
+pub(super) fn failed_on_authentication(error: &AgentError) -> bool {
+    matches!(
+        error.primary_error(),
+        AgentError::Llm {
+            reason: LlmFailureReason::AuthError,
+            ..
+        }
+    )
+}
 
 /// The released reason `auth_reauth_required` for a turn that failed on a
 /// refused credential, when the AuthMachine's own verdict on the session's
@@ -140,6 +157,68 @@ mod tests {
         ] {
             assert!(!requires_new_sign_in(&verdict), "{verdict:?}");
         }
+    }
+
+    /// Only an LLM failure whose reason is the authentication error is a
+    /// failure on authentication. Every reason is decided here by name, with
+    /// no catch-all arm, so a reason added to the enum does not compile until
+    /// it is decided too.
+    #[test]
+    fn only_the_authentication_failure_is_asked_about_the_sign_in() {
+        use crate::error::{LlmProviderError, LlmProviderErrorKind};
+
+        fn expected(reason: &LlmFailureReason) -> bool {
+            match reason {
+                LlmFailureReason::AuthError => true,
+                LlmFailureReason::RateLimited { .. }
+                | LlmFailureReason::ContextExceeded { .. }
+                | LlmFailureReason::InvalidModel(_)
+                | LlmFailureReason::ProviderError(_)
+                | LlmFailureReason::NetworkTimeout { .. }
+                | LlmFailureReason::CallTimeout { .. }
+                | LlmFailureReason::StreamStalled { .. } => false,
+            }
+        }
+
+        let reasons = [
+            LlmFailureReason::AuthError,
+            LlmFailureReason::RateLimited { retry_after: None },
+            LlmFailureReason::ContextExceeded {
+                max: 1,
+                requested: 2,
+            },
+            LlmFailureReason::InvalidModel("a-model".to_string()),
+            LlmFailureReason::ProviderError(LlmProviderError::non_retryable(
+                LlmProviderErrorKind::InvalidRequest,
+                serde_json::json!({"message": "a refused request"}),
+            )),
+            LlmFailureReason::ProviderError(LlmProviderError::retryable(
+                LlmProviderErrorKind::ServerOverloaded,
+                serde_json::json!({"message": "an overloaded provider"}),
+            )),
+            LlmFailureReason::NetworkTimeout { duration_ms: 1 },
+            LlmFailureReason::CallTimeout { duration_ms: 1 },
+            LlmFailureReason::StreamStalled { inactivity_ms: 1 },
+        ];
+        let mut on_authentication = 0;
+        for reason in reasons {
+            let error = AgentError::Llm {
+                provider: "openai",
+                reason: reason.clone(),
+                message: "a failed request".to_string(),
+            };
+            assert_eq!(
+                failed_on_authentication(&error),
+                expected(&reason),
+                "{reason:?}"
+            );
+            on_authentication += usize::from(failed_on_authentication(&error));
+        }
+        assert_eq!(on_authentication, 1, "the authentication error alone");
+        assert!(
+            !failed_on_authentication(&AgentError::StoreError("not an LLM failure".to_string())),
+            "a failure that is no LLM failure is not one on authentication"
+        );
     }
 
     /// Without a lease handle the sign-in required reason is never given,

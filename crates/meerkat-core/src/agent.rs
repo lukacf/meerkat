@@ -56,6 +56,8 @@ pub(crate) mod test_turn_state_handle;
 mod tool_application_execution;
 #[cfg(test)]
 mod tool_delegate_tests;
+#[cfg(all(test, feature = "workspace-tests"))]
+mod transcript_pass_tests;
 #[cfg(test)]
 mod usage_accounting_tests;
 #[cfg(all(test, feature = "workspace-tests"))]
@@ -6106,6 +6108,22 @@ where
     /// measurements of one fully composed request, and the trigger decision
     /// needs the request in both units the model boundary is limited in.
     pub(crate) pending_compaction_request_budget: Option<crate::ContextBudgetFact>,
+    /// The measures the newest request composition took of its model
+    /// boundary projection, for the compaction check parked at that
+    /// boundary ([`compact::ComposedBoundaryMeasures`]). The check takes
+    /// them and uses them only while the session still projects that
+    /// boundary. What no check took is replaced by the next composition and
+    /// cleared with the parked check by a run's terminal effect. A run
+    /// whose future is dropped has such an effect only when it is cancelled
+    /// while the turn authority still holds it; one that is suspended, or
+    /// cancelled otherwise, leaves its parked check and its measures, and
+    /// the next run's first check takes them. They carry what their
+    /// projection was a function of and serve only a check whose session
+    /// has those same inputs. So that check is served only what its own
+    /// projection would measure, and a nested run on a snapshot of the
+    /// session does not park and restore them as it does the pressure and
+    /// the budget above.
+    pub(crate) composed_boundary_measures: Option<Box<compact::ComposedBoundaryMeasures>>,
     /// Pre-compaction pressure retained until the rebuilt request proves that
     /// compaction both decreased the body and brought it below the hard cap.
     pub(crate) post_compaction_pressure_check: Option<crate::ProviderRequestPressure>,

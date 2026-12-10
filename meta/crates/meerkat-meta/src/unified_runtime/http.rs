@@ -176,13 +176,16 @@ pub(crate) fn broken_members_json(
     )
 }
 
-/// The most broken members the gateway's ready-time warning names; it
+/// The most broken members the gateway's ready-time warning names, and the
+/// most it then writes a line of its own for, with the member's reason; it
 /// counts the rest.
 pub(crate) const READY_WARNING_NAMED_MEMBERS: usize = 8;
 
 /// The names of the broken members for the gateway's ready-time warning:
 /// the public alias of the first [`READY_WARNING_NAMED_MEMBERS`], then how
-/// many more there are. Names only: no reason text and no member content.
+/// many more there are. Names only here: the reason of each member it names
+/// is written after the warning in a line of that member's own, and no
+/// member content is written in either.
 pub(crate) fn broken_member_names_for_log(
     broken_members: &[crate::mob_handle_runtime::BrokenMember],
 ) -> String {

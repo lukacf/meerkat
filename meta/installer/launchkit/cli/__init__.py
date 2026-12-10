@@ -396,7 +396,11 @@ class Context:
                                        trace=self.output.trace if self.output.verbose else None,
                                        remaining=self.remaining, timed_out=self.timed_out)
         if compatible and self._client.capabilities is None:
-            await self._client.check_compatible(cli_version())
+            from .client import GUIDE_RUNTIME_UNREPORTED
+            await self._client.check_compatible(cli_pairing())
+            if "guide_runtime" in self._client.unreported:
+                # A server of the same Forge release from before it reported the runtime: said, never refused.
+                self.output.note(GUIDE_RUNTIME_UNREPORTED)
         return self._client
 
     async def close(self):
@@ -415,6 +419,17 @@ def cli_version():
             return version("meta-forge")
         except PackageNotFoundError:
             return "unknown"
+
+
+def cli_pairing():
+    """This folder's Forge as its own server reports itself: the Forge release, the Meta release its agent
+    teams install and the Meta release its own agents (the guide) run on. Constants of the folder's code:
+    no service of Forge runs for them."""
+    from .. import guide_sdk, public_meta_runtime
+    return {"version": cli_version(),
+            "agent_team_runtime": {"sdk": public_meta_runtime.SDK_DISTRIBUTION,
+                                   "version": public_meta_runtime.VERSION},
+            "guide_runtime": {"sdk": guide_sdk.DISTRIBUTION, "version": guide_sdk.SELECTED_VERSION}}
 
 
 async def run_async(argv, *, stdin=None, stdout=None, stderr=None, environ=None, transport=None,

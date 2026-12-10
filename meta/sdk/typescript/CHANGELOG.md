@@ -37,6 +37,33 @@
     the typed path for an instance of `DecisionPresentation` only: a
     camelCase object that was not passed through its constructor is a
     record, and the gateway refuses its members.
+- `MetaBuilder.onInitProgress(handler)`, with the types `InitProgress` and
+  `InitProgressHandler`: a host observes the gateway's startup phases while
+  `connect()` waits. The handler is called once for each
+  `meta/init_progress` phase the gateway names (`storage`,
+  `owner_publication`, `prepare`, `roster`, `register_owners`, `activate`,
+  `restore`, `schedules`, `serve`, and `cleanup` before a failed settlement)
+  with an `InitProgress` holding `initId` and `phase` as the gateway sent
+  them. Calls come in the gateway's order, all before `connect()` resolves
+  or rejects.
+  - The handler only observes. Its return value is ignored, and what it
+    throws, or a promise it returns that rejects, is reported with
+    `console.warn` and dropped. The gateway asks for no answer to a progress
+    line, so it never waits for the handler itself.
+  - Keep it short: a handler that blocks holds up the process's event loop.
+    That loop also runs the provider callbacks the gateway makes during
+    startup, so one that arrives meanwhile starts only when the handler
+    returns, while the gateway's bound on it keeps running. It also notices
+    `initDeadline`: a deadline that passes meanwhile is noticed when the
+    handler returns, and an init that has settled by then is reported as it
+    settled, not as `InitOutcomeUnknownError`.
+  - If the wait ends with `InitOutcomeUnknownError`, the error's `lastPhase`
+    is the last phase the handler was given.
+  - `null` removes it. A config written by hand takes the same value as the
+    optional `initProgressHandler`, and `connect()` refuses a value that is
+    no function before it starts a gateway.
+  - An older gateway that answers `meta/init` once sends no phases, so the
+    handler is never called.
 
 ### Changed
 
@@ -46,6 +73,18 @@
   back from an attestation it built narrows it first, for example with
   `presentation instanceof DecisionPresentation`: under `strict` the
   compiler refuses the read of a record member without that.
+
+### Fixed
+
+- `initDeadline(ms)` no longer fails an init that the gateway settled while
+  the process's event loop was busy. The deadline is noticed on that loop.
+  Held by blocking work in an I/O callback or what follows one (or by an
+  `onInitProgress` handler), the loop noticed it late, after the settlement
+  line had arrived, and `connect()` still rejected with
+  `InitOutcomeUnknownError` and asked the gateway to shut down. A settlement
+  that is waiting to be read when the deadline is noticed is now reported as
+  it settled, `ready` or `failed`. Work that held the thread from a timer
+  callback did not show the old behaviour.
 
 ## 0.9.22
 

@@ -18365,6 +18365,238 @@ mod tests {
             }
         }
 
+        /// A refusal the lifecycle lists as permanent, carried by a status
+        /// that otherwise says to come back later (503, 429, 408). The
+        /// endpoint answered and refused, so this is no outage: the turn
+        /// fails as an auth failure that is not retried, the sign-in
+        /// requires a new one, and the derived token is not sent for it.
+        #[tokio::test]
+        async fn a_listed_refusal_under_a_come_back_later_status_does_not_keep_serving() {
+            for (case, grant) in [
+                (
+                    "HTTP 503 with invalid_grant",
+                    ScriptedGrant::Answered(503, Some("invalid_grant")),
+                ),
+                (
+                    "HTTP 429 with invalid_grant",
+                    ScriptedGrant::Answered(429, Some("invalid_grant")),
+                ),
+                (
+                    "HTTP 408 with invalid_grant",
+                    ScriptedGrant::Answered(408, Some("invalid_grant")),
+                ),
+            ] {
+                let clock = TestClock::new();
+                let transport = SourceRefreshTransport::new(first_derived_token(&clock), [grant]);
+                let (account, session) = session_on_an_expiring_sign_in(&transport, &clock).await;
+
+                clock.set(SOURCE_DUE);
+                let events = session.turn().await;
+                let [Err(error)] = events.as_slice() else {
+                    panic!("{case}: the turn fails once: {events:?}");
+                };
+                assert!(
+                    matches!(
+                        error.failure_reason(),
+                        meerkat_core::error::LlmFailureReason::AuthError
+                    ) && !retried(error),
+                    "{case}: a refusal is an auth failure that is not retried: {error:?}"
+                );
+                assert_eq!(
+                    account.source_phase(),
+                    Some(meerkat_core::handles::AuthLeasePhase::ReauthRequired),
+                    "{case}"
+                );
+                assert_eq!(
+                    session.bearers(),
+                    ["Bearer derived-one"],
+                    "{case}: the derived token is not sent for a refused sign-in"
+                );
+            }
+        }
+
+        /// A refresh that could not be reached and is refused when it is
+        /// asked again. The refusal ends the outage: the turn fails as an
+        /// auth failure that is not retried, and the derived token that
+        /// served through the outage is not sent again.
+        #[tokio::test]
+        async fn a_refusal_after_an_unreachable_sign_in_refresh_ends_the_outage() {
+            let clock = TestClock::new();
+            let pause = TOKEN_EXCHANGE_RETRY_SECONDS as i64;
+            let transport = SourceRefreshTransport::new(
+                first_derived_token(&clock),
+                [
+                    ScriptedGrant::NotReached,
+                    ScriptedGrant::Answered(400, Some("invalid_grant")),
+                ],
+            );
+            let (account, session) = session_on_an_expiring_sign_in(&transport, &clock).await;
+
+            clock.set(SOURCE_DUE);
+            let events = session.turn().await;
+            assert!(
+                events.is_empty(),
+                "control: the outage serves the derived token: {events:?}"
+            );
+
+            clock.set(SOURCE_DUE + pause);
+            let events = session.turn().await;
+            let [Err(error)] = events.as_slice() else {
+                panic!("the turn fails once: {events:?}");
+            };
+            assert!(
+                matches!(
+                    error.failure_reason(),
+                    meerkat_core::error::LlmFailureReason::AuthError
+                ) && !retried(error),
+                "a refusal after an outage is an auth failure that is not retried: {error:?}"
+            );
+            assert_eq!(
+                account.source_phase(),
+                Some(meerkat_core::handles::AuthLeasePhase::ReauthRequired)
+            );
+            assert_eq!(
+                session.bearers(),
+                ["Bearer derived-one", "Bearer derived-one"],
+                "the derived token is not sent for the refused sign-in"
+            );
+            assert_eq!(transport.grants_asked(), 2);
+        }
+
+        /// A session build while the sign-in's own refresh cannot be reached
+        /// fails as `source_unavailable`: a build reports the sign-in's state
+        /// as it is and always asks the grant. The session that is built
+        /// already is still served by the derived token, and its request
+        /// inside the pause asks nothing.
+        #[tokio::test]
+        async fn a_session_build_during_a_sign_in_refresh_outage_fails_as_source_unavailable() {
+            let clock = TestClock::new();
+            let transport = SourceRefreshTransport::new(
+                first_derived_token(&clock),
+                [ScriptedGrant::NotReached, ScriptedGrant::NotReached],
+            );
+            let (account, session) = session_on_an_expiring_sign_in(&transport, &clock).await;
+
+            clock.set(SOURCE_DUE);
+            let events = session.turn().await;
+            assert!(
+                events.is_empty(),
+                "control: the outage serves the derived token: {events:?}"
+            );
+
+            clock.set(SOURCE_DUE + 5);
+            let built = account.try_session([]).await;
+            let outcome = match &built {
+                Ok(_) => "built".to_string(),
+                Err(error) => format!("refused: {error:?}"),
+            };
+            assert!(
+                matches!(
+                    &built,
+                    Err(ProviderAuthError::Auth(AuthError::SourceUnavailable { .. }))
+                ),
+                "a build during the outage fails as source_unavailable: {outcome}"
+            );
+            assert_eq!(transport.grants_asked(), 2, "a build always asks the grant");
+            let events = session.turn().await;
+            assert!(
+                events.is_empty(),
+                "the session that is built is still served: {events:?}"
+            );
+            assert_eq!(
+                transport.grants_asked(),
+                2,
+                "the request in the pause asks nothing"
+            );
+        }
+
+        /// The outage ends with the first load that ends another way. Here
+        /// the sign-in's refresh is not reached and is granted when it is
+        /// asked again, so the outage is over. A derived token the provider
+        /// refuses after that fails the turn as an authentication failure,
+        /// which is not retried, and not with the retryable class of the
+        /// outage that ended.
+        #[tokio::test]
+        async fn a_model_401_after_a_sign_in_refresh_outage_ended_is_an_auth_failure() {
+            let clock = TestClock::new();
+            let pause = TOKEN_EXCHANGE_RETRY_SECONDS as i64;
+            let back = SOURCE_DUE + pause;
+            let transport = SourceRefreshTransport::new(
+                first_derived_token(&clock)
+                    .into_iter()
+                    .chain(second_derived_token(&clock, back))
+                    .chain([
+                        token_at(
+                            "derived-three",
+                            clock.at(back + DERIVED_EXPIRES),
+                            DERIVED_EXPIRES as u64,
+                        ),
+                        models_response(),
+                    ]),
+                [
+                    ScriptedGrant::NotReached,
+                    ScriptedGrant::Granted("github-source-three"),
+                ],
+            );
+            let account = RouteAccount::new(transport.clone(), &clock).await;
+            account
+                .sign_in_refreshable("github-source-two", clock.at(SOURCE_EXPIRES))
+                .await;
+            let session = account.session([200, 200, 401, 401]).await;
+            let events = session.turn().await;
+            assert!(
+                events.is_empty(),
+                "control: a turn before the sign-in is due is served: {events:?}"
+            );
+
+            clock.set(SOURCE_DUE);
+            let events = session.turn().await;
+            assert!(
+                events.is_empty(),
+                "control: the outage serves the derived token: {events:?}"
+            );
+            assert_eq!(
+                transport.grants_asked(),
+                1,
+                "control: the refresh was tried and not reached"
+            );
+
+            clock.set(back);
+            let events = session.turn().await;
+            let [Err(error)] = events.as_slice() else {
+                panic!("the turn fails once: {events:?}");
+            };
+            assert_eq!(
+                transport.grants_asked(),
+                2,
+                "control: the refresh was granted when it was asked again"
+            );
+            assert_eq!(
+                account.source_phase(),
+                Some(meerkat_core::handles::AuthLeasePhase::Valid),
+                "control: the sign-in is renewed"
+            );
+            assert_eq!(
+                session.bearers(),
+                [
+                    "Bearer derived-one",
+                    "Bearer derived-one",
+                    "Bearer derived-two",
+                    "Bearer derived-three"
+                ],
+                "control: the renewed sign-in's token was sent and refused, and its \
+                 replacement was refused too"
+            );
+            assert!(
+                matches!(
+                    error.failure_reason(),
+                    meerkat_core::error::LlmFailureReason::AuthError
+                ) && !retried(error),
+                "a derived token refused after the outage ended is an authentication \
+                 failure, not the outage's retryable class: {error:?}"
+            );
+        }
+
         /// What a refusing token endpoint says beside its code.
         const REFUSAL_DESCRIPTION: &str = "the endpoint's own words about the refused grant";
 

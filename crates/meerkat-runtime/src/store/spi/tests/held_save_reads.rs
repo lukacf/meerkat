@@ -1354,12 +1354,18 @@ enum Left {
     /// lifecycle's work was folded into them: the obligation scan lists
     /// such a session as holding work until its next commit.
     BeforeTheOpsFold,
+    /// Damaged: its rows on the host hold its stored authority and not its
+    /// document.
+    WithoutItsDocument,
+    /// Damaged: its rows on the host hold its document and not its stored
+    /// authority.
+    WithoutItsAuthority,
 }
 
 /// A session at rest in a process that has not loaded it.
 struct AtRest {
     host: Arc<TestHost>,
-    _realm: Arc<SpiRealm>,
+    realm: Arc<SpiRealm>,
     store: Arc<SpiRuntimeStore>,
     session: meerkat_core::Session,
     runtime_id: LogicalRuntimeId,
@@ -1412,6 +1418,20 @@ impl AtRest {
             .await
             .expect("the boot facts are pinned in the earlier form");
         }
+        let missing = match left {
+            Left::WithoutItsDocument => Some("ss"),
+            Left::WithoutItsAuthority => Some("sa"),
+            Left::AsSaved | Left::Segmented | Left::BeforeTheOpsFold => None,
+        };
+        if let Some(entry) = missing {
+            commit_one(
+                &opened.0,
+                &ScopeId::new(crate::store::spi::RUNTIME_FAMILY, runtime_id.0.clone()),
+                ScopeDelta::Changes(vec![(entry.into(), None)]),
+            )
+            .await
+            .expect("the entry leaves the host");
+        }
         host.declare_segmented_documents(false);
         let (realm, store) = reopen(&host, opened).await;
         let store = Arc::new(store);
@@ -1421,7 +1441,7 @@ impl AtRest {
         );
         Self {
             host,
-            _realm: realm,
+            realm,
             store,
             session,
             runtime_id,
@@ -1807,6 +1827,260 @@ async fn the_status_of_a_session_at_rest_answers_while_a_read_loads_its_body() {
         ),
         Vec::<&str>::new()
     );
+}
+
+// A session whose rows on the host lack its document, or lack its stored
+// authority: a damaged scope. Memory answers a conflict for its document
+// either way. Its status is in memory like any session's, and answers
+// during its first save after a restart as any session's does: while the
+// host holds the read of its body, and while it holds the batch.
+#[tokio::test(start_paused = true)]
+async fn the_status_of_a_session_whose_document_or_authority_is_missing_answers_during_its_first_save()
+ {
+    for left in [Left::WithoutItsDocument, Left::WithoutItsAuthority] {
+        let at_rest = AtRest::open(left).await;
+        let mut held = at_rest.start(at_rest.lifecycle_commit()).await;
+        at_rest
+            .the_status_answers_during_the_load_and_during_the_batch(&mut held)
+            .await;
+        at_rest.land(held).await;
+        let after = reads_of(&at_rest.store, &at_rest.runtime_id, &STATUS_READS).await;
+        assert_eq!(waited(&after), Vec::<&str>::new());
+        assert_eq!(
+            differing(&after, &at_rest.committed),
+            STATUS_READS.to_vec(),
+            "the retired lifecycle shows in the status once its batch landed"
+        );
+        let document = answer_of(
+            &at_rest.store,
+            &at_rest.runtime_id,
+            "load_committed_whole_blob_snapshot",
+        )
+        .await;
+        assert!(
+            document.starts_with("refused: SessionPersistenceAuthorityConflict"),
+            "the document of such a session answers the conflict: {document}"
+        );
+    }
+}
+
+// A session no call has named since the realm was opened, while a listing
+// waits for another session's save. That save is with the host; a listing
+// of every session waits for it, for the store's gate whole; and a call
+// that takes a scope after the listing queues behind it. The status of the
+// session nobody has named answers at once all the same, and loads no body.
+#[tokio::test(start_paused = true)]
+async fn the_status_of_a_session_no_call_has_named_answers_while_a_listing_waits_for_another_sessions_save()
+ {
+    let host = Arc::new(TestHost::new());
+    let opened = open(&host).await;
+    let (_session, quiet, _base) = committed_session(&opened.1).await;
+    let (mut busy_session, busy, _base) = committed_session(&opened.1).await;
+    let committed = committed_reads(&opened.1, &quiet).await;
+    let (_realm, store) = reopen(&host, opened).await;
+    let store = Arc::new(store);
+
+    let gate = hold_commits(&host);
+    busy_session.push(Message::User(UserMessage::text("the next turn")));
+    let save = start_document_commit(&host, &store, &busy, &busy_session).await;
+    let listing = {
+        let store = Arc::clone(&store);
+        tokio::spawn(async move {
+            store
+                .list_runtime_session_catalog_entries(meerkat_core::SessionFilter::default())
+                .await
+        })
+    };
+    let mut yields = 0;
+    while store.whole_gate_calls_for_test().1 != Some("list_runtime_session_catalog_entries") {
+        assert!(
+            yields < 10_000 && !listing.is_finished(),
+            "the listing waits for the gate whole behind the save"
+        );
+        yields += 1;
+        tokio::task::yield_now().await;
+    }
+
+    let status = reads_of(&store, &quiet, &STATUS_READS).await;
+    assert!(
+        !save.is_finished() && !listing.is_finished(),
+        "the host still holds the other session's batch, and the listing waits for it"
+    );
+    assert_eq!(
+        waited(&status),
+        Vec::<&str>::new(),
+        "these status reads waited behind the listing"
+    );
+    assert_eq!(differing(&status, &committed), Vec::<&str>::new());
+
+    release_commits(&host, &gate);
+    save.await.unwrap().expect("the document commit lands");
+    listing
+        .await
+        .unwrap()
+        .expect("the listing answers after the save");
+    assert!(
+        !store.runtime_loaded_for_test(&quiet.0).await,
+        "no status read loaded the session's body"
+    );
+}
+
+// A status read in the moment a session has no view. An adopted batch takes
+// the session's view out, and the call that landed it publishes the view
+// again before it lets the session go: a read that falls between the two
+// finds none. It does not go to the back of whatever waits for the store's
+// gate: it answers at that publish. The row makes the moment last. The
+// session's save is with the host and its view is taken out; another
+// session's save is with the host too; a listing waits for the gate whole
+// behind both; and the session's status reads begin. When the session's
+// batch lands they answer the state it committed, while the other session's
+// save is still with the host and the listing still waits.
+#[tokio::test(start_paused = true)]
+async fn a_status_read_that_finds_no_view_answers_at_the_next_publish_and_not_behind_a_listing() {
+    let host = Arc::new(TestHost::new());
+    let (_realm, store) = open_shared(&host).await;
+    let (mut session, runtime_id, _base) = committed_session(&store).await;
+    let (mut other_session, other, _base) = committed_session(&store).await;
+
+    let gate = hold_commits(&host);
+    session.push(Message::User(UserMessage::text("the next turn")));
+    let save = start_document_commit(&host, &store, &runtime_id, &session).await;
+    other_session.push(Message::User(UserMessage::text("the next turn")));
+    let other_save = start_document_commit(&host, &store, &other, &other_session).await;
+    store.drop_committed_session_for_test(&runtime_id);
+    let listing = {
+        let store = Arc::clone(&store);
+        tokio::spawn(async move {
+            store
+                .list_runtime_session_catalog_entries(meerkat_core::SessionFilter::default())
+                .await
+        })
+    };
+    let mut yields = 0;
+    while store.whole_gate_calls_for_test().1 != Some("list_runtime_session_catalog_entries") {
+        assert!(
+            yields < 10_000 && !listing.is_finished(),
+            "the listing waits for the gate whole behind the saves"
+        );
+        yields += 1;
+        tokio::task::yield_now().await;
+    }
+
+    let begun_without_a_view: Vec<(&'static str, tokio::task::JoinHandle<String>)> = STATUS_READS
+        .iter()
+        .map(|&name| (name, start_read(&store, &runtime_id, name)))
+        .collect();
+    tokio::time::sleep(AT_ONCE).await;
+    for (name, read) in &begun_without_a_view {
+        assert!(
+            !read.is_finished(),
+            "{name} answered while the session had no view and its save held it"
+        );
+    }
+
+    // The host answers the session's batch, the first it kept, and keeps
+    // the other session's.
+    gate.notify_one();
+    save.await.unwrap().expect("the document commit lands");
+    let landed = tokio::time::Instant::now();
+    let mut told = BTreeMap::new();
+    for (name, read) in begun_without_a_view {
+        let answer = tokio::time::timeout(AT_ONCE, read)
+            .await
+            .unwrap_or_else(|_| {
+                panic!("{name} waited behind the listing once the session's batch had landed")
+            })
+            .expect("the read's task");
+        told.insert(name, answer);
+    }
+    assert_eq!(
+        tokio::time::Instant::now(),
+        landed,
+        "a status read took time once the session's batch had landed"
+    );
+    assert!(
+        !other_save.is_finished() && !listing.is_finished(),
+        "the host still holds the other session's batch, and the listing waits for it"
+    );
+
+    release_commits(&host, &gate);
+    other_save
+        .await
+        .unwrap()
+        .expect("the other document commit lands");
+    listing
+        .await
+        .unwrap()
+        .expect("the listing answers after the saves");
+    assert_eq!(
+        told,
+        reads_of(&store, &runtime_id, &STATUS_READS).await,
+        "the reads answered the state the session's save committed"
+    );
+}
+
+// A read that leaves the session's queue with a call behind it. The save of
+// a session at rest holds the session while the host has the read of its
+// body. A read of the document queues for the session, and behind it a read
+// outside the list, which no view answers. The body arrives: the first read
+// answers from the full view and leaves the queue, with the save's batch
+// still at the host. The call behind it is not lost with it: the queue
+// counts it alone now, it gets the session once the save has landed, and
+// then nothing is queued for the session.
+#[tokio::test(start_paused = true)]
+async fn a_read_that_leaves_the_sessions_queue_leaves_the_call_behind_it_in_place() {
+    let mut at_rest = AtRest::open(Left::AsSaved).await;
+    let scope = crate::store::spi::handoff::LockKey::Scope(ScopeId::new(
+        crate::store::spi::RUNTIME_FAMILY,
+        at_rest.runtime_id.0.clone(),
+    ));
+    let commit = at_rest.document_commit();
+    let mut held = at_rest.start(commit).await;
+    let leaving = start_read(
+        &at_rest.store,
+        &at_rest.runtime_id,
+        "load_whole_blob_store_authority",
+    );
+    tokio::time::sleep(AT_ONCE).await;
+    let behind = {
+        let store = Arc::clone(&at_rest.store);
+        let runtime_id = at_rest.runtime_id.clone();
+        tokio::spawn(async move { store.load_input_states(&runtime_id).await })
+    };
+    tokio::time::sleep(AT_ONCE).await;
+    assert!(!leaving.is_finished() && !behind.is_finished());
+    assert_eq!(
+        at_rest.realm.handoff().queued_for(&scope),
+        2,
+        "both reads are queued for the session"
+    );
+
+    at_rest.until_the_host_holds_the_batch(&mut held).await;
+    assert_eq!(
+        tokio::time::timeout(AT_ONCE, leaving)
+            .await
+            .expect("the read of the document answers once the body is in memory")
+            .expect("the read's task"),
+        at_rest.committed["load_whole_blob_store_authority"]
+    );
+    tokio::time::sleep(AT_ONCE).await;
+    assert!(
+        !behind.is_finished(),
+        "a read outside the list waits for the save"
+    );
+    assert_eq!(
+        at_rest.realm.handoff().queued_for(&scope),
+        1,
+        "the read that answered left the queue, and the call behind it stayed"
+    );
+
+    at_rest.land(held).await;
+    tokio::time::timeout(AT_ONCE, behind)
+        .await
+        .expect("the call behind gets the session once the save has landed")
+        .expect("the read's task")
+        .expect("the input states");
+    assert_eq!(at_rest.realm.handoff().queued_for(&scope), 0);
 }
 
 mod committed_view;

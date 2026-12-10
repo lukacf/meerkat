@@ -141,8 +141,17 @@ async def inputs(tmp_path, monkeypatch):
     return Inputs(directory, receipt, destination, monkeypatch)
 
 
-@pytest.mark.parametrize("hosted_base", [None, "https://console.example.test/native-auth"])
-async def test_fresh_retains_real_source_and_original_startup_with_durable_entry(inputs, hosted_base):
+@pytest.mark.parametrize("hosted_base,launcher_follows_steps,gateway_deadline", [
+    (None, False, 240), ("https://console.example.test/native-auth", False, 240),
+    # A launcher that follows the startup steps ends a silent start itself:
+    # the gateway's own deadline is then the limit of the whole start.
+    (None, True, 1200)])
+async def test_fresh_retains_real_source_and_original_startup_with_durable_entry(inputs, monkeypatch, hosted_base,
+        launcher_follows_steps, gateway_deadline):
+    if launcher_follows_steps:
+        monkeypatch.setenv("MOBKIT_LAUNCH_READY_STEPS", "1")
+    else:
+        monkeypatch.delenv("MOBKIT_LAUNCH_READY_STEPS", raising=False)
     pin, observation = inputs.admit()
     observation.require_current()
     factory = module.BootstrapFactory(inputs.directory, pin, hosted_mcp_redirect_base=hosted_base)
@@ -153,7 +162,7 @@ async def test_fresh_retains_real_source_and_original_startup_with_durable_entry
             assert startup.console_public_origin == (None if hosted_base is None else "https://console.example.test")
             assert startup.lease is lease and factory.source.receipt == inputs.receipt
             assert startup.caller.provision_attempt_path == Path(inputs.fresh["provision_attempt_path"])
-            assert startup._startup_timeout == 240
+            assert startup._startup_timeout == gateway_deadline
             app = inputs.app()
             await startup.prepare(app)
             assert startup.application is app and app._application_callbacks is startup.callbacks
@@ -406,6 +415,43 @@ def test_installed_source_swap_during_sdk_import_refuses_authored_import(inputs,
     with pytest.raises(CustodyError, match="changed"):
         module.run_child(str(inputs.directory), pin["path"], pin["sha256"])
     assert "app" not in imported
+
+
+@pytest.mark.parametrize("parent_follows_steps", [True, False])
+def test_the_child_reports_its_phases_as_steps_to_a_parent_that_follows_them(inputs, monkeypatch,
+        parent_follows_steps):
+    pin, _ = inputs.admit("restore")
+    # The refusal of the row above ends this child after the phases it reached.
+    def load(name):
+        if name == "meerkat_toolkit.application_runtime":
+            path = inputs.destination / "app.py"
+            replacement = path.with_name("app.py.replacement")
+            write(replacement, path.read_bytes(), path.stat().st_mode & 0o777)
+            replacement.replace(path)
+        return ModuleType(name)
+    monkeypatch.setattr(module.importlib, "import_module", load)
+    reader, writer = os.pipe()
+    os.set_blocking(reader, False)
+    monkeypatch.setenv("MOBKIT_LAUNCH_READY_FD", str(writer))
+    if parent_follows_steps:
+        monkeypatch.setenv("MOBKIT_LAUNCH_READY_STEPS", "1")
+    else:
+        monkeypatch.delenv("MOBKIT_LAUNCH_READY_STEPS", raising=False)
+    try:
+        with pytest.raises(CustodyError, match="changed"):
+            module.run_child(str(inputs.directory), pin["path"], pin["sha256"])
+        try:
+            written = os.read(reader, 8192)
+        except BlockingIOError:
+            written = b""
+        assert [json.loads(line) for line in written.decode().splitlines()] == ([
+            {"progress": {"step": "child", "phase": "entered"}},
+            {"progress": {"step": "child", "phase": "custody-observed"}},
+            {"progress": {"step": "child", "phase": "sdk-imported"}},
+        ] if parent_follows_steps else [])
+    finally:
+        os.close(reader)
+        os.close(writer)
 
 
 async def test_bootstrap_factory_refuses_hosted_selection_for_ordinary_kind(inputs, monkeypatch):

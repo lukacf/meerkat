@@ -461,6 +461,35 @@ async def test_mcp_pool_enforces_per_class_tool_names(monkeypatch):
         await pool.close()
 
 
+async def test_mcp_pool_names_each_connection_once_it_is_ready(monkeypatch):
+    module = load_template("mcp_connections")
+    events = []
+    class FakeConnection:
+        def __init__(self, config):
+            self.config, self.tools = config, {}
+        async def start(self):
+            events.append(("started", self.config["id"]))
+        async def close(self):
+            pass
+    monkeypatch.setattr(module, "MCPConnection", FakeConnection)
+    reader = {"name": "Reader", "tools": {"knowledge": False, "mcp": [
+        {"connection_id": "notes", "tool_names": []}, {"connection_id": "db", "tool_names": []}]}}
+    spec = {"classes": [reader], "mcpConnections": [{"id": "db", "name": "Database"},
+        {"id": "unused", "name": "Unused"}, {"id": "notes", "name": "Notes"}]}
+    pool = module.MCPPool(spec)
+    pool.connected = lambda position, count, connection_id: events.append(("ready", position, count, connection_id))
+    await pool.start()
+    await pool.close()
+    # The used connections only, in the definition's order, each after its own start.
+    assert events == [("started", "db"), ("ready", 1, 2, "db"), ("started", "notes"), ("ready", 2, 2, "notes")]
+    # A pool nobody listens to starts as before.
+    events.clear()
+    quiet = module.MCPPool(spec)
+    await quiet.start()
+    await quiet.close()
+    assert events == [("started", "db"), ("started", "notes")]
+
+
 WIKI_QUERY_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["query"],
     "properties": {"query": {"type": "string", "minLength": 1, "maxLength": 256,
                               "pattern": r"^[^\x00-\x1f\x7f|]+(?![\s\S])"}}}

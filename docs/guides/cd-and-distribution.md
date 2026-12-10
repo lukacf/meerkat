@@ -486,7 +486,7 @@ for at most 60 minutes, until the Core crates Meta's own crates depend on are
 in the crates.io index (the crates cargo's dependency tree of the release
 commit names, `scripts/published_crates_standalone.py floor-needs --product
 meta`; every crate Core publishes when that tree cannot be read), and after
-its build it says whether those were the crates the build resolved.
+its build it says whether that tree named every crate the build resolved.
 
 Connect is tagged on the commit the Core and Meta tags name, or on a later
 commit of the default branch whose Core and Meta sources are identical to

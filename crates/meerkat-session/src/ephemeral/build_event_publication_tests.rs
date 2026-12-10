@@ -69,6 +69,10 @@ struct LeavesSkillsOutBuilder {
     left_out: Vec<SkillKey>,
     /// How many of the agent's first runs end in an error.
     failing_runs: usize,
+    /// The channel the session handed the build, kept so that a row can
+    /// queue an event on it between turns, as a part of an agent that
+    /// outlives a run does.
+    channel: Arc<std::sync::Mutex<Option<mpsc::Sender<AgentEvent>>>>,
 }
 
 impl LeavesSkillsOutBuilder {
@@ -76,6 +80,7 @@ impl LeavesSkillsOutBuilder {
         Self {
             left_out: names.iter().map(|name| builtin(name)).collect(),
             failing_runs: 0,
+            channel: Arc::default(),
         }
     }
 
@@ -118,6 +123,10 @@ impl SessionAgentBuilder for LeavesSkillsOutBuilder {
                 })
                 .await;
         }
+        *self
+            .channel
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(event_tx.clone());
         Ok(ProbeAgent {
             session: meerkat_core::Session::new(),
             identity: llm_identity(&req.model),
@@ -789,5 +798,73 @@ async fn a_build_that_left_nothing_out_publishes_and_reports_nothing() {
         types(&received(&mut turn_rx)),
         vec!["run_started", "run_completed"],
         "the first turn's sink holds the run's own events and nothing else"
+    );
+}
+
+/// The publication a service asks for after its create is the build's only
+/// until the session's first turn starts. Asked for after a first turn ran
+/// (a create that runs its first turn at once is asked then), it publishes
+/// nothing: what a part of the agent queues between turns stays for the
+/// next turn, which forwards it to the stream and to its own sink.
+#[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
+#[tokio::test]
+async fn a_publication_asked_for_after_the_first_turn_leaves_the_channel_to_the_turns() {
+    let builder = LeavesSkillsOutBuilder::leaving_out(&[]);
+    let channel = Arc::clone(&builder.channel);
+    let service = EphemeralSessionService::new(builder, 4);
+    let session_id = service
+        .create_session(create_request(InitialTurnPolicy::Defer, None))
+        .await
+        .expect("create the deferred session")
+        .session_id;
+    service
+        .start_turn(&session_id, turn_request(None))
+        .await
+        .expect("the first turn runs");
+
+    // Any event will do; this one has a reader at hand.
+    let queued = builtin("late-notes");
+    let sender = channel
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+        .expect("the build was handed the session's channel");
+    sender
+        .send(AgentEvent::SkillResolutionFailed {
+            skill_key: Some(queued.clone()),
+            reason: SkillResolutionFailureReason::NotFound {
+                key: queued.clone(),
+            },
+        })
+        .await
+        .expect("the session holds its channel open");
+    service.publish_build_events(&session_id).await;
+
+    let (turn_tx, mut turn_rx) = mpsc::channel(64);
+    service
+        .start_turn(&session_id, turn_request(Some(turn_tx)))
+        .await
+        .expect("the second turn runs");
+    let second_sink = received(&mut turn_rx);
+    assert_eq!(
+        reported(&second_sink),
+        vec![left_out(&queued)],
+        "the next turn forwards what was queued between turns to its own sink: {:?}",
+        types(&second_sink)
+    );
+    let mut stream = from_the_first_event(&service, &session_id).await;
+    let on_the_stream = delivered(&mut stream).await;
+    assert_eq!(
+        reported(&on_the_stream),
+        vec![left_out(&queued)],
+        "the session's stream holds it once: {:?}",
+        types(&on_the_stream)
+    );
+    assert!(
+        service
+            .build_skill_resolution_failures(&session_id)
+            .await
+            .is_empty(),
+        "an event queued after the first turn is no report of the build"
     );
 }

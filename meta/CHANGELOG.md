@@ -373,6 +373,80 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   - A limit: a candidate does not find out whether the document store can
     be opened. A store that cannot be opened, or one a later release must
     step, meets the authoritative launch, not the candidate.
+- `meta/compact_member` no longer leaves its temporary threshold on a
+  member without saying so. The call's first rebuild seats the member with
+  the temporary threshold. Through 0.9.22 a call that failed after that
+  seat could end with the threshold still on the member's seat and an
+  answer that named none, and the member then compacted at its next run and
+  again every third model request, across a gateway restart too (the known
+  issue in the Upgrade notes of 0.9.22 describes it for a first rebuild
+  whose wake fails). Now every failure the verb answers once that seat was
+  asked for either leaves no seat of the member with the threshold or ends
+  its message with "the temporary threshold may still be on the member".
+  Taken off: a first rebuild that fails after its seat
+  (`compact_member_rebuild_failed` at stage `floor_install`) has the member
+  seated once more on the same session without the threshold, or, where the
+  same-session step does not serve the member, retires it and seats it
+  again at once without the threshold; and a maintenance turn that is
+  refused for certain at its admission is followed by the restoring
+  rebuild, so that the call answers `compact_member_admission_failed` at
+  stage `profile_restored` (through 0.9.22: stage `dispatch`, with nothing
+  restored).
+  Said: a first rebuild whose removal was refused, or whose step that seats
+  the member with the threshold started and did not finish (both
+  `compact_member_rebuild_failed` at stage `floor_install`); a restoring
+  rebuild whose step did not answer that it was carried out
+  (`compact_member_rebuild_failed` at stage `profile_restore`, whose
+  message now tells that apart from a step that did take the threshold off
+  before the rebuild failed, and from a member that another incarnation
+  replaced); a call superseded by a successor on the same session
+  (`compact_member_superseded`); a terminal that is not definite
+  (`compact_member_completion_failed` at stage `terminal`); the three
+  answers given while the operation goes on (stage `terminal_pending`, and
+  `compact_member_admission_pending`); and the busy answer of a later call
+  that finds an earlier call's threshold.
+  Where a call was entitled to take the threshold off and could not, or was
+  superseded on the same session, the next `meta/compact_member` for the
+  identity takes it off before anything else. Through 0.9.22, after a
+  failed restoring rebuild the next call was refused `compact_member_busy`
+  until the gateway restarted, and in the other cases it was taken with the
+  threshold still on the seat and no record of it. After a terminal that is
+  not definite, later calls still answer `compact_member_busy` until the
+  gateway restarts.
+  Kinds and data are unchanged; messages grow, and the stage of a restored
+  admission failure is new. Taking the threshold off costs one more seat of
+  the member: its generation advances, a run it has in flight is ended as a
+  respawn ends it, and for an agent the host's configuration declares the
+  host's `customize_build` is asked for that seat. The host is asked before
+  anything is retired: a host that refuses the build keeps the member on
+  its seat with the threshold, the answer says so, and the removal is owed.
+  While it is owed the member compacts every third model request, and a
+  turn on a short conversation can fail with "compaction is irreducible at
+  the configured retention".
+  Taking the threshold off can leave a member without a seat in two ways.
+  A member that is retired with no build composed for a successor (an agent
+  placed on another host, a member that holds no session, a member whose
+  session is kept in memory only, a composition whose session bridge does
+  not say whether a session outlives its member) is left without one when
+  the host refuses to compose its seat after the retire. A member the
+  same-session step does not serve is left without one when Meerkat refuses
+  the seat after the retire. It holds no seat until its next
+  delivery wakes it. For that time a compaction call for the identity fails
+  with nothing seated, a session kept in a store reads archived, and a
+  gateway restart ends the mobs the session owns, as a restart between the
+  retire and the wake of any rebuild of such a member does (read from the
+  source; not run). The threshold is off, the answer is the plain failure
+  and the gateway logs a warning.
+  Not changed: an owed removal is tried again only by the next
+  `meta/compact_member` for the identity, not at the member's next
+  delivery, and a gateway restart forgets that it is owed; a gateway that
+  stops while the threshold is on the seat leaves it there with no record,
+  and nothing at a start takes it off; no RPC method reads whether a seat
+  carries the threshold, or how an operation ended after an early answer
+  (the gateway's log has it); and a member that an earlier release left
+  with the threshold keeps it through the upgrade. The
+  `meta/compact_member` section of the RPC reference lists the answers and
+  what clears the threshold.
 - WorkGraph waits: a holder that a claim names by the session owner key of a
   member's session is judged as that member (see Changed). The gateway reads
   whose member's session it is from its stored record of the session, and

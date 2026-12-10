@@ -160,7 +160,10 @@ pub(super) enum SuccessorCause {
     /// the one it names (`None` removes it): Core's same-session successor
     /// is seated with it, and where no such successor serves a roster
     /// identity's member, the roster's declaration lowers it into the build
-    /// it seats.
+    /// it seats. A floor is taken off again by the same cause with `None`,
+    /// whoever asks (the restoring rebuild, the removal after a first
+    /// rebuild that failed, the removal a later call finishes): the seat's
+    /// build is composed before anything is retired.
     CompactionFloor(Option<std::num::NonZeroU64>),
 }
 

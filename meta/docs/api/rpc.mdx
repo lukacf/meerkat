@@ -9743,6 +9743,29 @@ An uncertain admission reply follows the same original key through these reads;
 it never causes a second submission. The pending-operation record is separate
 from the build override, which applies only to the intended maintenance build.
 
+The three answers a caller gets while the operation goes on
+(`compact_member_timeout` and `compact_member_observation_failed` at
+`stage: "terminal_pending"`, and `compact_member_admission_pending`) are the
+only answer that caller gets, and they are given while the temporary threshold
+is on the member: from 0.9.23 each ends with "the temporary threshold may
+still be on the member". The operation then ends as any call does: it rebuilds
+the member at its original threshold, or it leaves the threshold as described
+under
+[A member left with the temporary threshold](#a-member-left-with-the-temporary-threshold).
+No RPC method reads how it ended, or whether a member's seat carries the
+threshold. The gateway logs every failure answer of the verb as a warning,
+"compaction operation did not report completed restoration", with its
+`operation_id`, `kind` and `stage`: after an early answer, the operation's last
+such line is its end, and `stage: "profile_restored"` there says the member was
+rebuilt at its original threshold. A later `meta/compact_member` for the
+identity answers `compact_member_busy` ("compaction already owns this member")
+while the operation runs. Once it has ended, that call is taken (the threshold
+is off, or the call takes an owed threshold off first), or it answers
+`compact_member_busy` again and its message ends with "the temporary
+threshold may still be on the member": after "a prior compaction floor remains
+unsettled" when the operation ended with a terminal that is not definite, and
+after the reason when a removal the operation left owed is refused.
+
 An exact successful terminal for the captured session and incarnation clears
 the floor, rebuilds the same session and answers the result. From 0.9.15 a
 definite failed terminal restores the profile too, before the call answers:
@@ -9756,18 +9779,51 @@ record is cleared, and the call answers the error with
 terminal's `completion_type` and its typed error metadata; a second call is
 taken at once. When that rebuild fails, the call answers
 `kind: "compact_member_rebuild_failed"`, `stage: "profile_restore"` with the
-same `completion_type`: the temporary threshold may still be on the member.
+same `completion_type`; a call whose turn completed and whose restoring
+rebuild fails answers the same kind and stage with no `completion_type`.
+Through 0.9.22 the temporary threshold may then still be on the member,
+whatever the message says; from 0.9.23 the message says what the failed
+rebuild left (see
+[A restoring rebuild that fails](#a-restoring-rebuild-that-fails)).
 On 0.9.9 through 0.9.14 a failed terminal restored nothing (`stage:
 "terminal"`).
+
+A maintenance turn that is refused for certain at its admission never runs
+(for example, the member's backlog is full, its wake is held or refused, or
+its owner changed). From 0.9.23 the call then rebuilds the member at its
+original threshold before it answers
+`kind: "compact_member_admission_failed"`, `stage: "profile_restored"`, and
+a second call is taken at once. When that rebuild fails, the call answers
+`compact_member_rebuild_failed` at `stage: "profile_restore"` with both
+failures, as after a terminal; when another incarnation replaced the member,
+it answers `compact_member_admission_failed` at `stage: "dispatch"`, and no
+seat carries the threshold. Through 0.9.22 every such call answered
+`compact_member_admission_failed` at `stage: "dispatch"`, restored nothing
+and kept no pending record: the threshold stayed on the member. Covered by
+a test whose admission admits nothing and by one whose member is reset
+before its turn; not run on a gateway.
 
 A terminal that does not prove the input ended on the captured session
 (`wrong_session`, `callback_pending`, `callback_batch_pending`,
 `completed_with_finalization_failure`, `runtime_terminated`,
 `outcome_unknown`) restores nothing and answers `stage: "terminal"` with its
-`completion_type`; supersession refuses
-restoration rather than reviving a retired identity or touching its replacement.
-Supersession invalidates only that operation's obsolete override; it does not
-rebuild the member or let the old floor leak into a later incarnation.
+`completion_type`: the threshold stays on the member, the operation's pending
+record is kept, and from 0.9.23 the message says so.
+
+Supersession (`kind: "compact_member_superseded"`) refuses restoration
+rather than reviving a retired identity or touching its replacement: the
+call rebuilds nothing. It answers at `stage: "dispatch"` when the
+maintenance turn was admitted on another session than the one the first
+rebuild kept, and at `stage: "terminal"` when the member's incarnation
+changed while the turn ran. What became of the threshold depends on what
+replaced the member. A member on another session (after `meta/reset`) was
+seated without it, and with no member no seat carries it: the pending
+record goes. A successor on the same session can keep its predecessor's
+seat, threshold included, as an agent created at run time does after
+`meta/respawn`. From 0.9.23 the answer then ends with "the temporary
+threshold may still be on the member" and the pending record is kept with
+the removal owed; through 0.9.22 the record was dropped and no answer said
+that the threshold was still there.
 No timeout triggers retirement, transcript discard, or a synthetic healthy state.
 
 Stock persistent compositions supply the exact observer. Custom compositions
@@ -9785,6 +9841,30 @@ gateway has no concrete transcript-edit service).
 From 0.9.15 the SDKs call it as `MetaRuntime.compact_member` (Python) and
 `MetaRuntime.compactMember` (TypeScript); each waits for the reply for
 `timeout_ms` plus 30 seconds, past the secondary observation budget.
+
+A failure of the verb itself answers code `-32000` with `error.data.kind`,
+`error.data.stage`, `operation_id` and `identity`. By kind and stage, from
+0.9.23, with what the answer says of the temporary threshold; "the words" are
+the message's ending "the temporary threshold may still be on the member":
+
+| `kind` | `stage` | The temporary threshold |
+| --- | --- | --- |
+| `compact_member_busy` | `admission` | Not this call's. Another operation owns the member ("compaction already owns this member"), or an earlier call's threshold may still be on it (the words). |
+| `compact_member_refused` | `before` | None was seated: the member has no durable session. |
+| `compact_member_observation_failed` | `before` | None was seated: the transcript read before the call failed. |
+| `compact_member_rebuild_failed` | `floor_install` | Taken off again, or never seated; the words where it could not be taken off. |
+| `compact_member_admission_pending` | `admission_pending` | On the member; the operation goes on (the words). |
+| `compact_member_admission_failed` | `profile_restored` | Off: the member was rebuilt at its original threshold. |
+| `compact_member_admission_failed` | `dispatch` | On no seat: another incarnation replaced the member. |
+| `compact_member_superseded` | `dispatch`, `terminal` | On no seat, or, after a successor on the same session, the words. |
+| `compact_member_timeout` | `terminal_pending` | On the member; the operation goes on (the words). |
+| `compact_member_observation_failed` | `terminal_pending` | On the member; the operation goes on (the words). |
+| `compact_member_completion_failed` | `terminal` | Left on the member by a terminal that is not definite (the words). |
+| `compact_member_completion_failed` | `profile_restored` | Off: the member was rebuilt at its original threshold. |
+| `compact_member_timeout` | `profile_restored` | Off: the turn ended after the deadline and the member was rebuilt. |
+| `compact_member_observation_failed` | `profile_restored` | Off: the turn ended after a failed read or an uncertain admission, and the member was rebuilt. |
+| `compact_member_rebuild_failed` | `profile_restore` | As the message says: taken off, the words, or on no seat. |
+| `compact_member_observation_failed` | `after` | Off: the transcript read after the call failed. |
 
 #### A conversation the compaction cannot make smaller
 
@@ -9808,27 +9888,100 @@ longer.
 
 #### A member left with the temporary threshold
 
-A member keeps the temporary threshold when no restoring rebuild ran: a
-failed terminal on 0.9.9 through 0.9.14 (the upgrade repairs nothing stored),
-and on every release a gateway that stops between the call's two rebuilds, a
-terminal that is not definite, a maintenance turn whose end cannot be read
-(the call answers `compact_member_observation_failed` at stage
-`terminal_pending` and goes on reading), a restoring rebuild that failed, or
-a first rebuild whose wake failed (see
-[A first rebuild whose wake fails](#a-first-rebuild-whose-wake-fails) below).
-The threshold is on the member's seat, so it survives a gateway restart and
-does not end by itself: the member compacts again every third model request,
-and an ordinary turn whose compaction cannot shrink the request fails as
-above. Later calls for the identity answer `compact_member_busy` until the
-gateway restarts, except after a first rebuild whose wake failed. A restart
-alone clears only the busy refusal, not the threshold. On Meta 0.9.9 through
-0.9.14, if the identity created mobs or delegates, use the creator-specific
-guidance below instead of the general remedies. Otherwise, what clears the
-threshold depends on the agent:
+A member keeps the temporary threshold when the call that seated it ended
+without taking it off. The threshold is on the member's seat, so it survives
+a gateway restart and does not end by itself: the member compacts again
+every third model request, and an ordinary turn whose compaction cannot
+shrink the request fails as above.
 
-- either kind of agent: after a gateway restart, a second
-  `meta/compact_member` that completes, whether or not it compacts (a
-  `floor_tokens` above the conversation's size completes without compacting);
+From 0.9.23 the verb's answer says when that can be the case: its message
+ends with "the temporary threshold may still be on the member". Once the
+first rebuild has asked for the seat with the threshold, every failure the
+verb answers either leaves no seat of the member with the threshold or ends
+with these words. The answers that end with them:
+
+- `compact_member_rebuild_failed` at `stage: "floor_install"`: the first
+  rebuild failed after that seat, and the threshold could not be taken off
+  again (see
+  [A first rebuild whose wake fails](#a-first-rebuild-whose-wake-fails));
+- `compact_member_rebuild_failed` at `stage: "profile_restore"`: the step
+  of the restoring rebuild that takes the threshold off did not answer that
+  it was carried out
+  (see [A restoring rebuild that fails](#a-restoring-rebuild-that-fails));
+- `compact_member_superseded`: a successor on the same session replaced
+  the member;
+- `compact_member_completion_failed` at `stage: "terminal"`: a terminal
+  that is not definite;
+- the three answers given while the operation goes on
+  (`stage: "terminal_pending"`, and `compact_member_admission_pending`);
+- `compact_member_busy`: a later call found the threshold of an earlier
+  call that has ended, and may not, or could not, take it off. The busy
+  answer for an operation still in flight ("compaction already owns this
+  member") does not carry them: that operation answers for itself.
+
+Through 0.9.22 no answer said so, and the threshold stayed after: a failed
+terminal on 0.9.9 through 0.9.14 (the upgrade repairs nothing stored); a
+terminal that is not definite; a maintenance turn whose end could not be
+read, when the operation then ended without restoring; a restoring rebuild
+that failed; a first rebuild that failed after its seat; a maintenance turn
+refused at its admission; and a call superseded by a successor on the same
+session.
+
+One case no answer covers, on every release: a gateway that stops while the
+threshold is on the seat. That is between the call's two rebuilds, and,
+inside a first rebuild that fails, between its seat with the threshold and
+the step that takes it off again. The pending record is kept in the
+gateway's memory only, so after the restart the threshold is on the seat
+with no record of it, and nothing at a start takes it off.
+
+What a later `meta/compact_member` for the identity does depends on the
+pending record the earlier call left:
+
+- no record: the call is not refused busy. This is the state after a
+  gateway restart too, whatever the seat carries.
+- a record that owes the removal (from 0.9.23): the earlier call was
+  entitled to take the threshold off and could not, or a successor on the
+  same session replaced its member. The later call first asks Meerkat for
+  the step that seats the member without the threshold, without waking it:
+  for an agent the host's configuration declares the host's
+  `customize_build` is asked for that seat first, then the member's
+  generation advances once more, and a run it has in flight is ended as a
+  respawn ends it. A member the same-session step does not serve is retired
+  by that step and seated again at once without the threshold, with the
+  build the host composed for the step; its wake is tried, and a wake that
+  fails leaves it seated. When the step is refused, the later call answers
+  `compact_member_busy` with why and with the words, and the record stays
+  as it was. The host's refusal to compose that seat is one such refusal:
+  it comes before anything is retired, so the member keeps its seat, with
+  the threshold. When the step succeeds, the record is gone, whatever
+  becomes of the rest of that call. Where Meerkat holds no member for the
+  identity, nothing is asked and the record goes; the rest of that call
+  then fails with nothing seated, as said below for a member without a
+  seat.
+- a record that is not settled: the earlier call ended with a terminal that
+  is not definite. Nothing proves that its maintenance turn ended for good,
+  so no call may rebuild the member, and later calls answer
+  `compact_member_busy` ("a prior compaction floor remains unsettled", from
+  0.9.23 with the words) until the gateway restarts. Through 0.9.22 a
+  record kept after a failed restoring rebuild was answered the same way.
+
+`meta/respawn` and `meta/reset` do not touch the record. A record that owes
+the removal is still settled by the next `meta/compact_member` for the
+identity, by one more seat, also where the respawn or the reset already left
+the member without the threshold. In 0.9.23 nothing but that next call tries
+an owed removal: the member's next delivery does not, and a restart drops
+the record and clears only the busy refusal, not the threshold.
+
+On Meta 0.9.9 through 0.9.14, if the identity created mobs or delegates, use
+the creator-specific guidance below instead of the general remedies.
+Otherwise, what clears the threshold depends on the agent:
+
+- either kind of agent: a `meta/compact_member` that completes, whether or
+  not it compacts (a `floor_tokens` above the conversation's size completes
+  without compacting); where later calls answer `compact_member_busy` for a
+  record that is not settled, after a gateway restart. From 0.9.23 a call
+  that finds the removal owed takes the threshold off before anything else,
+  so the threshold is gone also when that call fails further on;
 - an agent the host's configuration declares: `meta/respawn` seats it without
   the threshold and keeps its conversation;
 - an agent created at run time: a respawn does not clear it (its successor
@@ -9891,27 +10044,164 @@ The effect on management is separate from the threshold:
   run). A mob a member release recorded as kept does not end then (read from
   the source; not run after a reset).
 
+##### A restoring rebuild that fails
+
+The restoring rebuild seats the member at its original threshold and wakes
+it. It runs after the maintenance turn's terminal and, from 0.9.23, after a
+maintenance turn that was refused at its admission. When it fails, the call
+answers `compact_member_rebuild_failed` at `stage: "profile_restore"`, and
+from 0.9.23 the message says which of three things the rebuild left:
+
+- "the temporary threshold was taken off the member, and its rebuild failed
+  after that": the step that takes the threshold off was carried out, and
+  the failure came after it, at the member's wake or at a read of the member
+  the wake left. No seat carries the threshold (a member the same-session
+  step does not serve was retired by that step, and the seat its wake makes
+  carries none).
+  No pending record is kept: a second call is not refused busy, and the
+  member's next delivery wakes it. Where the member holds no seat then (one
+  the same-session step does not serve, whose wake seated nothing), a
+  compaction call for the identity fails with nothing seated until a
+  delivery has woken the member, as said below for a member without a
+  seat;
+- "the member could not be rebuilt at its original threshold", ending with
+  "the temporary threshold may still be on the member": the step did not
+  answer that it was carried out. The host refused the build of that seat,
+  Meerkat refused the step, the call no longer owned the member because a
+  successor on the same session had replaced it, or the step failed after
+  it had started. In that last case the answer errs towards the words: the
+  threshold may already be off (the step was carried out although it
+  answered a failure), or the step may yet be finished without it, and the
+  next call's removal then seats the member once more than was needed. The
+  pending record is kept with the removal owed;
+- "the member could not be rebuilt at its original threshold" and no more:
+  another incarnation replaced the member, on another session or by none.
+  No seat carries the threshold and no pending record is kept.
+
+Through 0.9.22 the answer did not tell these apart: after a failed terminal
+it always said that the threshold may still be on the member, and after a
+turn that completed it was the rebuild's failure alone. Covered by tests
+(the host refusing the build after a failed terminal and after a completed
+turn; the wake refused for the session limit after the step; a member reset
+before its turn); not run on a gateway.
+
 ##### A first rebuild whose wake fails
 
 The call's first rebuild seats the member with the temporary threshold and
-then wakes it. When that wake fails, the call answers
+then wakes it. When it fails once that seat was asked for, the call answers
 `compact_member_rebuild_failed` at stage `floor_install` and stops: no
-maintenance turn runs and no restoring rebuild follows, while the member's
-seat already carries the threshold. The answer does not say so yet. The
-member is not refused: it compacts at its next run, after a call that
-answered that it failed, and again every third model request, across a
-gateway restart too.
+maintenance turn runs and no restoring rebuild follows.
 
-Such a call keeps no pending record, so a second `meta/compact_member` for
-the member is taken at once, with no restart, and the threshold is gone when
-it completes. For an agent the host's configuration declares, `meta/respawn`
-seats it without the threshold, also while the member is not loaded.
+From 0.9.23 the call takes the threshold off again before it answers. When
+Meerkat holds a member for the identity after the failure (the wake failed,
+the wake did not keep the session the call captured, or the member it woke
+could not be read), the threshold comes off by the step every seat is asked
+through, in one order: the seat's build first, then Meerkat, then the seat.
 
-Seen in runs on a gateway built from this release's source before its tag,
-with the wake refused for a cause that clears by itself
+- For an agent the host's configuration declares, the host's
+  `customize_build` is asked for the seat without the threshold before
+  anything else. A build it refuses stops the removal there: nothing is
+  retired, the member keeps its seat with the threshold, and the answer
+  ends with the words (see below);
+- Meerkat seats the member once more on the same session, without the
+  threshold and without waking it; the member's next delivery wakes it. The
+  member is seated twice in such a call, so its generation advances twice.
+  A run the member has begun is ended, as a respawn ends it;
+- a member that step does not serve (the changelog's Known limitations name
+  them) was retired by the first rebuild and seated again by its wake, with
+  the threshold. Meerkat answers again that the step does not serve it, the
+  member is retired, so that no seat carries the threshold, and it is
+  seated again at once without it, with the build the host composed; its
+  wake is tried again, and a wake that fails again leaves the member
+  seated;
+- with no member (the wake seated nothing), no seat carries the threshold.
+
+In these cases the call keeps no pending record, so a second
+`meta/compact_member` is not refused busy. When the threshold cannot be taken
+off (the host refuses the build of the seat without it, Meerkat refuses the
+step or the retirement, or what Meerkat holds for the identity cannot be
+read), the answer's message names both failures and ends with "the
+temporary threshold may still be on the member", and the pending record is
+kept with the removal owed: the next call for the identity takes the
+threshold off first, as described above.
+
+While the removal is owed the member keeps the temporary threshold: it
+compacts every third model request, and a turn on a short conversation can
+fail with "compaction is irreducible at the configured retention" (see
+[A conversation the compaction cannot make smaller](#a-conversation-the-compaction-cannot-make-smaller)).
+In 0.9.23 only the next `meta/compact_member` for the identity tries the
+removal again: nothing tries it at the member's next delivery, and a gateway
+restart forgets that it is owed while the threshold stays on the seat. A
+`meta/compact_member` that completes clears the threshold, and for an agent
+the host's configuration declares so does `meta/respawn`.
+
+Two cases leave a member without a seat. The first is a member that was
+retired to take the threshold off and whose seat after the retire is not
+made. For a member that is retired with no build composed for a successor,
+whichever rebuild asks (an agent placed on another host, a member that holds
+no session, a member whose session is kept in memory only, and a member of a
+composition whose session bridge does not say whether a session outlives its
+member), the build is composed by the seat after the retire, so a host that
+refuses it then leaves the identity without a member until its next
+delivery. For every other agent the host's configuration declares the build
+is composed before the retire, and a host that refuses it costs no seat. For
+either, a seat Meerkat refuses after the retire leaves the identity without
+a member in the same way. The
+second case is the last one above, where the wake seated nothing. In both
+the threshold is off, the answer is the plain failure, and the gateway logs
+a warning. While the member holds no seat, a
+`meta/compact_member` for the identity fails with nothing seated: at its
+first rebuild (`compact_member_rebuild_failed` at `floor_install`, the plain
+failure), or before it where the identity reads no session
+(`compact_member_refused` at `before`). It goes on answering so until a
+delivery has woken the member. A session kept in a store reads
+archived while its member holds no seat, and a gateway restart in that time
+ends the mobs the session owns, as a restart between the retire and the
+wake of any rebuild of such a member does (read from the source; not run).
+Send the member a message before the gateway is stopped. The removal a later
+call finishes takes the same steps in the same order, so the same holds
+there.
+
+The step that seats the member with the threshold can fail itself. A step
+refused before it started (Meerkat refuses it, or the host refuses the
+build) leaves the member as it was, and the call answers the plain failure.
+A step that was carried out although it answered a failure is settled like
+a failed wake. A step that started and did not finish in its time leaves
+the member retiring, and the call answers with the words and keeps the
+record with the removal owed. Meerkat finishes that retirement later: a
+later same-session step seats its own successor (the next call's removal
+seats it without the threshold), while a gateway restart seats the
+successor the unfinished step recorded, threshold included (read from the
+source; not run).
+
+Covered by tests: on the stock bridge, the wake refused for the session
+limit, for an agent the host's configuration declares and for one created at
+run time, and the removal refused by the host and finished by a later call;
+over a scripted stand-in for Meerkat, the member the same-session step does
+not serve (seated again after the retire; kept on its seat, with the removal
+owed and a delivery answered, where the host refuses the seat's build; left
+without a seat where it is retired with no build composed and the host
+refuses the seat after the retire; seated again, or kept seated by a host
+that refuses, at a later call's removal), the wake that does not keep the
+session, and the three ways Meerkat can hold the member after a failed step.
+Not run on a gateway. A gateway that stops inside such a call still leaves
+the threshold, as said above.
+
+Through 0.9.22 the threshold stayed on the member's seat and the answer did
+not say so. The member was not refused: it compacted at its next run, after
+a call that answered that it failed, and again every third model request,
+across a gateway restart too. A member an earlier release left this way
+keeps the threshold through an upgrade. Such a call kept no pending record,
+so a second `meta/compact_member` for the member is taken at once, with no
+restart, and the threshold is gone when it completes. For an agent the
+host's configuration declares, `meta/respawn` seats it without the
+threshold, also while the member is not loaded.
+
+Seen in runs on a gateway built from the 0.9.22 source before its tag, with
+the wake refused for a cause that clears by itself
 (`resume_gate_unavailable`, while the host kept writing operator instruction
-records for the member with `meta/set_instruction`, 30 or 60 of them during
-the rebuild):
+records for the member with `meta/set_instruction`, a stream of 30 or of 60
+of them that began 2.3 seconds after the call):
 the member's first run after the failed call compacted the whole
 conversation and it compacted again three runs later (one member); a second
 call sent at once completed for each of two members, and the five runs after
@@ -9925,16 +10215,17 @@ was then refused every run until the gateway restarted. After that restart
 the member runs with the threshold, on 0.9.21 and after an upgrade alike:
 two members each compacted the whole conversation at their first run after
 the restart and again three runs later, on the published 0.9.21 gateway and
-on a gateway built from this release's source over the state 0.9.21 left
-(one run each). From this release one such record no longer fails the call:
+on a gateway built from the 0.9.22 source over the state 0.9.21 left
+(one run each). From 0.9.22 one such record no longer fails the call:
 the rebuild reads the session again and goes on (two calls on a gateway
-built from this release's source, each met by one such record, both
+built from the 0.9.22 source, each met by one such record, both
 completed). Operator instruction records that keep arriving for the member
 while it is rebuilt can still refuse the wake, which is the refusal of the
 runs above (`resume_gate_unavailable`), and the call then fails at
-`floor_install` with the threshold left on the seat: 30 such records for
-the member in nine seconds failed one call of two, and 60 in fifteen seconds
-failed five of five.
+`floor_install`: a stream of 30 such records, sent within nine seconds,
+failed one call of two, and a stream of 60 failed five of five (the wake
+was refused 10 to 14 seconds after the call, when 31 to 49 of the 60 had
+been sent).
 
 ### `meta/bound_member_transcript`
 

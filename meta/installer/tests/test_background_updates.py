@@ -505,7 +505,12 @@ async def test_a_step_record_that_is_not_current_cannot_suspend_the_update(backg
         return observed
 
     monkeypatch.setattr(manager, "start", altered_start)
-    await asyncio.wait_for(services.update_background(directory, manager, "update", update_id=identity), 5)
+    # A record that suspended this update would hold it for many minutes: for
+    # as long as the record's wait runs, within an allowance of 1,200 s. An
+    # update that is not suspended takes a second or two here. On a host that
+    # carried other work two cases took more than 5 s, so the limit that
+    # tells the two apart is 30 s.
+    await asyncio.wait_for(services.update_background(directory, manager, "update", update_id=identity), 30)
     result = read_receipt(directory)
     assert result["update"]["status"] == "rolled-back" and result["build_id"] == old["build_id"]
     assert manager.starts == [service.implementation.identity, old["build_id"]]

@@ -882,6 +882,44 @@ now. No SDK method decides a durable decision: a host's trusted
 adapter decides one with the human's authenticated event. See
 [durable decisions](/api/rpc#durable-decisions).
 
+The presentation is a mapping in the request's shape, or the generated
+`DecisionPresentationRequest`:
+
+```python
+import time
+
+from meerkat.generated.types import DecisionPresentationRequest, WireCanonicalPart
+
+# ... show the person the whole text of rendering["rendering"] ...
+shown_at_ms = int(time.time() * 1000)  # once the post has succeeded
+
+await client.present_decision(
+    decision_id,
+    DecisionPresentationRequest(
+        audience={"kind": "approver", "approver_id": "team:owners"},
+        subject_digest=rendering["subject_digest"],
+        max_part_bytes=rendering.get("max_part_bytes"),
+        parts_shown=[
+            WireCanonicalPart(
+                index=part["index"],
+                count=part["count"],
+                part_digest=part["part_digest"],
+            )
+            for part in rendering["parts"]
+        ],
+        channel_ref="chat:owners",
+        message_ref="message-1",
+        at_ms=shown_at_ms,
+    ),
+)
+```
+
+The typed value's parts are `WireCanonicalPart` values and its `link` is a
+`WirePresentationLink`; its `audience` is a mapping in both forms. A mapping
+is sent as it is. The typed value is sent as the same request, with `link`
+and `max_part_bytes` left out when they are `None`. The client checks
+neither form: the server answers for both.
+
 ## Mob profile and events surfaces
 
 ### Multi-host operator surface

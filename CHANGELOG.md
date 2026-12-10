@@ -61,6 +61,17 @@ them.
   distinct-ID terminal history and verify rejection of malformed stored
   rotation receipts.
 
+- Python SDK: `MeerkatClient.present_decision` takes the generated
+  `DecisionPresentationRequest` of `meerkat.generated.types` beside the
+  mapping it took before, as the TypeScript client's `presentDecision`
+  already takes the generated type. The typed value is sent as the same
+  request a mapping sends, its `WireCanonicalPart` parts and its
+  `WirePresentationLink` as objects, with `link` and `max_part_bytes` left
+  out when they are `None`. Before this a typed value raised `TypeError`
+  when the request was encoded, because the client put the value itself
+  into the request. A mapping is sent as it is, as before. The client
+  checks neither form: the server answers for both.
+
 - RPC and Mob recovery controls verify that invalid host-constructed
   finite-routing state is refused and valid recovery remains accepted.
 

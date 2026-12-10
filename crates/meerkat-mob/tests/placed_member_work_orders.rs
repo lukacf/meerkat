@@ -42,8 +42,8 @@ use meerkat_mob::runtime::bridge_protocol::{
 use serde_json::{Value, json};
 use support::{
     FIXTURE_BRIDGE_TIMEOUT, HostFixtureOptions, MemberOperatorRequesterResidency,
-    REAL_COMMS_TEST_LOCK, create_controlling_mob_with_builder, member_identity_of,
-    placed_spawn_spec, raw_bind_host_command, raw_host_status_command,
+    REAL_COMMS_TEST_LOCK, create_controlling_mob_with_builder, descriptor_to_bind_request,
+    member_identity_of, placed_spawn_spec, raw_bind_host_command, raw_host_status_command,
     raw_member_operator_command_at, sample_materialize_payload, sample_portable_member_spec,
     spawn_host_daemon_fixture, spawn_peer_comms_endpoint, spawn_scripted_host_peer,
     spawn_scripted_member_turn_responder, wait_until,
@@ -2003,4 +2003,184 @@ async fn a_revival_the_host_refuses_breaks_that_member_alone() {
         .expect("the host's other member serves a turn");
 
     fixture.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// The member host's declaration as a contract the controlling host holds it to
+// ---------------------------------------------------------------------------
+
+/// The reason the controlling host records for a status answer that breaks
+/// the host's capability contract.
+const CAPABILITY_CONTRACT_VIOLATION: &str = "host_capability_contract_violation";
+
+/// What the controlling host shows for its one member host: the recorded
+/// member work orders declaration and the reason of its last observation.
+fn host_shown(controlling: &support::ControllingMob) -> (Option<bool>, Option<String>) {
+    let mut hosts = controlling.handle.hosts().expect("the hosts list").hosts;
+    assert_eq!(hosts.len(), 1, "one member host is bound");
+    let host = hosts.remove(0);
+    (
+        host.capabilities
+            .map(|capabilities| capabilities.member_work_orders),
+        host.freshness_reason,
+    )
+}
+
+/// A profile declared for work order tools is placed only on a member host
+/// that declared member work orders. On a host that declared nothing the
+/// spawn is refused with the host named and nothing is sent to it. Once the
+/// host declares and is bound again, the same spawn commits.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_declared_profile_is_not_placed_on_a_host_that_declared_nothing() {
+    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
+    let label = "orders-silent-host";
+    let controlling =
+        create_controlling_mob_with_builder(label, configured(host_workgraph(), Declared::Both))
+            .await;
+    let scripted = spawn_scripted_host_peer(&format!("{label}-host")).await;
+    let report = controlling.bind_scripted(&scripted).await;
+    assert_eq!(
+        host_shown(&controlling).0,
+        Some(false),
+        "a host that declared nothing is recorded so"
+    );
+    let member =
+        Arc::new(spawn_peer_comms_endpoint(&format!("{label}-member-{PLACED}"), true, None).await);
+    scripted.script_member_identity(PLACED, member_identity_of(&member));
+
+    let refused = controlling
+        .spawn_placed(PROFILE, PLACED, &report.host_id)
+        .await
+        .err();
+    assert!(
+        matches!(
+            &refused,
+            Some(meerkat_mob::MobError::MemberWorkOrdersNotDeclared { host_id })
+                if host_id == &report.host_id
+        ),
+        "the refusal names the host that declared nothing: {refused:?}"
+    );
+    assert_eq!(
+        scripted.materialize_count(),
+        0,
+        "nothing is sent to a host that did not declare"
+    );
+
+    scripted.declare_member_work_orders();
+    controlling.bind_scripted(&scripted).await;
+    assert_eq!(
+        host_shown(&controlling).0,
+        Some(true),
+        "a bind of the bound host takes its declaration anew"
+    );
+    let placed = controlling
+        .spawn_placed(PROFILE, PLACED, &report.host_id)
+        .await
+        .err();
+    assert!(
+        placed.is_none(),
+        "the placed spawn commits once the host declared: {placed:?}"
+    );
+    assert_eq!(scripted.materialize_count(), 1);
+
+    scripted.shutdown();
+}
+
+/// A member host stops declaring member work orders while a member admitted
+/// under the declaration is placed on it. The controlling host keeps the
+/// recorded declaration, records each status answer without it as the host's
+/// failure, and runs on: the placed member is still answered as itself and
+/// can be retired. With the member retired, the next status answer is taken
+/// with what the host declares now.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_that_stops_declaring_fails_its_status_checks_until_the_member_is_retired() {
+    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
+    let orders = orders("orders-withdrawn", Declared::Both).await;
+    assert_eq!(
+        host_shown(&orders.controlling).0,
+        Some(true),
+        "the bound host's declaration is recorded"
+    );
+
+    orders.scripted.withdraw_member_work_orders();
+    wait_until(
+        "a status answer without the declaration to be the host's failure",
+        || async {
+            host_shown(&orders.controlling).1.as_deref() == Some(CAPABILITY_CONTRACT_VIOLATION)
+        },
+    )
+    .await;
+    assert_eq!(
+        host_shown(&orders.controlling).0,
+        Some(true),
+        "the recorded declaration stays while the member is placed there"
+    );
+
+    // The mob runs on: the placed member is still answered as itself.
+    let pending_answer = answer(
+        "the member's pending orders while its host fails the check",
+        &orders.ask("req-pending-withdrawn", pending()).await,
+    );
+    assert!(listed(&pending_answer).is_empty(), "{pending_answer}");
+
+    // The member can be retired.
+    let responder = spawn_scripted_member_turn_responder(Arc::clone(&orders.member));
+    let retired = orders
+        .controlling
+        .handle
+        .retire(meerkat_mob::AgentIdentity::from(PLACED))
+        .await
+        .err();
+    responder.shutdown_and_join().await;
+    assert!(
+        retired.is_none(),
+        "the member is retired while its host fails the check: {retired:?}"
+    );
+
+    wait_until(
+        "the next status answer to be taken with what the host declares now",
+        || async { host_shown(&orders.controlling).0 == Some(false) },
+    )
+    .await;
+
+    orders.scripted.shutdown();
+}
+
+/// The requirement survives a restart of the controlling host: the committed
+/// carrier's recovery restores that the member was admitted with member work
+/// orders, so a bind of its host without the declaration is refused after
+/// the restart as before it, and the recorded declaration stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restarted_controlling_host_still_holds_the_member_host_to_its_declaration() {
+    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
+    let orders = orders("orders-held-after-restart", Declared::Both).await;
+    let orders = orders.restart_controlling_host(Declared::Both).await;
+    assert_eq!(
+        host_shown(&orders.controlling).0,
+        Some(true),
+        "the recovered host record keeps the declaration"
+    );
+
+    orders.scripted.withdraw_member_work_orders();
+    let refused = orders
+        .controlling
+        .handle
+        .bind_host(descriptor_to_bind_request(&orders.scripted.descriptor))
+        .await
+        .err();
+    assert!(
+        matches!(
+            &refused,
+            Some(meerkat_mob::MobError::HostCapabilityContractViolation { missing, .. })
+                if missing.iter().map(String::as_str).eq(["member_work_orders"])
+        ),
+        "a bind of the host without the declaration is refused after the restart: {refused:?}"
+    );
+    assert_eq!(
+        host_shown(&orders.controlling).0,
+        Some(true),
+        "the refused bind leaves the recorded declaration"
+    );
+
+    orders.scripted.shutdown();
 }

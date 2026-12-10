@@ -407,6 +407,12 @@ them.
   the load judges as before. The stock MCP adapter changes its tool list only
   at a boundary, so MCP tools did not meet this.
 
+- The public `meerkat-machine-kernels` `test-oracle` feature now evaluates
+  `MobMachine::RevokeHost` instead of reporting an unknown helper, as it did
+  in 0.9.22. The oracle follows the existing production guard: pending or
+  resolved kickoff custody for the host blocks revocation, regardless of
+  binding generation.
+
 - WorkGraph waits: at a wait's deadline, a holder that its claim names by
   the session owner key of a mob member's session is woken as that member,
   by the rule a holder named by a member owner key

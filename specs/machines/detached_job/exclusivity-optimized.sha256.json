@@ -1,0 +1,56 @@
+{
+  "version": 1,
+  "schema": "DetachedJobMachine",
+  "ci": {
+    "requested_profile": "ci",
+    "admission_profile": "ci",
+    "disposition": "optimized",
+    "model_sha256": "2553a432012c2271339e7cbe566d83186b59751a3b0e682619408cabf86eb066",
+    "config_sha256": "a855f80c8167c942916e88f446e8bcf4d6e174dfb561fed61b34f95b4db464d4",
+    "incoming_companion_sha256": "06c60320496a90380bb7356fc519f5a08644daaca84b4bb9601ea5d0decd5f8b",
+    "output_companion_sha256": "7f99a198bb48f4786b1c16f20364d52626d19cf8d404c6edfa7e92e0315be09e",
+    "admitted_transitions": {
+      "SubmitQueued": [
+        "StringValues",
+        "DetachedJobRestartClassValues"
+      ]
+    },
+    "domain_recipes": {
+      "cfg:DetachedJobCapacityWaitValues": "{\"NotWaiting\", \"Session\", \"Mob\", \"Realm\"}",
+      "cfg:DetachedJobRestartClassValues": "{\"Adoptable\", \"CheckpointResumable\", \"Replayable\", \"NonResumable\"}",
+      "cfg:StringValues": "{\"alpha\"}"
+    },
+    "binding_orders": {
+      "SubmitQueued": [
+        "job_id",
+        "restart_class"
+      ]
+    }
+  },
+  "deep": {
+    "requested_profile": "deep",
+    "admission_profile": "deep",
+    "disposition": "optimized",
+    "model_sha256": "2553a432012c2271339e7cbe566d83186b59751a3b0e682619408cabf86eb066",
+    "config_sha256": "8cfa1592cba86d427915b09c24a885c93f2ef717551485bec8fcabc017dd2d5c",
+    "incoming_companion_sha256": "06c60320496a90380bb7356fc519f5a08644daaca84b4bb9601ea5d0decd5f8b",
+    "output_companion_sha256": "7f99a198bb48f4786b1c16f20364d52626d19cf8d404c6edfa7e92e0315be09e",
+    "admitted_transitions": {
+      "SubmitQueued": [
+        "StringValues",
+        "DetachedJobRestartClassValues"
+      ]
+    },
+    "domain_recipes": {
+      "cfg:DetachedJobCapacityWaitValues": "{\"NotWaiting\", \"Session\", \"Mob\", \"Realm\"}",
+      "cfg:DetachedJobRestartClassValues": "{\"Adoptable\", \"CheckpointResumable\", \"Replayable\", \"NonResumable\"}",
+      "cfg:StringValues": "{\"alpha\", \"terminal\"}"
+    },
+    "binding_orders": {
+      "SubmitQueued": [
+        "job_id",
+        "restart_class"
+      ]
+    }
+  }
+}

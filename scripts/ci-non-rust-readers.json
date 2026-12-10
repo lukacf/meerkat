@@ -1284,6 +1284,32 @@
         ]
       }
     ],
+    "crates/meerkat-machine-codegen/src/artifacts.rs": [
+      {
+        "package": "xtask",
+        "target": "lib",
+        "scope": "package",
+        "features": [
+          "machine-authority"
+        ],
+        "sources": [
+          "crates/xtask/src/private_machine_codegen.rs"
+        ]
+      }
+    ],
+    "crates/meerkat-machine-codegen/src/render.rs": [
+      {
+        "package": "xtask",
+        "target": "lib",
+        "scope": "target",
+        "features": [
+          "machine-authority"
+        ],
+        "sources": [
+          "crates/xtask/src/private_machine_render_tests.rs"
+        ]
+      }
+    ],
     "crates/meerkat-machine-kernels/src/generated/meerkat.rs": [
       {
         "package": "meerkat-machine-codegen",
@@ -3563,6 +3589,21 @@
       "source": "crates/xtask/tests/ci_gate_requires_rmat.rs",
       "literal": "scripts/core-workspace-args.mjs",
       "why": "Writes a fake argument helper inside the temporary Make fixture; the repository helper is not read or invoked."
+    },
+    {
+      "source": "crates/xtask/tests/ci_gate_requires_rmat.rs",
+      "literal": "scripts/tests",
+      "why": "Creates a scripts/tests directory only inside the temporary Make fixture; no directory in the checkout is read."
+    },
+    {
+      "source": "crates/xtask/tests/ci_gate_requires_rmat.rs",
+      "literal": "scripts/verify-exclusivity-guard-prefix.py",
+      "why": "Writes and invokes a fake Python driver inside the temporary Make fixture; the repository driver is not read or invoked."
+    },
+    {
+      "source": "crates/xtask/tests/ci_gate_requires_rmat.rs",
+      "literal": "scripts/tests/test_exclusivity_guard_prefix.py",
+      "why": "Writes and invokes a fake Python parser test inside the temporary Make fixture; the repository test script is not read or invoked."
     }
   ]
 }

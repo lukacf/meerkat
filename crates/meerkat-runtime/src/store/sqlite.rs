@@ -5679,6 +5679,25 @@ CREATE TABLE runtime_tool_grant_audit (
             .map_err(|error| map_runtime_connection_error(&path, "BEGIN IMMEDIATE", caller, error))
     }
 
+    /// The typed fact for a write whose transaction could not begin because
+    /// the database stayed busy for the whole busy wait: nothing of the
+    /// batch was written. Every other failure to begin passes as it is.
+    fn write_not_begun_where_busy(error: RuntimeStoreError) -> RuntimeStoreError {
+        let busy = matches!(
+            &error,
+            RuntimeStoreError::SqliteOperationFailed { primary_code, .. }
+                if *primary_code == rusqlite::ffi::SQLITE_BUSY
+                    || *primary_code == rusqlite::ffi::SQLITE_LOCKED
+        );
+        if busy {
+            RuntimeStoreError::WriteNotBegun {
+                refusal: Box::new(error),
+            }
+        } else {
+            error
+        }
+    }
+
     /// Commits `tx` under `write_fence`'s bounded-wait entry: every caller
     /// runs inside a blocking task.
     fn commit_runtime_transaction(
@@ -18643,7 +18662,11 @@ ORDER BY runtime_id";
             let ack_loss = self.input_persist_ack_loss.clone();
             spawn_blocking_holding_claim(move || {
                 let mut conn = open_runtime_connection(&path)?;
-                let tx = begin_runtime_transaction(&mut conn)?;
+                // Nothing of the batch is written before the transaction
+                // begins, so a busy answer here is the one failure of this
+                // write that is known to have written nothing.
+                let tx =
+                    begin_runtime_transaction(&mut conn).map_err(write_not_begun_where_busy)?;
                 upsert_input_states(&tx, &runtime_id, &states)?;
                 tx.commit()
                     .map_err(|err| RuntimeStoreError::WriteFailed(err.to_string()))?;
@@ -21316,6 +21339,59 @@ ORDER BY runtime_id";
                     .is_some(),
                 "real store work succeeds after actual release"
             );
+        }
+
+        /// A write transaction that cannot begin because another connection
+        /// holds the writer for the whole busy wait is answered as the typed
+        /// fact, with the backend's answer inside. No other failure is.
+        #[test]
+        fn only_a_busy_begin_is_a_write_that_did_not_begin() {
+            let (_dir, store) = temp_store();
+            let mut writer = open_runtime_connection(store.path()).unwrap();
+            let held = begin_runtime_transaction(&mut writer).unwrap();
+            let mut contender = open_runtime_connection(store.path()).unwrap();
+            contender.busy_timeout(Duration::ZERO).unwrap();
+            let refused = begin_runtime_transaction(&mut contender)
+                .map(drop)
+                .map_err(write_not_begun_where_busy)
+                .unwrap_err();
+            assert!(
+                matches!(
+                    &refused,
+                    RuntimeStoreError::WriteNotBegun { refusal }
+                        if matches!(
+                            **refusal,
+                            RuntimeStoreError::SqliteOperationFailed {
+                                primary_code: rusqlite::ffi::SQLITE_BUSY,
+                                operation: "BEGIN IMMEDIATE",
+                                ..
+                            }
+                        )
+                ),
+                "a busy begin is the typed fact around the backend's answer: {refused}"
+            );
+            drop(held);
+
+            let io_error = RuntimeStoreError::SqliteOperationFailed {
+                primary_code: rusqlite::ffi::SQLITE_IOERR,
+                extended_code: rusqlite::ffi::SQLITE_IOERR,
+                path: store.path().display().to_string(),
+                operation: "BEGIN IMMEDIATE",
+                caller: std::panic::Location::caller(),
+                message: "disk I/O error".to_string(),
+            };
+            for other in [
+                io_error,
+                RuntimeStoreError::WriteFailed("the commit failed".to_string()),
+                RuntimeStoreError::Internal("the write task ended".to_string()),
+            ] {
+                let passed = write_not_begun_where_busy(other.clone());
+                assert_eq!(
+                    passed.to_string(),
+                    other.to_string(),
+                    "a failure that is not a busy begin passes as it is"
+                );
+            }
         }
 
         #[test]

@@ -2809,11 +2809,43 @@ impl PersistentRuntimeDriver {
             let _ = reached.send(());
             let _ = release.await;
         }
-        if let Err(error) = self
+        // How many more times an admission's rows are written when the
+        // store answers that their write did not begin.
+        const ADMISSION_WRITE_FURTHER_ATTEMPTS: usize = 2;
+        let mut written = self
             .store
             .persist_input_states_atomically(&self.runtime_id, &records)
-            .await
+            .await;
+        // A write the store refused before it began wrote nothing, and
+        // `records` is still the exact delta of this admission, so it is
+        // written again in place: no rollback and no second authentication.
+        // Each attempt is bounded by the store's own busy wait. Any other
+        // failure may have reached the store and is never written again.
+        let mut further_attempts = 0;
+        while further_attempts < ADMISSION_WRITE_FURTHER_ATTEMPTS
+            && matches!(
+                written,
+                Err(crate::store::RuntimeStoreError::WriteNotBegun { .. })
+            )
         {
+            further_attempts += 1;
+            tracing::warn!(
+                runtime_id = %self.runtime_id,
+                further_attempt = further_attempts,
+                "the store did not begin an admission's write; writing the same rows again"
+            );
+            written = self
+                .store
+                .persist_input_states_atomically(&self.runtime_id, &records)
+                .await;
+        }
+        if let Err(error) = written {
+            // A write that still did not begin is a failed write, and is
+            // said with the backend's own answer as a failed write is.
+            let error = match error {
+                crate::store::RuntimeStoreError::WriteNotBegun { refusal } => *refusal,
+                other => other,
+            };
             // #1813 (ADR R6): the duplicate check above found no durable
             // holder of this key, and this driver admits serially, so a
             // conflict on the idempotency index after the transition is

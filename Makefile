@@ -741,7 +741,7 @@ machine-verify: xtask-build
 	./crates/xtask/tests/machine_verify_all_tlc_test.sh $(XTASK_BIN) $(if $(MACHINE_VERIFY_PART),--part $(MACHINE_VERIFY_PART))
 
 # Every group validates the whole nightly partition before its model sweep.
-# Generic semantic/enum/OOM controls run once in session_document. Generic
+# Generic semantic/enum/record-shape/OOM controls run once in session_document. Generic
 # guard-prefix and permutation controls run once in workgraph for scheduling;
 # they are generic controls. With no group, every companion and control runs once.
 machine-verify-exclusivity: xtask-build
@@ -760,6 +760,9 @@ machine-verify-exclusivity: xtask-build
 		MEERKAT_EXCLUSIVITY_TLC=1 ./scripts/repo-cargo nextest run --no-tests=fail --test-threads=1 \
 			$$(node scripts/core-workspace-args.mjs --tests -p meerkat-machine-codegen) \
 			--test operation_source_domains operation_source_domains_validate_complete_records_and_reject_field_erasure && \
+		MEERKAT_EXCLUSIVITY_TLC=1 ./scripts/repo-cargo nextest run --no-tests=fail --test-threads=1 \
+			$$(node scripts/core-workspace-args.mjs --tests -p meerkat-machine-codegen) \
+			--test operation_source_domains session_llm_generated_helpers_and_malformed_shape_controls && \
 		MEERKAT_EXCLUSIVITY_TLC=1 ./scripts/repo-cargo nextest run --no-tests=fail --test-threads=1 \
 			$$(node scripts/core-workspace-args.mjs --tests -p xtask) --features machine-authority \
 			--lib exclusivity_tlc_oom_is_a_visible_failure; \
@@ -858,6 +861,24 @@ machine-verify-exclusivity: xtask-build
 		MEERKAT_EXCLUSIVITY_TLC=1 ./scripts/repo-cargo nextest run --no-tests=fail --test-threads=1 \
 			$$(node scripts/core-workspace-args.mjs --tests -p xtask) --features machine-authority \
 			--lib routing_handoff_tlc_controls; \
+	fi
+
+	@if [ -z "$(MACHINE_EXCLUSIVITY_GROUP)" ] || [ "$(MACHINE_EXCLUSIVITY_GROUP)" = meerkat ]; then \
+		MEERKAT_EXCLUSIVITY_TLC=1 ./scripts/repo-cargo nextest run --no-tests=fail --test-threads=1 \
+			$$(node scripts/core-workspace-args.mjs --tests -p xtask) --features machine-authority \
+			--lib deep_handoff_domain_tlc_controls; \
+	fi
+
+	@if [ -z "$(MACHINE_EXCLUSIVITY_GROUP)" ] || [ "$(MACHINE_EXCLUSIVITY_GROUP)" = meerkat ]; then \
+		MEERKAT_EXCLUSIVITY_TLC=1 ./scripts/repo-cargo nextest run --no-tests=fail --test-threads=1 \
+			$$(node scripts/core-workspace-args.mjs --tests -p xtask) --features machine-authority \
+			--lib deep_operation_source_tlc_controls; \
+	fi
+
+	@if [ -z "$(MACHINE_EXCLUSIVITY_GROUP)" ] || [ "$(MACHINE_EXCLUSIVITY_GROUP)" = meerkat ]; then \
+		MEERKAT_EXCLUSIVITY_TLC=1 ./scripts/repo-cargo nextest run --no-tests=fail --test-threads=1 \
+			$$(node scripts/core-workspace-args.mjs --tests -p xtask) --features machine-authority \
+			--lib deep_peer_overlay_tlc_controls; \
 	fi
 
 	@if [ -z "$(MACHINE_EXCLUSIVITY_GROUP)" ] || [ "$(MACHINE_EXCLUSIVITY_GROUP)" = mob ]; then \

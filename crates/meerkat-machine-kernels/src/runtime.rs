@@ -1198,6 +1198,26 @@ impl GeneratedMachineKernel {
         Ok(())
     }
 
+    // ToolName implements symmetric PartialEq with str/String in meerkat-core.
+    // Model that expression operation without erasing nominal collection keys
+    // or extending the comparison to other named types or malformed payloads.
+    fn expression_values_equal(&self, left: &KernelValue, right: &KernelValue) -> bool {
+        match (left, right) {
+            (KernelValue::Named { type_name, value }, KernelValue::String(text))
+            | (KernelValue::String(text), KernelValue::Named { type_name, value })
+                if type_name.as_str() == "ToolName"
+                    && matches!(
+                        named_type_atom(&self.schema, type_name),
+                        Some(meerkat_machine_schema::RustTypeAtom::TypePath(path))
+                            if path == "meerkat_core::types::ToolName"
+                    ) =>
+            {
+                matches!(value.as_ref(), KernelValue::String(name) if name == text)
+            }
+            _ => left == right,
+        }
+    }
+
     fn eval_expr(
         &self,
         state: &KernelState,
@@ -1317,14 +1337,20 @@ impl GeneratedMachineKernel {
                 }
                 Ok(KernelValue::Bool(false))
             }
-            Expr::Eq(left, right) => Ok(KernelValue::Bool(
-                self.eval_expr(state, bindings, left, transition_name)?
-                    == self.eval_expr(state, bindings, right, transition_name)?,
-            )),
-            Expr::Neq(left, right) => Ok(KernelValue::Bool(
-                self.eval_expr(state, bindings, left, transition_name)?
-                    != self.eval_expr(state, bindings, right, transition_name)?,
-            )),
+            Expr::Eq(left, right) => {
+                let left = self.eval_expr(state, bindings, left, transition_name)?;
+                let right = self.eval_expr(state, bindings, right, transition_name)?;
+                Ok(KernelValue::Bool(
+                    self.expression_values_equal(&left, &right),
+                ))
+            }
+            Expr::Neq(left, right) => {
+                let left = self.eval_expr(state, bindings, left, transition_name)?;
+                let right = self.eval_expr(state, bindings, right, transition_name)?;
+                Ok(KernelValue::Bool(
+                    !self.expression_values_equal(&left, &right),
+                ))
+            }
             Expr::Add(left, right) => Ok(KernelValue::U64(
                 self.eval_expr(state, bindings, left, transition_name)?
                     .as_u64()
@@ -3217,6 +3243,9 @@ fn named_type_has_resolved_named_bindings(
     let resolved = match named_type_atom(schema, name) {
         Some(meerkat_machine_schema::RustTypeAtom::TypePathStruct { fields, .. }) => {
             fields.iter().all(|field| match &field.atom {
+                TypePathStructFieldAtom::Typed(ty) => {
+                    type_has_resolved_named_bindings_inner(schema, ty, visiting)
+                }
                 TypePathStructFieldAtom::String => true,
                 TypePathStructFieldAtom::Named(name)
                 | TypePathStructFieldAtom::OptionalNamed(name) => {
@@ -3279,6 +3308,7 @@ fn default_value_for_type_path_struct_field(
     field: &TypePathStructField,
 ) -> KernelValue {
     match &field.atom {
+        TypePathStructFieldAtom::Typed(ty) => default_value_for_type(schema, ty),
         TypePathStructFieldAtom::String => KernelValue::String(String::new()),
         TypePathStructFieldAtom::OptionalNamed(_) => KernelValue::None,
         TypePathStructFieldAtom::Named(name) => KernelValue::Named {
@@ -3369,6 +3399,7 @@ fn type_path_struct_matches(
             return false;
         };
         match &field.atom {
+            TypePathStructFieldAtom::Typed(ty) => value_matches_type(schema, value, ty),
             TypePathStructFieldAtom::String => matches!(value, KernelValue::String(_)),
             TypePathStructFieldAtom::Named(name) => {
                 value_matches_type(schema, value, &TypeRef::Named(name.clone()))
@@ -3506,7 +3537,6 @@ fn enum_variant_matches(
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
-    use meerkat_machine_schema::canonical_machine_schemas;
     use meerkat_machine_schema::catalog::dsl::{
         dsl_meerkat_machine as meerkat_machine, dsl_mob_machine as mob_machine,
     };
@@ -3514,11 +3544,12 @@ mod tests {
         EffectVariantId, EnumTypeId, EnumVariantId, FieldId, InputVariantId, NamedTypeId, PhaseId,
         SignalVariantId, TransitionId,
     };
+    use meerkat_machine_schema::{TypeRef, canonical_machine_schemas};
 
     use super::{
         GeneratedMachineKernel, KERNEL_NATIVE_HELPERS, KERNEL_UNIMPLEMENTED_NATIVE_HELPERS,
         KernelInput, KernelSignal, KernelValue, TransitionRefusal, default_value_for_type,
-        option_some, value_matches_type,
+        option_some, string_key, value_matches_type,
     };
 
     fn input_id(slug: &str) -> InputVariantId {
@@ -3630,12 +3661,107 @@ mod tests {
     }
 
     fn capability_surface(image_tool_results: bool) -> KernelValue {
+        let mut fields: BTreeMap<_, _> = [
+            "supports_temperature",
+            "supports_thinking",
+            "supports_reasoning",
+            "inline_video",
+            "vision",
+            "image_input",
+            "image_tool_results",
+            "supports_web_search",
+            "image_generation",
+            "realtime",
+        ]
+        .into_iter()
+        .map(|name| (string_key(name), KernelValue::Bool(false)))
+        .collect();
+        fields.insert(
+            string_key("image_tool_results"),
+            KernelValue::Bool(image_tool_results),
+        );
+        fields.insert(string_key("call_timeout_secs"), KernelValue::None);
         KernelValue::Named {
             type_name: named_type_id("SessionLlmCapabilitySurface"),
+            value: Box::new(KernelValue::Map(fields)),
+        }
+    }
+
+    fn llm_identity() -> KernelValue {
+        KernelValue::Named {
+            type_name: named_type_id("SessionLlmIdentity"),
+            value: Box::new(KernelValue::Map(BTreeMap::from([
+                (string_key("model"), KernelValue::String("gpt-test".into())),
+                (string_key("provider"), named_string("Provider", "OpenAI")),
+                (string_key("self_hosted_server_id"), KernelValue::None),
+                (string_key("provider_params_repr"), KernelValue::None),
+                (string_key("auth_binding"), KernelValue::None),
+            ]))),
+        }
+    }
+
+    #[test]
+    fn session_llm_structural_values_reject_old_partial_shapes() {
+        let schema = meerkat_machine_schema::catalog::dsl::dsl_meerkat_machine();
+        let valid = [
+            ("SessionLlmCapabilitySurface", capability_surface(true)),
+            ("SessionLlmIdentity", llm_identity()),
+            (
+                "SessionToolVisibilityState",
+                visibility_state(tool_filter_all(), 1, 1),
+            ),
+            (
+                "SessionToolVisibilityDelta",
+                visibility_delta(tool_filter_all(), tool_filter_all(), false, false),
+            ),
+        ];
+        for (name, value) in valid {
+            assert!(
+                value_matches_type(&schema, &value, &TypeRef::Named(named_type_id(name))),
+                "{name}"
+            );
+        }
+        let partial = KernelValue::Named {
+            type_name: named_type_id("SessionLlmCapabilitySurface"),
             value: Box::new(KernelValue::Map(BTreeMap::from([(
-                KernelValue::String("image_tool_results".to_string()),
-                KernelValue::Bool(image_tool_results),
+                string_key("image_tool_results"),
+                KernelValue::Bool(true),
             )]))),
+        };
+        assert!(!value_matches_type(
+            &schema,
+            &partial,
+            &TypeRef::Named(named_type_id("SessionLlmCapabilitySurface"))
+        ));
+        assert!(!value_matches_type(
+            &schema,
+            &named_string("SessionLlmIdentity", "openai:gpt-test"),
+            &TypeRef::Named(named_type_id("SessionLlmIdentity"))
+        ));
+        for (name, mut bad, field) in [
+            (
+                "SessionLlmCapabilitySurface",
+                capability_surface(true),
+                "image_tool_results",
+            ),
+            (
+                "SessionToolVisibilityState",
+                visibility_state(tool_filter_all(), 1, 1),
+                "active_revision",
+            ),
+        ] {
+            let KernelValue::Named { value, .. } = &mut bad else {
+                panic!("named fixture");
+            };
+            let KernelValue::Map(fields) = value.as_mut() else {
+                panic!("record fixture");
+            };
+            fields.insert(string_key(field), KernelValue::String("invalid".into()));
+            assert!(!value_matches_type(
+                &schema,
+                &bad,
+                &TypeRef::Named(named_type_id(name))
+            ));
         }
     }
 
@@ -3786,6 +3912,254 @@ mod tests {
                     ]))),
                 },
             )]))),
+        }
+    }
+
+    fn assert_tool_name_expr_equality(
+        kernel: &GeneratedMachineKernel,
+        left: &KernelValue,
+        right: &KernelValue,
+        expected: bool,
+    ) {
+        use meerkat_machine_schema::Expr;
+
+        // Negative controls deliberately alter the kernel's ToolName binding.
+        // These expressions read only bindings; seed their unused state canonically.
+        let state = GeneratedMachineKernel::new(meerkat_machine())
+            .initial_state()
+            .expect("canonical initial state");
+        for (left, right) in [(left, right), (right, left)] {
+            let bindings = BTreeMap::from([
+                ("left".to_string(), left.clone()),
+                ("right".to_string(), right.clone()),
+            ]);
+            let a = Box::new(Expr::Binding("left".into()));
+            let b = Box::new(Expr::Binding("right".into()));
+            for (expr, expected) in [
+                (Expr::Eq(a.clone(), b.clone()), expected),
+                (Expr::Neq(a, b), !expected),
+            ] {
+                assert_eq!(
+                    kernel
+                        .eval_expr(&state, &bindings, &expr, &transition_id("ToolNameProbe"))
+                        .expect("comparison evaluates"),
+                    KernelValue::Bool(expected),
+                    "{expr:?}: {left:?} versus {right:?}"
+                );
+            }
+        }
+    }
+
+    fn typed_tool_name_filter(variant: &str, names: &[&str]) -> KernelValue {
+        KernelValue::Named {
+            type_name: named_type_id("ToolFilter"),
+            value: Box::new(KernelValue::Map(BTreeMap::from([
+                (string_key("tag"), KernelValue::String(variant.into())),
+                (
+                    string_key("names"),
+                    KernelValue::Set(
+                        names
+                            .iter()
+                            .map(|name| named_string("ToolName", name))
+                            .collect(),
+                    ),
+                ),
+            ]))),
+        }
+    }
+
+    #[test]
+    fn tool_name_string_expression_comparison_matches_canonical_rust_equality() {
+        let kernel = GeneratedMachineKernel::new(meerkat_machine());
+        for name in ["view_image", "other", ""] {
+            for text in ["view_image", "other", ""] {
+                let typed = meerkat_core::types::ToolName::new(name);
+                let expected = typed == text;
+                assert_eq!(expected, text == typed);
+                assert_tool_name_expr_equality(
+                    &kernel,
+                    &named_string("ToolName", name),
+                    &KernelValue::String(text.into()),
+                    expected,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn tool_name_string_expression_comparison_rejects_noncanonical_shapes_and_bindings() {
+        use meerkat_machine_schema::RustTypeAtom;
+
+        let schema = meerkat_machine();
+        let kernel = GeneratedMachineKernel::new(schema.clone());
+        let text = KernelValue::String("view_image".into());
+        for value in [
+            named_string("SessionId", "view_image"),
+            KernelValue::Named {
+                type_name: named_type_id("ToolName"),
+                value: Box::new(KernelValue::U64(1)),
+            },
+            KernelValue::Named {
+                type_name: named_type_id("ToolName"),
+                value: Box::new(named_string("SessionId", "view_image")),
+            },
+        ] {
+            assert_tool_name_expr_equality(&kernel, &value, &text, false);
+        }
+        for replacement in [
+            None,
+            Some(RustTypeAtom::TypePath("other_crate::ToolName".into())),
+            Some(RustTypeAtom::String),
+        ] {
+            let mut changed = schema.clone();
+            if let Some(atom) = replacement {
+                changed
+                    .named_types
+                    .iter_mut()
+                    .find(|binding| binding.name.as_str() == "ToolName")
+                    .expect("canonical ToolName binding")
+                    .rust = atom;
+            } else {
+                changed
+                    .named_types
+                    .retain(|binding| binding.name.as_str() != "ToolName");
+            }
+            assert_tool_name_expr_equality(
+                &GeneratedMachineKernel::new(changed),
+                &named_string("ToolName", "view_image"),
+                &text,
+                false,
+            );
+        }
+    }
+
+    #[test]
+    fn tool_name_string_expression_comparison_preserves_nominal_collection_identity() {
+        let kernel = GeneratedMachineKernel::new(meerkat_machine());
+        let named = named_string("ToolName", "view_image");
+        let text = KernelValue::String("view_image".into());
+        assert_ne!(named, text);
+        assert_ne!(named.cmp(&text), std::cmp::Ordering::Equal);
+        let set = BTreeSet::from([named.clone()]);
+        assert!(!set.contains(&text));
+        assert_eq!(BTreeSet::from([named.clone(), text.clone()]).len(), 2);
+        let map = BTreeMap::from([(named.clone(), KernelValue::Bool(true))]);
+        assert_eq!(map.get(&named), Some(&KernelValue::Bool(true)));
+        assert_eq!(map.get(&text), None);
+        assert_tool_name_expr_equality(
+            &kernel,
+            &KernelValue::Set(set),
+            &KernelValue::Set(BTreeSet::from([text.clone()])),
+            false,
+        );
+        assert_tool_name_expr_equality(
+            &kernel,
+            &KernelValue::Map(map),
+            &KernelValue::Map(BTreeMap::from([(text, KernelValue::Bool(true))])),
+            false,
+        );
+        assert_tool_name_expr_equality(&kernel, &named, &named, true);
+    }
+
+    #[test]
+    fn tool_name_string_expression_comparison_drives_capability_and_visibility_helpers() {
+        let kernel = GeneratedMachineKernel::new(meerkat_machine());
+        for (filter, permits_image, is_image_only_deny) in [
+            (tool_filter_all(), true, false),
+            (
+                typed_tool_name_filter("Allow", &["view_image"]),
+                true,
+                false,
+            ),
+            (typed_tool_name_filter("Allow", &["other"]), false, false),
+            (typed_tool_name_filter("Deny", &["view_image"]), false, true),
+            (typed_tool_name_filter("Deny", &["other"]), true, false),
+            (
+                typed_tool_name_filter("Deny", &["view_image", "other"]),
+                false,
+                false,
+            ),
+        ] {
+            assert!(value_matches_type(
+                &kernel.schema,
+                &filter,
+                &TypeRef::Named(named_type_id("ToolFilter")),
+            ));
+            assert_eq!(
+                schema_helper_bool(
+                    &kernel,
+                    "meerkat_session_llm_capability_base_filter_matches",
+                    vec![capability_surface(false), filter.clone()],
+                ),
+                is_image_only_deny,
+            );
+            assert_eq!(
+                schema_helper_bool(
+                    &kernel,
+                    "meerkat_session_llm_filter_allows_view_image",
+                    vec![filter.clone()],
+                ),
+                permits_image,
+            );
+            for available in [false, true] {
+                assert_eq!(
+                    schema_helper_bool(
+                        &kernel,
+                        "meerkat_session_llm_visibility_state_allows_view_image",
+                        vec![
+                            KernelValue::Bool(available),
+                            visibility_state(filter.clone(), 1, 2)
+                        ],
+                    ),
+                    available && permits_image,
+                );
+            }
+        }
+        assert!(schema_helper_bool(
+            &kernel,
+            "meerkat_session_llm_capability_base_filter_matches",
+            vec![capability_surface(true), tool_filter_all()],
+        ));
+        assert!(!schema_helper_bool(
+            &kernel,
+            "meerkat_session_llm_capability_base_filter_matches",
+            vec![
+                capability_surface(true),
+                typed_tool_name_filter("Deny", &["view_image"])
+            ],
+        ));
+    }
+
+    #[test]
+    fn tool_name_string_expression_comparison_preserves_typed_catalog_witness_joins() {
+        let kernel = GeneratedMachineKernel::new(meerkat_machine());
+        let name = named_string("ToolName", "view_image");
+        let witness = visibility_witness("owner-a");
+        let witnesses = KernelValue::Map(BTreeMap::from([(name.clone(), witness.clone())]));
+        let filter = typed_tool_name_filter("Deny", &["view_image"]);
+        assert!(value_matches_type(
+            &kernel.schema,
+            &witnesses,
+            &TypeRef::Map(
+                Box::new(TypeRef::Named(named_type_id("ToolName"))),
+                Box::new(TypeRef::Named(named_type_id("ToolVisibilityWitness"))),
+            ),
+        ));
+        assert!(schema_helper_bool(
+            &kernel,
+            "meerkat_tool_visibility_filter_has_catalog_witnesses",
+            vec![filter.clone(), witnesses.clone(), witnesses.clone()],
+        ));
+        for bad_catalog in [
+            KernelValue::Map(BTreeMap::new()),
+            KernelValue::Map(BTreeMap::from([(string_key("view_image"), witness)])),
+            KernelValue::Map(BTreeMap::from([(name, visibility_witness("owner-b"))])),
+        ] {
+            assert!(!schema_helper_bool(
+                &kernel,
+                "meerkat_tool_visibility_filter_has_catalog_witnesses",
+                vec![filter.clone(), witnesses.clone(), bad_catalog],
+            ));
         }
     }
 
@@ -5359,10 +5733,7 @@ mod tests {
                     field_id("channel_id"),
                     KernelValue::String(channel_id.to_string()),
                 ),
-                (
-                    field_id("llm_identity"),
-                    named_string("SessionLlmIdentity", "openai:gpt-test"),
-                ),
+                (field_id("llm_identity"), llm_identity()),
                 (field_id("member_turn_reasoning"), KernelValue::None),
             ]),
         };

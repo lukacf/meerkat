@@ -218,6 +218,13 @@ define_identity!(
     /// Named type alias declared in the DSL.
     NamedTypeId
 );
+
+impl NamedTypeId {
+    /// Construct from a crate-owned catalog literal.
+    pub(crate) fn from_trusted_catalog_literal(value: &'static str) -> Self {
+        Self(value.to_owned())
+    }
+}
 define_identity!(
     /// Enum type declared in the DSL.
     EnumTypeId
@@ -430,6 +437,9 @@ pub enum TypePathStructFieldAtom {
     String,
     Named(NamedTypeId),
     OptionalNamed(NamedTypeId),
+    /// A field with an existing schema type, including containers. Legacy
+    /// field variants retain their representation and sampling contract.
+    Typed(crate::TypeRef),
 }
 
 /// One field in a structural record carried by the typed owner.
@@ -440,6 +450,15 @@ pub struct TypePathStructField {
 }
 
 impl TypePathStructField {
+    /// Construct a structural field with a complete schema type.
+    pub fn typed(name: &str, ty: crate::TypeRef) -> Self {
+        Self {
+            #[allow(clippy::expect_used)]
+            name: FieldId::parse(name).expect("valid structural record field slug"),
+            atom: TypePathStructFieldAtom::Typed(ty),
+        }
+    }
+
     /// Construct a structural field whose value is a string.
     pub fn string(name: &str) -> Self {
         Self {

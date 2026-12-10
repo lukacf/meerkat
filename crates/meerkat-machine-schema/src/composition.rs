@@ -3692,6 +3692,9 @@ fn record_literal_matches_named_type(
                 return false;
             };
             match (&field.atom, value) {
+                (crate::identity::TypePathStructFieldAtom::Typed(ty), value) => {
+                    literal_matches_type(schema, value, ty)
+                }
                 (crate::identity::TypePathStructFieldAtom::String, Expr::String(_)) => true,
                 (crate::identity::TypePathStructFieldAtom::Named(inner), value) => {
                     literal_matches_type(schema, value, &TypeRef::Named(inner.clone()))

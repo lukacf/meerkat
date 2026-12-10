@@ -165,6 +165,10 @@ fn peer_endpoint_structural_fields(
                     TypePathStructFieldAtom::Named(name) => {
                         Ok((field.name.as_str().to_owned(), name.as_str().to_owned()))
                     }
+                    TypePathStructFieldAtom::Typed(ty) => Err(format!(
+                        "PeerEndpoint.{} must be a typed named field, got {ty:?}",
+                        field.name
+                    )),
                     TypePathStructFieldAtom::String => Err(format!(
                         "PeerEndpoint.{} must be a typed named field, got String",
                         field.name

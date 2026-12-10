@@ -1451,7 +1451,7 @@ fn render_machine_cfg_with_domain_samples(
             ) {
                 continue;
             }
-            if machine_explicit_values(schema, deep, &ty).is_some()
+            if machine_explicit_values(schema, deep, &ty, &named_bindings).is_some()
                 || cfg_assignment_requires_model_operator(&ty, &named_bindings)
             {
                 writeln!(
@@ -2143,7 +2143,7 @@ fn push_cfg_assignment_operator_definitions(
     for (name, ty) in domains {
         let explicit = profile
             .explicit_values
-            .and_then(|values| profile_explicit_values(values, ty));
+            .and_then(|values| profile_explicit_values(values, ty, named_bindings));
         if cfg_domain_is_skipped_in_cfg(ty)
             || (explicit.is_none() && !cfg_assignment_requires_model_operator(ty, named_bindings))
         {
@@ -2187,12 +2187,12 @@ fn validate_machine_model(schema: &MachineSchema) -> Result<(), CompositionTlaEr
         .map_err(|error| invalid(error.to_string()))?;
     if let Some(model) = &schema.tlc_model {
         let domains = collect_binding_domains(schema);
+        let named_bindings = collect_machine_named_bindings(schema);
         for profile in [&model.ci, &model.deep] {
             for name in profile.named_values.keys() {
-                if !domains.values().any(|ty| match ty {
-                    TypeRef::Named(id) => id == name,
-                    TypeRef::Enum(id) => id.as_str() == name.as_str(),
-                    _ => false,
+                if !domains.values().any(|ty| {
+                    explicit_profile_domain_name(ty, &named_bindings).as_deref()
+                        == Some(name.as_str())
                 }) {
                     return Err(invalid(format!(
                         "explicit sample type {name} has no standalone model domain"
@@ -2204,15 +2204,34 @@ fn validate_machine_model(schema: &MachineSchema) -> Result<(), CompositionTlaEr
     Ok(())
 }
 
+fn explicit_profile_domain_name(
+    ty: &TypeRef,
+    bindings: &BTreeMap<String, meerkat_machine_schema::RustTypeAtom>,
+) -> Option<String> {
+    match ty {
+        TypeRef::Named(name) => Some(name.to_string()),
+        TypeRef::Enum(name) => Some(name.to_string()),
+        TypeRef::Set(inner) => {
+            let element = match inner.as_ref() {
+                TypeRef::Named(name) => name.as_str(),
+                TypeRef::Enum(name) => name.as_str(),
+                _ => return None,
+            };
+            let name = format!("SetOf{element}");
+            // A real named binding wins over the derived-set alias. If that
+            // named domain is unreferenced the renderer rejects the override.
+            (!bindings.contains_key(&name)).then_some(name)
+        }
+        _ => None,
+    }
+}
+
 fn profile_explicit_values<'a>(
     profile: &'a meerkat_machine_schema::MachineTlcProfile,
     ty: &TypeRef,
+    bindings: &BTreeMap<String, meerkat_machine_schema::RustTypeAtom>,
 ) -> Option<&'a [meerkat_machine_schema::TlcValue]> {
-    let name = match ty {
-        TypeRef::Named(name) => name.as_str(),
-        TypeRef::Enum(name) => name.as_str(),
-        _ => return None,
-    };
+    let name = explicit_profile_domain_name(ty, bindings)?;
     profile
         .named_values
         .iter()
@@ -2224,9 +2243,10 @@ fn machine_explicit_values<'a>(
     schema: &'a MachineSchema,
     deep: bool,
     ty: &TypeRef,
+    bindings: &BTreeMap<String, meerkat_machine_schema::RustTypeAtom>,
 ) -> Option<&'a [meerkat_machine_schema::TlcValue]> {
     let model = schema.tlc_model.as_ref()?;
-    profile_explicit_values(if deep { &model.deep } else { &model.ci }, ty)
+    profile_explicit_values(if deep { &model.deep } else { &model.ci }, ty, bindings)
 }
 
 fn render_explicit_values(values: &[meerkat_machine_schema::TlcValue]) -> String {
@@ -2315,6 +2335,9 @@ fn render_typed_explicit_value(
                         .map(|field| {
                             let value = &values[&field.name];
                             let rendered = match &field.atom {
+                                TypePathStructFieldAtom::Typed(ty) => {
+                                    render_typed_explicit_value(value, ty, bindings)
+                                }
                                 TypePathStructFieldAtom::String => render_explicit_value(value),
                                 TypePathStructFieldAtom::Named(name) => {
                                     render_typed_explicit_value(
@@ -5529,6 +5552,55 @@ fn type_path_struct_samples(
         .collect()
 }
 
+/// Values of structural fields, not parameter-domain element samples.
+/// Containers retain their empty representative and bounded singletons. The
+/// enclosing record sampler still zips fields and caps the record count; this
+/// is not a Cartesian expansion or a promise of transition coverage.
+fn typed_struct_field_samples(
+    ty: &TypeRef,
+    sample_cardinality: usize,
+    named_samples: &BTreeMap<String, BTreeSet<String>>,
+    bindings: &BTreeMap<String, meerkat_machine_schema::RustTypeAtom>,
+) -> Vec<String> {
+    if sample_cardinality == 0 {
+        return Vec::new();
+    }
+    let nested =
+        |ty: &TypeRef| typed_struct_field_samples(ty, sample_cardinality, named_samples, bindings);
+    match ty {
+        TypeRef::Set(inner) => std::iter::once("{}".to_owned())
+            .chain(
+                nested(inner)
+                    .into_iter()
+                    .map(|value| format!("{{{value}}}")),
+            )
+            .collect(),
+        TypeRef::Seq(inner) => std::iter::once("<<>>".to_owned())
+            .chain(
+                nested(inner)
+                    .into_iter()
+                    .map(|value| format!("<<{value}>>")),
+            )
+            .collect(),
+        TypeRef::Map(key, value) => std::iter::once("[x \\in {} |-> None]".to_owned())
+            .chain(
+                nested(key)
+                    .into_iter()
+                    .zip(nested(value))
+                    .map(|(key, value)| format!("[x \\in {{{key}}} |-> {value}]")),
+            )
+            .collect(),
+        TypeRef::Option(inner) => std::iter::once("None".to_owned())
+            .chain(
+                nested(inner)
+                    .into_iter()
+                    .map(|value| format!("Some({value})")),
+            )
+            .collect(),
+        _ => sample_values(ty, sample_cardinality, named_samples, bindings, true),
+    }
+}
+
 fn type_path_struct_field_samples(
     field: &TypePathStructField,
     sample_cardinality: usize,
@@ -5536,6 +5608,9 @@ fn type_path_struct_field_samples(
     bindings: &BTreeMap<String, meerkat_machine_schema::RustTypeAtom>,
 ) -> Vec<String> {
     match &field.atom {
+        TypePathStructFieldAtom::Typed(ty) => {
+            typed_struct_field_samples(ty, sample_cardinality, named_samples, bindings)
+        }
         TypePathStructFieldAtom::String => {
             if sample_cardinality == 0 {
                 Vec::new()
@@ -13432,6 +13507,7 @@ impl<'a> MachineTlaCompiler<'a> {
                 .find(|candidate| candidate.name == *field)?
                 .atom
             {
+                meerkat_machine_schema::TypePathStructFieldAtom::Typed(ty) => Some(ty.clone()),
                 meerkat_machine_schema::TypePathStructFieldAtom::String => Some(TypeRef::String),
                 meerkat_machine_schema::TypePathStructFieldAtom::Named(name) => {
                     Some(TypeRef::Named(name.clone()))

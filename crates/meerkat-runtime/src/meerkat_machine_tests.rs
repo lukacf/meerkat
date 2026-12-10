@@ -3542,6 +3542,10 @@ fn peer_endpoint_schema_structural_fields(
             meerkat_machine_schema::TypePathStructFieldAtom::Named(name) => {
                 Ok((field.name.as_str().to_owned(), name.as_str().to_owned()))
             }
+            meerkat_machine_schema::TypePathStructFieldAtom::Typed(ty) => Err(format!(
+                "PeerEndpoint.{} must be a typed named field, got {ty:?}",
+                field.name
+            )),
             meerkat_machine_schema::TypePathStructFieldAtom::String => Err(format!(
                 "PeerEndpoint.{} must be a typed named field, got String",
                 field.name
@@ -55119,6 +55123,10 @@ fn runtime_modeled_kernel_value_from_json(ty: &TypeRef, value: &serde_json::Valu
                     .unwrap_or_else(|| serde_json::to_string(value).unwrap_or_default()),
             )),
         },
+        TypeRef::Named(name) if name.as_str() == "SessionLlmIdentity" => KernelValue::Named {
+            type_name: name.clone(),
+            value: Box::new(runtime_modeled_llm_identity_inner_from_json(value)),
+        },
         TypeRef::Named(name) if name.as_str() == "SessionLlmCapabilitySurface" => {
             KernelValue::Named {
                 type_name: name.clone(),
@@ -55212,6 +55220,9 @@ fn runtime_modeled_json_from_kernel_value(value: &KernelValue) -> serde_json::Va
         }
         KernelValue::Named { type_name, value } if type_name.as_str() == "ToolFilter" => {
             runtime_modeled_tool_filter_json_from_inner(value)
+        }
+        KernelValue::Named { type_name, value } if type_name.as_str() == "SessionLlmIdentity" => {
+            runtime_modeled_llm_identity_json_from_inner(value)
         }
         KernelValue::Named { value, .. } => runtime_modeled_json_from_kernel_value(value),
         KernelValue::NamedVariant { variant, .. } => {
@@ -55675,13 +55686,93 @@ fn runtime_parity_named_type(name: &str) -> NamedTypeId {
     NamedTypeId::parse(name).expect("named type slug")
 }
 
-/// A session LLM identity as the audit carries it: one opaque text. The
-/// machine only ever compares two identities for equality.
+/// Project the complete catalog identity record. Authentication stays an
+/// opaque equality token; the catalog does not inspect its internal fields.
 fn runtime_parity_llm_identity_json(identity: &mm_dsl::SessionLlmIdentity) -> serde_json::Value {
-    serde_json::json!(format!("{identity:?}"))
+    serde_json::json!({
+        "model": identity.model,
+        "provider": format!("{:?}", identity.provider),
+        "self_hosted_server_id": identity.self_hosted_server_id,
+        "provider_params_repr": identity.provider_params_repr,
+        "auth_binding": identity.auth_binding.as_ref().map(|binding| format!("{binding:?}")),
+    })
 }
 
-/// A capability surface as the JSON object of its fields.
+// These are opaque text fields, including provider_params_repr whose contents
+// may themselves be valid JSON. Preserve text instead of reparsing it.
+fn runtime_modeled_llm_identity_text_json(value: &KernelValue) -> serde_json::Value {
+    match value {
+        KernelValue::String(text) => serde_json::Value::String(text.clone()),
+        KernelValue::Named { value, .. } => runtime_modeled_llm_identity_text_json(value),
+        other => runtime_modeled_json_from_kernel_value(other),
+    }
+}
+
+fn runtime_modeled_llm_identity_json_from_inner(value: &KernelValue) -> serde_json::Value {
+    let KernelValue::Map(fields) = value else {
+        return runtime_modeled_json_from_kernel_value(value);
+    };
+    let mut object = serde_json::Map::new();
+    for (key, value) in fields {
+        let KernelValue::String(name) = key else {
+            continue;
+        };
+        let json = match name.as_str() {
+            "model" => runtime_modeled_llm_identity_text_json(value),
+            "self_hosted_server_id" | "provider_params_repr" | "auth_binding" => match value {
+                KernelValue::None => serde_json::Value::Null,
+                KernelValue::Map(option) if option.len() == 1 => option
+                    .get(&KernelValue::String("value".into()))
+                    .map(runtime_modeled_llm_identity_text_json)
+                    .unwrap_or_else(|| runtime_modeled_json_from_kernel_value(value)),
+                other => runtime_modeled_llm_identity_text_json(other),
+            },
+            _ => runtime_modeled_json_from_kernel_value(value),
+        };
+        object.insert(name.clone(), json);
+    }
+    serde_json::Value::Object(object)
+}
+
+fn runtime_modeled_llm_identity_inner_from_json(value: &serde_json::Value) -> KernelValue {
+    let mut fields = BTreeMap::new();
+    if let Some(object) = value.as_object() {
+        for (name, value) in object {
+            let decoded = match (name.as_str(), value) {
+                ("model", serde_json::Value::String(text)) => KernelValue::String(text.clone()),
+                ("provider", serde_json::Value::String(_)) => {
+                    runtime_modeled_kernel_value_from_json(
+                        &TypeRef::Named(runtime_parity_named_type("Provider")),
+                        value,
+                    )
+                }
+                (
+                    "self_hosted_server_id" | "provider_params_repr" | "auth_binding",
+                    serde_json::Value::Null,
+                ) => KernelValue::None,
+                (
+                    "self_hosted_server_id" | "provider_params_repr",
+                    serde_json::Value::String(text),
+                ) => runtime_modeled_option_some(KernelValue::String(text.clone())),
+                ("auth_binding", serde_json::Value::String(text)) => {
+                    runtime_modeled_option_some(KernelValue::Named {
+                        type_name: runtime_parity_named_type("AuthBindingRef"),
+                        value: Box::new(KernelValue::String(text.clone())),
+                    })
+                }
+                // Preserve an invalid shape for the schema validator to reject;
+                // do not manufacture a valid optional value or omit extra keys.
+                _ => KernelValue::Bool(false),
+            };
+            fields.insert(KernelValue::String(name.clone()), decoded);
+        }
+    }
+    KernelValue::Map(fields)
+}
+
+/// Project the catalog's complete eleven-field capability record. The
+/// runtime-only supports_mid_conversation_system_messages flag is outside
+/// this catalog's current modeled field set and is not an extra record key.
 fn runtime_parity_capability_surface_json(
     surface: &mm_dsl::SessionLlmCapabilitySurface,
 ) -> serde_json::Value {
@@ -55694,12 +55785,153 @@ fn runtime_parity_capability_surface_json(
         "image_input": surface.image_input,
         "image_tool_results": surface.image_tool_results,
         "supports_web_search": surface.supports_web_search,
-        "supports_mid_conversation_system_messages":
-            surface.supports_mid_conversation_system_messages,
         "image_generation": surface.image_generation,
         "realtime": surface.realtime,
         "call_timeout_secs": surface.call_timeout_secs,
     })
+}
+
+#[test]
+fn runtime_parity_llm_record_projection_matches_generated_helper_types() {
+    let identity = mm_dsl::SessionLlmIdentity {
+        model: "model-a".into(),
+        provider: mm_dsl::Provider::OpenAI,
+        self_hosted_server_id: Some("server-a".into()),
+        provider_params_repr: Some("{}".into()),
+        auth_binding: Some(mm_dsl::AuthBindingRef {
+            realm_id: "realm-a".into(),
+            binding_id: "binding-a".into(),
+            profile_id: None,
+        }),
+    };
+    let json = runtime_parity_llm_identity_json(&identity);
+    assert_eq!(json.as_object().expect("identity record").len(), 5);
+    let identity_ty = TypeRef::Named(runtime_parity_named_type("SessionLlmIdentity"));
+    let decoded = runtime_modeled_kernel_value_from_json(&identity_ty, &json);
+    assert_eq!(runtime_modeled_json_from_kernel_value(&decoded), json);
+    let kernel = runtime_parity_kernel();
+    let state = kernel.initial_state().expect("oracle state");
+    let args = |value| {
+        BTreeMap::from([
+            (
+                meerkat_machine_schema::identity::FieldId::parse("target_identity").expect("field"),
+                value,
+            ),
+            (
+                meerkat_machine_schema::identity::FieldId::parse("target_profile_provider")
+                    .expect("field"),
+                runtime_modeled_option_some(runtime_modeled_kernel_value_from_json(
+                    &TypeRef::Named(runtime_parity_named_type("Provider")),
+                    &json["provider"],
+                )),
+            ),
+            (
+                meerkat_machine_schema::identity::FieldId::parse("target_profile_model")
+                    .expect("field"),
+                runtime_modeled_option_some(KernelValue::String(identity.model.clone())),
+            ),
+            (
+                meerkat_machine_schema::identity::FieldId::parse(
+                    "target_capability_surface_status",
+                )
+                .expect("field"),
+                runtime_modeled_kernel_value_from_json(
+                    &TypeRef::Named(runtime_parity_named_type(
+                        "SessionLlmCapabilitySurfaceStatus",
+                    )),
+                    &serde_json::json!("Resolved"),
+                ),
+            ),
+        ])
+    };
+    assert_eq!(
+        kernel
+            .evaluate_helper(
+                &state,
+                "meerkat_session_llm_profile_provenance_matches",
+                &args(decoded)
+            )
+            .expect("complete identity"),
+        KernelValue::Bool(true)
+    );
+    let old = runtime_modeled_kernel_value_from_json(
+        &identity_ty,
+        &serde_json::json!(format!("{identity:?}")),
+    );
+    assert!(
+        kernel
+            .evaluate_helper(
+                &state,
+                "meerkat_session_llm_profile_provenance_matches",
+                &args(old)
+            )
+            .is_err()
+    );
+    let mut missing = json.clone();
+    missing.as_object_mut().expect("record").remove("provider");
+    assert!(
+        kernel
+            .evaluate_helper(
+                &state,
+                "meerkat_session_llm_profile_provenance_matches",
+                &args(runtime_modeled_kernel_value_from_json(
+                    &identity_ty,
+                    &missing
+                ))
+            )
+            .is_err()
+    );
+
+    let surface = mm_dsl::SessionLlmCapabilitySurface {
+        image_tool_results: true,
+        supports_mid_conversation_system_messages: true,
+        ..Default::default()
+    };
+    let json = runtime_parity_capability_surface_json(&surface);
+    assert_eq!(json.as_object().expect("capability record").len(), 11);
+    assert!(
+        json.get("supports_mid_conversation_system_messages")
+            .is_none()
+    );
+    let ty = TypeRef::Named(runtime_parity_named_type("SessionLlmCapabilitySurface"));
+    let args = |value| {
+        BTreeMap::from([
+            (
+                meerkat_machine_schema::identity::FieldId::parse("target_capability_surface")
+                    .expect("field"),
+                value,
+            ),
+            (
+                meerkat_machine_schema::identity::FieldId::parse("next_capability_base_filter")
+                    .expect("field"),
+                runtime_modeled_named_tool_filter(&meerkat_core::ToolFilter::All),
+            ),
+        ])
+    };
+    assert_eq!(
+        kernel
+            .evaluate_helper(
+                &state,
+                "meerkat_session_llm_capability_base_filter_matches",
+                &args(runtime_modeled_kernel_value_from_json(&ty, &json))
+            )
+            .expect("complete capability"),
+        KernelValue::Bool(true)
+    );
+    let mut extra = json;
+    extra.as_object_mut().expect("record").insert(
+        "supports_mid_conversation_system_messages".into(),
+        serde_json::json!(true),
+    );
+    assert!(
+        kernel
+            .evaluate_helper(
+                &state,
+                "meerkat_session_llm_capability_base_filter_matches",
+                &args(runtime_modeled_kernel_value_from_json(&ty, &extra))
+            )
+            .is_err()
+    );
 }
 
 fn runtime_parity_optional_capability_surface_json(
@@ -55850,6 +56082,279 @@ fn runtime_modeled_visibility_delta_value(
             field("revision_bumped", KernelValue::Bool(delta.revision_bumped)),
         ]))),
     }
+}
+
+/// Capture the typed input before the prepared command is consumed. The
+/// fork replays this value independently of the oracle's captured pins.
+fn runtime_parity_reconfigure_typed_input(
+    command: &MeerkatMachineCommand,
+) -> Option<mm_dsl::MeerkatMachineInput> {
+    let MeerkatMachineCommand::ReconfigureSessionLlmIdentity {
+        previous_identity,
+        previous_visibility_state,
+        previous_capability_surface,
+        previous_capability_surface_status,
+        view_image_tool_available,
+        previous_view_image_visible,
+        next_view_image_visible,
+        previous_active_visibility_revision,
+        previous_staged_visibility_revision,
+        target_identity,
+        target_capability_surface,
+        next_visibility_state,
+        next_capability_base_filter,
+        next_active_visibility_revision,
+        tool_visibility_delta,
+        ..
+    } = command
+    else {
+        return None;
+    };
+    Some(mm_dsl::MeerkatMachineInput::ReconfigureSessionLlmIdentity {
+        previous_identity: mm_dsl::SessionLlmIdentity::from_domain(previous_identity),
+        previous_visibility_state: mm_dsl::SessionToolVisibilityState::from_domain(
+            previous_visibility_state,
+        ),
+        previous_capability_surface: previous_capability_surface
+            .as_ref()
+            .map(mm_dsl::SessionLlmCapabilitySurface::from_domain),
+        previous_capability_surface_status: mm_dsl::SessionLlmCapabilitySurfaceStatus::from_domain(
+            previous_capability_surface_status,
+        ),
+        previous_capability_base_filter: mm_dsl::ToolFilter::from_domain(
+            &previous_visibility_state.capability_base_filter,
+        ),
+        view_image_tool_available: *view_image_tool_available,
+        previous_view_image_visible: *previous_view_image_visible,
+        next_view_image_visible: *next_view_image_visible,
+        previous_active_visibility_revision: *previous_active_visibility_revision,
+        previous_staged_visibility_revision: *previous_staged_visibility_revision,
+        target_identity: mm_dsl::SessionLlmIdentity::from_domain(target_identity),
+        target_capability_surface: mm_dsl::SessionLlmCapabilitySurface::from_domain(
+            target_capability_surface,
+        ),
+        next_visibility_state: mm_dsl::SessionToolVisibilityState::from_domain(
+            next_visibility_state,
+        ),
+        next_capability_base_filter: mm_dsl::ToolFilter::from_domain(next_capability_base_filter),
+        next_active_visibility_revision: *next_active_visibility_revision,
+        tool_visibility_delta: mm_dsl::SessionToolVisibilityDelta::from_domain(
+            tool_visibility_delta,
+        ),
+    })
+}
+
+/// Mirror the visibility owner's input construction, using the prepared
+/// next state and the authorization emitted by the fork's own first step.
+fn runtime_parity_typed_reconfigure_replacement(
+    next: &mm_dsl::SessionToolVisibilityState,
+    capability_base_filter: &mm_dsl::ToolFilter,
+    active_revision: u64,
+) -> mm_dsl::MeerkatMachineInput {
+    let authorities = |names: &BTreeSet<meerkat_core::ToolName>| {
+        names
+            .iter()
+            .filter_map(|name| {
+                next.requested_witnesses
+                    .get(name)
+                    .map(|witness| (name.clone(), witness.clone()))
+            })
+            .collect()
+    };
+    mm_dsl::MeerkatMachineInput::ReplaceVisibilityState {
+        capability_base_filter: capability_base_filter.clone(),
+        inherited_base_filter: next.inherited_base_filter.clone(),
+        policy_base_filter: next.policy_base_filter.clone(),
+        active_filter: next.active_filter.clone(),
+        staged_filter: next.staged_filter.clone(),
+        active_revision,
+        staged_revision: next.staged_revision,
+        active_deferred_names: next.active_requested_deferred_names.clone(),
+        staged_deferred_names: next.staged_requested_deferred_names.clone(),
+        requested_witnesses: next.requested_witnesses.clone(),
+        filter_witnesses: next.filter_witnesses.clone(),
+        active_deferred_authorities: authorities(&next.active_requested_deferred_names),
+        staged_deferred_authorities: authorities(&next.staged_requested_deferred_names),
+    }
+}
+
+/// Build every replacement argument from the captured plan and the oracle's
+/// own authorization. No runtime post-state is an input to this projection.
+fn runtime_parity_reconfigure_replacement_pins(
+    captured: &BTreeMap<&'static str, RuntimeModeledPin>,
+    own_effects: &[KernelEffect],
+) -> Result<BTreeMap<&'static str, RuntimeModeledPin>, String> {
+    let Some(RuntimeModeledPin::Kernel(KernelValue::Named { type_name, value })) =
+        captured.get("next_visibility_state")
+    else {
+        return Err("reconfigure replay lacks a captured typed next visibility state".into());
+    };
+    if type_name.as_str() != "SessionToolVisibilityState" {
+        return Err("reconfigure replay captured the wrong next visibility type".into());
+    }
+    let KernelValue::Map(fields) = value.as_ref() else {
+        return Err("reconfigure replay next visibility state is not a record".into());
+    };
+    let field = |name: &str| {
+        fields
+            .get(&KernelValue::String(name.into()))
+            .cloned()
+            .ok_or_else(|| format!("reconfigure replay next visibility state lacks {name}"))
+    };
+    let mut resolved = own_effects
+        .iter()
+        .filter(|effect| effect.variant.as_str() == "SessionLlmReconfigurePlanResolved");
+    let effect = resolved
+        .next()
+        .ok_or("reconfigure replay lacks Own authorization")?;
+    if resolved.next().is_some() {
+        return Err("reconfigure replay has duplicate Own authorization".into());
+    }
+    let authorized = |name: &str| {
+        effect
+            .fields
+            .get(&modeled_field_id(name))
+            .cloned()
+            .ok_or_else(|| format!("reconfigure replay authorization lacks {name}"))
+    };
+    let capability = authorized("current_capability_base_filter")?;
+    let revision = authorized("active_visibility_revision")?;
+    if !matches!(&capability, KernelValue::Named { type_name, .. } if type_name.as_str() == "ToolFilter")
+        || !matches!(&revision, KernelValue::U64(_))
+    {
+        return Err("reconfigure replay authorization has malformed filter or revision".into());
+    }
+    let KernelValue::Map(witnesses) = field("requested_witnesses")? else {
+        return Err("reconfigure replay requested witnesses are not a map".into());
+    };
+    let authorities = |name: &str| -> Result<KernelValue, String> {
+        let KernelValue::Set(names) = field(name)? else {
+            return Err(format!("reconfigure replay {name} is not a set"));
+        };
+        Ok(KernelValue::Map(
+            names
+                .iter()
+                .filter_map(|name| {
+                    witnesses
+                        .get(name)
+                        .map(|witness| (name.clone(), witness.clone()))
+                })
+                .collect(),
+        ))
+    };
+    let mut pins = BTreeMap::from([
+        (
+            "capability_base_filter",
+            RuntimeModeledPin::Kernel(capability),
+        ),
+        ("active_revision", RuntimeModeledPin::Kernel(revision)),
+        (
+            "active_deferred_authorities",
+            RuntimeModeledPin::Kernel(authorities("active_requested_deferred_names")?),
+        ),
+        (
+            "staged_deferred_authorities",
+            RuntimeModeledPin::Kernel(authorities("staged_requested_deferred_names")?),
+        ),
+    ]);
+    for (argument, source) in [
+        ("inherited_base_filter", "inherited_base_filter"),
+        ("policy_base_filter", "policy_base_filter"),
+        ("active_filter", "active_filter"),
+        ("staged_filter", "staged_filter"),
+        ("staged_revision", "staged_revision"),
+        ("active_deferred_names", "active_requested_deferred_names"),
+        ("staged_deferred_names", "staged_requested_deferred_names"),
+        ("requested_witnesses", "requested_witnesses"),
+        ("filter_witnesses", "filter_witnesses"),
+    ] {
+        pins.insert(argument, RuntimeModeledPin::Kernel(field(source)?));
+    }
+    Ok(pins)
+}
+
+/// The archived Own-only counterexample covers the omitted-step defect.
+/// This control checks the new projection's capture/authorization boundary
+/// and submits a tampered replacement to the real generated guard.
+#[tokio::test]
+async fn runtime_parity_reconfigure_replay_requires_prepared_payload_and_authority() {
+    let schema = runtime_parity_schema();
+    let probe = RuntimeParityProbeInput::ReconfigureSessionLlmIdentity;
+    let runtime = execute_runtime_parity_probe(RuntimeParityPhase::Idle, probe).await;
+    let before = runtime.before.as_ref().expect("captured pre-state");
+    let input = runtime_modeled_kernel_input_for(schema, before, probe, Some(&runtime))
+        .expect("captured own input");
+    let own = runtime_parity_kernel()
+        .transition(&runtime_modeled_kernel_state(schema, before), &input)
+        .expect("own transition authorizes the plan");
+    let captured = runtime.captured_arguments.as_ref().expect("captured plan");
+    let pins = runtime_parity_reconfigure_replacement_pins(captured, &own.effects)
+        .expect("complete replacement pins");
+    assert_eq!(pins.len(), 13);
+    let replacement =
+        runtime_modeled_kernel_input_from_pins(schema, "ReplaceVisibilityState", pins)
+            .expect("declared replacement input");
+    let replaced = runtime_parity_kernel()
+        .transition(&own.next_state, &replacement)
+        .expect("real replacement guards admit the authorized plan");
+    assert_eq!(
+        replaced.next_state.fields[&modeled_field_id("active_visibility_revision")],
+        replacement.fields[&modeled_field_id("active_revision")],
+    );
+    assert_eq!(
+        replaced.next_state.fields[&modeled_field_id("staged_visibility_revision")],
+        replacement.fields[&modeled_field_id("staged_revision")],
+    );
+    // Missing capture or absent/duplicate Own authorization cannot produce
+    // defaulted replacement arguments.
+    assert!(runtime_parity_reconfigure_replacement_pins(&BTreeMap::new(), &own.effects).is_err());
+    assert!(runtime_parity_reconfigure_replacement_pins(captured, &[]).is_err());
+    let mut duplicate = own.effects.clone();
+    duplicate.extend(own.effects.clone());
+    assert!(runtime_parity_reconfigure_replacement_pins(captured, &duplicate).is_err());
+    let mut malformed = captured.clone();
+    malformed.insert(
+        "next_visibility_state",
+        RuntimeModeledPin::Kernel(KernelValue::String("bad".into())),
+    );
+    assert!(runtime_parity_reconfigure_replacement_pins(&malformed, &own.effects).is_err());
+
+    // A changed captured active revision cannot replace the authorization
+    // the oracle's successful Own step emitted.
+    let mut altered = captured.clone();
+    let Some(RuntimeModeledPin::Kernel(KernelValue::Named { value, .. })) =
+        altered.get_mut("next_visibility_state")
+    else {
+        panic!("typed visibility state");
+    };
+    let KernelValue::Map(fields) = value.as_mut() else {
+        panic!("visibility record");
+    };
+    fields.insert(
+        KernelValue::String("active_revision".into()),
+        KernelValue::U64(999),
+    );
+    let authorized = runtime_modeled_kernel_input_from_pins(
+        schema,
+        "ReplaceVisibilityState",
+        runtime_parity_reconfigure_replacement_pins(&altered, &own.effects)
+            .expect("authorized pins"),
+    )
+    .expect("authorized input");
+    assert_eq!(authorized.fields, replacement.fields);
+
+    // Keep every real replacement guard: the current surface rejects All
+    // where its authorized capability filter must deny view_image.
+    let mut tampered = replacement;
+    tampered.fields.insert(
+        modeled_field_id("capability_base_filter"),
+        runtime_modeled_named_tool_filter(&meerkat_core::ToolFilter::All),
+    );
+    assert!(
+        runtime_parity_kernel()
+            .transition(&own.next_state, &tampered)
+            .is_err()
+    );
 }
 
 /// The arguments of the reconfigure input, read off the command the shell
@@ -59089,6 +59594,7 @@ async fn prepare_runtime_parity_routing_probe(
 struct RuntimeParityPreparedCall {
     command: Option<MeerkatMachineCommand>,
     arguments: Option<BTreeMap<&'static str, RuntimeModeledPin>>,
+    reconfigure_input: Option<mm_dsl::MeerkatMachineInput>,
 }
 
 async fn prepare_runtime_parity_probe(
@@ -59128,6 +59634,7 @@ async fn prepare_runtime_parity_probe(
         match command {
             Ok(command) => {
                 prepared.arguments = runtime_parity_reconfigure_arguments(&command);
+                prepared.reconfigure_input = runtime_parity_reconfigure_typed_input(&command);
                 prepared.command = Some(command);
                 setup_tags.push("llm_reconfigure_prepared".to_string());
             }
@@ -59846,6 +60353,7 @@ enum RuntimeParityStagedInput {
     AttachSessionIngress,
     SpawnDrain,
     StageVisibilityFilter,
+    ReplaceVisibilityState,
     BeginUnregisterSession,
     RuntimeLoopStoppedForUnregister,
     CommsDrainExitedForUnregister,
@@ -59865,6 +60373,9 @@ impl RuntimeParityStagedInput {
             Self::AttachSessionIngress => SchemaMeerkatMachineInputVariant::AttachSessionIngress,
             Self::SpawnDrain => SchemaMeerkatMachineInputVariant::SpawnDrain,
             Self::StageVisibilityFilter => SchemaMeerkatMachineInputVariant::StageVisibilityFilter,
+            Self::ReplaceVisibilityState => {
+                SchemaMeerkatMachineInputVariant::ReplaceVisibilityState
+            }
             Self::BeginUnregisterSession => {
                 SchemaMeerkatMachineInputVariant::BeginUnregisterSession
             }
@@ -59899,6 +60410,11 @@ fn runtime_parity_staged_inputs(
     use RuntimeParityStagedInput as Staged;
 
     match (probe, phase) {
+        // Successful reconfiguration applies the authorized visibility state
+        // through its owner after the own transition and host persistence.
+        (Probe::ReconfigureSessionLlmIdentity, Phase::Idle | Phase::Attached | Phase::Running) => {
+            vec![Staged::Own, Staged::ReplaceVisibilityState]
+        }
         // The shell registers before it prepares, in every phase: the
         // machine owns whether that registration restates the entry or
         // revives a stopped one.
@@ -59978,6 +60494,9 @@ fn runtime_parity_typed_staged_input(
 
     let session_id = mm_dsl::SessionId::from_domain(&fixture.session_id);
     Some(match step {
+        // Reconfiguration needs its captured plan and the preceding effect;
+        // runtime_parity_fork_replay supplies them rather than defaults.
+        Staged::ReplaceVisibilityState => return None,
         Staged::RegisterSession => Input::RegisterSession {
             session_id,
             // The shell restates the epoch of the entry it registered.
@@ -60113,17 +60632,67 @@ fn runtime_parity_fork_replay(
     probe: RuntimeParityProbeInput,
     fixture: &RuntimeParityFixture,
     left: &mm_dsl::MeerkatMachineState,
+    mut reconfigure_input: Option<mm_dsl::MeerkatMachineInput>,
 ) -> Option<RuntimeParityForkReport> {
+    let next_visibility = match reconfigure_input.as_ref() {
+        Some(mm_dsl::MeerkatMachineInput::ReconfigureSessionLlmIdentity {
+            next_visibility_state,
+            ..
+        }) => Some(next_visibility_state.clone()),
+        _ => None,
+    };
+    let mut reconfigure_authority = None;
     let mut steps = Vec::new();
     let mut refused = None;
     for step in runtime_parity_staged_inputs(phase, probe) {
-        let input = runtime_parity_typed_staged_input(step, probe, fixture, fork.state(), left)?;
+        let input = if step == RuntimeParityStagedInput::Own
+            && matches!(
+                probe,
+                RuntimeParityProbeInput::ReconfigureSessionLlmIdentity
+            ) {
+            reconfigure_input.take()?
+        } else if step == RuntimeParityStagedInput::ReplaceVisibilityState {
+            let (filter, revision) = reconfigure_authority.as_ref()?;
+            runtime_parity_typed_reconfigure_replacement(
+                next_visibility.as_ref()?,
+                filter,
+                *revision,
+            )
+        } else {
+            runtime_parity_typed_staged_input(step, probe, fixture, fork.state(), left)?
+        };
         let name = step.input_variant(probe).as_str();
         match mm_dsl::MeerkatMachineMutator::apply(&mut fork, input) {
-            Ok(transition) => steps.push(format!(
-                "{name}: fired {:?} -> {:?}",
-                transition.from_phase, transition.to_phase
-            )),
+            Ok(transition) => {
+                steps.push(format!(
+                    "{name}: fired {:?} -> {:?}",
+                    transition.from_phase, transition.to_phase
+                ));
+                if step == RuntimeParityStagedInput::Own
+                    && matches!(
+                        probe,
+                        RuntimeParityProbeInput::ReconfigureSessionLlmIdentity
+                    )
+                {
+                    for effect in transition.effects() {
+                        if let mm_dsl::MeerkatMachineEffect::SessionLlmReconfigurePlanResolved {
+                            current_capability_base_filter,
+                            active_visibility_revision,
+                            ..
+                        } = effect
+                            && reconfigure_authority
+                                .replace((
+                                    current_capability_base_filter.clone(),
+                                    *active_visibility_revision,
+                                ))
+                                .is_some()
+                        {
+                            return None;
+                        }
+                    }
+                    reconfigure_authority.as_ref()?;
+                }
+            }
             Err(error) => {
                 steps.push(format!(
                     "{name}: refused ({})",
@@ -60235,9 +60804,16 @@ async fn execute_runtime_parity_probe_inner(
     );
     drop(boundary_work_release);
     let mut after = runtime_parity_snapshot_summary(&fixture.adapter, &fixture.session_id).await;
-    let fork = fork
-        .zip(state_after.as_ref())
-        .and_then(|(fork, left)| runtime_parity_fork_replay(fork, phase, probe, &fixture, left));
+    let fork = fork.zip(state_after.as_ref()).and_then(|(fork, left)| {
+        runtime_parity_fork_replay(
+            fork,
+            phase,
+            probe,
+            &fixture,
+            left,
+            prepared.reconfigure_input,
+        )
+    });
     let machine =
         state_before
             .as_ref()
@@ -60424,6 +61000,7 @@ fn runtime_parity_staged_oracle_input(
     step: RuntimeParityStagedInput,
     probe: RuntimeParityProbeInput,
     runtime: &RuntimeParityInvocationReport,
+    own_effects: Option<&[KernelEffect]>,
 ) -> Result<KernelInput, String> {
     use RuntimeModeledPin::{Json, Kernel};
     use RuntimeParityStagedInput as Staged;
@@ -60432,6 +61009,13 @@ fn runtime_parity_staged_oracle_input(
     // What the shell reads back from the machine and hands to the input.
     let observed = |field: &str| Json(runtime_modeled_before_json(view, field));
     let pins = match step {
+        Staged::ReplaceVisibilityState => runtime_parity_reconfigure_replacement_pins(
+            runtime
+                .captured_arguments
+                .as_ref()
+                .ok_or("missing captured reconfigure plan")?,
+            own_effects.ok_or("replacement attempted without successful Own effects")?,
+        )?,
         Staged::Own => {
             return runtime_modeled_kernel_input_for(schema, view, probe, Some(runtime));
         }
@@ -60570,19 +61154,26 @@ fn runtime_modeled_schema_report(
     }
 
     let mut replayed = Vec::new();
-    let mut own = None;
+    let mut own: Option<TransitionOutcome> = None;
     let mut last_fired = None;
     let mut refusal_effect = None;
     let mut refusal = None;
     for step in steps {
         let view = runtime_parity_oracle_view(schema, before, &state);
-        let input =
-            match runtime_parity_staged_oracle_input(schema, &view, &state, step, probe, runtime) {
-                Ok(input) => input,
-                Err(detail) => {
-                    return runtime_modeled_unevaluated_schema_report(Some(before), detail);
-                }
-            };
+        let input = match runtime_parity_staged_oracle_input(
+            schema,
+            &view,
+            &state,
+            step,
+            probe,
+            runtime,
+            own.as_ref().map(|outcome| outcome.effects.as_slice()),
+        ) {
+            Ok(input) => input,
+            Err(detail) => {
+                return runtime_modeled_unevaluated_schema_report(Some(before), detail);
+            }
+        };
         let name = step.input_variant(probe).as_str();
         match runtime_parity_kernel().transition(&state, &input) {
             Ok(outcome) => {
@@ -61140,13 +61731,6 @@ struct RuntimeParityMarkedRow {
     reason: &'static str,
 }
 
-const RUNTIME_PARITY_RECONFIGURE_ORACLE_DETAIL: &str =
-    "invalid_input:field `previous_visibility_state` does not match declared type";
-const RUNTIME_PARITY_RECONFIGURE_ORACLE_REASON: &str = "the machine binds the capability \
-     surface, the model identity and the two tool visibility values as opaque strings, and this \
-     input's guards call helpers that read fields of those values; the oracle's payload check \
-     accepts a string only, so the oracle cannot evaluate the arm through a transition. The \
-     generated authority has no such split: the runtime row takes the call";
 const RUNTIME_PARITY_ABANDON_ORACLE_DETAIL: &str = "evaluation:AbandonInputRunning:expected map, \
      found NamedVariant { enum_name: EnumTypeId(\"InputPhase\"), variant: \
      EnumVariantId(\"Staged\") }";
@@ -61157,36 +61741,13 @@ const RUNTIME_PARITY_ABANDON_ORACLE_REASON: &str = "a destroy of a running sessi
      oracle's map read returns the plain value and refuses the projection over it. The stated \
      list is proven on the fork, and nothing of the row is compared with the oracle";
 
-const RUNTIME_PARITY_MARKED_ROWS: &[RuntimeParityMarkedRow] = &[
-    RuntimeParityMarkedRow {
-        phase: RuntimeParityPhase::Idle,
-        input: SchemaMeerkatMachineInputVariant::ReconfigureSessionLlmIdentity,
-        kind: RuntimeParityMarkKind::OracleGap,
-        kernel_detail: RUNTIME_PARITY_RECONFIGURE_ORACLE_DETAIL,
-        reason: RUNTIME_PARITY_RECONFIGURE_ORACLE_REASON,
-    },
-    RuntimeParityMarkedRow {
-        phase: RuntimeParityPhase::Attached,
-        input: SchemaMeerkatMachineInputVariant::ReconfigureSessionLlmIdentity,
-        kind: RuntimeParityMarkKind::OracleGap,
-        kernel_detail: RUNTIME_PARITY_RECONFIGURE_ORACLE_DETAIL,
-        reason: RUNTIME_PARITY_RECONFIGURE_ORACLE_REASON,
-    },
-    RuntimeParityMarkedRow {
-        phase: RuntimeParityPhase::Running,
-        input: SchemaMeerkatMachineInputVariant::ReconfigureSessionLlmIdentity,
-        kind: RuntimeParityMarkKind::OracleGap,
-        kernel_detail: RUNTIME_PARITY_RECONFIGURE_ORACLE_DETAIL,
-        reason: RUNTIME_PARITY_RECONFIGURE_ORACLE_REASON,
-    },
-    RuntimeParityMarkedRow {
-        phase: RuntimeParityPhase::Running,
-        input: SchemaMeerkatMachineInputVariant::Destroy,
-        kind: RuntimeParityMarkKind::OracleGap,
-        kernel_detail: RUNTIME_PARITY_ABANDON_ORACLE_DETAIL,
-        reason: RUNTIME_PARITY_ABANDON_ORACLE_REASON,
-    },
-];
+const RUNTIME_PARITY_MARKED_ROWS: &[RuntimeParityMarkedRow] = &[RuntimeParityMarkedRow {
+    phase: RuntimeParityPhase::Running,
+    input: SchemaMeerkatMachineInputVariant::Destroy,
+    kind: RuntimeParityMarkKind::OracleGap,
+    kernel_detail: RUNTIME_PARITY_ABANDON_ORACLE_DETAIL,
+    reason: RUNTIME_PARITY_ABANDON_ORACLE_REASON,
+}];
 
 /// The fields the admission of an accepted input writes.
 const RUNTIME_PARITY_ADMISSION_FIELDS: &[&str] = &[
@@ -61263,18 +61824,12 @@ fn runtime_parity_uncompared_changes(
 /// refusal. For an arm that changes nothing such a row shows that the State
 /// is what the arm leaves; the State cannot show that the shell staged the
 /// input. An entry whose input does fire such a row is stale.
-const RUNTIME_PARITY_KERNEL_LIVENESS_GAPS: &[(SchemaMeerkatMachineInputVariant, &str)] = &[
-    (
-        SchemaMeerkatMachineInputVariant::ReconfigureSessionLlmIdentity,
-        RUNTIME_PARITY_RECONFIGURE_ORACLE_REASON,
-    ),
-    (
-        SchemaMeerkatMachineInputVariant::StagePersistentFilter,
-        "the command of this name stages StageVisibilityFilter, a runtime-internal input, and \
+const RUNTIME_PARITY_KERNEL_LIVENESS_GAPS: &[(SchemaMeerkatMachineInputVariant, &str)] = &[(
+    SchemaMeerkatMachineInputVariant::StagePersistentFilter,
+    "the command of this name stages StageVisibilityFilter, a runtime-internal input, and \
          never this one; its own arm is a self-loop that changes nothing and no shipped code \
          builds the input",
-    ),
-];
+)];
 
 /// Command inputs without a probe of their own, and why: one command drives
 /// several of them in sequence, or picks one of them by its arguments, so no

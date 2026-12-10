@@ -23,8 +23,10 @@ pub enum TlcValue {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MachineTlcProfile {
-    /// Complete values for standalone named CONSTANT domains. Nested record
-    /// values remain explicit; this is not a recursive override mechanism.
+    /// Complete values for standalone named CONSTANT domains. `SetOf<T>` keys
+    /// also select referenced set domains over a named/enum binding T, unless
+    /// the key names a real binding (which always takes precedence). Nested
+    /// record values remain explicit; this is not a recursive override mechanism.
     pub named_values: BTreeMap<NamedTypeId, Vec<TlcValue>>,
 }
 
@@ -67,12 +69,48 @@ impl MachineTlcModel {
                     ));
                 }
                 for value in values {
-                    validate_named(value, name, bindings, 0)?;
+                    validate_profile_value(value, name, bindings)?;
                 }
             }
         }
         Ok(())
     }
+}
+
+// Preserve real named-type lookup, including names beginning with SetOf.
+// Derived sets add no new public profile field or recursive override policy.
+fn validate_profile_value(
+    value: &TlcValue,
+    name: &NamedTypeId,
+    bindings: &[NamedTypeBinding],
+) -> Result<(), String> {
+    if bindings.iter().any(|binding| binding.name == *name) {
+        return validate_named(value, name, bindings, 0);
+    }
+    let Some(element) = name.as_str().strip_prefix("SetOf") else {
+        return validate_named(value, name, bindings, 0);
+    };
+    let element = NamedTypeId::parse(element)
+        .map_err(|_| format!("model domain refers to unknown derived set {name}"))?;
+    if !bindings.iter().any(|binding| binding.name == element) {
+        return Err(format!(
+            "model domain refers to unknown named type {element}"
+        ));
+    }
+    let TlcValue::Set(values) = value else {
+        return Err(format!(
+            "model derived set {name} has incorrect value shape"
+        ));
+    };
+    if has_duplicates(values) {
+        return Err(format!(
+            "model derived set {name} contains duplicate elements"
+        ));
+    }
+    for value in values {
+        validate_named(value, &element, bindings, 0)?;
+    }
+    Ok(())
 }
 
 fn has_duplicates(values: &[TlcValue]) -> bool {
@@ -124,6 +162,15 @@ fn value_of_type(
         (TypeRef::Option(inner), TlcValue::Some(value)) => {
             value_of_type(value, inner, bindings, depth + 1)
         }
+        (TypeRef::Set(inner), TlcValue::Set(values)) => {
+            !has_duplicates(values)
+                && values
+                    .iter()
+                    .all(|value| value_of_type(value, inner, bindings, depth + 1))
+        }
+        // TlcValue has no map or sequence literal representation. Do not
+        // reinterpret records or sets as one in a typed structural field.
+        (TypeRef::Map(_, _) | TypeRef::Seq(_), _) => false,
         _ => false,
     }
 }
@@ -159,6 +206,8 @@ fn validate_named(
             for field in fields {
                 let v = values.get(&field.name).ok_or_else(|| format!("model record {name} is missing {}", field.name))?;
                 match (&field.atom, v) {
+                    (TypePathStructFieldAtom::Typed(ty), v)
+                        if holds_tlc_literals(v) && value_of_type(v, ty, bindings, depth + 1) => {},
                     (TypePathStructFieldAtom::String, TlcValue::String(_)) | (TypePathStructFieldAtom::OptionalNamed(_), TlcValue::None) => {},
                     (TypePathStructFieldAtom::Named(inner), v) => validate_named(v, inner, bindings, depth + 1)?,
                     (TypePathStructFieldAtom::OptionalNamed(inner), TlcValue::Some(v)) => validate_named(v, inner, bindings, depth + 1)?,

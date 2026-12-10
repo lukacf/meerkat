@@ -39,6 +39,7 @@ pub mod durable_decision;
 pub mod forked_participant_lifecycle;
 pub mod grant_authority;
 pub mod host_store_writer_fence;
+mod meerkat_handoff_tlc;
 pub mod meerkat_machine;
 pub mod mob_host_binding_authority;
 pub mod mob_hosted_set_lifecycle;
@@ -67,7 +68,7 @@ pub mod workgraph_lifecycle;
 use crate::identity::{EffectVariantId, InputVariantId, SignalVariantId, TransitionId};
 use crate::{
     CommandPlanSchema, EffectClosureSchema, MachineSchema, NamedTypeBinding, RustBinding,
-    TypePathEnumPayloadField, TypePathEnumStructuralVariant, TypePathStructField,
+    TypePathEnumPayloadField, TypePathEnumStructuralVariant, TypePathStructField, TypeRef,
 };
 
 pub struct MachineSchemaMetadata {
@@ -1568,6 +1569,12 @@ pub fn dsl_meerkat_machine_production_schema() -> MachineSchema {
 }
 
 pub fn meerkat_machine_schema_metadata() -> MachineSchemaMetadata {
+    #[allow(clippy::expect_used)]
+    let named_field_type = |name| {
+        TypeRef::Named(
+            crate::identity::NamedTypeId::parse(name).expect("fixed structural field type"),
+        )
+    };
     let mut metadata = machine_schema_metadata(
         vec![
             NamedTypeBinding::u64("BoundarySequence"),
@@ -3155,14 +3162,92 @@ pub fn meerkat_machine_schema_metadata() -> MachineSchemaMetadata {
                 &["AppendContentAndRun"],
             ),
             NamedTypeBinding::string("SessionId"),
-            NamedTypeBinding::string("SessionLlmCapabilitySurface"),
+            NamedTypeBinding::type_path_struct(
+                "SessionLlmCapabilitySurface",
+                "crate::catalog::dsl::meerkat_machine::SessionLlmCapabilitySurface",
+                vec![
+                    TypePathStructField::typed("supports_temperature", TypeRef::Bool),
+                    TypePathStructField::typed("supports_thinking", TypeRef::Bool),
+                    TypePathStructField::typed("supports_reasoning", TypeRef::Bool),
+                    TypePathStructField::typed("inline_video", TypeRef::Bool),
+                    TypePathStructField::typed("vision", TypeRef::Bool),
+                    TypePathStructField::typed("image_input", TypeRef::Bool),
+                    TypePathStructField::typed("image_tool_results", TypeRef::Bool),
+                    TypePathStructField::typed("supports_web_search", TypeRef::Bool),
+                    TypePathStructField::typed("image_generation", TypeRef::Bool),
+                    TypePathStructField::typed("realtime", TypeRef::Bool),
+                    TypePathStructField::typed(
+                        "call_timeout_secs",
+                        TypeRef::Option(Box::new(TypeRef::U64)),
+                    ),
+                ],
+            ),
             NamedTypeBinding::string_enum(
                 "SessionLlmCapabilitySurfaceStatus",
                 &["Unresolved", "Resolved"],
             ),
-            NamedTypeBinding::string("SessionLlmIdentity"),
-            NamedTypeBinding::string("SessionToolVisibilityDelta"),
-            NamedTypeBinding::string("SessionToolVisibilityState"),
+            NamedTypeBinding::type_path_struct(
+                "SessionLlmIdentity",
+                "crate::catalog::dsl::meerkat_machine::SessionLlmIdentity",
+                vec![
+                    TypePathStructField::string("model"),
+                    TypePathStructField::named("provider", "Provider"),
+                    TypePathStructField::typed(
+                        "self_hosted_server_id",
+                        TypeRef::Option(Box::new(TypeRef::String)),
+                    ),
+                    TypePathStructField::typed(
+                        "provider_params_repr",
+                        TypeRef::Option(Box::new(TypeRef::String)),
+                    ),
+                    TypePathStructField::optional_named("auth_binding", "AuthBindingRef"),
+                ],
+            ),
+            NamedTypeBinding::type_path_struct(
+                "SessionToolVisibilityDelta",
+                "crate::catalog::dsl::meerkat_machine::SessionToolVisibilityDelta",
+                vec![
+                    TypePathStructField::named("previous_capability_base_filter", "ToolFilter"),
+                    TypePathStructField::named("current_capability_base_filter", "ToolFilter"),
+                    TypePathStructField::typed("committed_visible_set_changed", TypeRef::Bool),
+                    TypePathStructField::typed("revision_bumped", TypeRef::Bool),
+                ],
+            ),
+            NamedTypeBinding::type_path_struct(
+                "SessionToolVisibilityState",
+                "crate::catalog::dsl::meerkat_machine::SessionToolVisibilityState",
+                vec![
+                    TypePathStructField::named("capability_base_filter", "ToolFilter"),
+                    TypePathStructField::named("inherited_base_filter", "ToolFilter"),
+                    TypePathStructField::named("policy_base_filter", "ToolFilter"),
+                    TypePathStructField::named("active_filter", "ToolFilter"),
+                    TypePathStructField::named("staged_filter", "ToolFilter"),
+                    TypePathStructField::typed(
+                        "active_requested_deferred_names",
+                        TypeRef::Set(Box::new(named_field_type("ToolName"))),
+                    ),
+                    TypePathStructField::typed(
+                        "staged_requested_deferred_names",
+                        TypeRef::Set(Box::new(named_field_type("ToolName"))),
+                    ),
+                    TypePathStructField::typed("active_revision", TypeRef::U64),
+                    TypePathStructField::typed("staged_revision", TypeRef::U64),
+                    TypePathStructField::typed(
+                        "requested_witnesses",
+                        TypeRef::Map(
+                            Box::new(named_field_type("ToolName")),
+                            Box::new(named_field_type("ToolVisibilityWitness")),
+                        ),
+                    ),
+                    TypePathStructField::typed(
+                        "filter_witnesses",
+                        TypeRef::Map(
+                            Box::new(named_field_type("ToolName")),
+                            Box::new(named_field_type("ToolVisibilityWitness")),
+                        ),
+                    ),
+                ],
+            ),
             NamedTypeBinding::string_enum("SupervisorBindingKind", &["Unbound", "Bound"]),
             NamedTypeBinding::string("SurfaceDeltaOperation"),
             NamedTypeBinding::string("SurfaceDeltaPhase"),
@@ -3331,7 +3416,8 @@ pub fn meerkat_machine_schema_metadata() -> MachineSchemaMetadata {
         ],
         input_variant_ids(MEERKAT_MACHINE_RUNTIME_INTERNAL_INPUTS),
     )
-    .with_ci_step_limit(1);
+    .with_ci_step_limit(1)
+    .with_tlc_model(meerkat_handoff_tlc::model());
     metadata.command_plans = meerkat_queue_to_run_command_plans();
     metadata
 }

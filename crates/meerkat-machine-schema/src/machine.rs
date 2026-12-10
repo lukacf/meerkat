@@ -745,6 +745,15 @@ impl MachineSchema {
         {
             let mut referenced: IndexSet<String> = IndexSet::new();
             collect_enum_type_references_machine(self, &mut referenced);
+            for binding in &self.named_types {
+                if let RustTypeAtom::TypePathStruct { fields, .. } = &binding.rust {
+                    for field in fields {
+                        if let crate::TypePathStructFieldAtom::Typed(ty) = &field.atom {
+                            collect_enum_type_references_type(ty, &mut referenced);
+                        }
+                    }
+                }
+            }
             for name in &referenced {
                 let Some(binding) = self
                     .named_types
@@ -953,7 +962,7 @@ pub enum FieldDisclosure {
     Redacted,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum TypeRef {
     Bool,
     U32,
@@ -2009,6 +2018,9 @@ fn collect_named_type_references_binding(binding: &NamedTypeBinding, out: &mut I
                     out.insert(name.as_str().to_owned());
                 }
                 crate::TypePathStructFieldAtom::String => {}
+                crate::TypePathStructFieldAtom::Typed(ty) => {
+                    collect_named_type_references_type(ty, out);
+                }
             }
         }
     }

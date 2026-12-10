@@ -101827,6 +101827,9 @@ fn mob_modeled_named_kernel_value(
                     .get(field.name.as_str())
                     .ok_or_else(|| format!("`{name}` value lacks field `{}`", field.name))?;
                 let decoded = match &field.atom {
+                    TypePathStructFieldAtom::Typed(ty) => {
+                        mob_modeled_kernel_value_from_json(schema, ty, item)?
+                    }
                     TypePathStructFieldAtom::String => KernelValue::String(
                         item.as_str()
                             .ok_or_else(|| {

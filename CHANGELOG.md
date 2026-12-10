@@ -35,7 +35,39 @@ them.
 
 ## [Unreleased]
 
+### Added
+
+- One controller restart is exercised with two recoveries at once: a turn
+  pending on a member host that lost its outcome record, and an agent record
+  of a later form in the controller's identity store. A new `meerkat-mob`
+  row shows that the resumed controller keeps the turn pending as the same
+  turn and names the one unreadable agent with its stored record left as
+  written, and that, once the member host records again, the member's
+  refused run is reported once and no remote turn outcome is owed. Tests
+  only; no product line changes.
+
+- Recovery controls cover terminal supervisor rotations alongside
+  distinct-ID terminal history and verify rejection of malformed stored
+  rotation receipts.
+
+- RPC and Mob recovery controls verify that invalid host-constructed
+  finite-routing state is refused and valid recovery remains accepted.
+
+### Changed
+
+- The Ci transition-exclusivity audit limits MeerkatMachine's empty pair
+  domains to 81 and neither-seen pairs to 6, using the completed Ci census.
+  Deep limits remain unchanged.
+
+- Finite-routing persistence tests replay captured fixtures without waiting
+  for a host lease to expire, preserving the existing recovery checks.
+
 ### Fixed
+
+- TLA model generation preserves structural enum domains whose variants share
+  field names with different payload types, including terminal-operation
+  receipts. Distinct variant markers prevent TLC comparison errors without
+  dropping samples; Rust kernels and stored formats are unchanged.
 
 - A session that had loaded a tool from the catalog (`tool_catalog_load`) is
   built again on a runtime registration that outlived its session's task.
@@ -840,22 +872,6 @@ them.
   `HostStore::renew_fence` names the renews a store refuses in the same
   words.
 
-- One controller restart is exercised with two recoveries at once: a turn
-  pending on a member host that lost its outcome record, and an agent record
-  of a later form in the controller's identity store. A new `meerkat-mob`
-  row shows that the resumed controller keeps the turn pending as the same
-  turn and names the one unreadable agent with its stored record left as
-  written, and that, once the member host records again, the member's
-  refused run is reported once and no remote turn outcome is owed. Tests
-  only; no product line changes.
-
-- Recovery controls cover terminal supervisor rotations alongside
-  distinct-ID terminal history and verify rejection of malformed stored
-  rotation receipts.
-
-- RPC and Mob recovery controls verify that invalid host-constructed
-  finite-routing state is refused and valid recovery remains accepted.
-
 ### Changed
 
 - `meerkat-core`, host store implementers: statements about the fence that
@@ -1318,19 +1334,7 @@ them.
   skill engine, is not given it and keeps the earlier text. The tools answer
   as before.
 
-- The Ci transition-exclusivity audit limits MeerkatMachine's empty pair
-  domains to 81 and neither-seen pairs to 6, using the completed Ci census.
-  Deep limits remain unchanged.
-
-- Finite-routing persistence tests replay captured fixtures without waiting
-  for a host lease to expire, preserving the existing recovery checks.
-
 ### Fixed
-
-- TLA model generation preserves structural enum domains whose variants share
-  field names with different payload types, including terminal-operation
-  receipts. Distinct variant markers prevent TLC comparison errors without
-  dropping samples; Rust kernels and stored formats are unchanged.
 
 - Finite model-switch approval refusals retain their existing priority over
   scoped conflicts.

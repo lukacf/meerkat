@@ -303,7 +303,7 @@ schedule that fires its deadline.
 
 **Version note for bare agent names.** In 0.9.21 a deadline wake owed to
 an item holder named only by an agent name stayed `owed`, even after a
-restart. On main after 0.9.21, the host can resolve that name to one eligible
+restart. In 0.9.22, the host can resolve that name to one eligible
 member in the mob that owns the realm, within seven days of the deadline.
 A host without a name resolver cannot deliver it. On upgrade, the same rule
 applies to wakes already owed: a recent one can arrive late. Check the

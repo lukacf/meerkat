@@ -2,6 +2,10 @@ import { describe, expect, test } from "vitest";
 
 import {
   BACKGROUND_JOB_TERMINAL_STATUSES,
+  CONTENT_BLOCK_TYPES,
+  IMAGE_SOURCES,
+  TOOL_CONFIG_STATUS_KINDS,
+  VIDEO_SOURCES,
   EXTERNAL_TOOL_DELTA_PHASES,
   SENDER_CONTENT_TAINTS,
   SYSTEM_NOTICE_DIRECTIONS,
@@ -173,6 +177,58 @@ describe("the projection's vocabularies equal the Core wire schema's", () => {
     test(name, () => {
       expect(list, `${name} list`).toBeDefined();
       expect([...(list ?? [])].sort()).toEqual([...schemaDomain(name)].sort());
+    });
+  }
+});
+
+/** The tag values of a tagged union: the const of `tag` under each oneOf
+ * member's properties. */
+function tags(members: unknown, tag: string): Set<string> {
+  const found = new Set<string>();
+  for (const member of Array.isArray(members) ? members : []) {
+    const value = (member as { properties?: Record<string, { const?: unknown }> }).properties?.[tag]?.const;
+    if (typeof value === "string") found.add(value);
+  }
+  return found;
+}
+
+/** The definition named `name` (the first place the schema defines it). */
+function definition(name: string): Record<string, unknown> {
+  let found: Record<string, unknown> | undefined;
+  const walk = (node: unknown) => {
+    if (found || !node || typeof node !== "object") return;
+    if (Array.isArray(node)) { node.forEach(walk); return; }
+    const object = node as Record<string, unknown>;
+    const defs = object.$defs as Record<string, Record<string, unknown>> | undefined;
+    if (defs && defs[name]) { found = defs[name]; return; }
+    for (const value of Object.values(object)) walk(value);
+  };
+  walk(WIRE_TYPES);
+  expect(found, `schema definition ${name}`).toBeDefined();
+  return found!;
+}
+
+/** The nested source tags of one ContentBlock member (image or video). */
+function contentSources(type: string): Set<string> {
+  const members = definition("ContentBlock").oneOf as Array<Record<string, unknown>>;
+  const member = members.find(entry =>
+    (entry.properties as Record<string, { const?: unknown }> | undefined)?.type?.const === type);
+  expect(member, `ContentBlock member ${type}`).toBeDefined();
+  return tags(member!.oneOf, "source");
+}
+
+describe("the projection's tagged unions accept exactly the Core wire schema's tags", () => {
+  for (const [name, list, schema] of [
+    ["ContentBlock[type]", CONTENT_BLOCK_TYPES, () => tags(definition("ContentBlock").oneOf, "type")],
+    ["ToolConfigChangeStatus[kind]", TOOL_CONFIG_STATUS_KINDS,
+      () => tags(definition("ToolConfigChangeStatus").oneOf, "kind")],
+    ["ContentBlock image[source]", IMAGE_SOURCES, () => contentSources("image")],
+    ["ContentBlock video[source]", VIDEO_SOURCES, () => contentSources("video")],
+  ] as const) {
+    test(name, () => {
+      const expected = schema();
+      expect(expected.size, `${name} in the schema`).toBeGreaterThan(0);
+      expect([...list].sort()).toEqual([...expected].sort());
     });
   }
 });

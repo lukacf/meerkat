@@ -77,36 +77,55 @@ const phase = (value: unknown) => oneOf(value, EXTERNAL_TOOL_DELTA_PHASES);
 // Validate the Core wire shape before a complete image can invalidate existing
 // rows. Core's SystemNoticeBlock decoder preserves unknown block tags, while
 // known tags and SystemNoticeKind use their typed contracts.
+// Each closed tagged union below is one table of validators keyed by its tag,
+// so its exported list of tags is exactly the set it accepts.
+const IMAGE_SOURCE_VALIDATORS: Record<string, (block: RecordValue) => boolean> = {
+  inline: block => string(block.data),
+  blob: block => string(block.blob_id),
+};
+const VIDEO_SOURCE_VALIDATORS: Record<string, (block: RecordValue) => boolean> = {
+  inline: block => string(block.data),
+  uri: block => string(block.uri),
+};
+export const IMAGE_SOURCES = Object.keys(IMAGE_SOURCE_VALIDATORS);
+export const VIDEO_SOURCES = Object.keys(VIDEO_SOURCE_VALIDATORS);
+const tagged = (table: Record<string, (block: RecordValue) => boolean>, tag: unknown, block: RecordValue) =>
+  string(tag) && Object.hasOwn(table, tag) && table[tag](block);
+
+const CONTENT_BLOCK_VALIDATORS: Record<string, (block: RecordValue) => boolean> = {
+  text: block => string(block.text),
+  image: block => string(block.media_type) && tagged(IMAGE_SOURCE_VALIDATORS, block.source, block),
+  video: block => string(block.media_type) && ordinal(block.duration_ms)
+    && tagged(VIDEO_SOURCE_VALIDATORS, block.source, block),
+  structured: block => Object.hasOwn(block, "data"),
+  skill_context: block => {
+    const key = record(block.skill_key);
+    return string(block.text) && !!key && uuid(key.source_uuid) && string(key.skill_name)
+      && /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(key.skill_name);
+  },
+};
+/** The content block types a notice's content may hold (schema ContentBlock). */
+export const CONTENT_BLOCK_TYPES = Object.keys(CONTENT_BLOCK_VALIDATORS);
+
 function contentBlock(value: unknown): boolean {
   const block = record(value);
-  if (!block) return false;
-  switch (block.type) {
-    case "text": return string(block.text);
-    case "image": return string(block.media_type) && (block.source === "inline" ? string(block.data)
-      : block.source === "blob" && string(block.blob_id));
-    case "video": return string(block.media_type) && ordinal(block.duration_ms)
-      && (block.source === "inline" ? string(block.data) : block.source === "uri" && string(block.uri));
-    case "structured": return Object.hasOwn(block, "data");
-    case "skill_context": {
-      const key = record(block.skill_key);
-      return string(block.text) && !!key && uuid(key.source_uuid) && string(key.skill_name)
-        && /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(key.skill_name);
-    }
-    default: return false;
-  }
+  return !!block && tagged(CONTENT_BLOCK_VALIDATORS, block.type, block);
 }
+
+const TOOL_CONFIG_STATUS_VALIDATORS: Record<string, (status: RecordValue) => boolean> = {
+  boundary_applied: status => boolean(status.base_changed) && boolean(status.visible_changed)
+    && ordinal(status.revision),
+  deferred_catalog_delta: status => ordinal(status.added_hidden_count)
+    && ordinal(status.removed_hidden_count) && ordinal(status.pending_source_count),
+  warning_failed_closed: status => string(status.error),
+  external_tool_delta: status => phase(status.phase) && optional(status.detail, string),
+};
+/** The tool-config status kinds (schema ToolConfigChangeStatus). */
+export const TOOL_CONFIG_STATUS_KINDS = Object.keys(TOOL_CONFIG_STATUS_VALIDATORS);
 
 function toolConfigStatus(value: unknown): boolean {
   const status = record(value);
-  if (!status) return false;
-  switch (status.kind) {
-    case "boundary_applied": return boolean(status.base_changed) && boolean(status.visible_changed) && ordinal(status.revision);
-    case "deferred_catalog_delta": return ordinal(status.added_hidden_count)
-      && ordinal(status.removed_hidden_count) && ordinal(status.pending_source_count);
-    case "warning_failed_closed": return string(status.error);
-    case "external_tool_delta": return phase(status.phase) && optional(status.detail, string);
-    default: return false;
-  }
+  return !!status && tagged(TOOL_CONFIG_STATUS_VALIDATORS, status.kind, status);
 }
 
 // Core 0.9.4 writes the tool-config lifecycle bit as `settled`; rows that 0.9.3

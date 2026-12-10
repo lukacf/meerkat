@@ -175,12 +175,20 @@ class ReleaseVersionScriptsTests(unittest.TestCase):
 
         self.run_command("scripts/verify-version-parity.sh")
 
-    def test_release_hook_stages_the_pins_it_moves_in_the_other_products(self):
-        # In the repository that holds Meta beside the other products, the bump
-        # moves their pins on Meta's packages: the top level's pin check runs
-        # with --write and prints each manifest it changed. Those files are
-        # outside Meta's root, and the hook stages them with its own: nothing
-        # the hook changed stays modified and out of the index.
+    ROOT_MODULE = b'module(name = "meerkat", version = "0.7.0")\n'
+    PUBLISHED_INPUT = "meta/installer/release/inputs.json"
+
+    def joined_repository(self, files=None, published=None):
+        """The repository that holds Meta beside the other products, as one commit.
+
+        Meta's fixture stands under meta/. The top level holds the pin check
+        with its configuration, the only Bazel module, and two Connect
+        manifests that pin Meta's packages. `files` adds further files by
+        their path from the top level. `published` adds a published release
+        input that names that Meta release, with what the check reads to judge
+        it: the products, and Meta's changelog, which stamps 0.8.0 and 0.7.9,
+        so that 0.8.0 is the release before the 0.8.1 the hook bumps to.
+        """
         holder = tempfile.TemporaryDirectory()
         self.addCleanup(holder.cleanup)
         top = Path(holder.name)
@@ -190,17 +198,54 @@ class ReleaseVersionScriptsTests(unittest.TestCase):
             ignore=shutil.ignore_patterns(".git", "target", "MODULE.bazel"),
         )
         # In the joined repository Core owns the only Bazel module.
-        root_module = top / "MODULE.bazel"
-        root_module_bytes = b'module(name = "meerkat", version = "0.7.0")\n'
-        root_module.write_bytes(root_module_bytes)
+        (top / "MODULE.bazel").write_bytes(self.ROOT_MODULE)
         (top / "scripts").mkdir()
         shutil.copy2(
             SCRIPTS.parent.parent / "scripts/check_inrepo_version_pins.py",
             top / "scripts/check_inrepo_version_pins.py",
         )
-        (top / "Cargo.toml").write_text(
-            '[workspace]\nresolver = "3"\nmembers = ["meta/crates/meerkat-meta"]\n'
-        )
+        workspace = '[workspace]\nresolver = "3"\nmembers = ["meta/crates/meerkat-meta"]\n'
+        # As in the real configuration: the check's own description quotes
+        # example pins, which are no pins of this tree.
+        config = {
+            "schema_version": 1,
+            "allow": [
+                {
+                    "path": "scripts/check_inrepo_version_pins.py",
+                    "reason": "The check's own description quotes example pins.",
+                }
+            ],
+        }
+        files = dict(files or {})
+        if published is not None:
+            workspace += '\n[workspace.package]\nversion = "0.7.0"\n'
+            config["published_release_inputs"] = {
+                "reason": "A published release's assets are pinned after its publication.",
+                "paths": ["meta/installer/release/**"],
+            }
+            files["ci/products.json"] = json.dumps(
+                {
+                    "schema_version": 1,
+                    "products": [
+                        {"name": "core", "root": "", "tag_prefix": "v"},
+                        {"name": "meta", "root": "meta", "tag_prefix": "meta-v"},
+                    ],
+                }
+            )
+            files["meta/CHANGELOG.md"] = (
+                "# Changelog\n\n## [Unreleased]\n\n"
+                "## [0.8.0] - 2026-01-28\n\n- A note.\n\n"
+                "## [0.7.9] - 2026-01-27\n\n- A note.\n"
+            )
+            url = (
+                "https://github.com/lukacf/meerkat/releases/download/"
+                f"meta-v{published}/checksums.sha256"
+            )
+            files[self.PUBLISHED_INPUT] = (
+                json.dumps({"manifest": {"url": url}}, indent=2) + "\n"
+            )
+        files["ci/inrepo-version-pins.json"] = json.dumps(config, indent=2) + "\n"
+        (top / "Cargo.toml").write_text(workspace)
         manifest = top / "connect/sdk/typescript/package.json"
         project = top / "connect/sdk/python/pyproject.toml"
         manifest.parent.mkdir(parents=True)
@@ -220,11 +265,129 @@ class ReleaseVersionScriptsTests(unittest.TestCase):
             '[project]\nname = "meerkat-toolkit"\nversion = "0.8.0"\n\n'
             '[project.optional-dependencies]\nnative-host = ["meerkat-meta==0.8.0"]\n'
         )
+        for path, text in files.items():
+            target = top / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(text)
         self.run_command("git", "init", "-q", cwd=top)
         self.run_command("git", "config", "user.email", "test@example.com", cwd=top)
         self.run_command("git", "config", "user.name", "Release Script Test", cwd=top)
         self.run_command("git", "add", ".", cwd=top)
         self.run_command("git", "commit", "-qm", "fixture", cwd=top)
+        return top
+
+    def release_in(self, top, check=True):
+        """Meta's release hook for 0.8.1, run from the top level of the joined repository."""
+        return self.run_command(
+            "meta/scripts/release-hook.sh",
+            "0.8.1",
+            cwd=top,
+            check=check,
+            extra_env={"DRY_RUN": "false"},
+        )
+
+    def staged_in(self, top):
+        return self.run_command(
+            "git", "diff", "--cached", "--name-only", cwd=top
+        ).stdout.splitlines()
+
+    def assertStoppedBeforeStaging(self, top, hook):
+        """The hook ended with the check's failure: the bump is made, nothing is staged, and a second run is not skipped."""
+        self.assertEqual(hook.returncode, 1, hook.stdout + hook.stderr)
+        self.assertIn(
+            "release-hook: the in-repo pin check fails on the bumped tree; nothing is staged",
+            hook.stderr,
+        )
+        self.assertNotIn("release-hook: staging SDK version files", hook.stdout)
+        self.assertEqual(self.staged_in(top), [])
+        self.assertFalse((top / "meta/.release-hook-done").exists())
+        # The stop comes after the bump, which a bump by hand still completes.
+        self.assertIn(
+            'version = "0.8.1"', (top / "meta/sdk/python/pyproject.toml").read_text()
+        )
+
+    def test_release_hook_stops_on_a_pin_the_bump_cannot_move(self):
+        # The bump moves the pins of dependency manifests and goes on past one
+        # it cannot move, here a requirement in prose. A release must not: the
+        # hook runs the top level's pin check on the bumped tree and stops
+        # before it stages anything. Without that step the release commit was
+        # made, and the pin first failed in the checks of its pull request.
+        readme = "connect/README.md"
+        top = self.joined_repository({readme: "Install `meerkat-meta==0.8.0`.\n"})
+
+        hook = self.release_in(top, check=False)
+
+        self.assertStoppedBeforeStaging(top, hook)
+        self.assertIn(
+            f"{readme}:1: requirement meerkat-meta==0.8.0: pins meerkat-meta 0.8.0, "
+            "below its version 0.8.1 in this tree",
+            hook.stderr,
+        )
+
+        # With the pin put right the same command completes and stages the release.
+        (top / readme).write_text("Install `meerkat-meta==0.8.1`.\n")
+        self.release_in(top)
+        staged = self.staged_in(top)
+        self.assertIn("meta/sdk/python/pyproject.toml", staged)
+        self.assertIn("connect/sdk/python/pyproject.toml", staged)
+        self.assertEqual((top / "meta/.release-hook-done").read_text(), "0.8.1\n")
+
+    def test_release_hook_stops_when_published_release_inputs_are_a_second_release_behind(self):
+        # Files that record a published release move only by a refresh after a
+        # publication. They may name the release before the version a bump
+        # moves to; one release further behind, the refresh after the last
+        # publication was skipped, and the bump of the next release stops in
+        # the hook, before a release commit is made.
+        top = self.joined_repository(published="0.7.9")
+
+        hook = self.release_in(top, check=False)
+
+        self.assertStoppedBeforeStaging(top, hook)
+        self.assertIn(
+            f"{self.PUBLISHED_INPUT}:3: release lukacf/meerkat release meta-v0.7.9: pins meta 0.7.9, "
+            "older than 0.8.0, the release before its version 0.8.1 in this tree (meta/CHANGELOG.md)",
+            hook.stderr,
+        )
+        self.assertIn(
+            "a published release input that is too far behind moves only when the inputs "
+            "are refreshed from a published release; --write moves none",
+            hook.stderr,
+        )
+
+    def test_release_hook_passes_on_inputs_of_the_release_before_and_says_so_once(self):
+        # The ordinary release: the inputs were refreshed from the last
+        # publication, so they name the release before the new version. The
+        # hook completes, and what the check says about them is printed once,
+        # by the bump: the hook's own run of the check prints only a failure.
+        top = self.joined_repository(published="0.8.0")
+
+        hook = self.release_in(top)
+
+        self.assertEqual(hook.stderr.count("WARNING"), 1, hook.stderr)
+        self.assertIn(
+            "WARNING: 1 published release input pin(s) name meta 0.8.0", hook.stderr
+        )
+        self.assertNotIn("the in-repo pin check fails", hook.stderr)
+        self.assertEqual(
+            hook.stdout.count("check_inrepo_version_pins: every in-repo pin names its version in this tree"),
+            1,
+            hook.stdout,
+        )
+        self.assertIn("release-hook: checking the in-repo version pins", hook.stdout)
+        self.assertIn("meta/sdk/python/pyproject.toml", self.staged_in(top))
+        self.assertEqual((top / "meta/.release-hook-done").read_text(), "0.8.1\n")
+
+    def test_release_hook_stages_the_pins_it_moves_in_the_other_products(self):
+        # In the repository that holds Meta beside the other products, the bump
+        # moves their pins on Meta's packages: the top level's pin check runs
+        # with --write and prints each manifest it changed. Those files are
+        # outside Meta's root, and the hook stages them with its own: nothing
+        # the hook changed stays modified and out of the index.
+        top = self.joined_repository()
+        root_module = top / "MODULE.bazel"
+        root_module_bytes = self.ROOT_MODULE
+        manifest = top / "connect/sdk/typescript/package.json"
+        project = top / "connect/sdk/python/pyproject.toml"
 
         hook = self.run_command(
             "meta/scripts/release-hook.sh",

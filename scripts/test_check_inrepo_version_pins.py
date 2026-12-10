@@ -1418,6 +1418,17 @@ class BumpTests(unittest.TestCase):
         bump = (SCRIPTS.parent / "meta/scripts/bump-sdk-versions.sh").read_text()
         self.assertEqual(bump.count('"$TOPLEVEL/scripts/check_inrepo_version_pins.py" --root "$TOPLEVEL" --write'), 1)
 
+    def test_the_meta_release_hook_runs_this_check_on_the_bumped_tree_before_it_stages(self):
+        # The bump goes on past a pin its --write cannot move; Meta's release hook then reads the
+        # tree as bumped, without --write, and its failure ends the hook before the first `git add`.
+        hook = (SCRIPTS.parent / "meta/scripts/release-hook.sh").read_text()
+        check = 'python3 "$TOPLEVEL/scripts/check_inrepo_version_pins.py" --root "$TOPLEVEL"'
+        self.assertEqual(hook.count(check), 1)
+        self.assertNotIn(check + " --write", hook)
+        self.assertLess(hook.index('"$ROOT/scripts/bump-sdk-versions.sh" "$VERSION"'), hook.index(check))
+        self.assertLess(hook.index(check), hook.index("git add"))
+        self.assertLess(hook.index(check), hook.index('echo "$VERSION" > "$SENTINEL"'))
+
     def test_the_docs_stamper_leaves_the_attestation_example_a_release_archive_name(self):
         # The deploying guide verifies an rkat release archive, named
         # rkat-<version>-<target>.tar.gz; stamping the docs at a bump keeps it one.

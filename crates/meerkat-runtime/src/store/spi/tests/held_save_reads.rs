@@ -4,13 +4,16 @@
 //! until its batch settled. These rows hold a save's batch at the host and
 //! read the same session meanwhile. The reads a session read makes answer
 //! the committed state, the state the host holds, at once; a read outside
-//! that list still waits for the batch.
+//! that list still waits for the batch. A session at rest, whose body is on
+//! the host when its save begins, answers its status at once and its
+//! document once the save has loaded the body.
 
 use meerkat_core::SessionLifecycleTerminal;
 use meerkat_core::lifecycle::RunId;
 use meerkat_core::types::{Message, UserMessage};
 
 use super::*;
+use crate::store::memory::journal_image::BOOT_FACTS_KEY;
 use crate::store::recovery_obligation::scan_contract;
 use crate::store::{
     PreparedWholeBlobProvisionalTail, SerializedSessionSnapshot, WholeBlobStoreAuthority,
@@ -55,10 +58,69 @@ async fn told<T: std::fmt::Debug>(
         return WAITED.to_string();
     }
     match answer {
-        Ok(Ok(value)) => format!("{value:?}"),
-        Ok(Err(error)) => format!("refused: {error:?}"),
+        Ok(answer) => text_of(answer),
         Err(_) => WAITED.to_string(),
     }
+}
+
+/// A store read's answer as text.
+fn text_of<T: std::fmt::Debug>(answer: Result<T, RuntimeStoreError>) -> String {
+    match answer {
+        Ok(value) => format!("{value:?}"),
+        Err(error) => format!("refused: {error:?}"),
+    }
+}
+
+/// What the read `name` of [`COMMITTED_READS`] answers for one session, as
+/// text, however long it takes.
+async fn answer_of(store: &SpiRuntimeStore, id: &LogicalRuntimeId, name: &'static str) -> String {
+    match name {
+        "load_committed_whole_blob_bytes" => text_of(
+            store
+                .session_authority_ops()
+                .load_committed_whole_blob_bytes(id)
+                .await,
+        ),
+        "load_committed_whole_blob_snapshot" => {
+            text_of(store.load_committed_whole_blob_snapshot(id).await)
+        }
+        "load_machine_lifecycle_record" => text_of(store.load_machine_lifecycle_record(id).await),
+        "load_runtime_session_catalog_entry" => {
+            text_of(store.load_runtime_session_catalog_entry(id).await)
+        }
+        "load_session_boundary_authority" => {
+            text_of(store.load_session_boundary_authority(id).await)
+        }
+        "load_session_resume_observation" => {
+            text_of(store.load_session_resume_observation(id).await)
+        }
+        "load_whole_blob_store_authority" => {
+            text_of(store.load_whole_blob_store_authority(id).await)
+        }
+        "observe_machine_lifecycle" => text_of(store.observe_machine_lifecycle(id).await),
+        other => panic!("{other} is not a read of the list"),
+    }
+}
+
+/// The reads `names` of [`COMMITTED_READS`] of one session, one after the
+/// other, each by its method name with what it answered: [`WAITED`] when it
+/// did not answer within [`AT_ONCE`], or only after the paused clock moved.
+async fn reads_of(
+    store: &SpiRuntimeStore,
+    id: &LogicalRuntimeId,
+    names: &[&'static str],
+) -> BTreeMap<&'static str, String> {
+    let mut reads = BTreeMap::new();
+    for &name in names {
+        let started = tokio::time::Instant::now();
+        let answer = tokio::time::timeout(AT_ONCE, answer_of(store, id, name)).await;
+        let answer = match answer {
+            Ok(answer) if tokio::time::Instant::now() == started => answer,
+            _ => WAITED.to_string(),
+        };
+        reads.insert(name, answer);
+    }
+    reads
 }
 
 /// The reads of [`COMMITTED_READS`] of one session, each by its method name
@@ -67,50 +129,18 @@ pub(super) async fn committed_reads(
     store: &SpiRuntimeStore,
     id: &LogicalRuntimeId,
 ) -> BTreeMap<&'static str, String> {
-    let mut reads = BTreeMap::new();
-    reads.insert(
-        "load_whole_blob_store_authority",
-        told(store.load_whole_blob_store_authority(id)).await,
-    );
-    reads.insert(
-        "load_session_boundary_authority",
-        told(store.load_session_boundary_authority(id)).await,
-    );
-    reads.insert(
-        "load_session_resume_observation",
-        told(store.load_session_resume_observation(id)).await,
-    );
-    reads.insert(
-        "load_runtime_session_catalog_entry",
-        told(store.load_runtime_session_catalog_entry(id)).await,
-    );
-    reads.insert(
-        "load_committed_whole_blob_snapshot",
-        told(store.load_committed_whole_blob_snapshot(id)).await,
-    );
-    reads.insert(
-        "load_committed_whole_blob_bytes",
-        told(
-            store
-                .session_authority_ops()
-                .load_committed_whole_blob_bytes(id),
-        )
-        .await,
-    );
-    reads.insert(
-        "load_machine_lifecycle_record",
-        told(store.load_machine_lifecycle_record(id)).await,
-    );
-    reads.insert(
-        "observe_machine_lifecycle",
-        told(store.observe_machine_lifecycle(id)).await,
-    );
-    assert_eq!(
-        reads.keys().copied().collect::<Vec<_>>(),
-        COMMITTED_READS.to_vec(),
-        "the rows read the list they name"
-    );
-    reads
+    reads_of(store, id, &COMMITTED_READS).await
+}
+
+/// Start the read `name` of [`COMMITTED_READS`] on a task of its own, for a
+/// row that lets it wait: the task answers what the read answered, as text.
+fn start_read(
+    store: &Arc<SpiRuntimeStore>,
+    id: &LogicalRuntimeId,
+    name: &'static str,
+) -> tokio::task::JoinHandle<String> {
+    let (store, id) = (Arc::clone(store), id.clone());
+    tokio::spawn(async move { answer_of(&store, &id, name).await })
 }
 
 /// The reads that waited, by name.
@@ -247,6 +277,59 @@ const LIFECYCLE_READS: [&str; 4] = [
     "load_session_resume_observation",
     "observe_machine_lifecycle",
 ];
+
+/// The reads of the list that answer a session's status: its catalog entry,
+/// its lifecycle record and what that record observes. Memory holds what
+/// they answer for every session of the realm, loaded or not.
+const STATUS_READS: [&str; 3] = [
+    "load_machine_lifecycle_record",
+    "load_runtime_session_catalog_entry",
+    "observe_machine_lifecycle",
+];
+
+/// The reads of the list that answer from a session's body: the document,
+/// its two authorities and the resume observation, which carries one of
+/// them. Memory holds the body only once it was loaded from the host.
+const BODY_READS: [&str; 5] = [
+    "load_committed_whole_blob_bytes",
+    "load_committed_whole_blob_snapshot",
+    "load_session_boundary_authority",
+    "load_session_resume_observation",
+    "load_whole_blob_store_authority",
+];
+
+/// Hold every read of a session's rows at the host from now on (the read
+/// that loads a body, and the fold of a session's rows), and answer the gate
+/// that lets one through.
+fn hold_body_reads(host: &TestHost) -> Arc<tokio::sync::Notify> {
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *host.session_read_gate.lock().unwrap() = Some(Arc::clone(&gate));
+    gate
+}
+
+/// Let the held read of a session's rows through, and every later one.
+fn release_body_reads(host: &TestHost, gate: &tokio::sync::Notify) {
+    *host.session_read_gate.lock().unwrap() = None;
+    gate.notify_one();
+}
+
+/// Wait until the host has one more read of a session's rows than `read`:
+/// `call` has the session's scope, and its read of the session's body is
+/// with the host, held at its gate. A call that ended before that fails the
+/// row with its outcome.
+async fn until_the_body_read_is_with_the_host<T: std::fmt::Debug>(
+    host: &TestHost,
+    read: u64,
+    call: &mut tokio::task::JoinHandle<Result<T, RuntimeStoreError>>,
+) {
+    while host.session_reads_started.load(Ordering::Acquire) == read {
+        if call.is_finished() {
+            let outcome = call.await;
+            panic!("the call ended before it read the session's body: {outcome:?}");
+        }
+        tokio::task::yield_now().await;
+    }
+}
 
 /// The next process over `host`. This process ends first: its store and its
 /// realm are gone, its lease is over, and a batch or an answer the host
@@ -1252,52 +1335,477 @@ async fn after_a_crash_the_host_holds_what_the_last_read_reported_or_a_later_sta
     }
 }
 
-// A session whose reads still wait for a save. The documents of a session
-// at rest are saved whole: its body was not in memory when that call took
-// its scope, so the call loads it and no committed state of it is at hand
-// for a reader. Its reads wait for the save as they did before, and answer
-// the session once the save has landed.
+// ---------------------------------------------------------------------
+// A session at rest: committed by an earlier process, its body on the host
+// in this one until a call loads it. After a restart that is the state of
+// every session recovery need not act on. A call that needs the body loads
+// it under the session's scope, and a save does so before it sends its
+// batch: the host is asked for the body, then for the batch.
+
+/// How the process that committed the session left it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Left {
+    /// As any save leaves it.
+    AsSaved,
+    /// With its documents as segments, on a host that then withdrew the
+    /// segmented layout.
+    Segmented,
+    /// With boot facts pinned as a writer pinned them before the ops
+    /// lifecycle's work was folded into them: the obligation scan lists
+    /// such a session as holding work until its next commit.
+    BeforeTheOpsFold,
+}
+
+/// A session at rest in a process that has not loaded it.
+struct AtRest {
+    host: Arc<TestHost>,
+    _realm: Arc<SpiRealm>,
+    store: Arc<SpiRuntimeStore>,
+    session: meerkat_core::Session,
+    runtime_id: LogicalRuntimeId,
+    /// What the reads of the list answered in the process that committed
+    /// the session: its committed state.
+    committed: BTreeMap<&'static str, String>,
+}
+
+/// A call on a session at rest, started with the host holding the read of
+/// the session's body and, after it, the call's batch.
+struct HeldAtRest<T> {
+    call: tokio::task::JoinHandle<Result<T, RuntimeStoreError>>,
+    body_reads: Arc<tokio::sync::Notify>,
+    commits: Arc<tokio::sync::Notify>,
+    /// The host's count of commits before the call.
+    sent: u64,
+}
+
+impl AtRest {
+    async fn open(left: Left) -> Self {
+        let host = Arc::new(TestHost::new());
+        host.declare_segmented_documents(left == Left::Segmented);
+        let opened = open(&host).await;
+        let (session, runtime_id, _base) = committed_session(&opened.1).await;
+        let committed = committed_reads(&opened.1, &runtime_id).await;
+        assert_eq!(
+            waited(&committed),
+            Vec::<&str>::new(),
+            "no save is in flight"
+        );
+        if left == Left::BeforeTheOpsFold {
+            // The folded form ends with one line break; the earlier form is
+            // the same facts without it.
+            let image = opened.1.export_runtime_for_test(&runtime_id.0).await;
+            let mut facts = Vec::clone(
+                image
+                    .get(BOOT_FACTS_KEY)
+                    .expect("the session's pinned boot facts"),
+            );
+            assert_eq!(
+                facts.pop(),
+                Some(b'\n'),
+                "the folded form ends with its marker"
+            );
+            commit_one(
+                &opened.0,
+                &ScopeId::new(crate::store::spi::RUNTIME_FAMILY, runtime_id.0.clone()),
+                ScopeDelta::Changes(vec![(BOOT_FACTS_KEY.into(), Some(Arc::new(facts)))]),
+            )
+            .await
+            .expect("the boot facts are pinned in the earlier form");
+        }
+        host.declare_segmented_documents(false);
+        let (realm, store) = reopen(&host, opened).await;
+        let store = Arc::new(store);
+        assert!(
+            !store.runtime_loaded_for_test(&runtime_id.0).await,
+            "the body stays on the host until a call loads it"
+        );
+        Self {
+            host,
+            _realm: realm,
+            store,
+            session,
+            runtime_id,
+            committed,
+        }
+    }
+
+    /// Start `call` with the host holding every read of a session's rows
+    /// and every commit, and wait until the host holds the read of the
+    /// session's body that `call` makes.
+    async fn start<T: std::fmt::Debug + Send + 'static>(
+        &self,
+        call: impl std::future::Future<Output = Result<T, RuntimeStoreError>> + Send + 'static,
+    ) -> HeldAtRest<T> {
+        let body_reads = hold_body_reads(&self.host);
+        let commits = hold_commits(&self.host);
+        let read = self.host.session_reads_started.load(Ordering::Acquire);
+        let sent = self.host.commits_started.load(Ordering::Acquire);
+        let mut call = tokio::spawn(call);
+        until_the_body_read_is_with_the_host(&self.host, read, &mut call).await;
+        assert_eq!(
+            self.host.commits_started.load(Ordering::Acquire),
+            sent,
+            "no batch is sent before the body is read"
+        );
+        HeldAtRest {
+            call,
+            body_reads,
+            commits,
+            sent,
+        }
+    }
+
+    /// The save of the session's next turn: a document commit.
+    fn document_commit(
+        &mut self,
+    ) -> impl std::future::Future<Output = Result<(), RuntimeStoreError>> + Send + 'static {
+        self.session
+            .push(Message::User(UserMessage::text("the next turn")));
+        let store = Arc::clone(&self.store);
+        let runtime_id = self.runtime_id.clone();
+        let snapshot = snapshot_of(&self.session);
+        async move { store.commit_session_snapshot(&runtime_id, snapshot).await }
+    }
+
+    /// The commit that retires the session's runtime: a lifecycle commit.
+    fn lifecycle_commit(
+        &self,
+    ) -> impl std::future::Future<Output = Result<(), RuntimeStoreError>> + Send + 'static {
+        let store = Arc::clone(&self.store);
+        let runtime_id = self.runtime_id.clone();
+        async move {
+            store
+                .commit_machine_lifecycle(
+                    &runtime_id,
+                    scan_contract::ended_lifecycle(RuntimeState::Retired),
+                    &[],
+                )
+                .await
+        }
+    }
+
+    /// The save of every session's documents whole.
+    fn whole_document_save(
+        &self,
+    ) -> impl std::future::Future<
+        Output = Result<crate::store::spi::WholeDocumentsReport, RuntimeStoreError>,
+    > + Send
+    + 'static {
+        let store = Arc::clone(&self.store);
+        async move { store.save_session_documents_whole().await }
+    }
+
+    /// Let the host answer the read of the body, and wait until the batch
+    /// of `held`'s call is with the host: the body is in memory by then.
+    async fn until_the_host_holds_the_batch<T: std::fmt::Debug>(&self, held: &mut HeldAtRest<T>) {
+        release_body_reads(&self.host, &held.body_reads);
+        until_the_batch_is_with_the_host(&self.host, held.sent, &mut held.call).await;
+    }
+
+    /// Let the host answer the batch, and wait for the call's answer.
+    async fn land<T: std::fmt::Debug>(&self, held: HeldAtRest<T>) -> T {
+        release_commits(&self.host, &held.commits);
+        held.call
+            .await
+            .expect("the call's task")
+            .expect("the call lands")
+    }
+
+    /// The reads of the session's status answer at once, and answer its
+    /// committed state.
+    async fn status_answers_the_committed_state(&self, when: &str) {
+        let status = reads_of(&self.store, &self.runtime_id, &STATUS_READS).await;
+        assert_eq!(
+            waited(&status),
+            Vec::<&str>::new(),
+            "these status reads of the session waited {when}"
+        );
+        assert_eq!(
+            differing(&status, &self.committed),
+            Vec::<&str>::new(),
+            "these status reads answered something other than the committed state {when}"
+        );
+    }
+
+    /// The status's half of a save of a session at rest, from the moment
+    /// the host holds the read of the body: the status reads answer the
+    /// committed state at once while the host holds that read, and again
+    /// while it holds the save's batch.
+    async fn the_status_answers_during_the_load_and_during_the_batch<T: std::fmt::Debug>(
+        &self,
+        held: &mut HeldAtRest<T>,
+    ) {
+        self.status_answers_the_committed_state("while the host held the read of its body")
+            .await;
+        assert!(!held.call.is_finished());
+        self.until_the_host_holds_the_batch(held).await;
+        self.status_answers_the_committed_state("while the host held the save's batch")
+            .await;
+        assert!(
+            !held.call.is_finished(),
+            "the host still holds the save's batch"
+        );
+    }
+
+    /// The document's half of a save of a session at rest, from the moment
+    /// the host holds the read of the body. A read built from the body
+    /// waits while the body is on the host. Once the body is in memory, with
+    /// the save's batch at the host, the reads begun during the load answer
+    /// the committed state, and so does every read begun then: none waits
+    /// for the batch.
+    async fn the_body_reads_wait_for_the_load_and_not_for_the_batch<T: std::fmt::Debug>(
+        &self,
+        held: &mut HeldAtRest<T>,
+    ) {
+        let begun_during_the_load: Vec<(&'static str, tokio::task::JoinHandle<String>)> =
+            BODY_READS
+                .iter()
+                .map(|&name| (name, start_read(&self.store, &self.runtime_id, name)))
+                .collect();
+        tokio::time::sleep(AT_ONCE).await;
+        for (name, read) in &begun_during_the_load {
+            assert!(
+                !read.is_finished(),
+                "{name} answered while the session's body was on the host"
+            );
+        }
+
+        self.until_the_host_holds_the_batch(held).await;
+        let the_body_is_in = tokio::time::Instant::now();
+        for (name, read) in begun_during_the_load {
+            let answer = tokio::time::timeout(AT_ONCE, read)
+                .await
+                .unwrap_or_else(|_| {
+                    panic!("{name}, begun while the body loaded, waited for the save's batch")
+                })
+                .expect("the read's task");
+            assert_eq!(
+                answer, self.committed[name],
+                "{name}, begun while the body loaded"
+            );
+        }
+        let during = committed_reads(&self.store, &self.runtime_id).await;
+        assert_eq!(
+            tokio::time::Instant::now(),
+            the_body_is_in,
+            "a read took time once the body was in memory"
+        );
+        assert!(
+            !held.call.is_finished(),
+            "the host still holds the save's batch"
+        );
+        assert_eq!(
+            waited(&during),
+            Vec::<&str>::new(),
+            "these reads of the session waited for the save's batch"
+        );
+        assert_eq!(
+            differing(&during, &self.committed),
+            Vec::<&str>::new(),
+            "these reads answered something other than the committed state during the save"
+        );
+    }
+}
+
+// The status of a session at rest whose save begins. Memory holds what the
+// status reads answer for every session, loaded or not, so they answer the
+// state before the save at once: while the host holds the read of the body
+// the save loads, and while it holds the save's batch. A document commit and
+// a lifecycle commit alike.
 #[tokio::test(start_paused = true)]
-async fn a_session_whose_documents_are_being_saved_whole_is_read_after_that_save() {
-    let host = Arc::new(TestHost::new());
-    host.declare_segmented_documents(true);
-    let opened = open(&host).await;
-    let (_session, runtime_id, _base) = committed_session(&opened.1).await;
-    let before = committed_reads(&opened.1, &runtime_id).await;
-    host.declare_segmented_documents(false);
-    let (_realm, store) = reopen(&host, opened).await;
-    let store = Arc::new(store);
-    assert!(
-        !store.runtime_loaded_for_test(&runtime_id.0).await,
-        "the body stays on the host until its first use"
-    );
-
-    let gate = hold_commits(&host);
-    let save = {
-        let store = Arc::clone(&store);
-        start_save(
-            &host,
-            async move { store.save_session_documents_whole().await },
-        )
-        .await
-    };
-    let during = committed_reads(&store, &runtime_id).await;
-    assert!(!save.is_finished(), "the host still holds the save's batch");
-    assert_eq!(
-        waited(&during),
-        COMMITTED_READS.to_vec(),
-        "every read of the session waits for the save of its documents"
-    );
-
-    release_commits(&host, &gate);
-    let report = save.await.unwrap().expect("the documents are saved whole");
-    assert_eq!(report.saved, vec![runtime_id.clone()]);
-    let after = committed_reads(&store, &runtime_id).await;
+async fn the_status_of_a_session_at_rest_answers_while_its_save_loads_its_body_and_while_the_host_holds_the_batch()
+ {
+    let mut at_rest = AtRest::open(Left::AsSaved).await;
+    let commit = at_rest.document_commit();
+    let mut held = at_rest.start(commit).await;
+    at_rest
+        .the_status_answers_during_the_load_and_during_the_batch(&mut held)
+        .await;
+    at_rest.land(held).await;
+    let after = committed_reads(&at_rest.store, &at_rest.runtime_id).await;
     assert_eq!(waited(&after), Vec::<&str>::new());
     assert_eq!(
-        differing(&after, &before),
+        differing(&after, &at_rest.committed),
+        DOCUMENT_READS.to_vec(),
+        "the new document shows once its batch landed"
+    );
+
+    let at_rest = AtRest::open(Left::AsSaved).await;
+    let mut held = at_rest.start(at_rest.lifecycle_commit()).await;
+    at_rest
+        .the_status_answers_during_the_load_and_during_the_batch(&mut held)
+        .await;
+    at_rest.land(held).await;
+    let after = committed_reads(&at_rest.store, &at_rest.runtime_id).await;
+    assert_eq!(waited(&after), Vec::<&str>::new());
+    assert_eq!(
+        differing(&after, &at_rest.committed),
+        LIFECYCLE_READS.to_vec(),
+        "the retired lifecycle shows once its batch landed"
+    );
+}
+
+// The document of a session at rest whose save begins. A read built from
+// the body cannot answer while the body is on the host: it waits for the
+// load, as a read of a session at rest always did. It does not wait for the
+// save's batch: once the body is in memory the reads begun during the load
+// answer the state before the save, and so does every read begun then,
+// while the host still holds the batch.
+#[tokio::test(start_paused = true)]
+async fn a_read_of_the_document_of_a_session_at_rest_waits_for_the_load_of_its_body_and_not_for_the_batch()
+ {
+    let mut at_rest = AtRest::open(Left::AsSaved).await;
+    let commit = at_rest.document_commit();
+    let mut held = at_rest.start(commit).await;
+    at_rest
+        .the_body_reads_wait_for_the_load_and_not_for_the_batch(&mut held)
+        .await;
+    at_rest.land(held).await;
+    let after = committed_reads(&at_rest.store, &at_rest.runtime_id).await;
+    assert_eq!(waited(&after), Vec::<&str>::new());
+    assert_eq!(
+        differing(&after, &at_rest.committed),
+        DOCUMENT_READS.to_vec(),
+        "the new document shows once its batch landed"
+    );
+}
+
+// The same two for the save of a session's documents whole, which takes the
+// session's scope without its body and reads the session's rows, then loads
+// the body and sends one batch. First the status.
+#[tokio::test(start_paused = true)]
+async fn the_status_of_a_session_at_rest_answers_while_its_documents_are_saved_whole() {
+    let at_rest = AtRest::open(Left::Segmented).await;
+    let mut held = at_rest.start(at_rest.whole_document_save()).await;
+    at_rest
+        .the_status_answers_during_the_load_and_during_the_batch(&mut held)
+        .await;
+    let report = at_rest.land(held).await;
+    assert_eq!(report.saved, vec![at_rest.runtime_id.clone()]);
+    let after = committed_reads(&at_rest.store, &at_rest.runtime_id).await;
+    assert_eq!(waited(&after), Vec::<&str>::new());
+    assert_eq!(
+        differing(&after, &at_rest.committed),
         Vec::<&str>::new(),
         "the session reads as it did before its documents were saved whole"
+    );
+}
+
+// Then the document: the reads built from the body wait while the host
+// holds the read of the session's rows, and answer once the body is in
+// memory, with the batch that saves the documents whole still at the host.
+#[tokio::test(start_paused = true)]
+async fn a_read_of_the_document_of_a_session_at_rest_does_not_wait_for_the_batch_that_saves_it_whole()
+ {
+    let at_rest = AtRest::open(Left::Segmented).await;
+    let mut held = at_rest.start(at_rest.whole_document_save()).await;
+    at_rest
+        .the_body_reads_wait_for_the_load_and_not_for_the_batch(&mut held)
+        .await;
+    let report = at_rest.land(held).await;
+    assert_eq!(report.saved, vec![at_rest.runtime_id.clone()]);
+    let after = committed_reads(&at_rest.store, &at_rest.runtime_id).await;
+    assert_eq!(waited(&after), Vec::<&str>::new());
+    assert_eq!(
+        differing(&after, &at_rest.committed),
+        Vec::<&str>::new(),
+        "the session reads as it did before its documents were saved whole"
+    );
+}
+
+// A session whose pinned boot facts predate the ops fold. The open keeps
+// its body on the host and lists it as holding work, since its boot facts
+// may leave work out. Its catalog entry and lifecycle record are in memory
+// like any session's, so its status answers during a save as any other's.
+#[tokio::test(start_paused = true)]
+async fn the_status_of_a_session_whose_boot_facts_predate_the_ops_fold_answers_while_its_save_loads_its_body()
+ {
+    let mut at_rest = AtRest::open(Left::BeforeTheOpsFold).await;
+    assert!(
+        at_rest
+            .store
+            .list_runtimes_with_recovery_work()
+            .await
+            .expect("the obligation scan")
+            .contains(&at_rest.runtime_id),
+        "the scan lists a session whose boot facts predate the ops fold"
+    );
+    let commit = at_rest.document_commit();
+    let mut held = at_rest.start(commit).await;
+    at_rest
+        .the_status_answers_during_the_load_and_during_the_batch(&mut held)
+        .await;
+    at_rest.land(held).await;
+    let after = committed_reads(&at_rest.store, &at_rest.runtime_id).await;
+    assert_eq!(waited(&after), Vec::<&str>::new());
+    assert_eq!(
+        differing(&after, &at_rest.committed),
+        DOCUMENT_READS.to_vec(),
+        "the new document shows once its batch landed"
+    );
+}
+
+// A read that loads the body. No save is in flight: a read of the document
+// of a session at rest takes the session's scope and loads the body. While
+// the host holds that read of the body the status reads answer at once, and
+// a second read of the document waits with the first: both answer once the
+// body is in memory. The same while the documents of every session are
+// examined, which reads the session's rows under its scope and loads no
+// body.
+#[tokio::test(start_paused = true)]
+async fn the_status_of_a_session_at_rest_answers_while_a_read_loads_its_body() {
+    let at_rest = AtRest::open(Left::AsSaved).await;
+    let first = {
+        let store = Arc::clone(&at_rest.store);
+        let runtime_id = at_rest.runtime_id.clone();
+        async move { store.load_whole_blob_store_authority(&runtime_id).await }
+    };
+    let held = at_rest.start(first).await;
+    at_rest
+        .status_answers_the_committed_state("while the host held a read of its body")
+        .await;
+    let second = start_read(
+        &at_rest.store,
+        &at_rest.runtime_id,
+        "load_committed_whole_blob_snapshot",
+    );
+    tokio::time::sleep(AT_ONCE).await;
+    assert!(
+        !second.is_finished() && !held.call.is_finished(),
+        "a read of the document answered while the body was on the host"
+    );
+    release_body_reads(&at_rest.host, &held.body_reads);
+    assert_eq!(
+        text_of(held.call.await.expect("the first read's task")),
+        at_rest.committed["load_whole_blob_store_authority"]
+    );
+    assert_eq!(
+        second.await.expect("the second read's task"),
+        at_rest.committed["load_committed_whole_blob_snapshot"]
+    );
+
+    let at_rest = AtRest::open(Left::Segmented).await;
+    let examination = {
+        let store = Arc::clone(&at_rest.store);
+        async move { store.sessions_holding_segments().await }
+    };
+    let held = at_rest.start(examination).await;
+    at_rest
+        .status_answers_the_committed_state("while the host held a read of its rows")
+        .await;
+    release_body_reads(&at_rest.host, &held.body_reads);
+    let found = held
+        .call
+        .await
+        .expect("the examination's task")
+        .expect("the examination");
+    assert_eq!(found.segmented, vec![at_rest.runtime_id.clone()]);
+    assert_eq!(
+        differing(
+            &committed_reads(&at_rest.store, &at_rest.runtime_id).await,
+            &at_rest.committed
+        ),
+        Vec::<&str>::new()
     );
 }
 

@@ -4964,3 +4964,171 @@ async fn a_members_workgraph_write_names_the_member_whatever_the_host_answers_fo
     );
     mob.handle.shutdown().await.expect("shutdown");
 }
+
+/// The key a member's call is bound as is the key the mob's own resolver
+/// answers for the member's session, so no answer says anything else than
+/// it did. The host of this row installs no resolver: the mob installs its
+/// own, which reads the labels of the member's session, and nothing is
+/// held. The event of the member's write names the member's key as its
+/// actor, and the feed without the caller's own events leaves that write
+/// out: what the rows above require of a call that asks no resolver.
+#[tokio::test]
+async fn a_members_workgraph_write_names_the_member_as_the_mobs_own_resolver_names_it() {
+    let host = member_caller_host("member-caller-own-resolver-realm");
+    let mob = ProbeMob::new("member-caller-own-resolver", &host).await;
+    let (member, session) = mob.spawn("writer").await;
+    let tools = newest_members_tools(&mob);
+    let members_key = serde_json::to_value(
+        crate::lower_agent_identity_owner_key(mob.handle.mob_id(), &member)
+            .expect("the member's key"),
+    )
+    .expect("owner key json");
+
+    let made = call_as_the_session(
+        &tools,
+        &session,
+        "workgraph_create",
+        serde_json::json!({ "title": "made by the member" }),
+    )
+    .await
+    .expect("the create is answered")
+    .expect("the member creates an item");
+    let (id, _revision) = written_item(&made);
+
+    let feed = call_as_the_session(&tools, &session, "workgraph_events", serde_json::json!({}))
+        .await
+        .expect("the feed is answered")
+        .expect("the member reads the feed");
+    let actors: Vec<serde_json::Value> = feed["events"]
+        .as_array()
+        .expect("events")
+        .iter()
+        .filter(|event| event["item_id"] == serde_json::json!(id))
+        .map(|event| event["actor"].clone())
+        .collect();
+    assert_eq!(
+        actors,
+        vec![members_key],
+        "the event of the member's write names the member's key as its actor: {feed}"
+    );
+
+    let without_own = call_as_the_session(
+        &tools,
+        &session,
+        "workgraph_events",
+        serde_json::json!({ "exclude_own": true }),
+    )
+    .await
+    .expect("the feed is answered")
+    .expect("the member reads the feed without its own events");
+    let left: Vec<&serde_json::Value> = without_own["events"]
+        .as_array()
+        .expect("events")
+        .iter()
+        .filter(|event| event["item_id"] == serde_json::json!(id))
+        .collect();
+    assert!(
+        left.is_empty(),
+        "the feed without the caller's own events leaves the member's write out: {left:?}"
+    );
+    mob.handle.shutdown().await.expect("shutdown");
+}
+
+/// On a host that uses named audiences every answer depends on its caller,
+/// the four item reads included, so each of them is bound to a caller too.
+/// A member's read is bound as the member without a question about its
+/// session: with the host's answer held, each of the four reads of two
+/// members is answered within two seconds, and each is judged as the member
+/// that asks. The member the host's source admits to the audience is given
+/// the item kept for it; the other member is given nothing of it.
+#[tokio::test]
+async fn a_members_workgraph_reads_under_audiences_are_judged_as_the_member_without_a_question() {
+    const TITLE: &str = "kept for the reviewers";
+    let (host, _directories) = opted_in_host_service().await;
+    host.store()
+        .opt_into_named_audiences()
+        .await
+        .expect("enable audiences");
+    let audience = meerkat::WorkAudience::new("reviewers").expect("valid audience");
+    let membership = Arc::new(ReviewAudience {
+        reader: Default::default(),
+        audience: audience.clone(),
+    });
+    let answer = HeldAnswer::new();
+    let host = host
+        .with_audience_membership(membership.clone())
+        .with_attention_realm_resolver(answer.clone());
+    let mob = ProbeMob::new("member-caller-audience", &host).await;
+    let (inside, inside_session) = mob.spawn("inside").await;
+    let inside_tools = newest_members_tools(&mob);
+    let (_outside, outside_session) = mob.spawn("outside").await;
+    let outside_tools = newest_members_tools(&mob);
+    *membership.reader.lock().expect("reader") = Some(
+        crate::lower_agent_identity_owner_key(mob.handle.mob_id(), &inside).expect("member key"),
+    );
+
+    // The item is made while the host answers, and the host keeps it for
+    // the audience.
+    let made = call_as_the_session(
+        &inside_tools,
+        &inside_session,
+        "workgraph_create",
+        serde_json::json!({ "title": TITLE }),
+    )
+    .await
+    .expect("a create is answered while the host answers at once")
+    .expect("a member creates an item");
+    let (id, revision) = written_item(&made);
+    mob.workgraph
+        .clone()
+        .with_audience_grant(meerkat::WorkGraphAudienceGrant::host().assigning([audience.clone()]))
+        .set_audience(
+            None,
+            None,
+            meerkat::WorkItemId::new(id.clone()).expect("the item's id"),
+            revision,
+            Some(audience.clone()),
+        )
+        .await
+        .expect("the host keeps the item for the audience");
+
+    answer.hold();
+    let asked_before = answer.asked();
+    let reads = [
+        ("workgraph_get", serde_json::json!({ "id": id })),
+        ("workgraph_list", serde_json::json!({})),
+        ("workgraph_ready", serde_json::json!({})),
+        ("workgraph_snapshot", serde_json::json!({})),
+    ];
+    for (name, args) in &reads {
+        let given = call_as_the_session(&inside_tools, &inside_session, name, args.clone()).await;
+        let Some(Ok(given)) = given else {
+            panic!(
+                "{name} of the member in the audience is answered within two seconds while \
+                 the host's answer about its session is held: {given:?}"
+            );
+        };
+        assert!(
+            given.to_string().contains(TITLE),
+            "{name} gives the member in the audience the item kept for it: {given}"
+        );
+        let withheld =
+            call_as_the_session(&outside_tools, &outside_session, name, args.clone()).await;
+        let Some(withheld) = withheld else {
+            panic!(
+                "{name} of the member outside the audience is answered within two seconds \
+                 while the host's answer about its session is held"
+            );
+        };
+        assert!(
+            !format!("{withheld:?}").contains(TITLE),
+            "{name} gives the member outside the audience nothing of the item: {withheld:?}"
+        );
+    }
+    assert_eq!(
+        answer.asked(),
+        asked_before,
+        "the host is asked nothing about the session of a member's read"
+    );
+    mob.handle.shutdown().await.expect("shutdown");
+}

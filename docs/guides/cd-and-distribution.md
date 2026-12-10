@@ -99,7 +99,18 @@ instead: they all name one release (the one the version constant among them
 names), and none names a release newer than the version in the tree; either
 fails the check. A selected release older than the version in the tree is a
 warning line with the number of pins and the release, and the check still
-passes, so a version bump does not fail on records it cannot move. A pin in a
+passes, while it is no older than the release before that version: a version
+bump does not fail on records it cannot move. A selected release older than
+the release before the version in the tree fails the check. The inputs are
+therefore refreshed from each release once it is published
+(`meta/installer/RELEASING.md` describes the refresh for a Meta release), and
+the next version bump stops while they are a second release behind. The
+release before a version is the newest release below it that the product's own
+`CHANGELOG.md` stamps (`## [X.Y.Z] - YYYY-MM-DD`); neither the network nor a
+tag is read, and where the changelog stamps none an older input fails the
+check. Forge has no changelog of its own, so its older inputs stay a warning.
+A release that is cut without the refresh says so in an allow entry held `at`
+its version, with its reason. A pin in a
 file beside them that the list does not name follows the ordinary rule.
 
 ## Release Checks
@@ -668,6 +679,13 @@ head, which never reaches `main` before the tag.
   `CI-Plan: workspace` to plan the whole workspace.
 - There is no pre-tag prebuild (`make release-prebuild` runs on `main` only),
   so the tag run builds every binary.
+- The branch starts from a tag whose published release inputs name the
+  release before the tag's: they move only after a publication (see
+  [In-repo products](#in-repo-products)). A version bump of that product on
+  the branch therefore finds them a second release behind, and the pin check
+  fails. Merge the refresh of the inputs from the tag's release into the
+  branch first, as `main` takes it, or hold them for the maintenance version
+  with an allow entry `at` it.
 - Recovery dispatches run as for any release: the default `main` ref
   carries these rules and accepts such a tag
   (`VERSION=vX.Y.Z make release-assets`, and likewise `release-packages`

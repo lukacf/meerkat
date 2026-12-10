@@ -97,8 +97,21 @@ class, per product, apart from the ordinary rule:
     single release, fails the check;
   - a selected release older than the version in this tree is a warning
     (one line per product with the number of pins and the release), and the
-    exit code stays 0: a version bump does not fail on records that only a
-    publication can move.
+    exit code stays 0, while it is no older than the release before that
+    version: a version bump does not fail on records that only a publication
+    can move;
+  - a selected release older than the release before the version in this
+    tree fails the check: the inputs are refreshed from each release once it
+    is published, and the next version bump fails while they are still a
+    second release behind. The release before a version is the newest
+    release below it that the product's own changelog stamps
+    (`## [X.Y.Z] - YYYY-MM-DD` in `<root>/CHANGELOG.md`, the root from
+    ci/products.json); no network and no tag is read. Where that changelog
+    is missing, or stamps no release below the version, nothing says how far
+    behind an older input is, and it fails the check. A product configured
+    inside another product's root (Forge in meta/) has no changelog of its
+    own: its older inputs stay a warning, which says that their lag is not
+    judged.
 A listed path may come with a `match`: the class then holds the pins it
 matches only, the file's other pins follow the ordinary rule, and the path is
 stale when it applies to no pin. Such a file is read even where a whole-file
@@ -174,6 +187,8 @@ KNOWN_ISSUE_LINK_RE = re.compile(
     rf"\[known issue on the (?:([A-Z][a-z]+) )?({RELEASE_VERSION}) release page\]"
     rf"\(https://github\.com/{OWNER}/{MONOREPO}/releases/tag/([^/\s\"'`)<>\]\\]+)\)")
 WHITE_SPACE_RE = re.compile(r"\s+")
+# A release section of a changelog, as a release stamps it: `## [X.Y.Z] - YYYY-MM-DD`.
+STAMPED_RELEASE_RE = re.compile(rf"^## \[({RELEASE_VERSION})\][ \t]*-[ \t]*\d{{4}}-\d{{2}}-\d{{2}}[ \t\r]*$", re.M)
 
 
 class PinError(Exception):
@@ -302,6 +317,11 @@ class Finding:
     product: str = ""
     selected: str = ""
     selected_by: str = ""
+    # A published release input older than the release before the version in this tree: the
+    # changelog that says which release that is, and the release (empty when it stamps none).
+    lagging: bool = False
+    changelog: str = ""
+    release_before: str = ""
     # A range or an exact pin that shuts out `expected`: a ceiling at or below it, a strict
     # floor at it, or a floor above it.
     excludes: bool = False
@@ -333,6 +353,16 @@ class Finding:
                 return (f"{where}: {self.shape} {self.pin}: pins {self.package} {self.pinned}, above its version "
                         f"{self.expected} in this tree (a published release input names a release that is "
                         f"published, never one newer than the tree)")
+            if self.lagging and not self.release_before:
+                return (f"{where}: {self.shape} {self.pin}: pins {self.package} {self.pinned}, older than its "
+                        f"version {self.expected} in this tree, and {self.changelog} stamps no release before "
+                        f"{self.expected} (`## [X.Y.Z] - YYYY-MM-DD`): nothing says which release came before it")
+            if self.lagging:
+                return (f"{where}: {self.shape} {self.pin}: pins {self.package} {self.pinned}, older than "
+                        f"{self.release_before}, the release before its version {self.expected} in this tree "
+                        f"({self.changelog}); the published release inputs name the version in this tree or the "
+                        f"release before it: refresh them from a published release no older than "
+                        f"{self.release_before}")
             return (f"{where}: {self.shape} {self.pin}: pins {self.package} {self.pinned}, not {self.selected}, the "
                     f"release of {self.product} the published release inputs select ({self.selected_by}); every "
                     f"input names that one release")
@@ -1140,14 +1170,50 @@ def covering(finding: Finding, allowlist: list[AllowEntry]) -> list[AllowEntry]:
             and (entry.at is None or version_key(entry.at) == version_key(finding.expected))]
 
 
-def judge_published(pins: list[Finding]) -> tuple[list[Finding], list[str]]:
+class ReleaseHistory:
+    """Which release came before a version, read from each product's own changelog.
+
+    A product's changelog is `<root>/CHANGELOG.md`, its root from ci/products.json, and its
+    releases are the sections a release stamped: `## [X.Y.Z] - YYYY-MM-DD`. Neither the network
+    nor a tag is read. A product configured inside another product's root has no changelog of
+    its own. A changelog is read only when an input of its product is older than the tree.
+    """
+
+    def __init__(self, root: Path, inventory: Inventory, tracked: list[str]):
+        self.root = root
+        self.tracked = set(tracked)
+        self.changelogs = {product: f"{product_root}/CHANGELOG.md" if product_root else "CHANGELOG.md"
+                           for product, product_root in inventory.product_roots.items()}
+        self.stamped: dict[str, list[str]] = {}
+
+    def changelog(self, product: str):
+        """The path of the product's own changelog; None for a product that has none."""
+        return self.changelogs.get(product)
+
+    def before(self, product: str, version: str):
+        """The newest release below `version` that the product's changelog stamps; None when it stamps none."""
+        if product not in self.stamped:
+            path, text = self.changelogs.get(product), ""
+            # Only a tracked file counts, as everywhere in this check; one that cannot be read stamps nothing.
+            if path in self.tracked:
+                try:
+                    text = (self.root / path).read_text(encoding="utf-8")
+                except (OSError, UnicodeDecodeError):
+                    text = ""
+            self.stamped[product] = STAMPED_RELEASE_RE.findall(text)
+        return max((release for release in self.stamped[product] if below(release, version)),
+                   key=version_key, default=None)
+
+
+def judge_published(pins: list[Finding], history: ReleaseHistory) -> tuple[list[Finding], list[str]]:
     """Judge the published release inputs as one class, product by product.
 
     The inputs of a product all name the release they select: the one a version constant
     among them names, else the newest they name. Returns the pins that fail the check (one
-    that names another release, a release newer than the tree, or no single release) and
-    one warning line per product whose selected release is older than the tree's version:
-    such inputs move only after a publication, so their lag fails nothing.
+    that names another release, a release newer than the tree, no single release, or a
+    release older than the release before the tree's version) and one warning line per product
+    whose selected release is older than the tree's version and passes: such inputs move only
+    after a publication, so a lag of one release fails nothing.
     """
     refused: list[Finding] = []
     warnings: list[str] = []
@@ -1164,18 +1230,32 @@ def judge_published(pins: list[Finding]) -> tuple[list[Finding], list[str]]:
             continue
         where = f"{selecting.path}:{selecting.line}" if selecting.line else selecting.path
         selected_by = ("the version constant at " if constants else "the newest release they name, at ") + where
+        changelog = history.changelog(product)
         behind = []
         for pin in items:
             pin.selected, pin.selected_by = selecting.pinned, selected_by
             if version_key(pin.pinned) != version_key(selecting.pinned) or below(pin.expected, pin.pinned):
                 refused.append(pin)
             elif below(pin.pinned, pin.expected):
-                behind.append(pin)
+                # One release behind is the lag a publication leaves; a second one is a refresh that
+                # was skipped. Without a stamped release below the version nothing bounds the lag.
+                before = history.before(product, pin.expected) if changelog is not None else None
+                if changelog is not None and (before is None or below(pin.pinned, before)):
+                    pin.lagging, pin.changelog, pin.release_before = True, changelog, before or ""
+                    refused.append(pin)
+                else:
+                    behind.append(pin)
         if behind:
+            if changelog is not None:
+                bound = f", and the check fails once they are a second release behind ({changelog})"
+            else:
+                bound = (f" ({product} has no changelog of its own in this tree, so how many releases behind they "
+                         f"are is not judged)")
             warnings.append(
                 f"check_inrepo_version_pins: WARNING: {len(behind)} published release input pin(s) name {product} "
                 f"{selecting.pinned}, the release the inputs select ({selected_by}), older than "
-                f"{behind[0].expected} in this tree; they move when the inputs are refreshed after a publication")
+                f"{behind[0].expected} in this tree; they move when the inputs are refreshed after a publication"
+                f"{bound}")
     return refused, warnings
 
 
@@ -1268,7 +1348,7 @@ def run(root: Path, config_path: Path, write: bool, out=sys.stdout, err=sys.stde
             entry.used += 1
         if not entries:
             judged.append(pin)
-    refused, warnings = judge_published(judged)
+    refused, warnings = judge_published(judged, ReleaseHistory(root, inventory, tracked))
     reported.extend(refused)
     reported.sort(key=lambda finding: finding.path)
     stale = [entry for entry in allowlist if entry.used == 0]

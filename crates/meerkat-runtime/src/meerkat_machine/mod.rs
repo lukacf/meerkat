@@ -1469,7 +1469,7 @@ pub(crate) use session_mutation_gate::{
 pub(crate) use session_mutation_gate::SessionMutationGateWait;
 
 pub(crate) use session_management::{
-    DeleteOpsFinalizationAuthority, RetainOpsFinalizationAuthority,
+    DeleteOpsFinalizationAuthority, RetainOpsFinalizationAuthority, RuntimeLoopTeardownFinish,
     RuntimeLoopTeardownUnregisterAdmission,
 };
 

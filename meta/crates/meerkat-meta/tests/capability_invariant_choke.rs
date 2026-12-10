@@ -943,8 +943,10 @@ fn method_range(
 /// hands on to the implementor's `<method>_boxed` helper
 /// ([`BOXED_HELPER_SUFFIX`]), in the helper's definition, read like a
 /// method's from an inherent block of the implementor (`impl <name> {` at
-/// the implementation's indentation). `None` when the method is not
-/// defined, or hands on to a helper that no such block defines.
+/// the implementation's indentation). After the helper's name stands its
+/// one lifetime, or its parameters where the receiver's lifetime is its
+/// only one and is left elided. `None` when the method is not defined, or
+/// hands on to a helper that no such block defines.
 fn method_body_range(
     production: &str,
     found: &TraitImpl<'_>,
@@ -958,13 +960,17 @@ fn method_body_range(
     let indentation = found.indentation;
     let header = format!("\n{indentation}impl {} {{\n", found.name);
     let block_close = format!("\n{indentation}}}\n");
-    let line = format!("\n{indentation}    fn {helper}<");
+    let lines = [
+        format!("\n{indentation}    fn {helper}<"),
+        format!("\n{indentation}    fn {helper}("),
+    ];
     let close = format!("\n{indentation}    }}\n");
     production
         .match_indices(header.as_str())
         .find_map(|(at, _)| {
             let block_end = at + production[at..].find(block_close.as_str())?;
-            let start = at + production[at..block_end].find(line.as_str())? + 1;
+            let block = &production[at..block_end];
+            let start = at + lines.iter().find_map(|line| block.find(line.as_str()))? + 1;
             let end = start + production[start..].find(close.as_str())? + close.len();
             (end <= block_end + 1).then_some(start..end)
         })
@@ -1782,11 +1788,14 @@ fn a_schedule_mob_host_written_out_by_hand_is_read_through_to_its_helpers() {
 /// that answers with no helper, one that does more than hand on, and both
 /// methods of an implementor whose helpers stand in a block this reading
 /// does not take (`impl self::Name {`), whatever those helpers do. A call
-/// rustfmt breaks over lines is the same hand-on.
+/// rustfmt breaks over lines is the same hand-on, and a helper that leaves
+/// its receiver's lifetime elided is read like any other.
 #[test]
 fn a_method_written_out_by_hand_hands_on_to_its_own_helper_with_its_own_parameters() {
     const NAMED: &str = "self.member_named_boxed(mob_id, name)";
     const KEYED: &str = "self.member_keyed_boxed(mob_id, member_id)";
+    const ELIDED: &str =
+        "fn member_named_boxed(&self, mob_id: &str, name: &str) -> Boxed<'_, Member>";
     /// The trait's method as it is written out by hand, with what it does.
     fn method(method: &str, second: &str, does: &str) -> String {
         format!(
@@ -1867,6 +1876,12 @@ fn a_method_written_out_by_hand_hands_on_to_its_own_helper_with_its_own_paramete
         // An implementor named by a path is read with its helpers when
         // their block names it by the same path.
         host("super::ByPath", NAMED, KEYED, in_order),
+        // A helper may leave its receiver's lifetime elided: no generics
+        // stand after its name.
+        host("ElidedHelper", NAMED, KEYED, in_order).replace(
+            "fn member_named_boxed<'a>(&'a self, mob_id: &'a str, name: &'a str) -> Boxed<'a, Member>",
+            ELIDED,
+        ),
     ]
     .concat();
     let production = production_source(&wiring);
@@ -1895,7 +1910,12 @@ fn a_method_written_out_by_hand_hands_on_to_its_own_helper_with_its_own_paramete
                 refused(&["member_named", "member_keyed"])
             ),
             ("super::ByPath".to_string(), vec![]),
+            ("ElidedHelper".to_string(), vec![]),
         ]
+    );
+    assert!(
+        wiring.contains(ELIDED),
+        "the last implementor's first helper leaves its receiver's lifetime elided"
     );
     assert!(
         wiring.contains("\nimpl self::HelpersOutOfReach {\n    fn member_named_boxed<'a>("),

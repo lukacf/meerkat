@@ -3867,10 +3867,10 @@ impl crate::identity_first::runtime::DeliveryReader for InHandReader {
 /// again for every method. A method added to that impl as an `async fn`
 /// does not compile: write it in the same two parts.
 impl InHandReader {
-    fn lets_through_boxed<'a>(
-        &'a self,
+    fn lets_through_boxed(
+        &self,
         generation: Option<meerkat_mob::Generation>,
-    ) -> BoxedSend<'a, bool> {
+    ) -> BoxedSend<'_, bool> {
         Box::pin(async move {
             let fire = FireOfALane {
                 attempt: self.attempt,
@@ -4131,10 +4131,10 @@ impl ScheduleRunnableHost for EndedHolderGuardedRunnables {
 /// again for every method. A method added to that impl as an `async fn`
 /// does not compile: write it in the same two parts.
 impl EndedHolderGuardedRunnables {
-    fn run_occurrence_boxed<'a>(
-        &'a self,
+    fn run_occurrence_boxed(
+        &self,
         invocation: HostRunnableInvocation,
-    ) -> BoxedSend<'a, Result<HostRunnableOutcome, HostRunnableError>> {
+    ) -> BoxedSend<'_, Result<HostRunnableOutcome, HostRunnableError>> {
         Box::pin(async move {
             let send = (invocation.runnable.as_str()
                 == crate::console_schedules::CONSOLE_SCHEDULE_RUNNABLE)

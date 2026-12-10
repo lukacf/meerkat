@@ -779,10 +779,10 @@ impl ScheduleRunnableHost for WithConsoleScheduleRunnable {
 /// again for every method. A method added to that impl as an `async fn`
 /// does not compile: write it in the same two parts.
 impl WithConsoleScheduleRunnable {
-    fn run_occurrence_boxed<'a>(
-        &'a self,
+    fn run_occurrence_boxed(
+        &self,
         invocation: HostRunnableInvocation,
-    ) -> BoxedSend<'a, Result<HostRunnableOutcome, HostRunnableError>> {
+    ) -> BoxedSend<'_, Result<HostRunnableOutcome, HostRunnableError>> {
         Box::pin(async move {
             if invocation.runnable.as_str() == CONSOLE_SCHEDULE_RUNNABLE {
                 return self.console.run(invocation).await;

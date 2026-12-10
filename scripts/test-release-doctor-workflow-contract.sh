@@ -1087,6 +1087,14 @@ elif name == "archive-shape-job-env-on-one-line":
         "\n  publish_critical_release_assets:\n"
         "    env: {GH_PAGER: cat}\n",
     )
+elif name == "archive-shape-upload-unless-success":
+    # The fourth status function, negated: the upload runs after a failed
+    # read, and only then.
+    replace_once(
+        "      - name: Publish release archives\n",
+        "      - name: Publish release archives\n"
+        "        if: ${{ !success() }}\n",
+    )
 elif name == "archive-shape-read-or-true-hosted":
     # The matrix build job reads the archive and goes on whatever the read
     # said.
@@ -2630,6 +2638,9 @@ expect_fail_named archive-shape-upload-status-function-case "${TEST_ROOT}/archiv
 mutate archive-shape-files-comma "${TEST_ROOT}/archive-shape-files-comma.yml"
 expect_fail_named archive-shape-files-comma "${TEST_ROOT}/archive-shape-files-comma.yml" \
   "job \`publish_critical_release_assets\` step \`Publish the prebuilt commit description\` uploads by the pattern \`release-artifacts/*\`, which can match a release archive" archive-shape
+mutate archive-shape-upload-unless-success "${TEST_ROOT}/archive-shape-upload-unless-success.yml"
+expect_fail_named archive-shape-upload-unless-success "${TEST_ROOT}/archive-shape-upload-unless-success.yml" \
+  "job \`publish_github_release\` step \`Publish release archives\` uploads release archives under a condition that names \`success()\`" archive-shape
 
 # No other door to the release: `gh release` reads, the baseline's job alone
 # uploads with it, and a publisher uses no action but the three the check

@@ -17,7 +17,7 @@
 //! ([`refusing_reserved_json_keys`]), so a new group of routes cannot be
 //! served without it. It therefore runs in front of the routes' own checks,
 //! the host check of an open Console included: a request those checks
-//! would have refused unread is read up to [`JSON_BODY_LIMIT`] and walked
+//! would have refused unread is read up to `JSON_BODY_LIMIT` and walked
 //! first, and nothing of it is stored.
 //!
 //! A body within that limit is read whole and walked, and one with such a

@@ -35,6 +35,8 @@ them.
 
 ## [Unreleased]
 
+## [0.9.22] - 2026-12-10
+
 ### Breaking
 
 - **Rust hosts (behavior change):** direct recovery of a pending supervisor
@@ -151,6 +153,20 @@ them.
   `ResolveLiveContextAppendAmbiguousRevokedRunning`. No published variant
   moves. Add an arm for it, or a wildcard. It is the transition a destroy
   takes for a registration that holds no whole runtime binding (see Fixed).
+
+- **Rust hosts that compare or sort `KernelValue` values
+  (`meerkat-machine-kernels` with the opt-in `test-oracle` feature):** the
+  variants of `meerkat_machine_kernels::test_oracle::KernelValue` are
+  reordered. `None` is now the first variant, where it was the last, so
+  `Bool`, `U64`, `String`, `Named`, `NamedVariant`, `Seq`, `Set` and `Map`
+  each move down one place and keep their order among themselves. The
+  enum's derived ordering therefore puts `None` below every other value,
+  where it stood above them, as Rust orders `Option` (a present optional
+  value is a one-entry `Map`). A comparison with `None` on one side
+  changes, and with it the place of `None` among the entries of a `Set`
+  and the keys of a `Map`, their serialized entry order included. No
+  variant is added or removed, none changes its fields, and the value
+  encoding is unchanged. (Fixed: the entries that name `test-oracle`)
 
 ### Added
 
@@ -60607,7 +60623,8 @@ tag, so its comparison link uses v0.3.0 as the exact ancestry base.
 
 Initial development release.
 
-[Unreleased]: https://github.com/lukacf/meerkat/compare/v0.9.21...HEAD
+[Unreleased]: https://github.com/lukacf/meerkat/compare/v0.9.22...HEAD
+[0.9.22]: https://github.com/lukacf/meerkat/compare/v0.9.21...v0.9.22
 [0.9.21]: https://github.com/lukacf/meerkat/compare/v0.9.20...v0.9.21
 [0.9.20]: https://github.com/lukacf/meerkat/compare/v0.9.19...v0.9.20
 [0.9.19]: https://github.com/lukacf/meerkat/compare/v0.9.18...v0.9.19

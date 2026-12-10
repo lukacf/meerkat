@@ -988,7 +988,7 @@ fn cargo_diagnostic_workflow_preserves_the_full_gate_set() {
         "cargo.yml's machine-verify job runs the lane's machine-verify part, not the whole lane"
     );
     // The limit and the per-run cap are nightly.yml's: both jobs are read
-    // here, so a change of one workflow without the other fails. 120 minutes
+    // here, so a change of one workflow without the other fails. 150 minutes
     // and 2400 s are sized for the slower kind of hosted runner (the
     // readings are in nightly.yml's job).
     let nightly = read_workflow(&workflow_yml_path("nightly.yml"));
@@ -1003,7 +1003,7 @@ fn cargo_diagnostic_workflow_preserves_the_full_gate_set() {
         assert_eq!(
             job.get("timeout-minutes")
                 .and_then(serde_json::Value::as_u64),
-            Some(120),
+            Some(150),
             "{workflow}'s machine-verify job has the limit of the sweep's step, the same in cargo.yml and nightly.yml"
         );
         assert_eq!(

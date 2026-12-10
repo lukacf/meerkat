@@ -8032,6 +8032,40 @@ mod tests {
         );
     }
 
+    /// A bound host's declared member work orders is one of its capability
+    /// flags; a host that declared nothing answers the flags it always did.
+    #[test]
+    fn host_capability_flags_carry_a_declared_member_work_orders_and_omit_an_undeclared_one() {
+        let undeclared = serde_json::json!({
+            "protocol_min": 4,
+            "protocol_max": 4,
+            "engine_version": "engine-test",
+            "durable_sessions": true,
+            "autonomous_members": true,
+            "hard_cancel_member": true,
+            "tracked_input_cancel": true,
+            "memory_store": false,
+            "mcp": true,
+            "approval_forwarding": false
+        });
+        let flags: WireHostCapabilityFlags = serde_json::from_value(undeclared.clone())
+            .expect("flags without the member must decode");
+        assert_eq!(
+            serde_json::to_value(&flags).expect("serialize flags"),
+            undeclared,
+            "a host that declared nothing answers the flags it always did"
+        );
+
+        let mut declared = undeclared;
+        declared["member_work_orders"] = serde_json::json!(true);
+        let flags: WireHostCapabilityFlags = serde_json::from_value(declared.clone())
+            .expect("flags that carry a declared member_work_orders must decode");
+        assert_eq!(
+            serde_json::to_value(&flags).expect("serialize flags"),
+            declared
+        );
+    }
+
     #[test]
     fn host_status_and_grants_round_trip() {
         let host = MobHostStatus {

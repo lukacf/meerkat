@@ -7814,6 +7814,44 @@ mod mob_host_authority_record_tests {
         assert_eq!(decoded, live_incapable);
     }
 
+    /// A bound host's declared member work orders is part of its stored
+    /// capability record. The record of a host that declared nothing is the
+    /// record written before the member existed: it reads as not declared
+    /// and is written back without the member.
+    #[test]
+    fn capability_record_keeps_a_declared_member_work_orders_and_omits_an_undeclared_one() {
+        let undeclared = serde_json::json!({
+            "protocol_min": 4,
+            "protocol_max": 4,
+            "engine_version": "engine-test",
+            "durable_sessions": true,
+            "autonomous_members": true,
+            "hard_cancel_member": true,
+            "tracked_input_cancel": true,
+            "memory_store": false,
+            "mcp": true,
+            "resolvable_providers": ["anthropic"],
+            "approval_forwarding": false
+        });
+        let record: MobHostCapabilityRecord = serde_json::from_value(undeclared.clone())
+            .expect("a record without the member must decode");
+        assert_eq!(
+            serde_json::to_value(&record).expect("serialize record"),
+            undeclared,
+            "the record of a host that declared nothing is stored as before"
+        );
+
+        let mut declared = undeclared;
+        declared["member_work_orders"] = serde_json::json!(true);
+        let record: MobHostCapabilityRecord = serde_json::from_value(declared.clone())
+            .expect("a record that holds the declaration must decode");
+        assert_eq!(
+            serde_json::to_value(&record).expect("serialize record"),
+            declared,
+            "a stored declaration is kept"
+        );
+    }
+
     #[test]
     fn recover_signal_restores_the_full_bound_host_fact_set() {
         let record = sample_mob_host_authority_record("host-peer-1", 3);

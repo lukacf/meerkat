@@ -325,6 +325,28 @@ describe("MobHandle member host wrappers", () => {
     assert.equal(capabilities.liveEndpoint, "ws://127.0.0.1:1");
   });
 
+  it("read a declared member work orders, and none from a host that states none", () => {
+    // A member host states the member only when its operator declared it. A
+    // host that states nothing is read exactly as before: the reading holds
+    // no such member. The member is read by name, so that this row runs
+    // against a reader that does not know it yet.
+    const memberWorkOrders = (reading: unknown): unknown =>
+      Reflect.get(reading as object, "memberWorkOrders");
+    const undeclared = parseMobHostCapabilities(CAPABILITIES);
+    assert.equal(Object.hasOwn(undeclared, "memberWorkOrders"), false);
+
+    const declared = { ...CAPABILITIES, member_work_orders: true };
+    assert.equal(memberWorkOrders(parseMobHostCapabilities(declared)), true);
+    const host = parseMobHostStatus({ ...BOUND_HOST, capabilities: declared });
+    assert.equal(host.bound, true);
+    assert.equal(memberWorkOrders(host.capabilities), true);
+
+    assert.throws(
+      () => parseMobHostCapabilities({ ...CAPABILITIES, member_work_orders: "yes" }),
+      ContractMismatchError,
+    );
+  });
+
   it("read a host whose engine version is empty", () => {
     // The wire states only that the version is a string. A host that reports
     // an empty one is read with it, so that one such host does not turn the

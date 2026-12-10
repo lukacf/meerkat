@@ -291,8 +291,9 @@ executor; this does not promise rollback of effects already executed.
   service's `session_summary(id)` answers what `list` answers for the one
   session, from the session's own catalog entry, and `None` where `list`
   leaves the session out (archived, or its runtime retired or destroyed).
-  JSON-RPC's `session/read` and the check it makes before every
-  session-scoped method use it and no longer list every session.
+  JSON-RPC's `session/read`, and the lookup of a session's owner that its
+  router makes before a session-scoped method, use it and no longer list
+  every session.
 
 #### Reads of a session while one of its saves is outstanding
 

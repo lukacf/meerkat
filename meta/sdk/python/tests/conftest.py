@@ -138,6 +138,12 @@ _GATEWAY_CASES = {
         "test_the_mob_stream_carries_the_same_typed_usage",
         "test_a_model_that_reports_no_usage_leaves_every_call_without_usage",
     ),
+    "test_wire_cross_mob_real_gateways.py": (
+        "test_wire_cross_mob_between_two_gateway_processes_delivers_both_ways",
+        "test_wire_cross_mob_between_two_gateways_without_endpoints_is_refused_plainly",
+        "test_a_wire_between_gateways_with_fixed_member_addresses_survives_a_restart",
+        "test_a_wire_between_gateways_with_kernel_picked_ports_is_lost_at_a_restart_and_recovered",
+    ),
     "test_work_orders_real_gateway.py": (
         "test_the_host_declares_reads_offers_is_refused_by_code_and_accepts",
         "test_an_apply_and_the_read_say_that_this_run_declared_the_table",

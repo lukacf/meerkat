@@ -214,6 +214,10 @@ struct SeatCore {
     /// its rotation: its start is journaled, and the member stays seated,
     /// retiring.
     successor_failure: StdMutex<Option<BridgeError>>,
+    /// Core carries the next same-session successor out, seating it at the
+    /// next generation on the member's session, and the bridge then answers
+    /// it with this error: a step whose answer was lost after it committed.
+    successor_seated_then_fails: StdMutex<Option<BridgeError>>,
     /// Scripted for the rebuild that does not keep its session: Core's seat
     /// of an identity it holds no member of binds a session of its own,
     /// whatever session the seat names.
@@ -1048,7 +1052,7 @@ impl SessionBridge for SeatCore {
     async fn respawn_member_on_own_session(
         &self,
         identity: &AgentIdentity,
-        _spec: &DurableAgentSpec,
+        spec: &DurableAgentSpec,
         composed: Option<&AgentBuildDraft>,
         compaction_floor: Option<Option<std::num::NonZeroU64>>,
     ) -> Result<(), BridgeError> {
@@ -1063,6 +1067,23 @@ impl SessionBridge for SeatCore {
             return Err(BridgeError::Unsupported {
                 operation: "respawn_member_on_own_session",
             });
+        }
+        if let Some(error) = lock(&self.successor_seated_then_fails).take() {
+            // Core carried the step out: the successor holds the identity
+            // on the member's session at the next generation.
+            let live = self.core.live_member(identity)?.ok_or_else(|| {
+                BridgeError::Mob(format!("{identity}: Core holds no member to respawn"))
+            })?;
+            let generation = self.next_generation(identity)?;
+            rotate_live(
+                &self.core,
+                identity,
+                &spec.profile,
+                generation,
+                live.session_id,
+            )?;
+            lock(&self.successors).push((identity.clone(), composed.cloned(), compaction_floor));
+            return Err(error);
         }
         if let Some(error) = lock(&self.successor_failure).take() {
             // Only a typed refusal comes before the step started: any other
@@ -12941,27 +12962,48 @@ async fn a_floor_rebuild_that_cannot_retire_the_member_it_woke_on_another_sessio
     );
 }
 
+/// How Core holds the member after the first step of a floor rebuild
+/// answered an error, as the row below scripts it.
+#[derive(Debug, Clone, Copy)]
+enum StandingAfterFailedStep {
+    /// The retirement that seats the successor started and recorded its
+    /// rotation, and did not settle: the member reads retiring.
+    Retiring,
+    /// The step was refused, typed, before it started: the member is
+    /// seated as the rebuild captured it.
+    SeatedAsCaptured,
+    /// The step committed and its answer was lost: the successor is seated
+    /// at the next generation, with the floor.
+    SeatedAtTheNextGeneration,
+}
+
 /// A maintenance rebuild that names a compaction floor and whose first step
-/// Core answers with an error that is no typed refusal: the retirement that
-/// seats the successor started and recorded its rotation, which a later
-/// re-drive finishes, seating the successor with the floor. Core holds the
-/// member retiring, so the answer says the floor may be on the member's
-/// seat, and the registry entry is kept, for a later call to finish the
-/// removal. A typed refusal before the step started is answered plainly,
-/// with no entry: Core holds the member as it was, and nothing was seated.
+/// Core answers with an error. What the rebuild owes is read off how Core
+/// holds the member afterwards:
 ///
-/// RED when every failure of the first step is answered plainly: the
-/// untyped one names no floor and leaves no entry.
+/// - retiring: the retirement that seats the successor started and
+///   recorded its rotation, which a later re-drive finishes, seating the
+///   successor with the floor. Nothing can be taken off now: the answer
+///   says the floor may be on the member's seat, and the registry entry is
+///   kept, for a later call to finish the removal. No step is asked;
+/// - seated as captured: a typed refusal before the step started. Nothing
+///   was seated: the answer is plain, with no entry, and no step is asked;
+/// - seated at the next generation: the step committed, and the successor
+///   holds the seat with the floor, as after a failed wake. The step is
+///   asked again with no floor, the answer is plain and no entry stays.
+///
+/// RED when every failure of the first step is answered plainly (the
+/// retiring member's answer names no floor and leaves no entry), and when
+/// a successor seated at the next generation is answered like the retiring
+/// one, with the floor left and no step asked.
 #[tokio::test]
-async fn a_floor_rebuild_whose_first_step_fails_after_it_started_says_the_floor_may_be_seated() {
+async fn a_floor_rebuild_whose_first_step_fails_settles_by_how_core_holds_the_member() {
     let alice = identity("personal:alice");
     let mut answers = Vec::new();
-    for error in [
-        BridgeError::Mob("the retirement started and did not settle in its time".to_string()),
-        BridgeError::RotationRefused {
-            identity: member_id(&alice),
-            detail: "another lifecycle operation of the member is pending".to_string(),
-        },
+    for standing in [
+        StandingAfterFailedStep::Retiring,
+        StandingAfterFailedStep::SeatedAsCaptured,
+        StandingAfterFailedStep::SeatedAtTheNextGeneration,
     ] {
         let core = Arc::new(SeatCore {
             one_step_successor: true,
@@ -12975,20 +13017,49 @@ async fn a_floor_rebuild_whose_first_step_fails_after_it_started_says_the_floor_
             .materialize(&alice)
             .await
             .expect("the member is built");
-        *lock(&core.successor_failure) = Some(error);
+        match standing {
+            StandingAfterFailedStep::Retiring => {
+                *lock(&core.successor_failure) = Some(BridgeError::Mob(
+                    "the retirement started and did not settle in its time".to_string(),
+                ));
+            }
+            StandingAfterFailedStep::SeatedAsCaptured => {
+                *lock(&core.successor_failure) = Some(BridgeError::RotationRefused {
+                    identity: member_id(&alice),
+                    detail: "another lifecycle operation of the member is pending".to_string(),
+                });
+            }
+            StandingAfterFailedStep::SeatedAtTheNextGeneration => {
+                *lock(&core.successor_seated_then_fails) = Some(BridgeError::Mob(
+                    "the step's answer was lost after it committed".to_string(),
+                ));
+            }
+        }
         let registry = crate::identity_first::CompactionFloorRegistry::default();
 
         let failure = rebuild_with_a_floor(&runtime, &alice, &registry)
             .await
             .expect_err("Core fails the first step");
 
-        answers.push((failure.floor_left_on_seat.is_some(), registry.get(&alice)));
+        let removal_asked = lock(&core.successors)
+            .iter()
+            .any(|(_, _, floor)| *floor == Some(None));
+        answers.push((
+            format!("{standing:?}"),
+            failure.floor_left_on_seat.is_some(),
+            registry.get(&alice),
+            removal_asked,
+        ));
     }
 
     assert_eq!(
         answers,
-        [(true, Some(rebuild_floor())), (false, None)],
-        "(whether the answer says the floor may be seated, the registry's floor), for the \
-         failure after the step started and for the typed refusal before it"
+        [
+            ("Retiring".to_string(), true, Some(rebuild_floor()), false),
+            ("SeatedAsCaptured".to_string(), false, None, false),
+            ("SeatedAtTheNextGeneration".to_string(), false, None, true),
+        ],
+        "(how Core holds the member after the failed step, whether the answer says the floor \
+         may be seated, the registry's floor, whether the step was asked again with no floor)"
     );
 }

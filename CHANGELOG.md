@@ -470,6 +470,49 @@ them.
   calls and four tool rounds 1509 ms where it took 2017 ms (medians on one
   shared build machine under load).
 
+- A process that has not read a session's event log answers a bounded read
+  of the log's last rows from the end of the log. A restore reads the last
+  sixteen rows of every restored session's log, and a process that had not
+  read the log built the log's sparse index for that page, which reads and
+  validates every row: about half of the restore of a session with 1,540
+  turns (0.50 s of 0.96 s for an event log of 207 MB in 57,648 rows,
+  release build). The read relies on the log's durable head, checked
+  against the file and held to the log's last row. A log without a current
+  head, a page that ends before the log does, more than 64 rows or more
+  than 4 MiB of them, and a row that cannot be read are left to the indexed
+  read, which validates the whole log as before; non-Unix platforms always
+  take that read. The validation is not removed, it moves: it is made once
+  per process and log by the first read or exact append that needs the
+  index. For a restored session that is the publication of its first
+  interaction terminal (`InteractionComplete`, `InteractionFailed`,
+  `InteractionCallbackPending`). That terminal is appended, and only then
+  published live, after the index is built: about half a second later at
+  that size, once per session and process, and growing with the log. A
+  requester that waits for that terminal, and anything that forwards the
+  session's live events, sees it that much later, and the rows of that
+  turn reach the log that much later; the turn's own result does not wait.
+  A process that stops inside that time has appended neither the
+  terminal's row nor those rows. Whether they reach the log then depends
+  on the stop waiting for the event log's writes, as it did for the few
+  milliseconds this took before. The terminal is kept either way: the
+  runtime commits it to the interaction's outbox before it is published,
+  and the next start publishes what an outbox still holds, which appends
+  the row once. A damaged row elsewhere in a log is reported by the first
+  indexed read or exact append, and no longer by a read of the log's last
+  rows: such a read answers the last page, and the next exact append is
+  refused with the damaged row's error.
+
+- An exact append to a session's event log (an interaction terminal, a
+  batch of them, a transcript rewrite receipt) by a process that holds no
+  index of that log validates the log before it takes the event store's
+  append lock, and under the lock uses the index it built, or builds it
+  again where the log changed in between. Every session of a store shares
+  that lock. Until now such an append read the whole log under it, so the
+  appends of every other session of the store waited for the read. A
+  restore built the index, so this met a session only after the store had
+  dropped its index (it keeps those of 256 logs); with the entry above it
+  would have met the first interaction terminal of every restored session.
+
 - `meerkat-runtime`: mark the recovery fault-injection types
   `RecoveryCandidateObservation` and `RecoveryCandidateHook` with `#[doc(hidden)]`.
   These internal test-support helpers were introduced on main by #3526 and are
@@ -817,6 +860,34 @@ them.
   delivery is acknowledged as any delivery for a session without a
   registration is. The two removals are in the source since 0.9.0 (the
   archive's) and 0.9.6 (the settlement's).
+
+- A stop and resume of a mob in one process no longer answers an internal
+  error when the mob has an owner and an external member. An external
+  member is bound to a peer process and to no local session; it is spawned
+  under a session its host supplies, and that session owns the member's
+  operation. A mob has an owner when it was created for a session. After a
+  stop, a resume on the same handle bound the member's operation a second
+  time, under the mob's owner. A peer has one live operation binding, and
+  the one the member's spawn had reserved was still live, so the second
+  binding was refused and the resume answered
+  `internal error: member peer '<id>' is already bound to a different or
+  exact placed lifecycle operation`. The member stayed on the roster,
+  MobMachine held no restore failure for it, and a retirement after the
+  failed resume succeeded. It made no difference whether the member had
+  been spawned under the mob's owner or under another session. A resume
+  now keeps the binding the member's spawn reserved, with the operation
+  where the spawn registered it, as it keeps a session member's binding
+  under the session that spawned it; it moves no binding, and a member
+  without one is bound as before. Not affected: a mob without an owner
+  (its resume binds no operation for such a member), a cold start (a new
+  process holds none of the earlier one's bindings), a resume after a cold
+  start, and members placed on a member host. Before this release a
+  process restart clears it: the mob starts from its store and serves the
+  member. One case is left as it was: a binding whose owner's operations
+  registry is no longer live (sealed, or retired with its owner) is not
+  kept, and a resume still answers the same error for it. By source the
+  path is in 0.9.0 through 0.9.22; it was run on the development tree
+  only. No error code, wire shape or public type changes.
 
 - `meerkat-mob-mcp`: a healthy mob store is no longer quarantined by an
   earlier load's late answer. A load of a mob's store books its result at

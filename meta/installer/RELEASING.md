@@ -121,10 +121,15 @@ stubbed release, with no network and no release binary.
 Record each Meta release once it is published. The in-repository pin check
 (`scripts/check_inrepo_version_pins.py`, run by `make verify-version-parity`)
 passes while these inputs name Meta's version in the tree or the release
-before it, and fails once they are a second release behind. Meta's bump
-script goes on past that failure, so the version bump of the next Meta release
-is made; the format and governance job of its pull request then fails, and no
-tag follows until the refresh has landed.
+before it, and fails once they are a second release behind. Meta's release
+hook (`meta/scripts/release-hook.sh`) runs the check on the bumped tree, so
+the version bump of the next Meta release stops there, before anything is
+staged, until the refresh has landed. The stopped run names the other
+products' manifests its bump moved in `meta/.release-hook-moved-pins`, a file
+Git ignores; the run of the hook that completes for that version stages them
+and removes the file. A bump made with
+`meta/scripts/bump-sdk-versions.sh` alone goes on past the failure; the format
+and governance job of its pull request then fails.
 
 ## Forge CI evidence
 

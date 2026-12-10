@@ -9,6 +9,8 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
 
+import { enterOwnHomes } from "./own-homes.js";
+
 const gateway = process.env.META_RPC_GATEWAY_BIN;
 const host = fileURLToPath(new URL("./fixtures/schedule-fire-restart-host.ts", import.meta.url));
 const run = promisify(execFile);
@@ -30,6 +32,12 @@ external_addressable = true
     writeFileSync(join(directory, `${mode}.log`), result.stdout + result.stderr);
     return JSON.parse(readFileSync(join(directory, `${mode}.json`), "utf8"));
   };
+  // A host process takes this process's environment, and its gateway takes
+  // the host's. Both get homes under the row's directory, so that the
+  // gateway writes nothing under the caller's home; the host still reads the
+  // gateway's path from the environment.
+  const leaveOwnHomes = enterOwnHomes(directory);
+  process.env.META_RPC_GATEWAY_BIN = gateway as string;
   try {
     const seed = await runHost("seed");
     assert.equal(seed.first.phase, "completed");
@@ -54,6 +62,7 @@ external_addressable = true
     assert.equal(resumed.second.schedule.phase, "active");
     assert.ok(resumed.second.future_pending > 0);
   } finally {
+    leaveOwnHomes();
     if (!evidenceRoot) rmSync(directory, { recursive: true, force: true });
   }
 });

@@ -237,6 +237,7 @@ impl Row {
             roster,
             auth_config: None,
             candidate,
+            runtime_options: None,
         })
     }
 

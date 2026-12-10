@@ -533,6 +533,30 @@ them.
   receipts. Distinct variant markers prevent TLC comparison errors without
   dropping samples; Rust kernels and stored formats are unchanged.
 
+- A mob member whose own grant gate names a tool that its host publishes
+  after the member's build is no longer left broken by a build its host
+  holds for those tools. A host can hold a member's run starts until it has
+  published the member's tools (its build preparer answers
+  `HoldUntilReleased`). The member's build then comes before the tools, and
+  its own gate refused it for a gated tool name the build did not mount
+  (`'<tool>' is grant-gated, but no tool source of this build provides
+  it`): the member was recorded broken by that build and by every later
+  one. A build under the `ToolsNotPublished` run-start hold now leaves the
+  tool names of its own gate to the release of the hold. Each is gated from
+  the moment its tool appears, and `MobHandle::release_member_run_starts`
+  judges them as a build does, from the member's live session and before
+  the member starts a run. A name that nothing provides then, or one the
+  build's tool policy refused, records the member broken with the gate's
+  refusal, keeps the hold, and is what the release answers
+  (`MobError::MemberRestoreFailed`); a name a tool source that is still
+  connecting may provide is not refused, as at a build. A host that never
+  releases keeps the member held: it starts no run, and its gate is not
+  judged. A build under no such hold judges its own gate itself, as before,
+  and so do the families and MCP servers of a held build's gate. The tool
+  policy is judged by name at the release, as a build judges a name it does
+  not mount yet: a name the policy refuses only for its tool's kind of
+  effect is not refused there, and every call of it is still denied.
+  `meerkat::judge_held_member_grant_gate` is the rule the release applies.
 - A member seated under another member's session is reloaded and retired
   when its own registration needs a durability reload. Such a member (one
   spawned from another member's session, as that member's spawn tools do)

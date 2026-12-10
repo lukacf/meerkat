@@ -265,13 +265,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   policy), a profile that gates one builds its member, and a call of the
   name is answered `tool_not_found`. A profile that both denies an identity
   tool and gates it builds its member, and the deny wins: the tool is not
-  offered and a call of it is refused `access_denied`. Not changed: a gate
-  that names a tool of the host's agent customizer, which Known issues
-  describes. Shown by rows over the real gateway with a scripted model (a
+  offered and a call of it is refused `access_denied`. A gate that names a
+  tool of the host's agent customizer is repaired by the next entry. Shown
+  by rows over the real gateway with a scripted model (a
   command in flight at the kill, a model turn at the kill alone and with an
   input queued, two kills in a row, a misspelt gate at the first build and
   at the start after a kill, the two builds that were refused) and by rows
   of the hook with Core's factory.
+- A member whose own profile puts a tool of the host's agent customizer
+  behind a grant (the profile names the tool in its `tools.grant_gated`) is
+  no longer broken by the start that follows a stop in a run. Such a member
+  that was in a run when the gateway stopped, by a kill or by a normal stop
+  (`meta/shutdown`), was named in `broken_members` by the next start and by
+  every start after it, with an `error` that ends `scoped tool grant gate
+  refused: '<tool>' is grant-gated, but no tool source of this build
+  provides it`. The cause: a start builds a member that was in a run before
+  the gateway has published the customizer's tools to it, and the member's
+  own grant gate refused that build for the name of a tool the build did
+  not mount. The gate's tool names of such a build are now judged where the
+  gateway publishes the customizer's tools to the member and releases its
+  run starts, before the member starts a run. A tool the customizer gives
+  is closed from the moment it is offered: the start names no member
+  broken, the run the stop interrupted goes on, and a call of the tool is
+  held `tool_grant_required` in the words it had before the stop. A name
+  that nothing provides once the tools are published (a misspelt tool name)
+  still leaves the member broken, for that name and in the same words, and
+  the member starts no run. While the host's customizer gives no tools (it
+  answers the member's build with an error), nothing is published and the
+  member stays held, as before: it starts no run, and it is not broken.
+  One thing is judged by name only there: a tool the profile's tool policy
+  refuses for its kind of effect and not by name is not refused where the
+  tools are published, and every call of it is still refused
+  `access_denied`. Shown by rows over the real gateway with a scripted
+  model (a kill and a normal stop in a run, a misspelt name at the first
+  build and at the start after a kill, a host whose customizer gives no
+  tools, and the same tool given by the session builder as the control).
+  Needs Meerkat with the same change (its entry on a member build that its
+  host holds).
 - The Console names the skill, and says why, when a preloaded skill does not
   resolve. Its row for a `skill_resolution_failed` event read "Skill
   resolution failed" with the bare name of the reason (`not_found`, `load`)
@@ -364,26 +394,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   deadline is noticed is now reported as it settled, `ready` or `failed`. In
   TypeScript the old behaviour took work that held the thread from an I/O
   callback or what follows one; work in a timer callback did not show it.
-
-### Known issues
-
-- A member whose own profile puts a tool of the host's agent customizer
-  behind a grant (the profile names the tool in its `tools.grant_gated`),
-  and that is in a run at a stop of the gateway, a normal stop included, is
-  broken at the next start and at the starts after it. Its `error` in
-  `broken_members` ends `scoped tool grant gate refused: '<tool>' is
-  grant-gated, but no tool source of this build provides it`. Until it is
-  repaired, either give the tool from the host's session builder
-  (`callback/build_agent`) in place of its agent customizer, which brings
-  the member back at the next start with the gate holding throughout, or
-  declare the mob definition without the gate entry (a one-shot mob
-  definition update) and start: that brings the member back and its run
-  goes on, but the tool is open while the entry is out; declare the entry
-  again at a start that finds the member idle. A normal stop and start
-  alone does not help. This stands on runs of a gateway built from the
-  0.9.22 tag, after a normal stop. A gate that names an identity tool is
-  repaired: see the entry under Fixed on a member whose own profile puts an
-  identity tool behind a grant. The repair of this one is planned.
 
 ### Upgrade notes
 

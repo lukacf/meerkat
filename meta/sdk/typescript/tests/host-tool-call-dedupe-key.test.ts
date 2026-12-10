@@ -130,8 +130,11 @@ describe("host tool call dedupe key", () => {
     callTool(transport, "cb-1", "charge");
     await settle();
 
-    assert.ok(calls[0], "the handler receives the call");
-    assert.equal(calls[0]?.dedupeKey, undefined);
+    const call = calls[0];
+    assert.ok(call, "the handler receives the call");
+    assert.equal(call.dedupeKey, undefined);
+    // No member at all, not a member that holds undefined.
+    assert.equal("dedupeKey" in call, false, "the call has no dedupeKey member");
     assert.equal(writes[0]?.error, undefined);
   });
 
@@ -156,8 +159,11 @@ describe("host tool call dedupe key", () => {
       callTool(transport, "cb-1", "charge", { dedupe_key: key });
       await settle();
 
-      assert.ok(calls[0], `the handler receives the call: ${JSON.stringify(key)}`);
-      assert.equal(calls[0]?.dedupeKey, undefined, JSON.stringify(key));
+      const call = calls[0];
+      assert.ok(call, `the handler receives the call: ${JSON.stringify(key)}`);
+      assert.equal(call.dedupeKey, undefined, JSON.stringify(key));
+      // Left out, as for a call without a key: no member that holds undefined.
+      assert.equal("dedupeKey" in call, false, JSON.stringify(key));
       assert.equal(writes[0]?.error, undefined, JSON.stringify(key));
     }
   });

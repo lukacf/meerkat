@@ -9640,16 +9640,18 @@ the run, `call_id` the call's id as the model gave it, and `call_digest` the
 lowercase hex SHA-256 of the tool's name and the call's arguments in
 canonical JSON. Delivery is at least once: a run that is resumed after a
 restart sends the calls of a round whose results were not committed again,
-each as a new request with a new `id` and the same `dedupe_key`. The key
-lets the host tell a call that is sent again from a new one; it does not
-withhold the second request. A tool whose effect must not happen twice
-deduplicates on all four members. A call made outside a run's tool round has
-no key, and its request has no `dedupe_key` member. A host that never reads
-the key is unaffected; one that checks the params against a closed set of
-names must allow `dedupe_key`, as it must allow `time_limit_ms`. A host tool
-that runs as a detached job gets no key: the gateway deduplicates the job's
-submission in the job store, so a call that is sent again finds the job it
-already admitted.
+each as a new request with the same `dedupe_key`. The request's `id` is the
+gateway's own counter: it starts again with each gateway process and may
+repeat, so the `dedupe_key` is what identifies a resend. The key lets the
+host tell a call that is sent again from a new one; it does not withhold the
+second request. A tool whose effect must not happen twice deduplicates on
+all four members. A call made outside a run's tool round has no key, and its
+request has no `dedupe_key` member. A host that never reads the key is
+unaffected; one that checks the params against a closed set of names must
+allow `dedupe_key`, as it must allow `time_limit_ms`. A host tool that runs
+as a detached job gets no key: the gateway deduplicates the job's submission
+in the job store, so a call that is sent again finds the job it already
+admitted.
 
 A call's time counts from the dispatch of the agent's call, the wait for a
 dispatch slot included (`tools.max_concurrent`). A call is sent only while it

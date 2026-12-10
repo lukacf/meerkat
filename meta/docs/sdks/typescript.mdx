@@ -1294,10 +1294,12 @@ draft.registerTool("charge", async (args, _requester, call) => {
 ```
 
 Nothing else in a request says whether it is the first sending of its call
-or a later one: the key is the same in both, and the host's own record
-tells them apart. The key does not withhold the second request: Meerkat
-still delivers at least once, and a tool whose effect must not happen twice
-deduplicates on the key.
+or a later one. The `id` of the `callback/call_tool` request does not: it is
+the gateway's own counter, starts again with each gateway process and may
+repeat. The dedupe key is what identifies a resend: it is the same in both
+sendings, and the host's own record tells them apart. The key does not
+withhold the second request: Meerkat still delivers at least once, and a
+tool whose effect must not happen twice deduplicates on the key.
 
 A call without a key has no `dedupeKey` member: a call made outside a run's
 tool round, and every call of a gateway that sends none (the gateway sends

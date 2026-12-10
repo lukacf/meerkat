@@ -357,5 +357,5 @@ def test_a_runtime_without_a_gateway_reports_no_limit_and_a_new_gateway_inherits
 
 
 def test_the_cut_types_are_exported() -> None:
-    for name in ("HostToolCall", "HostToolCallCut"):
+    for name in ("HostToolCall", "HostToolCallCut", "ToolCallDedupeKey"):
         assert hasattr(meerkat_meta, name) and name in meerkat_meta.__all__

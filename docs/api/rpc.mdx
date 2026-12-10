@@ -2799,17 +2799,36 @@ bundle with no store path falls back to process-local approval records. The
 `approvals` runtime host feature is true only when this approval service is
 persistent.
 
-The file store is a one-host sidecar. It serializes updates with a
-process-local mutex and atomic temp-file rename, but has no cross-process lock,
-revision, or CAS. Run only one approval-owning RPC host against a given
-`approvals.json`; shared-state multi-host approval writing is not supported.
+The store makes the path to `approvals.json` durable when it creates the file
+and whenever the file holds a record: every directory from the filesystem root
+down to the store is synced before the empty store is published, and again at
+every open of a store that holds a record. An open that finds the file without
+a record resolves and opens each of those directories and syncs none; the host
+syncs them once, before the first record it stores is acknowledged and before
+it serves a record another owner stored. A directory on the path that cannot be
+opened is therefore reported at every open (the approval methods report the
+service unavailable). A directory that opens and cannot be synced is reported
+at the open for a store that is created or holds a record, and for a store that
+exists without a record by the first `approval/request`, or the first read that
+would serve a record, which fails with `APPROVAL_STORE_UNAVAILABLE` and nothing
+stored.
+
+The file store is a one-host sidecar. Every write takes an exclusive OS lock on
+`approvals.json.lock` for its read, compare and replace, so every process on the
+host that opens the same file shares one conditional commit domain: a write
+names the row it expects to replace and answers a conflict when another owner
+changed it. A held lock is reported as contention, never waited for, and the
+file is replaced by an atomic rename, so a reader never sees a partial write.
+The lock is a local file lock: shared-state approval writing from several hosts
+is not supported.
 
 <Warning>
 Approval records are audit data, not a secret store. The proposed action body,
 request body, metadata, and provenance are persisted as supplied. Do not put
-credentials or tokens in those fields, and protect the resolved realm store
-directory with host filesystem permissions. `FileApprovalStore` does not
-currently force a private file mode independently of the process umask.
+credentials or tokens in those fields. On Unix `FileApprovalStore` creates
+`approvals.json`, its lock file and its commit files owner-only (mode 0600)
+whatever the process umask; protect the resolved realm store directory with
+host filesystem permissions as well.
 </Warning>
 
 These methods maintain approval audit lifecycle records only. Creating or

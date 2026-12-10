@@ -12775,6 +12775,19 @@ fn realm_removal_fence(
     )?])
 }
 
+/// Test record of every realms root synced after a realm's removal.
+#[cfg(all(test, unix))]
+static REALMS_ROOT_SYNCS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// Remove a realm's directory and make the removal durable.
+///
+/// The removal takes an entry out of the realms root, and it reaches the
+/// disk only behind a sync of that directory. Nothing else is certain to
+/// make one: a realm's stores sync the realm's own directories, and the
+/// approval store of a sibling realm syncs the realms root only when it is
+/// created or holds a record. So the remover syncs the realms root itself:
+/// after a removal that succeeded, and where the directory was already gone
+/// (an earlier removal may have ended before its sync).
 async fn remove_realm_root_with_retries(
     paths: &meerkat_store::RealmPaths,
     force: bool,
@@ -12785,8 +12798,10 @@ async fn remove_realm_root_with_retries(
 
     for attempt in 1..=max_attempts {
         match tokio::fs::remove_dir_all(&paths.root).await {
-            Ok(()) => return Ok(()),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Ok(()) => return sync_realms_root_after_removal(&paths.root).await,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return sync_realms_root_after_removal(&paths.root).await;
+            }
             Err(err) => {
                 if !force || attempt >= max_attempts {
                     return Err(err.into());
@@ -12799,6 +12814,43 @@ async fn remove_realm_root_with_retries(
     }
 
     unreachable!("retry loop exhausted without returning");
+}
+
+/// Sync the directory that held `realm_root`'s entry, so that the entry's
+/// removal survives a crash. A realms root that is gone itself holds no
+/// entry to make durable. A sync that fails is the removal's failure: the
+/// directory is gone, and the caller is told that this is not yet durable.
+#[cfg(unix)]
+async fn sync_realms_root_after_removal(realm_root: &std::path::Path) -> anyhow::Result<()> {
+    let realms_root = match realm_root.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        Some(_) => PathBuf::from("."),
+        None => return Ok(()),
+    };
+    let synced = match tokio::fs::File::open(&realms_root).await {
+        Ok(directory) => directory.sync_all().await,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => Err(error),
+    };
+    synced.map_err(|error| {
+        anyhow::anyhow!(
+            "realm directory {} is removed, but the removal is not durable yet: sync of {}: {error}",
+            realm_root.display(),
+            realms_root.display()
+        )
+    })?;
+    #[cfg(test)]
+    if let Ok(mut syncs) = REALMS_ROOT_SYNCS.lock() {
+        syncs.push(realms_root);
+    }
+    Ok(())
+}
+
+/// Without a directory barrier the removal is as durable as the platform
+/// makes it, as before.
+#[cfg(not(unix))]
+async fn sync_realms_root_after_removal(_realm_root: &std::path::Path) -> anyhow::Result<()> {
+    Ok(())
 }
 
 async fn prune_realms(
@@ -46151,6 +46203,138 @@ supports_reasoning = true
             .await
             .expect("delete with --force");
         assert!(!tokio::fs::try_exists(&paths.root).await.unwrap());
+    }
+
+    /// The realms roots under `state_root` that were synced after a removal.
+    #[cfg(unix)]
+    fn realms_root_syncs_under(state_root: &std::path::Path) -> Vec<PathBuf> {
+        REALMS_ROOT_SYNCS
+            .lock()
+            .expect("realms root syncs")
+            .iter()
+            .filter(|path| path.starts_with(state_root))
+            .cloned()
+            .collect()
+    }
+
+    #[cfg(unix)]
+    async fn generated_realm(state_root: &std::path::Path, realm_id: &str) {
+        let _manifest = meerkat_store::ensure_realm_manifest_in(
+            state_root,
+            realm_id,
+            Some(meerkat_store::RealmBackend::Sqlite),
+            Some(meerkat_store::RealmOrigin::Generated),
+        )
+        .await
+        .expect("create manifest");
+    }
+
+    /// `rkat realm delete` makes the removal durable itself: one sync of
+    /// the realms root once the realm's directory is gone. Nothing else is
+    /// certain to sync that directory afterwards.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn realm_delete_syncs_the_realms_root_after_the_removal() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let state_root = temp.path().join("realms");
+        let realm_id = "removed-for-good";
+        generated_realm(&state_root, realm_id).await;
+        let paths = meerkat_store::realm_paths_in(&state_root, realm_id);
+        assert_eq!(paths.root.parent(), Some(state_root.as_path()));
+
+        delete_realm(&state_root, realm_id, false)
+            .await
+            .expect("delete");
+        assert!(
+            !tokio::fs::try_exists(&paths.root)
+                .await
+                .expect("look for the realm directory")
+        );
+        assert_eq!(
+            realms_root_syncs_under(&state_root),
+            [state_root.as_path()],
+            "one sync of the realms root after the removal"
+        );
+
+        // A directory that is already gone answers Ok, and its removal is
+        // made durable all the same: an earlier removal may have ended
+        // before its sync.
+        remove_realm_root_with_retries(&paths, false)
+            .await
+            .expect("already gone");
+        assert_eq!(
+            realms_root_syncs_under(&state_root),
+            [state_root.as_path(), state_root.as_path()],
+            "a second sync where the directory was already gone"
+        );
+
+        // So the command run again is the way to make a removal durable
+        // whose sync failed.
+        delete_realm(&state_root, realm_id, false)
+            .await
+            .expect("delete again");
+        assert_eq!(realms_root_syncs_under(&state_root).len(), 3);
+    }
+
+    /// The same for prune: one sync of the realms root after each realm it
+    /// removes.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn realm_prune_syncs_the_realms_root_after_each_removal() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let state_root = temp.path().join("realms");
+        generated_realm(&state_root, "pruned-one").await;
+        generated_realm(&state_root, "pruned-two").await;
+
+        let outcome = prune_realms_inner(&state_root, true, 0, false)
+            .await
+            .expect("prune outcome");
+        assert_eq!(outcome.removed, 2);
+        assert!(outcome.leftovers.is_empty());
+        assert_eq!(
+            realms_root_syncs_under(&state_root),
+            [state_root.as_path(), state_root.as_path()],
+            "one sync of the realms root after each removal"
+        );
+    }
+
+    /// A realms root that cannot be synced fails the removal it follows:
+    /// the realm's directory is gone, and the caller is told that this is
+    /// not yet durable.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn realm_removal_reports_a_realms_root_that_cannot_be_synced() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let state_root = temp.path().join("realms");
+        let realm_id = "removed-without-a-sync";
+        generated_realm(&state_root, realm_id).await;
+        let paths = meerkat_store::realm_paths_in(&state_root, realm_id);
+        // Writable and searchable, not readable: the realm's directory can
+        // be removed from it, and it cannot be opened for the sync.
+        std::fs::set_permissions(&state_root, std::fs::Permissions::from_mode(0o300))
+            .expect("make the realms root unopenable");
+        if std::fs::File::open(&state_root).is_ok() {
+            // This user is not bound by the mode (a privileged run): the
+            // case cannot be made here.
+            std::fs::set_permissions(&state_root, std::fs::Permissions::from_mode(0o755))
+                .expect("restore the realms root");
+            return;
+        }
+        let removed = remove_realm_root_with_retries(&paths, false).await;
+        std::fs::set_permissions(&state_root, std::fs::Permissions::from_mode(0o755))
+            .expect("restore the realms root");
+        let error = removed.expect_err("a removal whose sync failed is a failed removal");
+        assert!(
+            error.to_string().contains("is not durable yet"),
+            "the failure names the missing sync: {error}"
+        );
+        assert!(
+            !paths.root.exists(),
+            "the realm's directory was removed before the sync was tried"
+        );
+        assert!(realms_root_syncs_under(&state_root).is_empty());
     }
 
     #[test]

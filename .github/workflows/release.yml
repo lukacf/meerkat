@@ -2876,7 +2876,9 @@ jobs:
       # between this step and the upload (make release-doctor, check
       # archive-shape).
       - name: Read every critical archive as the SDKs read it
-        run: python3 scripts/check-release-archive-shape critical-release-artifacts/*.tar.gz
+        run: |
+          set -euo pipefail
+          python3 scripts/check-release-archive-shape critical-release-artifacts/*.tar.gz
 
       # Add-only: an archive already on the release (an earlier attempt) is
       # never replaced. The manifest is not written here: it describes the
@@ -3591,7 +3593,9 @@ jobs:
       # before the build jobs read their archives included: this is then
       # the only read they get before they are public.
       - name: Read every archive as the SDKs read it
-        run: python3 scripts/check-release-archive-shape prepared-release-artifacts/*.tar.gz prepared-release-artifacts/*.zip
+        run: |
+          set -euo pipefail
+          python3 scripts/check-release-archive-shape prepared-release-artifacts/*.tar.gz prepared-release-artifacts/*.zip
 
       - name: Publish release archives
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2

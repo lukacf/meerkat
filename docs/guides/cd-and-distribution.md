@@ -345,11 +345,13 @@ commit, which lists them and the reader, so an asset recovery of an earlier
 tag packs and checks the same way; a publisher runs the check from its own
 checkout of that commit, so a recovery run from `main` reads an earlier
 tag's archives with `main`'s check. `make release-doctor` checks these lines
-(check `archive-shape`; for a publisher, that the step right before each
-upload of archives is that read and nothing else, under no condition), and
-the stamp's self-test runs each job's commands in a directory that holds
-exactly what the job checks out, and each publisher's read over a set of
-archives. What the macOS tar
+(check `archive-shape`): in every place, that the read can fail its job (its
+line is the bare command, its step starts with `set -euo pipefail`, and
+neither the step nor its job sets `continue-on-error`); for a publisher,
+that the step right before each upload of archives is that read and nothing
+else, under no condition. The stamp's self-test runs each job's commands in
+a directory that holds exactly what the job checks out, and each publisher's
+read over a set of archives. What the macOS tar
 packs is shown only on a macOS runner: `sdk-installer-rows.yml` packs a file
 that carries an extended attribute there and reads it back, and reports what
 the plain command packed.

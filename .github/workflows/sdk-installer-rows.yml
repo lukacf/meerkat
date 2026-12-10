@@ -15,6 +15,8 @@ name: SDK installer rows
 # shared archives, the release's packing script or archive check, or this
 # file; and on manual dispatch:
 #   gh workflow run sdk-installer-rows.yml --ref <branch>
+# The paths below are what the rows read and nothing wider; a row of
+# scripts/test_release_stamp_sdk_binary_digests.py holds the list.
 # GitHub-hosted runners only, a read-only token and no secret. No gate reads
 # its result.
 on:
@@ -25,16 +27,19 @@ on:
       - 'sdks/python/meerkat/client.py'
       - 'sdks/python/meerkat/_release_archive.py'
       - 'sdks/python/meerkat/_rkat_rpc_digests.py'
+      - 'sdks/python/meerkat/errors.py'
       - 'sdks/python/pyproject.toml'
       - 'sdks/python/tests/test_binary_integrity.py'
       - 'sdks/python/tests/test_release_archive.py'
       - 'sdks/typescript/src/client.ts'
       - 'sdks/typescript/src/release-archive.ts'
       - 'sdks/typescript/src/rkat-rpc-digests.ts'
+      - 'sdks/typescript/src/binary-errors.ts'
       - 'sdks/typescript/package.json'
       - 'sdks/typescript/tsconfig.json'
       - 'sdks/typescript/tests/binary_integrity.test.js'
       - 'sdks/typescript/tests/release_archive.test.js'
+      - 'sdks/typescript/tests/support/release_archive.mjs'
       - 'sdks/test-fixtures/release-archives/**'
       - 'scripts/release-pack-archive'
       - 'scripts/check-release-archive-shape'

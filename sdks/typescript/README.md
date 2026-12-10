@@ -50,15 +50,18 @@ refusal it was. The SDK reads the archive itself: no `tar` or PowerShell on
 the host is involved. The archive must hold the one `rkat-rpc` binary at its
 root and nothing else. A second or nested member, a link, an extension header
 or a damaged stream is refused with `BINARY_DOWNLOAD_EXTRACT_FAILED`, and
-nothing is installed. A binary that cannot be written (a full disk, a cache
-directory that is not writable) is reported under the same code, and a
+nothing is installed. A binary that cannot be written to its file (a full
+disk) is reported under the same code, and a
 download that cannot be written under `BINARY_DOWNLOAD_FAILED`, each with the
 file and the cause; neither is blamed on the archive or the connection. Every
 archive of a release is read back this way in the job that builds it, before
 it is published.
 
-On Linux the release binary needs glibc 2.31 or newer. On a musl host such as
-Alpine, or with an older glibc, the SDK does not download it: it throws
+The Linux `rkat-rpc` binaries need glibc 2.31 or newer and load
+`libstdc++.so.6` and `libgcc_s.so.1`: read from the dynamic sections of the
+two that 0.9.22 published (x86_64 and aarch64, which name glibc symbols up to
+2.30), not a tested floor, and the SDK looks at the C library only. On a musl host such as
+Alpine, or with an older glibc, the SDK does not download the binary: it throws
 `MeerkatError` with code `UNSUPPORTED_PLATFORM` and says what to do. Build
 `rkat-rpc` of the SDK's own version on that host
 (`cargo install meerkat-rpc --version <version>`; the error states the command

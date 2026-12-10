@@ -529,9 +529,13 @@ and TypeScript SDKs that install `rkat-rpc` from a release archive
 (`tests/test_binary_integrity.py` and `tests/test_release_archive.py`;
 `tests/binary_integrity.test.js` and `tests/release_archive.test.js`) on
 `windows-2025-vs2026` and `macos-15`. It starts on a pull request that
-touches an installer file of either SDK, the shared archives, the release's
-packing script or archive check, or the workflow itself, and on manual
-dispatch; it uses GitHub-hosted runners, a read-only token and no secret. The
+touches an installer file of either SDK (the client, the archive reader, the
+pinned digests, the module that defines the errors an install raises, the
+package manifest, the two test files and the helper they import), the shared
+archives, the release's packing script or archive check, or the workflow
+itself, and on manual dispatch; a row of the digest stamp test holds that
+list to what the rows read and nothing wider. It uses GitHub-hosted runners,
+a read-only token and no secret. The
 SDK lane of `ci.yml` runs both suites on Linux only, and the zip archive, the
 rename into the cache and the removal of the staging directory differ on the
 other two. The rows download nothing from a release and run no released

@@ -241,8 +241,8 @@ them.
     PowerShell on Windows). The TypeScript SDK now reads the archive itself,
     so it installs on a host that has neither program. Every `rkat-rpc`
     archive of 0.9.22 has the accepted shape: both readers were run over the
-    five. A download or a binary that cannot be written (a full disk, a
-    cache directory that is not writable) is reported as that, with the file
+    five. A download or a binary that cannot be written to its file (a full
+    disk) is reported as that, with the file
     and the cause, and is not blamed on the archive or the connection
     (`BINARY_DOWNLOAD_FAILED`; in TypeScript `BINARY_DOWNLOAD_EXTRACT_FAILED`
     for the binary).
@@ -268,7 +268,10 @@ them.
   extension header. Each publisher reads every archive again in the step
   right before it uploads it, so an archive of another run (a prebuild's, or
   an earlier run's in an asset recovery) is read by the run that publishes
-  it. A tag without a prebuild builds its binaries while its crates publish:
+  it. The release's contract check holds that each of these reads can fail
+  its job: the read alone on its line, in a step that starts with
+  `set -euo pipefail`, with no `continue-on-error` on the step or the job.
+  A tag without a prebuild builds its binaries while its crates publish:
   if a build job refuses an archive there, the crates of that version can
   already be public, and the release guide says what an operator then has
   and does. The jobs that can pack on a macOS runner pack through

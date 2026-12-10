@@ -45036,6 +45036,78 @@ async fn a_running_start_joins_a_stop_that_begins_before_its_composition_restore
     .await;
 }
 
+/// The registration a Running start makes for a member decides on a stopped
+/// attachment's residue alone. A member whose runtime is attached and that
+/// nobody stops is registered exactly as the plain registration registers
+/// it: the same bindings' session, the registration and its attachment
+/// untouched, nothing taken over, and the start serves the member.
+#[cfg(feature = "runtime-adapter")]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_starts_registration_leaves_a_live_members_registration_as_it_is() {
+    let service = Arc::new(MockSessionService::new());
+    let adapter = service.enable_runtime_adapter();
+    let identity = AgentIdentity::from("live-at-its-restore");
+    let paused = paused_running_start(
+        &service,
+        &adapter,
+        &identity,
+        crate::MobRuntimeMode::TurnDriven,
+        &[],
+    )
+    .await;
+
+    let plain = adapter
+        .prepare_local_session_bindings(paused.session_id.clone())
+        .await
+        .expect("the plain registration registers a live member's session");
+    let answer = adapter
+        .prepare_local_session_bindings_or_take_over_stopped_residue(
+            paused.session_id.clone(),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("a live member's session is registered as before");
+    let bindings = match answer {
+        meerkat_runtime::LocalBindingsOrStoppedResidue::Bindings(bindings) => bindings,
+        other => panic!("a live registration is not taken over: {other:?}"),
+    };
+    assert_eq!(bindings.session_id(), plain.session_id());
+    assert_eq!(bindings.session_id(), &paused.session_id);
+    assert_eq!(
+        adapter
+            .current_session_registration_witness(&paused.session_id)
+            .await,
+        Some(paused.registration.clone()),
+        "the live registration is untouched"
+    );
+    assert!(
+        adapter
+            .current_executor_attachment_witness(&paused.session_id)
+            .await
+            .is_some(),
+        "the member's attachment is untouched"
+    );
+
+    paused.release.send(()).expect("release the start");
+    paused
+        .resumed
+        .member(&identity)
+        .await
+        .expect("member handle")
+        .internal_turn("served by the start")
+        .await
+        .expect("the live member serves a turn");
+    assert_eq!(
+        paused.resumed.status().await.expect("mob status"),
+        MobState::Running
+    );
+    assert_eq!(
+        super::actor::startup_registration_takeovers_for_test(&paused.mob_id, &identity),
+        0,
+        "nothing is taken over for a live member"
+    );
+}
+
 /// A stop cleanup that fails leaves no completed residue: the start joins
 /// it, takes nothing over, and ends in the restore's refusal as before. The
 /// mob enters Stopped, the failed stop's registration stays current, and the

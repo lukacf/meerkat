@@ -37554,10 +37554,29 @@ impl MobActor {
         }
         let adapter = Arc::clone(&io.adapter);
         let owner_session_id = generated_owner_session_id.clone();
-        let bindings = meerkat_runtime::stack_relief::relieve_caller_stack(move || async move {
-            adapter
-                .prepare_local_session_bindings(owner_session_id)
-                .await
+        // A Running mob's startup never re-admits a local member's stopped
+        // registration by registering it: a host can stop the member's
+        // runtime after the take-over check above, and a registration made
+        // then would resume the stopped session while its attachment's
+        // retained handles still hold the registration. The runtime decides
+        // where it registers: a stopped attachment's residue is taken over
+        // there, exactly as the check above takes one over.
+        let takes_over_stopped_residue =
+            seam == RestoredOperationBindingSeam::ActorStartup && local_member_owner;
+        let prepared = meerkat_runtime::stack_relief::relieve_caller_stack(move || async move {
+            if takes_over_stopped_residue {
+                adapter
+                    .prepare_local_session_bindings_or_take_over_stopped_residue(
+                        owner_session_id,
+                        STARTUP_STOP_CLEANUP_JOIN_BOUND,
+                    )
+                    .await
+            } else {
+                adapter
+                    .prepare_local_session_bindings(owner_session_id)
+                    .await
+                    .map(meerkat_runtime::LocalBindingsOrStoppedResidue::Bindings)
+            }
         })
         .await
         .map_err(|error| match error {
@@ -37571,6 +37590,29 @@ impl MobActor {
                 entry.agent_identity
             )),
         })?;
+        let bindings = match prepared {
+            meerkat_runtime::LocalBindingsOrStoppedResidue::Bindings(bindings) => bindings,
+            meerkat_runtime::LocalBindingsOrStoppedResidue::TookOverStoppedResidue => {
+                tracing::info!(
+                    mob_id = %io.mob_id,
+                    member = %entry.agent_identity,
+                    session_id = %generated_owner_session_id,
+                    "the mob start took over a member's runtime registration that stopped while the start restored it; the member is revived after the start"
+                );
+                #[cfg(test)]
+                record_startup_registration_takeover_for_test(&io.mob_id, &entry.agent_identity);
+                return Ok(RestoredOperationBinding::Deferred(StartupMemberRecovery {
+                    session_id: generated_owner_session_id,
+                    cause: StartupMemberRecoveryCause::StoppedResidue,
+                }));
+            }
+            _ => {
+                return Err(MobError::Internal(format!(
+                    "restore operation owner binding for member '{}' answered an outcome this start does not know",
+                    entry.agent_identity
+                )));
+            }
+        };
         if bindings.session_id() != &generated_owner_session_id {
             return Err(MobError::Internal(format!(
                 "restore operation owner binding returned session '{}' for member '{}' generated owner '{}'",

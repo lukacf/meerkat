@@ -10167,7 +10167,10 @@ impl MeerkatMachine {
     /// attachment's post-stop callback recorded and completed, and
     /// durability-ready. A registration that was never attached, a Retired
     /// one, or one that needs a durability reload, is not.
-    fn is_stopped_attachment_residue(session_id: &SessionId, entry: &RuntimeSessionEntry) -> bool {
+    pub(super) fn is_stopped_attachment_residue(
+        session_id: &SessionId,
+        entry: &RuntimeSessionEntry,
+    ) -> bool {
         // An ordinary stop keeps the registration Queuing; Draining belongs
         // to an unregister that owns it. A retired runtime is not served
         // again, so only a Stopped one is residue to take over.

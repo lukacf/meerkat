@@ -20046,6 +20046,143 @@ impl MeerkatMachine {
         }
     }
 
+    /// [`Self::prepare_local_session_bindings`] for a caller that must not
+    /// re-admit a stopped attachment's residue, such as a mob's start
+    /// restoring a member whose runtime a host may stop at any moment.
+    ///
+    /// Registering a session whose registration is `Stopped` re-admits it
+    /// and retires its completed stop record, while the stopped attachment's
+    /// retained handles stay on the registration: no materialization can
+    /// claim it afterwards, and
+    /// [`Self::take_over_stopped_attachment_registration_if_current`] no
+    /// longer admits it. This method decides and registers in one admission
+    /// instead. Where the registration holds both the session's registration
+    /// transaction and its mutation gate, and before any registration is
+    /// staged, it reads whether the session's registration is the completed
+    /// residue of a stopped attachment, by the take-over's own test. Such a
+    /// registration is not re-admitted: it is taken over, and the answer is
+    /// [`LocalBindingsOrStoppedResidue::TookOverStoppedResidue`]. A stop
+    /// whose cleanup is still in flight is joined for at most
+    /// `stop_cleanup_join_bound` and then decided on its result.
+    ///
+    /// Every other case answers as `prepare_local_session_bindings` does: a
+    /// registration that is not such a residue is registered or refused as
+    /// before, and a cleanup still running at the bound, a failed cleanup
+    /// and a registration another owner holds keep their refusals. A
+    /// registration that another party re-admits or unregisters between the
+    /// read and the take-over is registered once more, as before.
+    ///
+    /// [`LocalBindingsOrStoppedResidue::TookOverStoppedResidue`]: super::LocalBindingsOrStoppedResidue::TookOverStoppedResidue
+    pub async fn prepare_local_session_bindings_or_take_over_stopped_residue(
+        &self,
+        session_id: SessionId,
+        stop_cleanup_join_bound: std::time::Duration,
+    ) -> Result<super::LocalBindingsOrStoppedResidue, RuntimeBindingsError> {
+        let met_stopped_residue = std::sync::atomic::AtomicBool::new(false);
+        let refused = match self
+            .prepare_idempotent_session_runtime_bindings_refusing_stopped_residue(
+                &session_id,
+                &met_stopped_residue,
+            )
+            .await
+        {
+            Ok(MeerkatMachineCommandResult::Bindings(bindings)) => {
+                return Ok(super::LocalBindingsOrStoppedResidue::Bindings(bindings));
+            }
+            Ok(_) => {
+                tracing::error!(
+                    "prepare_local_session_bindings_or_take_over_stopped_residue: unexpected command result variant"
+                );
+                return Err(RuntimeBindingsError::SessionNotFound(session_id));
+            }
+            Err(error) => error,
+        };
+        let stop_observed = met_stopped_residue.load(std::sync::atomic::Ordering::Acquire)
+            || matches!(refused, RuntimeDriverError::RuntimeStopInProgress { .. });
+        if !stop_observed {
+            return Err(RuntimeBindingsError::from_preparation_error(
+                session_id, &refused,
+            ));
+        }
+        let Some(registration) = self.current_session_registration_witness(&session_id).await
+        else {
+            // Another party unregistered the session meanwhile: register it
+            // as before.
+            return self
+                .prepare_local_session_bindings(session_id)
+                .await
+                .map(super::LocalBindingsOrStoppedResidue::Bindings);
+        };
+        match self
+            .take_over_stopped_attachment_registration_if_current(
+                &registration,
+                stop_cleanup_join_bound,
+            )
+            .await
+        {
+            Ok(super::StoppedRegistrationTakeover::Unregistered) => {
+                Ok(super::LocalBindingsOrStoppedResidue::TookOverStoppedResidue)
+            }
+            // The cleanup is still running at the bound: the refusal the
+            // registration gave stands, as before.
+            Ok(super::StoppedRegistrationTakeover::StopCleanupPending) => Err(
+                RuntimeBindingsError::from_preparation_error(session_id, &refused),
+            ),
+            // No longer the residue this method read (another party
+            // registered or unregistered the session meanwhile, or the
+            // joined cleanup failed): register as before, and let that
+            // registration's own answer stand.
+            Ok(_) => self
+                .prepare_local_session_bindings(session_id)
+                .await
+                .map(super::LocalBindingsOrStoppedResidue::Bindings),
+            Err(error) => Err(RuntimeBindingsError::from_preparation_error(
+                session_id, &error,
+            )),
+        }
+    }
+
+    /// [`Self::prepare_idempotent_session_runtime_bindings`] of a session's
+    /// local resources, refusing a stopped attachment's residue before
+    /// anything is staged and reporting it through `met_stopped_residue`.
+    async fn prepare_idempotent_session_runtime_bindings_refusing_stopped_residue(
+        &self,
+        session_id: &SessionId,
+        met_stopped_residue: &std::sync::atomic::AtomicBool,
+    ) -> Result<MeerkatMachineCommandResult, RuntimeDriverError> {
+        let preparation = super::dispatch_session::SessionBindingPreparation::LocalSessionResources(
+            super::LocalSessionMaterializationMode::Ordinary,
+        );
+        let mut attempt = super::session_management::IdempotentBindingPreparationAttempt::new();
+        let first = crate::stack_relief::box_in_own_frame(|| {
+            self.prepare_session_runtime_bindings_refusing_stopped_residue(
+                session_id.clone(),
+                preparation,
+                Some(&mut attempt),
+                met_stopped_residue,
+            )
+        })
+        .await;
+        let error = match first {
+            Ok(result) => return Ok(result),
+            Err(error) => error,
+        };
+        if met_stopped_residue.load(std::sync::atomic::Ordering::Acquire)
+            || !attempt.wait_for_captured_unregister(session_id).await?
+        {
+            return Err(error);
+        }
+        crate::stack_relief::box_in_own_frame(|| {
+            self.prepare_session_runtime_bindings_refusing_stopped_residue(
+                session_id.clone(),
+                preparation,
+                Some(&mut attempt),
+                met_stopped_residue,
+            )
+        })
+        .await
+    }
+
     pub(super) async fn prepare_idempotent_session_runtime_bindings(
         &self,
         session_id: &SessionId,

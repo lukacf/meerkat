@@ -39294,33 +39294,27 @@ mod tests {
                 .collect()
         }
 
-        /// This row pins TODAY'S outcome, which is not the rule the rest of a
-        /// turn follows. A turn's reasoning preference at a model-fallback
-        /// attempt is judged on the direct route of the target's provider and
-        /// the target model's catalog row, not on the route the target's
-        /// client observes. Here the target is on an account's route whose
-        /// list states the preferred level, and the target model has no
-        /// catalog row. The attempt therefore reports the preference as not
-        /// applied for want of a catalog fact and is sent at the session's
-        /// level, although the very next turn on the same target, judged on
-        /// the target's own route, applies the same preference. The origin's
-        /// request is judged on the origin's route, whose account does not
-        /// state the preferred level.
+        /// A turn's reasoning preference at a model-fallback attempt is judged
+        /// on the route the target's client observes, like every other
+        /// request of the turn, although that client is not the active one
+        /// when the attempt is lowered. Here the target is on an account's
+        /// route whose list states the preferred level, and the target model
+        /// has no catalog row. The attempt reports the preference as applied
+        /// and is sent at the preferred level, resolved for the target's
+        /// route and decided by the preference, as the very next turn on the
+        /// same target is. The origin's request is judged on the origin's
+        /// route, whose account does not state the preferred level.
         ///
-        /// Also pinned as it is, for one shape of embedding only: this agent
-        /// is run with a channel it was not built with
-        /// (`run_with_events(tx)` on an agent with no default event channel).
-        /// The attempt's report is published on the agent's event tap and
-        /// its build-time default channel, so here it reaches the tap and
-        /// not the run's channel, which carries the origin's report only. A
-        /// session surface builds its agent with the channel it runs it on,
-        /// so its stream carries both reports.
-        ///
-        /// A change that carries the target's route into the fallback switch,
-        /// so that the attempt is judged like every other request of the
-        /// turn, replaces this row with its own.
+        /// Pinned as it is, for one shape of embedding only: this agent is
+        /// run with a channel it was not built with (`run_with_events(tx)`
+        /// on an agent with no default event channel). The attempt's report
+        /// is published on the agent's event tap and its build-time default
+        /// channel, so here it reaches the tap and not the run's channel,
+        /// which carries the origin's report only. A session surface builds
+        /// its agent with the channel it runs it on, so its stream carries
+        /// both reports.
         #[tokio::test]
-        async fn a_preference_at_a_fallback_attempt_is_judged_on_the_direct_route() {
+        async fn a_preference_at_a_fallback_attempt_is_judged_on_the_targets_own_route() {
             use crate::lifecycle::run_primitive::{
                 ReasoningBatchDisposition, ReasoningEffort, ReasoningLoweringOutcome,
                 ReasoningNotAppliedReason,
@@ -39328,8 +39322,11 @@ mod tests {
             use crate::model_profile::capabilities::EffortLevel;
 
             let client = Arc::new(LeveledFallbackClient::new());
+            let primary_route = client.primary_route.route();
+            let backup_observation = client.backup_route();
+            let backup_route = backup_observation.route();
             assert_eq!(
-                client.backup_route().account,
+                backup_observation.account,
                 crate::AccountLevelStatement::Stated(vec![EffortLevel::Low, EffortLevel::High]),
                 "the target's own route states the preferred level"
             );
@@ -39352,20 +39349,18 @@ mod tests {
                 false,
                 Some(1),
                 Some("backup".to_string()),
-                Some(ReasoningLoweringOutcome::NotApplied(
-                    ReasoningNotAppliedReason::NoCatalogFact,
-                )),
+                Some(ReasoningLoweringOutcome::Applied(EffortLevel::Low)),
             );
 
             agent.set_active_turn_request_reasoning(Some(preference));
             let (result, events) = run_leveled(&mut agent, "trigger fallback").await;
-            result.expect("the fallback attempt runs");
+            let result = result.expect("the fallback attempt runs");
             let tapped = std::iter::from_fn(|| tap_rx.try_recv().ok()).collect::<Vec<_>>();
             assert_eq!(
                 leveled_preference_reports(&tapped),
                 vec![origin.clone(), attempt],
-                "the origin is judged on its own route, the fallback attempt on the direct route \
-                 of the target's provider"
+                "the origin is judged on its own route, the fallback attempt on the route the \
+                 target's client observes"
             );
             assert_eq!(
                 leveled_preference_reports(&events),
@@ -39380,12 +39375,54 @@ mod tests {
             assert_leveled_resolved(served[0].1.as_ref(), ReasoningEffort::High, "the origin");
             assert_leveled_resolved(
                 served[1].1.as_ref(),
-                ReasoningEffort::High,
-                "the attempt is sent at the session's level",
+                ReasoningEffort::Low,
+                "the attempt is sent at the preferred level",
+            );
+            assert_eq!(
+                served[1]
+                    .1
+                    .as_ref()
+                    .and_then(|params| params.reasoning_route_witness.as_deref()),
+                Some(&backup_observation),
+                "the attempt is resolved for the route the target's client observes"
+            );
+            let report = result
+                .reasoning_effort
+                .expect("the run reports what it sent");
+            assert_eq!(report.requested, EffortLevel::High);
+            assert_eq!(
+                report
+                    .sent
+                    .iter()
+                    .map(|row| (
+                        row.model.as_str(),
+                        row.route.clone(),
+                        row.level,
+                        row.decided_by,
+                        row.requests
+                    ))
+                    .collect::<Vec<_>>(),
+                vec![
+                    (
+                        "primary",
+                        primary_route,
+                        EffortLevel::High,
+                        crate::ReasoningEffortDecidedBy::Request,
+                        1
+                    ),
+                    (
+                        "backup",
+                        backup_route,
+                        EffortLevel::Low,
+                        crate::ReasoningEffortDecidedBy::Preference,
+                        1
+                    ),
+                ],
+                "the origin at the session's level, the attempt at the preferred one"
             );
 
             // The same preference on the next turn, now on the target: judged
-            // on the target's own route, it is applied.
+            // on the same route, it is applied again.
             agent.set_active_turn_request_reasoning(Some(preference));
             let (second, events) = run_leveled(&mut agent, "sticky fallback").await;
             second.expect("a later turn on the fallback target");
@@ -39845,39 +39882,25 @@ mod tests {
             crate::model_profile::capabilities::EffortLevel::Xhigh,
         ];
 
-        /// A fallback attempt never writes a preference of `xhigh` for a
-        /// Gemini target. The session carries no level. The Gemini thinking
-        /// level has no `xhigh`, so the level travels in the tag's
-        /// request-local field, which only a client on a route it observes
-        /// itself is known to send. A fallback attempt is judged before the
-        /// target's client is active, on the direct route of the target's
-        /// provider, and that route is only assumed. So on every route of the
-        /// target (the Gemini API, Vertex AI, Code Assist, the Copilot Chat
-        /// Completions route, a client that reports no route) the attempt
-        /// reports the preference as not applied and the target is handed
-        /// nothing that names a level.
+        /// A fallback attempt writes a preference of `xhigh` for a Gemini
+        /// target exactly where the next turn on that target does. The
+        /// session carries no level. The Gemini thinking level has no
+        /// `xhigh`, so the level travels in the tag's request-local field,
+        /// which only a client on a route it observes itself is known to
+        /// send. A fallback attempt is lowered before the target's client is
+        /// active, and is judged on the route that client observes all the
+        /// same. On the Gemini API and on Vertex AI the attempt applies the
+        /// level and the target is handed it. On Code Assist, on the Copilot
+        /// Chat Completions route and where the model's row does not state
+        /// the level, the attempt reports the preference as not applied and
+        /// the target is handed nothing that names a level. A target whose
+        /// client reports no route is judged on the direct route of its
+        /// provider, which is only assumed: the level is not applied there.
         ///
-        /// The next turn on the same target is judged on the route the
-        /// target's client observes: on the Gemini API and on Vertex AI it
-        /// applies the level and the target is handed it, on the others it
-        /// does not. A turn that prefers `xhigh` and falls back to such a
-        /// model therefore sends the retry itself without the level; the
-        /// requests that follow on the target, in later turns (this row) and
-        /// in the same turn (the row below), are judged on the target's own
-        /// route.
-        ///
-        /// For the Gemini API and Vertex AI this pins THIS RELEASE'S outcome,
-        /// which is known to disagree with the next turn: the attempt sends
-        /// less than the target's route takes, never more. A change that
-        /// judges every preference at a fallback attempt on the route the
-        /// target's client observes replaces this row with its own, together
-        /// with the rows
-        /// `a_preference_at_a_fallback_attempt_is_judged_on_the_direct_route`
-        /// and
-        /// `a_level_the_targets_own_route_does_not_take_is_sent_at_a_fallback_attempt`.
+        /// The next turn on the same target is judged on the same route and
+        /// decides the same.
         #[tokio::test]
-        async fn a_fallback_attempt_never_writes_xhigh_and_the_next_turn_follows_the_targets_route()
-        {
+        async fn a_fallback_attempt_writes_xhigh_where_the_targets_own_route_takes_it() {
             use crate::lifecycle::run_primitive::{
                 GeminiProviderTag, GeminiResolvedThinkingLevel, ReasoningLoweringOutcome,
                 ReasoningNotAppliedReason,
@@ -39901,7 +39924,7 @@ mod tests {
                 ..Default::default()
             };
 
-            for (label, backup_levels, backup_route, next_turn_takes_it) in [
+            for (label, backup_levels, backup_route, takes_it) in [
                 (
                     "the Gemini API",
                     GEMINI_LOW_TO_XHIGH,
@@ -39952,6 +39975,7 @@ mod tests {
                     None,
                 );
                 let run = run_preference_fallback(&client, EffortLevel::Xhigh).await;
+                let on_the_target = if takes_it { applied } else { not_applied };
 
                 assert_eq!(
                     leveled_preference_reports(&run.tapped),
@@ -39961,10 +39985,11 @@ mod tests {
                             false,
                             Some(1),
                             Some(PREFERENCE_BACKUP.to_string()),
-                            Some(not_applied)
+                            Some(on_the_target)
                         ),
                     ],
-                    "{label}: neither the origin nor the fallback attempt applies the level"
+                    "{label}: the fallback attempt is judged on the route the target's client \
+                     observes"
                 );
                 assert_eq!(
                     leveled_preference_reports(&run.second_turn),
@@ -39972,13 +39997,9 @@ mod tests {
                         true,
                         None,
                         Some(PREFERENCE_BACKUP.to_string()),
-                        Some(if next_turn_takes_it {
-                            applied
-                        } else {
-                            not_applied
-                        })
+                        Some(on_the_target)
                     )],
-                    "{label}: the next turn is judged on the route the target's client observes"
+                    "{label}: the next turn is judged on the same route"
                 );
                 assert!(
                     run.first.reasoning_effort.is_none() && run.second.reasoning_effort.is_none(),
@@ -40000,44 +40021,43 @@ mod tests {
                         "{label}: request {index}"
                     );
                 }
+                assert_eq!(
+                    run.served[0]
+                        .1
+                        .as_ref()
+                        .and_then(|params| params.provider_tag.as_ref()),
+                    None,
+                    "{label}: the origin is handed nothing that names a level"
+                );
                 for (what, params) in [
-                    ("the origin", run.served[0].1.as_ref()),
                     ("the fallback attempt", run.served[1].1.as_ref()),
+                    ("the next turn", run.served[2].1.as_ref()),
                 ] {
-                    assert_eq!(
-                        params.and_then(|params| params.provider_tag.as_ref()),
-                        None,
-                        "{label}: {what} is handed nothing that names a level"
-                    );
-                }
-                let next_turn = run.served[2].1.as_ref();
-                if next_turn_takes_it {
-                    assert_eq!(
-                        served_gemini_tag(next_turn),
-                        Some(&request_local),
-                        "{label}: the next turn carries the request-local level and no thinking \
-                         level"
-                    );
-                } else {
-                    assert_eq!(
-                        next_turn.and_then(|params| params.provider_tag.as_ref()),
-                        None,
-                        "{label}: the next turn is handed nothing that names a level"
-                    );
+                    if takes_it {
+                        assert_eq!(
+                            served_gemini_tag(params),
+                            Some(&request_local),
+                            "{label}: {what} carries the request-local level and no thinking \
+                             level"
+                        );
+                    } else {
+                        assert_eq!(
+                            params.and_then(|params| params.provider_tag.as_ref()),
+                            None,
+                            "{label}: {what} is handed nothing that names a level"
+                        );
+                    }
                 }
             }
         }
 
-        /// A request that follows the fallback attempt in the same turn is no
-        /// fallback attempt: it is prepared like every request of a turn, so
-        /// its preference is judged on the route the target's client
-        /// observes. Here the target answers the attempt with a tool call,
-        /// and the turn makes one more request on the target. The attempt
-        /// itself is handed nothing that names a level; the request after
-        /// the tool round is handed `xhigh` on the Gemini API and nothing on
-        /// Code Assist. So the level goes out from the next request on the
-        /// target, which is in the same turn whenever the turn has a tool
-        /// round.
+        /// A request that follows the fallback attempt in the same turn is
+        /// prepared like every request of a turn, and so is the attempt: both
+        /// are judged on the route the target's client observes. Here the
+        /// target answers the attempt with a tool call, and the turn makes
+        /// one more request on the target. On the Gemini API the attempt and
+        /// the request after the tool round are both handed `xhigh`; on Code
+        /// Assist neither is handed anything that names a level.
         #[tokio::test]
         async fn a_request_after_a_fallback_attempt_in_the_same_turn_follows_the_targets_route() {
             use crate::lifecycle::run_primitive::{
@@ -40069,6 +40089,7 @@ mod tests {
                     .tool_round
                     .store(true, std::sync::atomic::Ordering::SeqCst);
                 let run = run_preference_fallback(&client, EffortLevel::Xhigh).await;
+                let on_the_target = if takes_it { applied } else { not_applied };
 
                 // One turn, three requests: the origin, the fallback attempt,
                 // and the request after the tool round.
@@ -40080,17 +40101,17 @@ mod tests {
                             false,
                             Some(1),
                             Some(PREFERENCE_BACKUP.to_string()),
-                            Some(not_applied)
+                            Some(on_the_target)
                         ),
                         (
                             true,
                             None,
                             Some(PREFERENCE_BACKUP.to_string()),
-                            Some(if takes_it { applied } else { not_applied })
+                            Some(on_the_target)
                         ),
                     ],
-                    "{label}: the attempt does not apply the level; the next request of the \
-                     same turn is judged on the route the target's client observes"
+                    "{label}: the attempt and the next request of the same turn are judged on \
+                     the route the target's client observes"
                 );
                 assert_eq!(
                     run.served
@@ -40105,41 +40126,40 @@ mod tests {
                     ],
                     "{label}: three requests in the fallback turn, one in the next"
                 );
-                assert_eq!(
-                    run.served[1]
-                        .1
-                        .as_ref()
-                        .and_then(|params| params.provider_tag.as_ref()),
-                    None,
-                    "{label}: the fallback attempt is handed nothing that names a level"
-                );
-                let after_the_tool_round = run.served[2].1.as_ref();
-                if takes_it {
-                    assert_eq!(
-                        served_gemini_tag(after_the_tool_round),
-                        Some(&request_local),
-                        "{label}: the request after the tool round carries the level"
-                    );
-                } else {
-                    assert_eq!(
-                        after_the_tool_round.and_then(|params| params.provider_tag.as_ref()),
-                        None,
-                        "{label}: the request after the tool round names no level"
-                    );
+                for (what, params) in [
+                    ("the fallback attempt", run.served[1].1.as_ref()),
+                    ("the request after the tool round", run.served[2].1.as_ref()),
+                ] {
+                    if takes_it {
+                        assert_eq!(
+                            served_gemini_tag(params),
+                            Some(&request_local),
+                            "{label}: {what} carries the level"
+                        );
+                    } else {
+                        assert_eq!(
+                            params.and_then(|params| params.provider_tag.as_ref()),
+                            None,
+                            "{label}: {what} names no level"
+                        );
+                    }
                 }
             }
         }
 
-        /// The same with a session that holds a level (`high`). The fallback
-        /// attempt keeps the session's level: the preference does not replace
-        /// it on the attempt's copy, the attempt reports it as not applied,
-        /// and the request is sent at `high`, resolved for the route the
-        /// target's client observes. On the next turn the preference replaces
-        /// the session's level where that route takes it: on the Gemini API
-        /// the request is sent at `xhigh`, decided by the preference; on Code
-        /// Assist it stays at `high`. No request fails for the preference.
+        /// The same with a session that holds a level (`high`). Where the
+        /// target's route takes the preferred level, the preference replaces
+        /// the session's level on the attempt's copy, as it does on the next
+        /// turn: on the Gemini API the attempt reports the preference as
+        /// applied, and both requests on the target are sent at `xhigh`,
+        /// decided by the preference. On Code Assist the attempt keeps the
+        /// session's level: it reports the preference as not applied and is
+        /// sent at `high`, resolved for the route the target's client
+        /// observes, and so is the next turn. No request fails for the
+        /// preference.
         #[tokio::test]
-        async fn a_fallback_attempt_keeps_the_sessions_level_and_the_next_turn_may_prefer_xhigh() {
+        async fn a_preference_replaces_the_sessions_level_at_a_fallback_attempt_where_the_route_takes_it()
+         {
             use crate::lifecycle::run_primitive::{
                 GeminiProviderTag, GeminiResolvedThinkingLevel, GeminiThinkingLevel,
                 ReasoningLoweringOutcome, ReasoningNotAppliedReason,
@@ -40172,7 +40192,7 @@ mod tests {
                     .collect::<Vec<_>>()
             };
 
-            for (label, kind, next_turn_takes_it) in [
+            for (label, kind, takes_it) in [
                 ("the Gemini API", GoogleBackendKind::GoogleGenAi, true),
                 ("Code Assist", GoogleBackendKind::GoogleCodeAssist, false),
             ] {
@@ -40184,6 +40204,7 @@ mod tests {
                     Some(EffortLevel::High),
                 );
                 let run = run_preference_fallback(&client, EffortLevel::Xhigh).await;
+                let on_the_target = if takes_it { applied } else { not_applied };
 
                 assert_eq!(
                     leveled_preference_reports(&run.tapped),
@@ -40193,10 +40214,11 @@ mod tests {
                             false,
                             Some(1),
                             Some(PREFERENCE_BACKUP.to_string()),
-                            Some(not_applied)
+                            Some(on_the_target)
                         ),
                     ],
-                    "{label}: the fallback attempt keeps the session's level"
+                    "{label}: the fallback attempt is judged on the route the target's client \
+                     observes"
                 );
                 assert_eq!(
                     leveled_preference_reports(&run.second_turn),
@@ -40204,17 +40226,26 @@ mod tests {
                         true,
                         None,
                         Some(PREFERENCE_BACKUP.to_string()),
-                        Some(if next_turn_takes_it {
-                            applied
-                        } else {
-                            not_applied
-                        })
+                        Some(on_the_target)
                     )],
-                    "{label}: the next turn is judged on the route the target's client observes"
+                    "{label}: the next turn is judged on the same route"
                 );
 
-                // The fallback turn sends both requests at the session's
-                // level; the next turn sends what its own route took.
+                // The origin is sent at the session's level. Both requests on
+                // the target are sent at what its route took.
+                let on_the_target_sent = if takes_it {
+                    (
+                        PREFERENCE_BACKUP.to_string(),
+                        EffortLevel::Xhigh,
+                        crate::ReasoningEffortDecidedBy::Preference,
+                    )
+                } else {
+                    (
+                        PREFERENCE_BACKUP.to_string(),
+                        EffortLevel::High,
+                        crate::ReasoningEffortDecidedBy::Request,
+                    )
+                };
                 assert_eq!(
                     sent(&run.first),
                     vec![
@@ -40223,46 +40254,24 @@ mod tests {
                             EffortLevel::High,
                             crate::ReasoningEffortDecidedBy::Request
                         ),
-                        (
-                            PREFERENCE_BACKUP.to_string(),
-                            EffortLevel::High,
-                            crate::ReasoningEffortDecidedBy::Request
-                        ),
+                        on_the_target_sent.clone(),
                     ],
-                    "{label}"
+                    "{label}: the fallback turn"
                 );
                 assert_eq!(
                     sent(&run.second),
-                    vec![if next_turn_takes_it {
-                        (
-                            PREFERENCE_BACKUP.to_string(),
-                            EffortLevel::Xhigh,
-                            crate::ReasoningEffortDecidedBy::Preference,
-                        )
-                    } else {
-                        (
-                            PREFERENCE_BACKUP.to_string(),
-                            EffortLevel::High,
-                            crate::ReasoningEffortDecidedBy::Request,
-                        )
-                    }],
-                    "{label}"
+                    vec![on_the_target_sent],
+                    "{label}: the next turn"
                 );
 
                 // What the target's client was handed: the fallback attempt,
                 // then the next turn.
-                for (what, index, expected) in [
-                    ("the fallback attempt", 1, &session_level),
-                    (
-                        "the next turn",
-                        2,
-                        if next_turn_takes_it {
-                            &request_local
-                        } else {
-                            &session_level
-                        },
-                    ),
-                ] {
+                let expected = if takes_it {
+                    &request_local
+                } else {
+                    &session_level
+                };
+                for (what, index) in [("the fallback attempt", 1), ("the next turn", 2)] {
                     let params = run.served[index]
                         .1
                         .as_ref()
@@ -40285,29 +40294,18 @@ mod tests {
             }
         }
 
-        /// This row pins TODAY'S outcome, which is known to disagree with the
-        /// next turn on the same target. A fallback attempt judges the turn's
-        /// reasoning preference on the direct route of the target's provider
-        /// and the target model's catalog row, before the target's client is
-        /// active. Here the session carries no level and the turn prefers
-        /// `high`; the target's catalog row states low and high, and the
-        /// target's own route is an account's route whose list states low
-        /// only. The attempt reports the preference as applied and hands the
-        /// target `high`, unmarked, with no route witness and no per-request
-        /// level report, although the target's own route does not take the
-        /// level: the next turn on the same target, judged on that route,
-        /// reports it as not applied and sends none.
-        ///
-        /// A change that judges every preference at a fallback attempt on the
-        /// route the target's client observes replaces this row with its own,
-        /// together with the rows
-        /// `a_preference_at_a_fallback_attempt_is_judged_on_the_direct_route`
-        /// and
-        /// `a_fallback_attempt_never_writes_xhigh_and_the_next_turn_follows_the_targets_route`.
+        /// A level the target's own route does not take is not sent at a
+        /// fallback attempt. Here the session carries no level and the turn
+        /// prefers `high`; the target's catalog row states low and high, and
+        /// the target's own route is an account's route whose list states low
+        /// only. The attempt is judged on that route, before the target's
+        /// client is active: it reports the preference as not applied and
+        /// hands the target nothing that names a level, as the next turn on
+        /// the same target does.
         #[tokio::test]
-        async fn a_level_the_targets_own_route_does_not_take_is_sent_at_a_fallback_attempt() {
+        async fn a_level_the_targets_own_route_does_not_take_is_not_sent_at_a_fallback_attempt() {
             use crate::lifecycle::run_primitive::{
-                ProviderTag, ReasoningEffort, ReasoningLoweringOutcome, ReasoningNotAppliedReason,
+                ReasoningLoweringOutcome, ReasoningNotAppliedReason,
             };
             use crate::model_profile::capabilities::EffortLevel;
 
@@ -40333,10 +40331,10 @@ mod tests {
                         false,
                         Some(1),
                         Some(PREFERENCE_BACKUP.to_string()),
-                        Some(ReasoningLoweringOutcome::Applied(EffortLevel::High)),
+                        Some(not_applied),
                     ),
                 ],
-                "the attempt is judged on the direct route of the target's provider"
+                "the attempt is judged on the route the target's client observes"
             );
             assert!(
                 leveled_request_reports(&run.tapped).is_empty(),
@@ -40351,22 +40349,14 @@ mod tests {
                     .collect::<Vec<_>>(),
                 vec!["primary", PREFERENCE_BACKUP, PREFERENCE_BACKUP]
             );
-            let attempt = run.served[1]
-                .1
-                .as_ref()
-                .expect("the attempt carries params");
-            let Some(ProviderTag::OpenAi(tag)) = attempt.provider_tag.as_ref() else {
-                panic!("the attempt carries the OpenAI family's typed field: {attempt:?}");
-            };
-            assert_eq!(tag.reasoning_effort, Some(ReasoningEffort::High));
-            assert!(!tag.reasoning_effort_resolved, "unmarked");
-            assert!(
-                attempt.reasoning_route_witness.is_none(),
-                "no route witness"
-            );
-            assert_eq!(attempt.reasoning_effort, None);
+            for (what, index) in [("the fallback attempt", 1), ("the next turn", 2)] {
+                assert_eq!(
+                    crate::reasoning_effort::explicit_provider_effort(run.served[index].1.as_ref()),
+                    None,
+                    "{what} sends no level"
+                );
+            }
 
-            // The next turn on the same target, judged on its own route.
             assert_eq!(
                 leveled_preference_reports(&run.second_turn),
                 vec![(
@@ -40375,12 +40365,7 @@ mod tests {
                     Some(PREFERENCE_BACKUP.to_string()),
                     Some(not_applied),
                 )],
-                "the target's own route does not take the level"
-            );
-            assert_eq!(
-                crate::reasoning_effort::explicit_provider_effort(run.served[2].1.as_ref()),
-                None,
-                "the next turn sends no level"
+                "the next turn is judged on the same route"
             );
             assert!(run.second.reasoning_effort.is_none());
         }

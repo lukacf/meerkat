@@ -138,6 +138,9 @@ _GATEWAY_CASES = {
     "test_schedule_fire_bootstrap_real_gateway.py": (
         "test_stored_schedule_completes_before_public_build_returns",
     ),
+    "test_session_identity_config_root_real_gateway.py": (
+        "test_the_agents_key_pair_is_kept_under_the_root_the_builder_names",
+    ),
     "test_terminal_usage_real_gateway.py": (
         "test_a_run_of_two_model_calls_reports_each_call_and_the_session_total",
         "test_the_mob_stream_carries_the_same_typed_usage",

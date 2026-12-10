@@ -54,6 +54,37 @@ them.
   handed the level in this field and is the one to send it as
   `thinkingLevel`; a client that reports no route is never handed it.
 
+- Behaviour-only (not measured by the gate): a failed turn says in its typed
+  reason when a sign-in has to be made again. When a turn's provider request
+  fails on authentication and Meerkat's own record of the session's sign-in
+  says that a new one is required, the turn error's `reason` is
+  `auth_reauth_required`, with `binding_key` (the session's binding as
+  `<realm>/<binding>`) and `message`. For such a turn the reason was
+  `llm_auth_error` and is the new reason now: a caller that matched
+  `llm_auth_error` to learn of this case no longer finds it there. No type,
+  wire shape or schema changes, and the reason with its members was already
+  released. Nothing else of the answer changes: the kind stays
+  `llm_failure`, `retryable` stays `false`, and JSON-RPC answers `-32010`,
+  REST `TURN_ABANDONED` (HTTP 500), the CLI's failure document
+  `PROVIDER_ERROR` with exit status 1, and the MCP server `-32603` with its
+  text, as before. The MCP server's answer now also carries the turn error
+  as `data.error`, and `rkat run` prints one more line on stderr that names
+  the binding and the command to sign in. The reason names the binding
+  alone: it holds no provider text, no auth profile and no account. A
+  credential the provider refuses while that record still holds it as
+  usable (a rejected API key, for one) keeps `llm_auth_error`, and so does a
+  session whose host keeps no such record. A session that runs on a model
+  fallback target answers the reason for the target's binding; a turn that
+  starts on such a target while its credential is not usable is held with
+  `model_fallback_resume_held`, as before. The run's failed event is
+  unchanged and does not carry the requirement: its report names the turn's
+  terminal cause, a failed turn whose cause is an LLM failure, as for every
+  LLM failure, and no LLM reason, neither `llm_auth_error` nor the new one.
+  A host that watches only events therefore does not see that a sign-in is
+  needed; the turn's error says it. New readers: `sign_in_required(error)`
+  in the Python SDK and `signInRequired(error)` in the TypeScript and Web
+  SDKs.
+
 - **Rust hosts matching `ToolCatalogLoadRejectedReason` exhaustively:**
   `meerkat_core::ToolCatalogLoadRejectedReason` gains `HeldByAnotherSource`,
   after the last variant already published, `TemporarilyUnavailable`. No
@@ -173,29 +204,6 @@ them.
   without a `type`, and a `skills_resolved` or `skill_resolution_failed`
   event whose payload fails its structural checks, still throw a plain
   `Error` without a code.
-
-- A failed turn says in its typed reason when a sign-in has to be made
-  again. When a turn's provider request fails on authentication and
-  Meerkat's own record of the session's sign-in says that a new one is
-  required, the turn error's `reason` is `auth_reauth_required`, with
-  `binding_key` (the session's binding as `<realm>/<binding>`) and
-  `message`. It was `llm_auth_error`: a caller that matched that reason for
-  this case sees the other one. Nothing else of the answer changes: the
-  kind stays `llm_failure`, `retryable` stays `false`, and JSON-RPC answers
-  `-32010`, REST `TURN_ABANDONED` (HTTP 500), the CLI's failure document
-  `PROVIDER_ERROR` with exit status 1, and the MCP server `-32603` with its
-  text, as before. The MCP server's answer now also carries the turn error
-  as `data.error`, and `rkat run` prints one more line on stderr that names
-  the binding and the command to sign in. The reason names the binding
-  alone: it holds no provider text, no auth profile and no account. A
-  credential the provider refuses while that record still holds it as
-  usable (a rejected API key, for one) keeps `llm_auth_error`, and so does a
-  session whose host keeps no such record. A session that runs on a model
-  fallback target answers the reason for the target's binding; a turn that
-  starts on such a target while its credential is not usable is held with
-  `model_fallback_resume_held`, as before. The run's failed event is
-  unchanged. New readers: `sign_in_required(error)` in the Python SDK and
-  `signInRequired(error)` in the TypeScript and Web SDKs.
 
 - Turns on a GitHub Copilot device sign-in keep running while the sign-in's
   own renewal gets no answer. When the renewal request timed out or failed

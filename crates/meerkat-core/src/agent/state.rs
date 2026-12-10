@@ -10279,13 +10279,7 @@ where
         &self,
         error: &AgentError,
     ) -> Option<crate::event::AgentErrorReason> {
-        if !matches!(
-            error.primary_error(),
-            AgentError::Llm {
-                reason: LlmFailureReason::AuthError,
-                ..
-            }
-        ) {
+        if !super::sign_in_reason::failed_on_authentication(error) {
             return None;
         }
         let metadata = self.session.try_session_metadata().ok().flatten()?;

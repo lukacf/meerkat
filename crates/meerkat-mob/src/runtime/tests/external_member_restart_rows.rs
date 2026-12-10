@@ -228,7 +228,7 @@ async fn an_external_member_of_a_mob_without_an_owner_comes_through_a_stop_and_r
 
 /// Control: the same through two stops and resumes after a cold start.
 #[tokio::test]
-async fn an_external_member_of_a_mob_without_an_owner_comes_through_a_resume_after_a_cold_start() {
+async fn an_external_member_of_a_mob_without_an_owner_resumes_after_a_cold_start() {
     assert_eq!(
         external_member_after(MobOwner::None, Restart::ColdThenStopAndResume).await,
         ExternalMemberAfterRestart::sound()
@@ -261,8 +261,7 @@ async fn an_external_member_spawned_under_its_mobs_owner_comes_through_a_stop_an
 /// cold start bound the member's operation under the mob's owner, and each
 /// resume finds that binding and binds it again as it is.
 #[tokio::test]
-async fn an_external_member_spawned_under_its_mobs_owner_comes_through_a_resume_after_a_cold_start()
-{
+async fn an_external_member_spawned_under_its_mobs_owner_resumes_after_a_cold_start() {
     assert_eq!(
         external_member_after(MobOwner::TheSpawnOwner, Restart::ColdThenStopAndResume).await,
         ExternalMemberAfterRestart::sound()
@@ -293,8 +292,7 @@ async fn an_external_member_spawned_under_another_session_comes_through_a_stop_a
 
 /// The same through two stops and resumes after a cold start.
 #[tokio::test]
-async fn an_external_member_spawned_under_another_session_comes_through_a_resume_after_a_cold_start()
- {
+async fn an_external_member_spawned_under_another_session_resumes_after_a_cold_start() {
     assert_eq!(
         external_member_after(MobOwner::AnotherSession, Restart::ColdThenStopAndResume).await,
         ExternalMemberAfterRestart::sound()

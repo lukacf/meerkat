@@ -91,12 +91,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `claude-fable-5-2`, `gemini-4-carbon`, `gemini-4-hydrogen`,
   `gemini-4-neon`, `gpt-6.2-astra`, `gpt-6.2-sol` and `gpt-live-1.1`. The
   Guide rows of Forge's release inputs name the same release. A team that
-  is installed keeps the release it was compiled for, and Forge blocks an
-  update of it that was compiled after this change: the update would change
-  the team's runtime, for which no upgrade path is verified. To move to
-  0.9.22, install the new package as a new team. Custom applications keep
-  their own runtime selection, and the published Forge 0.3.1 package is as
-  it was.
+  is installed keeps the release it was compiled for, as before: Forge does
+  not update an installed agent team, and a package of another release
+  unpacked over one does not start and leaves its state as it is. To move
+  to 0.9.22, install the new package as a new team. Custom applications
+  keep their own runtime selection, and the published Forge 0.3.1 package
+  is as it was.
 - WorkGraph waits: a holder that a claim names by the session owner key of a
   member's session is judged as that member (see Fixed), which changes what
   a gateway answers for such a holder. A shared member named so in the realm

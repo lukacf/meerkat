@@ -180,6 +180,12 @@ them.
   receipts. Distinct variant markers prevent TLC comparison errors without
   dropping samples; Rust kernels and stored formats are unchanged.
 
+- The public `meerkat-machine-kernels` `test-oracle` feature now evaluates
+  `MobMachine::RevokeHost` instead of reporting an unknown helper, as it did
+  in 0.9.22. The oracle follows the existing production guard: pending or
+  resolved kickoff custody for the host blocks revocation, regardless of
+  binding generation.
+
 - On a GPT Live voice channel, a typed message no longer makes the previous
   spoken request run again when the voice model then hands off with nothing
   spoken. The voice model can create a delegation when the user has said

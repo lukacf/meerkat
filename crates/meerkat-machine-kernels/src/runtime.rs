@@ -6291,6 +6291,109 @@ mod tests {
         assert_eq!(mint(None, Some(u64::MAX)), KernelValue::None);
     }
 
+    // These controls call the helper directly. Public transitions validate
+    // malformed state records before dispatch and cannot cover these refusals.
+    #[test]
+    fn mob_revoke_host_native_helper_rejects_non_kickoff_obligation_tags() {
+        let kernel = GeneratedMachineKernel::new(mob_machine());
+        let transition = transition_id("RevokeHost");
+        let evaluate = |type_name: &str, custody_index: usize| {
+            let obligation = KernelValue::Named {
+                type_name: named_type_id(type_name),
+                value: Box::new(KernelValue::Map(BTreeMap::from([(
+                    KernelValue::String("host_id".into()),
+                    named_string("HostId", "host-a"),
+                )]))),
+            };
+            let mut args = vec![
+                KernelValue::Set(BTreeSet::new()),
+                KernelValue::Set(BTreeSet::new()),
+                named_string("HostId", "host-a"),
+            ];
+            args[custody_index] = KernelValue::Set(BTreeSet::from([obligation]));
+            kernel.eval_native_helper(
+                "mob_machine_placed_kickoff_custody_absent_for_host",
+                args,
+                &transition,
+            )
+        };
+
+        for custody_index in 0..2 {
+            assert_eq!(
+                evaluate("PlacedKickoffObligation", custody_index)
+                    .expect("a correctly tagged obligation reaches the host comparison"),
+                KernelValue::Bool(false)
+            );
+            let refusal = evaluate("PlacedCleanupObligation", custody_index)
+                .expect_err("the same record with another nominal tag must be refused");
+            assert!(matches!(
+                refusal,
+                TransitionRefusal::EvaluationError { reason, .. }
+                    if reason == "mob_machine_placed_kickoff_custody_absent_for_host expected PlacedKickoffObligation"
+            ));
+        }
+    }
+
+    #[test]
+    fn mob_revoke_host_native_helper_rejects_non_host_identity_tags() {
+        let kernel = GeneratedMachineKernel::new(mob_machine());
+        let transition = transition_id("RevokeHost");
+        let evaluate = |obligation_host: KernelValue, target_host: KernelValue| {
+            let obligation = KernelValue::Named {
+                type_name: named_type_id("PlacedKickoffObligation"),
+                value: Box::new(KernelValue::Map(BTreeMap::from([(
+                    KernelValue::String("host_id".into()),
+                    obligation_host,
+                )]))),
+            };
+            kernel.eval_native_helper(
+                "mob_machine_placed_kickoff_custody_absent_for_host",
+                vec![
+                    KernelValue::Set(BTreeSet::from([obligation])),
+                    KernelValue::Set(BTreeSet::new()),
+                    target_host,
+                ],
+                &transition,
+            )
+        };
+
+        for host in [
+            named_string("HostId", "host-a"),
+            KernelValue::String("host-a".into()),
+        ] {
+            assert_eq!(
+                evaluate(host.clone(), named_string("HostId", "host-a"))
+                    .expect("a HostId or its natural string representation is accepted"),
+                KernelValue::Bool(false)
+            );
+            assert_eq!(
+                evaluate(named_string("HostId", "host-a"), host)
+                    .expect("the target accepts the same HostId representations"),
+                KernelValue::Bool(false)
+            );
+        }
+        let refusal = evaluate(
+            named_string("AgentIdentity", "host-a"),
+            named_string("HostId", "host-a"),
+        )
+        .expect_err("a different nominal tag is not an obligation HostId");
+        assert!(matches!(
+            refusal,
+            TransitionRefusal::EvaluationError { reason, .. }
+                if reason == "mob_machine_placed_kickoff_custody_absent_for_host expected an obligation with HostId"
+        ));
+        let refusal = evaluate(
+            named_string("HostId", "host-a"),
+            named_string("AgentIdentity", "host-a"),
+        )
+        .expect_err("a different nominal tag is not a target HostId");
+        assert!(matches!(
+            refusal,
+            TransitionRefusal::EvaluationError { reason, .. }
+                if reason == "mob_machine_placed_kickoff_custody_absent_for_host expected HostId"
+        ));
+    }
+
     /// Every helper `KERNEL_NATIVE_HELPERS` lists has a dispatch arm that
     /// takes exactly the listed argument count, the table refuses any other
     /// count before the arm runs, and every helper

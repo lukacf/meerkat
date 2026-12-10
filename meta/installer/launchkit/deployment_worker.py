@@ -1601,7 +1601,10 @@ class Supervisor:
                     # A child that refused its source custody said why before exiting.
                     refusal = await self._startup_refusal(started)
                     raise RuntimeError(refusal or f"The application stopped before startup verification (exit {process.returncode}).")
-                if started not in done:
+                # The limit is the limit: a line that is waiting when it has
+                # passed is not read, so an application that writes lines
+                # without a pause is ended like one that writes none.
+                if started not in done or clock() >= deadline:
                     if last_step is None or admission_pending:
                         raise TimeoutError("The application did not finish native startup verification in time. Rebuild a package with the current host if it lacks Forge readiness reporting.")
                     if runtime_start == "under way":

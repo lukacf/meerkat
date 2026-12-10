@@ -1607,6 +1607,86 @@ async def test_steps_after_a_pending_admission_report_renew_nothing(fixture, mon
         await asyncio.gather(task, return_exceptions=True)
 
 
+# An application that writes lines without a pause: a line is always waiting
+# when a limit passes. Each case names what it writes, the limits it runs
+# under and the sentence that must end it. The body of the last one needs the
+# definition's port and is made in the row.
+LINES_WITHOUT_A_PAUSE = {
+    "steps-up-to-the-limit-of-the-whole-start": (
+        "while True:\n step('agent',identity='lead:main')\n", {"STARTUP_STEPS_TIMEOUT": 2},
+        "The application did not finish starting within 2 seconds. "
+        "Its last reported step: Agent 1 of 1 is being built: lead:main."),
+    "lines-that-are-no-step": (
+        "step('application_loaded')\nwhile True:\n step('agent_restored')\n", {"STARTUP_STEP_SILENCE": .5},
+        "The application reported nothing for 0.5 seconds after this step: Your application definition is loaded."),
+    "steps-past-their-count": (
+        "while True:\n step('agent',identity='lead:main')\n", {"MAX_STARTUP_STEPS": 3, "STARTUP_STEP_SILENCE": .5},
+        "The application reported nothing for 0.5 seconds after this step: Agent 1 of 1 is being built: lead:main."),
+    "phases-while-the-agent-runtime-starts": (
+        "step('runtime_starting')\nwhile True:\n step('gateway_phase',phase='restore')\n",
+        {"STARTUP_STEPS_TIMEOUT": 2},
+        "The agent runtime did not finish starting within 2 seconds, the limit of a whole start. "
+        "Its last startup phase: restore."),
+    "lines-that-are-no-step-while-the-agent-runtime-starts": (
+        "step('runtime_starting')\nwhile True:\n step('agent_restored')\n", {"STARTUP_STEPS_TIMEOUT": 2},
+        "The agent runtime did not finish starting within 2 seconds, the limit of a whole start."),
+    "steps-after-a-pending-admission-report": (None, {"PENDING_HEALTH_WINDOW": .5}, NOTHING_REPORTED),
+}
+
+
+@pytest.mark.parametrize("case", list(LINES_WITHOUT_A_PAUSE))
+async def test_an_application_that_writes_lines_without_a_pause_is_ended_at_its_limit(fixture, monkeypatch, case):
+    from test_admission_health import pending_payload
+    import launchkit.deployment_worker as worker
+    body, limits, said = LINES_WITHOUT_A_PAUSE[case]
+    supervisor, definition, console = await fixture([])
+    if body is None:
+        pending = pending_payload()
+        pending["console_url"] = f"http://127.0.0.1:{definition['port']}/console"
+        body = (f"pending={pending!r}\npending['pid']=os.getpid()\nline(pending)\n"
+                "while True:\n step('agent',identity='lead:main')\n")
+    step_child(supervisor, definition, body)
+    for name, value in limits.items():
+        monkeypatch.setattr(worker, name, value, raising=False)
+    task = asyncio.create_task(supervisor.start(definition))
+    try:
+        # The worker's own limit ends the start; this wait is six of the
+        # longest limit here and only keeps a start that is never ended from
+        # holding the row.
+        done, _ = await asyncio.wait({task}, timeout=12)
+        assert done, "The worker must end a start at its limit, however fast its application writes"
+        with pytest.raises(TimeoutError) as ended:
+            task.result()
+        assert str(ended.value) == said
+        assert supervisor.child is None and console.requests == []
+    finally:
+        supervisor.stop.set()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_a_ready_that_no_starting_preceded_does_not_use_up_the_agent_runtimes_start(fixture, monkeypatch):
+    import launchkit.deployment_worker as worker
+    supervisor, definition, console = await fixture([])
+    # The stretch is entered once, and a "ready" before any "starting" is not
+    # that once: the "starting" after it still opens the stretch. Four silence
+    # limits pass inside it, then the step that closes it, then silence.
+    step_child(supervisor, definition,
+        "step('runtime_ready')\nstep('runtime_starting')\ntime.sleep(1.2)\nstep('runtime_ready')\n")
+    monkeypatch.setattr(worker, "STARTUP_STEP_SILENCE", .3)
+    began = time.monotonic()
+    task = asyncio.create_task(supervisor.start(definition))
+    try:
+        assert await ended_start(supervisor, task, TimeoutError) == (
+            "The application reported nothing for 0.3 seconds after this step: The agent runtime is ready.")
+        assert time.monotonic() - began >= 1.2
+        assert journalled(supervisor) == [STARTING, "The agent runtime is ready.", "Starting the agent runtime.",
+                                          "The agent runtime is ready."]
+        assert console.requests == []
+    finally:
+        supervisor.stop.set()
+        await asyncio.gather(task, return_exceptions=True)
+
+
 async def test_the_application_is_told_that_its_steps_are_followed(fixture):
     supervisor, definition, console = await fixture([(200, {"identities": [{"identity": "lead:main"}]})])
     told = supervisor.destination / "told"

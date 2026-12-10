@@ -1001,15 +1001,20 @@ fn body_as_one_line(definition: &str) -> Option<String> {
 /// method's name is one written out by hand, and all it may do is hand on:
 /// its body is `self.<method>_boxed(..)` with the names of its own
 /// parameters after the receiver, in their order, and nothing else, not
-/// even a comment; and the helper, where an inherent block of the
-/// implementor defines it ([`method_body_range`]), takes them under the
-/// same names in the same order.
+/// even a comment; and its helper stands in an inherent block of the
+/// implementor that this reading finds ([`method_body_range`]) and takes
+/// them under the same names in the same order.
 ///
 /// The compiler does not hold this where types agree: two methods of one
 /// signature (`member_named` and `member_keyed`) compile handed on to each
 /// other's helper, and two parameters of one type compile in the other
 /// order, in the hand-on or in the helper's own list. Only under this rule
 /// is a helper's body its method's.
+///
+/// A helper the reading does not find is a fault too. In a tree that
+/// compiles the helper exists, so it stands in a block whose header the
+/// reading does not take (`impl self::Name {`), and what the reading cannot
+/// see it cannot hold.
 fn hand_on_faults(production: &str, found: &TraitImpl<'_>, declared: &[&str]) -> Vec<MethodFault> {
     let mut faults = Vec::new();
     for method in declared {
@@ -1024,7 +1029,7 @@ fn hand_on_faults(production: &str, found: &TraitImpl<'_>, declared: &[&str]) ->
         let names = parameter_names(definition);
         let hand_on = format!("self.{method}{BOXED_HELPER_SUFFIX}({})", names.join(","));
         let helper_agrees = method_body_range(production, found, method)
-            .is_none_or(|helper| parameter_names(&production[helper]) == names);
+            .is_some_and(|helper| parameter_names(&production[helper]) == names);
         if body_as_one_line(definition) != Some(hand_on) || !helper_agrees {
             faults.push(MethodFault::WrongHandOn((*method).to_string()));
         }
@@ -1291,9 +1296,10 @@ fn schedule_mob_host_census(
 ///
 /// A method an implementor writes out by hand ([`BOXED_HELPER_SUFFIX`]) does
 /// one thing: it hands on to its own helper with its own parameters in
-/// their order, and the helper takes them under the same names
-/// ([`hand_on_faults`]). Where two methods or two parameters have the same
-/// types, every other hand-on compiles as well.
+/// their order, and the helper, in a block of the implementor this reading
+/// finds, takes them under the same names ([`hand_on_faults`]). Where two
+/// methods or two parameters have the same types, every other hand-on
+/// compiles as well.
 ///
 /// The implementors are found by their headers in every file below the
 /// package's `src`, not by a list of names or of files; inline test modules
@@ -1350,8 +1356,8 @@ fn every_schedule_mob_host_of_the_package_decides_every_method_the_trait_declare
          state in the implementor's block, as a comment line, \
          \"{KEEPS_DEFAULT}<method>`: <reason>\". A method written out by hand is \
          `self.<method>{BOXED_HELPER_SUFFIX}(<its own parameters in their order>)` and nothing \
-         else, and its helper names its parameters as the method does \
-         (file, implementor, faults): {undecided:#?}"
+         else, and its helper stands in an `impl <implementor> {{` block of the same file and \
+         names its parameters as the method does (file, implementor, faults): {undecided:#?}"
     );
 }
 
@@ -1635,7 +1641,8 @@ fn a_schedule_mob_host_is_read_with_what_it_leaves_undecided() {
 /// a copy without it is refused for that method, and a method's body is
 /// read from the helper its one line hands on to. A method that hands on to
 /// a helper no inherent block of the implementor defines has no body to
-/// read, and neither has a method the implementor does not define.
+/// read and is refused for that ([`hand_on_faults`]); a method the
+/// implementor does not define has no body to read either.
 #[test]
 fn a_schedule_mob_host_written_out_by_hand_is_read_through_to_its_helpers() {
     let declared = ["probe", "holding", "redeliver"];
@@ -1668,7 +1675,10 @@ fn a_schedule_mob_host_written_out_by_hand_is_read_through_to_its_helpers() {
         schedule_mob_host_faults(&production, &declared),
         vec![
             ("WrittenOut".to_string(), vec![]),
-            ("HandsOnToNothing".to_string(), vec![]),
+            (
+                "HandsOnToNothing".to_string(),
+                vec![MethodFault::WrongHandOn("probe".to_string())]
+            ),
         ]
     );
     let cut = without_method(&production, "WrittenOut", "probe").expect("WrittenOut's probe");
@@ -1718,7 +1728,9 @@ fn a_schedule_mob_host_written_out_by_hand_is_read_through_to_its_helpers() {
 /// helper, both methods handed on to each other's helper (no helper is then
 /// left unused), the two arguments in the other order, and a helper that
 /// names its two parameters in the other order. Refused as well: a method
-/// that answers with no helper, and one that does more than hand on. A call
+/// that answers with no helper, one that does more than hand on, and both
+/// methods of an implementor whose helpers stand in a block this reading
+/// does not take (`impl self::Name {`), whatever those helpers do. A call
 /// rustfmt breaks over lines is the same hand-on.
 #[test]
 fn a_method_written_out_by_hand_hands_on_to_its_own_helper_with_its_own_parameters() {
@@ -1797,6 +1809,10 @@ fn a_method_written_out_by_hand_hands_on_to_its_own_helper_with_its_own_paramete
             in_order,
         ),
         host("HelperInOtherOrder", NAMED, KEYED, ["name", "mob_id"]),
+        host("HelpersOutOfReach", NAMED, KEYED, in_order).replace(
+            "\nimpl HelpersOutOfReach {\n",
+            "\nimpl self::HelpersOutOfReach {\n",
+        ),
     ]
     .concat();
     let production = production_source(&wiring);
@@ -1820,14 +1836,27 @@ fn a_method_written_out_by_hand_hands_on_to_its_own_helper_with_its_own_paramete
             ("NoHelper".to_string(), refused(&["member_keyed"])),
             ("DoesMore".to_string(), refused(&["member_keyed"])),
             ("HelperInOtherOrder".to_string(), refused(&["member_named"])),
+            (
+                "HelpersOutOfReach".to_string(),
+                refused(&["member_named", "member_keyed"])
+            ),
         ]
     );
-    // The names are read past the brackets of a parameter's type.
+    assert!(
+        wiring.contains("\nimpl self::HelpersOutOfReach {\n    fn member_named_boxed<'a>("),
+        "the last implementor's helpers stand under a header this reading does not take"
+    );
+    // The names are read past the brackets of a parameter's type, and an
+    // arrow inside them closes none.
     assert_eq!(
         parameter_names(
             "fn m<'a>(&'a self, a: Map<K, (V, W)>, mut b: fn(u8, u8) -> u8, _c: [u8; 2]) -> R {"
         ),
         ["a", "b", "_c"]
+    );
+    assert_eq!(
+        parameter_names("fn m(&self, a: Result<Box<dyn Fn(u8) -> u8>, E>, b: u8) {"),
+        ["a", "b"]
     );
     assert_eq!(
         parameter_names("fn m(self: Arc<Self>, wake: Wake<'_>,\n) {"),

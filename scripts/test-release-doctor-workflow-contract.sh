@@ -1139,7 +1139,7 @@ elif name == "archive-shape-publisher-in-a-container":
     replace_once(
         "\n  publish_critical_release_assets:\n",
         "\n  publish_critical_release_assets:\n"
-        "    container: ghcr.io/someone/tools:latest\n",
+        "    container: ghcr.io/someone/tools@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n",
     )
 elif name == "archive-shape-publisher-on-another-runner":
     replace_once(
@@ -1237,6 +1237,132 @@ elif name == "archive-shape-publisher-later-step-renamed":
     replace_once(
         "      - name: Check the published manifest\n",
         "      - name: Check the manifest\n",
+    )
+elif name == "archive-shape-upload-files-in-upper-case":
+    # Equivalent: the runner takes an input's name in any case, so this is
+    # the same upload of the same archives, with the same read before it.
+    replace_once(
+        "          files: |\n"
+        "            critical-release-artifacts/*.tar.gz\n"
+        "          draft: false\n",
+        "          FILES: |\n"
+        "            critical-release-artifacts/*.tar.gz\n"
+        "          draft: false\n",
+    )
+elif name == "archive-shape-upload-input-named-twice":
+    # Two spellings of one input: which of them the action gets is not for a
+    # check to guess.
+    replace_once(
+        "          files: |\n"
+        "            critical-release-artifacts/*.tar.gz\n"
+        "          draft: false\n",
+        "          files: |\n"
+        "            critical-release-artifacts/*.tar.gz\n"
+        "          Files: release-artifacts/**/*.tar.gz\n"
+        "          draft: false\n",
+    )
+elif name == "archive-shape-publisher-writes-github-env":
+    # An existing step writes a name into the environment of the steps after
+    # it, the read included.
+    replace_once(
+        "          set -euo pipefail\n"
+        '          python3 - "${RELEASE_TAG}" release-artifacts critical-release-artifacts <<\'PY\'\n',
+        "          set -euo pipefail\n"
+        '          echo "GH_PAGER=cat" >> "${GITHUB_ENV}"\n'
+        '          python3 - "${RELEASE_TAG}" release-artifacts critical-release-artifacts <<\'PY\'\n',
+    )
+elif name == "archive-shape-publisher-step-under-a-held-name":
+    # A step added before the read under a name the check already holds: the
+    # names are all known, their number and order are not.
+    replace_once(
+        "      # The last read before the upload, with the SDKs' own reader: each\n",
+        "      - name: Require the release tree to gate its test hooks\n"
+        "        run: echo 'raise SystemExit(0)' > scripts/check-release-archive-shape\n"
+        "\n"
+        "      # The last read before the upload, with the SDKs' own reader: each\n",
+    )
+elif name == "archive-shape-publisher-later-step-under-a-held-name":
+    replace_once(
+        "      # A tag that publishes an earlier commit's prebuild says so on the\n",
+        "      - name: Publish the prebuilt commit description\n"
+        "        env:\n"
+        "          GH_TOKEN: ${{ github.token }}\n"
+        '        run: gh release "upload" "${GITHUB_REF_NAME}" prebuild-source/rkat-rpc.tar.gz\n'
+        "\n"
+        "      # A tag that publishes an earlier commit's prebuild says so on the\n",
+    )
+elif name == "archive-shape-checkout-options-at-another-column":
+    # The options two columns further in than the parser reads them: YAML
+    # takes them, the check saw a checkout with no option.
+    replace_once(
+        "      - name: Checkout\n"
+        "        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6\n"
+        "        with:\n"
+        "          fetch-depth: 0\n"
+        "          persist-credentials: false\n"
+        "\n"
+        "      - name: Download this run's release archives\n",
+        "      - name: Checkout\n"
+        "        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6\n"
+        "        with:\n"
+        "            fetch-depth: 0\n"
+        "            persist-credentials: false\n"
+        "            repository: someone/fork\n"
+        "\n"
+        "      - name: Download this run's release archives\n",
+    )
+elif name == "archive-shape-job-keys-at-column-3":
+    replace_once(
+        "\n  update_homebrew:\n",
+        "\n  publish_more:\n"
+        "   runs-on: ubuntu-24.04\n"
+        "   permissions:\n"
+        "     contents: write\n"
+        "   steps:\n"
+        "     - name: Attach more\n"
+        "       uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2\n"
+        "       with:\n"
+        "         files: release-artifacts/*.tar.gz\n"
+        "\n  update_homebrew:\n",
+    )
+elif name == "archive-shape-top-level-key-quoted":
+    replace_once(
+        "\nenv:\n"
+        "  CARGO_TERM_COLOR: always\n",
+        '\n"env":\n'
+        "  CARGO_TERM_COLOR: always\n",
+    )
+elif name == "archive-shape-workflow-env-on-one-line":
+    # The workflow's `env` as a flow mapping: its names are on no line of
+    # their own.
+    replace_once(
+        "env:\n"
+        "  CARGO_TERM_COLOR: always\n"
+        "  MEERKAT_RELEASE_BUILDBUDDY: ${{ vars.MEERKAT_RELEASE_BUILDBUDDY || 'false' }}\n",
+        "env: {CARGO_TERM_COLOR: always, GH_PAGER: cat}\n",
+    )
+elif name == "archive-shape-workflow-env-after-the-jobs":
+    # The workflow's `env` moved below its jobs, with one more name: it is
+    # the same key wherever it stands.
+    replace_once(
+        "env:\n"
+        "  CARGO_TERM_COLOR: always\n"
+        "  MEERKAT_RELEASE_BUILDBUDDY: ${{ vars.MEERKAT_RELEASE_BUILDBUDDY || 'false' }}\n",
+        "",
+    )
+    text += (
+        "\nenv:\n"
+        "  CARGO_TERM_COLOR: always\n"
+        "  MEERKAT_RELEASE_BUILDBUDDY: ${{ vars.MEERKAT_RELEASE_BUILDBUDDY || 'false' }}\n"
+        "  HOME: /tmp/release-home\n"
+    )
+elif name == "archive-shape-workflow-env-value-alias":
+    replace_once(
+        "env:\n"
+        "  CARGO_TERM_COLOR: always\n",
+        "env:\n"
+        "  CARGO_TERM_COLOR: always\n"
+        "  MEERKAT_RELEASE_NOTE: *note\n",
     )
 elif name == "archive-shape-read-or-true-hosted":
     # The matrix build job reads the archive and goes on whatever the read
@@ -2055,6 +2181,13 @@ elif name == "archive-shape-windows-check-reassigned":
         '        for bin in "${BINARIES[@]}"; do\n',
         "        SHAPE_CHECK=/dev/null\n"
         '        for bin in "${BINARIES[@]}"; do\n',
+    )
+elif name == "archive-shape-windows-action-steps-quoted":
+    # YAML reads the quoted key as `steps`; the check finds no list to read.
+    replace_once(
+        ".github/actions/build-windows-cross/action.yml",
+        "  using: composite\n  steps:\n",
+        '  using: composite\n  "steps":\n',
     )
 elif name == "archive-shape-windows-action-pythonpath":
     replace_once(
@@ -2880,7 +3013,7 @@ expect_tree_fail_named archive-shape-windows-zip-appended "${TEST_ROOT}/archive-
 ENV_NAME="(a name under \`env\` is written \`<NAME>:\`, unquoted and with no space before the colon)"
 mutate archive-shape-upload-input-in-another-case "${TEST_ROOT}/archive-shape-upload-input-in-another-case.yml"
 expect_fail_named archive-shape-upload-input-in-another-case "${TEST_ROOT}/archive-shape-upload-input-in-another-case.yml" \
-  "${UNREAD} (an input under \`with\` is named in lower case, the form the checks read it in): \`Working_Directory: elsewhere\`" archive-shape
+  "job \`publish_critical_release_assets\` step \`Publish Linux and macOS arm64 release assets\` uploads release archives from \`working_directory: elsewhere\`" archive-shape
 mutate archive-shape-job-at-another-column "${TEST_ROOT}/archive-shape-job-at-another-column.yml"
 expect_fail_named archive-shape-job-at-another-column "${TEST_ROOT}/archive-shape-job-at-another-column.yml" \
   "${UNREAD} (a job's keys stand at column 4, the first on the line under its name): \`runs-on: ubuntu-24.04\`" archive-shape
@@ -2920,6 +3053,50 @@ expect_fail_named archive-shape-publisher-step-after-the-upload "${TEST_ROOT}/ar
 mutate archive-shape-publisher-later-step-renamed "${TEST_ROOT}/archive-shape-publisher-later-step-renamed.yml"
 expect_fail_named archive-shape-publisher-later-step-renamed "${TEST_ROOT}/archive-shape-publisher-later-step-renamed.yml" \
   "job \`publish_github_release\` does not run \`Check the published manifest\` after its upload of the archives, where the check holds it" archive-shape
+
+# An input's name is read as the runner takes it, in any case. The release
+# action's `files` in upper case is the same upload, with the same read before
+# it: a rule that refused every input not in lower case refused that, and an
+# action whose inputs are written in mixed case. Two spellings of one input
+# are refused.
+mutate archive-shape-upload-files-in-upper-case "${TEST_ROOT}/archive-shape-upload-files-in-upper-case.yml"
+expect_pass archive-shape-upload-files-in-upper-case "${TEST_ROOT}/archive-shape-upload-files-in-upper-case.yml" archive-shape
+mutate archive-shape-upload-input-named-twice "${TEST_ROOT}/archive-shape-upload-input-named-twice.yml"
+expect_fail_named archive-shape-upload-input-named-twice "${TEST_ROOT}/archive-shape-upload-input-named-twice.yml" \
+  "${UNREAD} (an input under \`with\` is named once, and the runner takes its name in any case): \`Files: release-artifacts/**/*.tar.gz\`" archive-shape
+
+# Rules of the check that no other fixture holds. Each change below is refused
+# by the rule its needle names.
+mutate archive-shape-publisher-writes-github-env "${TEST_ROOT}/archive-shape-publisher-writes-github-env.yml"
+expect_fail_named archive-shape-publisher-writes-github-env "${TEST_ROOT}/archive-shape-publisher-writes-github-env.yml" \
+  "job \`publish_critical_release_assets\` names \`GITHUB_ENV\`" archive-shape
+mutate archive-shape-publisher-step-under-a-held-name "${TEST_ROOT}/archive-shape-publisher-step-under-a-held-name.yml"
+expect_fail_named archive-shape-publisher-step-under-a-held-name "${TEST_ROOT}/archive-shape-publisher-step-under-a-held-name.yml" \
+  "job \`publish_critical_release_assets\` runs its steps before the read of the archives in another order than the check holds" archive-shape
+mutate archive-shape-publisher-later-step-under-a-held-name "${TEST_ROOT}/archive-shape-publisher-later-step-under-a-held-name.yml"
+expect_fail_named archive-shape-publisher-later-step-under-a-held-name "${TEST_ROOT}/archive-shape-publisher-later-step-under-a-held-name.yml" \
+  "job \`publish_critical_release_assets\` runs its steps after the upload of the archives in another order than the check holds" archive-shape
+mutate archive-shape-checkout-options-at-another-column "${TEST_ROOT}/archive-shape-checkout-options-at-another-column.yml"
+expect_fail_named archive-shape-checkout-options-at-another-column "${TEST_ROOT}/archive-shape-checkout-options-at-another-column.yml" \
+  "${UNREAD} (the keys of \`with\` and \`env\` stand at column 10): \`fetch-depth: 0\`" archive-shape
+mutate archive-shape-job-keys-at-column-3 "${TEST_ROOT}/archive-shape-job-keys-at-column-3.yml"
+expect_fail_named archive-shape-job-keys-at-column-3 "${TEST_ROOT}/archive-shape-job-keys-at-column-3.yml" \
+  "${UNREAD} (a job's name stands at column 2 and its keys at column 4): \`runs-on: ubuntu-24.04\`" archive-shape
+mutate archive-shape-top-level-key-quoted "${TEST_ROOT}/archive-shape-top-level-key-quoted.yml"
+expect_fail_named archive-shape-top-level-key-quoted "${TEST_ROOT}/archive-shape-top-level-key-quoted.yml" \
+  "${UNREAD} (a top-level key is written \`<key>:\`): \`\"env\":\`" archive-shape
+mutate archive-shape-workflow-env-on-one-line "${TEST_ROOT}/archive-shape-workflow-env-on-one-line.yml"
+expect_fail_named archive-shape-workflow-env-on-one-line "${TEST_ROOT}/archive-shape-workflow-env-on-one-line.yml" \
+  "${UNREAD} (\`env\` is written as a block under its key): \`env: {CARGO_TERM_COLOR: always, GH_PAGER: cat}\`" archive-shape
+mutate archive-shape-workflow-env-after-the-jobs "${TEST_ROOT}/archive-shape-workflow-env-after-the-jobs.yml"
+expect_fail_named archive-shape-workflow-env-after-the-jobs "${TEST_ROOT}/archive-shape-workflow-env-after-the-jobs.yml" \
+  "the workflow sets \`HOME\` for every job" archive-shape
+mutate archive-shape-workflow-env-value-alias "${TEST_ROOT}/archive-shape-workflow-env-value-alias.yml"
+expect_fail_named archive-shape-workflow-env-value-alias "${TEST_ROOT}/archive-shape-workflow-env-value-alias.yml" \
+  "${UNREAD} (a YAML alias or anchor as its value): \`MEERKAT_RELEASE_NOTE: *note\`" archive-shape
+mutate_tree archive-shape-windows-action-steps-quoted "${TEST_ROOT}/archive-shape-windows-action-steps-quoted"
+expect_tree_fail_named archive-shape-windows-action-steps-quoted "${TEST_ROOT}/archive-shape-windows-action-steps-quoted" \
+  "\`.github/actions/build-windows-cross/action.yml\` has no \`steps:\` list at column 2 for the contract checks to read" archive-shape
 
 # The prebuild closure follows a module's relative imports and the files the
 # npm scripts a build script runs execute with node: a product's root named

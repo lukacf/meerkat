@@ -2420,6 +2420,10 @@ export class MetaRuntime {
       runtimeOptions.provider_credentials_root =
         this._config.providerCredentialsRoot;
     }
+    if (this._config.sessionIdentityConfigRoot) {
+      runtimeOptions.session_identity_config_root =
+        this._config.sessionIdentityConfigRoot;
+    }
     if (this._config.nativeRealm) {
       runtimeOptions.native_realm = nativeRealmToWire(this._config.nativeRealm);
     }

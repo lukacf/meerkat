@@ -103320,16 +103320,16 @@ const MOB_PARITY_UNWIRE_EXTERNAL_PEER_GAP: &str = "kernel gap: the external_peer
 const MOB_PARITY_UNWIRE_MEMBERS_GAP: &str = "projection gap: wiring_edges is not projected, so the \
      kernel takes UnwireMembersAlreadyAbsent where the runtime removes the edge the probe wired \
      (UnwireMembersRunning); no projected key tells the two arms apart";
-const MOB_PARITY_PEER_REBIND_GAP: &str = "projection gap: the only arm needs identity_to_runtime \
-     (identity_present), member_peer_ids and member_peer_endpoints, none projected; \
-     expected_peer_endpoint keeps its typed default, since the lead's endpoint lives in \
-     member_peer_endpoints, and current_peer_id_matches_expected calls \
-     mob_machine_member_peer_endpoint_peer_id (KERNEL_UNIMPLEMENTED_NATIVE_HELPERS)";
+const MOB_PARITY_PEER_REBIND_GAP: &str = "projection gap in this modeled-kernel fixture: formal_available_fields omits \
+     identity_to_runtime, member_peer_ids and member_peer_endpoints, although the broader \
+     runtime snapshot records them. The kernel pre-state keeps their empty initial maps, so \
+     AuthorizeMemberPeerRebindRunning stops at identity_present before the implemented endpoint \
+     helper. The runtime probe uses the lead's actual endpoint; the modeled input pins only \
+     agent_identity and leaves expected_peer_endpoint at its typed default.";
 const MOB_PARITY_PEER_OVERLAY_GAP: &str = "projection gap: the only arm needs identity_to_runtime \
      (identity_present), member_peer_ids and member_peer_endpoints, none projected; \
      expected_peer_endpoint keeps its typed default, since the lead's endpoint lives in \
-     member_peer_endpoints. The peer-id and overlay guards call \
-     mob_machine_member_peer_endpoint_peer_id, mob_machine_member_peer_overlay_complete and \
+     member_peer_endpoints. The overlay guards call mob_machine_member_peer_overlay_complete and \
      mob_machine_member_peer_overlay_peer_ids_unique (KERNEL_UNIMPLEMENTED_NATIVE_HELPERS) and \
      read wiring_edges, external_peer_edges and member_restore_failures, which are not projected \
      either";

@@ -6071,6 +6071,11 @@ where
     pub(super) post_commit_hooks: Arc<crate::hooks::PostCommitHookDispatcher>,
     /// Optional context compaction strategy.
     pub(crate) compactor: Option<Arc<dyn crate::compact::Compactor>>,
+    /// Whether the model is told that a compaction is near (the host's
+    /// choice, `true` unless the host states otherwise). It gates the
+    /// notice alone, never the handover tool or the carry of a recorded
+    /// handover.
+    pub(crate) tells_compaction_is_near: bool,
     /// Optional host-supplied compaction summary curator. When present it
     /// produces the compaction summary instead of the summarization LLM call.
     pub(crate) compaction_curator: Option<Arc<dyn crate::compact::CompactionCurator>>,

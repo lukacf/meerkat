@@ -5033,6 +5033,9 @@ where
     /// model cannot call. A notice counts for the current cycle when its
     /// boundary is past the session's last compaction, so the cycle is read
     /// from the transcript and the cadence and nothing else is stored.
+    ///
+    /// The caller asks only for an agent whose host has the notice on
+    /// (`tells_compaction_is_near`).
     fn tell_compaction_is_near(&mut self, session_boundary_index: u64) {
         let handover_tool = crate::compact::COMPACTION_HANDOVER_TOOL_NAME;
         if !self
@@ -5321,8 +5324,14 @@ where
                     // A check that does not compact tells the model, once
                     // per compaction cycle, when a compaction is near: what
                     // it must not lose it can still write down from the
-                    // turns it has in front of it.
-                    if !compacts && compactor.compaction_is_near(&ctx) {
+                    // turns it has in front of it. A host that switched the
+                    // notice off is asked nothing here: the handover tool
+                    // and the carry of what it recorded do not depend on
+                    // the notice.
+                    if !compacts
+                        && self.tells_compaction_is_near
+                        && compactor.compaction_is_near(&ctx)
+                    {
                         self.tell_compaction_is_near(current_boundary_index);
                     }
                     if compacts {

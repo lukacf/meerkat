@@ -3,26 +3,70 @@
   "schema": "MobHostedSetLifecycleMachine",
   "ci": {
     "requested_profile": "ci",
-    "admission_profile": null,
-    "disposition": "original",
+    "admission_profile": "ci",
+    "disposition": "optimized",
     "model_sha256": "8e0b40231993bb647d80b7407c2cfe8ef590072f68245dbf4ea03e67e204e66b",
     "config_sha256": "4798fa4d264e70e72ba25b0c477bb92c1e629b80265be7fb67edc2f4e55ee9b5",
     "incoming_companion_sha256": "30521e2ca791348d35c9c1019d699d7220db825c24f2b3755314818b69fffe3e",
-    "output_companion_sha256": "30521e2ca791348d35c9c1019d699d7220db825c24f2b3755314818b69fffe3e",
-    "admitted_transitions": {},
+    "output_companion_sha256": "91480010a69350a2da54b8cfe59839d0bf74c4a51b26e59d96dc25cb5c42221b",
+    "admitted_transitions": {
+      "ExpectCensusAttempted": [
+        "BOOLEAN"
+      ],
+      "ExpectCensusRestored": [
+        "BOOLEAN"
+      ]
+    },
     "domain_recipes": {},
-    "binding_orders": {}
+    "binding_orders": {
+      "ExpectCensusAttempted": [
+        "owed"
+      ],
+      "ExpectCensusRestored": [
+        "owed"
+      ]
+    },
+    "dead_bindings": {
+      "ExpectCensusAttempted": [
+        "owed"
+      ],
+      "ExpectCensusRestored": [
+        "owed"
+      ]
+    }
   },
   "deep": {
     "requested_profile": "deep",
-    "admission_profile": null,
-    "disposition": "original",
+    "admission_profile": "deep",
+    "disposition": "optimized",
     "model_sha256": "8e0b40231993bb647d80b7407c2cfe8ef590072f68245dbf4ea03e67e204e66b",
     "config_sha256": "6762d222ef662144e605457c5d67651a756a574197480e0ce61f51c5db89b498",
     "incoming_companion_sha256": "30521e2ca791348d35c9c1019d699d7220db825c24f2b3755314818b69fffe3e",
-    "output_companion_sha256": "30521e2ca791348d35c9c1019d699d7220db825c24f2b3755314818b69fffe3e",
-    "admitted_transitions": {},
+    "output_companion_sha256": "91480010a69350a2da54b8cfe59839d0bf74c4a51b26e59d96dc25cb5c42221b",
+    "admitted_transitions": {
+      "ExpectCensusAttempted": [
+        "BOOLEAN"
+      ],
+      "ExpectCensusRestored": [
+        "BOOLEAN"
+      ]
+    },
     "domain_recipes": {},
-    "binding_orders": {}
+    "binding_orders": {
+      "ExpectCensusAttempted": [
+        "owed"
+      ],
+      "ExpectCensusRestored": [
+        "owed"
+      ]
+    },
+    "dead_bindings": {
+      "ExpectCensusAttempted": [
+        "owed"
+      ],
+      "ExpectCensusRestored": [
+        "owed"
+      ]
+    }
   }
 }

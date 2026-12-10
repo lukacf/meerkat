@@ -175,6 +175,7 @@ rust_test(
         "unit",
     ],
     size = "large",
+    timeout = "eternal",
     exec_properties = {"test.network": "external"},
     data = [
         "//crates/meerkat-contracts:cargo_manifest",

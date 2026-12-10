@@ -59,6 +59,12 @@ them.
   domains to 81 and neither-seen pairs to 6, using the completed Ci census.
   Deep limits remain unchanged.
 
+- Canonical TLC exclusivity checks evaluate proved guard prefixes before
+  unrelated bindings and order independent inputs by first guard use. The
+  compiler stays private to `xtask`; digest manifests and drift checks guard
+  the rescheduled companion, and failed checks retain exact inputs for
+  reproduction.
+
 - Finite-routing persistence tests replay captured fixtures without waiting
   for a host lease to expire, preserving the existing recovery checks.
 

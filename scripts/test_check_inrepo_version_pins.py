@@ -1058,7 +1058,10 @@ class PublishedInputTests(GuardTest):
                     f"meta/tool/release/inputs.json:3: asset demo-gateway-{version}: pins meta {version}, older "
                     "than 1.4.1, the release before its version 1.4.2 in this tree",
                     "check_inrepo_version_pins: 3 pin(s) below, or shutting out, the version of the in-repo package "
-                    "they pin, or failing the rule for published release inputs")
+                    "they pin, or failing the rule for published release inputs",
+                    # What moves such an input, since the general advice and --write move none.
+                    "check_inrepo_version_pins: a published release input that is too far behind moves only when "
+                    "the inputs are refreshed from a published release; --write moves none.")
                 self.assertNotIn("WARNING", err)
 
     def test_the_release_before_a_version_is_the_newest_one_the_changelog_stamps_below_it(self):
@@ -1208,6 +1211,8 @@ class PublishedInputTests(GuardTest):
                     f"meta/tool/release/inputs.json:3: asset demo-gateway-{version}: pins meta {version}, not 1.4.1, "
                     "the release of meta the published release inputs select")
                 self.assertNotIn("runtime.py:1: constant", err)
+                # No input is too far behind here: the advice for that case is not printed.
+                self.assertNotIn("too far behind", err)
         self.inputs("1.4.1")
         self.assertWarning("WARNING: 3 published release input pin(s) name meta 1.4.1")
 
@@ -1405,6 +1410,9 @@ class BumpTests(unittest.TestCase):
     def test_the_parity_check_runs_this_check(self):
         parity = (SCRIPTS / "verify-version-parity.sh").read_text()
         self.assertEqual(parity.count('"$ROOT/scripts/check_inrepo_version_pins.py" --root "$ROOT"'), 1)
+        # Its advice after a failure does not send a published release input to --write.
+        self.assertIn("A published release input moves only by a refresh from a published release, never by --write.",
+                      parity)
 
     def test_the_meta_sdk_bump_moves_the_pins_on_meta_packages(self):
         bump = (SCRIPTS.parent / "meta/scripts/bump-sdk-versions.sh").read_text()

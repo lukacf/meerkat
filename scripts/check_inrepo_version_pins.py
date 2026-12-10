@@ -102,9 +102,11 @@ class, per product, apart from the ordinary rule:
     can move;
   - a selected release older than the release before the version in this
     tree fails the check: the inputs are refreshed from each release once it
-    is published, and the next version bump fails while they are still a
-    second release behind. The release before a version is the newest
-    release below it that the product's own changelog stamps
+    is published, and after a version bump that leaves them a second release
+    behind the check fails wherever it runs: in a release hook that stops on
+    it, and in the version parity check of the pull request that carries the
+    bump. The release before a version is the newest release below it that
+    the product's own changelog stamps
     (`## [X.Y.Z] - YYYY-MM-DD` in `<root>/CHANGELOG.md`, the root from
     ci/products.json); no network and no tag is read. The version in this
     tree need not be stamped itself, as before a release commit stamps it,
@@ -1378,6 +1380,11 @@ def run(root: Path, config_path: Path, write: bool, out=sys.stdout, err=sys.stde
               f"package they pin, or failing the rule for published release inputs, "
               f"{count} stale allow entr{'y' if count == 1 else 'ies'}. Pin the version in this tree, use a "
               f"same-commit reference, or allow the pin in {CONFIG} with its reason.", file=err)
+        if any(finding.lagging for finding in reported):
+            # The general advice above moves no published release input, and neither does --write.
+            print("check_inrepo_version_pins: a published release input that is too far behind moves only when "
+                  "the inputs are refreshed from a published release; --write moves none. See "
+                  "docs/guides/cd-and-distribution.md, In-repo products.", file=err)
         return 1
     temporary = sum(1 for raw in config.get("allow") or [] if "removed_by" in raw)
     print(f"check_inrepo_version_pins: every in-repo pin names its version in this tree "

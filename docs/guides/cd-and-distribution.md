@@ -345,7 +345,8 @@ an SDK of its version. Four things keep that from happening, in this order:
   in the step that packs it, before the archive is stamped with its source
   commit, attested or uploaded. The script reads the archive with the SDKs'
   own reader and fails the job on anything but the one binary the asset is
-  named for. The Windows archives are read back inside the action.
+  named for, and on an `rkat-rpc` archive larger than the 256 MiB the SDKs
+  download at most. The Windows archives are read back inside the action.
 - Each publisher runs the same script on every archive in the step right
   before the one that uploads them: `publish_critical_release_assets` on the
   twelve critical archives, `publish_github_release` on the complete set. A
@@ -371,6 +372,46 @@ read over a set of archives. What the macOS tar
 packs is shown only on a macOS runner: `sdk-installer-rows.yml` packs a file
 that carries an extended attribute there and reads it back, and reports what
 the plain command packed.
+
+The check reads the workflow by lines, so it refuses a line it cannot read: a
+quoted key, a space before a key's colon, a flow mapping, an alias, or a step
+whose dash is followed by more than one space, in `release.yml` and in the
+Windows action's steps. YAML reads `"if": false` as `if: false`; a check that
+stepped over that line would pass a read the runner skips. It also holds what
+else could put an unread archive on a release or change what the read runs:
+
+- an upload's condition and patterns are read as the runner and the release
+  action read them (a status function's name in any case, `files` split on
+  commas as well as on line ends), and the condition names none of the four
+  status functions: `success()` too, negated or compared, runs the upload
+  after a failed read;
+- a file reaches a release through the release action, or through the semver
+  baseline's `gh release upload`; the workflow runs no other `gh release`
+  subcommand but `download`, `view` and `list`, and a publisher uses no
+  action but its checkout, the artifact download and the release action;
+- every checkout before a publisher's read counts, and the one there is
+  takes only the options that leave it this repository's tree at the
+  workflow's own commit;
+- a publisher's steps before its read are the ones the check holds by name:
+  a step added there is refused until its name is added to the check, in the
+  change that adds the step;
+- neither a job that packs or publishes, nor the workflow above its jobs, nor
+  the action names `BASH_ENV` or a `PYTHON*` variable, and no step of a
+  publisher names `GITHUB_ENV` or `GITHUB_PATH` or sets `PATH`;
+- no archive is written again after its read, in any of tar's spellings or
+  by `zip`.
+
+A pass says no more than that. A packing step that is skipped packs nothing,
+so no unread archive leaves it. Inside a packing step the check holds the
+read's line and the step's strict mode, not the shell around the read (a
+`set +e`, a condition or a subshell around it, a file copied over the
+archive after it). The list of a publisher's step names sees a step that is
+added, renamed or removed, not an edit inside one of them. The publisher's
+read is the one held whole: its step is
+the strict mode line and the read, and nothing else. The release action's
+patterns also match dot-named files, which the shell's do not; the step
+before each publisher's read fills its directory with exactly the expected
+names.
 
 A tag without a [prebuild](#pre-tag-prebuild) builds its binaries while its
 crates publish, and crate publication does not wait for them: when a build

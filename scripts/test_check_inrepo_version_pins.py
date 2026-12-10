@@ -1508,6 +1508,8 @@ class ConfiguredEntryTests(GuardTest):
         self.repo.write(runtime, f'VERSION = "1.4.1"\nSDK_WHEEL_SHA256 = "{HEX}"\n')
         self.repo.write("meta/installer/launchkit/meta_model_catalog_1_4_1.json",
                         json.dumps({"requires": "demo-meta==1.4.1"}))
+        self.repo.write("meta/installer/launchkit/meta_gateway_archives_1_4_1.json",
+                        json.dumps({"version": "1.4.1", "archives": {"demo-gateway-1.4.1-x86_64.tar.gz": HEX}}))
         self.repo.write("meta/installer/release/inputs/stable-inputs.json", json.dumps({"url": url, "sha256": HEX}))
         self.repo.write("meta/installer/tests/fixtures/meta_release_1_4_1/checksums.sha256",
                         f"{HEX}  demo-gateway-1.4.1-x86_64.tar.gz\n")
@@ -1518,6 +1520,10 @@ class ConfiguredEntryTests(GuardTest):
                 err = self.assertFindings(f"{beside}:1: requirement demo-meta==1.4.1: pins demo-meta 1.4.1, below "
                                           "its version 1.4.2 in this tree\n")
                 self.assertNotIn(" not 1.4.1", err)
+                # The pin beside the inputs is the only finding: every listed path has its file in
+                # this tree, so a path added to the list comes with a file here.
+                self.assertNotIn("matches no tracked file", err)
+                self.assertIn("check_inrepo_version_pins: 1 pin(s) below", err)
                 added.unlink()
 
     def test_every_product_of_this_repository_has_a_changelog_that_stamps_the_release_before_its_version(self):

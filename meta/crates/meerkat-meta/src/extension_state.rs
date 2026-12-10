@@ -92,7 +92,10 @@ pub enum MobIdQuarantineReason {
         holder: MobIdHolder,
     },
     /// The document store could not tell who holds the id, or whether
-    /// documents name it, so whether the mob would inherit is unknown.
+    /// documents name it, so whether the mob would inherit is unknown. A
+    /// candidate launch does not open the document store for its tool
+    /// bundles, so every mob it binds carries this reason, with an error
+    /// that names the candidate launch.
     Unverifiable {
         /// The store's error.
         error: String,
@@ -174,6 +177,93 @@ pub(crate) fn open_disk_store(
         connection,
         Some(Arc::new(DiskOperationFence(path))),
     ))
+}
+
+/// What the document store of a candidate launch answers every call with
+/// ([`CandidateLaunchDocumentStore`]): the words a mob bound in such a
+/// launch carries as the cause of its quarantine.
+pub(crate) const CANDIDATE_LAUNCH_REFUSAL: &str =
+    "the extension document store is not opened for tool bundles in a candidate launch";
+
+/// The backend the storage census names for the `extension-state` slot of a
+/// candidate launch.
+pub(crate) const CANDIDATE_LAUNCH_BACKEND: &str = "not opened for tool bundles: candidate launch";
+
+/// The document store of a candidate launch
+/// ([`crate::mob_composition_manifest::CompositionAuthority::NonAuthoritative`]).
+///
+/// A candidate launch certifies a composition without acting for it, so the
+/// document store of its state directory is not opened for its tool
+/// bundles: none is made, none is stepped and no holder of a mob id is
+/// recorded or replaced. (What every launch reads of a store that is there,
+/// its schema ledger at startup through read-only connections, is read by a
+/// candidate too.) The tool bundles are still built, over this store, so
+/// the launch lists the tools the authoritative launch lists. Every call is
+/// refused, never answered as an empty store or as an id nobody holds: a
+/// mob that activates binds without extension authority
+/// ([`MobIdQuarantineReason::Unverifiable`]), as it does over a store that
+/// cannot answer, and a create under a mob id is refused.
+pub(crate) struct CandidateLaunchDocumentStore;
+
+impl CandidateLaunchDocumentStore {
+    fn refused<T>() -> documents::Result<T> {
+        Err(documents::Error::Storage(CANDIDATE_LAUNCH_REFUSAL.into()))
+    }
+}
+
+#[async_trait]
+impl documents::ExtensionDocumentStore for CandidateLaunchDocumentStore {
+    async fn get(
+        &self,
+        _scope: &documents::DocumentScope,
+        _caller: &HostAccessContext,
+        _id: &documents::DocumentId,
+    ) -> documents::Result<documents::Document> {
+        Self::refused()
+    }
+    async fn list(
+        &self,
+        _scope: &documents::DocumentScope,
+        _caller: &HostAccessContext,
+        _request: documents::ListRequest,
+    ) -> documents::Result<documents::DocumentPage> {
+        Self::refused()
+    }
+    async fn lookup_receipt(
+        &self,
+        _scope: &documents::DocumentScope,
+        _caller: &HostAccessContext,
+        _request: &documents::RequestIdentity,
+    ) -> documents::Result<Option<documents::MutationReceipt>> {
+        Self::refused()
+    }
+    async fn mutate(
+        &self,
+        _scope: &documents::DocumentScope,
+        _caller: &HostAccessContext,
+        _request: &documents::RequestIdentity,
+        _mutation: documents::Mutation,
+    ) -> documents::Result<documents::MutationOutcome> {
+        Self::refused()
+    }
+    async fn references_mob(&self, _realm: &str, _mob_id: &str) -> documents::Result<bool> {
+        Self::refused()
+    }
+    async fn mob_id_holder(
+        &self,
+        _realm: &str,
+        _mob_id: &str,
+    ) -> documents::Result<Option<MobIdHolder>> {
+        Self::refused()
+    }
+    async fn record_mob_id_holder(
+        &self,
+        _realm: &str,
+        _mob_id: &str,
+        _holder: &MobIdHolder,
+    ) -> documents::Result<()> {
+        Self::refused()
+    }
 }
 
 /// The refusal of a create under an id that documents still name, with
@@ -1835,6 +1925,67 @@ mod tests {
         Arc::new(
             documents::SqliteExtensionDocumentStore::open(dir.join("documents.sqlite3")).unwrap(),
         )
+    }
+
+    /// The document store of a candidate launch refuses every call, in the
+    /// words a quarantine then carries: no call is answered as an empty
+    /// store, as a document that is not there or as an id nobody holds.
+    #[tokio::test]
+    async fn extension_candidate_launch_document_store_refuses_every_call() {
+        use documents::ExtensionDocumentStore as _;
+        let store = CandidateLaunchDocumentStore;
+        let refusal = Some(documents::Error::Storage(CANDIDATE_LAUNCH_REFUSAL.into()));
+        let scope = documents::DocumentScope::new("realm", "namespace").unwrap();
+        let caller = HostAccessContext::new(
+            "realm",
+            Principal::Agent("operator".into()),
+            VerifiedLineage::root(),
+            HostPolicy::ALLOW,
+        )
+        .unwrap();
+        let request = documents::RequestIdentity::new("request", b"request").unwrap();
+        let id = documents::DocumentId("document".into());
+        assert_eq!(store.get(&scope, &caller, &id).await.err(), refusal);
+        assert_eq!(
+            store
+                .list(&scope, &caller, documents::ListRequest::default())
+                .await
+                .err(),
+            refusal
+        );
+        assert_eq!(
+            store.lookup_receipt(&scope, &caller, &request).await.err(),
+            refusal
+        );
+        assert_eq!(
+            store
+                .mutate(
+                    &scope,
+                    &caller,
+                    &request,
+                    documents::Mutation::Delete {
+                        id,
+                        expected_revision: documents::Revision("revision".into()),
+                    },
+                )
+                .await
+                .err(),
+            refusal
+        );
+        assert_eq!(store.references_mob("realm", "mob").await.err(), refusal);
+        assert_eq!(store.mob_id_holder("realm", "mob").await.err(), refusal);
+        assert_eq!(
+            store
+                .record_mob_id_holder("realm", "mob", &MobIdHolder::Host)
+                .await
+                .err(),
+            refusal
+        );
+        assert!(
+            unverifiable(documents::Error::Storage(CANDIDATE_LAUNCH_REFUSAL.into()))
+                .to_string()
+                .contains("candidate launch")
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

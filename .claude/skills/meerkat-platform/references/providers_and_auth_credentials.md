@@ -181,10 +181,16 @@ default_model = "my-deployment"     # the Azure deployment name
   `--user-config-root` moves that config, not the token store.
 - The OS keychain is opt-in for embedders: build with the `native-keyring`
   feature and open `TokenStoreBackend::default_keyring_auto()` (service
-  `meerkat-auth`). It keeps an existing file credential per key and writes new
-  keys to the keychain; it falls back to the file only when the platform
-  reports no credential store. `TokenStoreBackend::default_auto()` is the
-  stock file profile.
+  `meerkat-auth`). Where the keychain answers, it keeps an existing file
+  credential per key and writes new keys to the keychain. It falls back to
+  the file only when the platform reports no credential store, which only
+  Windows does. On Linux it uses the kernel keyring through the session
+  keyring of its process: a process that cannot use its session keyring (a
+  revoked one, as a long-running background process on a headless host can
+  have) gets `keyring credential store failed: ...` from every load, save
+  and clear, a credential the file holds included, so such a host stays on
+  the file profile. `TokenStoreBackend::default_auto()` is the stock file
+  profile, and every stock surface uses it on every platform.
 - Keychain access never blocks callers. Status never reads the keychain and
   reports `credential_observation` (`not_observed`, `owner_busy`, `pending`,
   `denied`, `interaction_required`, `unavailable`), never a false absence.

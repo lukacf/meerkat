@@ -8860,6 +8860,10 @@ impl MobMcpState {
     ) -> Result<StoreRestored, MobError> {
         let restored =
             meerkat_runtime::stack_relief::box_in_own_frame(|| self.restore_one_store(path)).await;
+        // Test seam: the load parks where it waits for the hosted set's
+        // lock, its store restored and its attempt not resolved yet.
+        #[cfg(test)]
+        self.park_at("load resolution").await;
         let answer = self
             .hosted
             .write()
@@ -63694,6 +63698,10 @@ mod tests {
         /// nothing races, and nothing waits on a clock. The late answer of
         /// an earlier load is made by calling the resolution with that
         /// load's own token after the record has moved on.
+        ///
+        /// The last row is the exception. It calls no resolution: the
+        /// state's own load and its own redefinition reach the first row's
+        /// order, each parked at a named point until the row lets it go on.
         mod a_record_is_resolved_by_the_attempt_it_admitted {
             use super::*;
 
@@ -64085,6 +64093,122 @@ mod tests {
                     "the re-attempt makes the mob managed"
                 );
                 is_served(&state, &mob_id, "after the re-attempt").await;
+            }
+
+            /// Park `state` the next time it reaches `point`.
+            fn park(state: &MobMcpState, point: &'static str) -> Arc<InsertHold> {
+                let hold = Arc::new(InsertHold::default());
+                state
+                    .test_holds
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(point, Arc::clone(&hold));
+                hold
+            }
+
+            /// The order of the first row as the state itself reaches it:
+            /// this row calls no resolution, and every step is a call the
+            /// state serves. A load of a stopped mob made the mob managed
+            /// and has not resolved its attempt (it is parked where it waits
+            /// for the hosted set's lock). A redefinition of the mob unloads
+            /// it with no quiet time, takes the next load and commits its
+            /// definition (it is parked before it runs that load). The first
+            /// load then resolves its attempt, and the redefinition runs its
+            /// load: the mob is redefined, managed and still stopped, and
+            /// nothing was quarantined on the way.
+            #[tokio::test]
+            async fn a_redefinition_behind_a_load_that_has_not_resolved_keeps_its_mob() {
+                let svc = Arc::new(MockSessionSvc::new());
+                let root = tempfile::tempdir().expect("tempdir");
+                // An earlier process created the mob, stopped it and ended.
+                let earlier = restored_state(&svc, root.path());
+                let mob_id = earlier
+                    .mob_create_definition(explicit_definition("redefined-behind-a-load"))
+                    .await
+                    .expect("create the mob of the earlier process");
+                earlier.mob_stop(&mob_id).await.expect("stop the mob");
+                earlier
+                    .handle_for(&mob_id)
+                    .await
+                    .expect("predecessor mob handle")
+                    .shutdown()
+                    .await
+                    .expect("retire the predecessor supervisor route");
+                drop(earlier);
+                let state = lazy_state(&svc, root.path());
+                assert_eq!(inventory(&state).await.dormant, vec![mob_id.clone()]);
+
+                // The first load, the one a lookup of the mob runs: it parks
+                // once its restore made the mob managed.
+                let first_hold = park(&state, "load resolution");
+                let first = {
+                    let state = Arc::clone(&state);
+                    let mob_id = mob_id.clone();
+                    tokio::spawn(async move {
+                        state
+                            .load_dormant_mob(&mob_id, mob_store_dsl::MobStoreLoadTrigger::Lookup)
+                            .await
+                    })
+                };
+                hold_reached(&first_hold, "the first load restores the store").await;
+                assert!(
+                    state.hosted.read().await.is_managed(&mob_id),
+                    "the mob is managed before its load resolved"
+                );
+
+                // The redefinition: the same definition with a second
+                // profile. It unloads the mob, takes the next load, commits,
+                // and parks before it runs that load.
+                let mut definition = explicit_definition("redefined-behind-a-load");
+                let worker = definition
+                    .profiles
+                    .get(&ProfileName::from("worker"))
+                    .cloned()
+                    .expect("the worker profile");
+                definition
+                    .profiles
+                    .insert(ProfileName::from("reviewer"), worker);
+                let second_hold = park(&state, "redefinition load");
+                let redefining = {
+                    let state = Arc::clone(&state);
+                    tokio::spawn(async move { state.mob_redefine(definition, 1, None).await })
+                };
+                hold_reached(&second_hold, "the redefinition commits and parks").await;
+                its_load_is_in_flight(&state, &mob_id, "before the first load's answer").await;
+
+                // The first load's late answer.
+                first_hold.release.notify_one();
+                tokio::time::timeout(HANG_GUARD, first)
+                    .await
+                    .expect("the first load ends")
+                    .expect("the first load's task")
+                    .expect("the first load is answered");
+                its_load_is_in_flight(&state, &mob_id, "after the first load's late answer").await;
+
+                second_hold.release.notify_one();
+                let redefined = tokio::time::timeout(HANG_GUARD, redefining)
+                    .await
+                    .expect("the redefinition finishes")
+                    .expect("the redefinition's task")
+                    .expect("the mob is redefined");
+                assert_eq!(redefined.committed.epoch, 2, "the store committed the next");
+                is_served(&state, &mob_id, "after the redefinition").await;
+                assert_eq!(
+                    state.mob_status(&mob_id).await.expect("its status"),
+                    MobState::Stopped,
+                    "the mob is still stopped"
+                );
+                assert_eq!(
+                    state
+                        .handle_for(&mob_id)
+                        .await
+                        .expect("the mob's handle")
+                        .definition()
+                        .profiles
+                        .len(),
+                    2,
+                    "the mob is loaded with the new definition"
+                );
             }
         }
     }

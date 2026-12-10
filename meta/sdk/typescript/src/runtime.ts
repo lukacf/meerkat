@@ -194,6 +194,7 @@ import {
   PersistentTransport,
   type TransportTermination,
   buildJsonRpcRequest,
+  checkedInitProgressHandler,
 } from "./transport.js";
 import { parseSseStream, type SseEvent } from "./sse.js";
 import {
@@ -2136,6 +2137,9 @@ export class MetaRuntime {
   }
 
   private async _bootstrap(): Promise<void> {
+    // An init progress observer a config was given directly is refused here,
+    // before anything is spawned: a refusal costs nothing to clean up.
+    checkedInitProgressHandler(this._config.initProgressHandler);
     if (this._config.gatewayBin) {
       const transport = this._makeGatewayTransport(this._config.gatewayBin);
       this._transport = transport;
@@ -2250,6 +2254,10 @@ export class MetaRuntime {
     params.init_id = initId;
     const watch = transport.openInitWatch(initId);
     try {
+      // The observer is attached to the watch the transport returned, before
+      // the request is written: no phase can precede it.
+      const progressHandler = this._config.initProgressHandler ?? null;
+      if (progressHandler !== null) watch.observeProgress(progressHandler);
       return await this._initWithWatch(transport, watch, params);
     } finally {
       transport.closeInitWatch(watch);

@@ -65,9 +65,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   install that fails, or is asked to end (SIGTERM, SIGHUP), removes its
   folder. The folder of an install that was killed is removed by the next
   install in that package before it stages anything; an install that still
-  runs is never touched, so two at once both succeed. `.bin` keeps one
-  empty file, `.staging.lock`. Every check is as it was, and the receipts
-  are unchanged.
+  runs is never touched, so two at once both succeed. A request to end that
+  the caller had ignored, as under `nohup`, stays ignored. Once an install
+  is done, `.bin` holds what it installed and nothing else. Every check is
+  as it was, and the receipts are unchanged.
 - The Console names the skill, and says why, when a preloaded skill does not
   resolve. Its row for a `skill_resolution_failed` event read "Skill
   resolution failed" with the bare name of the reason (`not_found`, `load`)

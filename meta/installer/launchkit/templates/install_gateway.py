@@ -129,25 +129,29 @@ NOT_STORED = ("The release download could not be stored. Check free disk space a
               "No binary was installed.")
 # What an install has received and not yet put in place lives in a folder of
 # its own in the private .bin, named with this prefix. The install holds an
-# exclusive lock on OWNER_LOCK in its folder for as long as it runs; making a
-# folder and removing folders happen under a short lock on STAGING_GATE.
+# exclusive lock on OWNER_LOCK in its folder for as long as it runs. Making a
+# folder and removing folders happen under a short lock on .bin itself, so an
+# install leaves nothing in .bin but what it installed.
 STAGING_PREFIX = ".staging-"
-STAGING_GATE = ".staging.lock"
 OWNER_LOCK = ".lock"
 
 
-def locked(path, *, wait):
-    """Open a lock file for writing and take its exclusive lock; None when it cannot be taken.
+def locked(path, *, wait, folder=False):
+    """Take the exclusive lock of a lock file, or of a folder itself; None when it cannot be taken.
 
-    A file, and open for writing: on some network file systems an exclusive
-    lock needs that, and a folder cannot be opened so. The descriptor is not
-    inheritable (Python's default). A child that inherited it would hold the
-    lock for as long as it lived, and keep a dead install's folder alive.
+    A lock file is opened for writing and made if it is missing; a folder can
+    only be opened for reading. A file system may grant an exclusive lock only
+    on a descriptor that is open for writing (the Linux flock(2) page says so
+    of NFS clients) and would then refuse a folder's lock. That is unverified:
+    no such file system was tried. The descriptor is not inheritable (Python's
+    default). A child that inherited it would hold the lock for as long as it
+    lived, and keep a dead install's folder alive.
     """
     if fcntl is None:
         return None
+    flags = os.O_RDONLY | os.O_DIRECTORY if folder else os.O_WRONLY | os.O_CREAT
     try:
-        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        descriptor = os.open(path, flags | os.O_NOFOLLOW, 0o600)
     except OSError:
         return None
     try:
@@ -175,10 +179,13 @@ def claim_staging(directory):
     ends. So a folder whose lock can be taken belongs to an install that is
     gone, and it is removed here, before this install stages anything. A
     folder whose install still runs is never touched: two installs in one
-    package each keep their own. Where the file system refuses advisory locks
-    nothing can be proven gone, and nothing is removed.
+    package each keep their own. Removing happens only under the short lock on
+    .bin, which another install holds while it makes its folder and takes its
+    lock: without it a folder just made and not yet locked would look like a
+    dead one. Where that lock is refused, or the system has no advisory locks,
+    nothing can be proven gone and nothing is removed.
     """
-    gate = locked(directory / STAGING_GATE, wait=True)
+    gate = locked(directory, wait=True, folder=True)
     try:
         if gate is not None:
             for folder in sorted(directory.glob(STAGING_PREFIX + "*")):
@@ -494,7 +501,13 @@ def ended(number, frame):
 def main():
     previous = {}
     try:
-        for number in (signal.SIGTERM, signal.SIGHUP):
+        # A system without SIGHUP has no release either; install() says so.
+        for number in (signal.SIGTERM, getattr(signal, "SIGHUP", None)):
+            # A request the caller chose to ignore stays ignored, as under
+            # nohup; so does a handler that was not set from Python, which
+            # could not be put back.
+            if number is None or signal.getsignal(number) in (signal.SIG_IGN, None):
+                continue
             previous[number] = signal.signal(number, ended)
     except ValueError:
         # Not the main thread: its caller owns the process's signals.

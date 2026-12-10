@@ -4,7 +4,7 @@ description: "Server-Sent Events for real-time Meta interaction and event subscr
 icon: "bolt"
 ---
 
-*Mirrored from Meerkat Meta main at [b4deac11b6cb](https://github.com/lukacf/meerkat/commit/b4deac11b6cb9a7c851b42464e40d9e86f8b8c67) on 2026-12-08; Meta version 0.9.21 at that commit.*
+*Mirrored from Meerkat Meta main at [2626efda51ba](https://github.com/lukacf/meerkat/commit/2626efda51ba7188621d8d6440d51aaedc1bf970) on 2026-12-10; Meta version 0.9.22 at that commit.*
 
 Meta uses Server-Sent Events (SSE) for several live HTTP streams:
 
@@ -130,6 +130,11 @@ id: 0192f0c1-7a3e-7d10-9c2b-4f1e2d3c4b5a:19
 event: run_completed
 data: {"type": "run_completed", "session_id": "session-1", "result": "Done."}
 ```
+
+The frames above are abridged. `turn_completed` and `run_completed` also
+carry token `usage`: one model call's counters on the first, the session's
+total to date on the second. See
+[Token usage payload](/meta/concepts/events#token-usage-payload).
 
 Routers built from a live-only subscribe function
 (`agent_events_sse_router`) keep connection-local `<agent_id>:<n>` ids and do

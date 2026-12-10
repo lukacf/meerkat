@@ -111,6 +111,7 @@ class FloorResolveProblem(unittest.TestCase):
 # `check` succeed. Every call is logged with its working directory.
 # FLOOR_STUB_PAD (`crate=bytes`) adds that many incompressible bytes under the
 # crate's tests/fixtures, so its archive is at least that large.
+# `tree` prints FLOOR_STUB_TREE, or fails as FLOOR_STUB_TREE_ERROR says.
 FLOOR_CARGO_STUB = r'''
 import io, json, os, pathlib, sys, tarfile
 args, cwd = sys.argv[1:], pathlib.Path.cwd()
@@ -120,12 +121,21 @@ root = pathlib.Path(os.environ["FLOOR_STUB_ROOT"])
 pad = dict(item.split("=") for item in os.environ.get("FLOOR_STUB_PAD", "").split(",") if item)
 crates = {"meta-extension-state": root / "meta/crates/meta-extension-state",
           "meerkat-meta": root / "meta/crates/meerkat-meta", "meerkat-core": root / "crates/meerkat-core"}
+for item in os.environ.get("FLOOR_STUB_EXTRA_MEMBERS", "").split(","):
+    if item:
+        crates[item.split("=")[0]] = root / item.split("=")[1]
 def package(name, path, source=None, kinds=("lib",)):
     return {"id": f"{name} 0.8.31", "name": name, "version": "0.8.31", "source": source,
             "manifest_path": str(path / "Cargo.toml"), "targets": [{"kind": [kind]} for kind in kinds]}
 if args[:2] == ["metadata", "--no-deps"]:
     packages = [package(name, path) for name, path in crates.items()]
     print(json.dumps({"packages": packages, "workspace_members": [p["id"] for p in packages]}))
+elif args[:1] == ["tree"]:
+    error = os.environ.get("FLOOR_STUB_TREE_ERROR")
+    if error:
+        print(error, file=sys.stderr)
+        sys.exit(101)
+    sys.stdout.write(os.environ.get("FLOOR_STUB_TREE", ""))
 elif args[:1] == ["package"]:
     target = pathlib.Path(os.environ["CARGO_TARGET_DIR"]) / "package"
     target.mkdir(parents=True, exist_ok=True)
@@ -245,6 +255,101 @@ class FloorNoBuild(FloorFixture, unittest.TestCase):
         self.assertIn('meerkat-core = "=0.8.31"', report["problems"][0])
         self.assertNotIn("lock_sha256", report)
         self.assertEqual([call["args"][0] for call in calls], ["metadata", "package", "metadata"])
+
+
+class FloorNeeds(FloorFixture, unittest.TestCase):
+    """`floor-needs` reads, from cargo's dependency tree of a checkout, the
+    in-repo crates outside a product that the product's crates depend on: the
+    crates its floor check resolves from crates.io, before any is published
+    (a cargo stand-in, no network)."""
+
+    # What `cargo tree --prefix none` prints for two root packages: a line a
+    # package, `(*)` on a repeated subtree, a blank line between the roots.
+    TREE = (
+        "meta-extension-state v0.8.31 (/repo/meta/crates/meta-extension-state)\n"
+        "serde v1.0.0\n"
+        "\n"
+        "meerkat-meta v0.8.31 (/repo/meta/crates/meerkat-meta)\n"
+        "meerkat-core v0.8.31 (/repo/crates/meerkat-core)\n"
+        "serde v1.0.0 (*)\n"
+        "meerkat-mob v0.8.31 (/repo/crates/meerkat-mob)\n"
+        "meerkat-core v0.8.31 (/repo/crates/meerkat-core) (*)\n"
+        "meta-extension-state v0.8.31 (/repo/meta/crates/meta-extension-state) (*)\n"
+    )
+    # Members the tree above does not name: a Core crate Meta does not depend
+    # on and another product's crate.
+    MEMBERS = "meerkat-mob=crates/meerkat-mob,rkat=crates/meerkat-cli,meerkat-connect=connect/crates/meerkat-connect"
+
+    def run_needs(self, *extra, tree=TREE, error=""):
+        env = dict(self.env, FLOOR_STUB_TREE=tree, FLOOR_STUB_TREE_ERROR=error, FLOOR_STUB_EXTRA_MEMBERS=self.MEMBERS)
+        with unittest.mock.patch.dict(os.environ, env), \
+                contextlib.redirect_stdout(io.StringIO()) as stdout, \
+                contextlib.redirect_stderr(io.StringIO()) as stderr:
+            status = pcs.main(["floor-needs", "--product", "meta", "--root", str(self.root), *extra])
+        calls = [json.loads(line) for line in self.log.read_text().splitlines()]
+        self.log.write_text("")
+        return status, stdout.getvalue(), stderr.getvalue(), calls
+
+    def report(self, *crates):
+        path = self.tmp / "floor.json"
+        path.write_text(json.dumps({"stage": "build", "registry_dependencies": [f"{name} 0.8.31" for name in crates]}))
+        return str(path)
+
+    def test_the_tree_names_the_in_repo_crates_outside_the_product(self):
+        status, stdout, stderr, calls = self.run_needs()
+        self.assertEqual((status, stderr), (0, ""))
+        # Not serde (no crate of this repository), not Meta's own crates, not
+        # the members the tree does not name.
+        self.assertEqual(stdout, "meerkat-core\nmeerkat-mob\n")
+        self.assertEqual([call["args"][0] for call in calls], ["metadata", "tree"])
+        # Asked the way a floor check resolves: the publishing crates as
+        # roots, every feature, every target, development dependencies too.
+        self.assertEqual(calls[1]["args"],
+                         ["tree", "--locked", "--all-features", "--target", "all", "--edges", "normal,build,dev",
+                          "--prefix", "none", "-p", "meta-extension-state", "-p", "meerkat-meta"])
+        self.assertEqual({call["cwd"] for call in calls}, {str(self.root)})
+
+    def test_a_product_without_a_publish_order_asks_for_all_its_crates(self):
+        products = self.root / "ci/products.json"
+        for order, roots in ((["meerkat-meta"], ["meerkat-meta"]), (None, ["meta-extension-state", "meerkat-meta"])):
+            with self.subTest(publish_order=order):
+                meta = {"name": "meta", "root": "meta", **({"publish_order": order} if order else {})}
+                products.write_text(json.dumps({"products": [{"name": "core", "root": ""}, meta]}))
+                status, _, _, calls = self.run_needs()
+                self.assertEqual(status, 0)
+                self.assertEqual(calls[1]["args"][9:], [word for name in roots for word in ("-p", name)])
+
+    def test_a_tree_cargo_cannot_print_is_a_usage_error(self):
+        error = "error: the lock file Cargo.lock needs to be updated but --locked was passed to prevent this"
+        status, stdout, stderr, _ = self.run_needs(error=error)
+        self.assertEqual((status, stdout), (2, ""))
+        self.assertIn("the lock file Cargo.lock needs to be updated", stderr)
+
+    def test_a_tree_without_an_in_repo_dependency_is_a_usage_error(self):
+        tree = "meta-extension-state v0.8.31 (/repo/x)\n\nmeerkat-meta v0.8.31 (/repo/y)\nserde v1.0.0\n"
+        status, stdout, stderr, _ = self.run_needs(tree=tree)
+        self.assertEqual((status, stdout), (2, ""))
+        self.assertIn("names no in-repo crate outside meta/", stderr)
+
+    def test_the_verdict_passes_when_the_resolution_lists_the_same_crates(self):
+        status, stdout, stderr, _ = self.run_needs("--equals-report", self.report("meerkat-mob", "meerkat-core"))
+        self.assertEqual((status, stderr), (0, ""))
+        self.assertEqual(stdout, "meta: the dependency tree names the 2 crates the floor resolution lists\n")
+
+    def test_the_verdict_names_both_differences(self):
+        status, stdout, _, _ = self.run_needs("--equals-report", self.report("meerkat-core", "rkat"))
+        self.assertEqual(status, 1)
+        self.assertEqual(stdout.splitlines(), [
+            "meta: the dependency tree and the floor resolution list different crates",
+            "  only the dependency tree names: meerkat-mob",
+            "  only the floor resolution lists: rkat"])
+
+    def test_a_report_without_a_resolution_is_a_usage_error(self):
+        path = self.tmp / "floor.json"
+        path.write_text(json.dumps({"stage": "package", "problems": ["too large"]}))
+        status, stdout, stderr, _ = self.run_needs("--equals-report", str(path))
+        self.assertEqual((status, stdout), (2, ""))
+        self.assertIn("cannot read the resolution", stderr)
 
 
 def crate_archive(directory, crate, files, version="0.9.12", compresslevel=9):

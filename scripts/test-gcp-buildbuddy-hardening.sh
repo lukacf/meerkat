@@ -410,11 +410,37 @@ scratch_workspace tls-line "build:buildbuddy --remote_cache=grpcs://a.example.in
 run_wrapper rc-tls-line --
 expect_ran "a .bazelrc line with only TLS endpoints" "--config=buildbuddy"
 # What `bb login` stores: the real client would append it to Bazel's
-# arguments as a --remote_header option.
+# arguments as a --remote_header option. It reads the repository's own
+# configuration for it and no other scope.
 scratch_workspace stored-login-key "# no endpoint line added"
 git config --file "${wrapper_root}/.git/config" buildbuddy.api-key "fake-stored-login-key-0123456789"
 run_wrapper stored-login-key --
 expect_refused "a repository whose git config holds a bb login key" "git config holds buildbuddy.api-key"
+if grep -qF -- "git config --local --unset buildbuddy.api-key" "${wrapper_work}/out"; then
+  pass "the refusal of a stored bb login key names the command that removes it from the repository's configuration"
+else
+  fail "the refusal of a stored bb login key does not name the command that removes it from the repository's configuration"
+fi
+# A repository configuration git cannot read may hold one: such a checkout
+# does not run. (The wrapper's first git call already stops on it, so this
+# pins the outcome, whichever line gives it.)
+scratch_workspace unreadable-git-config "# no endpoint line added"
+printf '[buildbuddy\n' >>"${wrapper_root}/.git/config"
+run_wrapper unreadable-git-config --
+if [[ "${wrapper_status}" -eq 0 ]]; then
+  fail "wrapper ran in a repository whose git config cannot be read"
+elif [[ -e "${wrapper_work}/tmp/fake-bb.argv" ]]; then
+  fail "wrapper started the client in a repository whose git config cannot be read"
+else
+  pass "wrapper does not run in a repository whose git config cannot be read"
+fi
+# The same key in the user's configuration is none of the client's business:
+# it does not read that scope, so such a checkout runs.
+scratch_workspace global-scope-key "# no endpoint line added"
+mkdir -p "${TEST_ROOT}/wrapper-global-scope-key/home"
+git config --file "${TEST_ROOT}/wrapper-global-scope-key/home/.gitconfig" buildbuddy.api-key "fake-global-scope-key-0123456789"
+run_wrapper global-scope-key --
+expect_ran "a checkout with a buildbuddy.api-key in the user's git config only" "--config=buildbuddy"
 wrapper_root="${REPO_ROOT}"
 
 run_wrapper gcp-no-ca "${GCP[@]}" BUILDBUDDY_GRPC_URL=grpcs://127.0.0.1:1986 \

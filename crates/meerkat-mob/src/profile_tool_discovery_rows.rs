@@ -39,6 +39,12 @@ fn own_mob_id() -> String {
 /// holds the lines `tools` and whose `tools.discovery` sub-table holds the
 /// lines `discovery` (no sub-table when empty).
 fn definition(tools: &str, discovery: &str) -> MobDefinition {
+    definition_in(&own_mob_id(), tools, discovery)
+}
+
+/// The same definition in the mob `mob`: two of them are one mob's definition
+/// before and after a change of its `worker` profile.
+fn definition_in(mob: &str, tools: &str, discovery: &str) -> MobDefinition {
     let sub_table = if discovery.is_empty() {
         String::new()
     } else {
@@ -46,8 +52,7 @@ fn definition(tools: &str, discovery: &str) -> MobDefinition {
     };
     let toml = format!(
         "[mob]\nid = \"{mob}\"\n\n[profiles.worker]\nmodel = \"claude-sonnet-4-5\"\n\n\
-         [profiles.worker.tools]\ncomms = true\n{tools}\n{sub_table}",
-        mob = own_mob_id()
+         [profiles.worker.tools]\ncomms = true\n{tools}\n{sub_table}"
     );
     MobDefinition::from_toml(&toml).expect("the definition parses")
 }
@@ -328,6 +333,15 @@ impl Member {
             .await
             .expect("the member runs a turn");
         assert_eq!(result.text, "done");
+    }
+
+    /// A turn of a member built on a runtime registration: its run is
+    /// stamped as the runtime stamps the run of a content turn.
+    async fn turn_on_registration(&mut self) {
+        self.agent.set_runtime_execution_kind(Some(
+            meerkat_core::lifecycle::RuntimeExecutionKind::ContentTurn,
+        ));
+        self.turn().await;
     }
 
     /// The text of the tool result the scripted call `id` was given.
@@ -661,4 +675,106 @@ async fn a_name_on_the_profiles_deny_list_is_absent_from_the_request_the_search_
         );
         assert_eq!(load["accepted_names"], serde_json::json!([]), "{load_text}");
     }
+}
+
+/// A `worker` member is built on a runtime registration under a profile that
+/// leaves its tools to wait, loads `orders_lookup` from the catalog and is
+/// sent it. Its agent then ends and the registration stays, as a recovery
+/// path leaves one. The member is built again in the same process on that
+/// registration, from the same session, under a profile whose discovery
+/// sub-table now holds `now`. The new build must not be refused, the tool the
+/// member loaded must be in its first request, and the registration must
+/// still hold the load.
+async fn a_member_is_built_again_on_its_registration(now: &str) {
+    let mob = own_mob_id();
+    let machine = meerkat_runtime::MeerkatMachine::ephemeral();
+    let session = meerkat_core::Session::new();
+    let bindings = machine
+        .prepare_bindings(session.id().clone())
+        .await
+        .expect("the session's runtime registration");
+    let on_registration = |session: meerkat_core::Session| {
+        let bindings = bindings.clone();
+        move |build: &mut meerkat::AgentBuildConfig| {
+            build.resume_session = Some(session);
+            build.runtime_build_mode = meerkat_core::RuntimeBuildMode::SessionOwned(bindings);
+        }
+    };
+    let loaded = || {
+        bindings
+            .tool_visibility_owner()
+            .visibility_state()
+            .expect("the registration's visibility state")
+            .active_requested_deferred_names
+    };
+
+    let mut member = Member::built(
+        &definition_in(&mob, "", "mode = \"deferred\""),
+        None,
+        vec![vec![(
+            "load",
+            "tool_catalog_load",
+            serde_json::json!({ "names": [LOOKUP] }),
+        )]],
+        Some(HostTools::base()),
+        on_registration(session),
+    )
+    .await;
+    member.turn_on_registration().await;
+    let earlier = member.model.requests();
+    assert_eq!(earlier.len(), 2, "the round of the load, then the end");
+    assert_eq!(
+        (
+            sent(&earlier[0], &DEFERRABLE),
+            sent(&earlier[1], &DEFERRABLE)
+        ),
+        (Vec::<String>::new(), names(&[LOOKUP])),
+        "the member is sent the tool from the boundary after its load"
+    );
+    let session = member.agent.session().clone();
+    drop(member);
+    assert!(loaded().contains(LOOKUP), "the registration holds the load");
+
+    let mut rebuilt = Member::built(
+        &definition_in(&mob, "", now),
+        None,
+        Vec::new(),
+        Some(HostTools::base()),
+        on_registration(session),
+    )
+    .await;
+    rebuilt.turn_on_registration().await;
+    let requests = rebuilt.model.requests();
+    assert_eq!(requests.len(), 1, "`{now}`: one request");
+    assert_eq!(
+        sent(&requests[0], &[LOOKUP]),
+        names(&[LOOKUP]),
+        "`{now}`: the tool the member loaded is in the first request of its new build"
+    );
+    assert!(
+        loaded().contains(LOOKUP),
+        "`{now}`: the registration still holds the load"
+    );
+}
+
+/// CONTROL. A member built again on its registration under the profile it
+/// had keeps the tool it loaded.
+#[tokio::test]
+async fn a_member_built_again_on_a_kept_registration_keeps_a_loaded_tool_that_still_waits() {
+    a_member_is_built_again_on_its_registration("mode = \"deferred\"").await;
+}
+
+/// A member built again on its registration under `mode = "inline"` is not
+/// refused for the tool it loaded: no tool of the new build waits, and the
+/// tool is sent with every request.
+#[tokio::test]
+async fn a_member_built_again_on_a_kept_registration_under_mode_inline_keeps_a_loaded_tool() {
+    a_member_is_built_again_on_its_registration("mode = \"inline\"").await;
+}
+
+/// A member built again on its registration under a pin of the tool it loaded
+/// is not refused either: the tool no longer waits, and the rest still does.
+#[tokio::test]
+async fn a_member_built_again_on_a_kept_registration_under_a_pin_keeps_a_loaded_tool() {
+    a_member_is_built_again_on_its_registration(&pin(LOOKUP)).await;
 }

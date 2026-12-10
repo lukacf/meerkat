@@ -205,7 +205,9 @@ struct AccumulatorState {
 /// never stored and never sent, and nothing compares it across processes: a
 /// buffer read back from a store draws a new one, and two buffers that hold
 /// equal rows without being clones answer different stamps.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// Nor is its number printed: see the `Debug` impl below.
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TranscriptRowsStamp(u64);
 
 impl TranscriptRowsStamp {
@@ -213,6 +215,16 @@ impl TranscriptRowsStamp {
     fn next() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+/// A stamp prints no number. Two buffers that hold equal rows without being
+/// clones (two sessions decoded from the same stored bytes, for one) answer
+/// different stamps, and whatever holds a stamp, up to a session, prints the
+/// same text for both.
+impl std::fmt::Debug for TranscriptRowsStamp {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("TranscriptRowsStamp(..)")
     }
 }
 

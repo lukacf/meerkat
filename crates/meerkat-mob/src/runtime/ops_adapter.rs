@@ -59,6 +59,15 @@ impl MemberOpsBinding {
             && self.operation_source == copied.operation_source
             && self.exact_operation_id == copied.exact_operation_id
     }
+
+    /// Whether this is the adapter-generic binding of the session
+    /// `child_session_id`: no placed display name, no pinned exact
+    /// operation, and the session's own child source.
+    fn is_generic_session_child(&self, child_session_id: &SessionId) -> bool {
+        self.display_name.is_none()
+            && self.exact_operation_id.is_none()
+            && self.operation_source == OperationSource::session_child(child_session_id.clone())
+    }
 }
 
 #[cfg(feature = "runtime-adapter")]
@@ -555,6 +564,9 @@ pub(crate) struct ReloadRequiredSessionOpsBindingWitness {
     /// session). Retention must present this same identity or the durable
     /// preservation check refuses the reload.
     operation_source: OperationSource,
+    /// The witnessed binding has the adapter-generic session-child shape (no
+    /// placed display name and no pinned exact operation).
+    generic_session_child: bool,
 }
 
 #[cfg(feature = "runtime-adapter")]
@@ -569,6 +581,32 @@ impl ReloadRequiredSessionOpsBindingWitness {
             OperationKind::MobMemberChild,
             self.operation_source.clone(),
         )
+    }
+
+    /// The session, other than `child_session_id`, in whose registry the
+    /// witnessed operation stands. A session member seated under another
+    /// session's owner context reports to that session: its mob-child
+    /// operation is registered in the owner's registry, which is the
+    /// witnessed one, and never in the member's own runtime registry (see
+    /// [`SessionOpsBindingWitness::is_parent_owned`]). `None` for a member
+    /// bound under its own session, whose witnessed registry is its
+    /// runtime's.
+    fn parent_owner(&self, child_session_id: &SessionId) -> Option<&SessionId> {
+        (self.generic_session_child && &self.owner_bridge_session_id != child_session_id)
+            .then_some(&self.owner_bridge_session_id)
+    }
+
+    /// Whether the witnessed operation stands in another session's registry
+    /// (see [`Self::parent_owner`]).
+    ///
+    /// A reload, a discard or a retirement of the member's own runtime
+    /// registration then has nothing of this binding to preserve in that
+    /// runtime. The operation is not in the registry that is reloaded, so a
+    /// preservation request for it can only be refused by a registry that
+    /// never held it; and the binding has no registry to follow, because the
+    /// owner's registry is not the one that was discarded.
+    pub(crate) fn is_parent_owned(&self, child_session_id: &SessionId) -> bool {
+        self.parent_owner(child_session_id).is_some()
     }
 }
 
@@ -1171,10 +1209,7 @@ impl MobOpsAdapter {
                 binding_id: binding.binding_id,
                 registry: Arc::clone(&binding.registry),
                 owner_bridge_session_id: binding.owner_bridge_session_id.clone(),
-                generic_session_child: binding.display_name.is_none()
-                    && binding.exact_operation_id.is_none()
-                    && binding.operation_source
-                        == OperationSource::session_child(child_session_id.clone()),
+                generic_session_child: binding.is_generic_session_child(child_session_id),
             })
     }
 
@@ -1216,6 +1251,7 @@ impl MobOpsAdapter {
                 )));
             }
         };
+        let generic_session_child = binding.is_generic_session_child(child_session_id);
         Ok(ReloadRequiredSessionBindingCapture::Witnessed(
             ReloadRequiredSessionOpsBindingWitness {
                 binding_id: binding.binding_id,
@@ -1223,6 +1259,7 @@ impl MobOpsAdapter {
                 registry: binding.registry,
                 operation_id,
                 operation_source: binding.operation_source,
+                generic_session_child,
             },
         ))
     }
@@ -5072,6 +5109,94 @@ mod tests {
             Some(vec![child]),
             "the actor's read of the owner's reporters must answer while the capture's read of the registry is in flight"
         );
+    }
+
+    /// The capture taken ahead of a reload or a retirement says where the
+    /// member's operation stands. A member seated under another session's
+    /// owner context has its operation in that session's registry, and its
+    /// witness names that session: a reload of the member's own runtime has
+    /// nothing of it to preserve. A member bound under its own session has
+    /// its operation in its own registry, and its witness names no owner.
+    #[tokio::test]
+    async fn the_reload_capture_tells_an_operation_in_another_sessions_registry_from_the_members_own()
+     {
+        let adapter = MobOpsAdapter::new();
+        let (seated, owner, _owner_registry, seated_operation) =
+            published_owner_context_binding(&adapter).await;
+        let ReloadRequiredSessionBindingCapture::Witnessed(seated_witness) = adapter
+            .capture_reload_required_session_binding_witness(&seated)
+            .expect("the seated member's binding is captured")
+        else {
+            panic!("the seated member's binding holds its operation");
+        };
+        assert_eq!(seated_witness.operation_id(), &seated_operation);
+        assert_eq!(
+            seated_witness.parent_owner(&seated),
+            Some(&owner),
+            "the seated member's operation stands in the registry of the session it is seated under"
+        );
+        assert!(seated_witness.is_parent_owned(&seated));
+
+        let own = SessionId::new();
+        adapter
+            .bind_session_registry(
+                own.clone(),
+                own.clone(),
+                Arc::new(RuntimeOpsLifecycleRegistry::new()) as Arc<dyn OpsLifecycleRegistry>,
+            )
+            .expect("bind the member under its own session");
+        let own_operation = adapter
+            .mark_member_provisioned(&own, "mob/member/own")
+            .await
+            .expect("publish the member's own operation");
+        let ReloadRequiredSessionBindingCapture::Witnessed(own_witness) = adapter
+            .capture_reload_required_session_binding_witness(&own)
+            .expect("the member's own binding is captured")
+        else {
+            panic!("the member's own binding holds its operation");
+        };
+        assert_eq!(own_witness.operation_id(), &own_operation);
+        assert_eq!(
+            own_witness.parent_owner(&own),
+            None,
+            "a member bound under its own session has its operation in its own registry"
+        );
+        assert!(!own_witness.is_parent_owned(&own));
+
+        // A session binding with a placed display name is not the
+        // adapter-generic shape. Under another owner too, its witness names
+        // no owner: only a generic session binding is read as one installed
+        // from a spawn-time owner context.
+        let named = SessionId::new();
+        let named_ref = MemberRef::Session {
+            session_id: named.clone(),
+        };
+        adapter
+            .bind_member_registry(
+                &named_ref,
+                SessionId::new(),
+                Arc::new(RuntimeOpsLifecycleRegistry::new()) as Arc<dyn OpsLifecycleRegistry>,
+                "mob/member/named",
+                OperationSource::session_child(named.clone()),
+            )
+            .expect("bind a session with a display name under another owner");
+        let named_operation = adapter
+            .mark_member_provisioned_for_member(&named_ref, "mob/member/named")
+            .await
+            .expect("publish the named binding's operation");
+        let ReloadRequiredSessionBindingCapture::Witnessed(named_witness) = adapter
+            .capture_reload_required_session_binding_witness(&named)
+            .expect("the named binding is captured")
+        else {
+            panic!("the named binding holds its operation");
+        };
+        assert_eq!(named_witness.operation_id(), &named_operation);
+        assert_eq!(
+            named_witness.parent_owner(&named),
+            None,
+            "a binding that is not the generic session-child shape names no owner"
+        );
+        assert!(!named_witness.is_parent_owned(&named));
     }
 
     #[tokio::test]

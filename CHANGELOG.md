@@ -85,6 +85,18 @@ them.
   reason for a name the session already holds a load of from another source
   (see Fixed). The enum is in no wire schema and in no SDK type.
 
+- **Rust hosts that write `CompactionRuntimeConfig` in full, or match it
+  field by field:** `meerkat_core::config::CompactionRuntimeConfig` gains
+  the public field `near_notice`, an `Option<bool>`: the `near_notice` key
+  of the `[compaction]` section (see Added). A struct literal that names
+  every field no longer compiles until it names the new one
+  (`near_notice: None` states nothing) or ends in `..Default::default()`,
+  and a pattern that names every field needs the new one or `..`. The field
+  is left out of a serialized configuration that states nothing, so a
+  stored document and a `config get` answer keep their bytes until the key
+  is written. `CompactionConfig`, the compactor's own configuration, and the
+  `Compactor` trait are unchanged.
+
 - Behaviour-only (not measured by the gate), Rust API of `meerkat-runtime`:
   `EphemeralRuntimeDriver::drain_events` and
   `PersistentRuntimeDriver::drain_events` keep their signatures and return
@@ -150,6 +162,48 @@ them.
   `GeminiResolvedThinkingLevel`, `GeminiThinkingLevel::from_effort_level`
   and `GoogleBackendKind::documents_extended_thinking_levels` are new in
   `meerkat-core` (see Breaking for the tag's new field).
+
+- **A host can switch the near-compaction notice off and keep the handover
+  tool.** A session whose context nears a compaction is told once, by a
+  system notice that names `memory_handover`. A host that asks its agents
+  for the handover itself, for example with a prepare step of its own
+  before a compaction it requests, had two choices: the tool with the
+  notice, or neither. The `[compaction]` section of the realm configuration
+  now takes `near_notice`, a boolean. With `near_notice = false` no notice
+  is given, and nothing else changes: the session is offered
+  `memory_handover` as before, a call records the handover, every
+  compaction carries it, and compaction triggers as before. A configuration
+  that does not state the key behaves as before.
+  - Every surface that writes configuration takes the key and hands it
+    back: `rkat config set`, `patch` and `get`; `config/set`, `config/patch`
+    and `config/get` over JSON-RPC; `PUT /config`, `PATCH /config` and
+    `GET /config` over REST; the MCP server's `meerkat_config` tool; and the
+    configuration methods of the Python and TypeScript SDKs (`patch_config`,
+    `set_config` and `get_config`; `patchConfig`, `setConfig` and
+    `getConfig`), which carry the mapping as given. A whole-document write
+    (a `set`, `PUT /config`) replaces the document, as for every key: one
+    that leaves `near_notice` out holds no switch afterwards.
+  - Rust: a host states the key on the `Config` its factory is built with
+    (`CompactionRuntimeConfig::near_notice`, `Some(false)` for off). New
+    beside the field: `CompactionRuntimeConfig::tells_near_compaction()`,
+    `CompactionRuntimeConfig::near_notice_over()`, and
+    `AgentBuilder::compaction_near_notice(bool)`, by which the factory hands
+    the choice to the agent it builds.
+  - This key is inherited by itself down a realm chain; the section's other
+    keys are replaced together, as before. A child realm that states
+    `near_notice` wins. A child that does not state it keeps its parent's
+    choice, also when it states other keys of `[compaction]`. A child that
+    states only `near_notice` keeps its parent's other compaction keys.
+    `near_notice = true` states the default, for a child under a parent
+    that switched the notice off.
+  - It takes effect when a session's agent is built. A session whose agent
+    is already built when the key is written keeps its choice until its
+    agent is built again.
+  - It is the host's choice. An agent cannot set it, a mob profile has no
+    such key, and a mobpack's deployment policy does not carry it.
+
+  See "Compaction settings" in `docs/concepts/configuration.mdx` and "The
+  notice that a compaction is near" in `docs/guides/memory.mdx`. (#3507)
 
 - Recovery controls cover terminal supervisor rotations alongside
   distinct-ID terminal history and verify rejection of malformed stored
@@ -222,11 +276,100 @@ them.
   and `job_id` fields used by recovery helpers, preserving existing sample
   order and counts.
 
+- **Python and TypeScript SDKs: the `rkat-rpc` download is read in pieces,
+  from one archive shape, on a host that can run it.** When no `rkat-rpc` is
+  on `PATH`, an SDK downloads the release archive of its own version. Three
+  things change in that install; the pinned digests, the 256 MiB download cap
+  and the cache location do not.
+  - The download is written to a staging file beside the cache entry as it
+    arrives, with its sha256 taken on the way, and is never held whole in
+    memory. Before, Python held the whole archive (110 to 140 MB) and
+    TypeScript twice that at its peak. The archive is opened only after its
+    pinned digest matches, and the staging directory is removed whether the
+    install succeeds or not. A staging directory that cannot be removed
+    fails nothing: the SDK warns with its path, a verified binary stays
+    installed and a refusal stays the refusal it was.
+  - The archive must hold the one `rkat-rpc` binary at its root and nothing
+    else: one gzip member with one plain tar header, or a zip with one entry.
+    A second or nested member, a link, a pax or GNU long-name header, a
+    binary over 1 GiB, a byte the archive does not account for or a damaged
+    stream is refused, and nothing is installed (`BINARY_DOWNLOAD_FAILED` in
+    Python, `BINARY_DOWNLOAD_EXTRACT_FAILED` in TypeScript). Before, Python
+    took a binary it found in a directory of the archive and ignored other
+    members, and TypeScript unpacked every member with the host's `tar` (or
+    PowerShell on Windows). The TypeScript SDK now reads the archive itself,
+    so it installs on a host that has neither program. Every `rkat-rpc`
+    archive of 0.9.22 has the accepted shape: both readers were run over the
+    five. A download or a binary that cannot be written to its file (a full
+    disk) is reported as that, with the file
+    and the cause, and is not blamed on the archive or the connection
+    (`BINARY_DOWNLOAD_FAILED`; in TypeScript `BINARY_DOWNLOAD_EXTRACT_FAILED`
+    for the binary).
+  - On Linux the release binary needs glibc 2.31 or newer. On a musl host
+    such as Alpine, or with an older glibc, an SDK no longer downloads it:
+    it raises `UNSUPPORTED_PLATFORM` before any request and says what to do
+    (build `rkat-rpc` of the SDK's own version on that host with
+    `cargo install meerkat-rpc --version <version>`, or use an image with
+    glibc 2.31 or newer, then put the binary on `PATH` or name it in
+    `MEERKAT_BIN_PATH`). Before, the download succeeded and the binary
+    failed to start. A host whose C library cannot be told is not refused,
+    and an `rkat` on `PATH` is still used through its `rpc` subcommand. The
+    floor is the one the release holds its Linux binaries to
+    (`scripts/check-linux-release-binary-portability.sh`); a test fails when
+    the two differ.
+
+  A release now keeps an archive the SDKs refuse from being published. A
+  published archive is never replaced and an SDK package pins its digest, so
+  such an archive could never be installed by an SDK of its version. Each
+  release build job reads every archive it packs with the SDKs' own reader,
+  in the step that packs it and before the archive is attested or uploaded
+  (`scripts/check-release-archive-shape`), and fails on an extra member or an
+  extension header. Each publisher reads every archive again in the step
+  right before it uploads it, so an archive of another run (a prebuild's, or
+  an earlier run's in an asset recovery) is read by the run that publishes
+  it. The release's contract check holds that each of these reads can fail
+  its job: the read alone on its line, in a step that starts with
+  `set -euo pipefail`, with no `continue-on-error` on the step or the job.
+  A tag without a prebuild builds its binaries while its crates publish:
+  if a build job refuses an archive there, the crates of that version can
+  already be public, and the release guide says what an operator then has
+  and does. The jobs that can pack on a macOS runner pack through
+  `scripts/release-pack-archive`: plain ustar, and no AppleDouble member,
+  which the macOS tar writes beside a file that carries an extended
+  attribute. The digest stamp reads each `rkat-rpc` archive through the same
+  check, so a release cannot pin an archive an SDK would refuse. The two SDK
+  suites and the stamp's test reach one verdict on each archive of
+  `sdks/test-fixtures/release-archives` (three of them hold a binary longer
+  than the 64 KiB the readers take at a time), and the twenty archives 0.9.22
+  published pass the check. The SDK suites run on Linux in CI; the
+  workflow `sdk-installer-rows.yml` runs the installer rows on Windows and
+  macOS, and on macOS the release's packing over a file that carries an
+  extended attribute, on every pull request that touches the installers. The
+  deploying guide's container example and the quickstart's manual download
+  now check the archive before unpacking it and take only its one binary.
+
 - Canonical TLC exclusivity checks evaluate proved guard prefixes before
   unrelated bindings and order independent inputs by first guard use. The
   compiler stays private to `xtask`; digest manifests and drift checks guard
   the rescheduled companion, and failed checks retain exact inputs for
   reproduction.
+
+- A model call does less work over the whole transcript, so the fixed cost
+  of a turn grows more slowly with a session's history. Before each model
+  call the agent made the model's view of the transcript twice, once for
+  the request and once for the compaction check, which only measured it;
+  each view copied every row twice; and every publication of the tool
+  application observations (`ToolApplicationObservationReader`) walked
+  every row twice. Now the compaction check reads the measures taken where
+  the request is composed, from the same view, and makes a view of its own
+  only when the session changed in between or when it compacts; a view
+  copies each row once; and the observations are walked once per transcript
+  they are published from, and not again while the transcript is unchanged.
+  For one model call with a compaction check that is one copy of every row
+  where there were four, and one walk of the observations where there were
+  four. The request sent to the model, the measures a
+  `Compactor` is given and the observations a host reads are the same byte
+  for byte, and no public type or signature changes.
 
 - `meerkat-runtime`: mark the recovery fault-injection types
   `RecoveryCandidateObservation` and `RecoveryCandidateHook` with `#[doc(hidden)]`.
@@ -275,6 +418,25 @@ them.
   receipts. Distinct variant markers prevent TLC comparison errors without
   dropping samples; Rust kernels and stored formats are unchanged.
 
+- A member seated under another member's session is reloaded and retired
+  when its own registration needs a durability reload. Such a member (one
+  spawned from another member's session, as that member's spawn tools do)
+  reports to the session it is seated under: its member operation stands in
+  that session's registry, not in its own. Once a commit of its own session
+  had failed, `MobHandle::reload_member_registration` answered an internal
+  error (`durability-reload disposal failed for <session>: ...
+  ReloadRequired preservation request did not match exact durable operation
+  <id>`), a retirement answered `MemberRetirementStuck` at
+  `retire-runtime-quiesce` with the same cause, and the member could be
+  neither served nor removed until the process was restarted, on any store:
+  the reload and the retirement asked the member's own registration to keep
+  an operation that only the other session's registry holds. They now send
+  no preservation request for such a member and leave its binding with the
+  session it reports to, where the operation stands untouched. The reload
+  builds the member again on the same session, and its work reports to that
+  session as before. A member bound under its own session is reloaded and
+  retired as before. 0.9.22 has this defect.
+
 - A run no longer fails when the model asks `tool_catalog_load` for a tool
   that its source brought while the model was writing that answer. The load
   reads the tool sources as they stand at the call, and a session backs the
@@ -298,6 +460,12 @@ them.
   (`meerkat-core`); an owner that keeps no such catalog answers `None`, and
   the load judges as before. The stock MCP adapter changes its tool list only
   at a boundary, so MCP tools did not meet this.
+
+- The public `meerkat-machine-kernels` `test-oracle` feature now evaluates
+  `MobMachine::RevokeHost` instead of reporting an unknown helper, as it did
+  in 0.9.22. The oracle follows the existing production guard: pending or
+  resolved kickoff custody for the host blocks revocation, regardless of
+  binding generation.
 
 - WorkGraph waits: at a wait's deadline, a holder that its claim names by
   the session owner key of a mob member's session is woken as that member,
@@ -483,6 +651,52 @@ them.
   lookup of the mob by id re-attempts its restore, as for any store that
   could not serve. No error code, wire shape or public type changes.
 
+- A WorkGraph wait opened through `workgraph_wait` no longer misses its
+  deadline wake. 0.9.20, 0.9.21 and 0.9.22 have this defect, in two ways,
+  and their notes name neither. `workgraph_wait` arms the wait's timer, a
+  one-off schedule of the host, and then stores the wait, and a timer has
+  one run. First, a timer that became due before its wait was stored (a
+  `deadline_at` only milliseconds ahead, or a stall of the process between
+  the two steps) ran, found no such wait and completed. Second, with the
+  wait stored and no stall, a `deadline_at` with a part below the
+  millisecond: the timer was due at the deadline rounded down to the
+  millisecond and the wait counts as due at the deadline rounded up, so a
+  timer run that read its clock inside the deadline's own millisecond found
+  no wait due. On one host that left 2 of 300 such waits waiting on a
+  release build with in-memory stores, and none of 300 over SQLite stores.
+  In both cases the call returned a valid receipt and the wait stayed
+  `waiting` with no wake owed until its condition was met, a host started
+  or another wait schedule of the store ran. Three things change. The
+  timer is armed for the instant the wait counts as due, the deadline
+  rounded up to the millisecond. Once the wait is stored, the call reads
+  the store's clock again and observes a wait that counts as due by then
+  at once, in the store's own commit: the receipt holds the wait as that
+  observation left it (`timed_out`, unless its condition was met
+  meanwhile), and the host delivers its wakes as it delivers any owed
+  wake. And the run of a timer observes the timer's own wait as of the
+  instant that wait counts as due, so a timer that 0.9.20 to 0.9.22 armed
+  and stored, due at the deadline rounded down, times its wait out when it
+  fires after an upgrade: a run inside the deadline's own millisecond
+  observes the wait less than a millisecond ahead of the clock, and a run
+  before that millisecond leaves the wait as it is. The same count after
+  the repair, on the same host and build with in-memory stores: none of
+  1,500 such waits was left waiting with the timer the host arms, and none
+  of 1,500 with timers armed as those releases armed them, 54 of which ran
+  inside their deadline's own millisecond. A wait that one of those
+  releases left `waiting` past its deadline is timed out when the upgraded
+  host starts, as a start has always observed the due waits. Two limits
+  stay, both in the WorkGraph reference. A host deletes a timer that has
+  run while the store holds no wait under its name, so a wait stored after
+  its timer ran has no timer: its own call times it out all the same, and
+  a host that binds an agent, which judges a wake by its wait's timer
+  schedule, refuses its wakes, which stay owed (the limit "A timer that is
+  gone, on a host that binds an agent"; no stock host binds an agent). And
+  a caller that is dropped while its wait is being stored (a tool call
+  that reaches its time limit, for one) gets no receipt and can leave a
+  stored wait that its call never judged: where the timer had already run,
+  that wait is timed out when a host starts or another wait schedule of
+  the store runs (the entry under Known issues).
+
 - A session that had loaded a tool from the catalog (`tool_catalog_load`) is
   built again on a runtime registration that outlived its session's task.
   Up to 0.9.22 that build was refused (`failed to install tool visibility
@@ -549,6 +763,17 @@ them.
 
 ### Upgrade notes
 
+- Hosts that state `[compaction] near_notice` and later go back to 0.9.22.
+  A 0.9.22 process ignores the key: its sessions are told again when a
+  compaction is near. A configuration patch it makes (`rkat config patch`,
+  `config/patch`, `PATCH /config`, the MCP tool's patch) keeps the key in
+  the document, because a patch edits the document as stored. A
+  whole-document write it makes (`rkat config set`, `config/set`,
+  `PUT /config`) writes the document back without the key. After returning
+  to this release, read the realm's configuration and state the key again
+  if it is gone. Nothing a session stores depends on the key, so sessions
+  resume either way.
+
 - Rolling back with `xhigh` on Gemini 4 Hydrogen. A session, a mob profile
   or a member spec that holds `gemini-4-hydrogen` with `reasoning_effort`
   `xhigh` is a form the releases before this one read and refuse: on
@@ -560,45 +785,25 @@ them.
 
 ### Known issues
 
-- Since 0.9.20, a WorkGraph wait with a near-zero timeout or a process stall
-  between timer arming and wait insertion can return successfully yet miss
-  its deadline wake. `workgraph_wait` arms the wait's timer, a one-off
-  schedule of the host due at `deadline_at`, and then stores the wait. A
-  timer that becomes due before the wait is stored can run first: its run
-  reads the due waits of the store, finds no such wait and completes, and a
-  timer has one run. The call still returns a valid receipt, and the wait
-  stays `waiting` with no wake owed. A `deadline_at` only milliseconds
-  ahead is enough for this, and so is a stall of the process between the
-  two steps that lasts past the deadline. A second cause has the same
-  result with the wait stored and no stall: a `deadline_at` with a part
-  below the millisecond. The timer is due at the deadline rounded down to
-  the millisecond, and the wait counts as due at the deadline rounded up.
-  A timer run that reads the clock inside the deadline's own millisecond
-  finds no wait due and completes, and the wait stays `waiting` with no
-  wake owed. A `deadline_at` given to the second or to the millisecond has
-  no such part and is not affected; a caller that sends the present time
-  plus a timeout at a finer precision usually sends one. Measured on one
-  host, with 300 such waits a second ahead in each run: on a release build
-  with in-memory stores 2 of 300 waits were left waiting, about 1 in 150;
-  on the same build over SQLite stores none of 300, the run reading its
-  clock about ten milliseconds after the due time there. No other host was
-  measured. In both cases the wait is not lost for good. A write of its
-  item that meets its condition ends it as before. A host also observes
-  every due wait of the store when it starts and at every run of any wait
-  schedule (another wait's timer, or a carrier), so the wait is timed out
-  then, later than its deadline, and owes its wakes from then on. A host
-  that binds an agent judges a wake by its wait's timer schedule, and a
-  host deletes a timer that has run while the store holds no wait under its
-  name: where the timer was deleted before the wait was stored, such a host
-  refuses the wait's wakes and they stay owed (the limit "A timer that is
-  gone, on a host that binds an agent" of the WorkGraph reference). No
-  stock host binds an agent. Until this is repaired, do not open a wait
-  whose `deadline_at` is only milliseconds ahead, send `deadline_at` at
-  whole-millisecond precision, and treat a wait that still reads `waiting`
-  after its `deadline_at` (`workgraph_wait_status`, `workgraph/waits`,
-  `rkat workgraph waits`) as one whose deadline wake may have been missed:
-  read the item itself. The 0.9.22 notes name neither cause, although both
-  apply to 0.9.20, 0.9.21 and 0.9.22. The repair is planned.
+- A WorkGraph wait whose caller goes away while the wait is being stored
+  can miss its deadline wake. `workgraph_wait` arms the wait's timer,
+  stores the wait and then judges the deadline once more (the entry under
+  Fixed). A caller that is dropped while its wait is being stored (a tool
+  call that reaches its time limit, for one) gets no receipt, and the
+  SQLite store completes a write whose caller is gone: the wait is then
+  stored without that last step. Where its timer had already run by then
+  (a `deadline_at` only milliseconds ahead, or a stall that lasts past the
+  deadline), the wait stays `waiting` with no wake owed. A wait stored by
+  a write whose caller was gone is judged at the next host start or the
+  next run of a wait schedule of the store: it is timed out then, later
+  than its deadline, and owes its wakes from then on. A write of its item
+  that meets its condition ends it as before. In 0.9.20, 0.9.21 and 0.9.22
+  such a wait was left whether or not its caller went away. Treat a wait
+  that still reads `waiting` after its `deadline_at`
+  (`workgraph_wait_status`, `workgraph/waits`, `rkat workgraph waits`) and
+  whose call returned no receipt as one whose deadline wake may have been
+  missed: read the item itself. The WorkGraph reference lists this as the
+  limit "A caller that goes away while its wait is being stored".
 
 ## [0.9.22] - 2026-12-10
 

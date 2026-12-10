@@ -17,8 +17,10 @@ built from the bump commit.
                    repository's release workflow run from main or the tag on a
                    GitHub-hosted runner whose subject names the exact asset
                    with the archive's sha256 (`gh attestation verify`, up to
-                   three attempts) and holds exactly one rkat-rpc binary at its
-                   root, and both
+                   three attempts) and is an archive the SDKs install from:
+                   exactly one rkat-rpc binary at its root and nothing else, as
+                   the SDKs' own reader reads it, within the SDKs' 1 GiB binary
+                   cap, and both
                    SDK packages carry the tag's version. Then rewrite both
                    pinned-digest modules (archive digest from the manifest,
                    binary digest from the binary inside the verified archive)
@@ -42,7 +44,6 @@ built from the bump commit.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import importlib.util
 import json
 import os
@@ -50,11 +51,9 @@ import re
 import shutil
 import subprocess
 import sys
-import tarfile
 import time
 import tomllib
-import zipfile
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 
 sys.dont_write_bytecode = True
 
@@ -76,6 +75,16 @@ UNSTAMPED = {"version": "", "archives": {}}
 # the Python client, RELEASE_ARCHIVE_MAX_BYTES in the TypeScript client), so a
 # release must never pin one.
 ARCHIVE_MAX_BYTES = 256 * 1024 * 1024
+# The SDKs refuse a larger binary inside it (_RKAT_RPC_BINARY_MAX_BYTES in the
+# Python client, RELEASE_BINARY_MAX_BYTES in the TypeScript client).
+BINARY_MAX_BYTES = 1024 * 1024 * 1024
+# The Python SDK's own reader of a release archive. The stamp asks it, so a
+# release never pins an archive the SDKs would refuse to install from: the
+# TypeScript reader takes the same archives, and the three are run over the
+# same files (sdks/test-fixtures/release-archives). It is loaded by path from
+# this tree: it imports nothing but the standard library, and the SDK package
+# itself is not installed where the stamp runs.
+SDK_ARCHIVE_READER = Path("sdks/python/meerkat/_release_archive.py")
 RELEASE_WORKFLOW = ".github/workflows/release.yml"
 # `gh attestation verify` runs up to this many times per archive, waiting
 # RELEASE_ATTESTATION_RETRY_SECONDS (default 5) and then twice that between
@@ -185,46 +194,40 @@ def read_complete_manifest(release_dir: Path, tag: str, version: str) -> dict[st
     return checksums
 
 
-def _sha256_stream(source) -> str:
-    digest = hashlib.sha256()
-    for chunk in iter(lambda: source.read(1 << 20), b""):
-        digest.update(chunk)
-    return digest.hexdigest()
+def sdk_archive_reader():
+    """The SDK's release-archive reader module, loaded from this tree."""
+    path = SCRIPTS.parent / SDK_ARCHIVE_READER
+    spec = importlib.util.spec_from_file_location("sdk_release_archive", path)
+    if spec is None or spec.loader is None or not path.is_file():
+        raise StampError(f"cannot load the SDKs' archive reader {SDK_ARCHIVE_READER}")
+    module = importlib.util.module_from_spec(spec)
+    try:
+        spec.loader.exec_module(module)
+    except Exception as error:  # noqa: BLE001 - whatever stops the reader stops the stamp
+        raise StampError(f"cannot load the SDKs' archive reader {SDK_ARCHIVE_READER}: {error}") from error
+    return module
 
 
 def archived_binary_sha256(archive_path: Path, target: str) -> str:
-    """The sha256 of the one rkat-rpc binary at the root of a verified archive."""
+    """The sha256 of the one rkat-rpc binary in an archive the SDKs install from.
+
+    The SDKs' own reader reads the archive, with the SDKs' binary cap, so the
+    stamp refuses exactly what an SDK would refuse after downloading it: a
+    second member, a nested or extension-headed one, a binary over the cap, a
+    damaged stream. The binary is hashed on its way to the null device.
+    """
     name = binary_name(target)
-    refusal = StampError(
-        f"{archive_path.name} must hold exactly one regular file {name!r} at its root"
-    )
+    reader = sdk_archive_reader()
+    kind = "zip" if archive_path.name.endswith(".zip") else "tar.gz"
     try:
-        if archive_path.name.endswith(".tar.gz"):
-            with tarfile.open(archive_path, "r:gz") as archive:
-                members = [
-                    member
-                    for member in archive.getmembers()
-                    if PurePosixPath(member.name).name == name
-                ]
-                if len(members) != 1 or members[0].name != name or not members[0].isfile():
-                    raise refusal
-                source = archive.extractfile(members[0])
-                if source is None:
-                    raise refusal
-                with source:
-                    return _sha256_stream(source)
-        with zipfile.ZipFile(archive_path) as archive:
-            entries = [
-                entry
-                for entry in archive.infolist()
-                if PurePosixPath(entry.filename).name == name
-            ]
-            if len(entries) != 1 or entries[0].filename != name or entries[0].is_dir():
-                raise refusal
-            with archive.open(entries[0]) as source:
-                return _sha256_stream(source)
-    except (OSError, tarfile.TarError, zipfile.BadZipFile) as error:
-        raise StampError(f"cannot read {archive_path.name}: {error}") from error
+        return reader.extract_release_binary(
+            archive_path, kind, name, Path(os.devnull), BINARY_MAX_BYTES
+        )
+    except reader.ReleaseArchiveError as error:
+        raise StampError(
+            f"{archive_path.name} must hold exactly one regular file {name!r} at its root "
+            f"and nothing else, as the SDKs read it: {error}"
+        ) from error
 
 
 def release_signer_identity(repo: str, tag: str) -> str:

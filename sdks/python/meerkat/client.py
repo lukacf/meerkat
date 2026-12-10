@@ -22,19 +22,16 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import http.client
-import io
 import json
 import logging
 import os
 import platform
 import shutil
 import sys
-import tarfile
 import tempfile
 import urllib.parse
 import urllib.request
 import warnings
-import zipfile
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, fields, is_dataclass
@@ -48,7 +45,7 @@ if sys.version_info >= (3, 11):
 else:
     from typing_extensions import NotRequired, TypedDict
 
-from . import _rkat_rpc_digests
+from . import _release_archive, _rkat_rpc_digests
 from .errors import BinaryIntegrityError, CapabilityUnavailableError, MeerkatError
 from .event_envelope import parse_agent_event_envelope
 from .events import RealtimeMessageOrigin, Usage, _parse_usage
@@ -494,6 +491,13 @@ _MEERKAT_BINARY_CACHE_ROOT = (
 _RELEASE_DOWNLOAD_MAX_REDIRECTS = 5
 # The rkat-rpc release archives are about 100 MB; a far larger body is not one.
 _RKAT_RPC_ARCHIVE_MAX_BYTES = 256 * 1024 * 1024
+# The binary inside is about 400 MB; the reader stops at this size.
+_RKAT_RPC_BINARY_MAX_BYTES = 1024 * 1024 * 1024
+# The download goes to disk in pieces of this size; it is never held whole.
+_RKAT_RPC_DOWNLOAD_PIECE_BYTES = 64 * 1024
+# The Linux release binaries are built against this glibc (see the deploying
+# guide, "Linux glibc floor"); no musl target is published.
+_RKAT_RPC_GLIBC_FLOOR = (2, 31)
 
 
 class _HttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -602,43 +606,6 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _copy_with_sha256(source: IO[bytes], destination: Path) -> str:
-    digest = hashlib.sha256()
-    with destination.open("wb") as out:
-        for chunk in iter(lambda: source.read(1 << 20), b""):
-            digest.update(chunk)
-            out.write(chunk)
-    return digest.hexdigest()
-
-
-def _extract_release_binary(
-    payload: bytes, release: _RkatRpcRelease, destination: Path
-) -> str:
-    """Copy the archive's one ``rkat-rpc`` file to ``destination``; its sha256."""
-    if release.archive_ext == "tar.gz":
-        with tarfile.open(fileobj=io.BytesIO(payload), mode="r:gz") as archive:
-            members = [
-                member
-                for member in archive.getmembers()
-                if member.isfile() and Path(member.name).name == release.binary_name
-            ]
-            source = archive.extractfile(members[0]) if len(members) == 1 else None
-            if source is None:
-                raise _archive_lacks_binary(release)
-            with source:
-                return _copy_with_sha256(source, destination)
-    with zipfile.ZipFile(io.BytesIO(payload)) as archive:
-        entries = [
-            entry
-            for entry in archive.infolist()
-            if not entry.is_dir() and Path(entry.filename).name == release.binary_name
-        ]
-        if len(entries) != 1:
-            raise _archive_lacks_binary(release)
-        with archive.open(entries[0]) as source:
-            return _copy_with_sha256(source, destination)
-
-
 def _archive_too_large(url: str) -> MeerkatError:
     return MeerkatError(
         "BINARY_DOWNLOAD_TOO_LARGE",
@@ -648,10 +615,26 @@ def _archive_too_large(url: str) -> MeerkatError:
     )
 
 
-def _archive_lacks_binary(release: _RkatRpcRelease) -> MeerkatError:
+def _archive_refused(
+    release: _RkatRpcRelease, error: _release_archive.ReleaseArchiveError
+) -> MeerkatError:
     return MeerkatError(
         "BINARY_DOWNLOAD_FAILED",
-        f"{release.artifact} does not contain exactly one '{release.binary_name}' file.",
+        f"{release.artifact} is not an archive this SDK installs "
+        f"'{release.binary_name}' from: {error}. Nothing was installed.",
+    )
+
+
+def _libc_unsupported(found: str) -> MeerkatError:
+    floor = ".".join(str(part) for part in _RKAT_RPC_GLIBC_FLOOR)
+    return MeerkatError(
+        "UNSUPPORTED_PLATFORM",
+        f"The {_MEERKAT_BINARY} release binary for Linux needs glibc {floor} or "
+        f"newer, and this host has {found}, so it was not downloaded. Build "
+        f"{_MEERKAT_BINARY} on this host (cargo install meerkat-rpc) or use an "
+        f"image with glibc {floor} or newer (for example debian:bookworm-slim), "
+        f"then put {_MEERKAT_BINARY} on PATH or set MEERKAT_BIN_PATH or rkat_path "
+        "to it.",
     )
 
 
@@ -7195,13 +7178,49 @@ class MeerkatClient:
         return entry["archive_sha256"], entry["binary_sha256"]
 
     @staticmethod
-    def _fetch_rkat_rpc_archive(url: str) -> bytes:
-        """Download one release archive over HTTPS only, redirects included.
+    def _host_libc() -> tuple[str | None, tuple[int, int] | None]:
+        """The C library of this Linux host: ``("glibc", (major, minor))``,
+        ``("musl", None)``, or ``(None, None)`` when it cannot be told."""
+        try:
+            described = os.confstr("CS_GNU_LIBC_VERSION")
+        except (AttributeError, ValueError, OSError):
+            described = None
+        if described and described.startswith("glibc "):
+            parts = described.split()[1].split(".")
+            try:
+                return "glibc", (int(parts[0]), int(parts[1]))
+            except (ValueError, IndexError):
+                return "glibc", None
+        try:
+            if any(Path("/lib").glob("ld-musl-*")):
+                return "musl", None
+        except OSError:
+            pass
+        return None, None
 
-        A transport fault the SDK can detect, a cut-off body included, is a
-        download failure and never reaches the digest check as tamper; a body
-        over the size cap is refused, by its declared length before anything
-        is read. Every read is bounded at one byte past the cap.
+    @staticmethod
+    def _require_supported_libc(target: str) -> None:
+        """Refuse a Linux host the release binary cannot run on, before any
+        download: musl, or a glibc older than the release is built against.
+        A host whose C library cannot be told is not refused."""
+        if not target.endswith("-unknown-linux-gnu"):
+            return
+        family, version = MeerkatClient._host_libc()
+        if family == "musl":
+            raise _libc_unsupported("musl, not glibc")
+        if family == "glibc" and version is not None and version < _RKAT_RPC_GLIBC_FLOOR:
+            raise _libc_unsupported(f"glibc {version[0]}.{version[1]}")
+
+    @staticmethod
+    def _fetch_rkat_rpc_archive(url: str, destination: Path) -> str:
+        """Download one release archive to ``destination``; return its sha256.
+
+        HTTPS only, redirects included. The body goes to disk in pieces while
+        its sha256 is taken, so it is never held whole in memory. A transport
+        fault the SDK can detect, a cut-off body included, is a download
+        failure and never reaches the digest check as tamper; a body over the
+        size cap is refused, by its declared length before anything is read.
+        Every read is bounded at one byte past what the cap still allows.
         """
         if urllib.parse.urlsplit(url).scheme != "https":
             raise MeerkatError(
@@ -7210,6 +7229,8 @@ class MeerkatClient:
             )
         limit = _RKAT_RPC_ARCHIVE_MAX_BYTES
         opener = urllib.request.build_opener(_HttpsOnlyRedirectHandler)
+        digest = hashlib.sha256()
+        received = 0
         try:
             with opener.open(url, timeout=30) as response:
                 declared = response.headers.get("Content-Length", "")
@@ -7218,38 +7239,51 @@ class MeerkatClient:
                 # read: str.isdigit() also admits digits int() reads
                 # differently or not at all, and int() refuses more than 4300.
                 if not (declared.isascii() and declared.isdigit() and len(declared) <= 20):
-                    payload = response.read(limit + 1)
+                    expected = None
                 elif int(declared) > limit:
                     raise _archive_too_large(url)
                 else:
-                    # A bounded read can return a cut-off body without an
-                    # error, so the length check below is what catches it.
-                    payload = response.read(limit + 1)
-                    if len(payload) != int(declared):
-                        raise MeerkatError(
-                            "BINARY_DOWNLOAD_FAILED",
-                            f"Failed to download {_MEERKAT_BINARY} from {url}: the "
-                            f"connection closed after {len(payload)} of {declared} bytes",
+                    expected = int(declared)
+                with destination.open("wb") as out:
+                    while received <= limit:
+                        piece = response.read(
+                            min(_RKAT_RPC_DOWNLOAD_PIECE_BYTES, limit + 1 - received)
                         )
+                        if not piece:
+                            break
+                        received += len(piece)
+                        digest.update(piece)
+                        out.write(piece)
+                # A bounded read can return a cut-off body without an error,
+                # so the length check is what catches it.
+                if expected is not None and received != expected:
+                    raise MeerkatError(
+                        "BINARY_DOWNLOAD_FAILED",
+                        f"Failed to download {_MEERKAT_BINARY} from {url}: the "
+                        f"connection closed after {received} of {declared} bytes",
+                    )
         except (URLError, OSError, http.client.HTTPException) as exc:
             raise MeerkatError(
                 "BINARY_DOWNLOAD_FAILED",
                 f"Failed to download {_MEERKAT_BINARY} from {url}: {exc}",
             ) from exc
-        if len(payload) > limit:
+        if received > limit:
             raise _archive_too_large(url)
-        return payload
+        return digest.hexdigest()
 
     @staticmethod
     async def _download_rkat_rpc_binary() -> str:
         """This SDK version's release ``rkat-rpc``, verified before it can run.
 
-        The downloaded archive must match its pinned sha256 before anything
-        is written or extracted, and the binary inside it must match its own
-        pin before it is installed. A cached binary is re-verified on every
-        reuse; one that no longer matches is deleted and refused.
+        The download is staged beside the cache entry and must match its
+        pinned sha256 before it is opened. It is then read once, for the one
+        binary it may hold (see ``meerkat._release_archive``), and that binary
+        must match its own pin before it is installed. A cached binary is
+        re-verified on every reuse; one that no longer matches is deleted and
+        refused.
         """
         target, archive_ext, binary_name = MeerkatClient._platform_target()
+        MeerkatClient._require_supported_libc(target)
         version = CONTRACT_VERSION
         artifact, url = MeerkatClient._rkat_rpc_release_asset(
             version, target, archive_ext
@@ -7298,23 +7332,34 @@ class MeerkatClient:
 
     @staticmethod
     def _install_rkat_rpc(release: _RkatRpcRelease, cached: Path) -> str:
-        payload = MeerkatClient._fetch_rkat_rpc_archive(release.url)
-        actual = hashlib.sha256(payload).hexdigest()
-        if actual != release.archive_sha256:
-            raise BinaryIntegrityError(
-                f"The downloaded {release.artifact} does not match the sha256 this "
-                "SDK pins for it; it was discarded without being extracted.",
-                asset=release.artifact,
-                path=None,
-                expected_sha256=release.archive_sha256,
-                actual_sha256=actual,
-            )
-        # Extract beside the cache entry, check the binary against its own
-        # pin, then move it into place in one rename.
+        # Stage beside the cache entry: the download, then the one binary read
+        # out of it. Each is checked against its own pin, and only then is the
+        # binary moved into place in one rename. The staging directory is
+        # removed whatever happens.
         cached.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=cached.parent, prefix=".download-") as staging:
+            archive = Path(staging) / release.artifact
+            actual = MeerkatClient._fetch_rkat_rpc_archive(release.url, archive)
+            if actual != release.archive_sha256:
+                raise BinaryIntegrityError(
+                    f"The downloaded {release.artifact} does not match the sha256 this "
+                    "SDK pins for it; it was discarded without being extracted.",
+                    asset=release.artifact,
+                    path=None,
+                    expected_sha256=release.archive_sha256,
+                    actual_sha256=actual,
+                )
             staged = Path(staging) / release.binary_name
-            actual = _extract_release_binary(payload, release, staged)
+            try:
+                actual = _release_archive.extract_release_binary(
+                    archive,
+                    release.archive_ext,
+                    release.binary_name,
+                    staged,
+                    _RKAT_RPC_BINARY_MAX_BYTES,
+                )
+            except _release_archive.ReleaseArchiveError as error:
+                raise _archive_refused(release, error) from error
             if actual != release.binary_sha256:
                 raise BinaryIntegrityError(
                     f"The {release.binary_name} in {release.artifact} does not match "

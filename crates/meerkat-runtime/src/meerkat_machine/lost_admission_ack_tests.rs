@@ -38,7 +38,7 @@ const LOST_ACK_KEY: &str = "lost-admission-acknowledgement";
 
 /// The two ways an admission writes its delta.
 #[derive(Clone, Copy, Debug)]
-enum AdmissionWritePath {
+pub(super) enum AdmissionWritePath {
     /// The store declares no commit outcome deadline: the admission writes
     /// inline, holding M and the driver.
     Inline,
@@ -51,7 +51,7 @@ enum AdmissionWritePath {
 /// A persistent machine over `inner` through `write_path`. `inner` stays
 /// the test's handle on the store: its scripted acknowledgement loss and its
 /// rows are the machine's.
-fn machine_over(
+pub(super) fn machine_over(
     inner: &InMemoryRuntimeStore,
     write_path: AdmissionWritePath,
 ) -> Arc<MeerkatMachine> {

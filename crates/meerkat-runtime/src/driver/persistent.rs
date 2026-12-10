@@ -6120,6 +6120,79 @@ mod tests {
         );
     }
 
+    /// An admission whose write did not begin is written again in place
+    /// without another authentication: the installed host is handed for it
+    /// exactly the lookups it is handed for an admission whose first write
+    /// went through.
+    #[tokio::test]
+    async fn an_admission_written_again_is_not_authenticated_again() {
+        use crate::input_authority::NativeReplayLookup;
+        let owner = crate::meerkat_machine::MeerkatMachine::ephemeral();
+        let host = Arc::new(crate::input_authority::tests::TestIngress::isolated(
+            owner.generated_auth_lease_handle(),
+        ));
+        let slot = Arc::new(std::sync::OnceLock::new());
+        assert!(
+            slot.set(
+                crate::meerkat_machine::credential_custody::NativeWorkAuthorizationAttachment::new(
+                    host.clone(),
+                    &owner,
+                )
+            )
+            .is_ok()
+        );
+        let store = Arc::new(crate::store::InMemoryRuntimeStore::new());
+        let mut driver = PersistentRuntimeDriver::new(
+            LogicalRuntimeId::new("native-test"),
+            store.clone(),
+            Arc::new(meerkat_store::MemoryBlobStore::new()),
+        );
+        driver.inner.set_work_authorization_host(slot);
+        driver.inner.set_executor_work_authorization_support(true);
+
+        let control = host.input("caller-a");
+        let control_id = control.id().clone();
+        let admitted = driver.accept_input(control).await.expect("the control");
+        assert!(
+            matches!(admitted, crate::accept::AcceptOutcome::Accepted { .. }),
+            "the control is admitted: {admitted:?}"
+        );
+        let told_for_the_control = host.observed_replay(&control_id);
+        assert!(
+            told_for_the_control.contains(&Some(NativeReplayLookup::FirstAuthentication)),
+            "the host authenticated the control as a first authentication: \
+             {told_for_the_control:?}"
+        );
+
+        store.refuse_next_atomic_input_persists([crate::store::RuntimeStoreError::WriteNotBegun {
+            refusal: Box::new(crate::store::RuntimeStoreError::WriteFailed(
+                "the database stayed busy".into(),
+            )),
+        }]);
+        let asked_before = store.atomic_input_persist_attempts();
+        let written_again = host.input("caller-b");
+        let written_again_id = written_again.id().clone();
+        let admitted = driver
+            .accept_input(written_again)
+            .await
+            .expect("the admission whose write began at the second attempt");
+        assert!(
+            matches!(admitted, crate::accept::AcceptOutcome::Accepted { .. }),
+            "the admission is admitted: {admitted:?}"
+        );
+        assert_eq!(
+            store.atomic_input_persist_attempts() - asked_before,
+            2,
+            "the store was asked twice for the one admission"
+        );
+        assert_eq!(
+            host.observed_replay(&written_again_id),
+            told_for_the_control,
+            "the host is handed for it what it is handed for an admission whose first write \
+             went through"
+        );
+    }
+
     /// A durable operation that fails and rolls back removes the events it
     /// recorded and keeps the ones recorded before it, through the
     /// persistent driver's own rollback checkpoint. The control: the same

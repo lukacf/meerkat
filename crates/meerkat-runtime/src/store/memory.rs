@@ -843,6 +843,13 @@ pub struct InMemoryRuntimeStore {
     atomic_input_persist_before: Arc<StdMutex<Option<InputStateBatchCasTestBlock>>>,
     #[cfg(test)]
     atomic_input_persist_ack_loss: Arc<std::sync::atomic::AtomicBool>,
+    /// What the next atomic input persists answer, one each in order, before
+    /// they write anything.
+    #[cfg(test)]
+    atomic_input_persist_refusals: Arc<StdMutex<std::collections::VecDeque<RuntimeStoreError>>>,
+    /// How many atomic input persists this store was asked for.
+    #[cfg(test)]
+    atomic_input_persist_attempts: Arc<AtomicUsize>,
     #[cfg(test)]
     unregister_finalization_outcome_unknown: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(test)]
@@ -1124,6 +1131,35 @@ impl InMemoryRuntimeStore {
             .store(true, Ordering::Release);
     }
 
+    /// Make the next atomic input persists answer `refusals`, one each in
+    /// order, and write nothing. The persists after them write as usual.
+    #[cfg(test)]
+    pub(crate) fn refuse_next_atomic_input_persists(
+        &self,
+        refusals: impl IntoIterator<Item = RuntimeStoreError>,
+    ) {
+        self.atomic_input_persist_refusals
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend(refusals);
+    }
+
+    /// Drop the scripted refusals that no atomic input persist has taken.
+    #[cfg(test)]
+    pub(crate) fn clear_atomic_input_persist_refusals(&self) {
+        self.atomic_input_persist_refusals
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+
+    /// How many atomic input persists this store was asked for, refused
+    /// ones included.
+    #[cfg(test)]
+    pub(crate) fn atomic_input_persist_attempts(&self) -> usize {
+        self.atomic_input_persist_attempts.load(Ordering::Acquire)
+    }
+
     /// Answer the next unregister finalization with an unknown outcome,
     /// committing nothing: its unregister keeps the final transition for a
     /// retry, and the registration refuses lifecycle mutations until then.
@@ -1230,6 +1266,12 @@ impl InMemoryRuntimeStore {
             atomic_input_persist_before: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
             atomic_input_persist_ack_loss: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(test)]
+            atomic_input_persist_refusals: Arc::new(StdMutex::new(
+                std::collections::VecDeque::new(),
+            )),
+            #[cfg(test)]
+            atomic_input_persist_attempts: Arc::new(AtomicUsize::new(0)),
             #[cfg(test)]
             unregister_finalization_outcome_unknown: Arc::new(std::sync::atomic::AtomicBool::new(
                 false,
@@ -4293,6 +4335,19 @@ impl RuntimeStore for InMemoryRuntimeStore {
         runtime_id: &LogicalRuntimeId,
         records: &[InputStatePersistenceRecord],
     ) -> Result<(), RuntimeStoreError> {
+        #[cfg(test)]
+        {
+            self.atomic_input_persist_attempts
+                .fetch_add(1, Ordering::AcqRel);
+            let refusal = self
+                .atomic_input_persist_refusals
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .pop_front();
+            if let Some(refusal) = refusal {
+                return Err(refusal);
+            }
+        }
         #[cfg(test)]
         {
             let gate = self

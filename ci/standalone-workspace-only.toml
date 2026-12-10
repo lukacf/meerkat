@@ -53,6 +53,7 @@ modules = [
     "agent::state::tests::reasoning_effort_across_a_fallback",
     "agent::structured_output_tests",
     "agent::test_turn_state_handle",
+    "agent::transcript_pass_tests",
     "agent::usage_degradation_tests",
 ]
 tests = [
@@ -284,6 +285,7 @@ tests = [
     "agent::state::tests::foreign_identical_registry_profile_witness_rejects_atomically",
     "agent::state::tests::generated_authority_stage_persists_projection_and_clears_legacy_only_on_success",
     "agent::state::tests::generic_fatal_llm_failure_uses_machine_terminal_cause_and_preserves_detail",
+    "agent::state::tests::governed_authorization::a_compaction_check_after_a_refused_model_operation_measures_the_notice_too",
     "agent::state::tests::governed_authorization::a_compaction_summary_rebuilds_after_a_stale_read_whose_change_completed",
     "agent::state::tests::governed_authorization::a_compaction_summary_waits_out_an_owner_change_in_progress",
     "agent::state::tests::governed_authorization::a_consented_retained_attempt_appends_no_block_the_session_cannot_keep",

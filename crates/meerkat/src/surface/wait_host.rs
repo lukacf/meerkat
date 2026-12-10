@@ -152,6 +152,28 @@
 //! looks among the schedules for a carrier deletes such a row. It fires
 //! nothing, no wake depends on it, and no caller's door shows it.
 //!
+//! A wait's timer is armed for the instant the wait counts as due: its
+//! deadline in whole milliseconds, rounded up, as the wait's machine counts
+//! it. The schedule engine keeps a due time in whole milliseconds, rounded
+//! down, so a timer armed at the deadline itself is due before its wait is,
+//! where the deadline has a part below the millisecond: a run that read its
+//! clock inside that millisecond found no wait due, and a timer has one run.
+//! Timers that an earlier release armed that way are stored and still fire,
+//! so the run of a timer also observes the timer's own wait, as of the
+//! instant that wait counts as due: less than a millisecond ahead of the
+//! host's clock for a run inside the deadline's own millisecond. A run that
+//! comes before that millisecond is no run of this deadline and leaves the
+//! wait as it is.
+//!
+//! A timer is armed before its wait's row is written, so that a timer that
+//! does not arm opens no wait. A timer that becomes due before the row is
+//! written runs and finds no wait. The open observes the wait itself once it
+//! has recorded it, and tells this host that a wake may be owed. The pass
+//! after such a run deletes the timer, as it deletes any timer that has run
+//! while the store holds no wait under its name: the wait recorded after
+//! that has no timer, and a host that binds an agent, which judges a wake
+//! by its wait's timer schedule, refuses its wakes.
+//!
 //! A wait is never a way around the schedule mandate gate of the adapter
 //! this host serves. The host asks that gate, and holds no copy of its
 //! rule. When it starts it lends its timer only if the gate would let it
@@ -351,6 +373,14 @@ fn wait_of_a_timers_run(occurrence: &Occurrence) -> Option<CarriedWait> {
         }
         _ => None,
     }
+}
+
+/// The start of the millisecond `at` lies in. The schedule engine keeps the
+/// due time of a one-off in whole milliseconds, rounded down, so a timer
+/// armed at a deadline itself is due there, and no timer of a wait is due
+/// before it.
+fn start_of_its_millisecond(at: DateTime<Utc>) -> DateTime<Utc> {
+    DateTime::from_timestamp_millis(at.timestamp_millis()).unwrap_or(at)
 }
 
 /// The wait `occurrence` is a run of a schedule of: of its timer, or of its
@@ -990,8 +1020,13 @@ impl WorkWaitTimer for ScheduleWorkWaitTimer {
                      times the wait out when it next observes the store.",
                     request.wait_id
                 )),
+                // The instant the wait counts as due: its deadline in whole
+                // milliseconds, rounded up. The schedule engine keeps a due
+                // time in whole milliseconds, rounded down, so a timer armed
+                // at a deadline with a part below the millisecond would be
+                // due before its wait is.
                 trigger: TriggerSpec::Once {
-                    due_at_utc: request.deadline_at,
+                    due_at_utc: request.due_at(),
                 },
                 target: TargetBinding::host_runnable(HostRunnableTargetBinding {
                     runnable,
@@ -1408,7 +1443,7 @@ impl WorkGraphWaitHost {
         // A wait whose row was read and whose observation failed may be
         // observed by a later pass; one whose row cannot be read may not.
         let mut observation_failed = false;
-        let not_observed: Vec<WorkWaitPassFailure> =
+        let mut not_observed: Vec<WorkWaitPassFailure> =
             match self.waits.observe_due(observed_at, WAIT_PAGE_LIMIT).await {
                 // A due wait that could not be read or observed stays as it
                 // was; the summary names it.
@@ -1438,6 +1473,33 @@ impl WorkGraphWaitHost {
                     detail: error.to_string(),
                 }],
             };
+        // A timer's run observes its own wait besides, from the instant that
+        // wait counts as due: the list above names the waits due at
+        // `observed_at`, and a timer can run before its wait is. A wait the
+        // list already named as not observed is not named twice.
+        if let PassCarrier::Fired(occurrence) = carrier
+            && let Some(wait) = wait_of_a_timers_run(occurrence)
+            && !not_observed.iter().any(|failure| {
+                matches!(
+                    failure,
+                    WorkWaitPassFailure::WaitNotObserved { realm_id, namespace, wait_id, .. }
+                        if *realm_id == wait.realm_id
+                            && namespace == wait.namespace.as_str()
+                            && wait_id == wait.wait_id.as_str()
+                )
+            })
+            && let Err(detail) = self.observe_a_timers_own_wait(&wait, observed_at).await
+        {
+            // The host's own task observes the due waits again: by then the
+            // wait is due at the host's clock.
+            observation_failed = true;
+            not_observed.push(WorkWaitPassFailure::WaitNotObserved {
+                realm_id: wait.realm_id,
+                namespace: wait.namespace.as_str().to_string(),
+                wait_id: wait.wait_id.as_str().to_string(),
+                detail,
+            });
+        }
         let mut pass = self.deliver_owed_with(carrier, observed_at).await;
         pass.observation_failed = observation_failed;
         for failure in not_observed {
@@ -1445,6 +1507,50 @@ impl WorkGraphWaitHost {
             pass.failures.push(failure);
         }
         pass
+    }
+
+    /// A timer's run observes the timer's own wait from the instant that
+    /// wait counts as due ([`meerkat_workgraph::WorkWait::due_at`]), under
+    /// the pass lock its caller holds. A timer is armed for that instant. One
+    /// armed by a release that armed it at the deadline itself is due before
+    /// it where the deadline has a part below the millisecond, and a run
+    /// that reads the clock inside that millisecond does not find its wait
+    /// among the due ones. A timer has one run, so a run inside the
+    /// deadline's own millisecond observes its wait at the instant the wait
+    /// counts as due, less than a millisecond ahead of the clock. A run
+    /// before that millisecond is no run of this deadline, whatever
+    /// schedule fired it, and leaves the wait as it is. A wait the store
+    /// does not hold, and one that has ended, need nothing.
+    async fn observe_a_timers_own_wait(
+        &self,
+        wait: &CarriedWait,
+        observed_at: DateTime<Utc>,
+    ) -> Result<(), String> {
+        let stored = self
+            .waits
+            .wait(&wait.realm_id, &wait.namespace, &wait.wait_id)
+            .await
+            // The store's words for a row it cannot read can quote the row.
+            .map_err(|_| ROW_CANNOT_BE_READ.to_string())?;
+        let Some(stored) = stored else {
+            return Ok(());
+        };
+        if stored.ended_at().is_some() {
+            return Ok(());
+        }
+        if observed_at < start_of_its_millisecond(stored.deadline_at) {
+            return Ok(());
+        }
+        self.waits
+            .observe_wait(
+                &wait.realm_id,
+                &wait.namespace,
+                &wait.wait_id,
+                observed_at.max(stored.due_at()),
+            )
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string())
     }
 
     /// The pass itself, under the pass lock its caller holds: read the list

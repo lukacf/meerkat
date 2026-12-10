@@ -1978,9 +1978,7 @@ async fn a_400_from_vertex_ai_at_xhigh_is_an_invalid_request_and_is_not_retried(
         .await
         .unwrap_or_else(|error| panic!("the agent builds at xhigh: {error}"));
     let (result, events) = run(&mut agent, "Hello.").await;
-    if result.is_ok() {
-        panic!("the run must end with the provider's 503");
-    }
+    assert!(result.is_err(), "the run must end with the provider's 503");
     let failure = typed_failure(&mut agent);
     assert_eq!(
         failure.kind,

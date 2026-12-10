@@ -199,8 +199,9 @@ def test_meta_install_reads_the_meta_release_and_writes_its_receipts(tmp_path, m
     manifest = "checksums-trailing.sha256" if target == "x86_64-apple-darwin" else "checksums.sha256"
     assert calls == [release + manifest, release + f"meta-rpc-gateway-{VERSION}-{target}.tar.gz",
         release + f"meta-gateway-{VERSION}-{target}.tar.gz"]
+    # The installed files, and the empty gate file every install leaves beside them.
     assert sorted(path.name for path in (tmp_path / ".bin").iterdir()) == [
-        "meta_gateway", "meta_gateway.receipt.json", "rpc_gateway", "rpc_gateway.receipt.json"]
+        ".staging.lock", "meta_gateway", "meta_gateway.receipt.json", "rpc_gateway", "rpc_gateway.receipt.json"]
     for name, prefix in module.BINARIES.items():
         receipt = json.loads((tmp_path / ".bin" / (name + ".receipt.json")).read_text())
         assert receipt["version"] == VERSION and receipt["release_url"] == release.rstrip("/")

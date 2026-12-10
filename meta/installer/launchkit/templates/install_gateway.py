@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import signal
 import stat
 import tarfile
 import tempfile
@@ -14,6 +15,13 @@ import time
 import urllib.error
 from urllib.parse import urlsplit
 import urllib.request
+
+try:
+    # Every system this installer has a release for has it. Without it the
+    # refusal of an unsupported system below is still what is said.
+    import fcntl
+except ImportError:
+    fcntl = None
 
 ROOT = Path(__file__).resolve().parent
 VERSION = json.loads((ROOT / "deployment.json").read_text())["mobkitVersion"]
@@ -119,10 +127,88 @@ def download(url, limit=MAX_MANIFEST_BYTES, missing=None):
 
 NOT_STORED = ("The release download could not be stored. Check free disk space and try again. "
               "No binary was installed.")
+# What an install has received and not yet put in place lives in a folder of
+# its own in the private .bin, named with this prefix. The install holds an
+# exclusive lock on OWNER_LOCK in its folder for as long as it runs; making a
+# folder and removing folders happen under a short lock on STAGING_GATE.
+STAGING_PREFIX = ".staging-"
+STAGING_GATE = ".staging.lock"
+OWNER_LOCK = ".lock"
+
+
+def locked(path, *, wait):
+    """Open a lock file for writing and take its exclusive lock; None when it cannot be taken.
+
+    A file, and open for writing: on some network file systems an exclusive
+    lock needs that, and a folder cannot be opened so. The descriptor is not
+    inheritable (Python's default). A child that inherited it would hold the
+    lock for as long as it lived, and keep a dead install's folder alive.
+    """
+    if fcntl is None:
+        return None
+    try:
+        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    except OSError:
+        return None
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(descriptor)
+        return None
+    return descriptor
+
+
+def remove_staging(folder):
+    """Remove one staging folder and the files in it, as far as they can be removed."""
+    try:
+        for entry in folder.iterdir():
+            entry.unlink(missing_ok=True)
+        folder.rmdir()
+    except OSError:
+        pass
+
+
+def claim_staging(directory):
+    """This install's own staging folder in the private .bin, and the descriptor that holds its lock.
+
+    The kernel drops an install's lock when its process ends, however it
+    ends. So a folder whose lock can be taken belongs to an install that is
+    gone, and it is removed here, before this install stages anything. A
+    folder whose install still runs is never touched: two installs in one
+    package each keep their own. Where the file system refuses advisory locks
+    nothing can be proven gone, and nothing is removed.
+    """
+    gate = locked(directory / STAGING_GATE, wait=True)
+    try:
+        if gate is not None:
+            for folder in sorted(directory.glob(STAGING_PREFIX + "*")):
+                if folder.is_symlink() or not folder.is_dir():
+                    continue
+                owner = locked(folder / OWNER_LOCK, wait=False)
+                if owner is not None:
+                    try:
+                        remove_staging(folder)
+                    finally:
+                        os.close(owner)
+        try:
+            folder = Path(tempfile.mkdtemp(prefix=STAGING_PREFIX, dir=directory))
+        except OSError as error:
+            raise SystemExit(NOT_STORED) from error
+        return folder, locked(folder / OWNER_LOCK, wait=True)
+    finally:
+        if gate is not None:
+            os.close(gate)
+
+
+def release_staging(folder, held):
+    """Remove this install's own staging folder, then let its lock go."""
+    remove_staging(folder)
+    if held is not None:
+        os.close(held)
 
 
 def staged(directory, name, mode):
-    """A new private file in the private .bin, to be renamed into place once it is verified.
+    """A new private file in this install's staging folder, to be renamed into place once it is verified.
 
     It is unbuffered: every piece goes straight to the file, so a write that
     fails fails in store(), with its message, and closing the file afterwards
@@ -276,10 +362,11 @@ def selected_binary(source, directory):
     return binary_path, size, {"version": VERSION, "source": "explicit_override", "binary_sha256": digest.hexdigest()}
 
 
-def atomic_write(destination, payload, mode):
+def atomic_write(destination, payload, mode, staging):
+    """Write a small file in the staging folder and put it in place by one rename."""
     temporary = None
     try:
-        with tempfile.NamedTemporaryFile(prefix=f".{destination.name}-", dir=destination.parent, delete=False) as handle:
+        with tempfile.NamedTemporaryFile(prefix=f".{destination.name}-", dir=staging, delete=False) as handle:
             temporary = Path(handle.name)
             os.fchmod(handle.fileno(), mode)
             handle.write(payload)
@@ -331,7 +418,7 @@ def verified_cache(directory, name, target):
         return False
 
 
-def main():
+def install():
     target = platform_target()
     directory = ROOT / ".bin"
     if directory.is_symlink() or directory.exists() and not directory.is_dir():
@@ -369,33 +456,54 @@ def main():
             raise SystemExit("The release checksum manifest is invalid.") from error
         # Every archive's pin is read before anything is received or written.
         archives = {name: manifest_entry(name, target, manifest) for name in required}
-    # Staged files live in the private .bin, where nobody else can touch them:
-    # received, verified, and not yet in place. Each is renamed into place
-    # below or removed.
+    # Staged files live in a folder of this install's own in the private .bin,
+    # where nobody else can touch them: received, verified, and not yet in
+    # place. Each is renamed into place below or removed with the folder.
     directory.mkdir(mode=0o700, exist_ok=True)
     os.chmod(directory, 0o700)
+    staging, held = claim_staging(directory)
     pending = {}
     try:
         if selected is not None:
-            pending["rpc_gateway"] = selected_binary(selected, directory)
+            pending["rpc_gateway"] = selected_binary(selected, staging)
         # Verify every required binary before replacing any installed executable.
         for name in required:
-            pending[name] = verified_binary(name, *archives[name], directory)
+            pending[name] = verified_binary(name, *archives[name], staging)
         print("All required native binaries passed verification. Preparing local writes.", flush=True)
         for name in list(pending):
             binary, size, receipt = pending[name]
             print(f"Writing native executable .bin/{name} ({size:,} bytes)...", flush=True)
             binary.replace(directory / name)
             del pending[name]
-            atomic_write(directory / (name + ".receipt.json"), (json.dumps(receipt, indent=2) + "\n").encode(), 0o600)
+            atomic_write(directory / (name + ".receipt.json"), (json.dumps(receipt, indent=2) + "\n").encode(), 0o600,
+                         staging)
             print(f"Wrote .bin/{name} and its verification receipt.", flush=True)
             if receipt.get("source") == "explicit_override":
                 print("Using explicitly selected local rpc_gateway. Verify its version matches requirements.txt.", flush=True)
             else:
                 print(f"{name} installed. Archive SHA-256: {receipt['archive_sha256']}", flush=True)
     finally:
-        for binary, _, _ in pending.values():
-            binary.unlink(missing_ok=True)
+        release_staging(staging, held)
+
+
+def ended(number, frame):
+    """A request to end is an ordinary exit: what is staged is removed on the way out."""
+    raise SystemExit(128 + number)
+
+
+def main():
+    previous = {}
+    try:
+        for number in (signal.SIGTERM, signal.SIGHUP):
+            previous[number] = signal.signal(number, ended)
+    except ValueError:
+        # Not the main thread: its caller owns the process's signals.
+        pass
+    try:
+        install()
+    finally:
+        for number, handler in previous.items():
+            signal.signal(number, handler)
 
 
 if __name__ == "__main__":

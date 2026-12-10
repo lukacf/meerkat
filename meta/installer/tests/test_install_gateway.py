@@ -51,6 +51,15 @@ def no_network(message):
     return receive
 
 
+def left_in_bin(tmp_path):
+    """The names in .bin beside the one thing every install leaves there: its empty gate file."""
+    directory = tmp_path / ".bin"
+    names = sorted(path.name for path in directory.iterdir())
+    assert ".staging.lock" in names and (directory / ".staging.lock").stat().st_size == 0
+    assert (directory / ".staging.lock").stat().st_mode & 0o777 == 0o600
+    return [name for name in names if name != ".staging.lock"]
+
+
 def test_reinstallation_rehashes_owned_official_cache_without_network_or_rewrites(tmp_path, monkeypatch):
     module = installer(tmp_path, monkeypatch)
     _, calls = official_assets(module, monkeypatch)
@@ -243,7 +252,7 @@ def test_an_install_never_holds_an_archive_or_a_binary_whole(tmp_path, monkeypat
     # Two archives and two binaries of 24 MiB each went through; a quarter of
     # one is the most the install may have held at any moment.
     assert peak < size // 4, f"the install held {peak:,} bytes at its peak"
-    assert sorted(path.name for path in (tmp_path / ".bin").iterdir()) == sorted(
+    assert left_in_bin(tmp_path) == sorted(
         entry for name in module.BINARIES for entry in (name, name + ".receipt.json"))
     for name, prefix in module.BINARIES.items():
         installed = tmp_path / ".bin" / name
@@ -264,7 +273,7 @@ def test_a_failed_first_install_leaves_no_staged_file(tmp_path, monkeypatch):
     with pytest.raises(SystemExit, match="checksum mismatch"):
         module.main()
     assert len(calls) == 3
-    assert list((tmp_path / ".bin").iterdir()) == []
+    assert left_in_bin(tmp_path) == []
 
 
 def test_an_archive_past_its_limit_is_refused_while_it_is_received(tmp_path, monkeypatch):
@@ -286,7 +295,7 @@ def test_an_archive_past_its_limit_is_refused_while_it_is_received(tmp_path, mon
         module.main()
     # Refused at the first byte past the limit, with nothing left behind.
     assert delivered == [4096, 1]
-    assert list((tmp_path / ".bin").iterdir()) == []
+    assert left_in_bin(tmp_path) == []
 
 
 def test_an_archive_whose_compressed_stream_is_cut_short_installs_nothing(tmp_path, monkeypatch):
@@ -301,7 +310,7 @@ def test_an_archive_whose_compressed_stream_is_cut_short_installs_nothing(tmp_pa
         for asset, payload in assets.items() if asset != "checksums.sha256").encode()
     with pytest.raises(SystemExit, match="could not be read"):
         module.main()
-    assert list((tmp_path / ".bin").iterdir()) == []
+    assert left_in_bin(tmp_path) == []
 
 
 def test_what_follows_the_binary_in_an_archive_counts_toward_its_decompressed_limit(tmp_path, monkeypatch):
@@ -325,7 +334,7 @@ def test_what_follows_the_binary_in_an_archive_counts_toward_its_decompressed_li
     monkeypatch.setattr(module, "MAX_TAR_OVERHEAD", 20000)
     with pytest.raises(SystemExit, match="decompressed size limit"):
         module.main()
-    assert list((tmp_path / ".bin").iterdir()) == []
+    assert left_in_bin(tmp_path) == []
 
 
 @pytest.mark.parametrize("overhead,fits", [(10140, True), (10139, False)], ids=["at-the-limit", "one-byte-past-the-limit"])
@@ -338,12 +347,12 @@ def test_the_decompressed_limit_is_exact(tmp_path, monkeypatch, overhead, fits):
     monkeypatch.setattr(module, "MAX_TAR_OVERHEAD", overhead)
     if fits:
         module.main()
-        assert sorted(path.name for path in (tmp_path / ".bin").iterdir()) == sorted(
+        assert left_in_bin(tmp_path) == sorted(
             entry for name in module.BINARIES for entry in (name, name + ".receipt.json"))
     else:
         with pytest.raises(SystemExit, match="decompressed size limit"):
             module.main()
-        assert list((tmp_path / ".bin").iterdir()) == []
+        assert left_in_bin(tmp_path) == []
 
 
 def test_an_archive_that_holds_a_second_member_installs_nothing(tmp_path, monkeypatch):
@@ -365,7 +374,7 @@ def test_an_archive_that_holds_a_second_member_installs_nothing(tmp_path, monkey
     with pytest.raises(SystemExit) as refused:
         module.main()
     assert str(refused.value) == "Unexpected gateway archive structure. No binary was installed."
-    assert list((tmp_path / ".bin").iterdir()) == []
+    assert left_in_bin(tmp_path) == []
 
 
 @pytest.mark.parametrize("size,fits", [(0, False), (100, True), (101, False)],
@@ -472,4 +481,120 @@ def test_a_write_that_fails_while_an_archive_is_received_says_so_and_leaves_noth
     # The message and nothing else: no error of the file's own in its place.
     assert errors.strip() == module.NOT_STORED
     assert process.returncode == 1
-    assert list((tmp_path / ".bin").iterdir()) == []
+    assert left_in_bin(tmp_path) == []
+
+
+def staging_folders(tmp_path):
+    return sorted((tmp_path / ".bin").glob(".staging-*"))
+
+
+def held_install(tmp_path, release, tag):
+    """An install in a process of its own, returned once it stands in the middle of its first archive.
+
+    The file returned with it lets it go on once it exists.
+    """
+    import time
+    reached, hold = tmp_path / f"reached-{tag}", tmp_path / f"hold-{tag}"
+    process = driven_install(tmp_path, release, reached=str(reached), hold=str(hold))
+    deadline = time.monotonic() + 30
+    while not reached.exists():
+        assert process.poll() is None, process.communicate()
+        assert time.monotonic() < deadline, "the install did not reach the middle of its first archive"
+        time.sleep(.02)
+    return process, hold
+
+
+def installed(module):
+    return sorted(entry for name in module.BINARIES for entry in (name, name + ".receipt.json"))
+
+
+@pytest.mark.parametrize("request_to_end", ["SIGTERM", "SIGHUP"])
+def test_an_install_that_is_asked_to_end_removes_what_it_staged(tmp_path, monkeypatch, request_to_end):
+    import signal
+    module = installer(tmp_path, monkeypatch)
+    release = release_folder(tmp_path, module, 512 * 1024)
+    process, _ = held_install(tmp_path, release, "asked")
+    [folder] = staging_folders(tmp_path)
+    # In the middle of its first archive: a part of it is staged in the install's own folder.
+    assert sum(path.stat().st_size for path in folder.iterdir()) > 0
+    number = getattr(signal, request_to_end)
+    process.send_signal(number)
+    process.communicate(timeout=30)
+    # An ordinary exit, with the number a shell gives such an end, and nothing left.
+    assert process.returncode == 128 + number
+    assert left_in_bin(tmp_path) == []
+
+
+def test_the_next_install_removes_what_a_killed_install_left_before_it_stages_anything(tmp_path, monkeypatch):
+    import signal
+    module = installer(tmp_path, monkeypatch)
+    release = release_folder(tmp_path, module, 512 * 1024)
+    killed, _ = held_install(tmp_path, release, "killed")
+    [left] = staging_folders(tmp_path)
+    killed.kill()
+    killed.communicate(timeout=30)
+    assert killed.returncode == -signal.SIGKILL
+    # Nothing of the install ran after the kill: its folder is there, with a part of an archive in it.
+    assert left.is_dir() and sum(path.stat().st_size for path in left.iterdir()) > 0
+    # The next install, stopped in the middle of its own first archive. The
+    # dead install's folder is gone by then: it went before anything was
+    # staged, so its size is counted against nothing from here on.
+    following, hold = held_install(tmp_path, release, "following")
+    [own] = staging_folders(tmp_path)
+    assert own != left and not left.exists()
+    hold.touch()
+    _, errors = following.communicate(timeout=60)
+    assert following.returncode == 0, errors
+    assert left_in_bin(tmp_path) == installed(module)
+    for name in module.BINARIES:
+        assert module.verified_cache(tmp_path / ".bin", name, module.platform_target())
+
+
+def test_two_installs_at_once_each_keep_their_own_staging_and_both_succeed(tmp_path, monkeypatch):
+    module = installer(tmp_path, monkeypatch)
+    release = release_folder(tmp_path, module, 512 * 1024)
+    first, first_hold = held_install(tmp_path, release, "first")
+    [first_folder] = staging_folders(tmp_path)
+    staged_by_first = {path.name: path.stat().st_size for path in first_folder.iterdir()}
+    # The second starts while the first runs: its start removes nothing of the first's.
+    second, second_hold = held_install(tmp_path, release, "second")
+    folders = staging_folders(tmp_path)
+    assert len(folders) == 2 and first_folder in folders
+    assert {path.name: path.stat().st_size for path in first_folder.iterdir()} == staged_by_first
+    first_hold.touch()
+    _, errors = first.communicate(timeout=60)
+    assert first.returncode == 0, errors
+    # The first is done and its folder is gone; the second still has its own.
+    assert staging_folders(tmp_path) == [folder for folder in folders if folder != first_folder]
+    second_hold.touch()
+    _, errors = second.communicate(timeout=60)
+    assert second.returncode == 0, errors
+    assert left_in_bin(tmp_path) == installed(module)
+    for name in module.BINARIES:
+        assert module.verified_cache(tmp_path / ".bin", name, module.platform_target())
+
+
+@pytest.mark.parametrize("locks", [True, False], ids=["advisory-locks", "no-advisory-locks"])
+def test_a_staging_folder_is_removed_only_when_its_install_is_proven_gone(tmp_path, monkeypatch, locks):
+    module = installer(tmp_path, monkeypatch)
+    official_assets(module, monkeypatch)
+    directory = tmp_path / ".bin"
+    directory.mkdir(mode=0o700)
+    # What an install that is gone left: its folder, its lock file, a part of an archive.
+    left = directory / ".staging-left"
+    left.mkdir(mode=0o700)
+    (left / ".lock").touch()
+    (left / ".archive-part").write_bytes(b"x" * 4096)
+    if not locks:
+        # A file system that refuses advisory locks: nothing can be proven gone.
+        monkeypatch.setattr(module, "fcntl", None)
+    module.main()
+    names = sorted(path.name for path in directory.iterdir())
+    if locks:
+        assert names == sorted([".staging.lock", *installed(module)])
+    else:
+        # The folder stays as it was, and no gate file is made: no lock was asked for.
+        assert names == sorted([".staging-left", *installed(module)])
+        assert (left / ".archive-part").read_bytes() == b"x" * 4096
+    for name in module.BINARIES:
+        assert module.verified_cache(directory, name, module.platform_target())

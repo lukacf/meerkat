@@ -1091,7 +1091,9 @@ fn run_tlc_lane(
                         census.both,
                         census.neither
                     );
-                    if let Err(err) = check_exclusivity_action_ratchet(&machine.schema, &census) {
+                    if let Err(err) =
+                        check_exclusivity_action_ratchet(&machine.schema, profile, &census)
+                    {
                         failures.push(format!("machine {}: {err:#}", machine.schema.machine));
                     }
                 }
@@ -5729,7 +5731,7 @@ fn check_exclusivity_domain_ratchet(
     // Mob includes pairs whose record domains alias empty *ValuesCi
     // operators, as evaluated by TLC (not just literal {} in the config).
     let ceiling = match (profile, schema.machine.as_str()) {
-        (VerifyProfile::Ci, "MeerkatMachine") => 87,
+        (VerifyProfile::Ci, "MeerkatMachine") => 81,
         (VerifyProfile::Ci, "MobMachine") => 59,
         _ => 0,
     };
@@ -5793,13 +5795,16 @@ fn exclusivity_action_census(
 
 fn check_exclusivity_action_ratchet(
     schema: &MachineSchema,
+    profile: VerifyProfile,
     census: &ExclusivityActionCensus,
 ) -> Result<()> {
-    // Initial measured CI allowance. Lower this after improving coverage.
-    // Deep runs use the same ceiling: they must not lose checked pairs.
-    let ceiling = match schema.machine.as_str() {
-        "MeerkatMachine" => 12,
-        "MobMachine" => 2,
+    // Ci includes checked witnesses that Deep does not run. Tighten only the
+    // measured profile; larger Deep payload domains do not imply that its
+    // aggregate checked-action coverage includes those Ci witnesses.
+    let ceiling = match (profile, schema.machine.as_str()) {
+        (VerifyProfile::Ci, "MeerkatMachine") => 6,
+        (VerifyProfile::Deep, "MeerkatMachine") => 12,
+        (_, "MobMachine") => 2,
         _ => 0,
     };
     if census.neither > ceiling {

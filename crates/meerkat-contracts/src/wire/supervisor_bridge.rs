@@ -3989,6 +3989,12 @@ pub struct BridgeCapabilities {
     /// Providers the host can resolve credentials for.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub resolvable_providers: Vec<meerkat_core::Provider>,
+    /// Members placed on the host act on work orders offered to them,
+    /// through the controlling host. Declared by the host's operator and
+    /// off unless stated: a payload without the member reads as not
+    /// declared, and an undeclared one is not written.
+    #[serde(default, skip_serializing_if = "bool_is_false")]
+    pub member_work_orders: bool,
 }
 
 impl Default for BridgeCapabilities {
@@ -4016,6 +4022,7 @@ impl Default for BridgeCapabilities {
             approval_forwarding: false,
             forked_participants: false,
             resolvable_providers: Vec::new(),
+            member_work_orders: false,
         }
     }
 }

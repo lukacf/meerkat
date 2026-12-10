@@ -5612,6 +5612,10 @@ pub struct WireHostCapabilityFlags {
     pub approval_forwarding: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub live_endpoint: Option<String>,
+    /// The host's operator declared that members placed on the host act on
+    /// work orders offered to them. Absent when not declared.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub member_work_orders: bool,
 }
 
 /// One tracked host row for `mob/hosts` (A13).
@@ -8086,6 +8090,7 @@ mod tests {
                 resolvable_providers: std::collections::BTreeSet::from(["anthropic".to_string()]),
                 approval_forwarding: false,
                 live_endpoint: None,
+                member_work_orders: false,
             }),
             control_reachability: Some(WireReachability::Reachable),
             last_seen_ms: Some(250),

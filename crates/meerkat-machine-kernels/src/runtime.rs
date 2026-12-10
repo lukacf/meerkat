@@ -5191,6 +5191,10 @@ mod tests {
                         ),
                         (field_id("entry_custody"), KernelValue::Bool(false)),
                         (field_id("created_custody"), KernelValue::Bool(false)),
+                        (
+                            field_id("member_work_orders_required"),
+                            KernelValue::Bool(false),
+                        ),
                     ]),
                 },
             )

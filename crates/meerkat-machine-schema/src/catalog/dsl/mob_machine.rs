@@ -474,6 +474,11 @@ macro_rules! mob_catalog_machine_dsl {
             host_mcp: Map<HostId, bool>,
             host_resolvable_providers: Map<HostId, Set<String>>,
             host_approval_forwarding: Map<HostId, bool>,
+            // Declared by the host's operator and off unless stated: the
+            // members placed on the host act on work orders offered to
+            // them, through the controlling host. Recorded, replaced and
+            // removed with the host's other capabilities.
+            host_member_work_orders: Map<HostId, bool>,
             // §16 DL5: presence IS the live capability; absence = live-incapable.
             // Populated/refreshed only by CommitHostBind/HostRebound (rebind
             // without the endpoint clears it — restart truthfulness); cleared
@@ -483,6 +488,11 @@ macro_rules! mob_catalog_machine_dsl {
             // RevokeHost keeps placement entries (the §9 revival ladder owns
             // re-placement); the destroy-retirement family removes them.
             member_placement: Map<AgentIdentity, HostId>,
+            // The placed members admitted with the requirement of member
+            // work orders: an identity is here while its member_placement
+            // entry exists and the placed spawn that wrote the entry
+            // required them. Written with the entry, removed with it.
+            placed_members_with_work_orders: Set<AgentIdentity>,
             // Durable placed-spawn carrier attempt facts. These mirrors are
             // intentionally exact and non-derivable: they are the machine
             // authority used to compare a materialization acknowledgement
@@ -1279,8 +1289,10 @@ macro_rules! mob_catalog_machine_dsl {
             host_mcp = EmptyMap,
             host_resolvable_providers = EmptyMap,
             host_approval_forwarding = EmptyMap,
+            host_member_work_orders = EmptyMap,
             host_live_endpoints = EmptyMap,
             member_placement = EmptyMap,
+            placed_members_with_work_orders = EmptySet,
             pending_placed_spawn_ids = EmptyMap,
             pending_placed_spawn_generations = EmptyMap,
             pending_placed_spawn_fence_tokens = EmptyMap,
@@ -1559,6 +1571,11 @@ macro_rules! mob_catalog_machine_dsl {
                 // (spawn_exec_created_custody): the member it seats stays a
                 // Created entry. Never with entry custody.
                 created_custody: bool,
+                // The placed member is to act on work orders offered to
+                // it: the placement host must have declared member work
+                // orders. Stated last, after every member the input was
+                // released with. A local spawn never reads it.
+                member_work_orders_required: bool,
             },
             // Multi-host (§6.1/§15.4): the remote arm carries the
             // materialization-ack facts (member endpoint, digest echo, engine
@@ -1820,6 +1837,7 @@ macro_rules! mob_catalog_machine_dsl {
                 resolvable_providers: Set<String>,
                 approval_forwarding: bool,
                 live_endpoint: Option<LiveWsEndpointUrl>,
+                member_work_orders: bool,
             },
             // Host restarted and re-bound at a strictly higher epoch; the
             // capability record is re-declared wholesale (absent live endpoint
@@ -1840,6 +1858,7 @@ macro_rules! mob_catalog_machine_dsl {
                 resolvable_providers: Set<String>,
                 approval_forwarding: bool,
                 live_endpoint: Option<LiveWsEndpointUrl>,
+                member_work_orders: bool,
             },
             // Exact authenticated host-fact refresh. Epoch/G identify the
             // current binding; the full capability + optional live endpoint
@@ -1860,6 +1879,7 @@ macro_rules! mob_catalog_machine_dsl {
                 resolvable_providers: Set<String>,
                 approval_forwarding: bool,
                 live_endpoint: Option<LiveWsEndpointUrl>,
+                member_work_orders: bool,
             },
             // Clears every host fact (bind, keys, endpoint, epoch,
             // capabilities, live endpoint). Placed members KEEP their
@@ -2693,7 +2713,7 @@ macro_rules! mob_catalog_machine_dsl {
             // Durable multi-host recovery lives beside supervisor recovery so
             // builder replay restores bound-host authority before dispatch.
             RecoverHostBindRequest { host_id: HostId, expected_endpoint: PeerAddress, binding_generation: u64, replacement: bool },
-            RecoverHostBinding { host_id: HostId, pubkey: PeerSigningKey, endpoint: PeerAddress, epoch: u64, binding_generation: u64, protocol_min: u64, protocol_max: u64, engine_version: String, durable_sessions: bool, autonomous_members: bool, hard_cancel_member: bool, tracked_input_cancel: bool, memory_store: bool, mcp: bool, resolvable_providers: Set<String>, approval_forwarding: bool, live_endpoint: Option<LiveWsEndpointUrl> },
+            RecoverHostBinding { host_id: HostId, pubkey: PeerSigningKey, endpoint: PeerAddress, epoch: u64, binding_generation: u64, protocol_min: u64, protocol_max: u64, engine_version: String, durable_sessions: bool, autonomous_members: bool, hard_cancel_member: bool, tracked_input_cancel: bool, memory_store: bool, mcp: bool, resolvable_providers: Set<String>, approval_forwarding: bool, live_endpoint: Option<LiveWsEndpointUrl>, member_work_orders: bool },
             RecoverHostBindingGenerationHighwater { host_id: HostId, binding_generation: u64 },
             RecoverConfirmedHostBindingRevocation { host_id: HostId, binding_generation: u64 },
             RecoverRemoteTurnDispatchSequence { dispatch_sequence: u64 },
@@ -2704,7 +2724,7 @@ macro_rules! mob_catalog_machine_dsl {
             RecoverOwnerBridgeSession { bridge_session_id: SessionId, destroy_on_owner_archive: bool, implicit_delegation_mob: bool },
             RecoverMemberRestoreFailure { agent_identity: AgentIdentity, reason: String },
             RecoverPendingPlacedSpawn { spawn_id: PlacedSpawnId, agent_identity: AgentIdentity, generation: Generation, fence_token: FenceToken, host_id: HostId, host_binding_generation: u64, spec_digest: String, runtime_mode: Enum<SpawnPolicyRuntimeMode>, provision_operation_id: String, operation_owner_session_id: SessionId },
-            RecoverCommittedPlacedSpawn { spawn_id: PlacedSpawnId, agent_identity: AgentIdentity, agent_runtime_id: AgentRuntimeId, generation: Generation, fence_token: FenceToken, host_id: HostId, host_binding_generation: u64, member_session_id: SessionId, member_peer_endpoint: MemberPeerEndpoint, profile_name: String, runtime_mode: Enum<SpawnPolicyRuntimeMode>, external_addressable: bool, provision_operation_id: String, operation_owner_session_id: SessionId },
+            RecoverCommittedPlacedSpawn { spawn_id: PlacedSpawnId, agent_identity: AgentIdentity, agent_runtime_id: AgentRuntimeId, generation: Generation, fence_token: FenceToken, host_id: HostId, host_binding_generation: u64, member_session_id: SessionId, member_peer_endpoint: MemberPeerEndpoint, profile_name: String, runtime_mode: Enum<SpawnPolicyRuntimeMode>, external_addressable: bool, provision_operation_id: String, operation_owner_session_id: SessionId, member_work_orders: bool },
             RecoverPlacedCarrierCleanup { obligation: PlacedCarrierCleanupObligation },
             ClassifyMemberLiveMaterialization { agent_identity: AgentIdentity, observation: Enum<MemberLiveMaterializationObservationKind>, reason: String },
             ResolveMemberRevivalSucceeded { agent_identity: AgentIdentity, attempt: u64 },
@@ -3445,6 +3465,13 @@ macro_rules! mob_catalog_machine_dsl {
             // and its Stopped twin) answer by it too. Declared after the
             // effect above.
             ExplicitResumeMemberOperationOwnerEnded { agent_identity: AgentIdentity },
+            // A placed spawn that requires member work orders was refused
+            // because its placement host did not declare them
+            // (BeginSpawnExecDeniedMissingCapabilityMemberWorkOrders). This
+            // is not a `SpawnMemberAdmissionResolved`: that effect's
+            // admission kind keeps the values it was released with.
+            // Declared after the effect above.
+            SpawnMemberWorkOrdersNotDeclared { agent_identity: AgentIdentity, host_id: HostId },
         }
 
         // The same symbolic definitions drive Rust, TLA and the guard
@@ -5458,6 +5485,10 @@ macro_rules! mob_catalog_machine_dsl {
         // A peer wake ask's verdict answers the responder that asked, which
         // wakes the member or stays silent.
         disposition PeerWakeAdmissionResolved => local seam SurfaceResultAlignment,
+        // The refusal of a placed spawn whose host did not declare member
+        // work orders answers the spawn that asked, as the spawn admission
+        // verdict does.
+        disposition SpawnMemberWorkOrdersNotDeclared => local seam SurfaceResultAlignment,
 
         // =====================================================================
         // Invariants
@@ -5769,7 +5800,8 @@ macro_rules! mob_catalog_machine_dsl {
                 && self.host_memory_store.contains_key(host)
                 && self.host_mcp.contains_key(host)
                 && self.host_resolvable_providers.contains_key(host)
-                && self.host_approval_forwarding.contains_key(host))
+                && self.host_approval_forwarding.contains_key(host)
+                && self.host_member_work_orders.contains_key(host))
             && for_all(host in self.host_public_keys.keys(), self.mob_hosts.contains(host))
             && for_all(host in self.host_endpoints.keys(), self.mob_hosts.contains(host))
             && for_all(host in self.host_protocol_min.keys(), self.mob_hosts.contains(host))
@@ -5783,6 +5815,14 @@ macro_rules! mob_catalog_machine_dsl {
             && for_all(host in self.host_mcp.keys(), self.mob_hosts.contains(host))
             && for_all(host in self.host_resolvable_providers.keys(), self.mob_hosts.contains(host))
             && for_all(host in self.host_approval_forwarding.keys(), self.mob_hosts.contains(host))
+            && for_all(host in self.host_member_work_orders.keys(), self.mob_hosts.contains(host))
+        }
+
+        // A member is held as admitted with the requirement of member work
+        // orders only while it is placed.
+        invariant placed_members_with_work_orders_are_placed {
+            for_all(identity in self.placed_members_with_work_orders,
+                self.member_placement.contains_key(identity))
         }
 
         // §6.1: a remote member whose roster truth was published (session
@@ -9494,6 +9534,7 @@ macro_rules! mob_catalog_machine_dsl {
                 // generation so remote_committed_members_have_peer_endpoints
                 // cannot be violated by a local respawn.
                 self.member_placement.remove(agent_identity);
+                self.placed_members_with_work_orders.remove(agent_identity);
                 self.member_materialization_failures.remove(agent_identity);
                 self.spawn_profile_authority_profile_names.remove(agent_identity);
                 self.spawn_profile_authority_models.remove(agent_identity);
@@ -9658,6 +9699,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_placed_kickoff_outcome_kinds.remove(agent_identity);
                 self.member_placed_kickoff_outcome_errors.remove(agent_identity);
                 self.member_placement.remove(agent_identity);
+                self.placed_members_with_work_orders.remove(agent_identity);
                 self.member_placed_kickoff_closure_kinds.remove(agent_identity);
                 self.member_materialization_failures.remove(agent_identity);
                 self.spawn_profile_authority_profile_names.remove(agent_identity);
@@ -9992,7 +10034,7 @@ macro_rules! mob_catalog_machine_dsl {
         // membership and does NOT consume the single-shot spawn_profile_authority_*
         // material (that happens at CommitSpawnMembership). Self-loops to Running.
         transition BeginSpawnExecFresh {
-            on input BeginSpawnExec { agent_identity, agent_runtime_id, fence_token, generation, profile_material_digest, external_addressable, runtime_mode, bridge_session_id, replacing, placement, workgraph_required, rust_bundles_present, per_spawn_external_tools_present, mob_default_external_tools_present, default_llm_client_override_present, host_surface_mcp_allowlist_present, inherited_tool_filter_present, shell_env_present, mcp_stdio_env_present, mcp_http_headers_present, memory_required, mcp_required, resume_session_id, placed_spawn_id, placed_provision_operation_id, placed_operation_owner_session_id, effective_profile_override_present, effective_model_override_present, entry_custody, created_custody }
+            on input BeginSpawnExec { agent_identity, agent_runtime_id, fence_token, generation, profile_material_digest, external_addressable, runtime_mode, bridge_session_id, replacing, placement, workgraph_required, rust_bundles_present, per_spawn_external_tools_present, mob_default_external_tools_present, default_llm_client_override_present, host_surface_mcp_allowlist_present, inherited_tool_filter_present, shell_env_present, mcp_stdio_env_present, mcp_http_headers_present, memory_required, mcp_required, resume_session_id, placed_spawn_id, placed_provision_operation_id, placed_operation_owner_session_id, effective_profile_override_present, effective_model_override_present, entry_custody, created_custody, member_work_orders_required }
             guard { self.lifecycle_phase == Phase::Running }
             guard "lifecycle_origin_open" { self.placed_completion_lifecycle_quiescing == false }
             guard "placement_absent" { placement == None }
@@ -10528,8 +10570,14 @@ macro_rules! mob_catalog_machine_dsl {
             emit SpawnMemberAdmissionResolved { admission: MobSpawnMemberAdmissionKind::MissingHostCapabilityMcp }
         }
 
-        transition BeginSpawnExecDeniedOwnerBridgeAbsent {
-            on input BeginSpawnExec { agent_identity, agent_runtime_id, fence_token, generation, profile_material_digest, external_addressable, runtime_mode, bridge_session_id, replacing, placement, workgraph_required, rust_bundles_present, per_spawn_external_tools_present, mob_default_external_tools_present, default_llm_client_override_present, host_surface_mcp_allowlist_present, inherited_tool_filter_present, shell_env_present, mcp_stdio_env_present, mcp_http_headers_present, memory_required, mcp_required, resume_session_id, placed_spawn_id, placed_provision_operation_id, placed_operation_owner_session_id, effective_profile_override_present, effective_model_override_present, entry_custody }
+        // The placed spawn requires member work orders and its placement
+        // host did not declare them. The refusal is an effect of its own,
+        // so the admission kind keeps the values it was released with.
+        // After the host's other missing capabilities, before the checks
+        // that follow them: each of those takes this requirement as
+        // satisfied.
+        transition BeginSpawnExecDeniedMissingCapabilityMemberWorkOrders {
+            on input BeginSpawnExec { agent_identity, agent_runtime_id, fence_token, generation, profile_material_digest, external_addressable, runtime_mode, bridge_session_id, replacing, placement, workgraph_required, rust_bundles_present, per_spawn_external_tools_present, mob_default_external_tools_present, default_llm_client_override_present, host_surface_mcp_allowlist_present, inherited_tool_filter_present, shell_env_present, mcp_stdio_env_present, mcp_http_headers_present, memory_required, mcp_required, resume_session_id, placed_spawn_id, placed_provision_operation_id, placed_operation_owner_session_id, effective_profile_override_present, effective_model_override_present, entry_custody, member_work_orders_required }
             guard { self.lifecycle_phase == Phase::Running }
             guard "placement_present" { placement != None }
             guard "portability_clean" {
@@ -10560,6 +10608,52 @@ macro_rules! mob_catalog_machine_dsl {
             guard "mcp_satisfied" {
                 mcp_required == false
                 || self.host_mcp.get_copied(placement.get("value")) == Some(true)
+            }
+            guard "member_work_orders_missing" {
+                member_work_orders_required == true
+                && self.host_member_work_orders.get_copied(placement.get("value")) != Some(true)
+            }
+            update {}
+            to Running
+            emit SpawnMemberWorkOrdersNotDeclared { agent_identity: agent_identity, host_id: placement.get("value") }
+        }
+
+        transition BeginSpawnExecDeniedOwnerBridgeAbsent {
+            on input BeginSpawnExec { agent_identity, agent_runtime_id, fence_token, generation, profile_material_digest, external_addressable, runtime_mode, bridge_session_id, replacing, placement, workgraph_required, rust_bundles_present, per_spawn_external_tools_present, mob_default_external_tools_present, default_llm_client_override_present, host_surface_mcp_allowlist_present, inherited_tool_filter_present, shell_env_present, mcp_stdio_env_present, mcp_http_headers_present, memory_required, mcp_required, resume_session_id, placed_spawn_id, placed_provision_operation_id, placed_operation_owner_session_id, effective_profile_override_present, effective_model_override_present, entry_custody, member_work_orders_required }
+            guard { self.lifecycle_phase == Phase::Running }
+            guard "placement_present" { placement != None }
+            guard "portability_clean" {
+                rust_bundles_present == false
+                && per_spawn_external_tools_present == false
+                && mob_default_external_tools_present == false
+                && default_llm_client_override_present == false
+                && host_surface_mcp_allowlist_present == false
+                && inherited_tool_filter_present == false
+                && workgraph_required == false
+                && shell_env_present == false
+                && mcp_stdio_env_present == false
+                && mcp_http_headers_present == false
+            }
+            guard "host_bound" { self.host_bind_phase.get_cloned(placement.get("value")) == Some(HostBindPhase::Bound) }
+            guard "autonomous_members_satisfied" {
+                runtime_mode != SpawnPolicyRuntimeMode::AutonomousHost
+                || (self.host_autonomous_members.get_copied(placement.get("value")) == Some(true)
+                    && self.host_durable_sessions.get_copied(placement.get("value")) == Some(true)
+                    && self.host_tracked_input_cancel.get_copied(placement.get("value")) == Some(true)
+                    && self.host_protocol_min.get_copied(placement.get("value")).get("value") <= 4
+                    && self.host_protocol_max.get_copied(placement.get("value")).get("value") >= 4)
+            }
+            guard "memory_store_satisfied" {
+                memory_required == false
+                || self.host_memory_store.get_copied(placement.get("value")) == Some(true)
+            }
+            guard "mcp_satisfied" {
+                mcp_required == false
+                || self.host_mcp.get_copied(placement.get("value")) == Some(true)
+            }
+            guard "member_work_orders_satisfied" {
+                member_work_orders_required == false
+                || self.host_member_work_orders.get_copied(placement.get("value")) == Some(true)
             }
             guard "owner_bridge_absent" { self.owner_bridge_session_id == None }
             update {}
@@ -10568,7 +10662,7 @@ macro_rules! mob_catalog_machine_dsl {
         }
 
         transition BeginSpawnExecDeniedResumePlacementMismatch {
-            on input BeginSpawnExec { agent_identity, agent_runtime_id, fence_token, generation, profile_material_digest, external_addressable, runtime_mode, bridge_session_id, replacing, placement, workgraph_required, rust_bundles_present, per_spawn_external_tools_present, mob_default_external_tools_present, default_llm_client_override_present, host_surface_mcp_allowlist_present, inherited_tool_filter_present, shell_env_present, mcp_stdio_env_present, mcp_http_headers_present, memory_required, mcp_required, resume_session_id, placed_spawn_id, placed_provision_operation_id, placed_operation_owner_session_id, effective_profile_override_present, effective_model_override_present, entry_custody }
+            on input BeginSpawnExec { agent_identity, agent_runtime_id, fence_token, generation, profile_material_digest, external_addressable, runtime_mode, bridge_session_id, replacing, placement, workgraph_required, rust_bundles_present, per_spawn_external_tools_present, mob_default_external_tools_present, default_llm_client_override_present, host_surface_mcp_allowlist_present, inherited_tool_filter_present, shell_env_present, mcp_stdio_env_present, mcp_http_headers_present, memory_required, mcp_required, resume_session_id, placed_spawn_id, placed_provision_operation_id, placed_operation_owner_session_id, effective_profile_override_present, effective_model_override_present, entry_custody, member_work_orders_required }
             guard { self.lifecycle_phase == Phase::Running }
             guard "placement_present" { placement != None }
             guard "portability_clean" {
@@ -10599,6 +10693,10 @@ macro_rules! mob_catalog_machine_dsl {
             guard "mcp_satisfied" {
                 mcp_required == false
                 || self.host_mcp.get_copied(placement.get("value")) == Some(true)
+            }
+            guard "member_work_orders_satisfied" {
+                member_work_orders_required == false
+                || self.host_member_work_orders.get_copied(placement.get("value")) == Some(true)
             }
             guard "owner_bridge_present" { self.owner_bridge_session_id != None }
             // §19.L1 controlling-side check: the resume session id is bound in
@@ -10616,7 +10714,7 @@ macro_rules! mob_catalog_machine_dsl {
         }
 
         transition BeginSpawnExecDeniedDigestAbsent {
-            on input BeginSpawnExec { agent_identity, agent_runtime_id, fence_token, generation, profile_material_digest, external_addressable, runtime_mode, bridge_session_id, replacing, placement, workgraph_required, rust_bundles_present, per_spawn_external_tools_present, mob_default_external_tools_present, default_llm_client_override_present, host_surface_mcp_allowlist_present, inherited_tool_filter_present, shell_env_present, mcp_stdio_env_present, mcp_http_headers_present, memory_required, mcp_required, resume_session_id, placed_spawn_id, placed_provision_operation_id, placed_operation_owner_session_id, effective_profile_override_present, effective_model_override_present, entry_custody }
+            on input BeginSpawnExec { agent_identity, agent_runtime_id, fence_token, generation, profile_material_digest, external_addressable, runtime_mode, bridge_session_id, replacing, placement, workgraph_required, rust_bundles_present, per_spawn_external_tools_present, mob_default_external_tools_present, default_llm_client_override_present, host_surface_mcp_allowlist_present, inherited_tool_filter_present, shell_env_present, mcp_stdio_env_present, mcp_http_headers_present, memory_required, mcp_required, resume_session_id, placed_spawn_id, placed_provision_operation_id, placed_operation_owner_session_id, effective_profile_override_present, effective_model_override_present, entry_custody, member_work_orders_required }
             guard { self.lifecycle_phase == Phase::Running }
             guard "placement_present" { placement != None }
             guard "portability_clean" {
@@ -10647,6 +10745,10 @@ macro_rules! mob_catalog_machine_dsl {
             guard "mcp_satisfied" {
                 mcp_required == false
                 || self.host_mcp.get_copied(placement.get("value")) == Some(true)
+            }
+            guard "member_work_orders_satisfied" {
+                member_work_orders_required == false
+                || self.host_member_work_orders.get_copied(placement.get("value")) == Some(true)
             }
             guard "owner_bridge_present" { self.owner_bridge_session_id != None }
             guard "resume_placement_consistent" {
@@ -10668,7 +10770,7 @@ macro_rules! mob_catalog_machine_dsl {
         // enters the MaterializePending rung, records placement, and hands
         // the materialization request to the shell.
         transition BeginSpawnExecRemote {
-            on input BeginSpawnExec { agent_identity, agent_runtime_id, fence_token, generation, profile_material_digest, external_addressable, runtime_mode, bridge_session_id, replacing, placement, workgraph_required, rust_bundles_present, per_spawn_external_tools_present, mob_default_external_tools_present, default_llm_client_override_present, host_surface_mcp_allowlist_present, inherited_tool_filter_present, shell_env_present, mcp_stdio_env_present, mcp_http_headers_present, memory_required, mcp_required, resume_session_id, placed_spawn_id, placed_provision_operation_id, placed_operation_owner_session_id, effective_profile_override_present, effective_model_override_present, entry_custody, created_custody }
+            on input BeginSpawnExec { agent_identity, agent_runtime_id, fence_token, generation, profile_material_digest, external_addressable, runtime_mode, bridge_session_id, replacing, placement, workgraph_required, rust_bundles_present, per_spawn_external_tools_present, mob_default_external_tools_present, default_llm_client_override_present, host_surface_mcp_allowlist_present, inherited_tool_filter_present, shell_env_present, mcp_stdio_env_present, mcp_http_headers_present, memory_required, mcp_required, resume_session_id, placed_spawn_id, placed_provision_operation_id, placed_operation_owner_session_id, effective_profile_override_present, effective_model_override_present, entry_custody, created_custody, member_work_orders_required }
             guard { self.lifecycle_phase == Phase::Running }
             guard "lifecycle_origin_open" { self.placed_completion_lifecycle_quiescing == false }
             guard "placement_present" { placement != None }
@@ -10744,6 +10846,10 @@ macro_rules! mob_catalog_machine_dsl {
                 mcp_required == false
                 || self.host_mcp.get_copied(placement.get("value")) == Some(true)
             }
+            guard "member_work_orders_satisfied" {
+                member_work_orders_required == false
+                || self.host_member_work_orders.get_copied(placement.get("value")) == Some(true)
+            }
             guard "owner_bridge_present" { self.owner_bridge_session_id != None }
             guard "operation_owner_is_owner_bridge" {
                 placed_operation_owner_session_id == self.owner_bridge_session_id
@@ -10785,6 +10891,15 @@ macro_rules! mob_catalog_machine_dsl {
                     self.spawn_exec_created_custody.insert(agent_identity);
                 }
                 self.member_placement.insert(agent_identity, placement.get("value"));
+                // The member is held as admitted with the requirement of
+                // member work orders exactly while this placement entry
+                // stands: a placed spawn that requires nothing ends what
+                // an earlier placement of the identity left.
+                if member_work_orders_required {
+                    self.placed_members_with_work_orders.insert(agent_identity);
+                } else {
+                    self.placed_members_with_work_orders.remove(agent_identity);
+                }
                 self.pending_placed_spawn_ids.insert(agent_identity, placed_spawn_id.get("value"));
                 self.pending_placed_spawn_generations.insert(agent_identity, generation);
                 self.pending_placed_spawn_fence_tokens.insert(agent_identity, fence_token);
@@ -10989,6 +11104,7 @@ macro_rules! mob_catalog_machine_dsl {
                     self.pending_placed_spawn_provision_operation_ids.remove(obligation.agent_identity);
                     self.pending_placed_spawn_operation_owner_session_ids.remove(obligation.agent_identity);
                     self.member_placement.remove(obligation.agent_identity);
+                    self.placed_members_with_work_orders.remove(obligation.agent_identity);
                     self.member_materialization_failures.remove(obligation.agent_identity);
                 } else {
                     self.current_placed_spawn_ids.remove(obligation.agent_identity);
@@ -11168,7 +11284,7 @@ macro_rules! mob_catalog_machine_dsl {
         // exact placed member in one transition. In particular, recovery does
         // not replay the Begin/Commit spawn ladder or create a new attempt.
         transition RecoverCommittedPlacedSpawnRunning {
-            on signal RecoverCommittedPlacedSpawn { spawn_id, agent_identity, agent_runtime_id, generation, fence_token, host_id, host_binding_generation, member_session_id, member_peer_endpoint, profile_name, runtime_mode, external_addressable, provision_operation_id, operation_owner_session_id }
+            on signal RecoverCommittedPlacedSpawn { spawn_id, agent_identity, agent_runtime_id, generation, fence_token, host_id, host_binding_generation, member_session_id, member_peer_endpoint, profile_name, runtime_mode, external_addressable, provision_operation_id, operation_owner_session_id, member_work_orders }
             guard { self.lifecycle_phase == Phase::Running }
             guard "owner_bridge_present" { self.owner_bridge_session_id != None }
             guard "operation_owner_is_owner_bridge" { self.owner_bridge_session_id == Some(operation_owner_session_id) }
@@ -11257,6 +11373,13 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_peer_ids.insert(agent_identity, mob_machine_member_peer_endpoint_peer_id(member_peer_endpoint));
                 self.member_peer_endpoints.insert(agent_identity, member_peer_endpoint);
                 self.member_placement.insert(agent_identity, host_id);
+                // The committed carrier states whether its spawn required
+                // member work orders.
+                if member_work_orders {
+                    self.placed_members_with_work_orders.insert(agent_identity);
+                } else {
+                    self.placed_members_with_work_orders.remove(agent_identity);
+                }
                 self.current_placed_spawn_ids.insert(agent_identity, spawn_id);
                 self.current_placed_spawn_host_binding_generations.insert(agent_identity, host_binding_generation);
                 self.current_placed_spawn_provision_operation_ids.insert(agent_identity, provision_operation_id);
@@ -12483,6 +12606,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.external_member_rebind_capability.remove(agent_identity);
                 self.members_to_retire.remove(agent_identity);
                 self.member_placement.remove(agent_identity);
+                self.placed_members_with_work_orders.remove(agent_identity);
                 self.placed_retirement_quiesce.remove(agent_runtime_id);
                 self.member_materialization_failures.remove(agent_identity);
                 if preservation_started && preserve_machine_topology == false {
@@ -12668,6 +12792,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.external_member_rebind_capability.remove(agent_identity);
                 self.members_to_retire.remove(agent_identity);
                 self.member_placement.remove(agent_identity);
+                self.placed_members_with_work_orders.remove(agent_identity);
                 self.placed_retirement_quiesce.remove(agent_runtime_id);
                 self.member_materialization_failures.remove(agent_identity);
                 if preservation_started && preserve_machine_topology == false {
@@ -16084,6 +16209,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_rotation_targets.remove(agent_identity);
                 self.member_rotation_profile_names.remove(agent_identity);
                 self.member_placement.remove(agent_identity);
+                self.placed_members_with_work_orders.remove(agent_identity);
                 self.placed_retirement_quiesce.remove(agent_runtime_id);
                 self.member_materialization_failures.remove(agent_identity);
                 self.pending_respawn_topology.remove(agent_identity);
@@ -16206,6 +16332,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_rotation_targets.remove(agent_identity);
                 self.member_rotation_profile_names.remove(agent_identity);
                 self.member_placement.remove(agent_identity);
+                self.placed_members_with_work_orders.remove(agent_identity);
                 self.placed_retirement_quiesce.remove(agent_runtime_id);
                 self.member_materialization_failures.remove(agent_identity);
                 if self.pending_respawn_topology.contains(agent_identity) == false {
@@ -16350,6 +16477,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_rotation_targets.remove(agent_identity);
                 self.member_rotation_profile_names.remove(agent_identity);
                 self.member_placement.remove(agent_identity);
+                self.placed_members_with_work_orders.remove(agent_identity);
                 self.placed_retirement_quiesce.remove(agent_runtime_id);
                 self.member_materialization_failures.remove(agent_identity);
                 self.pending_respawn_topology.remove(agent_identity);
@@ -16492,6 +16620,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_rotation_targets.remove(agent_identity);
                 self.member_rotation_profile_names.remove(agent_identity);
                 self.member_placement.remove(agent_identity);
+                self.placed_members_with_work_orders.remove(agent_identity);
                 self.placed_retirement_quiesce.remove(agent_runtime_id);
                 self.member_materialization_failures.remove(agent_identity);
                 self.pending_respawn_topology.remove(agent_identity);
@@ -16606,6 +16735,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_rotation_targets.remove(agent_identity);
                 self.member_rotation_profile_names.remove(agent_identity);
                 self.member_placement.remove(agent_identity);
+                self.placed_members_with_work_orders.remove(agent_identity);
                 self.placed_retirement_quiesce.remove(agent_runtime_id);
                 self.member_materialization_failures.remove(agent_identity);
                 if self.pending_respawn_topology.contains(agent_identity) == false {
@@ -16743,6 +16873,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_rotation_targets.remove(agent_identity);
                 self.member_rotation_profile_names.remove(agent_identity);
                 self.member_placement.remove(agent_identity);
+                self.placed_members_with_work_orders.remove(agent_identity);
                 self.placed_retirement_quiesce.remove(agent_runtime_id);
                 self.member_materialization_failures.remove(agent_identity);
                 self.pending_respawn_topology.remove(agent_identity);
@@ -16874,6 +17005,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_rotation_targets.remove(agent_identity);
                 self.member_rotation_profile_names.remove(agent_identity);
                 self.member_placement.remove(agent_identity);
+                self.placed_members_with_work_orders.remove(agent_identity);
                 self.member_materialization_failures.remove(agent_identity);
                 if preserve_machine_topology && self.abandoned_respawn_topology.get_copied(agent_identity) != Some(generation) {
                     if self.pending_respawn_topology.contains(agent_identity) == false {
@@ -17024,6 +17156,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_rotation_targets.remove(agent_identity);
                 self.member_rotation_profile_names.remove(agent_identity);
                 self.member_placement.remove(agent_identity);
+                self.placed_members_with_work_orders.remove(agent_identity);
                 self.member_materialization_failures.remove(agent_identity);
                 if preserve_machine_topology && self.abandoned_respawn_topology.get_copied(agent_identity) != Some(generation) {
                     if self.pending_respawn_topology.contains(agent_identity) == false {
@@ -17261,6 +17394,7 @@ macro_rules! mob_catalog_machine_dsl {
                 // §19.L4 teardown completeness: destroy-retirement clears the
                 // placement and materialization-failure facts too.
                 self.member_placement.remove(agent_identity);
+                self.placed_members_with_work_orders.remove(agent_identity);
                 self.placed_retirement_quiesce.remove(agent_runtime_id);
                 self.member_materialization_failures.remove(agent_identity);
                 self.topology_epoch += 1;
@@ -17370,6 +17504,7 @@ macro_rules! mob_catalog_machine_dsl {
                 // §19.L4 teardown completeness: destroy-retirement clears the
                 // placement and materialization-failure facts too.
                 self.member_placement.remove(agent_identity);
+                self.placed_members_with_work_orders.remove(agent_identity);
                 self.placed_retirement_quiesce.remove(agent_runtime_id);
                 self.member_materialization_failures.remove(agent_identity);
                 self.topology_epoch += 1;
@@ -17473,6 +17608,7 @@ macro_rules! mob_catalog_machine_dsl {
                 // §19.L4 teardown completeness: destroy-retirement clears the
                 // placement and materialization-failure facts too.
                 self.member_placement.remove(agent_identity);
+                self.placed_members_with_work_orders.remove(agent_identity);
                 self.placed_retirement_quiesce.remove(agent_runtime_id);
                 self.member_materialization_failures.remove(agent_identity);
                 self.topology_epoch += 1;
@@ -17575,6 +17711,7 @@ macro_rules! mob_catalog_machine_dsl {
                 // §19.L4 teardown completeness: destroy-retirement clears the
                 // placement and materialization-failure facts too.
                 self.member_placement.remove(agent_identity);
+                self.placed_members_with_work_orders.remove(agent_identity);
                 self.placed_retirement_quiesce.remove(agent_runtime_id);
                 self.member_materialization_failures.remove(agent_identity);
                 self.topology_epoch += 1;
@@ -17692,6 +17829,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_rotation_targets.remove(agent_identity);
                 self.member_rotation_profile_names.remove(agent_identity);
                 self.member_placement.remove(agent_identity);
+                self.placed_members_with_work_orders.remove(agent_identity);
                 self.member_materialization_failures.remove(agent_identity);
                 self.topology_epoch += 1;
                 // Operator instructions: an unseat drops the member's delivery
@@ -17814,6 +17952,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_rotation_targets.remove(agent_identity);
                 self.member_rotation_profile_names.remove(agent_identity);
                 self.member_placement.remove(agent_identity);
+                self.placed_members_with_work_orders.remove(agent_identity);
                 self.member_materialization_failures.remove(agent_identity);
                 self.topology_epoch += 1;
                 // Operator instructions: an unseat drops the member's delivery
@@ -20380,7 +20519,7 @@ macro_rules! mob_catalog_machine_dsl {
         }
 
         transition CommitHostBind {
-            on input CommitHostBind { host_id, pubkey, endpoint, epoch, binding_generation, protocol_min, protocol_max, engine_version, durable_sessions, autonomous_members, hard_cancel_member, tracked_input_cancel, memory_store, mcp, resolvable_providers, approval_forwarding, live_endpoint }
+            on input CommitHostBind { host_id, pubkey, endpoint, epoch, binding_generation, protocol_min, protocol_max, engine_version, durable_sessions, autonomous_members, hard_cancel_member, tracked_input_cancel, memory_store, mcp, resolvable_providers, approval_forwarding, live_endpoint, member_work_orders }
             guard { self.lifecycle_phase == Phase::Running }
             guard "bind_requested" {
                 self.host_bind_phase.get_cloned(host_id) == Some(HostBindPhase::Requested)
@@ -20424,6 +20563,14 @@ macro_rules! mob_catalog_machine_dsl {
                     )
                 )
             }
+            // A host does not drop its declaration of member work orders
+            // while a member admitted under it is placed there: those
+            // members are retired first, or the host declares it again.
+            guard "member_work_orders_contract_preserved" {
+                member_work_orders == true
+                || !exists(identity in self.placed_members_with_work_orders,
+                    self.member_placement.get_cloned(identity) == Some(host_id))
+            }
             update {
                 self.replacement_host_bind_endpoints.remove(host_id);
                 self.replacement_host_binding_generations.remove(host_id);
@@ -20444,6 +20591,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.host_mcp.insert(host_id, mcp);
                 self.host_resolvable_providers.insert(host_id, resolvable_providers);
                 self.host_approval_forwarding.insert(host_id, approval_forwarding);
+                self.host_member_work_orders.insert(host_id, member_work_orders);
                 if live_endpoint != None {
                     self.host_live_endpoints.insert(host_id, live_endpoint.get("value"));
                 } else {
@@ -20457,7 +20605,7 @@ macro_rules! mob_catalog_machine_dsl {
         // Epoch monotonicity is strict here: a rebind at or below the
         // recorded epoch fires no transition (typed machine rejection).
         transition HostRebound {
-            on input HostRebound { host_id, epoch, binding_generation, protocol_min, protocol_max, engine_version, durable_sessions, autonomous_members, hard_cancel_member, tracked_input_cancel, memory_store, mcp, resolvable_providers, approval_forwarding, live_endpoint }
+            on input HostRebound { host_id, epoch, binding_generation, protocol_min, protocol_max, engine_version, durable_sessions, autonomous_members, hard_cancel_member, tracked_input_cancel, memory_store, mcp, resolvable_providers, approval_forwarding, live_endpoint, member_work_orders }
             guard { self.lifecycle_phase == Phase::Running }
             guard "host_bound" { self.host_bind_phase.get_cloned(host_id) == Some(HostBindPhase::Bound) }
             guard "binding_generation_exact" { self.host_binding_generations.get_copied(host_id) == Some(binding_generation) }
@@ -20492,6 +20640,14 @@ macro_rules! mob_catalog_machine_dsl {
                     )
                 )
             }
+            // A host does not drop its declaration of member work orders
+            // while a member admitted under it is placed there: those
+            // members are retired first, or the host declares it again.
+            guard "member_work_orders_contract_preserved" {
+                member_work_orders == true
+                || !exists(identity in self.placed_members_with_work_orders,
+                    self.member_placement.get_cloned(identity) == Some(host_id))
+            }
             update {
                 self.host_authority_epochs.insert(host_id, epoch);
                 self.host_protocol_min.insert(host_id, protocol_min);
@@ -20505,6 +20661,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.host_mcp.insert(host_id, mcp);
                 self.host_resolvable_providers.insert(host_id, resolvable_providers);
                 self.host_approval_forwarding.insert(host_id, approval_forwarding);
+                self.host_member_work_orders.insert(host_id, member_work_orders);
                 if live_endpoint != None {
                     self.host_live_endpoints.insert(host_id, live_endpoint.get("value"));
                 } else {
@@ -20516,7 +20673,7 @@ macro_rules! mob_catalog_machine_dsl {
         }
 
         transition RefreshHostCapabilities {
-            on input RefreshHostCapabilities { host_id, epoch, binding_generation, protocol_min, protocol_max, engine_version, durable_sessions, autonomous_members, hard_cancel_member, tracked_input_cancel, memory_store, mcp, resolvable_providers, approval_forwarding, live_endpoint }
+            on input RefreshHostCapabilities { host_id, epoch, binding_generation, protocol_min, protocol_max, engine_version, durable_sessions, autonomous_members, hard_cancel_member, tracked_input_cancel, memory_store, mcp, resolvable_providers, approval_forwarding, live_endpoint, member_work_orders }
             guard { self.lifecycle_phase == Phase::Running }
             guard "host_bound" { self.host_bind_phase.get_cloned(host_id) == Some(HostBindPhase::Bound) }
             guard "host_epoch_exact" { self.host_authority_epochs.get_copied(host_id) == Some(epoch) }
@@ -20551,6 +20708,14 @@ macro_rules! mob_catalog_machine_dsl {
                     )
                 )
             }
+            // A host does not drop its declaration of member work orders
+            // while a member admitted under it is placed there: those
+            // members are retired first, or the host declares it again.
+            guard "member_work_orders_contract_preserved" {
+                member_work_orders == true
+                || !exists(identity in self.placed_members_with_work_orders,
+                    self.member_placement.get_cloned(identity) == Some(host_id))
+            }
             update {
                 self.host_protocol_min.insert(host_id, protocol_min);
                 self.host_protocol_max.insert(host_id, protocol_max);
@@ -20563,6 +20728,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.host_mcp.insert(host_id, mcp);
                 self.host_resolvable_providers.insert(host_id, resolvable_providers);
                 self.host_approval_forwarding.insert(host_id, approval_forwarding);
+                self.host_member_work_orders.insert(host_id, member_work_orders);
                 if live_endpoint != None {
                     self.host_live_endpoints.insert(host_id, live_endpoint.get("value"));
                 } else {
@@ -20611,6 +20777,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.host_mcp.remove(host_id);
                 self.host_resolvable_providers.remove(host_id);
                 self.host_approval_forwarding.remove(host_id);
+                self.host_member_work_orders.remove(host_id);
                 self.host_live_endpoints.remove(host_id);
             }
             to Running
@@ -20675,6 +20842,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.host_mcp.remove(host_id);
                 self.host_resolvable_providers.remove(host_id);
                 self.host_approval_forwarding.remove(host_id);
+                self.host_member_work_orders.remove(host_id);
                 self.host_live_endpoints.remove(host_id);
             }
             to Stopped
@@ -20720,6 +20888,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.host_mcp.remove(host_id);
                 self.host_resolvable_providers.remove(host_id);
                 self.host_approval_forwarding.remove(host_id);
+                self.host_member_work_orders.remove(host_id);
                 self.host_live_endpoints.remove(host_id);
             }
             to Completed
@@ -20785,7 +20954,7 @@ macro_rules! mob_catalog_machine_dsl {
         // the live endpoint (absent = live-incapable, no shadow boolean).
         transition RecoverHostBinding {
             per_phase [Running, Stopped, Completed, Destroyed]
-            on signal RecoverHostBinding { host_id, pubkey, endpoint, epoch, binding_generation, protocol_min, protocol_max, engine_version, durable_sessions, autonomous_members, hard_cancel_member, tracked_input_cancel, memory_store, mcp, resolvable_providers, approval_forwarding, live_endpoint }
+            on signal RecoverHostBinding { host_id, pubkey, endpoint, epoch, binding_generation, protocol_min, protocol_max, engine_version, durable_sessions, autonomous_members, hard_cancel_member, tracked_input_cancel, memory_store, mcp, resolvable_providers, approval_forwarding, live_endpoint, member_work_orders }
             guard "host_untracked" { self.host_bind_phase.contains_key(host_id) == false }
             guard "binding_generation_not_regressed" {
                 self.host_binding_generation_highwater.contains_key(host_id) == false
@@ -20810,6 +20979,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.host_mcp.insert(host_id, mcp);
                 self.host_resolvable_providers.insert(host_id, resolvable_providers);
                 self.host_approval_forwarding.insert(host_id, approval_forwarding);
+                self.host_member_work_orders.insert(host_id, member_work_orders);
                 if live_endpoint != None {
                     self.host_live_endpoints.insert(host_id, live_endpoint.get("value"));
                 } else {
@@ -29984,6 +30154,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_placed_kickoff_outcome_errors.remove(agent_identity);
                 self.member_placed_kickoff_closure_kinds.remove(agent_identity);
                 self.member_placement.remove(agent_identity);
+                self.placed_members_with_work_orders.remove(agent_identity);
                 self.member_materialization_failures.remove(agent_identity);
                 self.spawn_profile_authority_profile_names.remove(agent_identity);
                 self.spawn_profile_authority_models.remove(agent_identity);
@@ -30327,6 +30498,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_restore_failures.remove(agent_identity);
                 self.member_restore_failure_codes.remove(agent_identity);
                 self.member_placement.remove(agent_identity);
+                self.placed_members_with_work_orders.remove(agent_identity);
                 self.placed_retirement_quiesce.remove(agent_runtime_id);
                 self.member_materialization_failures.remove(agent_identity);
                 self.pending_respawn_topology.remove(agent_identity);
@@ -30544,6 +30716,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_restore_failures.remove(agent_identity);
                 self.member_restore_failure_codes.remove(agent_identity);
                 self.member_placement.remove(agent_identity);
+                self.placed_members_with_work_orders.remove(agent_identity);
                 self.placed_retirement_quiesce.remove(agent_runtime_id);
                 self.member_materialization_failures.remove(agent_identity);
                 self.pending_respawn_topology.remove(agent_identity);
@@ -31334,6 +31507,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_restore_failures.remove(agent_identity);
                 self.member_restore_failure_codes.remove(agent_identity);
                 self.member_placement.remove(agent_identity);
+                self.placed_members_with_work_orders.remove(agent_identity);
                 self.placed_retirement_quiesce.remove(agent_runtime_id);
                 self.member_materialization_failures.remove(agent_identity);
                 self.pending_respawn_topology.remove(agent_identity);
@@ -31562,6 +31736,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_restore_failures.remove(agent_identity);
                 self.member_restore_failure_codes.remove(agent_identity);
                 self.member_placement.remove(agent_identity);
+                self.placed_members_with_work_orders.remove(agent_identity);
                 self.placed_retirement_quiesce.remove(agent_runtime_id);
                 self.member_materialization_failures.remove(agent_identity);
                 self.pending_respawn_topology.remove(agent_identity);
@@ -37813,6 +37988,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_rotation_targets.remove(agent_identity);
                 self.member_rotation_profile_names.remove(agent_identity);
                 self.member_placement.remove(agent_identity);
+                self.placed_members_with_work_orders.remove(agent_identity);
                 self.placed_retirement_quiesce.remove(agent_runtime_id);
                 self.member_materialization_failures.remove(agent_identity);
                 if self.pending_respawn_topology.contains(agent_identity) == false {
@@ -37939,6 +38115,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_rotation_targets.remove(agent_identity);
                 self.member_rotation_profile_names.remove(agent_identity);
                 self.member_placement.remove(agent_identity);
+                self.placed_members_with_work_orders.remove(agent_identity);
                 self.placed_retirement_quiesce.remove(agent_runtime_id);
                 self.member_materialization_failures.remove(agent_identity);
                 if self.pending_respawn_topology.contains(agent_identity) == false {

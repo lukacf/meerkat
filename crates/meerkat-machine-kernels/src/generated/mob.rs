@@ -11213,8 +11213,10 @@ pub struct State {
     pub host_resolvable_providers:
         std::collections::BTreeMap<HostId, std::collections::BTreeSet<String>>,
     pub host_approval_forwarding: std::collections::BTreeMap<HostId, bool>,
+    pub host_member_work_orders: std::collections::BTreeMap<HostId, bool>,
     pub host_live_endpoints: std::collections::BTreeMap<HostId, LiveWsEndpointUrl>,
     pub member_placement: std::collections::BTreeMap<AgentIdentity, HostId>,
+    pub placed_members_with_work_orders: std::collections::BTreeSet<AgentIdentity>,
     pub pending_placed_spawn_ids: std::collections::BTreeMap<AgentIdentity, PlacedSpawnId>,
     pub pending_placed_spawn_generations: std::collections::BTreeMap<AgentIdentity, Generation>,
     pub pending_placed_spawn_fence_tokens: std::collections::BTreeMap<AgentIdentity, FenceToken>,
@@ -11509,6 +11511,7 @@ pub mod inputs {
         pub effective_model_override_present: bool,
         pub entry_custody: bool,
         pub created_custody: bool,
+        pub member_work_orders_required: bool,
     }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct CommitSpawnMembership {
@@ -11945,6 +11948,7 @@ pub mod inputs {
         pub resolvable_providers: std::collections::BTreeSet<String>,
         pub approval_forwarding: bool,
         pub live_endpoint: Option<LiveWsEndpointUrl>,
+        pub member_work_orders: bool,
     }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct HostRebound {
@@ -11963,6 +11967,7 @@ pub mod inputs {
         pub resolvable_providers: std::collections::BTreeSet<String>,
         pub approval_forwarding: bool,
         pub live_endpoint: Option<LiveWsEndpointUrl>,
+        pub member_work_orders: bool,
     }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct RefreshHostCapabilities {
@@ -11981,6 +11986,7 @@ pub mod inputs {
         pub resolvable_providers: std::collections::BTreeSet<String>,
         pub approval_forwarding: bool,
         pub live_endpoint: Option<LiveWsEndpointUrl>,
+        pub member_work_orders: bool,
     }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct RevokeHost {
@@ -14225,6 +14231,7 @@ pub mod signals {
         pub resolvable_providers: std::collections::BTreeSet<String>,
         pub approval_forwarding: bool,
         pub live_endpoint: Option<LiveWsEndpointUrl>,
+        pub member_work_orders: bool,
     }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct RecoverHostBindingGenerationHighwater {
@@ -14295,6 +14302,7 @@ pub mod signals {
         pub external_addressable: bool,
         pub provision_operation_id: String,
         pub operation_owner_session_id: SessionId,
+        pub member_work_orders: bool,
     }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct RecoverPlacedCarrierCleanup {
@@ -16169,6 +16177,11 @@ pub mod effects {
     pub struct ExplicitResumeMemberOperationOwnerEnded {
         pub agent_identity: AgentIdentity,
     }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct SpawnMemberWorkOrdersNotDeclared {
+        pub agent_identity: AgentIdentity,
+        pub host_id: HostId,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -16396,6 +16409,7 @@ pub enum Effect {
     ),
     MemberWakeRefusedOperationOwnerEnded(effects::MemberWakeRefusedOperationOwnerEnded),
     ExplicitResumeMemberOperationOwnerEnded(effects::ExplicitResumeMemberOperationOwnerEnded),
+    SpawnMemberWorkOrdersNotDeclared(effects::SpawnMemberWorkOrdersNotDeclared),
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum EffectKind {
@@ -16614,6 +16628,7 @@ pub enum EffectKind {
     MemberLiveMaterializationOperationOwnerEnded,
     MemberWakeRefusedOperationOwnerEnded,
     ExplicitResumeMemberOperationOwnerEnded,
+    SpawnMemberWorkOrdersNotDeclared,
 }
 
 pub mod command_capabilities {
@@ -18857,6 +18872,7 @@ pub enum TransitionId {
     ResolvePlacedMemberRetirementQuiesceStopped,
     RevokeHostNotRunningStopped,
     RevokeHostNotRunningCompleted,
+    BeginSpawnExecDeniedMissingCapabilityMemberWorkOrders,
 }
 #[allow(non_camel_case_types)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -19185,8 +19201,10 @@ pub fn initial_state() -> State {
         host_mcp: Default::default(),
         host_resolvable_providers: Default::default(),
         host_approval_forwarding: Default::default(),
+        host_member_work_orders: Default::default(),
         host_live_endpoints: Default::default(),
         member_placement: Default::default(),
+        placed_members_with_work_orders: Default::default(),
         pending_placed_spawn_ids: Default::default(),
         pending_placed_spawn_generations: Default::default(),
         pending_placed_spawn_fence_tokens: Default::default(),

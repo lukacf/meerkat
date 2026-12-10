@@ -1211,9 +1211,12 @@ checkout: the published `meerkat-meta` 0.9.18 archive omits the `tests/`
 directory and the test-only source files named in its package manifest.
 
 In the release workflows of Meta and Connect the release-mode build runs
-through `scripts/run-memory-limited`: it tops swap up to 16 GiB, runs the
-build in a control group that may hold the runner's memory less 2 GiB, so
-that a build that outgrows a hosted runner pages or fails with its log and
+through `scripts/run-memory-limited`. So do the Windows cross-build of the
+release binaries and three nightly lanes, each of which can need more memory
+than a hosted runner has: the workspace unit lane, clippy across all targets
+and the release packaging dry-run. The script tops swap up to 16 GiB, runs
+the build in a control group that may hold the runner's memory less 2 GiB,
+so that a build that outgrows a hosted runner pages or fails with its log and
 does not take the runner with it, and prints a memory reading into the
 step's log every 60 seconds and once more when the build has ended
 (`scripts/sample-build-memory`). Where the swap cannot be topped up it sets
@@ -1222,6 +1225,18 @@ reason: the limit takes 2 GiB of the runner's memory from the build, and
 only the swap makes up for it.
 `scripts/test_run_memory_limited.py` holds the script's contract and runs
 with the release doctor's contract test on every pull request.
+
+Meta's gateway build legs run without that limit (the Linux legs build in a
+container, where it cannot be set), so they only read: a step before the
+build starts a sampler, and the step after it stops the sampler and prints
+one reading for each minute, the reading for the moment the build ended and
+a summary of the extremes, also when the build failed. The Linux legs use
+`scripts/sample-build-memory` and the macOS legs
+`scripts/sample-build-memory-macos`, which reads `vm_stat`, `sysctl`, `ps`
+and `df` and whose contract is `scripts/test_sample_build_memory_macos.py`.
+Neither step can fail a leg or hold it beyond its own limit of a few
+minutes. A reading names a process by its file name and a compiler by its
+crate, never by a command line. The Windows leg is not read.
 
 `rkat`'s docs-examples test parses
 `crates/meerkat-cli/tests/fixtures/doc_examples.txt`, which the package

@@ -1411,9 +1411,13 @@ pub enum LiveSidebandObservationKind {
     /// The user turn about to finish continues the utterance of
     /// `delegation`, which the provider created while this user's turn was
     /// open (a pause mid-sentence); it is the next user turn with words to
-    /// finish before any other client delegation. Provider evidence only:
-    /// steering it into the delegation's worker requires generated steer
-    /// authority. Emitted immediately before the turn's `TurnFinished`.
+    /// finish before any other client delegation, and the user's speech from
+    /// the delegated words to the end of this turn holds no pause longer
+    /// than a sentence does (1.6 s between one word's end and the next
+    /// word's start on the session timeline). Words spoken after such a
+    /// pause are an ordinary turn. Provider evidence only: steering it into
+    /// the delegation's worker requires generated steer authority. Emitted
+    /// immediately before the turn's `TurnFinished`.
     UserTurnContinuesDelegation {
         turn: LiveSidebandTurnRef,
         delegation: LiveSidebandDelegationRef,

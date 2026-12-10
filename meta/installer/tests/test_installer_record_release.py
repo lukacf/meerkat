@@ -403,7 +403,7 @@ def test_the_installed_binaries_are_the_ones_checked_first(tmp_path):
             recorder.require_installed_binaries(team, checked)
 
 
-def live_helpers(monkeypatch, installed, calls):
+def live_helpers(monkeypatch, installed, calls, *, migrates=True):
     """Stand-ins for the live rows' helpers the first start uses: nothing is compiled, installed or started."""
     live = types.ModuleType("installer_live_agent_team")
 
@@ -421,7 +421,8 @@ def live_helpers(monkeypatch, installed, calls):
             assert (team / ".bin/meta_gateway").read_text() == recorder.SHIM
             assert (team / ".bin/meta_gateway").stat().st_mode & 0o777 == 0o700
             assert (team / ".bin/meta_gateway.release").read_bytes() == installed["meta_gateway"]
-            (team / ".mobkit/state-before-apply").mkdir(parents=True)
+            if migrates:
+                (team / ".mobkit/state-before-apply").mkdir(parents=True)
 
     live.export, live.run = export, run
     live.use_placeholder_key = lambda team: calls.append("placeholder-key")
@@ -445,6 +446,14 @@ def test_the_team_is_not_started_with_other_binaries_than_the_ones_checked(tmp_p
     work = tmp_path / "same"
     assert recorder.HostedSteps().boot(inputs, work, tmp_path / "logs") == work / "team/.mobkit/state-before-apply"
     assert calls == ["export", install, "placeholder-key", start]
+    assert (work / "team/.bin/meta_gateway").read_bytes() == release.binaries["meta_gateway"]
+    assert not (work / "team/.bin/meta_gateway.release").exists()
+    # A start that applied no storage migration kept no state from before it: nothing is recorded from it,
+    # and the release's tool is back in its place all the same.
+    live_helpers(monkeypatch, dict(release.binaries), [], migrates=False)
+    work = tmp_path / "unmigrated"
+    with pytest.raises(recorder.Refused, match="applied no storage migration"):
+        recorder.HostedSteps().boot(inputs, work, tmp_path / "logs")
     assert (work / "team/.bin/meta_gateway").read_bytes() == release.binaries["meta_gateway"]
     assert not (work / "team/.bin/meta_gateway.release").exists()
 

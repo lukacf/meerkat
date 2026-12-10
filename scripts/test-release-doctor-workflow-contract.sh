@@ -119,12 +119,22 @@ READBACK_STEP = re.compile(r"      - name: Verify all Rust crates are public\n" 
 SLO_STEP = re.compile(r"      - name: Enforce the 30 minute Rust publication SLO\n" + STEP_BODY)
 PYTHON_SDK_STEP = re.compile(r"      - name: Publish Python SDK\n")
 # The critical publisher's read of its archives, the step right before its
-# upload (the blank line after it included).
+# upload (the blank line after it included), and the read's own line in each
+# place that packs or publishes.
 CRITICAL_READ_STEP = (
     "      - name: Read every critical archive as the SDKs read it\n"
-    "        run: python3 scripts/check-release-archive-shape critical-release-artifacts/*.tar.gz\n"
+    "        run: |\n"
+    "          set -euo pipefail\n"
+    "          python3 scripts/check-release-archive-shape critical-release-artifacts/*.tar.gz\n"
     "\n"
 )
+CRITICAL_READ = "          python3 scripts/check-release-archive-shape critical-release-artifacts/*.tar.gz\n"
+TRAILING_READ = (
+    "          python3 scripts/check-release-archive-shape prepared-release-artifacts/*.tar.gz "
+    "prepared-release-artifacts/*.zip\n"
+)
+HOSTED_READ = '            python3 .release-tooling/scripts/check-release-archive-shape "dist/${artifact_name}"\n'
+BUILDBUDDY_READ = '            python3 .release-tooling/scripts/check-release-archive-shape "${archive_path}"\n'
 
 if name == "evidence-step-removed":
     match = EVIDENCE_STEP.search(text)
@@ -763,9 +773,8 @@ elif name == "archive-shape-trailing-publisher-reads-no-zip":
     # The trailing publisher reads the tar archives and uploads the Windows
     # zips beside them.
     replace_once(
-        "        run: python3 scripts/check-release-archive-shape prepared-release-artifacts/*.tar.gz "
-        "prepared-release-artifacts/*.zip\n",
-        "        run: python3 scripts/check-release-archive-shape prepared-release-artifacts/*.tar.gz\n",
+        TRAILING_READ,
+        "          python3 scripts/check-release-archive-shape prepared-release-artifacts/*.tar.gz\n",
     )
 elif name == "archive-shape-publisher-step-after-the-read":
     # A step between the read and the upload: what goes up is no longer what
@@ -779,9 +788,78 @@ elif name == "archive-shape-publisher-step-after-the-read":
     )
 elif name == "archive-shape-publisher-read-may-fail":
     # The read's verdict is thrown away.
+    replace_once(CRITICAL_READ, CRITICAL_READ.rstrip("\n") + " || true\n")
+elif name == "archive-shape-publisher-read-without-strict-mode":
+    # The read is the step's one line, with no strict mode line before it: a
+    # command added after it would hide its failure.
     replace_once(
-        "        run: python3 scripts/check-release-archive-shape critical-release-artifacts/*.tar.gz\n",
-        "        run: python3 scripts/check-release-archive-shape critical-release-artifacts/*.tar.gz || true\n",
+        CRITICAL_READ_STEP,
+        "      - name: Read every critical archive as the SDKs read it\n"
+        "        run: python3 scripts/check-release-archive-shape critical-release-artifacts/*.tar.gz\n"
+        "\n",
+    )
+elif name == "archive-shape-publisher-job-continues":
+    # The trailing publisher's failure does not fail the run.
+    replace_once("\n  publish_github_release:\n", "\n  publish_github_release:\n    continue-on-error: true\n")
+elif name == "archive-shape-read-or-true-hosted":
+    # The matrix build job reads the archive and goes on whatever the read
+    # said.
+    replace_once(HOSTED_READ, HOSTED_READ.rstrip("\n") + " || true\n")
+elif name == "archive-shape-read-or-true-buildbuddy":
+    replace_once(BUILDBUDDY_READ, BUILDBUDDY_READ.rstrip("\n") + " || true\n")
+elif name == "archive-shape-read-inside-if":
+    # A refusal becomes a warning.
+    replace_once(
+        HOSTED_READ,
+        "            if ! " + HOSTED_READ.strip() + '; then echo "::warning::archive shape"; fi\n',
+    )
+elif name == "archive-shape-read-echoed":
+    # The line names the read and runs nothing.
+    replace_once(HOSTED_READ, "            echo " + HOSTED_READ.strip() + "\n")
+elif name == "archive-shape-read-continues-an-echo":
+    # The same, with the read on a line of its own after a backslash.
+    replace_once(HOSTED_READ, "            echo \\\n" + HOSTED_READ)
+elif name == "archive-shape-packing-without-strict-mode":
+    # The BuildBuddy job's packing step loses its strict mode line: the read
+    # is not the loop's last command, so its failure is lost.
+    replace_once(
+        "          BB_OUTPUT_BASE: ${{ runner.temp }}/bb-release-${{ matrix.target }}\n"
+        "        run: |\n"
+        "          set -euo pipefail\n"
+        "          mkdir -p dist\n",
+        "          BB_OUTPUT_BASE: ${{ runner.temp }}/bb-release-${{ matrix.target }}\n"
+        "        run: |\n"
+        "          mkdir -p dist\n",
+    )
+elif name == "archive-shape-packing-step-continues":
+    # The matrix build job's packing step fails and the job goes on: the
+    # refused archive is in dist, and the stamp, attest and upload steps
+    # take it.
+    replace_once(
+        "      - name: Package artifacts\n"
+        "        shell: bash\n"
+        "        env:\n"
+        "          TARGET: ${{ matrix.platform.target }}\n",
+        "      - name: Package artifacts\n"
+        "        continue-on-error: true\n"
+        "        shell: bash\n"
+        "        env:\n"
+        "          TARGET: ${{ matrix.platform.target }}\n",
+    )
+elif name == "archive-shape-packing-job-continues":
+    replace_once("\n  build_binaries:\n", "\n  build_binaries:\n    continue-on-error: true\n")
+elif name == "archive-shape-windows-step-continues":
+    # The Windows job's step that packs through the action goes on after the
+    # action's read failed.
+    replace_once(
+        "        uses: ./.release-tooling/.github/actions/build-windows-cross\n",
+        "        continue-on-error: true\n"
+        "        uses: ./.release-tooling/.github/actions/build-windows-cross\n",
+    )
+elif name == "archive-shape-windows-job-continues":
+    replace_once(
+        "\n  build_binaries_windows_cross:\n",
+        "\n  build_binaries_windows_cross:\n    continue-on-error: true\n",
     )
 elif name == "archive-shape-publisher-read-conditional":
     # The trailing publisher reads only a prebuild's archives: an asset
@@ -932,14 +1010,11 @@ elif name == "archive-shape-a-third-uploader":
         "          files: semver-baseline/*.tar.gz\n"
         "          overwrite_files: false\n",
     )
-elif name == "archive-shape-publisher-read-as-a-block":
-    # Equivalent: the read as a block scalar, with the shell options the
-    # other steps set and its patterns on lines of their own.
+elif name == "archive-shape-publisher-read-on-three-lines":
+    # Equivalent: the read's patterns on lines of their own, in the other
+    # order, under a comment.
     replace_once(
-        "        run: python3 scripts/check-release-archive-shape prepared-release-artifacts/*.tar.gz "
-        "prepared-release-artifacts/*.zip\n",
-        "        run: |\n"
-        "          set -euo pipefail\n"
+        TRAILING_READ,
         "          # Both kinds, as the upload names them.\n"
         "          python3 scripts/check-release-archive-shape \\\n"
         "            prepared-release-artifacts/*.zip \\\n"
@@ -1480,6 +1555,33 @@ elif name == "archive-shape-checker-missing":
 elif name == "archive-shape-reader-missing":
     # The tree holds the check and not the SDK reader the check loads.
     (root / "sdks/python/meerkat/_release_archive.py").unlink()
+elif name == "archive-shape-read-or-true-windows":
+    # The action reads each zip and goes on whatever the read said.
+    replace_once(
+        ".github/actions/build-windows-cross/action.yml",
+        '          python3 "${SHAPE_CHECK}" "dist/${artifact_name}"\n',
+        '          python3 "${SHAPE_CHECK}" "dist/${artifact_name}" || true\n',
+    )
+elif name == "archive-shape-windows-action-without-strict-mode":
+    # The action's packing step loses its strict mode line.
+    replace_once(
+        ".github/actions/build-windows-cross/action.yml",
+        "      run: |\n"
+        "        set -euo pipefail\n"
+        '        BINARIES=("rkat" "rkat-rpc" "rkat-rest" "rkat-mcp")\n',
+        "      run: |\n"
+        '        BINARIES=("rkat" "rkat-rpc" "rkat-rest" "rkat-mcp")\n',
+    )
+elif name == "archive-shape-windows-action-step-continues":
+    # The action's packing step fails and the action goes on.
+    replace_once(
+        ".github/actions/build-windows-cross/action.yml",
+        "    - name: Package Windows archives\n"
+        "      id: package\n",
+        "    - name: Package Windows archives\n"
+        "      id: package\n"
+        "      continue-on-error: true\n",
+    )
 else:
     raise SystemExit(f"unknown tree fixture `{name}`")
 PYEOF
@@ -2044,13 +2146,13 @@ expect_tree_fail_named archive-shape-reader-missing "${TEST_ROOT}/archive-shape-
 # (assets_run_id) passed no build job of this run. The step right before each
 # upload of archives is the read of exactly those archives, and nothing can
 # skip it, follow it or outlive its failure.
-CRITICAL_UNREAD="job \`publish_critical_release_assets\` step \`Publish Linux and macOS arm64 release assets\` uploads release archives, and the step before it is not the read of them: a step that runs \`python3 scripts/check-release-archive-shape critical-release-artifacts/*.tar.gz\` and nothing else"
+CRITICAL_UNREAD="job \`publish_critical_release_assets\` step \`Publish Linux and macOS arm64 release assets\` uploads release archives, and the step before it is not the read of them: a step that starts with \`set -euo pipefail\`, runs \`python3 scripts/check-release-archive-shape critical-release-artifacts/*.tar.gz\` and nothing else"
 mutate archive-shape-critical-publisher-unread "${TEST_ROOT}/archive-shape-critical-publisher-unread.yml"
 expect_fail_named archive-shape-critical-publisher-unread "${TEST_ROOT}/archive-shape-critical-publisher-unread.yml" \
   "$CRITICAL_UNREAD" archive-shape
 mutate archive-shape-trailing-publisher-reads-no-zip "${TEST_ROOT}/archive-shape-trailing-publisher-reads-no-zip.yml"
 expect_fail_named archive-shape-trailing-publisher-reads-no-zip "${TEST_ROOT}/archive-shape-trailing-publisher-reads-no-zip.yml" \
-  "job \`publish_github_release\` step \`Publish release archives\` uploads release archives, and the step before it is not the read of them: a step that runs \`python3 scripts/check-release-archive-shape prepared-release-artifacts/*.tar.gz prepared-release-artifacts/*.zip\` and nothing else" archive-shape
+  "job \`publish_github_release\` step \`Publish release archives\` uploads release archives, and the step before it is not the read of them: a step that starts with \`set -euo pipefail\`, runs \`python3 scripts/check-release-archive-shape prepared-release-artifacts/*.tar.gz prepared-release-artifacts/*.zip\` and nothing else" archive-shape
 mutate archive-shape-publisher-step-after-the-read "${TEST_ROOT}/archive-shape-publisher-step-after-the-read.yml"
 expect_fail_named archive-shape-publisher-step-after-the-read "${TEST_ROOT}/archive-shape-publisher-step-after-the-read.yml" \
   "$CRITICAL_UNREAD" archive-shape
@@ -2091,10 +2193,61 @@ expect_fail_named archive-shape-archives-through-gh-upload "${TEST_ROOT}/archive
   "job \`publish_critical_release_assets\` step \`Upload the archives directly\` uploads with \`gh release upload\`; release archives go up through \`softprops/action-gh-release\` in the step right after \`scripts/check-release-archive-shape\` has read them, and only \`attach_semver_baseline\` attaches with \`gh release upload\`" archive-shape
 mutate archive-shape-a-third-uploader "${TEST_ROOT}/archive-shape-a-third-uploader.yml"
 expect_fail_named archive-shape-a-third-uploader "${TEST_ROOT}/archive-shape-a-third-uploader.yml" \
-  "job \`attach_semver_baseline\` step \`Attach more\` uploads release archives, and the step before it is not the read of them: a step that runs \`python3 scripts/check-release-archive-shape semver-baseline/*.tar.gz\` and nothing else" archive-shape
-# Equivalent: the read as a block scalar, its patterns in another order.
-mutate archive-shape-publisher-read-as-a-block "${TEST_ROOT}/archive-shape-publisher-read-as-a-block.yml"
-expect_pass archive-shape-publisher-read-as-a-block "${TEST_ROOT}/archive-shape-publisher-read-as-a-block.yml" archive-shape
+  "job \`attach_semver_baseline\` step \`Attach more\` uploads release archives, and the step before it is not the read of them: a step that starts with \`set -euo pipefail\`, runs \`python3 scripts/check-release-archive-shape semver-baseline/*.tar.gz\` and nothing else" archive-shape
+# Equivalent: the read's patterns on lines of their own, in another order.
+mutate archive-shape-publisher-read-on-three-lines "${TEST_ROOT}/archive-shape-publisher-read-on-three-lines.yml"
+expect_pass archive-shape-publisher-read-on-three-lines "${TEST_ROOT}/archive-shape-publisher-read-on-three-lines.yml" archive-shape
+mutate archive-shape-publisher-read-without-strict-mode "${TEST_ROOT}/archive-shape-publisher-read-without-strict-mode.yml"
+expect_fail_named archive-shape-publisher-read-without-strict-mode "${TEST_ROOT}/archive-shape-publisher-read-without-strict-mode.yml" \
+  "$CRITICAL_UNREAD" archive-shape
+mutate archive-shape-publisher-job-continues "${TEST_ROOT}/archive-shape-publisher-job-continues.yml"
+expect_fail_named archive-shape-publisher-job-continues "${TEST_ROOT}/archive-shape-publisher-job-continues.yml" \
+  "job \`publish_github_release\` sets \`continue-on-error\`: a refused archive must fail the job that read it" archive-shape
+
+# The read can fail its job, in each place that packs: its line is the bare
+# command, its step starts with the strict mode line, and neither the step
+# nor its job goes on after an error. Each single change below let a refused
+# archive through while the check passed.
+NOT_BARE="runs \`scripts/check-release-archive-shape\` in a line that is not the bare command"
+mutate archive-shape-read-or-true-hosted "${TEST_ROOT}/archive-shape-read-or-true-hosted.yml"
+expect_fail_named archive-shape-read-or-true-hosted "${TEST_ROOT}/archive-shape-read-or-true-hosted.yml" \
+  "job \`build_binaries\` step \`Package artifacts\` ${NOT_BARE} (\`python3 .release-tooling/scripts/check-release-archive-shape \"dist/\${artifact_name}\" || true\`)" archive-shape
+mutate archive-shape-read-or-true-buildbuddy "${TEST_ROOT}/archive-shape-read-or-true-buildbuddy.yml"
+expect_fail_named archive-shape-read-or-true-buildbuddy "${TEST_ROOT}/archive-shape-read-or-true-buildbuddy.yml" \
+  "job \`build_binaries_buildbuddy\` step \`Package artifacts\` ${NOT_BARE} (\`python3 .release-tooling/scripts/check-release-archive-shape \"\${archive_path}\" || true\`)" archive-shape
+mutate_tree archive-shape-read-or-true-windows "${TEST_ROOT}/archive-shape-read-or-true-windows"
+expect_tree_fail_named archive-shape-read-or-true-windows "${TEST_ROOT}/archive-shape-read-or-true-windows" \
+  "\`.github/actions/build-windows-cross/action.yml\` ${NOT_BARE} (\`python3 \"\${SHAPE_CHECK}\" \"dist/\${artifact_name}\" || true\`)" archive-shape
+mutate archive-shape-read-inside-if "${TEST_ROOT}/archive-shape-read-inside-if.yml"
+expect_fail_named archive-shape-read-inside-if "${TEST_ROOT}/archive-shape-read-inside-if.yml" \
+  "job \`build_binaries\` step \`Package artifacts\` ${NOT_BARE} (\`if ! python3 .release-tooling/scripts/check-release-archive-shape" archive-shape
+mutate archive-shape-read-echoed "${TEST_ROOT}/archive-shape-read-echoed.yml"
+expect_fail_named archive-shape-read-echoed "${TEST_ROOT}/archive-shape-read-echoed.yml" \
+  "job \`build_binaries\` step \`Package artifacts\` ${NOT_BARE} (\`echo python3 .release-tooling/scripts/check-release-archive-shape \"dist/\${artifact_name}\"\`)" archive-shape
+mutate archive-shape-read-continues-an-echo "${TEST_ROOT}/archive-shape-read-continues-an-echo.yml"
+expect_fail_named archive-shape-read-continues-an-echo "${TEST_ROOT}/archive-shape-read-continues-an-echo.yml" \
+  "job \`build_binaries\` step \`Package artifacts\` ${NOT_BARE} (\`echo python3 .release-tooling/scripts/check-release-archive-shape \"dist/\${artifact_name}\"\`)" archive-shape
+mutate archive-shape-packing-without-strict-mode "${TEST_ROOT}/archive-shape-packing-without-strict-mode.yml"
+expect_fail_named archive-shape-packing-without-strict-mode "${TEST_ROOT}/archive-shape-packing-without-strict-mode.yml" \
+  "job \`build_binaries_buildbuddy\` step \`Package artifacts\` does not start with \`set -euo pipefail\`: a failed read must stop the step whatever follows it" archive-shape
+mutate archive-shape-packing-step-continues "${TEST_ROOT}/archive-shape-packing-step-continues.yml"
+expect_fail_named archive-shape-packing-step-continues "${TEST_ROOT}/archive-shape-packing-step-continues.yml" \
+  "job \`build_binaries\` step \`Package artifacts\` sets \`continue-on-error\`: a refused archive must fail the step, or the steps after it stamp, attest and upload it" archive-shape
+mutate archive-shape-packing-job-continues "${TEST_ROOT}/archive-shape-packing-job-continues.yml"
+expect_fail_named archive-shape-packing-job-continues "${TEST_ROOT}/archive-shape-packing-job-continues.yml" \
+  "job \`build_binaries\` sets \`continue-on-error\`: a refused archive must fail the job that read it" archive-shape
+mutate archive-shape-windows-step-continues "${TEST_ROOT}/archive-shape-windows-step-continues.yml"
+expect_fail_named archive-shape-windows-step-continues "${TEST_ROOT}/archive-shape-windows-step-continues.yml" \
+  "job \`build_binaries_windows_cross\` step \`Build and package\` sets \`continue-on-error\`: a refused archive must fail the step, or the steps after it stamp, attest and upload it" archive-shape
+mutate archive-shape-windows-job-continues "${TEST_ROOT}/archive-shape-windows-job-continues.yml"
+expect_fail_named archive-shape-windows-job-continues "${TEST_ROOT}/archive-shape-windows-job-continues.yml" \
+  "job \`build_binaries_windows_cross\` sets \`continue-on-error\`: a refused archive must fail the job that read it" archive-shape
+mutate_tree archive-shape-windows-action-without-strict-mode "${TEST_ROOT}/archive-shape-windows-action-without-strict-mode"
+expect_tree_fail_named archive-shape-windows-action-without-strict-mode "${TEST_ROOT}/archive-shape-windows-action-without-strict-mode" \
+  "\`.github/actions/build-windows-cross/action.yml\` step \`Package Windows archives\` does not start with \`set -euo pipefail\`: a failed read must stop the step whatever follows it" archive-shape
+mutate_tree archive-shape-windows-action-step-continues "${TEST_ROOT}/archive-shape-windows-action-step-continues"
+expect_tree_fail_named archive-shape-windows-action-step-continues "${TEST_ROOT}/archive-shape-windows-action-step-continues" \
+  "\`.github/actions/build-windows-cross/action.yml\` step \`Package Windows archives\` sets \`continue-on-error\`: a refused archive must fail the step, or the caller stamps, attests and uploads it" archive-shape
 
 # The prebuild closure follows a module's relative imports and the files the
 # npm scripts a build script runs execute with node: a product's root named

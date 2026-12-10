@@ -31,7 +31,9 @@ And release.yml's sparse checkouts of the workflow's own commit: the files
 each one lists are enough to run the check, and the packing script where the
 job packs with it. And release.yml's two publishers: the step right before
 each upload of archives, run as the workflow has it, reads every archive of
-the set, stops at one the SDKs refuse and at a set that is empty.
+the set, stops at one the SDKs refuse and at a set that is empty. And the
+trigger of sdk-installer-rows.yml: its paths filter names what the installer
+rows of the two SDKs read, and nothing wider.
 """
 
 from __future__ import annotations
@@ -1181,6 +1183,81 @@ class PublisherArchiveReadTests(unittest.TestCase):
                 result = self.read(work, script)
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                 self.assertIn("cannot load the SDKs' archive reader", result.stderr)
+
+
+INSTALLER_ROWS_WORKFLOW = REPO_ROOT / ".github/workflows/sdk-installer-rows.yml"
+# What the installer rows of the two SDKs read, and so what a pull request
+# must touch for the workflow to run them on Windows and macOS: the files of
+# each SDK that install the binary (the client, the archive reader, the pinned
+# digests, the errors an install raises), its package manifest, the two test
+# files with the helper they import, the shared archives, the release's
+# packing script and archive check, and the workflow itself. Nothing wider:
+# the generated types and the package's index change at every release.
+INSTALLER_ROW_INPUTS = (
+    ".github/workflows/sdk-installer-rows.yml",
+    "sdks/python/meerkat/client.py",
+    "sdks/python/meerkat/_release_archive.py",
+    "sdks/python/meerkat/_rkat_rpc_digests.py",
+    "sdks/python/meerkat/errors.py",
+    "sdks/python/pyproject.toml",
+    "sdks/python/tests/test_binary_integrity.py",
+    "sdks/python/tests/test_release_archive.py",
+    "sdks/typescript/src/client.ts",
+    "sdks/typescript/src/release-archive.ts",
+    "sdks/typescript/src/rkat-rpc-digests.ts",
+    "sdks/typescript/src/binary-errors.ts",
+    "sdks/typescript/package.json",
+    "sdks/typescript/tsconfig.json",
+    "sdks/typescript/tests/binary_integrity.test.js",
+    "sdks/typescript/tests/release_archive.test.js",
+    "sdks/typescript/tests/support/release_archive.mjs",
+    "sdks/test-fixtures/release-archives/**",
+    "scripts/release-pack-archive",
+    "scripts/check-release-archive-shape",
+)
+
+
+class InstallerRowsWorkflowTests(unittest.TestCase):
+    """`sdk-installer-rows.yml` runs the two SDKs' installer rows on Windows
+    and macOS for a pull request that touches a file those rows read. Its
+    `paths` filter is that list. A file the rows read and the filter does not
+    name changes them unseen on the two systems; a wider filter starts hosted
+    Windows and macOS jobs for changes that cannot move a row."""
+
+    def setUp(self) -> None:
+        self.text = INSTALLER_ROWS_WORKFLOW.read_text(encoding="utf-8")
+        block = re.search(r"^    paths:\n((?:      - [^\n]+\n)+)", self.text, re.MULTILINE)
+        self.assertIsNotNone(block, "the workflow's pull_request trigger has no paths filter")
+        self.paths = [line.split("- ", 1)[1].strip().strip("'\"") for line in block.group(1).splitlines()]
+
+    def test_the_filter_names_what_the_rows_read_and_nothing_wider(self) -> None:
+        self.assertEqual(sorted(self.paths), sorted(INSTALLER_ROW_INPUTS))
+        for path in self.paths:
+            if "*" not in path:
+                self.assertTrue((REPO_ROOT / path).is_file(), f"the filter names {path}, which is no file")
+
+    def test_the_filter_names_every_test_file_a_step_runs_and_every_helper_it_imports(self) -> None:
+        # The test files as the workflow's steps name them, and what each
+        # imports by a relative path: a helper beside the tests is read by the
+        # rows as much as the test file is.
+        ran = {
+            ("sdks/python" if name.endswith(".py") else "sdks/typescript") + "/" + name
+            for name in re.findall(r"(?<= )tests/[A-Za-z0-9_]+(?:\.test\.js|\.py)\b", self.text)
+        }
+        self.assertEqual(len(ran), 4, sorted(ran))
+        read = set(ran)
+        for path in sorted(ran):
+            source = (REPO_ROOT / path).read_text(encoding="utf-8")
+            directory = path.rsplit("/", 1)[0]
+            if path.endswith(".py"):
+                read.update(f"{directory}/{module}.py" for module in re.findall(r"^from \.(\w+) import ", source, re.MULTILINE))
+            else:
+                read.update(
+                    os.path.normpath(f"{directory}/{relative}")
+                    for relative in re.findall(r"""from ["'](\./[^"']+)["']""", source)
+                )
+        self.assertGreater(len(read), len(ran), "the installer test files import no helper")
+        self.assertEqual(sorted(read - set(self.paths)), [], "read by the rows and not named in the filter")
 
 
 class VerifyTests(unittest.TestCase):

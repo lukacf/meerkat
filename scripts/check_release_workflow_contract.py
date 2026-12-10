@@ -5077,35 +5077,113 @@ def _writes_archive(line: str) -> bool:
     return bool(TAR_CREATES.search(code) or ARCHIVE_WRITERS.search(code))
 
 
-def _shape_check_faults(lines: list[str], where: str) -> list[str]:
-    """What is wrong with one packing script's lines: every line that writes
-    an archive must be followed by the shape check, with no loop ending in
-    between (a check after the loop that packs reads one archive, not each),
-    and none may follow the last check. A line that only names the script
-    (a comment, an `env` entry) runs nothing and is no check."""
+# What a step's script must start with for a failed command to stop it
+# whatever follows that command.
+STRICT_MODE = "set -euo pipefail"
+# The read of one archive as a build job runs it: the bare command, with
+# nothing before `python3` and nothing after the archive argument. An
+# operator, an `if`, an `echo` or a pipe around it would lose its failure or
+# run nothing.
+BARE_ARCHIVE_READ = re.compile(
+    r"python3 (?:[A-Za-z0-9_./-]*"
+    + re.escape(ARCHIVE_SHAPE_SCRIPT.split("/")[-1])
+    + r'|"\$\{SHAPE_CHECK\}") "[^"\s]+"'
+)
+
+
+def _logical_command(lines: list[str], index: int) -> str:
+    """The command line `index` is part of, as one line: the lines a trailing
+    backslash joins it to, before and after."""
+    first = index
+    while first > 0 and lines[first - 1].rstrip().endswith("\\"):
+        first -= 1
+    last = index
+    while last + 1 < len(lines) and lines[last].rstrip().endswith("\\"):
+        last += 1
+    return " ".join(line.strip().removesuffix("\\").strip() for line in lines[first : last + 1])
+
+
+def _archive_read_lines(lines: list[str]) -> list[int]:
+    """The lines of a packing script that name the archive check as a
+    command. A comment or an `env` entry that names it runs nothing."""
     script = ARCHIVE_SHAPE_SCRIPT.split("/")[-1]
-    writers = [index for index, line in enumerate(lines) if _writes_archive(line)]
-    checks = [
+    return [
         index
         for index, line in enumerate(lines)
         if (script in line or "${SHAPE_CHECK}" in line)
         and not line.lstrip().startswith("#")
         and not re.match(r"\s*[A-Za-z_][A-Za-z0-9_]*:\s", line)
     ]
+
+
+def _shape_check_faults(lines: list[str], where: str) -> list[str]:
+    """What is wrong with one packing script's lines: every line that writes
+    an archive must be followed by the shape check, with no loop ending in
+    between (a check after the loop that packs reads one archive, not each),
+    and none may follow the last check. A line that only names the script
+    (a comment, an `env` entry) runs nothing and is no check, and each line
+    that does name it as a command is the bare read (BARE_ARCHIVE_READ)."""
+    writers = [index for index, line in enumerate(lines) if _writes_archive(line)]
+    checks = _archive_read_lines(lines)
+    faults = [
+        f"{where} runs `{ARCHIVE_SHAPE_SCRIPT}` in a line that is not the bare command "
+        f"(`{_logical_command(lines, index)}`): the read is `python3 <the script> \"<the archive>\"` and "
+        "nothing else on its line, so that its failure fails the step"
+        for index in checks
+        if not BARE_ARCHIVE_READ.fullmatch(_logical_command(lines, index))
+    ]
     if not writers:
-        return [f"{where} packs no archive"]
+        return faults + [f"{where} packs no archive"]
     if not checks:
         return [f"{where} does not run `{ARCHIVE_SHAPE_SCRIPT}` on each archive after it is packed"]
     if max(writers) > max(checks):
-        return [f"{where} writes an archive after `{ARCHIVE_SHAPE_SCRIPT}` has read it"]
+        return faults + [f"{where} writes an archive after `{ARCHIVE_SHAPE_SCRIPT}` has read it"]
     for writer in writers:
         check = min(index for index in checks if index > writer)
         if any(re.match(r"\s*done\b", line) for line in lines[writer + 1 : check]):
-            return [
+            return faults + [
                 f"{where} runs `{ARCHIVE_SHAPE_SCRIPT}` after the loop that packs has ended, "
                 "so not on each archive"
             ]
-    return []
+    return faults
+
+
+ACTION_STEP = re.compile(r"^(\s*)- ")
+
+
+def _action_read_step_faults(lines: list[str], where: str) -> list[str]:
+    """What is wrong with the composite action step that reads the archives:
+    its script starts with the strict mode line, and the step does not
+    continue on error."""
+    faults: list[str] = []
+    for index in _archive_read_lines(lines):
+        start = next((i for i in range(index, -1, -1) if ACTION_STEP.match(lines[i])), None)
+        run = None
+        if start is not None:
+            run = next((i for i in range(start, index) if re.match(r"\s*(?:- )?run:\s*[|>][+-]?\s*$", lines[i])), None)
+        if start is None or run is None:
+            faults.append(f"{where} runs `{ARCHIVE_SHAPE_SCRIPT}` outside a step's `run:` block")
+            continue
+        name = next(
+            (match.group(1).strip() for match in (re.match(r"\s*(?:- )?name:(.*)$", line) for line in lines[start:run]) if match),
+            "<unnamed step>",
+        )
+        if _script_commands("\n".join(lines[run + 1 : index + 1]))[:1] != [STRICT_MODE]:
+            faults.append(
+                f"{where} step `{name}` does not start with `{STRICT_MODE}`: a failed read must stop the step "
+                "whatever follows it"
+            )
+        keys = _indent(lines[start]) + 2
+        end = next(
+            (i for i in range(start + 1, len(lines)) if ACTION_STEP.match(lines[i]) and _indent(lines[i]) <= _indent(lines[start])),
+            len(lines),
+        )
+        if any(_indent(line) == keys and line.strip().startswith("continue-on-error:") for line in lines[start + 1 : end]):
+            faults.append(
+                f"{where} step `{name}` sets `continue-on-error`: a refused archive must fail the step, or the "
+                "caller stamps, attests and uploads it"
+            )
+    return faults
 
 
 # The path a release job gives its checkout of the workflow's own commit,
@@ -5179,17 +5257,15 @@ def _script_commands(script: str) -> list[str]:
 
 def _archive_read(step: Step) -> list[str] | None:
     """The patterns a step reads with the archive check, when the step is
-    that read and nothing else: one command (after an optional `set -euo
-    pipefail`), `python3 scripts/check-release-archive-shape` and patterns in
-    the form an upload names archives by. An operator, a variable, a
-    redirection or a second command makes it something else, so nothing in
-    the step can skip the read or let it fail."""
+    that read and nothing else: the strict mode line, then one command,
+    `python3 scripts/check-release-archive-shape` and patterns in the form
+    an upload names archives by. An operator, a variable, a redirection or a
+    second command makes it something else, so nothing in the step can skip
+    the read or lose its failure."""
     commands = _script_commands(step.run)
-    if commands[:1] == ["set -euo pipefail"]:
-        commands = commands[1:]
-    if len(commands) != 1:
+    if commands[:1] != [STRICT_MODE] or len(commands) != 2:
         return None
-    words = commands[0].split(" ")
+    words = commands[1].split(" ")
     if words[:2] != ["python3", ARCHIVE_SHAPE_SCRIPT] or len(words) < 3:
         return None
     if not all(ARCHIVE_UPLOAD_PATTERN.fullmatch(word) for word in words[2:]):
@@ -5231,13 +5307,31 @@ def _publisher_checkout_faults(job: str, before: list[Step], needed: list[str]) 
     return faults
 
 
+def _continues_on_error(text: str, job: str, step: Step | None = None) -> list[str]:
+    """A job, or one of its steps, that sets `continue-on-error`: a refused
+    archive must fail the step and the job that read it. A step that goes on
+    leaves the archive to the steps that stamp, attest and upload it, and a
+    job that goes on answers the gates as if it had passed."""
+    if step is None:
+        if "continue-on-error" in parse_mapping(job_block(text, job), 4):
+            return [f"job `{job}` sets `continue-on-error`: a refused archive must fail the job that read it"]
+        return []
+    if "continue-on-error" in step.fields:
+        return [
+            f"job `{job}` step `{step.name}` sets `continue-on-error`: a refused archive must fail the step, or "
+            "the steps after it stamp, attest and upload it"
+        ]
+    return []
+
+
 def _publisher_read_faults(text: str, needed: list[str]) -> list[str]:
     """What is wrong with how archives reach the release.
 
     Every step of the workflow that uploads archives to the release is held
-    to the read: the step right before it runs the archive check on exactly
-    the patterns the upload names and does nothing else, under no key but
-    its name and its command; the upload has no condition that lets it run
+    to the read: the step right before it starts with the strict mode line,
+    runs the archive check on exactly the patterns the upload names and does
+    nothing else, under no key but its name and its command, in a job that
+    does not continue on error; the upload has no condition that lets it run
     after a failed step and no base directory of its own (the release
     action's `working_directory`), and the job sets no `defaults` for its
     steps, so the upload expands its patterns where the read did; and the
@@ -5279,7 +5373,8 @@ def _publisher_read_faults(text: str, needed: list[str]) -> list[str]:
             if read is None or sorted(_archive_read(read) or []) != sorted(archives):
                 violations.append(
                     f"{where} uploads release archives, and the step before it is not the read of them: a step "
-                    f"that runs `python3 {ARCHIVE_SHAPE_SCRIPT} {' '.join(archives)}` and nothing else"
+                    f"that starts with `{STRICT_MODE}`, runs `python3 {ARCHIVE_SHAPE_SCRIPT} {' '.join(archives)}` "
+                    "and nothing else"
                 )
                 continue
             extra = sorted(set(read.fields) - {"name", "run"})
@@ -5289,6 +5384,7 @@ def _publisher_read_faults(text: str, needed: list[str]) -> list[str]:
                     f"{', '.join(f'`{key}`' for key in extra)}; the read is a step with a name and the one "
                     "command, so that nothing skips it, moves it or lets it fail"
                 )
+            violations.extend(_continues_on_error(text, job))
             condition = (step.condition or "").replace(" ", "")
             late = [function for function in STATUS_FUNCTIONS if function in condition]
             if late:
@@ -5337,6 +5433,14 @@ def check_archive_shape(text: str) -> list[str]:
     an earlier tag's tree, which may hold neither), and that checkout holds
     them and the SDK reader the check loads.
 
+    The read can fail its job. In each packing place the read's line is the
+    bare command, with nothing before `python3` and nothing after the
+    archive argument (`|| true`, an `if` around it or an `echo` before it
+    would lose its failure or run nothing); the step's script starts with
+    `set -euo pipefail`; and neither the step nor its job sets
+    `continue-on-error`. The same holds for the Windows job's step that uses
+    the action, and for the action's own step.
+
     The publishers read too. An archive this run did not build (a prebuild's,
     or an earlier run's in an asset recovery) passed no build job of this
     run, and one packed before the build jobs read their archives was never
@@ -5353,6 +5457,7 @@ def check_archive_shape(text: str) -> list[str]:
     for job in BINARY_BUILD_JOBS:
         steps = job_steps(job_block(text, job))
         needed = [ARCHIVE_SHAPE_SCRIPT] + ([reader] if reader else [])
+        violations.extend(_continues_on_error(text, job))
         if job == WINDOWS_CROSS_JOB:
             action = f"./{TOOLING_CHECKOUT}/{WINDOWS_CROSS_ACTION.rsplit('/', 1)[0]}"
             if not any(step.fields.get("uses", "") == action for step in steps):
@@ -5360,6 +5465,9 @@ def check_archive_shape(text: str) -> list[str]:
                     f"job `{job}` does not pack through `{WINDOWS_CROSS_ACTION}` of the workflow's own commit "
                     f"(`{action}`)"
                 )
+            for step in steps:
+                if step.fields.get("uses", "") == action:
+                    violations.extend(_continues_on_error(text, job, step))
             violations.extend(_tooling_checkout_faults(job, steps, [WINDOWS_CROSS_ACTION, *needed]))
             continue
         packing = [
@@ -5371,6 +5479,12 @@ def check_archive_shape(text: str) -> list[str]:
         step = steps[packing[0]]
         lines = step.run.splitlines()
         violations.extend(_shape_check_faults(lines, f"job `{job}` step `{step.name}`"))
+        violations.extend(_continues_on_error(text, job, step))
+        if _script_commands(step.run)[:1] != [STRICT_MODE]:
+            violations.append(
+                f"job `{job}` step `{step.name}` does not start with `{STRICT_MODE}`: a failed read must stop the "
+                "step whatever follows it"
+            )
         early = [
             other.name
             for other in steps[: packing[0]]
@@ -5409,6 +5523,7 @@ def check_archive_shape(text: str) -> list[str]:
     else:
         lines = action.splitlines()
         violations.extend(_shape_check_faults(lines, f"`{WINDOWS_CROSS_ACTION}`"))
+        violations.extend(_action_read_step_faults(lines, f"`{WINDOWS_CROSS_ACTION}`"))
         if not any(
             re.fullmatch(r"\s*SHAPE_CHECK:\s*\$\{\{ github\.action_path \}\}/\.\./\.\./\.\./" + re.escape(ARCHIVE_SHAPE_SCRIPT), line)
             for line in lines

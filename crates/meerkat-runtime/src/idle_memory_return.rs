@@ -16,9 +16,9 @@
 //! A process whose sessions rest is not always at rest itself: the work a
 //! burst leaves behind can go on for minutes, and it touches returned memory
 //! again. So while the idle stretch lasts, a later look returns memory again
-//! whenever the resident memory of the process has grown by
-//! [`REGROWTH_BYTES`] or more since the last return. A process that is at
-//! rest is asked once. Two returns are never less than a minute apart.
+//! whenever the resident memory of the process has grown by 64 MiB or more
+//! since the last return. A process that is at rest is asked once. Two
+//! returns are never less than a minute apart.
 //!
 //! Work that only stands does not keep the process from being idle: an
 //! operation that is open for hours, or an input that was admitted and is

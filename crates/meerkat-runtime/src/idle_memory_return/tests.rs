@@ -633,7 +633,7 @@ async fn the_task_says_that_it_is_on_soon_after_its_start_whatever_the_period() 
         Arc::new(CountingMemory::default()) as Arc<dyn ReturnFreeMemory>,
     ));
 
-    tokio::time::sleep(ANNOUNCE_AFTER - secs(1)).await;
+    tokio::time::sleep(ANNOUNCE_AFTER.saturating_sub(secs(1))).await;
     assert_eq!(
         captured(&logged),
         "",

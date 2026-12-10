@@ -1050,7 +1050,16 @@ async fn the_scan_does_not_wait_for_the_operations_adapters_bindings() {
         loop {
             test_seam::ask_ops_adapter(&mob_id);
             let observed = scene.handle.observe_idle().await.expect("observe");
-            if let Some(adapter) = test_seam::take_ops_adapter(&mob_id) {
+            // An attempt whose read of a member was not available, or whose
+            // two passes differ, does not stand idle for that observation,
+            // though its scan hands out the adapter. Wait for the settled
+            // state this step asserts: a scan that handed out the adapter
+            // and stood idle. An adapter handed out with an observation
+            // that did not stand idle is dropped, and the next round asks
+            // again.
+            if let Some(adapter) = test_seam::take_ops_adapter(&mob_id)
+                && observed.standing() == MobStanding::Idle
+            {
                 break (adapter, observed);
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1928,10 +1937,11 @@ async fn the_marks_of_a_mobs_last_member_end_when_its_retirement_archived_its_se
         "ROW the last member retired, the first observation: {:?}",
         ended.standing()
     );
-    for _ in 0..40 {
-        if ended.standing() == MobStanding::Idle {
-            break;
-        }
+    // The retirement's terminal ends the marks; the scan reads that on a
+    // later observation. The wait has the file's step bound, as its other
+    // waits do.
+    let deadline = tokio::time::Instant::now() + STEP;
+    while ended.standing() != MobStanding::Idle && tokio::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(50)).await;
         ended = scene.handle.observe_idle().await.expect("observe");
     }
@@ -2240,7 +2250,14 @@ async fn a_cancelled_flow_run_marks_the_member_it_dispatched_to_and_no_other() {
     service.release_runtime_turns();
 
     let marked = observed_on(&handle, "unknown by the aborted run alone", |observed| {
-        observed.unread.aborted_task_left_work > 0 && observed.accounted.is_none()
+        // The held turn is released just above. An attempt whose read of a
+        // member was not available, or whose two passes differ, names a
+        // second cause beside this one for that observation. Wait for the
+        // settled state this step asserts: the aborted run's mark is the
+        // only unknown. How many members it marks stays an assertion.
+        observed.unread.aborted_task_left_work > 0
+            && observed.accounted.is_none()
+            && causes_of(observed) == [MobUnknownCause::AbortedTaskLeftWork]
     })
     .await;
     eprintln!("ROW a flow run's task was aborted past its grace: {marked:?}");
@@ -3539,7 +3556,20 @@ async fn a_dormant_member_whose_store_does_not_answer_keeps_the_mob_unknown() {
     // The double does not support the read of the delivery authority. What
     // the release left behind drains on the actor's own loop first.
     let unsupported = observed_on(&scene.handle, "settled", |observed| {
-        observed.standing() != MobStanding::Busy
+        // An attempt whose read of a member was not available, or whose
+        // two passes differ, names a second cause beside this one for that
+        // observation. Wait for the settled state this step asserts: the
+        // unreadable session is the only unknown. An observation that
+        // stands idle on the way fails the row here: the wait must not
+        // pass over one.
+        assert_ne!(
+            observed.standing(),
+            MobStanding::Idle,
+            "a mob whose dormant member's store does not answer never stands idle on the \
+             way: {observed:?}"
+        );
+        observed.unread.sessions_not_readable == 1
+            && causes_of(observed) == [MobUnknownCause::SessionsNotReadable]
     })
     .await;
     eprintln!("ROW a dormant member, the delivery authority read unsupported: {unsupported:?}");

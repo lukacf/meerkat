@@ -1234,6 +1234,25 @@ fn the_census_names_what_the_declared_event_log_keeps() {
         "{declared}"
     );
 
+    // A declaration that names one limit is bounded by both: the limit it
+    // does not name has its default.
+    let rows_named = census(json!({"storage": "memory", "max_events": 10}));
+    assert!(
+        rows_named.contains(&format!(
+            "at most 10 events (max_events) and {} bytes (max_bytes)",
+            EventLogRetention::DEFAULT_MAX_BYTES
+        )),
+        "{rows_named}"
+    );
+    let bytes_named = census(json!({"storage": "memory", "max_bytes": 4096}));
+    assert!(
+        bytes_named.contains(&format!(
+            "at most {} events (max_events) and 4096 bytes (max_bytes)",
+            EventLogRetention::DEFAULT_MAX_EVENTS
+        )),
+        "{bytes_named}"
+    );
+
     let unbounded = census(json!({"storage": "memory", "unbounded": true}));
     assert!(
         unbounded.contains("'memory' keeps every event, with no size limit"),

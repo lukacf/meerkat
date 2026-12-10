@@ -222,6 +222,78 @@ them.
   and `job_id` fields used by recovery helpers, preserving existing sample
   order and counts.
 
+- **Python and TypeScript SDKs: the `rkat-rpc` download is read in pieces,
+  from one archive shape, on a host that can run it.** When no `rkat-rpc` is
+  on `PATH`, an SDK downloads the release archive of its own version. Three
+  things change in that install; the pinned digests, the 256 MiB download cap
+  and the cache location do not.
+  - The download is written to a staging file beside the cache entry as it
+    arrives, with its sha256 taken on the way, and is never held whole in
+    memory. Before, Python held the whole archive (110 to 140 MB) and
+    TypeScript twice that at its peak. The archive is opened only after its
+    pinned digest matches, and the staging directory is removed whether the
+    install succeeds or not. A staging directory that cannot be removed
+    fails nothing: the SDK warns with its path, a verified binary stays
+    installed and a refusal stays the refusal it was.
+  - The archive must hold the one `rkat-rpc` binary at its root and nothing
+    else: one gzip member with one plain tar header, or a zip with one entry.
+    A second or nested member, a link, a pax or GNU long-name header, a
+    binary over 1 GiB, a byte the archive does not account for or a damaged
+    stream is refused, and nothing is installed (`BINARY_DOWNLOAD_FAILED` in
+    Python, `BINARY_DOWNLOAD_EXTRACT_FAILED` in TypeScript). Before, Python
+    took a binary it found in a directory of the archive and ignored other
+    members, and TypeScript unpacked every member with the host's `tar` (or
+    PowerShell on Windows). The TypeScript SDK now reads the archive itself,
+    so it installs on a host that has neither program. Every `rkat-rpc`
+    archive of 0.9.22 has the accepted shape: both readers were run over the
+    five. A download or a binary that cannot be written to its file (a full
+    disk) is reported as that, with the file
+    and the cause, and is not blamed on the archive or the connection
+    (`BINARY_DOWNLOAD_FAILED`; in TypeScript `BINARY_DOWNLOAD_EXTRACT_FAILED`
+    for the binary).
+  - On Linux the release binary needs glibc 2.31 or newer. On a musl host
+    such as Alpine, or with an older glibc, an SDK no longer downloads it:
+    it raises `UNSUPPORTED_PLATFORM` before any request and says what to do
+    (build `rkat-rpc` of the SDK's own version on that host with
+    `cargo install meerkat-rpc --version <version>`, or use an image with
+    glibc 2.31 or newer, then put the binary on `PATH` or name it in
+    `MEERKAT_BIN_PATH`). Before, the download succeeded and the binary
+    failed to start. A host whose C library cannot be told is not refused,
+    and an `rkat` on `PATH` is still used through its `rpc` subcommand. The
+    floor is the one the release holds its Linux binaries to
+    (`scripts/check-linux-release-binary-portability.sh`); a test fails when
+    the two differ.
+
+  A release now keeps an archive the SDKs refuse from being published. A
+  published archive is never replaced and an SDK package pins its digest, so
+  such an archive could never be installed by an SDK of its version. Each
+  release build job reads every archive it packs with the SDKs' own reader,
+  in the step that packs it and before the archive is attested or uploaded
+  (`scripts/check-release-archive-shape`), and fails on an extra member or an
+  extension header. Each publisher reads every archive again in the step
+  right before it uploads it, so an archive of another run (a prebuild's, or
+  an earlier run's in an asset recovery) is read by the run that publishes
+  it. The release's contract check holds that each of these reads can fail
+  its job: the read alone on its line, in a step that starts with
+  `set -euo pipefail`, with no `continue-on-error` on the step or the job.
+  A tag without a prebuild builds its binaries while its crates publish:
+  if a build job refuses an archive there, the crates of that version can
+  already be public, and the release guide says what an operator then has
+  and does. The jobs that can pack on a macOS runner pack through
+  `scripts/release-pack-archive`: plain ustar, and no AppleDouble member,
+  which the macOS tar writes beside a file that carries an extended
+  attribute. The digest stamp reads each `rkat-rpc` archive through the same
+  check, so a release cannot pin an archive an SDK would refuse. The two SDK
+  suites and the stamp's test reach one verdict on each archive of
+  `sdks/test-fixtures/release-archives` (three of them hold a binary longer
+  than the 64 KiB the readers take at a time), and the twenty archives 0.9.22
+  published pass the check. The SDK suites run on Linux in CI; the
+  workflow `sdk-installer-rows.yml` runs the installer rows on Windows and
+  macOS, and on macOS the release's packing over a file that carries an
+  extended attribute, on every pull request that touches the installers. The
+  deploying guide's container example and the quickstart's manual download
+  now check the archive before unpacking it and take only its one binary.
+
 - Canonical TLC exclusivity checks evaluate proved guard prefixes before
   unrelated bindings and order independent inputs by first guard use. The
   compiler stays private to `xtask`; digest manifests and drift checks guard
@@ -334,6 +406,12 @@ them.
   (`meerkat-core`); an owner that keeps no such catalog answers `None`, and
   the load judges as before. The stock MCP adapter changes its tool list only
   at a boundary, so MCP tools did not meet this.
+
+- The public `meerkat-machine-kernels` `test-oracle` feature now evaluates
+  `MobMachine::RevokeHost` instead of reporting an unknown helper, as it did
+  in 0.9.22. The oracle follows the existing production guard: pending or
+  resolved kickoff custody for the host blocks revocation, regardless of
+  binding generation.
 
 - WorkGraph waits: at a wait's deadline, a holder that its claim names by
   the session owner key of a mob member's session is woken as that member,

@@ -91,6 +91,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   one processor core), at the price that a gateway which hangs there
   without exiting is noticed only when the 1,200 seconds end; see "A start
   runs out of time" in Forge's troubleshooting page.
+- Forge: an agent team that Forge compiles installs Meta 0.9.22, where it
+  installed 0.9.11: the `meerkat-meta` 0.9.22 client, pinned by its SHA-256,
+  and the `rpc_gateway` and `meta_gateway` of the `meta-v0.9.22` release,
+  checked against that release's checksum manifests. The models a team may
+  name are those of the 0.9.22 catalog: the earlier ones and
+  `claude-fable-5-2`, `gemini-4-carbon`, `gemini-4-hydrogen`,
+  `gemini-4-neon`, `gpt-6.2-astra`, `gpt-6.2-sol` and `gpt-live-1.1`. The
+  Guide rows of Forge's release inputs name the same release. A team that
+  is installed keeps the release it was compiled for, as before: Forge does
+  not update an installed agent team, and a package of another release
+  unpacked over one does not start and leaves its state as it is. To move
+  to 0.9.22, install the new package as a new team. Custom applications
+  keep their own runtime selection, and the published Forge 0.3.1 package
+  is as it was.
 - WorkGraph waits: a holder that a claim names by the session owner key of a
   member's session is judged as that member (see Fixed), which changes what
   a gateway answers for such a holder. A shared member named so in the realm

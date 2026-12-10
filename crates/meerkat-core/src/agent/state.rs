@@ -5191,14 +5191,30 @@ where
                     // from that projection and measured it, so the check
                     // takes those measures while the session still projects
                     // the same boundary, and makes no second projection.
-                    // Between the composition and this check one thing
-                    // writes the session: a refused model operation appends
-                    // its notice. The check then projects here as before.
-                    // So does a check that finds no measures: the retry
-                    // loop's, which runs after the boundary's check took
-                    // them, and so after any fallback that installed
-                    // another session. The projection itself is needed only
-                    // by a check that compacts, which makes it below.
+                    // Otherwise it projects here as before.
+                    //
+                    // Two things can stand between a composition and the
+                    // check that takes its measures. Within a run, one
+                    // write of the session: a refused model operation
+                    // appends its notice. And a drop of the run's future: a
+                    // run dropped between its composition and its check, at
+                    // the hydration await for one, leaves its parked check
+                    // and its measures, because a suspension clears neither
+                    // and a cancellation clears them only through the
+                    // terminal effect of a run the turn authority still
+                    // holds. The next run's first check then runs before
+                    // any composition of its own and takes them, and the
+                    // same comparison decides whether they serve it.
+                    //
+                    // A check that finds no measures projects as well: the
+                    // retry loop's, which runs after the boundary's check
+                    // took them. A fallback installs another session only
+                    // there, in its switch, or afterwards, when a switch
+                    // whose run was dropped inside it is settled; the
+                    // measures were taken before either.
+                    //
+                    // The projection itself is needed only by a check that
+                    // compacts, which makes it below.
                     let (boundary_measures, model_messages) = match composed_boundary_measures
                         .and_then(|composed| composed.for_session(&self.session))
                     {

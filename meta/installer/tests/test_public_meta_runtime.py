@@ -205,7 +205,7 @@ def test_meta_install_reads_the_meta_release_and_writes_its_receipts(tmp_path, m
         receipt = json.loads((tmp_path / ".bin" / (name + ".receipt.json")).read_text())
         assert receipt["version"] == VERSION and receipt["release_url"] == release.rstrip("/")
         assert receipt["archive"] == f"{prefix}-{VERSION}-{target}.tar.gz"
-    # The pinned release's binaries fit the Meta bound (rpc_gateway is about 531 MiB at 0.9.11).
+    # The pinned release's binaries fit the Meta bound (rpc_gateway is about 606 MiB at 0.9.22).
     sizes = json.loads((FIXTURES / "SOURCE.json").read_text())["binaries"]["x86_64-unknown-linux-gnu"]
     assert max(sizes.values()) < module.MAX_BINARY_BYTES
 

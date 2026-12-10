@@ -658,7 +658,10 @@ ATTACH_SITES = {
     # Core's release workflow, bound to its own tag, and the checker of that workflow with its fixtures.
     ".github/workflows/release.yml": {"gh release upload", "an upload action"},
     "scripts/check_release_workflow_contract.py": {"gh release upload", "an upload action"},
-    "scripts/test-release-doctor-workflow-contract.sh": {"gh release upload"},
+    "scripts/test-release-doctor-workflow-contract.sh": {"gh release upload", "an upload action"},
+    # Rows that find that workflow's uploads of archives by the action's name, to run the step
+    # before each one; they upload nothing.
+    "scripts/test_release_stamp_sdk_binary_digests.py": {"an upload action"},
 }
 
 

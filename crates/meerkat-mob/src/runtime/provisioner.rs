@@ -6804,11 +6804,15 @@ impl SessionBackend {
     /// resume installs them from its preview handle before it restores any
     /// member, and the runtime's start asks again with the launched handle,
     /// which reads the same roster and the same published state.
+    ///
+    /// It answers the installed answers, so that whatever else serves this
+    /// mob's work orders (the responder for placed members' requests) asks
+    /// the same ones and the host is asked for them once.
     pub(super) fn ensure_work_order_host_facts(
         &self,
         facts: impl FnOnce() -> Arc<dyn meerkat::WorkOrderHostFacts>,
-    ) {
-        let _ = self.work_order_host_facts.get_or_init(facts);
+    ) -> Arc<dyn meerkat::WorkOrderHostFacts> {
+        Arc::clone(self.work_order_host_facts.get_or_init(facts))
     }
 
     /// Whether this backend still holds an operation binding for `session_id`.
@@ -18523,11 +18527,12 @@ impl MultiBackendProvisioner {
     /// they are installed: each member's bound WorkGraph service asks them
     /// (see [`crate::MobWorkOrderHostFacts`]). The mob's builder calls this
     /// as soon as a handle of the mob exists, before any member is built.
+    /// It answers the installed answers.
     pub(super) fn ensure_work_order_host_facts(
         &self,
         facts: impl FnOnce() -> Arc<dyn meerkat::WorkOrderHostFacts>,
-    ) {
-        self.session.ensure_work_order_host_facts(facts);
+    ) -> Arc<dyn meerkat::WorkOrderHostFacts> {
+        self.session.ensure_work_order_host_facts(facts)
     }
 
     /// Offer the work order tools on every member tool surface the session

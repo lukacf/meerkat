@@ -6814,6 +6814,7 @@ mod tests {
                 tool_category_overrides: meerkat_core::ToolCategoryOverrides::default(),
                 application_tool_policy: meerkat_core::ApplicationToolPolicyBinding::Unmanaged,
                 mob_tool_authority_context: None,
+                work_orders: false,
                 auth_binding: None,
                 budget_limits: None,
                 runtime_mode: WireMobRuntimeMode::AutonomousHost,

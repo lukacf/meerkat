@@ -78,8 +78,8 @@ use crate::ids::AgentIdentity;
 use crate::machines::mob_machine as mob_dsl;
 use crate::store::{
     MobMemberOperatorAuthorityRecord, MobMemberOperatorRequestBegin, MobMemberOperatorRequestKey,
-    MobMemberOperatorRequestRecord, MobMemberOperatorRequestState, MobRuntimeMetadataStore,
-    MobStoreError, member_operator_op_digest,
+    MobMemberOperatorRequestRecord, MobMemberOperatorRequestState, MobMemberWorkOrderGrantRecord,
+    MobRuntimeMetadataStore, MobStoreError, member_operator_op_digest,
 };
 
 // ---------------------------------------------------------------------------
@@ -183,6 +183,40 @@ pub(crate) trait UpcallServeSeams: Send + Sync {
         request_id: &str,
         op: MemberOperatorOp,
     ) -> Result<UpcallToolOutcome, UpcallExecuteError>;
+
+    /// Read the work order grant of an ADMITTED identity: the fact that its
+    /// placed spawn of this generation recorded the work order tools. It is
+    /// no operator authority, and the operator authority record is no work
+    /// order grant.
+    ///
+    /// The provided answer is "no grant": seams that do not serve work
+    /// orders refuse every work order request.
+    async fn load_work_order_grant(
+        &self,
+        agent_identity: &AgentIdentity,
+        requester_generation: u64,
+    ) -> Result<Option<MobMemberWorkOrderGrantRecord>, MobStoreError> {
+        let _ = (agent_identity, requester_generation);
+        Ok(None)
+    }
+
+    /// Run one work order request as the ADMITTED requester in its seat:
+    /// the mob's WorkGraph service bound to the member the machine admitted
+    /// (its identity and generation from the admitted request key, never
+    /// from the request's arguments), and the order tool's own handler.
+    ///
+    /// The provided answer refuses: seams that do not serve work orders run
+    /// nothing.
+    async fn execute_work_order(
+        &self,
+        request: &MobMemberOperatorRequestKey,
+        op: MemberOperatorOp,
+    ) -> UpcallToolOutcome {
+        let _ = (request, op);
+        UpcallToolOutcome::from_tool_error(&ToolError::execution_failed(
+            "work order requests are not served here",
+        ))
+    }
 }
 
 fn rejected_reply(
@@ -299,6 +333,57 @@ async fn terminalize_indeterminate(
     terminalize_or_load_winner(seams, pending, reply).await
 }
 
+/// Serve one work order request of an ADMITTED requester (the machine
+/// admission ran first, as for every delivery).
+///
+/// The order is: the work order grant, then the order tool. No row of the
+/// member operator request ledger is read or written: a read is made again
+/// when it is asked again, and a write is made exactly once by the order's
+/// own input key, which the order service stores with the step it commits.
+/// So a repeat of a write (the same request delivered twice, or a new
+/// request with the same key after a lost reply) is answered the first
+/// receipt as a replay by the order service itself.
+///
+/// A requester without the grant is refused here, whatever operator
+/// authority its spawn recorded.
+async fn serve_member_work_order_request(
+    seams: &dyn UpcallServeSeams,
+    payload: &BridgeMemberOperatorPayload,
+    request_key: &MobMemberOperatorRequestKey,
+    requester: &AgentIdentity,
+) -> MemberOperatorReply {
+    match seams
+        .load_work_order_grant(requester, payload.requester_generation)
+        .await
+    {
+        Ok(Some(_grant)) => {}
+        Ok(None) => {
+            return rejected_reply(
+                &payload.request_id,
+                BridgeRejectionCause::Unsupported,
+                format!("member '{requester}' was given no work order tools at its placement"),
+            );
+        }
+        Err(error) => {
+            return rejected_reply(
+                &payload.request_id,
+                BridgeRejectionCause::Unavailable,
+                format!("work order grant read failed: {error}"),
+            );
+        }
+    }
+    let outcome = seams
+        .execute_work_order(request_key, payload.op.clone())
+        .await;
+    completed_reply(&payload.request_id, &outcome).unwrap_or_else(|error| {
+        rejected_reply(
+            &payload.request_id,
+            BridgeRejectionCause::Internal,
+            format!("work order reply serialization failed: {error}"),
+        )
+    })
+}
+
 /// Serve one delivered `MemberOperatorRequest` (§3.5 order: machine
 /// admission FIRST on every delivery, then actor-authorized stale-row prune,
 /// generation-pinned durable begin, and recorded-authority execution).
@@ -338,6 +423,13 @@ pub(crate) async fn serve_member_operator_request(
             map_member_operator_reject_kind(kind),
             member_operator_reject_reason(kind),
         );
+    }
+
+    // The family branch, before anything of the operator family is read: a
+    // work order request stands on the work order grant and never on the
+    // operator authority record, and it takes no row of the request ledger.
+    if super::member_work_order_upcall::work_order_call_of_op(&payload.op).is_some() {
+        return serve_member_work_order_request(seams, payload, &request_key, &requester).await;
     }
 
     if let Err(error) = seams.prune_stale_requests().await {
@@ -480,9 +572,23 @@ pub(crate) async fn serve_member_operator_request(
 // Production seams — MobHandle + metadata store
 // ---------------------------------------------------------------------------
 
+/// What the controlling host serves a placed member's work order requests
+/// with: the mob's WorkGraph service, in the mob's scope and bound to
+/// nobody, and the answers the mob installs on every member service it
+/// binds. Each request binds the service anew to the member the machine
+/// admitted.
+#[derive(Clone)]
+pub(crate) struct PlacedMemberWorkOrders {
+    pub(crate) service: meerkat::WorkGraphService,
+    pub(crate) facts: Arc<dyn meerkat::WorkOrderHostFacts>,
+}
+
 pub(crate) struct MobUpcallSeams {
     handle: MobHandle,
     metadata_store: Arc<dyn MobRuntimeMetadataStore>,
+    /// `None` where the mob has no WorkGraph service: no work order request
+    /// can then be served, whatever a member's spawn recorded.
+    work_orders: Option<PlacedMemberWorkOrders>,
     #[cfg(test)]
     projection_post_validation_gate: Option<ProjectionPostValidationGate>,
 }
@@ -510,9 +616,20 @@ impl MobUpcallSeams {
         Self {
             handle,
             metadata_store,
+            work_orders: None,
             #[cfg(test)]
             projection_post_validation_gate: None,
         }
+    }
+
+    /// Serve work order requests with `work_orders`: the mob's WorkGraph
+    /// service and the answers the mob installs on member services.
+    pub(crate) fn with_placed_member_work_orders(
+        mut self,
+        work_orders: Option<PlacedMemberWorkOrders>,
+    ) -> Self {
+        self.work_orders = work_orders;
+        self
     }
 
     #[cfg(test)]
@@ -947,6 +1064,7 @@ impl UpcallServeSeams for MobUpcallSeams {
         let fenced = Self {
             handle: fenced_handle,
             metadata_store: Arc::clone(&self.metadata_store),
+            work_orders: self.work_orders.clone(),
             #[cfg(test)]
             projection_post_validation_gate: self.projection_post_validation_gate.clone(),
         };
@@ -1008,6 +1126,103 @@ impl UpcallServeSeams for MobUpcallSeams {
             }
         })
     }
+
+    async fn load_work_order_grant(
+        &self,
+        agent_identity: &AgentIdentity,
+        requester_generation: u64,
+    ) -> Result<Option<MobMemberWorkOrderGrantRecord>, MobStoreError> {
+        // The COMMITTED placed-spawn carrier of the signed, machine-admitted
+        // generation, and its work order member only: a pending attempt and
+        // the operator authority of the same carrier grant nothing here.
+        self.metadata_store
+            .load_committed_placed_member_work_order_grant(
+                self.handle.mob_id(),
+                agent_identity.as_str(),
+                requester_generation,
+            )
+            .await
+    }
+
+    async fn execute_work_order(
+        &self,
+        request: &MobMemberOperatorRequestKey,
+        op: MemberOperatorOp,
+    ) -> UpcallToolOutcome {
+        let Some((tool_name, arguments)) =
+            super::member_work_order_upcall::work_order_call_of_op(&op)
+        else {
+            return UpcallToolOutcome::from_tool_error(&ToolError::execution_failed(
+                "the request is no work order request",
+            ));
+        };
+        let Some(work_orders) = self.work_orders.as_ref() else {
+            return UpcallToolOutcome::from_tool_error(&ToolError::execution_failed(format!(
+                "tool '{tool_name}' cannot be served: this mob has no WorkGraph service"
+            )));
+        };
+        // The same exact residency fence the operator family executes under:
+        // the admission was one actor turn, the execution is another, and
+        // the requester's residency may have moved in between.
+        let fenced_handle = self.handle.clone().with_command_authority(
+            crate::control_policy::CommandAuthority::remote_member_operator(
+                crate::control_policy::MemberOperatorExecutionFence {
+                    agent_identity: request.agent_identity.clone(),
+                    host_id: request.host_id.clone(),
+                    host_binding_generation: request.host_binding_generation,
+                    requester_member_session_id: request.member_session_id.clone(),
+                    generation: request.generation,
+                    fence_token: request.fence_token,
+                },
+            ),
+        );
+        if let Err(error) = fenced_handle.validate_command_authority().await {
+            return member_operator_execution_error_outcome(error);
+        }
+        // Who acts is the ADMITTED requester in the seat the mob placed it
+        // in: its identity and generation come from the admitted request
+        // key and the incarnation from this mob. No argument names any of
+        // them, and the arguments below carry no realm and no namespace, so
+        // the order tool acts in the service's own scope.
+        let requester = AgentIdentity::from(request.agent_identity.as_str());
+        let bound = match crate::work_order_host::workgraph_service_bound_to_member(
+            &work_orders.service,
+            self.handle.mob_id(),
+            &requester,
+            self.handle.incarnation(),
+            crate::ids::Generation::new(request.generation),
+            &work_orders.facts,
+        ) {
+            Ok(bound) => bound,
+            Err(reason) => {
+                return UpcallToolOutcome::from_tool_error(&ToolError::execution_failed(format!(
+                    "tool '{tool_name}' cannot be served: {reason}"
+                )));
+            }
+        };
+        // The order tools' own handler, answered as the local surface
+        // answers it: the tool's answer as text, a refusal as the tool
+        // error that carries it.
+        let outcome =
+            match meerkat::handle_work_order_tools_call(&bound, tool_name, &arguments).await {
+                Ok(answer) => UpcallToolOutcome::Ok {
+                    content: answer.to_string(),
+                    is_error: false,
+                    settlement_failures: Vec::new(),
+                },
+                Err(error) => UpcallToolOutcome::from_tool_error(&error.into_tool_error()),
+            };
+        // A read's answer was assembled outside the actor: the requester's
+        // residency is read once more before it is given. A write is never
+        // judged again after its commit.
+        if member_operator_projection_requires_final_fence_validation(&op)
+            && matches!(&outcome, UpcallToolOutcome::Ok { .. })
+            && let Err(error) = fenced_handle.validate_command_authority().await
+        {
+            return member_operator_execution_error_outcome(error);
+        }
+        outcome
+    }
 }
 
 /// Non-spawn op → (tool name, dispatcher args). Total over the closed wire
@@ -1066,6 +1281,12 @@ fn dispatcher_call_payload(
         MemberOperatorOp::MobCancelFlow { run_id } => {
             Ok((TOOL_MOB_CANCEL_FLOW, json!({ "run_id": run_id })))
         }
+        MemberOperatorOp::WorkOrderPending { .. }
+        | MemberOperatorOp::WorkOrderGet { .. }
+        | MemberOperatorOp::WorkOrderAccept { .. }
+        | MemberOperatorOp::WorkOrderDecline { .. } => Err(ToolError::execution_failed(
+            "work order requests are served by the order tools on the work order grant, not by the operator dispatcher",
+        )),
     }
 }
 
@@ -1080,7 +1301,11 @@ fn member_operator_projection_requires_final_fence_validation(op: &MemberOperato
     match op {
         MemberOperatorOp::MemberStatus { .. }
         | MemberOperatorOp::ListMembers
-        | MemberOperatorOp::MobListFlows => true,
+        | MemberOperatorOp::MobListFlows
+        // The two work order reads answer from the order store, outside
+        // the actor.
+        | MemberOperatorOp::WorkOrderPending { .. }
+        | MemberOperatorOp::WorkOrderGet { .. } => true,
         MemberOperatorOp::SpawnMember(_)
         | MemberOperatorOp::SpawnManyMembers { .. }
         | MemberOperatorOp::RetireMember { .. }
@@ -1089,7 +1314,11 @@ fn member_operator_projection_requires_final_fence_validation(op: &MemberOperato
         | MemberOperatorOp::UnwireMembers { .. }
         | MemberOperatorOp::MobRunFlow { .. }
         | MemberOperatorOp::MobFlowStatus { .. }
-        | MemberOperatorOp::MobCancelFlow { .. } => false,
+        | MemberOperatorOp::MobCancelFlow { .. }
+        // The two work order writes commit in the order store: a stale
+        // answer after the commit would make the outcome ambiguous.
+        | MemberOperatorOp::WorkOrderAccept { .. }
+        | MemberOperatorOp::WorkOrderDecline { .. } => false,
     }
 }
 
@@ -1211,12 +1440,20 @@ impl Drop for MobUpcallResponderHandle {
 }
 
 /// Spawn the upcall responder next to the mob actor (builder wiring).
+/// `work_orders` is what work order requests are served with; `None` where
+/// the mob has no WorkGraph service.
 pub(crate) fn spawn_upcall_responder(
     handle: MobHandle,
     metadata_store: Arc<dyn MobRuntimeMetadataStore>,
+    work_orders: Option<PlacedMemberWorkOrders>,
 ) -> MobUpcallResponderHandle {
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
-    let join = tokio::spawn(run_upcall_responder(handle, metadata_store, shutdown_rx));
+    let join = tokio::spawn(run_upcall_responder(
+        handle,
+        metadata_store,
+        work_orders,
+        shutdown_rx,
+    ));
     MobUpcallResponderHandle {
         shutdown_tx: Some(shutdown_tx),
         join,
@@ -1238,9 +1475,11 @@ async fn supervisor_runtime_is_still_published(
 async fn run_upcall_responder(
     handle: MobHandle,
     metadata_store: Arc<dyn MobRuntimeMetadataStore>,
+    work_orders: Option<PlacedMemberWorkOrders>,
     mut shutdown_rx: oneshot::Receiver<()>,
 ) {
-    let seams = MobUpcallSeams::new(handle.clone(), metadata_store);
+    let seams = MobUpcallSeams::new(handle.clone(), metadata_store)
+        .with_placed_member_work_orders(work_orders);
     loop {
         // Re-resolve per iteration: supervisor rotation swaps the bridge
         // runtime (buffered upcalls die with the rotation; members re-send
@@ -2004,6 +2243,19 @@ mod tests {
         ledger: crate::store::InMemoryMobRuntimeMetadataStore,
         mob_id: crate::ids::MobId,
         execution_gate: Option<Arc<ExecutionGate>>,
+        work_order_grant: WorkOrderGrantScript,
+        work_order_grant_loads: AtomicUsize,
+        work_order_executions: AtomicUsize,
+    }
+
+    /// What the spy answers for the work order grant of an admitted member.
+    enum WorkOrderGrantScript {
+        /// The member's placed spawn recorded no work order tools.
+        Absent,
+        /// It recorded them, at this generation.
+        Granted(u64),
+        /// The record cannot be read.
+        Unreadable,
     }
 
     struct ExecutionGate {
@@ -2028,7 +2280,15 @@ mod tests {
                 ledger: crate::store::InMemoryMobRuntimeMetadataStore::new(),
                 mob_id: crate::ids::MobId::from("upcall-spy"),
                 execution_gate: None,
+                work_order_grant: WorkOrderGrantScript::Absent,
+                work_order_grant_loads: AtomicUsize::new(0),
+                work_order_executions: AtomicUsize::new(0),
             }
+        }
+
+        fn with_work_order_grant(mut self, script: WorkOrderGrantScript) -> Self {
+            self.work_order_grant = script;
+            self
         }
 
         fn with_execution_gate(mut self, execution_gate: Arc<ExecutionGate>) -> Self {
@@ -2151,6 +2411,39 @@ mod tests {
                 is_error: false,
                 settlement_failures: Vec::new(),
             })
+        }
+
+        async fn load_work_order_grant(
+            &self,
+            agent_identity: &AgentIdentity,
+            requester_generation: u64,
+        ) -> Result<Option<MobMemberWorkOrderGrantRecord>, MobStoreError> {
+            self.work_order_grant_loads.fetch_add(1, Ordering::SeqCst);
+            match self.work_order_grant {
+                WorkOrderGrantScript::Absent => Ok(None),
+                WorkOrderGrantScript::Granted(generation) => Ok((generation
+                    == requester_generation)
+                    .then(|| MobMemberWorkOrderGrantRecord {
+                        agent_identity: agent_identity.to_string(),
+                        generation,
+                    })),
+                WorkOrderGrantScript::Unreadable => Err(MobStoreError::Internal(
+                    "forced work order grant read failure".to_string(),
+                )),
+            }
+        }
+
+        async fn execute_work_order(
+            &self,
+            _request: &MobMemberOperatorRequestKey,
+            _op: MemberOperatorOp,
+        ) -> UpcallToolOutcome {
+            self.work_order_executions.fetch_add(1, Ordering::SeqCst);
+            UpcallToolOutcome::Ok {
+                content: "{\"outcome\":\"committed\"}".to_string(),
+                is_error: false,
+                settlement_failures: Vec::new(),
+            }
         }
     }
 
@@ -2377,6 +2670,322 @@ mod tests {
                 .is_empty(),
             "no Pending row exists before the authority record is available"
         );
+    }
+
+    /// One request of each of the four work order kinds, in its wire form.
+    fn work_order_ops() -> Vec<MemberOperatorOp> {
+        [
+            json!({"op": "work_order_pending"}),
+            json!({"op": "work_order_get", "order_id": "order_0001"}),
+            json!({
+                "op": "work_order_accept",
+                "order_id": "order_0001",
+                "expected_version": 1,
+                "input_key": "accept-1",
+            }),
+            json!({
+                "op": "work_order_decline",
+                "order_id": "order_0001",
+                "expected_version": 1,
+                "reason": {"note": "no capacity"},
+                "input_key": "decline-1",
+            }),
+        ]
+        .into_iter()
+        .map(|op| serde_json::from_value(op).expect("a work order request decodes"))
+        .collect()
+    }
+
+    async fn ledger_is_empty(seams: &SpySeams) -> bool {
+        seams
+            .ledger
+            .list_member_operator_requests(&seams.mob_id)
+            .await
+            .expect("list request ledger")
+            .is_empty()
+    }
+
+    /// A work order request stands on the work order grant alone. A member
+    /// whose placed spawn recorded operator authority and no work order
+    /// tools is refused each of the four requests, by its name, and nothing
+    /// of the operator family is read or written for it: no prune, no
+    /// authority record, no ledger row, no execution.
+    #[tokio::test]
+    async fn a_work_order_request_without_the_grant_is_refused_and_reads_no_operator_authority() {
+        let seams = SpySeams::new(vec![], Some(record()));
+        for (index, op) in work_order_ops().into_iter().enumerate() {
+            let reply = serve_member_operator_request(
+                &seams,
+                &payload("b2", &format!("req-{index}"), op),
+                sender(),
+            )
+            .await;
+            let MemberOperatorOutcome::Rejected { cause, reason } = &reply.outcome else {
+                panic!(
+                    "a member without the grant is refused, got {:?}",
+                    reply.outcome
+                );
+            };
+            assert_eq!(*cause, BridgeRejectionCause::Unsupported, "{reason}");
+            assert!(
+                reason.contains("'b2'"),
+                "the refusal names the member: {reason}"
+            );
+        }
+        assert_eq!(seams.work_order_grant_loads.load(Ordering::SeqCst), 4);
+        assert_eq!(seams.work_order_executions.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            seams.store_loads.load(Ordering::SeqCst),
+            0,
+            "the operator authority record is not read for a work order request"
+        );
+        assert_eq!(seams.prunes.load(Ordering::SeqCst), 0, "zero prunes");
+        assert_eq!(seams.executions.load(Ordering::SeqCst), 0);
+        assert!(ledger_is_empty(&seams).await);
+    }
+
+    /// The other direction: the work order grant is no operator authority.
+    /// A member that holds the grant and no operator authority record is
+    /// refused an operator request as before, and the grant is not read for
+    /// it.
+    #[tokio::test]
+    async fn the_work_order_grant_gives_no_operator_authority() {
+        let seams =
+            SpySeams::new(vec![], None).with_work_order_grant(WorkOrderGrantScript::Granted(1));
+        let reply = serve_member_operator_request(
+            &seams,
+            &payload("b2", "req-1", MemberOperatorOp::ListMembers),
+            sender(),
+        )
+        .await;
+        assert!(
+            matches!(
+                reply.outcome,
+                MemberOperatorOutcome::Rejected {
+                    cause: BridgeRejectionCause::Unavailable,
+                    ..
+                }
+            ),
+            "an operator request without the operator authority record: {:?}",
+            reply.outcome
+        );
+        assert_eq!(seams.work_order_grant_loads.load(Ordering::SeqCst), 0);
+        assert_eq!(seams.work_order_executions.load(Ordering::SeqCst), 0);
+        assert_eq!(seams.executions.load(Ordering::SeqCst), 0);
+        assert!(ledger_is_empty(&seams).await);
+    }
+
+    /// A granted work order request runs the order tool and spends nothing
+    /// of the operator request ledger: no prune, no row, and so no replay
+    /// from the ledger. The same request delivered twice reaches the order
+    /// tool twice; what makes a write happen once is the order's own input
+    /// key, which the order service stores with the step it commits.
+    #[tokio::test]
+    async fn a_granted_work_order_request_runs_the_order_tool_and_takes_no_ledger_row() {
+        let seams =
+            SpySeams::new(vec![], None).with_work_order_grant(WorkOrderGrantScript::Granted(1));
+        for (index, op) in work_order_ops().into_iter().enumerate() {
+            let request = payload("b2", &format!("req-{index}"), op);
+            for _delivery in 0..2 {
+                let reply = serve_member_operator_request(&seams, &request, sender()).await;
+                assert_eq!(reply.request_id, request.request_id);
+                let UpcallToolOutcome::Ok {
+                    content, is_error, ..
+                } = decode_tool_outcome(&reply)
+                else {
+                    panic!("the order tool's answer is carried as it is");
+                };
+                assert_eq!(content, "{\"outcome\":\"committed\"}");
+                assert!(!is_error);
+            }
+        }
+        assert_eq!(seams.work_order_executions.load(Ordering::SeqCst), 8);
+        assert_eq!(
+            seams.work_order_grant_loads.load(Ordering::SeqCst),
+            8,
+            "the grant is read at every delivery"
+        );
+        assert_eq!(seams.prunes.load(Ordering::SeqCst), 0, "zero prunes");
+        assert_eq!(seams.store_loads.load(Ordering::SeqCst), 0);
+        assert_eq!(seams.executions.load(Ordering::SeqCst), 0);
+        assert!(
+            ledger_is_empty(&seams).await,
+            "a work order request takes no row of the operator request ledger"
+        );
+    }
+
+    /// A grant recorded for another generation of the member is no grant
+    /// for the generation that asks.
+    #[tokio::test]
+    async fn a_work_order_grant_of_another_generation_grants_nothing() {
+        let seams =
+            SpySeams::new(vec![], None).with_work_order_grant(WorkOrderGrantScript::Granted(2));
+        for op in work_order_ops() {
+            let reply =
+                serve_member_operator_request(&seams, &payload("b2", "req-1", op), sender()).await;
+            assert!(
+                matches!(
+                    reply.outcome,
+                    MemberOperatorOutcome::Rejected {
+                        cause: BridgeRejectionCause::Unsupported,
+                        ..
+                    }
+                ),
+                "{:?}",
+                reply.outcome
+            );
+        }
+        assert_eq!(seams.work_order_executions.load(Ordering::SeqCst), 0);
+    }
+
+    /// The machine's admission comes first for a work order request as for
+    /// every delivery: a request it rejects reads no grant and runs nothing,
+    /// for a member that holds the grant, and is answered the admission's
+    /// own cause and text.
+    #[tokio::test]
+    async fn a_rejected_admission_reads_no_work_order_grant() {
+        use mob_dsl::MemberOperatorRejectKind as K;
+        let kinds = [
+            K::UnknownIdentity,
+            K::SenderKeyMismatch,
+            K::NoPlacement,
+            K::HostRevoked,
+            K::StaleGeneration,
+            K::StaleFence,
+            K::StaleSession,
+            K::StaleHost,
+            K::StaleHostBindingGeneration,
+        ];
+        let seams = SpySeams::new(
+            kinds
+                .iter()
+                .map(|kind| MemberOperatorAdmissionVerdict::Rejected(*kind))
+                .collect(),
+            Some(record()),
+        )
+        .with_work_order_grant(WorkOrderGrantScript::Granted(1));
+        let ops = work_order_ops();
+        for (index, kind) in kinds.into_iter().enumerate() {
+            let reply = serve_member_operator_request(
+                &seams,
+                &payload(
+                    "b2",
+                    &format!("req-{index}"),
+                    ops[index % ops.len()].clone(),
+                ),
+                sender(),
+            )
+            .await;
+            let MemberOperatorOutcome::Rejected { cause, reason } = &reply.outcome else {
+                panic!("{kind:?}: expected a rejection, got {:?}", reply.outcome);
+            };
+            assert_eq!(*cause, map_member_operator_reject_kind(kind), "{kind:?}");
+            assert_eq!(*reason, member_operator_reject_reason(kind), "{kind:?}");
+        }
+        assert_eq!(seams.work_order_grant_loads.load(Ordering::SeqCst), 0);
+        assert_eq!(seams.work_order_executions.load(Ordering::SeqCst), 0);
+        assert_eq!(seams.store_loads.load(Ordering::SeqCst), 0);
+        assert!(ledger_is_empty(&seams).await);
+    }
+
+    /// A grant that cannot be read is no grant and no refusal for good: the
+    /// request is answered as unavailable, and nothing ran.
+    #[tokio::test]
+    async fn an_unreadable_work_order_grant_is_unavailable_and_runs_nothing() {
+        let seams = SpySeams::new(vec![], Some(record()))
+            .with_work_order_grant(WorkOrderGrantScript::Unreadable);
+        for op in work_order_ops() {
+            let reply =
+                serve_member_operator_request(&seams, &payload("b2", "req-1", op), sender()).await;
+            let MemberOperatorOutcome::Rejected { cause, reason } = &reply.outcome else {
+                panic!("expected a rejection, got {:?}", reply.outcome);
+            };
+            assert_eq!(*cause, BridgeRejectionCause::Unavailable, "{reason}");
+        }
+        assert_eq!(seams.work_order_executions.load(Ordering::SeqCst), 0);
+        assert!(ledger_is_empty(&seams).await);
+    }
+
+    /// Seams that serve no work orders (the provided answers) refuse every
+    /// work order request and run nothing.
+    #[tokio::test]
+    async fn seams_that_serve_no_work_orders_refuse_them() {
+        struct OperatorOnly(SpySeams);
+
+        #[async_trait::async_trait]
+        impl UpcallServeSeams for OperatorOnly {
+            async fn admit(
+                &self,
+                request: &MemberOperatorAdmissionRequest,
+            ) -> Result<MemberOperatorAdmissionVerdict, MobError> {
+                self.0.admit(request).await
+            }
+
+            async fn prune_stale_requests(&self) -> Result<u64, MobError> {
+                self.0.prune_stale_requests().await
+            }
+
+            async fn load_authority_record(
+                &self,
+                agent_identity: &AgentIdentity,
+                requester_generation: u64,
+            ) -> Result<Option<MobMemberOperatorAuthorityRecord>, MobStoreError> {
+                self.0
+                    .load_authority_record(agent_identity, requester_generation)
+                    .await
+            }
+
+            async fn begin_request(
+                &self,
+                record: &MobMemberOperatorRequestRecord,
+            ) -> Result<MobMemberOperatorRequestBegin, MobStoreError> {
+                self.0.begin_request(record).await
+            }
+
+            async fn terminalize_request(
+                &self,
+                expected: &MobMemberOperatorRequestRecord,
+                record: &MobMemberOperatorRequestRecord,
+            ) -> Result<bool, MobStoreError> {
+                self.0.terminalize_request(expected, record).await
+            }
+
+            async fn load_request(
+                &self,
+                record: &MobMemberOperatorRequestRecord,
+            ) -> Result<Option<MobMemberOperatorRequestRecord>, MobStoreError> {
+                self.0.load_request(record).await
+            }
+
+            async fn execute(
+                &self,
+                pending: &MobMemberOperatorRequestRecord,
+                record: &MobMemberOperatorAuthorityRecord,
+                request_id: &str,
+                op: MemberOperatorOp,
+            ) -> Result<UpcallToolOutcome, UpcallExecuteError> {
+                self.0.execute(pending, record, request_id, op).await
+            }
+        }
+
+        let seams = OperatorOnly(SpySeams::new(vec![], Some(record())));
+        for op in work_order_ops() {
+            let reply =
+                serve_member_operator_request(&seams, &payload("b2", "req-1", op), sender()).await;
+            assert!(
+                matches!(
+                    reply.outcome,
+                    MemberOperatorOutcome::Rejected {
+                        cause: BridgeRejectionCause::Unsupported,
+                        ..
+                    }
+                ),
+                "{:?}",
+                reply.outcome
+            );
+        }
+        assert_eq!(seams.0.executions.load(Ordering::SeqCst), 0);
+        assert!(ledger_is_empty(&seams.0).await);
     }
 
     /// A failure to persist the initial Pending precedes every effect. The

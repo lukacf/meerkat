@@ -2632,6 +2632,25 @@ pub struct MobMemberOperatorAuthorityRecord {
     pub spawn_profile_scope: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
 }
 
+/// The controlling host's fact that a placed member was given the work
+/// order tools at one spawn.
+///
+/// It is not stored by itself: it is read from the committed placed-spawn
+/// carrier of the member, whose digest-covered spec carries the tools
+/// ([`MobPlacedSpawnCarrierRecord::committed_work_order_grant`]). A pending
+/// carrier grants nothing, and neither does the carrier of another
+/// generation. It holds a fact, never a bound service or an actor: a work
+/// order request is served by binding the mob's WorkGraph service anew to
+/// the member the machine admitted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct MobMemberWorkOrderGrantRecord {
+    /// Stable member identity the tools were given to.
+    pub agent_identity: String,
+    /// Runtime generation of the spawn that recorded them.
+    pub generation: u64,
+}
+
 /// Durable controlling-side idempotency record for one member-originated
 /// operator request.
 ///
@@ -3309,6 +3328,25 @@ impl MobPlacedSpawnCarrierRecord {
             managed_mob_scope: context.managed_mob_scope.clone(),
             spawn_profile_scope: context.spawn_profile_scope.clone(),
         })
+    }
+
+    /// Project the work order grant only from an exact committed carrier
+    /// whose digest-covered spec carries the work order tools
+    /// (`spec.overlay.work_orders`). It reads that one member and nothing of
+    /// the operator authority: a member with mob tools and no work order
+    /// tools has no grant, and the grant is no operator authority
+    /// ([`Self::committed_operator_authority`] reads the other member).
+    pub fn committed_work_order_grant(&self) -> Option<MobMemberWorkOrderGrantRecord> {
+        if !matches!(self.phase, PlacedSpawnCarrierPhase::Committed(_)) {
+            return None;
+        }
+        self.spec
+            .overlay
+            .work_orders
+            .then(|| MobMemberWorkOrderGrantRecord {
+                agent_identity: self.agent_identity.clone(),
+                generation: self.generation,
+            })
     }
 }
 
@@ -4920,6 +4958,22 @@ pub trait MobRuntimeMetadataStore: Send + Sync {
             .await?
             .filter(|record| record.generation == generation)
             .and_then(|record| record.committed_operator_authority()))
+    }
+
+    /// Read a placed member's work order grant from the committed canonical
+    /// carrier. Pending carriers never grant, and neither does a carrier of
+    /// another generation.
+    async fn load_committed_placed_member_work_order_grant(
+        &self,
+        mob_id: &MobId,
+        agent_identity: &str,
+        generation: u64,
+    ) -> Result<Option<MobMemberWorkOrderGrantRecord>, MobStoreError> {
+        Ok(self
+            .load_placed_spawn(mob_id, agent_identity)
+            .await?
+            .filter(|record| record.generation == generation)
+            .and_then(|record| record.committed_work_order_grant()))
     }
 
     /// List every principal control-scope grant record for a mob (builder

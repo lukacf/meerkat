@@ -665,6 +665,7 @@ pub fn portable_member_spec_for_raw_probe(
             auth_binding: None,
             budget_limits: None,
             runtime_mode: WireMobRuntimeMode::TurnDriven,
+            work_orders: false,
             continuity_intent: WireSpawnContinuityIntent::Ephemeral,
         },
         required_env_keys: Vec::new(),

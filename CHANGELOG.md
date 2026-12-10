@@ -54,6 +54,39 @@ them.
   handed the level in this field and is the one to send it as
   `thinkingLevel`; a client that reports no route is never handed it.
 
+- **Rust hosts matching `MemberOperatorOp` exhaustively:**
+  `meerkat_contracts::wire::supervisor_bridge::MemberOperatorOp` (also
+  `meerkat_mob::runtime::bridge_protocol::MemberOperatorOp`) gains four
+  variants after the last one already published, `MobCancelFlow`:
+  `WorkOrderPending`, `WorkOrderGet`, `WorkOrderAccept` and
+  `WorkOrderDecline`, the requests of a placed member's work order tools
+  (see Added). No published variant moves or changes. A match over this enum
+  needs four more arms, or a wildcard. On the wire they are four new values
+  of the request's `op` member (`work_order_pending`, `work_order_get`,
+  `work_order_accept` and `work_order_decline`); the twelve published values
+  are unchanged, and a controlling host of an earlier release answers the
+  new ones `unsupported` with nothing run.
+
+- **Rust hosts that write `PortableSpawnOverlay` in full, or match it field
+  by field:** `meerkat_contracts::wire::PortableSpawnOverlay` gains the
+  public field `work_orders`, a `bool`: whether the member's controlling
+  host gave it the four work order tools of a placed member (see Added). A
+  struct literal that names every field no longer compiles until it names
+  the new one (`work_orders: false`), and a pattern that names every field
+  needs the new one or `..`. The member is written only when it is `true`,
+  so a spec that does not carry it serializes to the bytes, and to the
+  digest, it had before, and a stored spec without it reads as `false`.
+
+- **Rust hosts matching `MaterializeDecompileError` exhaustively:**
+  `meerkat_mob::runtime::host_materialize::MaterializeDecompileError` gains
+  `WorkOrdersNotServed { agent_identity }`, after the last variant already
+  published, `McpAccessInvalid`: a member host that does not serve the work
+  order tools refuses to build or revive a member whose spec gives them (see
+  Added). A match over this enum needs one more arm, or a wildcard. The
+  refusal crosses as every decompile refusal does: its wire cause stays
+  `unsupported`, with a text that names the member. No wire value and no
+  stored value changes.
+
 - **Rust hosts matching `ToolCatalogLoadRejectedReason` exhaustively:**
   `meerkat_core::ToolCatalogLoadRejectedReason` gains `HeldByAnotherSource`,
   after the last variant already published, `TemporarilyUnavailable`. No
@@ -119,6 +152,37 @@ them.
 - Recovery controls cover terminal supervisor rotations alongside
   distinct-ID terminal history and verify rejection of malformed stored
   rotation receipts.
+
+- A mob member placed on another host can read the work order offers made to
+  it and accept or decline them as itself. Four order tools reach such a
+  member: `workgraph_order_pending`, `workgraph_order_get`,
+  `workgraph_order_accept` and `workgraph_order_decline`. Its host forwards
+  each call to the controlling host as one typed request signed with the
+  member's own key, on the lane a placed member's operator tools already
+  use; the controlling host admits it as that member, requires that the
+  member's placed spawn recorded the tools, binds the mob's WorkGraph
+  service to the member in its seat and runs the order tool there. A request
+  carries the order id, the version read, the member's key for the input, a
+  decline's reason and a page of the pending list, and nothing that says who
+  acts: a call that states a realm, a namespace or a party is refused before
+  it is sent. An accept or a decline is made once by the order's own
+  `input_key`: a repeat reads the first receipt as `replayed`, and no row of
+  the member operator request ledger is taken. The WorkGraph item tools stay
+  refused on a placement, and the other five order tools are not offered to
+  a placed member. It is off unless both hosts choose it: the controlling
+  host names the profiles whose placed members get the tools
+  (`MobBuilder::with_placed_member_work_order_tools`, Rust hosts), and the
+  member host states that it serves them. A mob that names no profile places
+  every member as before, with the same spec bytes, and a member host that
+  does not serve the tools refuses a member that was given them. A named
+  profile needs a WorkGraph service on its mob: without one its placed spawn
+  is refused before anything is sent, with the build error a local member's
+  build ends with when no namespace grant is issued for its WorkGraph tools.
+  A placed member has the four tools' descriptions and is not given the
+  `work-orders` guidance text, which is matched to a build that composes
+  the eight tools it names. See
+  [Work order tools for a placed member](docs/guides/mobs.mdx#work-order-tools-for-a-placed-member-rust-hosts)
+  and Breaking for the three Rust types that grow.
 
 - Python SDK: `MeerkatClient.present_decision` takes the generated
   `DecisionPresentationRequest` of `meerkat.generated.types` beside the

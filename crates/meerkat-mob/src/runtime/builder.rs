@@ -8995,6 +8995,10 @@ struct RuntimeWiring {
     /// The host's member-residency inputs: the actor plans the clean-stop
     /// lift and realizes member wakes with the same values this start used.
     member_residency: super::boot_plan::MemberResidencyConfig,
+    /// The mob's WorkGraph service, in the mob's scope and bound to nobody:
+    /// the one the provisioner binds each member's service from. The upcall
+    /// responder serves the work order requests of placed members with it.
+    workgraph_service: Option<meerkat::WorkGraphService>,
     /// What this start's member plan hands to the actor: the effects it
     /// realizes before it admits any delivery (the wake-route rebuild), and
     /// the boot set its startup readiness settles Live.
@@ -9633,6 +9637,50 @@ impl MobBuilder {
         self
     }
 
+    /// Give the members of `profiles` four work order tools where they are
+    /// placed on another host: `workgraph_order_pending`, `get`, `accept`
+    /// and `decline`. A placed member can then read the offers made to it
+    /// and accept or decline them as itself.
+    ///
+    /// Off by default: a mob built without this call places every member as
+    /// before, with no work order tool, no seat for an offer and a spec
+    /// that carries nothing of them. The declaration names profiles of this
+    /// mob's definition; a name that is no profile's declares nothing. It
+    /// needs a WorkGraph service on this mob
+    /// ([`MobBuilder::with_workgraph_service`]): without one the placed
+    /// spawn of a member of a declared profile is refused before anything
+    /// is sent, in the words a local member's build is refused in when its
+    /// profile enables the WorkGraph tools and the mob has no service.
+    ///
+    /// A placed member holds no WorkGraph service, so its host forwards
+    /// each call to this host as a request the member's own key signs. This
+    /// host serves it only for a member whose placed spawn recorded the
+    /// tools, binds the mob's WorkGraph service
+    /// ([`MobBuilder::with_workgraph_service`]) to that member in the seat
+    /// it was placed in, and runs the order tool there. A request names an
+    /// order, the version read, the member's key for the input, a decline's
+    /// reason and a page: never who acts. The WorkGraph item tools stay
+    /// refused on a placement, and so do the other five order tools.
+    ///
+    /// The member's host must declare that it serves the tools, or the
+    /// placed spawn of a declared profile is refused. It is a choice of
+    /// its own beside [`MobBuilder::with_member_work_order_tools`], which
+    /// is about the members this host builds itself.
+    ///
+    /// The choice is this builder's, and it is kept nowhere else: a host
+    /// that resumes the mob makes it again on the resuming builder. What a
+    /// member already placed was given is on its spawn's record and stays
+    /// with it until the member is spawned again.
+    pub fn with_placed_member_work_order_tools<I, P>(mut self, profiles: I) -> Self
+    where
+        I: IntoIterator<Item = P>,
+        P: Into<crate::ids::ProfileName>,
+    {
+        self.member_residency.placed_member_work_order_profiles =
+            Arc::new(profiles.into_iter().map(Into::into).collect());
+        self
+    }
+
     /// Offer the responsibility register's tools (`workgraph_register_*`)
     /// on every member tool surface this mob builds, over `store`: the
     /// register store of the WorkGraph this mob's members use
@@ -10130,6 +10178,13 @@ impl MobBuilder {
                 .map(|service| super::mob_scoped_workgraph_service(service, &definition.id))
                 .transpose()?
                 .flatten();
+            // Whether this mob holds a WorkGraph service: a placed member
+            // that would be given the work order tools is refused without
+            // one, as a local member's build with the WorkGraph tools is.
+            let member_residency = super::boot_plan::MemberResidencyConfig {
+                workgraph_service_present: workgraph_service.is_some(),
+                ..member_residency
+            };
             let session_service = session_service
                 .ok_or_else(|| MobError::Internal("session_service is required".into()))?;
             let workgraph_service = workgraph_service
@@ -10586,6 +10641,13 @@ impl MobBuilder {
             .map(|service| super::mob_scoped_workgraph_service(service, &definition.id))
             .transpose()?
             .flatten();
+        // Whether this mob holds a WorkGraph service: a placed member that
+        // would be given the work order tools is refused without one, as a
+        // local member's build with the WorkGraph tools is.
+        let member_residency = super::boot_plan::MemberResidencyConfig {
+            workgraph_service_present: workgraph_service.is_some(),
+            ..member_residency
+        };
         let mut diagnostics = crate::validate::validate_definition(&definition);
         diagnostics.extend(crate::spec::SpecValidator::validate(definition.as_ref()));
         let (errors, warnings) = crate::validate::partition_diagnostics(diagnostics);
@@ -11090,6 +11152,7 @@ impl MobBuilder {
                 // The incarnation the mob was created at: a resume keeps it.
                 incarnation,
                 member_residency,
+                workgraph_service: workgraph_service.clone(),
                 boot_plan: super::boot_plan::BootPlanOutcome::none(),
                 boot_set_basis: super::boot_plan::MobBootSetBasisCell::default(),
                 work_guards,
@@ -12906,7 +12969,7 @@ impl MobBuilder {
             let provisioner = MultiBackendProvisioner::new(
                 session_service.clone(),
                 runtime_adapter.clone(),
-                workgraph_service,
+                workgraph_service.clone(),
                 definition.backend.external.clone(),
                 Arc::clone(&supervisor_bridge),
             )
@@ -12945,6 +13008,7 @@ impl MobBuilder {
                 composition_binding,
                 incarnation,
                 member_residency,
+                workgraph_service,
                 // A created mob has no member to plan.
                 boot_plan: super::boot_plan::BootPlanOutcome::none(),
                 boot_set_basis: super::boot_plan::MobBootSetBasisCell::default(),
@@ -13114,6 +13178,7 @@ impl MobBuilder {
                 composition_binding,
                 incarnation,
                 member_residency,
+                workgraph_service: placed_work_order_service,
                 boot_plan,
                 boot_set_basis,
                 work_guards,
@@ -13204,13 +13269,17 @@ impl MobBuilder {
             // installs them here, before its actor builds one. The session
             // backend that binds members is the concrete provisioner's. A
             // host that supplies its own answers is handed the mob's
-            // (`MobBuilder::with_work_order_host_facts`).
-            member_wake_provisioner.ensure_work_order_host_facts(|| {
-                crate::work_order_host::supplied_host_facts(
-                    member_residency.work_order_host_facts.as_ref(),
-                    handle.work_order_host_facts(),
-                )
-            });
+            // (`MobBuilder::with_work_order_host_facts`). The installed
+            // answers are kept for the responder below: a placed member's
+            // work order request is served with the very answers the member
+            // services carry, and the host is asked for them once.
+            let installed_work_order_host_facts = member_wake_provisioner
+                .ensure_work_order_host_facts(|| {
+                    crate::work_order_host::supplied_host_facts(
+                        member_residency.work_order_host_facts.as_ref(),
+                        handle.work_order_host_facts(),
+                    )
+                });
             // The work order tools on member surfaces are the host's own
             // choice, not implied by the answers above
             // (`MobBuilder::with_member_work_order_tools`).
@@ -13315,12 +13384,24 @@ impl MobBuilder {
             // DEC-U3: the member-operator upcall responder is spawned next to
             // the actor and owned BY the actor (shut down when its run loop
             // exits, Drop-abort backstop). It serves member upcalls arriving on
-            // the supervisor bridge runtime's inbox.
+            // the supervisor bridge runtime's inbox. Work order requests of
+            // placed members are served with the mob's own WorkGraph service
+            // and the installed answers, the ones every member service of
+            // this mob carries; a mob without a WorkGraph service serves
+            // none.
             #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
             let upcall_responder = Some(super::upcall_responder::spawn_upcall_responder(
                 handle.non_owning(),
                 runtime_metadata.clone(),
+                placed_work_order_service.map(|service| {
+                    super::upcall_responder::PlacedMemberWorkOrders {
+                        service,
+                        facts: installed_work_order_host_facts,
+                    }
+                }),
             ));
+            #[cfg(not(all(feature = "runtime-adapter", not(target_arch = "wasm32"))))]
+            let _ = (placed_work_order_service, installed_work_order_host_facts);
 
             // Detached host I/O is actor-local, so recovered bound hosts start a
             // fresh volatile binding incarnation. Every later successful
@@ -19266,6 +19347,7 @@ mod tests {
                 auth_binding: None,
                 budget_limits: None,
                 runtime_mode: WireMobRuntimeMode::TurnDriven,
+                work_orders: false,
                 continuity_intent: WireSpawnContinuityIntent::default(),
             },
             required_env_keys: Vec::new(),

@@ -218,6 +218,17 @@ pub(crate) struct MemberResidencyConfig {
     /// order tools (`MobBuilder::with_member_work_order_tools`). Off unless
     /// the host asked.
     pub(crate) member_work_order_tools: bool,
+    /// The profiles whose members get the work order tools where they are
+    /// placed on another host
+    /// (`MobBuilder::with_placed_member_work_order_tools`). Empty unless the
+    /// host declared some: no placed member's spec then carries the tools.
+    pub(crate) placed_member_work_order_profiles:
+        std::sync::Arc<std::collections::BTreeSet<crate::ids::ProfileName>>,
+    /// Whether this load of the mob holds a WorkGraph service, scoped to
+    /// the mob (`MobBuilder::with_workgraph_service`). A placed member that
+    /// the host's declaration would give the work order tools is refused
+    /// without one, as a local member's build with the WorkGraph tools is.
+    pub(crate) workgraph_service_present: bool,
     /// The host facts of the responsibility register this load of the mob
     /// holds: the decision grants its host declared and the successions it
     /// recorded. A builder starts with an empty one, so a created or
@@ -257,6 +268,8 @@ impl Default for MemberResidencyConfig {
             member_tool_audience: None,
             work_order_host_facts: None,
             member_work_order_tools: false,
+            placed_member_work_order_profiles: std::sync::Arc::default(),
+            workgraph_service_present: false,
             work_register_records: std::sync::Arc::default(),
             work_register_host_facts: None,
             member_work_register_tools: None,

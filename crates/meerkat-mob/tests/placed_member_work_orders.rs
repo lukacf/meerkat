@@ -29,7 +29,6 @@ use meerkat_core::comms::TrustedPeerDescriptor;
 use meerkat_mob::runtime::bridge_protocol::{
     BridgeRejectionCause, BridgeReply, MemberOperatorOp, MemberOperatorOutcome,
 };
-use meerkat_mob::store::MobRuntimeMetadataStore as _;
 use serde_json::{Value, json};
 use support::{
     MemberOperatorRequesterResidency, REAL_COMMS_TEST_LOCK, create_controlling_mob_with_builder,
@@ -45,7 +44,7 @@ const OFFERER: &str = "lead";
 /// The controlling host declares that members of [`PROFILE`] get the work
 /// order tools where they are placed on another host.
 fn declare_placed_work_order_tools(builder: meerkat_mob::MobBuilder) -> meerkat_mob::MobBuilder {
-    builder
+    builder.with_placed_member_work_order_tools([PROFILE])
 }
 
 /// A scripted member host that declares it serves work order tools.
@@ -75,6 +74,14 @@ struct Orders {
     /// The probe endpoint that IS member `b2` (roster-recorded key).
     member: Arc<support::PeerCommsEndpoint>,
     supervisor: TrustedPeerDescriptor,
+    /// The member's current residency, as its requests are signed.
+    residency: Residency,
+}
+
+/// The residency a member request is signed under: one incarnation of the
+/// member on its host.
+#[derive(Clone)]
+struct Residency {
     generation: u64,
     fence_token: u64,
     host_binding_generation: u64,
@@ -129,53 +136,70 @@ async fn orders(label: &str, declared: Declared) -> Orders {
         .await
         .expect("routable supervisor bridge peer");
     member.trust(supervisor.clone()).await;
-    let binding = scripted
-        .received_materialize_payloads()
-        .into_iter()
-        .rev()
-        .find(|payload| payload.spec.agent_identity == PLACED)
-        .expect("the member's materialization carries its residency");
-    let member_session_id = controlling
-        .handle
-        .member_status(&meerkat_mob::AgentIdentity::from(PLACED))
-        .await
-        .expect("the placed member's status")
-        .current_session_id
-        .expect("the placed member has a member session")
-        .to_string();
 
-    Orders {
+    let mut orders = Orders {
         scripted,
         controlling,
         workgraph,
         host_id: report.host_id,
         member,
         supervisor,
-        generation: binding.generation,
-        fence_token: binding.fence_token,
-        host_binding_generation: binding.binding_generation,
-        member_session_id,
-    }
+        residency: Residency {
+            generation: 0,
+            fence_token: 0,
+            host_binding_generation: 0,
+            member_session_id: String::new(),
+        },
+    };
+    orders.residency = orders.current_residency().await;
+    orders
 }
 
 impl Orders {
+    /// The member's residency as its host's latest materialization of it
+    /// and the mob's status state it.
+    async fn current_residency(&self) -> Residency {
+        let binding = self
+            .scripted
+            .received_materialize_payloads()
+            .into_iter()
+            .rev()
+            .find(|payload| payload.spec.agent_identity == PLACED)
+            .expect("the member's materialization carries its residency");
+        let member_session_id = self
+            .controlling
+            .handle
+            .member_status(&meerkat_mob::AgentIdentity::from(PLACED))
+            .await
+            .expect("the placed member's status")
+            .current_session_id
+            .expect("the placed member has a member session")
+            .to_string();
+        Residency {
+            generation: binding.generation,
+            fence_token: binding.fence_token,
+            host_binding_generation: binding.binding_generation,
+            member_session_id,
+        }
+    }
+
     /// One member request in its wire form, signed residency as the member
     /// host stamps it, carrying `op` exactly as written.
     fn request_as(
         &self,
         agent_identity: &str,
-        generation: u64,
+        residency: &Residency,
         request_id: &str,
         op: Value,
     ) -> Value {
         let mut command = serde_json::to_value(raw_member_operator_command_at(
             MemberOperatorRequesterResidency {
                 agent_identity,
-                generation,
-                fence_token: self.fence_token,
+                generation: residency.generation,
+                fence_token: residency.fence_token,
                 host_id: &self.host_id,
-                host_binding_generation: self.host_binding_generation,
-                member_session_id: &self.member_session_id,
+                host_binding_generation: residency.host_binding_generation,
+                member_session_id: &residency.member_session_id,
             },
             request_id,
             MemberOperatorOp::ListMembers,
@@ -190,11 +214,43 @@ impl Orders {
         self.member
             .send_bridge_params_raw(
                 &self.supervisor,
-                self.request_as(PLACED, self.generation, request_id, op),
+                self.request_as(PLACED, &self.residency, request_id, op),
                 REPLY_TIMEOUT,
             )
             .await
             .expect("the controlling host answers")
+    }
+
+    /// Restart the controlling host with `declared`, answering the placed
+    /// member's part of the shutdown on its endpoint.
+    async fn restart_controlling_host(mut self, declared: Declared) -> Self {
+        let responder = spawn_scripted_member_turn_responder(Arc::clone(&self.member));
+        self.controlling = self
+            .controlling
+            .restart_with_builder(configured(self.workgraph.clone(), declared))
+            .await;
+        responder.shutdown_and_join().await;
+        self.supervisor = self
+            .controlling
+            .handle
+            .routable_supervisor_peer()
+            .await
+            .expect("the restarted supervisor's peer");
+        self.member.trust(self.supervisor.clone()).await;
+        self
+    }
+
+    /// The spec the member host was last sent for `member`, as written.
+    fn spec_written_for(&self, member: &str) -> Value {
+        let spec = self
+            .scripted
+            .received_materialize_payloads()
+            .into_iter()
+            .rev()
+            .find(|payload| payload.spec.agent_identity == member)
+            .unwrap_or_else(|| panic!("the materialization of {member}"))
+            .spec;
+        serde_json::to_value(&spec).expect("the spec encodes")
     }
 
     fn mob_id(&self) -> &meerkat_mob::MobId {
@@ -393,7 +449,7 @@ async fn a_placed_member_reads_and_accepts_an_offer_as_itself() {
         .seat_of(PLACED)
         .await
         .expect("a placed member with the work order tools has a seat");
-    assert_eq!(seat.member_generation, orders.generation);
+    assert_eq!(seat.member_generation, orders.residency.generation);
 
     let offered = committed(
         "the colleague's offer to the placed member",
@@ -541,7 +597,7 @@ async fn the_same_input_key_replays_the_first_receipt() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_placed_member_accepts_after_the_controlling_host_restarted() {
     let _guard = REAL_COMMS_TEST_LOCK.lock().await;
-    let mut orders = orders("orders-restart", Declared::Both).await;
+    let orders = orders("orders-restart", Declared::Both).await;
     let lead = orders.local_member_service(OFFERER).await;
     let placed_key = orders.owner_key(PLACED);
     let before = committed(
@@ -567,19 +623,7 @@ async fn a_placed_member_accepts_after_the_controlling_host_restarted() {
     );
     assert_eq!(accepted_before["outcome"], json!("committed"));
 
-    let responder = spawn_scripted_member_turn_responder(Arc::clone(&orders.member));
-    orders.controlling = orders
-        .controlling
-        .restart_with_builder(configured(orders.workgraph.clone(), Declared::Both))
-        .await;
-    responder.shutdown_and_join().await;
-    orders.supervisor = orders
-        .controlling
-        .handle
-        .routable_supervisor_peer()
-        .await
-        .expect("the restarted supervisor's peer");
-    orders.member.trust(orders.supervisor.clone()).await;
+    let orders = orders.restart_controlling_host(Declared::Both).await;
 
     let seat = orders
         .seat_of(PLACED)
@@ -630,6 +674,155 @@ async fn a_placed_member_accepts_after_the_controlling_host_restarted() {
     orders.scripted.shutdown();
 }
 
+/// A member that was spawned again is another incarnation of itself. A
+/// request under its earlier generation is refused before any order is
+/// read. Its accept key of before is another caller's key now: the same
+/// key under the new generation replays nothing and is refused, and the
+/// order stays as the first accept left it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_spawned_again_does_not_act_as_its_earlier_generation() {
+    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
+    let mut orders = orders("orders-respawn", Declared::Both).await;
+    let lead = orders.local_member_service(OFFERER).await;
+    let placed_key = orders.owner_key(PLACED);
+    let offered = committed(
+        "the offer",
+        lead.offer_order(
+            assign_to(&placed_key, "review the report"),
+            input_key("offer-1"),
+        )
+        .await,
+    );
+    let op = accept(&offered.order_id, offered.order_version, "accept-1");
+    let accepted = answer("the accept", &orders.ask("req-accept-1", op.clone()).await);
+    assert_eq!(accepted["outcome"], json!("committed"), "{accepted}");
+    let earlier = orders.residency.clone();
+    let earlier_seat = orders
+        .seat_of(PLACED)
+        .await
+        .expect("the member's seat before it is spawned again");
+
+    let responder = spawn_scripted_member_turn_responder(Arc::clone(&orders.member));
+    orders
+        .controlling
+        .handle
+        .respawn(meerkat_mob::AgentIdentity::from(PLACED), None)
+        .await
+        .expect("the placed member is spawned again");
+    responder.shutdown_and_join().await;
+    orders.residency = orders.current_residency().await;
+    assert!(
+        orders.residency.generation > earlier.generation,
+        "a respawn gives the member a later generation"
+    );
+    let seat = orders
+        .seat_of(PLACED)
+        .await
+        .expect("the member spawned again has a seat");
+    assert_eq!(seat.member_generation, orders.residency.generation);
+    let before = read_by(&lead, &offered.order_id).await;
+
+    let reply = orders
+        .member
+        .send_bridge_params_raw(
+            &orders.supervisor,
+            orders.request_as(PLACED, &earlier, "req-earlier", op.clone()),
+            REPLY_TIMEOUT,
+        )
+        .await
+        .expect("a typed rejection");
+    let (cause, reason) = rejection("the earlier generation", &reply);
+    assert_eq!(cause, BridgeRejectionCause::StaleFence, "{reason}");
+
+    let outcome = tool_outcome(
+        "the same key under the new generation",
+        &orders.ask("req-accept-2", op).await,
+    );
+    assert_eq!(
+        outcome["kind"],
+        json!("tool_error"),
+        "another caller's key replays nothing: {outcome}"
+    );
+    let after = read_by(&lead, &offered.order_id).await;
+    assert_eq!(
+        after.version, before.version,
+        "the refused retry wrote nothing"
+    );
+    assert_eq!(after.state, before.state);
+    assert_eq!(
+        after.acceptor,
+        meerkat::WorkOrderParty::mob_member(placed_key, earlier_seat).expect("the member's party"),
+        "the order is still the earlier seat's"
+    );
+    assert_eq!(orders.ledger_rows().await, 0);
+
+    orders.scripted.shutdown();
+}
+
+/// What a placed member was given is on its spawn's record. After the
+/// controlling host restarted without the declaration, a member placed
+/// before keeps its tools and its seat, and a member placed afterwards is
+/// given none.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_without_the_declaration_keeps_what_a_placed_member_was_given() {
+    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
+    let orders = orders("orders-kept", Declared::Both).await;
+    let lead = orders.local_member_service(OFFERER).await;
+    let offered = committed(
+        "the offer",
+        lead.offer_order(
+            assign_to(&orders.owner_key(PLACED), "review the report"),
+            input_key("offer-1"),
+        )
+        .await,
+    );
+
+    let orders = orders.restart_controlling_host(Declared::Nothing).await;
+
+    assert!(
+        orders.seat_of(PLACED).await.is_some(),
+        "a member placed with the tools keeps its seat"
+    );
+    assert_eq!(
+        listed(&answer(
+            "pending",
+            &orders.ask("req-pending", pending()).await
+        )),
+        vec![offered.order_id.to_string()]
+    );
+    let accepted = answer(
+        "the accept",
+        &orders
+            .ask(
+                "req-accept",
+                accept(&offered.order_id, offered.order_version, "accept-1"),
+            )
+            .await,
+    );
+    assert_eq!(accepted["outcome"], json!("committed"), "{accepted}");
+
+    let other = Arc::new(spawn_peer_comms_endpoint("orders-kept-member-b3", true, None).await);
+    orders
+        .scripted
+        .script_member_identity("b3", member_identity_of(&other));
+    orders
+        .scripted
+        .bind_member_endpoint("b3", Arc::clone(&other));
+    orders
+        .controlling
+        .spawn_placed(PROFILE, "b3", &orders.host_id)
+        .await
+        .expect("a member placed after the restart commits");
+    let written = orders.spec_written_for("b3");
+    assert!(
+        written["overlay"].get("work_orders").is_none(),
+        "a member placed without the declaration is given nothing: {written}"
+    );
+    assert!(orders.seat_of("b3").await.is_none());
+
+    orders.scripted.shutdown();
+}
+
 // ===========================================================================
 // Refused, with nothing written
 // ===========================================================================
@@ -649,8 +842,10 @@ async fn assert_untouched(
 }
 
 /// The requests the controlling host refuses before any order is read: a
-/// request in the name of a member the signer is not, one signed under an
-/// earlier generation, and every request once the member's host is revoked.
+/// request in the name of a member the signer is not, and every request
+/// once the member's host is revoked. (A request under an earlier
+/// generation is in
+/// `a_member_spawned_again_does_not_act_as_its_earlier_generation`.)
 #[tokio::test(flavor = "multi_thread")]
 async fn a_request_the_member_did_not_make_as_itself_is_refused_with_nothing_written() {
     let _guard = REAL_COMMS_TEST_LOCK.lock().await;
@@ -689,7 +884,7 @@ async fn a_request_the_member_did_not_make_as_itself_is_refused_with_nothing_wri
         .member
         .send_bridge_params_raw(
             &orders.supervisor,
-            orders.request_as("b3", orders.generation, "req-b3", op.clone()),
+            orders.request_as("b3", &orders.residency, "req-b3", op.clone()),
             REPLY_TIMEOUT,
         )
         .await
@@ -697,26 +892,6 @@ async fn a_request_the_member_did_not_make_as_itself_is_refused_with_nothing_wri
     let (cause, reason) = rejection("another member's name", &reply);
     assert_eq!(cause, BridgeRejectionCause::SenderMismatch, "{reason}");
     assert_untouched(&orders, &lead, &offered, "another member's name").await;
-
-    // A generation that is not the member's current one: the request is
-    // signed by the member's own key under the generation number below the
-    // one the mob holds it at.
-    assert!(
-        orders.generation > 0,
-        "the row needs a generation number below the member's current one"
-    );
-    let reply = orders
-        .member
-        .send_bridge_params_raw(
-            &orders.supervisor,
-            orders.request_as(PLACED, orders.generation - 1, "req-stale", op.clone()),
-            REPLY_TIMEOUT,
-        )
-        .await
-        .expect("a typed rejection");
-    let (cause, reason) = rejection("an earlier generation", &reply);
-    assert_eq!(cause, BridgeRejectionCause::StaleFence, "{reason}");
-    assert_untouched(&orders, &lead, &offered, "an earlier generation").await;
 
     // A revoked host: every request of its members, a read included.
     let responder = spawn_scripted_member_turn_responder(Arc::clone(&orders.member));
@@ -792,6 +967,10 @@ async fn another_members_order_is_not_found_and_not_accepted() {
 /// A WorkGraph item tool has no request on this lane: it is refused as a
 /// request the controlling host cannot read, for a member that has the
 /// work order tools too.
+///
+/// It is also how a controlling host of an earlier release answers the
+/// four work order requests: its decoder does not know them, so each is
+/// refused `unsupported` before anything is read, with no ledger row.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_item_tool_has_no_request_on_the_member_lane() {
     let _guard = REAL_COMMS_TEST_LOCK.lock().await;
@@ -833,15 +1012,7 @@ async fn a_host_that_declares_nothing_gives_a_placed_member_no_work_order_tools(
     let orders = orders("orders-off", Declared::Nothing).await;
     let lead = orders.local_member_service(OFFERER).await;
 
-    let spec = orders
-        .scripted
-        .received_materialize_payloads()
-        .into_iter()
-        .rev()
-        .find(|payload| payload.spec.agent_identity == PLACED)
-        .expect("the member's materialization")
-        .spec;
-    let written = serde_json::to_value(&spec).expect("the spec encodes");
+    let written = orders.spec_written_for(PLACED);
     assert!(
         written["overlay"].get("work_orders").is_none(),
         "a profile that asks nothing keeps its spec: {written}"
@@ -899,17 +1070,15 @@ async fn a_declared_profile_adds_one_member_to_the_placed_spec() {
     let with = orders("orders-spec-on", Declared::Both).await;
     let without = orders("orders-spec-off", Declared::Nothing).await;
     let spec_of = |orders: &Orders| {
-        let spec = orders
-            .scripted
-            .received_materialize_payloads()
-            .into_iter()
-            .rev()
-            .find(|payload| payload.spec.agent_identity == PLACED)
-            .expect("the member's materialization")
-            .spec;
-        let mut written = serde_json::to_value(&spec).expect("the spec encodes");
-        // The two mobs differ in their ids only.
+        let mut written = orders.spec_written_for(PLACED);
+        // The two mobs differ in their ids, and so in the operator
+        // authority the spec ships for the member's mob tools, which names
+        // the mob and carries a token minted for the spawn.
         written["mob_id"] = json!("the-mob");
+        written["overlay"]
+            .as_object_mut()
+            .expect("the overlay is an object")
+            .remove("mob_tool_authority_context");
         written
     };
     let mut on = spec_of(&with);
@@ -923,4 +1092,59 @@ async fn a_declared_profile_adds_one_member_to_the_placed_spec() {
 
     with.scripted.shutdown();
     without.scripted.shutdown();
+}
+
+/// A placed member does not differ from a local one where the mob holds no
+/// WorkGraph service. A local member whose build enables the WorkGraph
+/// tools without a grant issued for it is refused at that build; a placed
+/// member that would be given the work order tools is refused at its
+/// spawn, as the same error in the same words, and nothing is sent to its
+/// host.
+#[tokio::test(flavor = "multi_thread")]
+async fn without_a_work_graph_a_declared_placed_member_is_refused_at_its_spawn() {
+    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
+    let controlling =
+        create_controlling_mob_with_builder("orders-no-graph", declare_placed_work_order_tools)
+            .await;
+    let scripted = member_host_that_serves_work_orders("orders-no-graph-host").await;
+    let report = controlling.bind_scripted(&scripted).await;
+    let member = Arc::new(spawn_peer_comms_endpoint("orders-no-graph-member-b2", true, None).await);
+    scripted.script_member_identity(PLACED, member_identity_of(&member));
+
+    let refusal = match controlling
+        .handle
+        .spawn_spec(placed_spawn_spec(PROFILE, PLACED, &report.host_id))
+        .await
+    {
+        Ok(_) => panic!("a declared placed member is not spawned on a mob without a work graph"),
+        Err(error) => error,
+    };
+    assert!(
+        matches!(
+            &refusal,
+            meerkat_mob::MobError::SessionError(meerkat_core::SessionError::Agent(
+                meerkat_core::error::AgentError::BuildError(text)
+            )) if text
+                == "Config error: WorkGraph tools enabled without a host-issued namespace grant"
+        ),
+        "{refusal:?}"
+    );
+    assert!(
+        scripted
+            .received_materialize_payloads()
+            .iter()
+            .all(|payload| payload.spec.agent_identity != PLACED),
+        "nothing was sent to the member host"
+    );
+    assert!(
+        controlling
+            .handle
+            .get_member(&meerkat_mob::AgentIdentity::from(PLACED))
+            .await
+            .expect("the roster reads")
+            .is_none(),
+        "no member was seated"
+    );
+
+    scripted.shutdown();
 }

@@ -4458,7 +4458,10 @@ Placement is also mutually exclusive with an explicit `backend` or
 `RuntimeBinding`: one member has one execution transport story.
 
 WorkGraph commitments and stores stay on the controller, so a profile that
-requests WorkGraph tools cannot be placed remotely. Schedule tools are
+requests WorkGraph tools cannot be placed remotely. Four work order tools can
+be given to a placed member all the same, where both hosts choose it: see
+[Work order tools for a placed member](#work-order-tools-for-a-placed-member-rust-hosts).
+Schedule tools are
 portable. Memory and declarative MCP servers can be portable, but only when
 the bound host advertises the required capability and the MCP declaration does
 not carry secret environment or header values. The same admission ladder
@@ -4503,6 +4506,95 @@ scopes. Stock v1 RPC, REST, stdio, MCP, and CLI entrypoints mint the owning
 console principal; manage narrower delegated principals with `rkat mob grant`,
 `rkat mob revoke-grant`, and `rkat mob grants`. Scope denials and
 host/cursor/fence failures are typed consistently across console surfaces.
+
+### Work order tools for a placed member (Rust hosts)
+
+A work graph stays with the controlling host, so a placed member has no
+WorkGraph service and its profile cannot ask for the WorkGraph tools. Four
+work order tools can reach it all the same, so that a member on another host
+can be offered work by a colleague and answer the offer as itself:
+
+| Tool | What the member does with it |
+| --- | --- |
+| `workgraph_order_pending` | Lists the orders that wait for its answer |
+| `workgraph_order_get` | Reads one of its orders whole |
+| `workgraph_order_accept` | Accepts an offer made to it |
+| `workgraph_order_decline` | Declines one, with its reason |
+
+Both hosts choose it, and a deployment that chooses nothing behaves as before:
+
+- The controlling host names the profiles whose placed members get the tools:
+  `MobBuilder::with_placed_member_work_order_tools(["worker"])`. A member of
+  a named profile that is spawned with a placement is compiled with the
+  tools, and the mob gives it a seat, so a colleague's offer to it is
+  admitted as an offer to a local member is. The spec of a member whose
+  profile is not named is, byte for byte, the spec earlier releases compile,
+  and such a member has no seat: an offer to it is refused
+  `authority_not_live`. The choice is the builder's and is kept nowhere else,
+  so a host that resumes the mob makes it again; what a member already placed
+  was given is on its spawn's record and stays with it until it is spawned
+  again. The mob needs a WorkGraph service
+  (`MobBuilder::with_workgraph_service`), as a local member with the
+  WorkGraph tools does: without one the placed spawn of a member of a named
+  profile is refused before anything is sent to its host, with the build
+  error a local member's build ends with when no namespace grant is issued
+  for its WorkGraph tools (`WorkGraph tools enabled without a host-issued
+  namespace grant`).
+- The member host states that it serves the tools. The controlling host
+  refuses to place a member of a named profile on a host that did not state
+  it, and a member host that does not serve them refuses to build or revive
+  a member that was given them (`unsupported`, naming the member): a member
+  is never built without the tools its spawn recorded. A member host that is
+  restarted without the choice still starts; that one member is reported
+  unhealthy and its other members are revived.
+
+The member host mounts the four tools as forwarding tools. Each call travels
+to the controlling host as one typed request, signed with the member's own
+key, on the lane a placed member's operator tools already use. The
+controlling host admits it as that member (its key, its current generation
+and its host's binding are judged by the mob's machine on every request),
+requires that the member's placed spawn recorded the tools, binds the mob's
+WorkGraph service to that member in its seat, and runs the order tool's own
+handler. What follows from it:
+
+- **Who acts is never an argument.** A request carries the order id, the
+  version the member read, the member's key for the input, a decline's reason
+  and a page of the pending list. It has no member for a realm, a namespace,
+  a party or a seat, and a call that states one is refused as an invalid
+  argument before anything is sent. The acceptor recorded on the order is
+  the member that signed the request, in the seat the mob placed it in.
+- **The tools are the local tools with three arguments less.** `realm_id`,
+  `namespace` and `answer` are not offered: the order is always in the mob's
+  own scope, a write answers its receipt and the pending list its short
+  rows. The names and the other arguments are the local ones.
+- **A placed member is not given the work order guidance text.** It has the
+  four tools' descriptions. The `work-orders` guidance is matched to a build
+  that composes the eight tools it names, and a placed member composes
+  four, so its host adds no such text. A host that wants the protocol in a
+  placed member's context puts it into the profile's instructions.
+- **An accept or a decline is made once, by the order's own key.**
+  `input_key` is the member's key for one input. A repeat with the same key,
+  whether the same call delivered twice or the member asking again after a
+  lost reply, is answered the first receipt with `outcome: "replayed"` and
+  writes nothing. A work order request takes no row of the member operator
+  request ledger. The key is recorded for the member in its seat, so a retry
+  after the member was spawned again (a new generation) is another caller's
+  key: it is judged as a new input, on the order's state and version, and is
+  refused with nothing written.
+- **When the controlling host cannot be reached,** the call ends as the
+  tool's typed timeout after its budget (two attempts within 90 seconds). The
+  member does not learn from it whether an accept arrived; asking again with
+  the same `input_key` reads the answer.
+- **What is refused, with nothing written.** A request of a member whose
+  placed spawn did not record the tools (`unsupported`, naming the member),
+  every request once the member's host is revoked, a request under a
+  generation that is not the member's current one, and a request signed by a
+  key that is not that member's. An order offered to another member answers
+  `order_not_found`, exactly as an order that does not exist. The WorkGraph
+  item tools and the other order tools (`workgraph_order_offer`, `withdraw`,
+  `close`, `sever` and `list`) have no request on this lane.
+- **Mixed versions.** A controlling host of an earlier release does not know
+  the four requests and answers each `unsupported`; nothing runs.
 
 ## External Members
 

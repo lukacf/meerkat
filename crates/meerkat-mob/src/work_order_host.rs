@@ -832,6 +832,55 @@ pub(crate) fn supplied_host_facts(
     }
 }
 
+/// The refusal of a placed spawn that would give its member the work order
+/// tools on a mob that holds no WorkGraph service.
+///
+/// It is the refusal a LOCAL member's build ends with in the same case: a
+/// member whose build enables the WorkGraph tools while its mob holds no
+/// service is refused by the agent factory ("WorkGraph tools enabled
+/// without a host-issued namespace grant", a build error of its session).
+/// A placed member has no build on this host, so the mob says the same
+/// words in the same error at its spawn, before anything is compiled or
+/// sent. A row holds the two texts equal.
+pub(crate) fn placed_work_orders_without_a_workgraph() -> crate::error::MobError {
+    crate::error::MobError::SessionError(meerkat_core::service::SessionError::Agent(
+        meerkat_core::error::AgentError::BuildError(
+            "Config error: WorkGraph tools enabled without a host-issued namespace grant"
+                .to_string(),
+        ),
+    ))
+}
+
+/// `service` bound to the member `identity` of the mob `mob_id`, in the seat
+/// of `incarnation` and `generation`, with `facts` installed; or why no
+/// work order actor can be formed for the member.
+///
+/// This is the binding of [`member_bound_workgraph_service`] for a caller
+/// that holds no member build: the controlling host serving a work order
+/// request of a member placed on another host. Every argument is a fact of
+/// the caller's own record (the mob it runs, the identity and generation
+/// the mob's machine admitted the request for, the mob's incarnation):
+/// none is read from the request.
+#[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
+pub(crate) fn workgraph_service_bound_to_member(
+    service: &meerkat::WorkGraphService,
+    mob_id: &MobId,
+    identity: &AgentIdentity,
+    incarnation: MobIncarnationId,
+    generation: Generation,
+    facts: &std::sync::Arc<dyn WorkOrderHostFacts>,
+) -> Result<meerkat::WorkGraphService, String> {
+    let owner_key = crate::lower_agent_identity_owner_key(mob_id, identity)
+        .map_err(|error| format!("the member lowers to no owner key: {error}"))?;
+    let seat = WorkMemberSeat::new(incarnation, generation.get());
+    let actor = meerkat::WorkActor::mob_member(owner_key, seat)
+        .map_err(|error| format!("no work order actor can be formed for the member: {error}"))?;
+    Ok(service
+        .clone()
+        .bound_to(actor)
+        .with_order_host_facts(std::sync::Arc::clone(facts)))
+}
+
 fn bind_member_workgraph_service(
     service: &meerkat::WorkGraphService,
     build: &meerkat_core::service::SessionBuildOptions,

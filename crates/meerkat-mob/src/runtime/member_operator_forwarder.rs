@@ -653,4 +653,140 @@ mod tests {
             other => panic!("expected Rejected, got {other:?}"),
         }
     }
+
+    fn accept_request() -> MemberOperatorOp {
+        serde_json::from_value(serde_json::json!({
+            "op": "work_order_accept",
+            "order_id": "order_0001",
+            "expected_version": 3,
+            "input_key": "accept-1",
+        }))
+        .expect("a work order request decodes")
+    }
+
+    /// A work order request that gets no reply (the controlling host is
+    /// down or unreachable) is sent again inside the budget as the same
+    /// bytes, with its request id and its input key, and then ends as the
+    /// typed timeout under the tool's own name. Whether the accept
+    /// committed is not known to the member; the same input key reads the
+    /// answer when it asks again.
+    #[tokio::test]
+    async fn a_work_order_request_without_a_reply_ends_as_a_typed_timeout_of_its_tool() {
+        let transport = Arc::new(NeverRepliesTransport::new());
+        let forwarder = MemberOperatorForwarder::with_transport(
+            supervisor_route(),
+            Arc::new(MemberUpcallBindingStamp::new(
+                7,
+                11,
+                "host-a",
+                13,
+                "member-session-a",
+            )),
+            Arc::clone(&transport) as Arc<dyn UpcallTransport>,
+            tiny_budget(),
+        );
+        let error = forwarder
+            .forward_operator_request(&AgentIdentity::from("b2"), accept_request())
+            .await
+            .expect_err("exhausted budget must fail typed");
+        match &error {
+            ToolError::Timeout { name, timeout_ms } => {
+                assert_eq!(name, "workgraph_order_accept");
+                assert_eq!(*timeout_ms, 200);
+            }
+            other => panic!("expected ToolError::Timeout, got {other:?}"),
+        }
+
+        let sends = transport.sends.lock().unwrap().clone();
+        assert_eq!(sends.len(), 2, "exactly the budgeted attempt count");
+        assert_eq!(sends[0], sends[1], "a re-send carries the identical bytes");
+        assert_eq!(sends[0]["op"]["op"], "work_order_accept");
+        assert_eq!(sends[0]["op"]["input_key"], "accept-1");
+        assert_eq!(
+            sends[0]["agent_identity"], "b2",
+            "the member is named by the envelope its host stamps, never by the request"
+        );
+        assert!(
+            sends[0]["op"].get("agent_identity").is_none()
+                && sends[0]["op"].get("acceptor").is_none(),
+            "the request names no party: {}",
+            sends[0]["op"]
+        );
+    }
+
+    /// Transport whose every send is answered at once with one prepared
+    /// reply.
+    struct RepliesTransport {
+        sends: Mutex<Vec<serde_json::Value>>,
+        reply: BridgeReply,
+        sender: meerkat_core::comms::PeerId,
+    }
+
+    #[async_trait::async_trait]
+    impl UpcallTransport for RepliesTransport {
+        async fn send_with_reply_waiter(
+            &self,
+            _to: &PeerRoute,
+            params: serde_json::Value,
+        ) -> Result<(tokio::sync::oneshot::Receiver<PeerInputCandidate>, Uuid), SendError> {
+            self.sends.lock().unwrap().push(params);
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let mut candidate = operator_reply_candidate(self.sender, "unused");
+            let InteractionContent::Response { result, .. } = &mut candidate.interaction.content
+            else {
+                panic!("the candidate is a response");
+            };
+            *result = serde_json::to_value(&self.reply).expect("encode the reply");
+            let _ = tx.send(candidate);
+            Ok((rx, Uuid::new_v4()))
+        }
+
+        fn tombstone_reply_waiter(&self, _envelope_id: Uuid) {}
+
+        fn record_request_timed_out(&self, _envelope_id: Uuid) {}
+    }
+
+    /// A controlling host that does not know a work order request (one of
+    /// an earlier release, whose decoder has no such request) answers a
+    /// bare typed rejection. The member's call ends there, once, as the
+    /// rejected outcome with that cause: the request is not sent again.
+    #[tokio::test]
+    async fn a_controlling_host_that_does_not_know_a_work_order_request_refuses_it_once() {
+        let transport = Arc::new(RepliesTransport {
+            sends: Mutex::new(Vec::new()),
+            reply: BridgeReply::Rejected {
+                cause: BridgeRejectionCause::Unsupported,
+                reason: "invalid bridge command: unknown variant `work_order_accept`".to_string(),
+            },
+            sender: supervisor_route().peer_id,
+        });
+        let forwarder = MemberOperatorForwarder::with_transport(
+            supervisor_route(),
+            Arc::new(MemberUpcallBindingStamp::new(
+                7,
+                11,
+                "host-a",
+                13,
+                "member-session-a",
+            )),
+            Arc::clone(&transport) as Arc<dyn UpcallTransport>,
+            tiny_budget(),
+        );
+        let outcome = forwarder
+            .forward_operator_request(&AgentIdentity::from("b2"), accept_request())
+            .await
+            .expect("a typed rejection is an outcome");
+        match outcome {
+            MemberOperatorOutcome::Rejected { cause, reason } => {
+                assert_eq!(cause, BridgeRejectionCause::Unsupported);
+                assert!(reason.contains("work_order_accept"), "{reason}");
+            }
+            other => panic!("expected Rejected, got {other:?}"),
+        }
+        assert_eq!(
+            transport.sends.lock().unwrap().len(),
+            1,
+            "a refused request is not sent again"
+        );
+    }
 }

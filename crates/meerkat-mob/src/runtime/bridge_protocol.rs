@@ -1120,6 +1120,7 @@ mod tests {
                 auth_binding: None,
                 budget_limits: None,
                 runtime_mode: meerkat_contracts::wire::WireMobRuntimeMode::default(),
+                work_orders: false,
                 continuity_intent: WireSpawnContinuityIntent::default(),
             },
             required_env_keys: Vec::new(),

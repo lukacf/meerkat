@@ -42529,6 +42529,20 @@ impl MobActor {
         if !self.definition.profiles.contains_key(&profile_name) {
             fail!(MobError::ProfileNotFound(profile_name.clone()));
         }
+        // The host's declaration, by profile name: nothing the spawn
+        // request or the member states gives the work order tools.
+        let placed_work_orders = self
+            .member_residency
+            .placed_member_work_order_profiles
+            .contains(&profile_name);
+        // A placed member does not differ from a local one where the mob
+        // holds no WorkGraph service. A local member whose build enables
+        // the WorkGraph tools is refused at that build; a placed member
+        // that would be given the work order tools is refused here in the
+        // same words, before anything is compiled, recorded or sent.
+        if placed_work_orders && !self.member_residency.workgraph_service_present {
+            fail!(crate::work_order_host::placed_work_orders_without_a_workgraph());
+        }
         // The digest-covered portable profile is the cold-recovery source of
         // truth. For a combined full-profile + model override, persist the
         // final composed profile (not the pre-model input) in MemberSpawned.
@@ -42783,6 +42797,9 @@ impl MobActor {
                 base_prompt: base_prompt.as_deref(),
                 non_portable_disabled: Vec::new(),
                 operator_authority_ceiling: operator_authority_ceiling.as_ref(),
+                // The host's declaration, read above before anything was
+                // compiled.
+                work_orders: placed_work_orders,
             },
         )
         .await

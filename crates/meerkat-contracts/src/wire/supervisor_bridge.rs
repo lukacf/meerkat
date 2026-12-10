@@ -1906,9 +1906,18 @@ pub struct BridgeMemberOperatorPayload {
     pub protocol_version: BridgeProtocolVersion,
 }
 
-/// Closed vocabulary covering exactly the twelve member operator tools
-/// (§15.10). Each variant carries the tool's SERIALIZABLE arg surface;
+/// Closed vocabulary of what a placed member may ask of its controlling
+/// host: the twelve member operator tools (§15.10) and four work order
+/// tools. Each variant carries the tool's SERIALIZABLE arg surface;
 /// non-portable args (per-spawn external tools) have no field at all.
+///
+/// The four `WorkOrder*` variants carry what the member read and chose: an
+/// order id, the order version it read, its own key for the input, a
+/// decline's reason, a page of a read. None has a member for a realm, a
+/// namespace, an acting party, an acceptor, a seat or a host: the
+/// controlling host takes those from its own record of the member that
+/// signed the request, and a request that carries any other key is refused
+/// at decode.
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
@@ -1949,6 +1958,42 @@ pub enum MemberOperatorOp {
     },
     MobCancelFlow {
         run_id: String,
+    },
+    /// `workgraph_order_pending`: a page of the offers made to the
+    /// requesting member that it has not decided.
+    WorkOrderPending {
+        /// At most this many orders.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
+        /// Continue after this cursor of an earlier page.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cursor: Option<String>,
+    },
+    /// `workgraph_order_get`: one order the requesting member is a party
+    /// of.
+    WorkOrderGet {
+        order_id: meerkat_workgraph::WorkOrderId,
+    },
+    /// `workgraph_order_accept`: the requesting member accepts an order
+    /// offered to it.
+    WorkOrderAccept {
+        order_id: meerkat_workgraph::WorkOrderId,
+        /// The order version the member read.
+        expected_version: u64,
+        /// The member's key for this one input. The order service answers
+        /// a repeat of it with the first receipt.
+        input_key: meerkat_workgraph::WorkAdmissionKey,
+    },
+    /// `workgraph_order_decline`: the requesting member declines an order
+    /// offered to it.
+    WorkOrderDecline {
+        order_id: meerkat_workgraph::WorkOrderId,
+        /// The order version the member read.
+        expected_version: u64,
+        /// Why. A decline always states a reason, if only an empty one.
+        reason: meerkat_workgraph::WorkOrderReason,
+        /// The member's key for this one input.
+        input_key: meerkat_workgraph::WorkAdmissionKey,
     },
 }
 
@@ -7513,12 +7558,13 @@ mod tests {
         assert_eq!(decoded, cursor);
     }
 
-    /// §15.10 pin: the operator vocabulary covers EXACTLY the twelve
-    /// operator tools — the match below fails to compile if a variant is
-    /// added or removed without updating this pin, and the fixtures prove
-    /// each variant's wire tag.
+    /// §15.10 pin: the vocabulary covers EXACTLY the twelve operator tools
+    /// and the four work order tools. The match below fails to compile if
+    /// a variant is added or removed without updating this pin, and the
+    /// fixtures prove each variant's wire tag.
     #[test]
-    fn member_operator_op_covers_exactly_the_twelve_operator_tools() {
+    fn member_operator_op_covers_exactly_the_operator_and_work_order_tools() {
+        let order_id = meerkat_workgraph::WorkOrderId::new("order_0001").expect("order id");
         let ops: Vec<(MemberOperatorOp, &str)> = vec![
             (
                 MemberOperatorOp::SpawnMember(Box::new(sample_spawn_spec())),
@@ -7583,8 +7629,44 @@ mod tests {
                 },
                 "mob_cancel_flow",
             ),
+            (
+                MemberOperatorOp::WorkOrderPending {
+                    limit: Some(20),
+                    cursor: Some("cursor-1".to_string()),
+                },
+                "work_order_pending",
+            ),
+            (
+                MemberOperatorOp::WorkOrderGet {
+                    order_id: order_id.clone(),
+                },
+                "work_order_get",
+            ),
+            (
+                MemberOperatorOp::WorkOrderAccept {
+                    order_id: order_id.clone(),
+                    expected_version: 3,
+                    input_key: meerkat_workgraph::WorkAdmissionKey::new("accept-1")
+                        .expect("input key"),
+                },
+                "work_order_accept",
+            ),
+            (
+                MemberOperatorOp::WorkOrderDecline {
+                    order_id,
+                    expected_version: 3,
+                    reason: meerkat_workgraph::WorkOrderReason::default().with_note("busy"),
+                    input_key: meerkat_workgraph::WorkAdmissionKey::new("decline-1")
+                        .expect("input key"),
+                },
+                "work_order_decline",
+            ),
         ];
-        assert_eq!(ops.len(), 12, "exactly twelve operator ops (§15.10)");
+        assert_eq!(
+            ops.len(),
+            16,
+            "exactly twelve operator ops (§15.10) and four work order ops"
+        );
         for (op, tag) in &ops {
             // Compile-time closure pin: adding a variant breaks this match.
             match op {
@@ -7599,7 +7681,11 @@ mod tests {
                 | MemberOperatorOp::MobListFlows
                 | MemberOperatorOp::MobRunFlow { .. }
                 | MemberOperatorOp::MobFlowStatus { .. }
-                | MemberOperatorOp::MobCancelFlow { .. } => {}
+                | MemberOperatorOp::MobCancelFlow { .. }
+                | MemberOperatorOp::WorkOrderPending { .. }
+                | MemberOperatorOp::WorkOrderGet { .. }
+                | MemberOperatorOp::WorkOrderAccept { .. }
+                | MemberOperatorOp::WorkOrderDecline { .. } => {}
             }
             let value = serde_json::to_value(op).expect("serialize op");
             assert_eq!(value["op"], json!(tag), "op tag pin for {tag}");

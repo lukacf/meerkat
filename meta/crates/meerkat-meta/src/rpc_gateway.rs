@@ -25148,6 +25148,22 @@ external_addressable = true
              (`broken_members` in the init result and in `meta/status` names each with its \
              reason)"
         );
+        // One line for each member the line above names, with its reason:
+        // an operator who reads the log alone learns here why a member is
+        // broken. The lines are bounded as the names are: the reason of a
+        // member past the bound is read from `meta/status`. Core's refusal
+        // code is written when Core recorded one, `none` otherwise.
+        for broken in broken_members
+            .iter()
+            .take(crate::unified_runtime::http::READY_WARNING_NAMED_MEMBERS)
+        {
+            tracing::warn!(
+                member = %crate::member_comms_id::runtime_alias_str(broken.member.as_str()),
+                code = %broken.code.as_deref().unwrap_or("none"),
+                reason = %broken.reason,
+                "the mob's start left this member broken"
+            );
+        }
     }
     // Under the same rule: names only, nothing of what a row says.
     match &unreadable_identities {

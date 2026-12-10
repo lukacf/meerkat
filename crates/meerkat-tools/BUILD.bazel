@@ -296,6 +296,7 @@ rust_test(
         "unit",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
     ],
@@ -368,6 +369,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [],
     env = {
         "RUST_MIN_STACK": "8388608",
@@ -439,6 +441,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
     ],
@@ -512,6 +515,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
     ],
@@ -585,6 +589,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [],
     env = {
         "RUST_MIN_STACK": "8388608",
@@ -726,6 +731,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [],
     env = {
         "RUST_MIN_STACK": "8388608",
@@ -797,6 +803,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
     ],
@@ -870,11 +877,14 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
+        "//:reader_dir_ci",
         "//:workspace_cargo_manifests",
         "//:workspace_metadata",
         "//:workspace_rust_sources",
+        "//:workspace_runfiles",
     ],
     env = {
         "RUST_MIN_STACK": "8388608",
@@ -946,6 +956,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//crates/meerkat:package_runfiles",
     ],

@@ -481,16 +481,19 @@ class ReleaseVersionScriptsTests(unittest.TestCase):
         # Whatever ends the bump, the hook prints the bump's report, keeps the
         # manifests the report names, and ends with the bump's own status. A
         # bump that names none leaves no list, and the closing line names no
-        # file that is not there.
+        # file that is not there. Status 1 is what most failing steps end
+        # with. The bump passes over that status from its own pin check, where
+        # it means a finding; from the bump as a whole it is a failure like
+        # any other.
         top = self.joined_repository()
         bump = top / "meta/scripts/bump-sdk-versions.sh"
         real = bump.read_text()
         first, second = self.MOVED_BY_THE_BUMP
         kept = top / "meta/.release-hook-moved-pins"
 
-        bump.write_text("#!/usr/bin/env bash\necho 'Bumping SDK versions'\nexit 3\n")
+        bump.write_text("#!/usr/bin/env bash\necho 'Bumping SDK versions'\nexit 1\n")
         nothing_moved = self.release_in(top, check=False)
-        self.assertEndedWithTheBump(top, nothing_moved, 3)
+        self.assertEndedWithTheBump(top, nothing_moved, 1)
         self.assertIn("Bumping SDK versions", nothing_moved.stdout)
         self.assertFalse(kept.exists())
         self.assertNotIn(".release-hook-moved-pins", nothing_moved.stderr)

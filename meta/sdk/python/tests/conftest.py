@@ -68,6 +68,10 @@ _GATEWAY_CASES = {
     "test_connector_key_pair_real_gateway.py": (
         "test_the_gateway_admits_the_helpers_pair_and_refuses_each_half",
     ),
+    "test_customizer_tools_real_gateway.py": (
+        "test_customizer_tools_are_still_advertised_after_a_restart",
+        "test_the_member_callbacks_of_a_gateway_name_its_launch_mob",
+    ),
     "test_decision_presentations_real_gateway.py": (
         "test_a_presentation_given_as_a_mapping_is_recorded_by_the_gateway",
         "test_a_typed_presentation_built_from_the_rendering_is_recorded_by_the_gateway",

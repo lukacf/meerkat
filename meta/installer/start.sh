@@ -170,6 +170,11 @@ else
   prepare_forge_dependency_step "installing the source checkout" .venv/bin/python -m pip install --quiet -e .
 fi
 if [ "$standalone_runtime" = meta-toolkit ]; then
+  # The SDKs just installed are the ones this package pairs; a difference is
+  # named with both versions.
+  if ! .venv/bin/python -B -m launchkit.pairing --environment .; then
+    exit 1
+  fi
   if ! .venv/bin/python -c 'from meerkat_meta import Meta; import sys; sys.exit(0 if callable(getattr(Meta.builder(), "gateway_init_timeout", None)) else 1)' >/dev/null 2>&1; then
     echo "This Forge candidate needs its bundled Meta SDK." >&2
     echo "Unpack a fresh candidate or retry preparation in the same folder." >&2

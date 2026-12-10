@@ -356,7 +356,12 @@ archives against it, verifies each archive's build attestation
 `--deny-self-hosted-runners` and `--format json`, requiring a verified
 subject that names the exact asset, version included, with the archive's
 sha256; up to three attempts per archive), takes the digest of the binary
-inside each verified archive, and stamps both SDKs. It refuses an incomplete
+inside each verified archive, and stamps both SDKs. It reads each archive
+with the SDKs' own reader (`sdks/python/meerkat/_release_archive.py`), so it
+refuses exactly what an SDK would refuse after downloading it: an archive
+that holds anything but the one `rkat-rpc` binary at its root (a second or
+nested member, a link, an extension header), or a binary over the SDKs' 1 GiB
+cap. It also refuses an incomplete
 manifest, an archive that does not re-hash, carries no attestation that
 passes or exceeds the SDKs' 256 MiB download cap, and SDK packages of
 another version; nothing is stamped then and neither package publishes.

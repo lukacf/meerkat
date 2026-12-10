@@ -1174,8 +1174,13 @@ cached binary, or `None` for a download), `expected_sha256` and
 and platform (a source or git install), so it will not download one; its
 message names the exact release asset URL. `BINARY_DOWNLOAD_FAILED` is a
 transport fault (a detected cut-off body included): a transport fault the SDK
-can detect is never reported as tamper. `BINARY_DOWNLOAD_TOO_LARGE` is an archive over
-256 MiB. See
+can detect is never reported as tamper. It is also the code for a downloaded
+archive that matched its pinned digest but does not hold the one `rkat-rpc`
+binary at its root and nothing else, or could not be read; nothing is
+installed. `BINARY_DOWNLOAD_TOO_LARGE` is an archive over
+256 MiB. `UNSUPPORTED_PLATFORM` means no release binary exists for this
+operating system and CPU, or this Linux host has musl or a glibc older than
+2.31; nothing is downloaded and the message says what to do. See
 [The rkat-rpc binary](/sdks/python/overview#the-rkat-rpc-binary).
 
 When the `rkat-rpc` child exits by itself (a crash, for example), pending and

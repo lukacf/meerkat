@@ -46,6 +46,21 @@ On a mismatch the SDK raises `BinaryIntegrityError` (code
 `actual_sha256`), deletes what failed, runs nothing and does not fall back to
 another binary.
 
+The download is written to a staging file beside the cache entry as it
+arrives and is never held whole in memory; the staging directory is removed
+whether the install succeeds or not. The archive must hold the one `rkat-rpc`
+binary at its root and nothing else. A second or nested member, a link, an
+extension header or a damaged stream is refused with
+`BINARY_DOWNLOAD_FAILED`, and nothing is installed. Every release archive has
+that shape.
+
+On Linux the release binary needs glibc 2.31 or newer. On a musl host such as
+Alpine, or with an older glibc, the SDK does not download it: it raises
+`MeerkatError` with code `UNSUPPORTED_PLATFORM` and says what to do. Build
+`rkat-rpc` on that host (`cargo install meerkat-rpc`) or use an image with
+glibc 2.31 or newer, then put the binary on `PATH` or name it in
+`MEERKAT_BIN_PATH` or `rkat_path`.
+
 A source or git install of the SDK (for example `pip install -e`) pins no
 digests, so instead of downloading it raises `MeerkatError` with code
 `BINARY_DIGEST_UNAVAILABLE`. Install `rkat-rpc` yourself

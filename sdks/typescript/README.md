@@ -35,11 +35,27 @@ release's manifest, with each archive's build attestation verified, and never
 fetched at download time. The
 download uses HTTPS only, redirects included, and refuses an archive over
 256 MiB (`BINARY_DOWNLOAD_TOO_LARGE`). The archive
-is checked before anything is written or extracted, the binary before it is
+is checked before it is opened, the binary before it is
 installed, and the cached binary again each time it is reused (a few tenths of
 a second). On a mismatch the SDK throws `BinaryIntegrityError` (code
 `BINARY_INTEGRITY_MISMATCH`), deletes what failed, runs nothing and does not
 fall back to another binary.
+
+The download is written to a staging file beside the cache entry as it
+arrives and is never held whole in memory; the staging directory is removed
+whether the install succeeds or not. The SDK reads the archive itself: no
+`tar` or PowerShell on the host is involved. The archive must hold the one
+`rkat-rpc` binary at its root and nothing else. A second or nested member, a
+link, an extension header or a damaged stream is refused with
+`BINARY_DOWNLOAD_EXTRACT_FAILED`, and nothing is installed. Every release
+archive has that shape.
+
+On Linux the release binary needs glibc 2.31 or newer. On a musl host such as
+Alpine, or with an older glibc, the SDK does not download it: it throws
+`MeerkatError` with code `UNSUPPORTED_PLATFORM` and says what to do. Build
+`rkat-rpc` on that host (`cargo install meerkat-rpc`) or use an image with
+glibc 2.31 or newer, then put the binary on `PATH`, pass its path to
+`new MeerkatClient(path)` or set `MEERKAT_BIN_PATH`.
 
 A source or git install of the SDK pins no digests, so instead of downloading
 it throws `MeerkatError` with code `BINARY_DIGEST_UNAVAILABLE`. Install

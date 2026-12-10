@@ -59,6 +59,47 @@ them.
   domains to 81 and neither-seen pairs to 6, using the completed Ci census.
   Deep limits remain unchanged.
 
+- **Python and TypeScript SDKs: the `rkat-rpc` download is read in pieces,
+  from one archive shape, on a host that can run it.** When no `rkat-rpc` is
+  on `PATH`, an SDK downloads the release archive of its own version. Three
+  things change in that install; the pinned digests, the 256 MiB download cap
+  and the cache location do not.
+  - The download is written to a staging file beside the cache entry as it
+    arrives, with its sha256 taken on the way, and is never held whole in
+    memory. Before, Python held the whole archive (110 to 140 MB) and
+    TypeScript twice that at its peak. The archive is opened only after its
+    pinned digest matches, and the staging directory is removed whether the
+    install succeeds or not.
+  - The archive must hold the one `rkat-rpc` binary at its root and nothing
+    else: one gzip member with one plain tar header, or a zip with one entry.
+    A second or nested member, a link, a pax or GNU long-name header, a
+    binary over 1 GiB, a byte the archive does not account for or a damaged
+    stream is refused, and nothing is installed (`BINARY_DOWNLOAD_FAILED` in
+    Python, `BINARY_DOWNLOAD_EXTRACT_FAILED` in TypeScript). Before, Python
+    took a binary it found in a directory of the archive and ignored other
+    members, and TypeScript unpacked every member with the host's `tar` (or
+    PowerShell on Windows). The TypeScript SDK now reads the archive itself,
+    so it installs on a host that has neither program. Every published
+    `rkat-rpc` archive has the accepted shape; both readers were run over the
+    five 0.9.22 archives.
+  - On Linux the release binary needs glibc 2.31 or newer. On a musl host
+    such as Alpine, or with an older glibc, an SDK no longer downloads it:
+    it raises `UNSUPPORTED_PLATFORM` before any request and says what to do
+    (build `rkat-rpc` on that host with `cargo install meerkat-rpc`, or use
+    an image with glibc 2.31 or newer, then put the binary on `PATH` or name
+    it in `MEERKAT_BIN_PATH`). Before, the download succeeded and the binary
+    failed to start. A host whose C library cannot be told is not refused,
+    and an `rkat` on `PATH` is still used through its `rpc` subcommand.
+
+  The release's digest stamp now reads each `rkat-rpc` archive with the SDKs'
+  own reader, so a release cannot pin an archive an SDK would refuse; the two
+  SDK suites and the stamp's test reach one verdict on each archive of
+  `sdks/test-fixtures/release-archives`. The SDK suites run on Linux in CI;
+  the dispatch-only workflow `sdk-installer-rows.yml` runs the installer rows
+  on Windows and macOS. The deploying guide's container example and the
+  quickstart's manual download now check the archive before unpacking it and
+  take only its one binary.
+
 - Finite-routing persistence tests replay captured fixtures without waiting
   for a host lease to expire, preserving the existing recovery checks.
 

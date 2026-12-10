@@ -119,15 +119,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   bounded (see Changed), a query finds its first row by its sequence
   number and copies the rows it answers and no other, and it copies them
   after it has let go of the lock, so an append waits for no copy.
-- The gateway's in-memory event log kept a row again each time the
-  ingestion sent it again, which it does when it could not tell that an
-  append had succeeded: a reader then saw the event twice. The store now
-  keeps a row once by its id, as the store contract asks, and is run
+- The gateway's in-memory event log kept a row twice when it was appended
+  twice, where the store contract asks a store to keep a row once by its
+  `id`. The gateway's own ingestion sends a row again only after an append
+  failed, and this store's appends did not fail, so no reader of a stock
+  gateway saw an event twice. The store now keeps a row once, and it is run
   against the published store conformance chapter for event logs, whose
   first step it failed.
-- A panic while the gateway's in-memory event log held its lock made every
-  later append and every later `meta/query_events` fail. The log now keeps
-  taking rows and answering.
 
 ## [0.9.22] - 2026-12-10
 

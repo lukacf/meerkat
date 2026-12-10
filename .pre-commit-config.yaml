@@ -19,6 +19,18 @@ repos:
         types: [rust]
         pass_filenames: false
 
+      # cargo fmt goes from each crate's root through `mod` declarations
+      # only: it never visits a Rust source that a crate mounts with
+      # `include!`. This hook formats those sources. The script names them,
+      # and stops before formatting anything when a mounted source is missing
+      # from its list or a listed one is mounted no more.
+      - id: fmt-included-sources-fix
+        name: rustfmt of the sources mounted with include! (auto-fix)
+        entry: node scripts/fmt-included-sources.mjs
+        language: system
+        files: '(\.rs|^Cargo\.toml|^scripts/fmt-included-sources\.mjs)$'
+        pass_filenames: false
+
   # On commit: regenerate Bazel BUILD files when the commit changes an input
   # of the generator: Cargo metadata, a Rust source under crates/ or tests/
   # (a test's data and srcs follow its source text, and a new module file
@@ -137,6 +149,16 @@ repos:
         entry: scripts/repo-cargo fmt --all -- --check
         language: system
         types: [rust]
+        pass_filenames: false
+        stages: [pre-push]
+
+      # The same check for the Rust sources mounted with `include!`, which
+      # cargo fmt does not reach (fmt-included-sources-fix, above).
+      - id: fmt-included-sources
+        name: rustfmt --check of the sources mounted with include!
+        entry: node scripts/fmt-included-sources.mjs --check
+        language: system
+        files: '(\.rs|^Cargo\.toml|^scripts/fmt-included-sources\.mjs)$'
         pass_filenames: false
         stages: [pre-push]
 
@@ -356,7 +378,7 @@ repos:
         entry: scripts/test_release_stamp_sdk_binary_digests.py
         language: script
         pass_filenames: false
-        files: ^(scripts/(release-stamp-sdk-binary-digests|release-await-binary-manifest|test_release_stamp_sdk_binary_digests\.py|verify-release-assets\.py)|sdks/python/meerkat/(_rkat_rpc_digests|client)\.py|sdks/typescript/src/(rkat-rpc-digests|client)\.ts)$
+        files: ^(scripts/(release-stamp-sdk-binary-digests|release-await-binary-manifest|check-release-archive-shape|release-pack-archive|check-linux-release-binary-portability\.sh|test_release_stamp_sdk_binary_digests\.py|verify-release-assets\.py)|sdks/python/meerkat/(_rkat_rpc_digests|_release_archive|client)\.py|sdks/typescript/src/(rkat-rpc-digests|release-archive|client)\.ts|sdks/python/tests/test_(binary_integrity|release_archive)\.py|sdks/typescript/tests/(binary_integrity|release_archive)\.test\.js|sdks/test-fixtures/release-archives/.*|\.github/workflows/(release|sdk-installer-rows)\.yml)$
         stages: [pre-push]
 
       - id: gcp-buildbuddy-workflow-gate-contract

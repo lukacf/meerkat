@@ -235,6 +235,16 @@ struct FenceControl {
     tool_release: tokio::sync::Notify,
     /// Every request the row's models received, in order, as it serializes.
     model_requests: StdMutex<Vec<serde_json::Value>>,
+    /// The command a call of Core's `shell` tool runs ([`ModelStep::Shell`]).
+    /// While it is set, the row's agents are built with that tool, under
+    /// process custody, in place of the row's own tools
+    /// ([`Self::offer_shell`]). While it is unset, a row builds what it
+    /// always built.
+    shell_command: StdMutex<Option<String>>,
+    /// From the row's word on, the host refuses every commit that carries a
+    /// round of a run as invalid, applying nothing of it
+    /// ([`Self::refuse_round_commits`]).
+    refuse_round_commits: AtomicBool,
 }
 
 impl FenceControl {
@@ -407,6 +417,48 @@ impl FenceControl {
             .get()
             .and_then(|realm| realm.upgrade())
             .is_some_and(|realm| !realm.lease_is_live())
+    }
+
+    /// Build the row's agents with Core's `shell` tool, under process
+    /// custody, in place of the row's own tools: a call of it
+    /// ([`ModelStep::Shell`]) runs `command`.
+    fn offer_shell(&self, command: String) {
+        *self
+            .shell_command
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(command);
+    }
+
+    /// The command a call of Core's `shell` tool runs, when the row offers
+    /// that tool ([`Self::offer_shell`]).
+    fn shell_command(&self) -> Option<String> {
+        self.shell_command
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Whether `batch` carries a round of a run: it appends a row of the
+    /// run's provisional tail, whose key follows the row's header.
+    fn carries_a_round(batch: &CommitBatch) -> bool {
+        batch.updates().iter().any(|update| {
+            update.append.iter().any(|row| {
+                // The key is within the row's first 24 bytes.
+                row.as_bytes().windows(3).take(22).any(|key| key == b"wpt")
+            })
+        })
+    }
+
+    /// From now on the host refuses every commit that carries a round of a
+    /// run as invalid (a request that breaks a limit), applying nothing.
+    fn refuse_round_commits(&self) {
+        self.refuse_round_commits.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether the host refuses `batch` as invalid
+    /// ([`Self::refuse_round_commits`]).
+    fn refuses(&self, batch: &CommitBatch) -> bool {
+        self.refuse_round_commits.load(Ordering::SeqCst) && Self::carries_a_round(batch)
     }
 }
 
@@ -628,6 +680,11 @@ impl HostStore for FenceHost {
                 "the row keeps this batch unsettled".to_string(),
             ));
         }
+        if self.control.refuses(batch) {
+            return Err(HostStoreError::Invalid(
+                "the row's store refuses a batch that carries a round".to_string(),
+            ));
+        }
         let unsettle = self
             .control
             .unsettle_next_commit
@@ -738,6 +795,14 @@ enum ModelStep {
     /// Wait for the row's word ([`FenceControl::model_release`]), then
     /// answer with text.
     HeldText,
+    /// Ask for one call of Core's `shell` tool under this call id, with the
+    /// row's command ([`FenceControl::offer_shell`]).
+    Shell(&'static str),
+    /// Fail the request with an error the agent's loop does not retry (an
+    /// invalid request).
+    Refused,
+    /// Fail the request with an error the agent's loop retries (503).
+    Overloaded,
 }
 
 /// Answers each request with the next step of its script, and with text past
@@ -823,6 +888,31 @@ impl LlmClient for FenceModel {
                 }),
                 stream::iter,
             ));
+        }
+        if let ModelStep::Shell(id) = step {
+            let command = self.control.shell_command().unwrap_or_default();
+            return Box::pin(stream::iter(vec![
+                Ok(LlmEvent::ToolCallComplete {
+                    id: id.into(),
+                    name: "shell".into(),
+                    args: json!({ "command": command, "timeout_secs": 60 }),
+                    meta: None,
+                }),
+                Ok(LlmEvent::UsageUpdate { usage }),
+                Ok(LlmEvent::Done {
+                    outcome: LlmDoneOutcome::success(meerkat_core::StopReason::ToolUse),
+                }),
+            ]));
+        }
+        if step == ModelStep::Refused {
+            return Box::pin(stream::once(async {
+                Err(LlmError::InvalidRequest {
+                    message: "the row's provider refuses the request".to_string(),
+                })
+            }));
+        }
+        if step == ModelStep::Overloaded {
+            return Box::pin(stream::once(async { Err(LlmError::ServerOverloaded) }));
         }
         if let ModelStep::NamedTools(id, unsettle) = step {
             if let Some(applied) = unsettle {
@@ -996,7 +1086,11 @@ impl SessionAgentBuilder for FenceBuilder {
     ) -> Result<FactoryAgent, SessionError> {
         let mut config = AgentBuildConfig::from_create_session_request(request, event_tx);
         config.llm_client_override = Some(self.client.clone());
-        config.tool_dispatcher_override = Some(self.tools.clone());
+        // A row that offers Core's `shell` tool takes the dispatcher the
+        // factory builds; every other row takes the row's own tools.
+        if self.tools.control.shell_command().is_none() {
+            config.tool_dispatcher_override = Some(self.tools.clone());
+        }
         let session_context = match request
             .build
             .as_ref()
@@ -2724,3 +2818,8 @@ mod orderly_stop;
 /// A run continued after a restart on the input it kept, suspended for a
 /// store fence gap before a round commit of its own, and resumed.
 mod mixed_run_fence_gap;
+
+/// A run that fails after one of its shell commands ran: the command is not
+/// started again.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod failed_run_shell;

@@ -181,6 +181,7 @@ from ._transport import (
     InitWatch,
     PersistentTransport,
     TransportTermination,
+    checked_init_progress_handler,
 )
 from .models import DiscoverySpec
 from .types import (
@@ -1832,6 +1833,8 @@ class MetaRuntime:
         # Resolve the builder before anything is spawned: a refusal here costs
         # nothing to clean up.
         session_builder = self._session_builder_to_register()
+        # The same for an init progress observer a config was given directly.
+        checked_init_progress_handler(getattr(self._config, "init_progress_handler", None))
         if self._gateway_configured():
             transport = self._make_gateway_transport()
             self._transport = transport
@@ -1936,6 +1939,11 @@ class MetaRuntime:
         params["init_id"] = init_id
         watch = transport.open_init_watch(init_id)
         try:
+            # The observer is attached to the watch the transport returned,
+            # before the request is written: no phase can precede it.
+            progress_handler = getattr(self._config, "init_progress_handler", None)
+            if progress_handler is not None:
+                watch.observe_progress(progress_handler)
             return await self._init_with_watch(transport, watch, params)
         finally:
             transport.close_init_watch(watch)
@@ -2057,6 +2065,10 @@ class MetaRuntime:
             runtime_options["member_comms_address"] = self._config.member_comms_address
         if self._config.provider_credentials_root:
             runtime_options["provider_credentials_root"] = self._config.provider_credentials_root
+        if self._config.session_identity_config_root:
+            runtime_options["session_identity_config_root"] = (
+                self._config.session_identity_config_root
+            )
         if self._config.native_realm is not None:
             runtime_options["native_realm"] = self._config.native_realm.to_wire()
         if self._config.member_auth_binding is not None:

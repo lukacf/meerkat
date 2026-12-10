@@ -6775,10 +6775,11 @@ mod tests {
 
     /// The keys the reasoning effort option brought. None of them may sit
     /// anywhere in a record whose profile names no level.
-    const REASONING_EFFORT_KEYS: [&str; 3] = [
+    const REASONING_EFFORT_KEYS: [&str; 4] = [
         "reasoning_effort",
         "reasoning_route_witness",
         "reasoning_effort_resolved",
+        "resolved_thinking_level",
     ];
 
     /// Every place in `value` where an object has a reasoning effort key.

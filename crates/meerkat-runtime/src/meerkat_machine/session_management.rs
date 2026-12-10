@@ -99,7 +99,9 @@ pub(crate) struct UnregisterTeardownResultWait {
 }
 
 impl UnregisterTeardownResultWait {
-    async fn until_terminal(mut self) -> UnregisterTeardownResult {
+    /// The coordinator's terminal result, through a borrow: a bounded wait
+    /// can be followed by a further wait on the same channel.
+    async fn terminal(&mut self) -> UnregisterTeardownResult {
         loop {
             if let Some(result) = self.result_rx.borrow().clone() {
                 return result;
@@ -111,6 +113,10 @@ impl UnregisterTeardownResultWait {
                 ))
             })?;
         }
+    }
+
+    async fn until_terminal(mut self) -> UnregisterTeardownResult {
+        self.terminal().await
     }
 
     /// Wait until `deadline`, then answer typed `UnregisterInProgress`. The
@@ -128,6 +134,49 @@ impl UnregisterTeardownResultWait {
             Err(_elapsed) => Err(RuntimeDriverError::UnregisterInProgress { runtime_id }),
         }
     }
+
+    /// Wait until `deadline` for the coordinator's terminal result. `None`
+    /// when the deadline comes first: this wait is then still good for the
+    /// unregister's end ([`Self::end`]). The coordinator keeps owning the
+    /// teardown either way.
+    async fn terminal_within(
+        &mut self,
+        deadline: meerkat_core::time_compat::Instant,
+    ) -> Option<UnregisterTeardownResult> {
+        let remaining = deadline
+            .checked_duration_since(meerkat_core::time_compat::Instant::now())
+            .unwrap_or_default();
+        crate::tokio::time::timeout(remaining, self.terminal())
+            .await
+            .ok()
+    }
+
+    /// The unregister's end, however long it takes, for the runtime-loop
+    /// teardown watcher whose own wait ended before it
+    /// ([`RuntimeLoopTeardownFinish::StillInProgress`]).
+    ///
+    /// The wait is bounded by the unregister itself: its coordinator
+    /// publishes one result, or goes away and closes the channel, which is
+    /// answered as an error. Like every wait on this type it retains neither
+    /// the machine nor a session driver.
+    pub(crate) async fn end(self) -> UnregisterTeardownResult {
+        self.until_terminal().await
+    }
+}
+
+/// How the runtime-loop teardown watcher's observation ended
+/// ([`RuntimeLoopTeardownWait::finish`]).
+pub(crate) enum RuntimeLoopTeardownFinish {
+    /// The teardown ended, or failed, within the watcher's wait.
+    Ended(Result<(), RuntimeDriverError>),
+    /// The watcher's caller grace ended under an unregister that is still
+    /// running. `error` is the typed "still in progress" answer a caller
+    /// gets at that point; `rest` is the same unregister's result, on which
+    /// its end can still be awaited.
+    StillInProgress {
+        error: RuntimeDriverError,
+        rest: UnregisterTeardownResultWait,
+    },
 }
 
 /// What the runtime-loop teardown watcher still waits for once its kickoff
@@ -163,27 +212,50 @@ impl RuntimeLoopTeardownWait {
     /// before that recheck's own wait. A machine that is already gone, or an
     /// unregister of this slot that already succeeded, leaves no
     /// registration to recheck.
+    ///
+    /// An unregister the watcher joined is waited for until the caller
+    /// grace. When the grace ends first the answer is
+    /// [`RuntimeLoopTeardownFinish::StillInProgress`], which hands the
+    /// unregister's result back: the watcher says that the teardown is still
+    /// in progress and can then wait for its end.
     pub(crate) async fn finish(
         self,
         machine: &std::sync::Weak<MeerkatMachine>,
         session_id: &SessionId,
         observed_teardown_slot: &Arc<crate::runtime_loop::RuntimeLoopTeardownSlot>,
-    ) -> Result<(), RuntimeDriverError> {
+    ) -> RuntimeLoopTeardownFinish {
         let mut wait = self;
         loop {
             wait = match wait {
-                Self::Settled => return Ok(()),
-                Self::Unregister { result, deadline } => return result.within(deadline).await,
+                Self::Settled => return RuntimeLoopTeardownFinish::Ended(Ok(())),
+                Self::Unregister {
+                    mut result,
+                    deadline,
+                } => {
+                    return match result.terminal_within(deadline).await {
+                        Some(end) => RuntimeLoopTeardownFinish::Ended(end),
+                        None => RuntimeLoopTeardownFinish::StillInProgress {
+                            error: RuntimeDriverError::UnregisterInProgress {
+                                runtime_id: LogicalRuntimeId::for_session(session_id),
+                            },
+                            rest: result,
+                        },
+                    };
+                }
                 Self::RuntimeStop {
                     observed_epoch,
                     mut result_rx,
                 } => {
-                    wait_for_runtime_stop_cleanup_result(&mut result_rx, session_id).await?;
+                    if let Err(error) =
+                        wait_for_runtime_stop_cleanup_result(&mut result_rx, session_id).await
+                    {
+                        return RuntimeLoopTeardownFinish::Ended(Err(error));
+                    }
                     let Some(kickoff) = observed_teardown_slot.begin_watcher_kickoff() else {
-                        return Ok(());
+                        return RuntimeLoopTeardownFinish::Ended(Ok(()));
                     };
                     let Some(upgraded) = machine.upgrade() else {
-                        return Ok(());
+                        return RuntimeLoopTeardownFinish::Ended(Ok(()));
                     };
                     let recheck = upgraded
                         .join_unregister_if_observed_runtime_loop_became_draining(
@@ -194,7 +266,10 @@ impl RuntimeLoopTeardownWait {
                         .await;
                     drop(upgraded);
                     drop(kickoff);
-                    recheck?
+                    match recheck {
+                        Ok(next) => next,
+                        Err(error) => return RuntimeLoopTeardownFinish::Ended(Err(error)),
+                    }
                 }
             };
         }
@@ -1795,6 +1870,50 @@ async fn join_ops_lifecycle_persistence_worker(
     worker.handle.await.map_err(|error| {
         RuntimeDriverError::Internal(format!("ops lifecycle persistence worker failed: {error}"))
     })
+}
+
+/// Seal the operations registry of a registration that is removed from the
+/// session table without an unregister: the one a predecessor settlement
+/// published for its drain, and the one an archive recovered.
+///
+/// The caller holds the table's write lock, T and the registration's
+/// mutation gate, has found the entry to be exactly the one it may remove,
+/// and removes it next. From the seal on, a caller that kept the registry
+/// is refused every change of an operation and nothing more reaches the
+/// persistence worker. The seal waits for a write in flight: that change
+/// reached the registry while its registration stood, and is the session's
+/// own. A failed seal removes nothing: the entry stays, with its worker, for
+/// an exact retry.
+pub(super) fn seal_ops_lifecycle_for_registration_removal(
+    entry: &RuntimeSessionEntry,
+    session_id: &SessionId,
+) -> Result<(), RuntimeDriverError> {
+    entry
+        .ops_lifecycle
+        .seal_owner_for_registration_removal()
+        .map_err(|error| {
+            RuntimeDriverError::Internal(format!(
+                "failed to seal the operations registry of session {session_id} before its \
+                 registration is removed: {error}"
+            ))
+        })
+}
+
+/// Join the persistence worker of a registration that was removed from the
+/// session table with its operations registry sealed
+/// ([`seal_ops_lifecycle_for_registration_removal`]).
+///
+/// The caller still holds T, so the worker has ended before a successor can
+/// register. The seal took the worker's producer with nothing queued, so the
+/// join waits for no write. An entry that never started a worker (a runtime
+/// without a store) has none to join.
+pub(super) async fn join_removed_registration_ops_persistence(
+    entry: &mut RuntimeSessionEntry,
+) -> Result<(), RuntimeDriverError> {
+    match entry.ops_lifecycle_persistence_worker.take() {
+        Some(worker) => join_ops_lifecycle_persistence_worker(worker).await,
+        None => Ok(()),
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]

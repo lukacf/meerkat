@@ -635,6 +635,22 @@ pub trait SurfaceScheduleSessionHost: Send + Sync {
         Ok(None)
     }
 
+    /// Which identity the session of a session target is the session of,
+    /// as this host's own record of that session says: for a session that
+    /// is a mob member's, the member's identity target with the binding's
+    /// action; `None` for a session whose record names no such identity.
+    ///
+    /// The schedule driver asks it for a schedule's session target whose
+    /// session it does not find, and delivers to the identity it answers.
+    /// The wait host asks it for the holder a claim names by a session
+    /// owner key, with a resumable session target of that session: a holder
+    /// whose session is a mob member's is woken as that member, by the
+    /// member's mob host and in the realm of the member's mob alone, and
+    /// not as a session. What decides is this host's record, never what a
+    /// caller wrote.
+    ///
+    /// The default states nothing: the sessions of such a host are woken
+    /// as sessions.
     async fn recover_session_target_identity(
         &self,
         binding: &SessionTargetBinding,
@@ -932,6 +948,14 @@ pub trait SurfaceScheduleMobHost: Send + Sync {
     /// of the key's own mob, inside the fired occurrence that would deliver
     /// the wake and before that delivery, and for nothing else: a waiter
     /// named by such a key is not asked for.
+    ///
+    /// The wait host asks the same of a holder that a claim names by a
+    /// session owner key, where the session host's record of that session
+    /// says it is the session of a member of this mob
+    /// ([`SurfaceScheduleSessionHost::recover_session_target_identity`]):
+    /// `member_id` is then the id that record names, the three answers mean
+    /// what they mean for a member owner key, and a wake that is delivered
+    /// goes to the member and not to the session the key names.
     ///
     /// A host that answers states whom it wakes as a holder under the id.
     /// [`MobMemberNamed::Member`]: a member, and the wake is then delivered
@@ -2060,6 +2084,15 @@ impl SharedScheduleTargetAdapter {
             Some(waits) => Some(waits.deliver_owed_within(occurrence).await),
             None => None,
         }
+    }
+
+    /// For how many owed wakes the wait host remembers the member of the
+    /// holder's session; `None` when this adapter serves no waits.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn workgraph_wait_holders_members_remembered(&self) -> Option<usize> {
+        self.workgraph_waits
+            .as_ref()
+            .map(|waits| waits.holders_members_remembered())
     }
 
     /// One pass as a timer's run makes it: observe the waits due at
@@ -11131,6 +11164,283 @@ mod tests {
             panic!("legacy session target should migrate to identity target");
         };
         assert_eq!(binding.identity(), "domain:security");
+    }
+
+    /// A schedule whose resumable session target is missing goes on planning
+    /// its occurrences, and an occurrence that fires once the session host's
+    /// recovery names the member whose session the target was is delivered
+    /// to that member, whatever the earlier occurrences ended as. Under each
+    /// missing-target policy: an occurrence fires while the recovery names
+    /// nobody and ends as the policy says; the recovery then names a member;
+    /// a later occurrence is probed by the member's identity and delivered by
+    /// the mob host; and the session host is asked for no delivery at any
+    /// time.
+    #[tokio::test]
+    async fn an_occurrence_after_missing_ones_is_delivered_to_the_member_the_recovery_then_names() {
+        struct GoneSessionHost {
+            names_member: Arc<std::sync::atomic::AtomicBool>,
+            identity: String,
+            deliveries: Arc<AtomicUsize>,
+        }
+
+        #[async_trait]
+        impl SurfaceScheduleSessionHost for GoneSessionHost {
+            async fn probe_session_target(
+                &self,
+                _binding: &SessionTargetBinding,
+            ) -> Result<TargetProbeOutcome, ScheduleDomainError> {
+                Ok(TargetProbeOutcome::Missing {
+                    detail: Some("session not found".to_string()),
+                })
+            }
+
+            async fn recover_session_target_identity(
+                &self,
+                binding: &SessionTargetBinding,
+            ) -> Result<Option<IdentityTargetBinding>, ScheduleDomainError> {
+                if !self.names_member.load(Ordering::SeqCst) {
+                    return Ok(None);
+                }
+                Ok(Some(IdentityTargetBinding::resumable(
+                    self.identity.clone(),
+                    binding.action().clone(),
+                )))
+            }
+
+            async fn materialize_session(
+                &self,
+                _occurrence: &Occurrence,
+                _create: &SessionMaterializationSpec,
+            ) -> Result<SessionId, ScheduleDomainError> {
+                panic!("a resumable session target materializes no session")
+            }
+
+            async fn deliver_prompt(
+                &self,
+                _session_id: &SessionId,
+                occurrence: &Occurrence,
+                identity: &ScheduleDeliveryIdentity,
+                _dispatch: ScheduledPromptDispatch,
+            ) -> Result<DeliveryDispatch, ScheduleDomainError> {
+                self.deliveries.fetch_add(1, Ordering::SeqCst);
+                Ok(immediate_completed_dispatch(
+                    occurrence,
+                    Some(identity.correlation_id.clone()),
+                ))
+            }
+
+            async fn deliver_event(
+                &self,
+                _session_id: &SessionId,
+                occurrence: &Occurrence,
+                identity: &ScheduleDeliveryIdentity,
+                _dispatch: ScheduledEventDispatch,
+            ) -> Result<DeliveryDispatch, ScheduleDomainError> {
+                self.deliveries.fetch_add(1, Ordering::SeqCst);
+                Ok(immediate_completed_dispatch(
+                    occurrence,
+                    Some(identity.correlation_id.clone()),
+                ))
+            }
+        }
+
+        struct MemberMobHost {
+            probes: Arc<AtomicUsize>,
+            delivered_to: Arc<Mutex<Vec<String>>>,
+        }
+
+        #[async_trait]
+        impl SurfaceScheduleMobHost for MemberMobHost {
+            async fn probe_mob_target(
+                &self,
+                _binding: &MobTargetBinding,
+            ) -> Result<TargetProbeOutcome, ScheduleDomainError> {
+                panic!("this row schedules no mob target")
+            }
+
+            async fn deliver_mob_target(
+                &self,
+                _occurrence: &Occurrence,
+                _identity: &ScheduleDeliveryIdentity,
+                _binding: &MobTargetBinding,
+            ) -> Result<DeliveryDispatch, ScheduleDomainError> {
+                panic!("this row schedules no mob target")
+            }
+
+            async fn probe_identity_target(
+                &self,
+                _binding: &IdentityTargetBinding,
+            ) -> Result<Option<TargetProbeOutcome>, ScheduleDomainError> {
+                self.probes.fetch_add(1, Ordering::SeqCst);
+                Ok(Some(TargetProbeOutcome::Ready))
+            }
+
+            async fn deliver_identity_target(
+                &self,
+                occurrence: &Occurrence,
+                identity: &ScheduleDeliveryIdentity,
+                binding: &IdentityTargetBinding,
+            ) -> Result<Option<DeliveryDispatch>, ScheduleDomainError> {
+                self.delivered_to
+                    .lock()
+                    .expect("delivered lock")
+                    .push(binding.identity().to_string());
+                Ok(Some(immediate_completed_dispatch(
+                    occurrence,
+                    Some(identity.correlation_id.clone()),
+                )))
+            }
+        }
+
+        let member = mob_member_schedule_identity(&meerkat_core::MobMemberBinding {
+            mob_id: "crew".to_string(),
+            role: "worker".to_string(),
+            member: "scout".to_string(),
+        });
+        for (policy, ends_as, with_class) in [
+            (
+                meerkat_schedule::MissingTargetPolicy::Skip,
+                OccurrencePhase::Skipped,
+                None,
+            ),
+            (
+                meerkat_schedule::MissingTargetPolicy::MarkMisfired,
+                OccurrencePhase::Misfired,
+                Some(OccurrenceFailureClass::TargetMissing),
+            ),
+        ] {
+            let store =
+                Arc::new(meerkat_schedule::MemoryScheduleStore::new()) as Arc<dyn ScheduleStore>;
+            let service = ScheduleService::new(store.clone());
+            let schedule = service
+                .create(meerkat_schedule::CreateScheduleRequest {
+                    name: Some("a-members-session".to_string()),
+                    description: None,
+                    trigger: meerkat_schedule::TriggerSpec::Interval(
+                        meerkat_schedule::IntervalTriggerSpec {
+                            start_at_utc: chrono::Utc::now(),
+                            every_seconds: 1,
+                            end_at_utc: None,
+                        },
+                    ),
+                    target: TargetBinding::session(SessionTargetBinding::ResumableSession {
+                        session_id: SessionId::new(),
+                        action: ScheduledSessionAction::Prompt {
+                            prompt: ContentInput::Text("a scheduled note".to_string()),
+                            system_prompt: None,
+                            render_metadata: None,
+                            skill_refs: Vec::new(),
+                            additional_instructions: Vec::new(),
+                        },
+                    }),
+                    // Every occurrence fires, however late a loaded host's
+                    // tick is: none ends for lateness in this row.
+                    misfire_policy: meerkat_schedule::MisfirePolicy::CatchUpWithin {
+                        window_seconds: 600,
+                    },
+                    overlap_policy: meerkat_schedule::OverlapPolicy::SkipIfRunning,
+                    missing_target_policy: policy,
+                    labels: BTreeMap::new(),
+                    planning_horizon_days: Some(1),
+                    planning_horizon_occurrences: Some(1),
+                })
+                .await
+                .expect("schedule create should succeed");
+            let names_member = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let session_deliveries = Arc::new(AtomicUsize::new(0));
+            let identity_probes = Arc::new(AtomicUsize::new(0));
+            let delivered_to = Arc::new(Mutex::new(Vec::new()));
+            let session_host: Arc<dyn SurfaceScheduleSessionHost> = Arc::new(GoneSessionHost {
+                names_member: Arc::clone(&names_member),
+                identity: member.clone(),
+                deliveries: Arc::clone(&session_deliveries),
+            });
+            let mob_host: Arc<dyn SurfaceScheduleMobHost> = Arc::new(MemberMobHost {
+                probes: Arc::clone(&identity_probes),
+                delivered_to: Arc::clone(&delivered_to),
+            });
+            let adapter = Arc::new(SharedScheduleTargetAdapter::new(
+                service.clone(),
+                session_host,
+                mob_host,
+            ));
+            let driver = host_runnable_driver(service.clone(), store.clone(), adapter);
+
+            let started = std::time::Instant::now();
+            let ended_missing = loop {
+                driver.tick_once().await.expect("driver tick");
+                let ended = service
+                    .list_occurrences(&schedule.schedule_id)
+                    .await
+                    .expect("list occurrences")
+                    .into_iter()
+                    .find(|occurrence| occurrence_phase_is_terminal(occurrence.phase));
+                if let Some(occurrence) = ended {
+                    break occurrence;
+                }
+                assert!(
+                    started.elapsed() < Duration::from_secs(20),
+                    "no occurrence ended while the target was missing"
+                );
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            };
+            assert_eq!(
+                ended_missing.phase, ends_as,
+                "the occurrence ends as its schedule's missing-target policy says"
+            );
+            if with_class.is_some() {
+                assert_eq!(ended_missing.failure_class, with_class);
+            }
+            assert_eq!(
+                (
+                    identity_probes.load(Ordering::SeqCst),
+                    delivered_to.lock().expect("delivered lock").len(),
+                    session_deliveries.load(Ordering::SeqCst),
+                ),
+                (0, 0, 0),
+                "while the recovery names nobody, no member is asked for and nothing is delivered"
+            );
+
+            names_member.store(true, Ordering::SeqCst);
+            let delivered = loop {
+                driver.tick_once().await.expect("driver tick");
+                let occurrences = service
+                    .list_occurrences(&schedule.schedule_id)
+                    .await
+                    .expect("list occurrences");
+                if let Some(occurrence) = occurrences
+                    .iter()
+                    .find(|occurrence| occurrence.phase == OccurrencePhase::Completed)
+                {
+                    break occurrence.clone();
+                }
+                assert!(
+                    started.elapsed() < Duration::from_secs(40),
+                    "no occurrence was delivered once the recovery named the member: {:?}",
+                    occurrences
+                        .iter()
+                        .map(|occurrence| (occurrence.phase, occurrence.failure_class))
+                        .collect::<Vec<_>>()
+                );
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            };
+            assert_ne!(delivered.occurrence_id, ended_missing.occurrence_id);
+            assert_eq!(delivered.failure_class, None);
+            let delivered_to = delivered_to.lock().expect("delivered lock").clone();
+            assert!(
+                !delivered_to.is_empty() && delivered_to.iter().all(|identity| *identity == member),
+                "the occurrence is delivered to the member the recovery names: {delivered_to:?}"
+            );
+            assert!(
+                identity_probes.load(Ordering::SeqCst) >= 1,
+                "the occurrence is probed by the member's identity"
+            );
+            assert_eq!(
+                session_deliveries.load(Ordering::SeqCst),
+                0,
+                "the session the target names is asked for no delivery"
+            );
+        }
     }
 
     // -----------------------------------------------------------------------

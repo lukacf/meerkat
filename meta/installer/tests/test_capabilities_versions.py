@@ -61,3 +61,31 @@ def test_ordinary_runtime_is_the_trusted_launchers_selected_meta_and_gateway(mon
     assert capabilities(monkeypatch, host)["ordinary_runtime"] is None
     foreign = SimpleNamespace(runtime_target=host.runtime_target, ordinary_meta_gateway=SimpleNamespace(sha256="c" * 64))
     assert capabilities(monkeypatch, foreign)["ordinary_runtime"] is None
+
+
+def test_guide_runtime_is_the_trusted_launchers_selection_for_forges_own_agents(monkeypatch, tmp_path):
+    import hashlib
+    import json
+
+    from launchkit import bootstrap, guide_sdk
+    from launchkit.connect_installer_caller import ExactFile
+
+    # The developer entry has no trusted selection for the guide either.
+    monkeypatch.setattr(bootstrap, "_selected_guide_runtime", None)
+    assert capabilities(monkeypatch)["guide_runtime"] is None
+    tmp_path.chmod(0o700)
+    gateway = tmp_path / "inert-rpc-gateway"
+    gateway.write_bytes(b"inert test fixture, never execute\n")
+    gateway.chmod(0o700)
+    digest = hashlib.sha256(gateway.read_bytes()).hexdigest()
+    selection = bootstrap.SelectedGuideRuntime(ExactFile(gateway, digest), guide_sdk.SELECTED_VERSION,
+                                               guide_sdk.declared_core_version(), "a" * 40, "b" * 40)
+    monkeypatch.setattr(bootstrap, "_selected_guide_runtime", selection)
+    value = capabilities(monkeypatch)
+    assert value["guide_runtime"] == {"sdk": "meerkat-meta", "version": guide_sdk.SELECTED_VERSION,
+                                      "core_version": guide_sdk.declared_core_version(), "gateway_sha256": digest}
+    # The answer names the gateway by its digest: never where it is, nor the sources that built it.
+    text = json.dumps(value)
+    assert str(tmp_path) not in text and "a" * 40 not in text and "b" * 40 not in text
+    # The other keys are as before.
+    assert value["version"] == FORGE_RELEASE and value["agent_team_runtime"]["version"] == public_meta_runtime.VERSION

@@ -92,6 +92,41 @@ Or `The standalone SDK selection is missing. Unpack a fresh copy.` Forge could
 not read a valid runtime or SDK selection from the extracted package. Verify
 the download again and extract it into a new folder.
 
+### The package and its runtimes do not match
+
+A package [records what it pairs](/forge/reference#version-and-runtimes):
+its Forge release, the Meta release of the setup team, the Meta release that
+agent teams install, and the application runtime. When a start finds another
+pairing than the recorded one, it stops with one line that names both sides.
+Each of these lines ends with what to do.
+
+```text
+This Forge 0.3.1 runs its guide on Meta 0.9.23; this package carries the guide of Meta 0.9.22. Unpack one complete Forge package into a new folder.
+```
+
+The code in the folder and the package around it are of two releases. The
+same holds for the lines that begin `This package is recorded as Forge`,
+`This Forge 0.3.1 compiles agent teams onto Meta`, `The Meta gateway this
+package carries for applications is of Meta`, `This package's pairing record
+differs from the package in its` and `This package has no pairing record`.
+They arise when one package was unpacked over another, or when files in the
+folder were replaced. Do not repair the folder: extract the downloaded
+package into a new, empty folder and start Forge there. The refusal changes
+nothing in the folder's state folder (`.studio`, or the folder
+`META_FORGE_HOME` names), where the saved setups are.
+
+```text
+This Forge 0.3.1 runs its guide on Meta 0.9.23; its Python environment has meerkat-meta 0.9.22. Run bash start.sh again in this folder. If this line returns, move .venv to another name and run it once more.
+```
+
+The SDKs in `.venv` are not the ones the package carries; the line can also
+name `meerkat-toolkit`, or say that the environment has none. `start.sh`
+installs both from the package at every start, so the line means that this
+installation did not take effect in this `.venv`. Run `bash start.sh` again;
+if the line returns, move `.venv` aside as shown under
+[The existing environment uses the wrong Python](#the-existing-environment-uses-the-wrong-python)
+and start once more.
+
 ### A gateway override is set
 
 ```text
@@ -345,14 +380,66 @@ installed in one of those folders earlier is not moved.
 
 ### A start runs out of time
 
+An application built by this Forge reports the steps of its start, and Forge
+shows them while it waits, for example `Your application definition is
+loaded.`, `Tool connection 1 of 2 is ready: Issue tracker.`, `Starting the
+agent runtime.`, `Agent 2 of 6 is being built: review:main.`, `The agent
+runtime is ready.` and `Your application started.`. Two limits end a start
+that Forge runs. When either ends it, Forge stops the application; it does
+not keep starting in the background.
+
+- **240 seconds without a step.** After each step the application has 240
+  seconds to report the next one, or that it is ready:
+
+  ```text
+  The application reported nothing for 240 seconds after this step: Your application definition is loaded.
+  ```
+
+- **1,200 seconds for the whole start**, however many steps it reports:
+
+  ```text
+  The application did not finish starting within 1200 seconds. Its last reported step: Agent 2 of 6 is being built: review:main.
+  ```
+
+One stretch of a start has only the second limit: from `Starting the agent
+runtime.` to `The agent runtime is ready.`. In that stretch the gateway may
+have to restore agents before it reports anything. When the gateway ended
+while agents were in the middle of a run (it was killed, or the computer
+went down), the next start restores those agents first, and it is silent
+until all of them are restored: the gateway names nothing while it reads
+what they had stored, and the application has nothing to pass on. How long
+that takes depends on how much the agents have stored and on the computer.
+As an order of size, measured once, with a debug build of the gateway on one
+computer: a team of six agents with about 800 MB of stored state was silent
+for about 25 seconds, and for about 160 seconds when the gateway was held to
+one processor core. A 240-second silence limit there could stop a healthy
+restart of a larger team, so Forge applies none. The price is that a gateway
+which hangs in that stretch without exiting is noticed only when the 1,200
+seconds end:
+
+```text
+The agent runtime did not finish starting within 1200 seconds, the limit of a whole start. Its last startup phase: prepare.
+```
+
+The last sentence is there when the application's SDK passes the gateway's
+startup phases on; an application with an earlier SDK ends with the first
+sentence alone. A gateway that exits ends the start at once, in that stretch
+too. The stretch is entered once: a second `Starting the agent runtime.`
+after `The agent runtime is ready.` is a step like any other, with 240
+seconds after it.
+
+An application that reports no step has the one limit every start had, 240
+seconds for the whole start:
+
 ```text
 The application did not finish native startup verification in time. Rebuild a package with the current host if it lacks Forge readiness reporting.
 ```
 
-Forge waits 240 seconds for an application it starts to report that its
-agent team has started. When the limit ends a start, Forge stops the
-application; it does not keep starting in the background. The installed
-package reports the same limit in its own words:
+A package built by an earlier Forge reports no steps. So does a package
+started from a terminal by its own commands, whatever Forge built it: its
+`start` command does not follow steps, and its limits are these. The
+installed package waits 240 seconds for the application and then says, in
+its own words:
 
 ```text
 Native startup did not report readiness before exit or the time limit.
@@ -365,11 +452,17 @@ service and then prints:
 The service has not reported verified native readiness. Its owned unit remains available for status or stop.
 ```
 
-Forge can also give the application's gateway its own 240 seconds, counted
-from the moment the gateway accepts the start. When that limit ends the
-start, the application's log ends with a Python error that carries the
-reason and the last startup phase the gateway reported (`restore` in this
-example):
+One start that Forge runs has a shorter limit until a later change: when
+Forge updates an application that runs as a background service, it waits 270
+seconds in all for the new version's start, whatever steps that start
+reports, and then puts the previous version back.
+
+Forge can also give the application's gateway a limit of its own, counted
+from the moment the gateway accepts the start: 1,200 seconds under a Forge
+that follows the application's steps, 240 seconds otherwise. When that limit
+ends the start, the application's log ends with a Python error that carries
+the reason and the last startup phase the gateway reported (`restore` in
+this example):
 
 ```text
 meta/init outcome unknown (init_id=..., last phase: restore): the init deadline of 240s ran out before init settled; native state may have changed
@@ -382,21 +475,23 @@ and waits up to 30 seconds for each further report. It then waits up to 30
 seconds for the application's Console.
 
 None of these limits is a setting, and Forge has no supported way today to
-start an application whose agent team needs more than 240 seconds. The
-installed files and the application's state stay as they are, and a new
+start an application whose agent team needs more than 1,200 seconds, or more
+than 240 seconds between two steps outside the agent runtime's own start.
+The installed files and the application's state stay as they are, and a new
 start begins the startup again; a background installation retries on its
-own after 30 seconds, each time with the same limit. What to do:
+own after 30 seconds, each time with the same limits. What to do:
 
 - Choose **Stop and verify cleanup** when offered, wait until Forge confirms
   that the installation is stopped, and start the same installation again.
-- Read the last startup phase in the application's log: it says where the
-  start was waiting. A start that needs longer is often waiting on something
-  for each agent it builds, for example an MCP server that does not answer,
-  which a start waits for up to its connect timeout (see
-  [Unified runtime](/guides/unified-runtime)).
+- Read the step the message names, and the last startup phase in the
+  application's log: they say where the start was waiting. A start that
+  needs longer is often waiting on something for each agent it builds, for
+  example an MCP server that does not answer, which a start waits for up to
+  its connect timeout (see [Unified runtime](/guides/unified-runtime)).
 - If the package was built by an earlier Forge, rebuild it with the current
-  one, as the first message says: a package without readiness reporting
-  cannot send the report.
+  one, as the message for an application without steps says: a package
+  without readiness reporting cannot send the report, and one without steps
+  has 240 seconds for its whole start.
 - An application built by Forge starts under the default `member_restore`,
   which Forge does not let you change. Which agents that default builds
   before a start reports ready is described under `member_restore` in
@@ -518,6 +613,7 @@ selected Python (`PYTHON_BIN`, default `python3`) was not found, and
 | `This project is already running. Stop its other process first.` | Another process of the same installation holds its lock. Stop the running application first; commands such as `--list-flows` and `--run-flow` take the same lock. |
 | `Unknown flow ID. Use --list-flows.` | Use a flow ID that `bash start.sh --list-flows` prints. |
 | `Activating an edited definition is not available for this Meta package.` | Agent teams keep their installed definition. Build the changed team and install it into a new folder. |
+| `Unrecognized Forge storage marker. Preserve the state and inspect .mobkit/launch-storage.json.` | The folder's storage marker does not name this package: another team was installed here, or the same team compiled for another Meta release. The state is left as it is. Install this package into a new folder, and keep this folder for the package that was installed in it. |
 | `[needs setup]` lines from `--doctor` | Install the missing prerequisite or complete the named setting, then run `--doctor` again. |
 
 Startup failures print `Deployment needs attention:` followed by the reason.

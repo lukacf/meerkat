@@ -21,6 +21,7 @@ const DEFAULTS = {
   accessConfigPath: null,
   meerkatConfigPath: null,
   providerCredentialsRoot: null,
+  sessionIdentityConfigRoot: null,
   nativeRealm: null,
   memberAuthBinding: null,
   httpListen: null,

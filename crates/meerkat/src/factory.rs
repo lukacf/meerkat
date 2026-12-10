@@ -1223,7 +1223,11 @@ pub struct AgentBuildConfig {
     /// the build mounts it; a family the build does not mount, and a name the
     /// build's tool policy refuses, are ignored. The session records the
     /// entries the build installed with its own. Set by the mob runtime's
-    /// member builds only.
+    /// member builds. A host may move here, from the own gate of a member's
+    /// build request, the name of a tool it mounts on the member's session
+    /// only after the build: a build that comes before the tool is then not
+    /// refused for the name, and the tool is gated from the moment it
+    /// appears.
     pub grant_gated_tools_where_mounted: Option<meerkat_core::tool_grant::GrantGatedTools>,
     /// Stable application consequence-policy binding for the member/session.
     pub application_tool_policy: meerkat_core::ApplicationToolPolicyBinding,
@@ -12555,6 +12559,10 @@ impl AgentFactory {
                 ),
             ));
             builder = builder.compactor(compactor);
+            // The host's `[compaction] near_notice` goes to the agent, not
+            // to the compactor: how near a compaction is stays a measure,
+            // and the handover tool below is mounted either way.
+            builder = builder.compaction_near_notice(config.compaction.tells_near_compaction());
             let handover_dispatcher =
                 meerkat_session::CompactionHandoverDispatcher::for_session(session_id.clone());
             let gateway = meerkat_core::ToolGatewayBuilder::new()

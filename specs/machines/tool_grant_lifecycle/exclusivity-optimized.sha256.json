@@ -8,13 +8,21 @@
     "model_sha256": "06f06e95039ae000d6e8da080e6ced8844fe2f74c33a9307b2b80b2c70f7663f",
     "config_sha256": "57170f120e556409aaa5c803797ecd2161dd7ca37c5a6b97097d3858d6d0b16e",
     "incoming_companion_sha256": "b9c938660884da39e62510a140bf2c5792d959c5db5d578279564b045d838f4d",
-    "output_companion_sha256": "5ddb039afed4327b4c8251b32b1acdab5c3a6c5543fb1f9ef79e3f40a11665b7",
+    "output_companion_sha256": "a25d29aab3e3613343b2bc14e51c8b69b2f6f8e8e2c87e5941ae67e076d39054",
     "admitted_transitions": {
       "AdmitDue": [
         "0..2",
         "OptionToolGrantRunIdValues"
       ],
+      "AdmitEndedExpired": [
+        "0..2",
+        "OptionToolGrantRunIdValues"
+      ],
       "AdmitEndedRevoked": [
+        "0..2",
+        "OptionToolGrantRunIdValues"
+      ],
+      "AdmitEndedRunEnded": [
         "0..2",
         "OptionToolGrantRunIdValues"
       ],
@@ -46,7 +54,65 @@
         "ToolGrantRunIdValues",
         "0..2"
       ],
+      "EndRunSettledExpired": [
+        "ToolGrantRunIdValues",
+        "0..2"
+      ],
+      "EndRunSettledRevoked": [
+        "ToolGrantRunIdValues",
+        "0..2"
+      ],
+      "EndRunSettledRunEnded": [
+        "ToolGrantRunIdValues",
+        "0..2"
+      ],
+      "EndWithSubjectSettledExpired": [
+        "0..2"
+      ],
+      "EndWithSubjectSettledRevoked": [
+        "0..2"
+      ],
+      "EndWithSubjectSettledRunEnded": [
+        "0..2"
+      ],
+      "ExpireSettledExpired": [
+        "0..2"
+      ],
+      "ExpireSettledRevoked": [
+        "0..2"
+      ],
+      "ExpireSettledRunEnded": [
+        "0..2"
+      ],
       "Issue": [
+        "StringValues",
+        "0..2",
+        "0..2",
+        "0..2",
+        "OptionToolGrantRunIdValues"
+      ],
+      "IssueRefusedIssuedActive": [
+        "StringValues",
+        "0..2",
+        "0..2",
+        "0..2",
+        "OptionToolGrantRunIdValues"
+      ],
+      "IssueRefusedIssuedExpired": [
+        "StringValues",
+        "0..2",
+        "0..2",
+        "0..2",
+        "OptionToolGrantRunIdValues"
+      ],
+      "IssueRefusedIssuedRevoked": [
+        "StringValues",
+        "0..2",
+        "0..2",
+        "0..2",
+        "OptionToolGrantRunIdValues"
+      ],
+      "IssueRefusedIssuedRunEnded": [
         "StringValues",
         "0..2",
         "0..2",
@@ -59,6 +125,15 @@
         "0..2",
         "0..2",
         "OptionToolGrantRunIdValues"
+      ],
+      "RevokeSettledExpired": [
+        "0..2"
+      ],
+      "RevokeSettledRevoked": [
+        "0..2"
+      ],
+      "RevokeSettledRunEnded": [
+        "0..2"
       ]
     },
     "domain_recipes": {
@@ -74,7 +149,15 @@
         "now_ms",
         "run_id"
       ],
+      "AdmitEndedExpired": [
+        "now_ms",
+        "run_id"
+      ],
       "AdmitEndedRevoked": [
+        "now_ms",
+        "run_id"
+      ],
+      "AdmitEndedRunEnded": [
         "now_ms",
         "run_id"
       ],
@@ -106,7 +189,65 @@
         "run_id",
         "now_ms"
       ],
+      "EndRunSettledExpired": [
+        "run_id",
+        "now_ms"
+      ],
+      "EndRunSettledRevoked": [
+        "run_id",
+        "now_ms"
+      ],
+      "EndRunSettledRunEnded": [
+        "run_id",
+        "now_ms"
+      ],
+      "EndWithSubjectSettledExpired": [
+        "now_ms"
+      ],
+      "EndWithSubjectSettledRevoked": [
+        "now_ms"
+      ],
+      "EndWithSubjectSettledRunEnded": [
+        "now_ms"
+      ],
+      "ExpireSettledExpired": [
+        "now_ms"
+      ],
+      "ExpireSettledRevoked": [
+        "now_ms"
+      ],
+      "ExpireSettledRunEnded": [
+        "now_ms"
+      ],
       "Issue": [
+        "grant_id",
+        "now_ms",
+        "expires_at_ms",
+        "max_lifetime_ms",
+        "run_scope"
+      ],
+      "IssueRefusedIssuedActive": [
+        "grant_id",
+        "now_ms",
+        "expires_at_ms",
+        "max_lifetime_ms",
+        "run_scope"
+      ],
+      "IssueRefusedIssuedExpired": [
+        "grant_id",
+        "now_ms",
+        "expires_at_ms",
+        "max_lifetime_ms",
+        "run_scope"
+      ],
+      "IssueRefusedIssuedRevoked": [
+        "grant_id",
+        "now_ms",
+        "expires_at_ms",
+        "max_lifetime_ms",
+        "run_scope"
+      ],
+      "IssueRefusedIssuedRunEnded": [
         "grant_id",
         "now_ms",
         "expires_at_ms",
@@ -119,6 +260,103 @@
         "max_lifetime_ms",
         "grant_id",
         "run_scope"
+      ],
+      "RevokeSettledExpired": [
+        "now_ms"
+      ],
+      "RevokeSettledRevoked": [
+        "now_ms"
+      ],
+      "RevokeSettledRunEnded": [
+        "now_ms"
+      ]
+    },
+    "dead_bindings": {
+      "AdmitEndedExpired": [
+        "now_ms",
+        "run_id"
+      ],
+      "AdmitEndedRevoked": [
+        "now_ms",
+        "run_id"
+      ],
+      "AdmitEndedRunEnded": [
+        "now_ms",
+        "run_id"
+      ],
+      "AdmitEndedWithSubject": [
+        "now_ms",
+        "run_id"
+      ],
+      "EndRunSettledExpired": [
+        "now_ms",
+        "run_id"
+      ],
+      "EndRunSettledRevoked": [
+        "now_ms",
+        "run_id"
+      ],
+      "EndRunSettledRunEnded": [
+        "now_ms",
+        "run_id"
+      ],
+      "EndWithSubjectSettledExpired": [
+        "now_ms"
+      ],
+      "EndWithSubjectSettledRevoked": [
+        "now_ms"
+      ],
+      "EndWithSubjectSettledRunEnded": [
+        "now_ms"
+      ],
+      "ExpireSettledExpired": [
+        "now_ms"
+      ],
+      "ExpireSettledRevoked": [
+        "now_ms"
+      ],
+      "ExpireSettledRunEnded": [
+        "now_ms"
+      ],
+      "IssueRefusedIssuedActive": [
+        "expires_at_ms",
+        "grant_id",
+        "max_lifetime_ms",
+        "now_ms",
+        "run_scope"
+      ],
+      "IssueRefusedIssuedExpired": [
+        "expires_at_ms",
+        "grant_id",
+        "max_lifetime_ms",
+        "now_ms",
+        "run_scope"
+      ],
+      "IssueRefusedIssuedRevoked": [
+        "expires_at_ms",
+        "grant_id",
+        "max_lifetime_ms",
+        "now_ms",
+        "run_scope"
+      ],
+      "IssueRefusedIssuedRunEnded": [
+        "expires_at_ms",
+        "grant_id",
+        "max_lifetime_ms",
+        "now_ms",
+        "run_scope"
+      ],
+      "IssueRefusedWindow": [
+        "run_scope"
+      ],
+      "RevokeSettledExpired": [
+        "now_ms"
+      ],
+      "RevokeSettledRevoked": [
+        "now_ms"
+      ],
+      "RevokeSettledRunEnded": [
+        "now_ms"
       ]
     }
   },
@@ -129,13 +367,21 @@
     "model_sha256": "06f06e95039ae000d6e8da080e6ced8844fe2f74c33a9307b2b80b2c70f7663f",
     "config_sha256": "4c6664411de83b9a8cb18cad74df224f789600dedf41972a87faecbc8eb6b305",
     "incoming_companion_sha256": "b9c938660884da39e62510a140bf2c5792d959c5db5d578279564b045d838f4d",
-    "output_companion_sha256": "5ddb039afed4327b4c8251b32b1acdab5c3a6c5543fb1f9ef79e3f40a11665b7",
+    "output_companion_sha256": "a25d29aab3e3613343b2bc14e51c8b69b2f6f8e8e2c87e5941ae67e076d39054",
     "admitted_transitions": {
       "AdmitDue": [
         "0..2",
         "OptionToolGrantRunIdValues"
       ],
+      "AdmitEndedExpired": [
+        "0..2",
+        "OptionToolGrantRunIdValues"
+      ],
       "AdmitEndedRevoked": [
+        "0..2",
+        "OptionToolGrantRunIdValues"
+      ],
+      "AdmitEndedRunEnded": [
         "0..2",
         "OptionToolGrantRunIdValues"
       ],
@@ -167,7 +413,65 @@
         "ToolGrantRunIdValues",
         "0..2"
       ],
+      "EndRunSettledExpired": [
+        "ToolGrantRunIdValues",
+        "0..2"
+      ],
+      "EndRunSettledRevoked": [
+        "ToolGrantRunIdValues",
+        "0..2"
+      ],
+      "EndRunSettledRunEnded": [
+        "ToolGrantRunIdValues",
+        "0..2"
+      ],
+      "EndWithSubjectSettledExpired": [
+        "0..2"
+      ],
+      "EndWithSubjectSettledRevoked": [
+        "0..2"
+      ],
+      "EndWithSubjectSettledRunEnded": [
+        "0..2"
+      ],
+      "ExpireSettledExpired": [
+        "0..2"
+      ],
+      "ExpireSettledRevoked": [
+        "0..2"
+      ],
+      "ExpireSettledRunEnded": [
+        "0..2"
+      ],
       "Issue": [
+        "StringValues",
+        "0..2",
+        "0..2",
+        "0..2",
+        "OptionToolGrantRunIdValues"
+      ],
+      "IssueRefusedIssuedActive": [
+        "StringValues",
+        "0..2",
+        "0..2",
+        "0..2",
+        "OptionToolGrantRunIdValues"
+      ],
+      "IssueRefusedIssuedExpired": [
+        "StringValues",
+        "0..2",
+        "0..2",
+        "0..2",
+        "OptionToolGrantRunIdValues"
+      ],
+      "IssueRefusedIssuedRevoked": [
+        "StringValues",
+        "0..2",
+        "0..2",
+        "0..2",
+        "OptionToolGrantRunIdValues"
+      ],
+      "IssueRefusedIssuedRunEnded": [
         "StringValues",
         "0..2",
         "0..2",
@@ -180,6 +484,15 @@
         "0..2",
         "0..2",
         "OptionToolGrantRunIdValues"
+      ],
+      "RevokeSettledExpired": [
+        "0..2"
+      ],
+      "RevokeSettledRevoked": [
+        "0..2"
+      ],
+      "RevokeSettledRunEnded": [
+        "0..2"
       ]
     },
     "domain_recipes": {
@@ -195,7 +508,15 @@
         "now_ms",
         "run_id"
       ],
+      "AdmitEndedExpired": [
+        "now_ms",
+        "run_id"
+      ],
       "AdmitEndedRevoked": [
+        "now_ms",
+        "run_id"
+      ],
+      "AdmitEndedRunEnded": [
         "now_ms",
         "run_id"
       ],
@@ -227,7 +548,65 @@
         "run_id",
         "now_ms"
       ],
+      "EndRunSettledExpired": [
+        "run_id",
+        "now_ms"
+      ],
+      "EndRunSettledRevoked": [
+        "run_id",
+        "now_ms"
+      ],
+      "EndRunSettledRunEnded": [
+        "run_id",
+        "now_ms"
+      ],
+      "EndWithSubjectSettledExpired": [
+        "now_ms"
+      ],
+      "EndWithSubjectSettledRevoked": [
+        "now_ms"
+      ],
+      "EndWithSubjectSettledRunEnded": [
+        "now_ms"
+      ],
+      "ExpireSettledExpired": [
+        "now_ms"
+      ],
+      "ExpireSettledRevoked": [
+        "now_ms"
+      ],
+      "ExpireSettledRunEnded": [
+        "now_ms"
+      ],
       "Issue": [
+        "grant_id",
+        "now_ms",
+        "expires_at_ms",
+        "max_lifetime_ms",
+        "run_scope"
+      ],
+      "IssueRefusedIssuedActive": [
+        "grant_id",
+        "now_ms",
+        "expires_at_ms",
+        "max_lifetime_ms",
+        "run_scope"
+      ],
+      "IssueRefusedIssuedExpired": [
+        "grant_id",
+        "now_ms",
+        "expires_at_ms",
+        "max_lifetime_ms",
+        "run_scope"
+      ],
+      "IssueRefusedIssuedRevoked": [
+        "grant_id",
+        "now_ms",
+        "expires_at_ms",
+        "max_lifetime_ms",
+        "run_scope"
+      ],
+      "IssueRefusedIssuedRunEnded": [
         "grant_id",
         "now_ms",
         "expires_at_ms",
@@ -240,6 +619,103 @@
         "max_lifetime_ms",
         "grant_id",
         "run_scope"
+      ],
+      "RevokeSettledExpired": [
+        "now_ms"
+      ],
+      "RevokeSettledRevoked": [
+        "now_ms"
+      ],
+      "RevokeSettledRunEnded": [
+        "now_ms"
+      ]
+    },
+    "dead_bindings": {
+      "AdmitEndedExpired": [
+        "now_ms",
+        "run_id"
+      ],
+      "AdmitEndedRevoked": [
+        "now_ms",
+        "run_id"
+      ],
+      "AdmitEndedRunEnded": [
+        "now_ms",
+        "run_id"
+      ],
+      "AdmitEndedWithSubject": [
+        "now_ms",
+        "run_id"
+      ],
+      "EndRunSettledExpired": [
+        "now_ms",
+        "run_id"
+      ],
+      "EndRunSettledRevoked": [
+        "now_ms",
+        "run_id"
+      ],
+      "EndRunSettledRunEnded": [
+        "now_ms",
+        "run_id"
+      ],
+      "EndWithSubjectSettledExpired": [
+        "now_ms"
+      ],
+      "EndWithSubjectSettledRevoked": [
+        "now_ms"
+      ],
+      "EndWithSubjectSettledRunEnded": [
+        "now_ms"
+      ],
+      "ExpireSettledExpired": [
+        "now_ms"
+      ],
+      "ExpireSettledRevoked": [
+        "now_ms"
+      ],
+      "ExpireSettledRunEnded": [
+        "now_ms"
+      ],
+      "IssueRefusedIssuedActive": [
+        "expires_at_ms",
+        "grant_id",
+        "max_lifetime_ms",
+        "now_ms",
+        "run_scope"
+      ],
+      "IssueRefusedIssuedExpired": [
+        "expires_at_ms",
+        "grant_id",
+        "max_lifetime_ms",
+        "now_ms",
+        "run_scope"
+      ],
+      "IssueRefusedIssuedRevoked": [
+        "expires_at_ms",
+        "grant_id",
+        "max_lifetime_ms",
+        "now_ms",
+        "run_scope"
+      ],
+      "IssueRefusedIssuedRunEnded": [
+        "expires_at_ms",
+        "grant_id",
+        "max_lifetime_ms",
+        "now_ms",
+        "run_scope"
+      ],
+      "IssueRefusedWindow": [
+        "run_scope"
+      ],
+      "RevokeSettledExpired": [
+        "now_ms"
+      ],
+      "RevokeSettledRevoked": [
+        "now_ms"
+      ],
+      "RevokeSettledRunEnded": [
+        "now_ms"
       ]
     }
   }

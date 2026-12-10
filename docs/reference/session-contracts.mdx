@@ -322,6 +322,60 @@ executor; this does not promise rollback of effects already executed.
 - `read(id)` and `list(query)` are non-blocking with respect to in-flight turns.
 - Persistent services can include durable sessions from the realm backend.
 - Presence in `list()` is not the same as “live session exists”; runtime-owned seams must answer liveness.
+- A caller that asks about one session reads that session. The persistent
+  service's `session_summary(id)` answers what `list` answers for the one
+  session, from the session's own catalog entry, and `None` where `list`
+  leaves the session out (archived, or its runtime retired or destroyed).
+  JSON-RPC's `session/read`, and the lookup of a session's owner that its
+  router makes before a session-scoped method, use it and no longer list
+  every session.
+
+#### Reads of a session while one of its saves is outstanding
+
+Over a [host store](/reference/host-store-spi) a save changes Core's memory
+of the session first and holds the session until the host has answered. A
+read of that session meanwhile is answered as follows.
+
+1. A read is never told a state the host did not hold.
+2. While a save's call is outstanding, the session's status answers at once
+   the state before that save, and from the moment the host has answered the
+   save's batch, that save's state. The status is the session's entry as
+   `list` gives it (`session_summary(id)`) and the lifecycle record its
+   runtime reads. That holds for every kind of save and in every state of
+   the session, also for a session that has not been loaded since the
+   process started and for one whose stored document is damaged. A status
+   read answers its state or the error it meets; it never waits for the
+   save.
+3. A read built from the session's document answers in the same way, the
+   state before the save and then that save's, once the document is in
+   memory: `read(id)`, which JSON-RPC's `session/read` also makes,
+   `read_history`, the transcript revisions and the instruction activation
+   records. A session's document is in memory from the session's first use
+   in the process until the session is archived. When a save is the first
+   use, it loads the document from the host before it sends its batch, and
+   such a read waits for that load and not for the batch.
+4. Once a save's call has returned successfully, every read that begins
+   after it answers that save's state or a later one. After a save that
+   failed, or whose outcome is unknown, every read of the session answers
+   the session's typed refusal until the realm is reopened, not its earlier
+   state; a read that was waiting for the session at that moment answers
+   the refusal too.
+5. After a crash the host holds the state the last read reported or a later
+   one, never an older one. A later one can be the save that was outstanding
+   at that read, or one that began after it.
+
+What these reads report is therefore the session's last committed state,
+which can be one save behind the session: a turn's messages are counted in
+the session's entry once the save that commits them has landed.
+
+Still waiting for saves in flight: `list(query)` and every other read that
+answers for every session of the realm, which wait until no save of the
+realm is between its change of memory and the host's answer; and a read with
+an argument of its own (one input's state, one receipt). While one session's
+save has failed, `list(query)` refuses and a read of another session still
+answers. See
+[Reads While A Save Is In Flight](/reference/host-store-spi#reads-while-a-save-is-in-flight)
+for what Core keeps to answer this way.
 
 ### read_history
 

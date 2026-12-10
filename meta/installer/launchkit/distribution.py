@@ -66,6 +66,15 @@ class DistributionError(ValueError):
     pass
 
 
+class PairingRefusal(DistributionError):
+    """A refusal that names both sides of a mismatch between releases.
+
+    Its sentence is built from versions, digest prefixes and fixed words
+    only, so the entry point prints it as it is, where every other refusal is
+    answered with one general sentence.
+    """
+
+
 def _public_path(name):
     path = PurePosixPath(name)
     if path.parts[:2] == ("checker-dependencies", "node_modules"):
@@ -421,6 +430,8 @@ def main():
             print(json.dumps(package(args.root, args.sdk_wheel, args.output), sort_keys=True))
         else:
             parser.error("Supply --verify, or both --sdk-wheel and --output.")
+    except PairingRefusal as refusal:
+        parser.exit(1, f"{refusal}\n")
     except (DistributionError, OSError, ValueError, KeyError, zipfile.BadZipFile):
         parser.exit(1, "Standalone preparation could not verify its public package inputs. Unpack a fresh bundle or rebuild from the complete source checkout.\n")
 

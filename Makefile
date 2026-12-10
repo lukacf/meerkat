@@ -329,15 +329,20 @@ lint-feature-matrix:
 	$(CARGO) clippy -p rkat --no-default-features --features session-store,mcp
 	$(CARGO) clippy -p meerkat-rpc --no-default-features
 
-# Check formatting
+# Check formatting. `cargo fmt` goes from each crate's root through `mod`
+# declarations only: a Rust source that a crate mounts with `include!` is
+# checked by scripts/fmt-included-sources.mjs, which names those sources and
+# refuses to run when one is missing from its list.
 fmt-check:
 	@echo "$(GREEN)Checking formatting...$(NC)"
 	$(CARGO) fmt --all -- --check
+	node scripts/fmt-included-sources.mjs --check
 
-# Fix formatting
+# Fix formatting (the sources mounted with `include!` too, see fmt-check)
 fmt:
 	@echo "$(GREEN)Fixing formatting...$(NC)"
 	$(CARGO) fmt --all
+	node scripts/fmt-included-sources.mjs
 
 # Security audit using cargo-deny, over every feature set the releases ship:
 # the whole workspace with default features (each of Core's four binaries
@@ -436,6 +441,8 @@ ci-lanes-selftest-evidence:
 	@node scripts/ci-push-base-selftest.mjs
 	@echo "$(GREEN)Self-testing the sections a self-test shares out over worker processes...$(NC)"
 	@node scripts/ci-selftest-sections-selftest.mjs
+	@echo "$(GREEN)Self-testing the format step for the Rust sources mounted with include! (its list fits the workspace; an unlisted mount stops it)...$(NC)"
+	@node scripts/fmt-included-sources-selftest.mjs
 	@scripts/test-ci-clippy-sccache-wrapper.sh
 	@scripts/test-setup-sccache-ci.sh
 	@scripts/test-ci-release-downloads.sh

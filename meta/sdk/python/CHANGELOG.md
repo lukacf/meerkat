@@ -4,6 +4,43 @@ All notable changes to the Python SDK are documented here.
 
 ## Unreleased
 
+### Added
+
+- `DecisionPresentation`, with `DecisionApproverAudience`,
+  `DecisionReviewerAudience` (the alias `DecisionAudience` names the two),
+  `DecisionCanonicalPart` and `DecisionPresentationLink`: what a host showed
+  of a durable decision, as a typed value. `MobHandle.decisions_present` and
+  `DecisionAttestation.presentation` take it beside the mapping they took
+  before; `to_dict()` gives the request object.
+  - `DecisionPresentation.from_rendering(rendering, audience=, channel_ref=,
+    message_ref=, at_ms=, link=None)` builds the presentation of a rendering
+    that was shown whole from the answer of `decisions_rendering`. The
+    answer's `subject_digest`, `max_part_bytes` and `parts` are carried over
+    as they are, and none of the three is taken beside the answer. It adds
+    nothing: an answer that holds no part builds a presentation that shows
+    none.
+  - The value is checked when it is built, before anything is sent, and
+    cannot be changed afterwards. A member of the wrong type raises
+    `TypeError`. An integer outside the width the request carries, a digest
+    that is not `sha256:` and 64 lowercase hex digits, an empty
+    `approver_id`, `reviewer`, `channel_ref`, `message_ref` or link
+    `reference`, and a `max_part_bytes` of `0` raise `ValueError`. The
+    message begins with the member at fault.
+  - The gateway decides the rest, as before, and answers with an `RpcError`:
+    the length and the characters of a text, the form of a reviewer's
+    principal key, and whether the presentation counts for the held decision
+    (`data["decision_refusal"]["kind"]`).
+  - A mapping is sent as it is, with none of these checks.
+
+### Changed
+
+- `DecisionAttestation.presentation` is typed
+  `DecisionPresentation | dict[str, Any] | None`. Passing a `dict` is
+  unchanged, and nothing changes at run time. Code that reads `presentation`
+  back from an attestation it built narrows it first, for example with
+  `isinstance(attestation.presentation, dict)`: without that a type checker
+  reports the read of a `dict` member.
+
 ## 0.9.22
 
 ### Added

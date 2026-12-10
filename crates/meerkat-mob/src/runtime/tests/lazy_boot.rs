@@ -3810,6 +3810,136 @@ async fn a_rotation_spec_does_not_change_the_kickoff_notices_a_member_was_seated
     );
 }
 
+/// A rotation that a restart cut, re-issued by its host in the restarted
+/// process, keeps the choice the member was seated with. The re-issue plans
+/// the rotation again there, and the plan takes the choice from the roster,
+/// which the restart rebuilt from the member's spawn row. The re-issued
+/// spec states nothing, as the first one did, so a plan that took its
+/// spec's value, a spawn row that did not carry the choice, or a rotation
+/// whose seat row dropped it would record the default. (The restarted
+/// mob's own re-drive, which plans from the rotation's record, is a row of
+/// the rotation rows.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cut_rotation_reissued_after_a_restart_keeps_the_members_kickoff_notices() {
+    let definition = with_unique_mob_id(sample_definition(), "rotation-crash-notices");
+    let service = Arc::new(MockSessionService::new());
+    let _adapter = service.enable_runtime_adapter();
+    let storage = MobStorage::in_memory();
+    let events = storage.events.clone();
+    let runtime_metadata = storage.runtime_metadata.clone();
+    let handle = MobBuilder::new(definition, storage)
+        .with_session_service(service.clone())
+        .with_network_member_comms()
+        .create()
+        .await
+        .expect("create the mob");
+    let identity = worker(0);
+    handle
+        .spawn_spec(turn_driven(&identity).with_kickoff_notices(crate::KickoffNotices::Off))
+        .await
+        .expect("spawn the member");
+    let seated = handle.member_kickoff_notices(&identity).await;
+    let hold =
+        crate::runtime::actor::retirement_stage_hold::install(&identity, "retire-runtime-quiesce");
+    let rotating = {
+        let handle = handle.clone();
+        let spec = turn_driven(&identity);
+        tokio::spawn(async move { handle.rotate_member(spec).await })
+    };
+    tokio::time::timeout(LAZY_STEP, hold.entered())
+        .await
+        .expect("the rotation's retirement starts");
+    let restarted = Arc::new(service.cold_restart_preserving_durable_state().await);
+    let _ = restarted.enable_runtime_adapter();
+    crash_stop_and_release_routes(handle).await;
+    hold.release();
+    let _ = tokio::time::timeout(LAZY_STEP, rotating).await;
+    drop(service);
+
+    let storage = MobStorage::with_events_and_runtime_metadata(events, runtime_metadata);
+    let resumed = tokio::time::timeout(
+        LAZY_STEP,
+        Box::pin(
+            MobBuilder::for_resume(storage)
+                .with_session_service(restarted.clone())
+                .with_network_member_comms()
+                .with_host_pending_members([identity.clone()])
+                .notify_orchestrator_on_resume(false)
+                .resume(),
+        ),
+    )
+    .await
+    .expect("the restart answers")
+    .expect("the restart succeeds");
+    // The host's re-issue plans the rotation again and finishes it.
+    tokio::time::timeout(LAZY_STEP, resumed.rotate_member(turn_driven(&identity)))
+        .await
+        .expect("the re-issue answers")
+        .expect("the re-issued rotation finishes");
+    let generation = resumed
+        .get_member(&identity)
+        .await
+        .expect("roster read")
+        .map(|entry| entry.generation);
+    let reissued = resumed.member_kickoff_notices(&identity).await;
+    assert_eq!(
+        (seated, generation, reissued),
+        (
+            crate::KickoffNotices::Off,
+            Some(crate::ids::Generation::new(1)),
+            crate::KickoffNotices::Off
+        ),
+        "the choice the member was seated with, the next incarnation's generation, and the \
+         choice the mob records for it"
+    );
+}
+
+/// A member seated dormant (`seat_dormant_members`) is recorded with the
+/// choice its seat's spec states, as a spawned one is: the seat's row
+/// carries it, so the mob reads it in the seating process and after a
+/// restart. Its twin, seated in the same call with a spec that states
+/// nothing, is recorded as telling its wired peers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_member_seated_dormant_records_the_kickoff_notices_its_seat_states() {
+    let mut mob = DormantMemberMob::new("dormant-seat-notices").await;
+    let silent = worker(1);
+    let telling = worker(2);
+    let outcomes = tokio::time::timeout(
+        LAZY_STEP,
+        mob.handle.seat_dormant_members(vec![
+            turn_driven(&silent).with_kickoff_notices(crate::KickoffNotices::Off),
+            turn_driven(&telling),
+        ]),
+    )
+    .await
+    .expect("the seat batch answers")
+    .expect("the seats are taken");
+    assert!(
+        outcomes
+            .iter()
+            .all(|outcome| matches!(outcome, crate::runtime::DormantSeatOutcome::Seated { .. })),
+        "both fresh specs are seated: {outcomes:?}"
+    );
+    let seated = (
+        mob.handle.member_kickoff_notices(&silent).await,
+        mob.handle.member_kickoff_notices(&telling).await,
+    );
+    mob.restart().await;
+    let restarted = (
+        mob.handle.member_kickoff_notices(&silent).await,
+        mob.handle.member_kickoff_notices(&telling).await,
+    );
+    let expected = (
+        crate::KickoffNotices::Off,
+        crate::KickoffNotices::WiredPeers,
+    );
+    assert_eq!(
+        (seated, restarted),
+        (expected, expected),
+        "the choice the mob records for the two seats, in the seating process and after a restart"
+    );
+}
+
 /// A process that ends between a spawn's membership append and its
 /// activation (here the activation is held at its first stage, off the
 /// actor): the member's row is in the journal, so the next start holds the

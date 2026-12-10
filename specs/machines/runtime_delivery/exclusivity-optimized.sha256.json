@@ -8,8 +8,13 @@
     "model_sha256": "96b3519786b66268a2d4d776f2bbf04b6d1fd5b6e270688e7dfe5fe0b6eaac53",
     "config_sha256": "da78b14e1e2053bad4a801bfff42bb62211c961f2f5dee7d30f14ee0a9f3f761",
     "incoming_companion_sha256": "a8a707e21b0cfa18d27b031f28c56077f31c20f961d34af0b34593f20cdf93cd",
-    "output_companion_sha256": "b8853b25f32f53698701adbdd190e9568ceb1b6eb8ab11108ab597938d12ed97",
+    "output_companion_sha256": "ca8b5f89b17c724bf89609af1b003d6a260f47a98fbfd630dafd3c6eba58f4e4",
     "admitted_transitions": {
+      "BindNewDeliveryRecipients": [
+        "StringValues",
+        "0..2",
+        "MapStringStringValues"
+      ],
       "SettlePendingDeliveryRecipient": [
         "StringValues",
         "0..2",
@@ -26,9 +31,16 @@
     "domain_recipes": {
       "cfg:DeliveryRecipientOutcomeValues": "{\"Applied\", \"Refused\", \"OperationAuthorizationUnavailable\"}",
       "cfg:DeliveryRefusalReasonValues": "{\"NoAdmissibleWorkBinding\", \"AuthorityDenied\", \"OperationAuthorizationUnavailable\"}",
-      "cfg:StringValues": "{\"alpha\"}"
+      "cfg:StringValues": "{\"alpha\"}",
+      "model:MapStringStringValues": "{[x \\in {} |-> None]} \\cup { [x \\in {k} |-> v] : k \\in StringValues, v \\in StringValues }",
+      "model:None": "[tag |-> \"none\", value |-> \"none\"]"
     },
     "binding_orders": {
+      "BindNewDeliveryRecipients": [
+        "delivery_id",
+        "delivery_sequence",
+        "recipients"
+      ],
       "SettlePendingDeliveryRecipient": [
         "delivery_id",
         "delivery_sequence",
@@ -50,8 +62,13 @@
     "model_sha256": "96b3519786b66268a2d4d776f2bbf04b6d1fd5b6e270688e7dfe5fe0b6eaac53",
     "config_sha256": "bc897bcf5a1a041d2451672646fb8ed184479075352350e7560359beed441b21",
     "incoming_companion_sha256": "a8a707e21b0cfa18d27b031f28c56077f31c20f961d34af0b34593f20cdf93cd",
-    "output_companion_sha256": "b8853b25f32f53698701adbdd190e9568ceb1b6eb8ab11108ab597938d12ed97",
+    "output_companion_sha256": "ca8b5f89b17c724bf89609af1b003d6a260f47a98fbfd630dafd3c6eba58f4e4",
     "admitted_transitions": {
+      "BindNewDeliveryRecipients": [
+        "StringValues",
+        "0..2",
+        "MapStringStringValues"
+      ],
       "SettlePendingDeliveryRecipient": [
         "StringValues",
         "0..2",
@@ -68,9 +85,16 @@
     "domain_recipes": {
       "cfg:DeliveryRecipientOutcomeValues": "{\"Applied\", \"Refused\", \"OperationAuthorizationUnavailable\"}",
       "cfg:DeliveryRefusalReasonValues": "{\"NoAdmissibleWorkBinding\", \"AuthorityDenied\", \"OperationAuthorizationUnavailable\"}",
-      "cfg:StringValues": "{\"alpha\", \"beta\"}"
+      "cfg:StringValues": "{\"alpha\", \"beta\"}",
+      "model:MapStringStringValues": "{[x \\in {} |-> None]} \\cup { [x \\in {k} |-> v] : k \\in StringValues, v \\in StringValues }",
+      "model:None": "[tag |-> \"none\", value |-> \"none\"]"
     },
     "binding_orders": {
+      "BindNewDeliveryRecipients": [
+        "delivery_id",
+        "delivery_sequence",
+        "recipients"
+      ],
       "SettlePendingDeliveryRecipient": [
         "delivery_id",
         "delivery_sequence",

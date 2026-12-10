@@ -332,22 +332,41 @@ class FloorNeeds(FloorFixture, unittest.TestCase):
         self.assertIn("names no in-repo crate outside meta/", stderr)
 
     def test_the_verdict_passes_when_the_resolution_lists_the_same_crates(self):
-        status, stdout, stderr, _ = self.run_needs("--equals-report", self.report("meerkat-mob", "meerkat-core"))
+        status, stdout, stderr, _ = self.run_needs("--covers-report", self.report("meerkat-mob", "meerkat-core"))
         self.assertEqual((status, stderr), (0, ""))
         self.assertEqual(stdout, "meta: the dependency tree names the 2 crates the floor resolution lists\n")
 
-    def test_the_verdict_names_both_differences(self):
-        status, stdout, _, _ = self.run_needs("--equals-report", self.report("meerkat-core", "rkat"))
+    def test_the_verdict_passes_and_says_so_when_only_the_tree_names_a_crate(self):
+        """The record is the default-feature resolution: it leaves out a
+        product crate's own optional dependency that no default feature
+        enables. The lock holds that crate, so the tree is right to name it."""
+        status, stdout, stderr, _ = self.run_needs("--covers-report", self.report("meerkat-core"))
+        self.assertEqual((status, stderr), (0, ""))
+        self.assertEqual(stdout.splitlines(), [
+            "meta: the dependency tree names the 1 crates the floor resolution lists, and 1 it does not list",
+            "  only the dependency tree names: meerkat-mob"])
+
+    def test_the_verdict_fails_when_the_resolution_lists_a_crate_the_tree_does_not_name(self):
+        """A wait that reads the tree did not read that crate (a dependency's
+        optional dependency that only a weak dependency feature refers to)."""
+        status, stdout, _, _ = self.run_needs("--covers-report", self.report("meerkat-core", "meerkat-mob", "rkat"))
         self.assertEqual(status, 1)
         self.assertEqual(stdout.splitlines(), [
-            "meta: the dependency tree and the floor resolution list different crates",
-            "  only the dependency tree names: meerkat-mob",
+            "meta: the floor resolution lists crates the dependency tree does not name",
             "  only the floor resolution lists: rkat"])
+
+    def test_the_failing_verdict_names_both_differences(self):
+        status, stdout, _, _ = self.run_needs("--covers-report", self.report("meerkat-core", "rkat"))
+        self.assertEqual(status, 1)
+        self.assertEqual(stdout.splitlines(), [
+            "meta: the floor resolution lists crates the dependency tree does not name",
+            "  only the floor resolution lists: rkat",
+            "  only the dependency tree names: meerkat-mob"])
 
     def test_a_report_without_a_resolution_is_a_usage_error(self):
         path = self.tmp / "floor.json"
         path.write_text(json.dumps({"stage": "package", "problems": ["too large"]}))
-        status, stdout, stderr, _ = self.run_needs("--equals-report", str(path))
+        status, stdout, stderr, _ = self.run_needs("--covers-report", str(path))
         self.assertEqual((status, stdout), (2, ""))
         self.assertIn("cannot read the resolution", stderr)
 

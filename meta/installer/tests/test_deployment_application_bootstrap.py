@@ -417,6 +417,43 @@ def test_installed_source_swap_during_sdk_import_refuses_authored_import(inputs,
     assert "app" not in imported
 
 
+@pytest.mark.parametrize("parent_follows_steps", [True, False])
+def test_the_child_reports_its_phases_as_steps_to_a_parent_that_follows_them(inputs, monkeypatch,
+        parent_follows_steps):
+    pin, _ = inputs.admit("restore")
+    # The refusal of the row above ends this child after the phases it reached.
+    def load(name):
+        if name == "meerkat_toolkit.application_runtime":
+            path = inputs.destination / "app.py"
+            replacement = path.with_name("app.py.replacement")
+            write(replacement, path.read_bytes(), path.stat().st_mode & 0o777)
+            replacement.replace(path)
+        return ModuleType(name)
+    monkeypatch.setattr(module.importlib, "import_module", load)
+    reader, writer = os.pipe()
+    os.set_blocking(reader, False)
+    monkeypatch.setenv("MOBKIT_LAUNCH_READY_FD", str(writer))
+    if parent_follows_steps:
+        monkeypatch.setenv("MOBKIT_LAUNCH_READY_STEPS", "1")
+    else:
+        monkeypatch.delenv("MOBKIT_LAUNCH_READY_STEPS", raising=False)
+    try:
+        with pytest.raises(CustodyError, match="changed"):
+            module.run_child(str(inputs.directory), pin["path"], pin["sha256"])
+        try:
+            written = os.read(reader, 8192)
+        except BlockingIOError:
+            written = b""
+        assert [json.loads(line) for line in written.decode().splitlines()] == ([
+            {"progress": {"step": "child", "phase": "entered"}},
+            {"progress": {"step": "child", "phase": "custody-observed"}},
+            {"progress": {"step": "child", "phase": "sdk-imported"}},
+        ] if parent_follows_steps else [])
+    finally:
+        os.close(reader)
+        os.close(writer)
+
+
 async def test_bootstrap_factory_refuses_hosted_selection_for_ordinary_kind(inputs, monkeypatch):
     pin, _ = inputs.admit()
     original = module.read_bootstrap_admission

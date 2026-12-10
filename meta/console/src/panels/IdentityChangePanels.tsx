@@ -1,4 +1,5 @@
 import React from "react";
+import { AGENT_BUCKET_ORDER } from "../lib/agent-buckets";
 
 import {
   EMPTY_NEW_AGENT_DRAFT,
@@ -573,6 +574,42 @@ function useChangeSender(api: IdentityChangesApi, change: IdentityChangeKind, na
   return { busy, result, setResult, send, withdraw };
 }
 
+/**
+ * The display group: the section the sidebar, the roster and the topology
+ * list the agent in. It offers the sections and takes any other name, which
+ * is then a section of its own. Display only: it grants and refuses nothing.
+ */
+function GroupField({ value, onChange, error }: { value: string; onChange: (value: string) => void; error?: Said }) {
+  const listId = React.useId();
+  return (
+    <Field
+      field="group"
+      label="Group"
+      hint="Optional. The section the agent is listed in; choose one or type a name. Display only."
+      error={error}
+    >
+      {(ids) => (
+        <>
+          <input
+            className="cc-input"
+            value={value}
+            onChange={(event) => onChange(event.target.value)}
+            list={listId}
+            aria-label="Group"
+            aria-describedby={ids.describedBy}
+            aria-invalid={ids.invalid || undefined}
+            autoComplete="off"
+            data-testid="identity-field:group"
+          />
+          <datalist id={listId}>
+            {AGENT_BUCKET_ORDER.map((section) => <option key={section} value={section} />)}
+          </datalist>
+        </>
+      )}
+    </Field>
+  );
+}
+
 function fieldErrorOf(change: IdentityChangeKind, refusal: IdentityRefusal): FieldErrors | null {
   const field = refusalFormField(change, refusal.field);
   return field ? { [field]: saidOf(refusal) } : null;
@@ -827,6 +864,7 @@ export function NewAgentForm({ api, onClose }: { api: IdentityChangesApi; onClos
                 />
               )}
             </Field>
+            <GroupField value={draft.group ?? ""} onChange={(value) => set("group", "group", value)} error={errors.group} />
             <Field field="instructions" label="Instructions" hint="Optional. The agent's standing brief." error={errors.instructions}>
               {(ids) => (
                 <textarea
@@ -1310,6 +1348,7 @@ export function EditAgentForm({
                 />
               )}
             </Field>
+            <GroupField value={draft.group ?? ""} onChange={(value) => set("group", "group", value)} error={errors.group} />
             <Field
               field="instructions"
               label="Instructions"

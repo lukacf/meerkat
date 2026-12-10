@@ -19,6 +19,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Console: the New agent and Edit forms have a Group field for an agent's
+  display group, the section the sidebar, the roster panel and the topology
+  list it in. It offers the sections (Personal, Coordinators, Domains,
+  Internal, Other) and takes any other name, trimmed; it is stored as the
+  label `group`, and an emptied field takes the label off. Display only: it
+  grants and refuses nothing.
+
 - The gateway writes a line for each member its start leaves broken, with
   the reason: `the mob's start left this member broken` at WARN, with
   `member`, `code` (Core's refusal code, `none` where Core recorded none)
@@ -145,6 +152,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   earlier does not have it.
 
 ### Changed
+
+- Console: the sidebar, the roster panel and the topology list an agent in
+  the same section, by one rule: the console's `agent_list.group_by`
+  selectors where it names any, then the agent's explicit group
+  (`console_group`, else `group`), then the default as before. Three things
+  change:
+  - The roster panel now follows the configured selectors, fallback group
+    and section order, and lists a helper with the agent that started it.
+  - A group that names no section is listed as a section of its own name.
+    Before, it fell back to the section the role's name suggested.
+  - With selectors, an agent they give no value has its explicit group
+    before the fallback group.
+  An agent without an explicit group is listed as before in the sidebar and
+  the topology.
 
 - Forge: a start that Forge runs follows the steps the application reports
   (an application built by this Forge reports them, and Forge shows them)

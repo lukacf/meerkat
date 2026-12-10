@@ -8,6 +8,14 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { ConsoleAgent, ConsoleAgentListConfig } from "../types";
 import { agentDirectoryEntry } from "../lib/agents";
 import { agentSectionRule, bucketOf } from "../lib/agent-buckets";
+import {
+  EMPTY_NEW_AGENT_DRAFT,
+  createAgentsRequest,
+  editDraftOf,
+  refusalFormField,
+  updateAgentRequest,
+  type AgentRecord,
+} from "../lib/identity-changes";
 import { topologyGrouping } from "../lib/topology-relations";
 import { AgentDirectoryProvider, createAgentDirectory } from "../../../packages/console-components/src/panel-kit";
 import { RosterPanel } from "./RosterPanel";
@@ -156,5 +164,47 @@ describe("the three views agree", () => {
     expect(sidebarSections(all, config)).toEqual(expected);
     expect(topologySections(all, config)).toEqual(expected);
     expect(rosterSections(all, config)).toEqual(expected);
+  });
+});
+
+describe("the forms write the display group as the label group", () => {
+  const record = {
+    name: "scout", profile: "worker", specDigest: "d1", instructions: [], peers: [],
+    labels: { group: "Ops", team: "records" },
+  } as unknown as AgentRecord;
+
+  it("a create sends the trimmed group, and nothing for an empty one", () => {
+    const base = { ...EMPTY_NEW_AGENT_DRAFT, profile: "worker", name: "scout" };
+    expect(createAgentsRequest({ ...base, group: "  Ops " }).agents).toEqual([{ name: "scout", profile: "worker", labels: { group: "Ops" } }]);
+    expect(createAgentsRequest({ ...base, group: "   " }).agents).toEqual([{ name: "scout", profile: "worker" }]);
+  });
+
+  it("an edit reads the group into its own field and sends only a change of it", () => {
+    const draft = editDraftOf(record);
+    expect(draft.group).toBe("Ops");
+    expect(draft.labels).toEqual([{ key: "team", value: "records" }]);
+    expect(updateAgentRequest(record, draft)).toMatchObject({ changed: false });
+    expect(updateAgentRequest(record, { ...draft, group: " Coordinators " }))
+      .toMatchObject({ request: { set: { labels: { group: "Coordinators" } } }, changed: true });
+    expect(updateAgentRequest(record, { ...draft, group: "" }))
+      .toMatchObject({ request: { set: { labels_remove: ["group"] } }, changed: true });
+    // A label row of the same key does not override the field.
+    expect(updateAgentRequest(record, { ...draft, labels: [...draft.labels, { key: "group", value: "Other" }] }))
+      .toMatchObject({ changed: false });
+  });
+
+  it("a draft without a Group field keeps the group among its label rows, as before", () => {
+    const { group: _group, ...rest } = editDraftOf(record);
+    const rows = { ...rest, labels: [{ key: "group", value: "Ops" }, { key: "team", value: "records" }] };
+    expect(updateAgentRequest(record, rows)).toMatchObject({ changed: false });
+    expect(updateAgentRequest(record, { ...rows, labels: [{ key: "team", value: "records" }] }))
+      .toMatchObject({ request: { set: { labels_remove: ["group"] } } });
+  });
+
+  it("a refusal of the group's label is shown at the Group field", () => {
+    expect(refusalFormField("create", "agents[0].labels")).toBe("group");
+    expect(refusalFormField("create", "agents[0].labels.group")).toBe("group");
+    expect(refusalFormField("update", "set.labels.group")).toBe("group");
+    expect(refusalFormField("update", "set.labels")).toBe("labels");
   });
 });

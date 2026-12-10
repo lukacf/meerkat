@@ -356,6 +356,20 @@ default_pinned_agent_ids = ["identity:ops-lead"]
 collapse_single_subgroup = true
 ```
 
+#### Which section an agent is listed in
+
+The sidebar, the roster panel and the topology use one rule, so an agent is listed in the same section in all three:
+
+1. **Selectors.** When `agent_list.group_by` names any selectors, the first value they find wins. The selectors are searched from the top of the agent's spawn chain down to the agent.
+2. **Explicit group.** Otherwise, the label `console_group` decides. Without it, the label `group` decides. A host's `console_group` wins over `group` when both are present. A group that names a section files the agent there: `Coordinators`, `Personal`, `Domains`, `Internal` or `Other`, singular or plural, in any case, and the words `specialist`, `responder` and `communication` name `Domains`. Any other group is listed as a section of its own name. The role's name is never read when a group is explicit.
+3. **Missing.** An agent without an explicit group is listed as before:
+   - in the configuration's `fallback_group` (default `Agents`) when the console names selectors;
+   - otherwise in the section the role's words suggest, `Domains` when they suggest none.
+
+A helper is listed in the section of the agent that started it. The New agent and Edit forms set the label `group` through their Group field, which offers the sections and takes any other name.
+
+The group is for display only. Nothing but these three views reads it, and it grants and refuses nothing. A host whose own access rules select agents by the label `group` has chosen to give the label that meaning itself.
+
 A sidebar button can open a stock `control`, link to an `href`, or dock an operator `panel`. A `panel` is a same-origin path (one leading `/`, at most 2048 UTF-8 bytes, no whitespace, control characters or backslashes, and no `.` or `..` segment in any spelling, `%2e` included) that the console shows in a docked frame. The path is used exactly as written; surrounding whitespace is refused, not trimmed. It cannot be combined with `control` or `href`; an invalid button is dropped.
 
 <Warning>
@@ -1789,8 +1803,8 @@ SpawnMemberSpec::new(
 | Label | Purpose |
 |-------|---------|
 | `display_name` | Human-readable name shown on every console surface; without it the console names the agent by its identity in words |
-| `console_group` | Recommended domain grouping selector for the stock console |
-| `group` | Legacy/sidebar group fallback |
+| `console_group` | A host's declared display group; wins over `group` when both are present (see [which section an agent is listed in](#which-section-an-agent-is-listed-in)) |
+| `group` | The agent's display group, as the New agent and Edit forms set it; display only |
 | `org` / `realm` | Common subgroup selectors |
 | `addressable` | Set `"false"` to hide send-message actions for internal agents |
 | `singleton` | Set `"true"` to prevent agent retirement |

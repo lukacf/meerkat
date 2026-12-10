@@ -31,7 +31,9 @@ from .generated.types import (
     CompactSessionResult,
     RecallInputResult,
     StopRunResult,
+    WireNoActionRecord,
 )
+from .guidance import SessionGuidanceStatus
 from .instructions import SessionInstructionStatus, SessionInstructionWriteResult
 from .reasoning_effort import ReasoningEffortLevel
 from .types import (
@@ -292,6 +294,31 @@ class Session:
             self._id, input_id=input_id, idempotency_key=idempotency_key
         )
 
+    async def no_action_record(
+        self, *, run_id: str | None = None
+    ) -> WireNoActionRecord | None:
+        """Read this session's record of a run that ended by declaring no action.
+
+        The answer is the record, with the id of its run (``run_id``) beside
+        the declared ``reason``, or ``None``. With ``run_id`` given, the
+        record is answered only if it is that run's; another run's record is
+        never answered in its place. Without it, the answer is the one
+        record the session's stored document holds, and its ``run_id`` says
+        which run that is: compare it with the run you mean (a run's id is
+        on its ``run_started`` event, ``identity.run_id``). A later run that
+        has stored nothing and that the answering server does not host is
+        not known to the read, so the record can name an earlier run than
+        the session's newest.
+
+        ``None`` means that nothing is on record for the question asked: the
+        run did not declare, or the session holds no record for that run.
+        The answer does not tell the two apart. ``reason`` is the word the
+        server sent, unchanged: one of :data:`~meerkat.NO_ACTION_REASONS`, or
+        a word a later server added. The record shows the session's stored
+        document; it does not say who wrote it.
+        """
+        return await self._client.no_action_record(self._id, run_id=run_id)
+
     async def compact(self) -> CompactSessionResult:
         """Ask this live session's next compaction check to compact.
 
@@ -542,6 +569,11 @@ class Session:
         """Read this session's committed operator-instruction state."""
         return await self._client.session_instruction_status(self._id)  # noqa: SLF001
 
+    async def guidance_status(self) -> SessionGuidanceStatus:
+        """Read where this session stands with each guidance the product
+        gives it."""
+        return await self._client.session_guidance_status(self._id)  # noqa: SLF001
+
     async def subscribe_events(self) -> EventSubscription:
         """Open a standalone session-wide event subscription."""
         return await self._client.subscribe_session_events(self._id)  # noqa: SLF001
@@ -613,7 +645,7 @@ class DeferredSession:
 
         deferred = await client.create_deferred_session(
             "Summarise this repo",
-            model="claude-sonnet-4-5",
+            model="claude-sonnet-5-5",
         )
         result = await deferred.start_turn("Begin analysis")
     """
@@ -719,6 +751,18 @@ class DeferredSession:
         return await self._client._recall_input(  # noqa: SLF001
             self._id, input_id=input_id, idempotency_key=idempotency_key
         )
+
+    async def no_action_record(
+        self, *, run_id: str | None = None
+    ) -> WireNoActionRecord | None:
+        """Read this session's record of a run that ended by declaring no action.
+
+        The answer is the record, with the id of its run (``run_id``) beside
+        the declared ``reason``, or ``None`` when nothing is on record for
+        the question asked. A session whose first turn has not run holds no
+        record and answers ``None``. See :meth:`Session.no_action_record`.
+        """
+        return await self._client.no_action_record(self._id, run_id=run_id)
 
     async def compact(self) -> CompactSessionResult:
         """Ask this session's next compaction check to compact.

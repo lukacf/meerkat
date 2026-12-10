@@ -23,8 +23,12 @@ pub use realm_profile::{RealmProfileStore, StoredRealmProfile};
 #[cfg(all(any(test, feature = "test-support"), not(target_arch = "wasm32")))]
 #[doc(hidden)]
 pub use sqlite::{
-    IDENTITY_CENSUS_TEST_MOB, IDENTITY_CENSUS_TEST_OTHER_MOB, ParkedStoreReadForTest,
-    StoreReadReleaseForTest, park_next_store_read_for_test, seed_identity_census_rows_for_test,
+    HeldStoreOpenForTest, IDENTITY_CENSUS_TEST_MOB, IDENTITY_CENSUS_TEST_OTHER_MOB,
+    IDENTITY_TOOL_CHOICE_TEST_MOB, IdentityToolChoiceTestRow, KeepAppendFaultForTest,
+    ParkedStoreReadForTest, StoreReadReleaseForTest,
+    fail_next_owner_archive_cleanup_cleared_append_for_test, hold_next_store_open_for_test,
+    leave_identity_row_unreadable_for_test, park_next_store_read_for_test,
+    seed_identity_census_rows_for_test, seed_identity_tool_choice_rows_for_test,
     seed_store_that_predates_creation_records_for_test,
 };
 #[cfg(all(test, feature = "runtime-adapter", not(target_arch = "wasm32")))]
@@ -33,7 +37,7 @@ pub(crate) use sqlite::{IDENTITY_RUNTIME_WRITE_FENCE_WAIT, identity_fence_test_h
 pub(crate) use sqlite::{
     MemberBindingStoreRead, StoredCreationRecord, read_definition_journal_at,
     read_identity_record_rows_at, read_member_binding_store_at, read_stored_creation_at,
-    read_stored_events_at,
+    read_stored_events_at, read_stored_journal_at,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use sqlite::{
@@ -41,6 +45,7 @@ pub use sqlite::{
     SqliteMobIdentityStore, SqliteMobObserverDrain, SqliteMobObserverDrainRefused,
     SqliteMobObserverDrainReport, SqliteMobRunStore, SqliteMobRuntimeMetadataStore,
     SqliteMobSpecStore, SqliteMobStores, SqliteRealmProfileStore, SqliteTemporaryCouncilStore,
+    StoreWorkOwner, run_store_file_work, with_busy_wait, with_store_work_owner,
 };
 pub use temporary_council::{
     TemporaryCouncilRecord, TemporaryCouncilRecoveryVerdict, TemporaryCouncilStore,
@@ -56,7 +61,10 @@ pub use spi::{
 };
 
 use crate::definition::MobDefinition;
-use crate::event::{MemberRef, MobEvent, MobEventKind, NewMobEvent};
+use crate::event::{
+    MemberRef, MobEvent, MobEventKind, MobJournal, MobJournalRecord, NewMobEvent,
+    NewMobJournalRecord,
+};
 #[cfg(feature = "runtime-adapter")]
 use crate::identity::DesiredSessionTarget;
 use crate::identity::{
@@ -287,11 +295,18 @@ pub(crate) mod private {
 
         /// Append `event`, the store's `MobCreated`, and insert its creation
         /// record for `incarnation` and `provenance` in the same transaction.
+        /// `owner_binding` is the `MobOwnerBridgeSessionBound` of a create
+        /// that bound its mob to an owner bridge session: it is appended
+        /// right after `event`, at the log's next cursor, in that same
+        /// transaction. The store then holds the creation with its owner
+        /// binding or neither: a creation is never committed without the
+        /// binding its create made.
         /// A finalized record, the finished destroy of an earlier mob in a
         /// store kept for reuse, is replaced; any other record refuses.
         async fn append_creation(
             &self,
             event: NewMobEvent,
+            owner_binding: Option<NewMobEvent>,
             incarnation: meerkat_core::service::MobIncarnationId,
             provenance: &crate::MobProvenance,
         ) -> Result<MobEvent, MobStoreError>;
@@ -612,11 +627,29 @@ pub enum MobStoreError {
         inconsistency: crate::error::IncarnationInconsistency,
     },
 
-    /// The store could not serve this read now (a host store that answered
-    /// unavailable): nothing is known to be wrong with the stored data, and
-    /// a later read may pass. A read that fails otherwise, stored data that
-    /// does not decode included, is [`Self::ReadFailed`] or
-    /// [`Self::Serialization`].
+    /// The store could not serve this operation now: nothing is known to be
+    /// wrong with the stored data, and a later attempt may pass. A host
+    /// store answers it when the host answered unavailable. The bundled
+    /// SQLite store answers it when its database is busy or locked (the
+    /// engine's typed result codes, after the engine's own wait) or when
+    /// another holder has the store's maintenance fence: at the open of
+    /// every operation, a write's included (nothing was read or written);
+    /// at the fence claims of a definition update and of a verified resume
+    /// (the update's also when this process's own operations in flight, or
+    /// a connection it keeps open, did not release the store within the
+    /// claim's wait);
+    /// in the reads through its read-only door (the event log's among them;
+    /// an identity read at its first statement); and in the reads of a
+    /// store with no running mob. A read that fails otherwise, stored data
+    /// that does not decode included, is [`Self::ReadFailed`] or
+    /// [`Self::Serialization`]. An operation that opens the store for
+    /// writing, a read that takes that door included, is typed at its open
+    /// only: a statement of it that fails later answers as it did, and so
+    /// does a later statement of an identity read. A
+    /// lasting fault (a file that is not a store, a
+    /// store of another schema) answers its own failure once the store can
+    /// be read; while the fence or the whole database is held, the store has
+    /// read nothing of the file and answers this.
     #[error("Store unavailable: {0}")]
     Unavailable(String),
 }
@@ -671,17 +704,47 @@ pub(crate) fn validate_creation_event(event: &NewMobEvent) -> Result<&MobId, Mob
     }
 }
 
+/// Check that `owner_binding`, the event a creation appends with the
+/// `MobCreated` of mob `mob_id`, is that mob's owner bridge-session binding,
+/// as `append_creation` requires.
+pub(crate) fn validate_creation_owner_binding(
+    mob_id: &MobId,
+    owner_binding: &NewMobEvent,
+) -> Result<(), MobStoreError> {
+    match &owner_binding.kind {
+        MobEventKind::MobOwnerBridgeSessionBound { .. } if &owner_binding.mob_id == mob_id => {
+            Ok(())
+        }
+        _ => Err(MobStoreError::Internal(format!(
+            "the creation of mob '{mob_id}' appends, with its MobCreated, only its own owner \
+             bridge-session binding"
+        ))),
+    }
+}
+
 /// `append_creation` over an in-memory log and creation record, both held
-/// under the caller's one lock.
+/// under the caller's one lock. Everything that can refuse the creation is
+/// checked before the log is touched, so the log takes the `MobCreated` and
+/// the owner binding together or neither. The binding's cursor is the one a
+/// plain append after the `MobCreated` takes: one past the later of that
+/// event and `record_head`, the cursor of the journal's last host record (0
+/// for a log that keeps none). Answers the stored `MobCreated` and the
+/// stored owner binding.
 pub(crate) fn append_creation_in_memory(
     events: &mut Vec<MobEvent>,
     creation: &mut Option<MobCreationRecord>,
     event: NewMobEvent,
+    owner_binding: Option<NewMobEvent>,
+    record_head: u64,
     incarnation: meerkat_core::service::MobIncarnationId,
     provenance: &crate::MobProvenance,
-) -> Result<MobEvent, MobStoreError> {
+) -> Result<(MobEvent, Option<MobEvent>), MobStoreError> {
     validate_mob_event_write_authority(&event.kind)?;
     let mob_id = validate_creation_event(&event)?.clone();
+    if let Some(owner_binding) = owner_binding.as_ref() {
+        validate_mob_event_write_authority(&owner_binding.kind)?;
+        validate_creation_owner_binding(&mob_id, owner_binding)?;
+    }
     validate_initial_mob_created_events(events, std::slice::from_ref(&event))?;
     if let Some(record) = creation.as_ref()
         && !record.is_finalized()
@@ -705,9 +768,18 @@ pub(crate) fn append_creation_in_memory(
         mob_id: event.mob_id,
         kind: event.kind,
     };
+    let bound = owner_binding.map(|owner_binding| MobEvent {
+        cursor: stored.cursor.max(record_head) + 1,
+        timestamp: owner_binding.timestamp.unwrap_or_else(Utc::now),
+        mob_id: owner_binding.mob_id,
+        kind: owner_binding.kind,
+    });
     events.push(stored.clone());
+    if let Some(bound) = bound.as_ref() {
+        events.push(bound.clone());
+    }
     *creation = Some(record);
-    Ok(stored)
+    Ok((stored, bound))
 }
 
 /// `assign_legacy_incarnation` over an in-memory log and creation record,
@@ -4495,12 +4567,32 @@ pub trait MobEventStore: private::MobEventStoreSealed + Send + Sync {
     async fn append_batch(&self, events: Vec<NewMobEvent>) -> Result<Vec<MobEvent>, MobStoreError>;
 
     /// Poll for events after a given cursor, up to a limit.
+    ///
+    /// The limit counts events. A host's record in the range
+    /// ([`MobJournalRecord`]) is not answered and does not count against
+    /// it, so a page shorter than the limit means the journal holds no
+    /// further event; the cursors of a page need not be consecutive.
     async fn poll(&self, after_cursor: u64, limit: usize) -> Result<Vec<MobEvent>, MobStoreError>;
 
-    /// Replay all events from the beginning.
+    /// Replay all events from the beginning. The journal's records
+    /// ([`MobJournalRecord`]) are not events and are not answered here;
+    /// [`Self::replay_journal`] answers both.
     async fn replay_all(&self) -> Result<Vec<MobEvent>, MobStoreError>;
 
-    /// Return the latest persisted event cursor, or 0 when no events exist.
+    /// Append one host record to the journal. It takes the journal's next
+    /// cursor, as an event does, and is not sent to event subscribers.
+    async fn append_record(
+        &self,
+        record: NewMobJournalRecord,
+    ) -> Result<MobJournalRecord, MobStoreError>;
+
+    /// Read the whole journal in one pass: its events, as
+    /// [`Self::replay_all`] answers them, and its records, each in cursor
+    /// order.
+    async fn replay_journal(&self) -> Result<MobJournal, MobStoreError>;
+
+    /// Return the latest persisted journal cursor, of an event or of a
+    /// record, or 0 when the journal is empty.
     async fn latest_cursor(&self) -> Result<u64, MobStoreError>;
 
     /// Subscribe to structural events appended through this store after this call.

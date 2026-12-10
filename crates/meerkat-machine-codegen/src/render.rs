@@ -724,6 +724,427 @@ const MEERKAT_TRANSITION_ENUM_LATE_TAIL: &[&str] = &[
     "RequestUntilChangedSwitchTurnReasoningEffortRefusedIdle",
     "RequestUntilChangedSwitchTurnReasoningEffortRefusedAttached",
     "RequestUntilChangedSwitchTurnReasoningEffortRefusedRunning",
+    // The defer sweep's no-op for an input the machine's staged rollback
+    // resolution ended and a persistent driver archived before the sweep:
+    // declared beside the other arms of `DeferInputBehindBacklog` in the
+    // catalog, emitted here after every variant 0.9.19 published.
+    "DeferInputBehindBacklogEndedByStagedRollbackIdle",
+    "DeferInputBehindBacklogEndedByStagedRollbackAttached",
+    "DeferInputBehindBacklogEndedByStagedRollbackRunning",
+    "DeferInputBehindBacklogEndedByStagedRollbackRetired",
+    "DeferInputBehindBacklogEndedByStagedRollbackStopped",
+    // The outcome of an accepted peer input that ended unfinished: the
+    // sender's bounded record of its plain messages and the answer's
+    // arrival, then the receiver's record of a message's sender, the two
+    // ends of a request or a message that owe an answer, the claim of the
+    // owed answer, the settlement of a message that ended otherwise, and
+    // the classification of who holds an inbound interaction id.
+    "PeerMessageSentRecordingAIdle",
+    "PeerMessageSentRecordingAAttached",
+    "PeerMessageSentRecordingARunning",
+    "PeerMessageSentRecordingARetired",
+    "PeerMessageSentRecordingAStopped",
+    "PeerMessageSentRecordingBIdle",
+    "PeerMessageSentRecordingBAttached",
+    "PeerMessageSentRecordingBRunning",
+    "PeerMessageSentRecordingBRetired",
+    "PeerMessageSentRecordingBStopped",
+    "PeerMessageEndAnswerArrivedRecordedAIdle",
+    "PeerMessageEndAnswerArrivedRecordedAAttached",
+    "PeerMessageEndAnswerArrivedRecordedARunning",
+    "PeerMessageEndAnswerArrivedRecordedARetired",
+    "PeerMessageEndAnswerArrivedRecordedAStopped",
+    "PeerMessageEndAnswerArrivedRecordedBIdle",
+    "PeerMessageEndAnswerArrivedRecordedBAttached",
+    "PeerMessageEndAnswerArrivedRecordedBRunning",
+    "PeerMessageEndAnswerArrivedRecordedBRetired",
+    "PeerMessageEndAnswerArrivedRecordedBStopped",
+    "PeerMessageReceivedIdle",
+    "PeerMessageReceivedAttached",
+    "PeerMessageReceivedRunning",
+    "PeerMessageReceivedRetired",
+    "PeerMessageReceivedStopped",
+    "PeerInputEndedUnrunRequestIdle",
+    "PeerInputEndedUnrunRequestAttached",
+    "PeerInputEndedUnrunRequestRunning",
+    "PeerInputEndedUnrunRequestRetired",
+    "PeerInputEndedUnrunRequestStopped",
+    "PeerInputEndedUnfinishedRequestIdle",
+    "PeerInputEndedUnfinishedRequestAttached",
+    "PeerInputEndedUnfinishedRequestRunning",
+    "PeerInputEndedUnfinishedRequestRetired",
+    "PeerInputEndedUnfinishedRequestStopped",
+    "PeerInputEndedUnrunMessageIdle",
+    "PeerInputEndedUnrunMessageAttached",
+    "PeerInputEndedUnrunMessageRunning",
+    "PeerInputEndedUnrunMessageRetired",
+    "PeerInputEndedUnrunMessageStopped",
+    "PeerInputEndedUnfinishedMessageIdle",
+    "PeerInputEndedUnfinishedMessageAttached",
+    "PeerInputEndedUnfinishedMessageRunning",
+    "PeerInputEndedUnfinishedMessageRetired",
+    "PeerInputEndedUnfinishedMessageStopped",
+    "PeerEndAnswerClaimedIdle",
+    "PeerEndAnswerClaimedAttached",
+    "PeerEndAnswerClaimedRunning",
+    "PeerEndAnswerClaimedRetired",
+    "PeerEndAnswerClaimedStopped",
+    "PeerEndAnswerClaimedDestroyed",
+    "PeerMessageInputSettledIdle",
+    "PeerMessageInputSettledAttached",
+    "PeerMessageInputSettledRunning",
+    "PeerMessageInputSettledRetired",
+    "PeerMessageInputSettledStopped",
+    "PeerMessageInputSettledDestroyed",
+    "ResolveInboundPeerIdClaimRequestBySenderInitializing",
+    "ResolveInboundPeerIdClaimRequestBySenderIdle",
+    "ResolveInboundPeerIdClaimRequestBySenderAttached",
+    "ResolveInboundPeerIdClaimRequestBySenderRunning",
+    "ResolveInboundPeerIdClaimRequestBySenderRetired",
+    "ResolveInboundPeerIdClaimRequestBySenderStopped",
+    "ResolveInboundPeerIdClaimRequestBySenderDestroyed",
+    "ResolveInboundPeerIdClaimRequestByAnotherInitializing",
+    "ResolveInboundPeerIdClaimRequestByAnotherIdle",
+    "ResolveInboundPeerIdClaimRequestByAnotherAttached",
+    "ResolveInboundPeerIdClaimRequestByAnotherRunning",
+    "ResolveInboundPeerIdClaimRequestByAnotherRetired",
+    "ResolveInboundPeerIdClaimRequestByAnotherStopped",
+    "ResolveInboundPeerIdClaimRequestByAnotherDestroyed",
+    "ResolveInboundPeerIdClaimMessageBySenderInitializing",
+    "ResolveInboundPeerIdClaimMessageBySenderIdle",
+    "ResolveInboundPeerIdClaimMessageBySenderAttached",
+    "ResolveInboundPeerIdClaimMessageBySenderRunning",
+    "ResolveInboundPeerIdClaimMessageBySenderRetired",
+    "ResolveInboundPeerIdClaimMessageBySenderStopped",
+    "ResolveInboundPeerIdClaimMessageBySenderDestroyed",
+    "ResolveInboundPeerIdClaimMessageByAnotherInitializing",
+    "ResolveInboundPeerIdClaimMessageByAnotherIdle",
+    "ResolveInboundPeerIdClaimMessageByAnotherAttached",
+    "ResolveInboundPeerIdClaimMessageByAnotherRunning",
+    "ResolveInboundPeerIdClaimMessageByAnotherRetired",
+    "ResolveInboundPeerIdClaimMessageByAnotherStopped",
+    "ResolveInboundPeerIdClaimMessageByAnotherDestroyed",
+    "ResolveInboundPeerIdClaimOwedBySenderInitializing",
+    "ResolveInboundPeerIdClaimOwedBySenderIdle",
+    "ResolveInboundPeerIdClaimOwedBySenderAttached",
+    "ResolveInboundPeerIdClaimOwedBySenderRunning",
+    "ResolveInboundPeerIdClaimOwedBySenderRetired",
+    "ResolveInboundPeerIdClaimOwedBySenderStopped",
+    "ResolveInboundPeerIdClaimOwedBySenderDestroyed",
+    "ResolveInboundPeerIdClaimOwedByAnotherInitializing",
+    "ResolveInboundPeerIdClaimOwedByAnotherIdle",
+    "ResolveInboundPeerIdClaimOwedByAnotherAttached",
+    "ResolveInboundPeerIdClaimOwedByAnotherRunning",
+    "ResolveInboundPeerIdClaimOwedByAnotherRetired",
+    "ResolveInboundPeerIdClaimOwedByAnotherStopped",
+    "ResolveInboundPeerIdClaimOwedByAnotherDestroyed",
+    "ResolveInboundPeerIdClaimUnclaimedInitializing",
+    "ResolveInboundPeerIdClaimUnclaimedIdle",
+    "ResolveInboundPeerIdClaimUnclaimedAttached",
+    "ResolveInboundPeerIdClaimUnclaimedRunning",
+    "ResolveInboundPeerIdClaimUnclaimedRetired",
+    "ResolveInboundPeerIdClaimUnclaimedStopped",
+    "ResolveInboundPeerIdClaimUnclaimedDestroyed",
+    // An input abandoned with its effect in the session's history: the
+    // mark on its standing record, and the marked record's end when the
+    // session is retired, destroyed or stopped.
+    "PeerInputEndedInHistoryRequestIdle",
+    "PeerInputEndedInHistoryRequestAttached",
+    "PeerInputEndedInHistoryRequestRunning",
+    "PeerInputEndedInHistoryRequestRetired",
+    "PeerInputEndedInHistoryRequestStopped",
+    "PeerInputEndedInHistoryMessageIdle",
+    "PeerInputEndedInHistoryMessageAttached",
+    "PeerInputEndedInHistoryMessageRunning",
+    "PeerInputEndedInHistoryMessageRetired",
+    "PeerInputEndedInHistoryMessageStopped",
+    "PeerMarkedInputSessionEndedRequestIdle",
+    "PeerMarkedInputSessionEndedRequestAttached",
+    "PeerMarkedInputSessionEndedRequestRunning",
+    "PeerMarkedInputSessionEndedRequestRetired",
+    "PeerMarkedInputSessionEndedRequestStopped",
+    "PeerMarkedInputSessionEndedMessageIdle",
+    "PeerMarkedInputSessionEndedMessageAttached",
+    "PeerMarkedInputSessionEndedMessageRunning",
+    "PeerMarkedInputSessionEndedMessageRetired",
+    "PeerMarkedInputSessionEndedMessageStopped",
+    "PeerInputEndedSettledMessageIdle",
+    "PeerInputEndedSettledMessageAttached",
+    "PeerInputEndedSettledMessageRunning",
+    "PeerInputEndedSettledMessageRetired",
+    "PeerInputEndedSettledMessageStopped",
+    "ForgoLiveContextBootstrapIdle",
+    "ForgoLiveContextBootstrapAttached",
+    "ForgoLiveContextBootstrapRunning",
+    // The record of an agent's declaration that it takes no action: the
+    // one arm of `DeclareNoAction`, an input declared after the
+    // appended-input section, emitted here after every variant 0.9.19
+    // published.
+    "DeclareNoActionRecorded",
+    // The arm of `ResumeDeclaredNoAction`: a resumed run that had declared
+    // goes to its boundary without a model request.
+    "ResumeDeclaredNoActionToBoundary",
+    // The replay a live channel's close detaches: its begin and the two
+    // arms of its end. Both inputs are declared after the appended-input
+    // section, so rendering refuses an arm of theirs that is not listed
+    // here.
+    "BeginLiveCloseReplayIdle",
+    "BeginLiveCloseReplayAttached",
+    "BeginLiveCloseReplayRunning",
+    "BeginLiveCloseReplayRetired",
+    "BeginLiveCloseReplayStopped",
+    "EndLiveCloseReplayChannelGoneIdle",
+    "EndLiveCloseReplayChannelGoneAttached",
+    "EndLiveCloseReplayChannelGoneRunning",
+    "EndLiveCloseReplayChannelGoneRetired",
+    "EndLiveCloseReplayChannelGoneStopped",
+    "EndLiveCloseReplayChannelStillBoundIdle",
+    "EndLiveCloseReplayChannelStillBoundAttached",
+    "EndLiveCloseReplayChannelStillBoundRunning",
+    "EndLiveCloseReplayChannelStillBoundRetired",
+    "EndLiveCloseReplayChannelStillBoundStopped",
+    "ResolveAdmissionPlanStarterJobEndedContinuationIdle",
+    "ResolveAdmissionPlanStarterJobEndedContinuationAttached",
+    "ResolveAdmissionPlanStarterJobEndedContinuationWithheldIdle",
+    "ResolveAdmissionPlanStarterJobEndedContinuationWithheldAttached",
+    "ResolveAdmissionPlanStarterJobEndedContinuationWithheldRunning",
+    "ClassifyOperationStarterContinuationContinuesIdle",
+    "ClassifyOperationStarterContinuationContinuesAttached",
+    "ClassifyOperationStarterContinuationContinuesRunning",
+    "ClassifyOperationStarterContinuationContinuesRetired",
+    "ClassifyOperationStarterContinuationContinuesStopped",
+    "ClassifyOperationStarterContinuationDeclinesIdle",
+    "ClassifyOperationStarterContinuationDeclinesAttached",
+    "ClassifyOperationStarterContinuationDeclinesRunning",
+    "ClassifyOperationStarterContinuationDeclinesRetired",
+    "ClassifyOperationStarterContinuationDeclinesStopped",
+    "DeclareOperationStarterJobIdle",
+    "DeclareOperationStarterJobAttached",
+    "DeclareOperationStarterJobRunning",
+    "DeclareOperationStarterJobRetired",
+    "DeclareOperationStarterJobStopped",
+    "ResetStarterContinuationChainIdle",
+    "ResetStarterContinuationChainAttached",
+    "ResetStarterContinuationChainRunning",
+    "ResetStarterContinuationChainKeptIdle",
+    "ResetStarterContinuationChainKeptAttached",
+    "ResetStarterContinuationChainKeptRunning",
+    "ClassifyOperationStarterOutstandingOwedIdle",
+    "ClassifyOperationStarterOutstandingOwedAttached",
+    "ClassifyOperationStarterOutstandingOwedRunning",
+    "ClassifyOperationStarterOutstandingOwedRetired",
+    "ClassifyOperationStarterOutstandingOwedStopped",
+    "ClassifyOperationStarterOutstandingSettledIdle",
+    "ClassifyOperationStarterOutstandingSettledAttached",
+    "ClassifyOperationStarterOutstandingSettledRunning",
+    "ClassifyOperationStarterOutstandingSettledRetired",
+    "ClassifyOperationStarterOutstandingSettledStopped",
+    "SettleOperationStarterJobKeepsIdle",
+    "SettleOperationStarterJobKeepsAttached",
+    "SettleOperationStarterJobKeepsRunning",
+    "SettleOperationStarterJobKeepsRetired",
+    "SettleOperationStarterJobKeepsStopped",
+    "SettleOperationStarterJobWithdrawsIdle",
+    "SettleOperationStarterJobWithdrawsAttached",
+    "SettleOperationStarterJobWithdrawsRunning",
+    "SettleOperationStarterJobWithdrawsRetired",
+    "SettleOperationStarterJobWithdrawsStopped",
+    "SettleOperationStarterJobAfterEndIdle",
+    "SettleOperationStarterJobAfterEndAttached",
+    "SettleOperationStarterJobAfterEndRunning",
+    "SettleOperationStarterJobAfterEndRetired",
+    "SettleOperationStarterJobAfterEndStopped",
+    "ClassifyOperationStarterResumeAdmissibleIdle",
+    "ClassifyOperationStarterResumeAdmissibleAttached",
+    "ClassifyOperationStarterResumeAdmissibleRunning",
+    "ClassifyOperationStarterResumeAdmissibleRetired",
+    "ClassifyOperationStarterResumeAdmissibleStopped",
+    "ClassifyOperationStarterResumeRefusedIdle",
+    "ClassifyOperationStarterResumeRefusedAttached",
+    "ClassifyOperationStarterResumeRefusedRunning",
+    "ClassifyOperationStarterResumeRefusedRetired",
+    "ClassifyOperationStarterResumeRefusedStopped",
+    "ReserveStarterJobEndedTurnReservedIdle",
+    "ReserveStarterJobEndedTurnReservedAttached",
+    "ReserveStarterJobEndedTurnWithheldIdle",
+    "ReserveStarterJobEndedTurnWithheldAttached",
+    "ReserveStarterJobEndedTurnWithheldRunning",
+    "ResetStarterContinuationChainHoldingReservationIdle",
+    "ResetStarterContinuationChainHoldingReservationAttached",
+    "ResetStarterContinuationChainHoldingReservationRunning",
+    "SettleStarterJobEndedTurnReservationKeptIdle",
+    "SettleStarterJobEndedTurnReservationKeptAttached",
+    "SettleStarterJobEndedTurnReservationKeptRunning",
+    "SettleStarterJobEndedTurnReservationReleasedIdle",
+    "SettleStarterJobEndedTurnReservationReleasedAttached",
+    "SettleStarterJobEndedTurnReservationReleasedRunning",
+    "ReleaseOperationStarterDeliveryIdle",
+    "ReleaseOperationStarterDeliveryAttached",
+    "ReleaseOperationStarterDeliveryRunning",
+    "ReleaseOperationStarterDeliveryRetired",
+    "ReleaseOperationStarterDeliveryStopped",
+    "EvictCompletedOpHeldIdle",
+    "EvictCompletedOpHeldAttached",
+    "EvictCompletedOpHeldRunning",
+    "EvictCompletedOpHeldRetired",
+    "EvictCompletedOpHeldStopped",
+    "KeepEmptyResumeForStarterJobIdle",
+    "KeepEmptyResumeForStarterJobAttached",
+    "KeepEmptyResumeForStarterJobRunning",
+    "KeepEmptyResumeForStarterJobRetired",
+    "KeepEmptyResumeForStarterJobStopped",
+    "CollectCompletedOpHeldIdle",
+    "CollectCompletedOpHeldAttached",
+    "CollectCompletedOpHeldRunning",
+    "CollectCompletedOpHeldRetired",
+    "CollectCompletedOpHeldStopped",
+    "ClassifyAgentCompletionToldThroughCarriedByThisRunIdle",
+    "ClassifyAgentCompletionToldThroughCarriedByThisRunAttached",
+    "ClassifyAgentCompletionToldThroughCarriedByThisRunRunning",
+    "ClassifyAgentCompletionToldThroughCarriedByThisRunRetired",
+    "ClassifyAgentCompletionToldThroughCarriedByThisRunStopped",
+    "ClassifyAgentCompletionToldThroughNotCarriedByThisRunIdle",
+    "ClassifyAgentCompletionToldThroughNotCarriedByThisRunAttached",
+    "ClassifyAgentCompletionToldThroughNotCarriedByThisRunRunning",
+    "ClassifyAgentCompletionToldThroughNotCarriedByThisRunRetired",
+    "ClassifyAgentCompletionToldThroughNotCarriedByThisRunStopped",
+    "CarryAgentCompletionCursorSameRunIdle",
+    "CarryAgentCompletionCursorSameRunAttached",
+    "CarryAgentCompletionCursorSameRunRunning",
+    "CarryAgentCompletionCursorSameRunRetired",
+    "CarryAgentCompletionCursorSameRunStopped",
+    "CarryAgentCompletionCursorNewRunIdle",
+    "CarryAgentCompletionCursorNewRunAttached",
+    "CarryAgentCompletionCursorNewRunRunning",
+    "CarryAgentCompletionCursorNewRunRetired",
+    "CarryAgentCompletionCursorNewRunStopped",
+    "CommitAgentCarriedCompletionsCarriedIdle",
+    "CommitAgentCarriedCompletionsCarriedAttached",
+    "CommitAgentCarriedCompletionsCarriedRunning",
+    "CommitAgentCarriedCompletionsCarriedRetired",
+    "CommitAgentCarriedCompletionsCarriedStopped",
+    "CommitAgentCarriedCompletionsNothingCarriedIdle",
+    "CommitAgentCarriedCompletionsNothingCarriedAttached",
+    "CommitAgentCarriedCompletionsNothingCarriedRunning",
+    "CommitAgentCarriedCompletionsNothingCarriedRetired",
+    "CommitAgentCarriedCompletionsNothingCarriedStopped",
+    "ClassifyAgentCompletionCarryOutstandingOwedIdle",
+    "ClassifyAgentCompletionCarryOutstandingOwedAttached",
+    "ClassifyAgentCompletionCarryOutstandingOwedRunning",
+    "ClassifyAgentCompletionCarryOutstandingOwedRetired",
+    "ClassifyAgentCompletionCarryOutstandingOwedStopped",
+    "ClassifyAgentCompletionCarryOutstandingSettledIdle",
+    "ClassifyAgentCompletionCarryOutstandingSettledAttached",
+    "ClassifyAgentCompletionCarryOutstandingSettledRunning",
+    "ClassifyAgentCompletionCarryOutstandingSettledRetired",
+    "ClassifyAgentCompletionCarryOutstandingSettledStopped",
+    "KeepEmptyResumeForCarriedJobEndIdle",
+    "KeepEmptyResumeForCarriedJobEndAttached",
+    "KeepEmptyResumeForCarriedJobEndRunning",
+    "KeepEmptyResumeForCarriedJobEndRetired",
+    "KeepEmptyResumeForCarriedJobEndStopped",
+    // The urgent operator notice and the acknowledgement of an input:
+    // every transition of four inputs declared after the appended-input
+    // section, emitted here after every variant already published.
+    "AdmitUrgentOperatorNoticeIdle",
+    "AdmitUrgentOperatorNoticeAttached",
+    "AdmitUrgentOperatorNoticeRunning",
+    "AdmitUrgentOperatorNoticeRetired",
+    "AdmitUrgentOperatorNoticeStopped",
+    "RecoverOperatorNoticeIdle",
+    "RecoverOperatorNoticeAttached",
+    "RecoverOperatorNoticeRunning",
+    "RecoverOperatorNoticeRetired",
+    "RecoverOperatorNoticeStopped",
+    "RecoverInputAcknowledgementIdle",
+    "RecoverInputAcknowledgementAttached",
+    "RecoverInputAcknowledgementRunning",
+    "RecoverInputAcknowledgementRetired",
+    "RecoverInputAcknowledgementStopped",
+    "AcknowledgeInputIdle",
+    "AcknowledgeInputAttached",
+    "AcknowledgeInputRunning",
+    "AcknowledgeInputRetired",
+    "AcknowledgeInputStopped",
+    "AcknowledgeInputAlreadyAcknowledgedInitializing",
+    "AcknowledgeInputAlreadyAcknowledgedIdle",
+    "AcknowledgeInputAlreadyAcknowledgedAttached",
+    "AcknowledgeInputAlreadyAcknowledgedRunning",
+    "AcknowledgeInputAlreadyAcknowledgedRetired",
+    "AcknowledgeInputAlreadyAcknowledgedStopped",
+    "AcknowledgeInputAlreadyAcknowledgedDestroyed",
+    "AcknowledgeInputNotToldInitializing",
+    "AcknowledgeInputNotToldIdle",
+    "AcknowledgeInputNotToldAttached",
+    "AcknowledgeInputNotToldRunning",
+    "AcknowledgeInputNotToldRetired",
+    "AcknowledgeInputNotToldStopped",
+    "AcknowledgeInputNotToldDestroyed",
+    "AcknowledgeInputUntrackedInitializing",
+    "AcknowledgeInputUntrackedIdle",
+    "AcknowledgeInputUntrackedAttached",
+    "AcknowledgeInputUntrackedRunning",
+    "AcknowledgeInputUntrackedRetired",
+    "AcknowledgeInputUntrackedStopped",
+    "AcknowledgeInputUntrackedDestroyed",
+    "AcknowledgeInputClosedInitializing",
+    "AcknowledgeInputClosedDestroyed",
+    // An end that started no run: the classification of an untold end and
+    // the unregister's verdict that keeps the operations snapshot, emitted
+    // here after every variant already published.
+    "ClassifyCompletionNoticeOwedOwedIdle",
+    "ClassifyCompletionNoticeOwedOwedAttached",
+    "ClassifyCompletionNoticeOwedOwedRunning",
+    "ClassifyCompletionNoticeOwedOwedRetired",
+    "ClassifyCompletionNoticeOwedOwedStopped",
+    "ClassifyCompletionNoticeOwedToldIdle",
+    "ClassifyCompletionNoticeOwedToldAttached",
+    "ClassifyCompletionNoticeOwedToldRunning",
+    "ClassifyCompletionNoticeOwedToldRetired",
+    "ClassifyCompletionNoticeOwedToldStopped",
+    "ResolveRuntimeOpsLifecycleDurabilityForUntoldEndIdle",
+    "ResolveRuntimeOpsLifecycleDurabilityForUntoldEndAttached",
+    "ResolveRuntimeOpsLifecycleDurabilityForUntoldEndRunning",
+    "ResolveRuntimeOpsLifecycleDurabilityForUntoldEndRetired",
+    "ResolveRuntimeOpsLifecycleDurabilityForUntoldEndStopped",
+    // A sender's record of its own peer sends and of what their addressees
+    // reported: appended after every variant already listed here.
+    "PeerSendRecordedRecordingAIdle",
+    "PeerSendRecordedRecordingAAttached",
+    "PeerSendRecordedRecordingARunning",
+    "PeerSendRecordedRecordingARetired",
+    "PeerSendRecordedRecordingAStopped",
+    "PeerSendRecordedRecordingBIdle",
+    "PeerSendRecordedRecordingBAttached",
+    "PeerSendRecordedRecordingBRunning",
+    "PeerSendRecordedRecordingBRetired",
+    "PeerSendRecordedRecordingBStopped",
+    "PeerSendStateObservedInAIdle",
+    "PeerSendStateObservedInAAttached",
+    "PeerSendStateObservedInARunning",
+    "PeerSendStateObservedInARetired",
+    "PeerSendStateObservedInAStopped",
+    "PeerSendStateObservedInBIdle",
+    "PeerSendStateObservedInBAttached",
+    "PeerSendStateObservedInBRunning",
+    "PeerSendStateObservedInBRetired",
+    "PeerSendStateObservedInBStopped",
+    // An input of the stored run cursor that a registration's input recovery
+    // discarded while the cursor's run was marked resumable. The input is
+    // declared after every published one.
+    "RecordRecoveryDiscardedCursorInputInitializing",
+    "RecordRecoveryDiscardedCursorInputIdle",
+    "RecordRecoveryDiscardedCursorInputAttached",
+    // The recovery of a stored operations snapshot discards an ended
+    // operation its job's record tells: after every variant listed above.
+    "ClassifyRecoveredOperationRecordToldFromRecordDiscardIdle",
+    "ResolveLiveContextAppendAmbiguousRevokedIdle",
+    "ResolveLiveContextAppendAmbiguousRevokedAttached",
+    "ResolveLiveContextAppendAmbiguousRevokedRunning",
+    // The destroy of a registration that holds no whole runtime binding: a
+    // new arm of the published Destroy input, after every variant listed
+    // above.
+    "DestroyUnbound",
 ];
 
 /// One published `TransitionId` variant whose transition no longer exists.
@@ -759,6 +1180,29 @@ const MEERKAT_TRANSITION_ENUM_RETIRED: &[RetiredTransitionVariant] = &[
         follows: "ResolveRuntimeCompletionCleanupRuntimeTerminatedAttached",
     },
 ];
+
+// Published SessionDocumentMachine `TransitionId` variants whose transition
+// no longer exists, under the rules of the list above. A run start on a
+// model that carries System rows only inside the leading System prefix no
+// longer defers after conversation rows: the entry is appended and the
+// model request places it.
+#[cfg(not(test))]
+const SESSION_DOCUMENT_TRANSITION_ENUM_RETIRED: &[RetiredTransitionVariant] =
+    &[RetiredTransitionVariant {
+        name: "ResolveRunStartInstructionsDeferredLeadingPrefix",
+        follows: "ResolveRunStartInstructionsNoChange",
+    }];
+
+/// The published `TransitionId` variants of `machine` whose transition no
+/// longer exists.
+#[cfg(not(test))]
+fn retired_transition_variants(machine: &str) -> &'static [RetiredTransitionVariant] {
+    match machine {
+        "MeerkatMachine" => MEERKAT_TRANSITION_ENUM_RETIRED,
+        "SessionDocumentMachine" => SESSION_DOCUMENT_TRANSITION_ENUM_RETIRED,
+        _ => &[],
+    }
+}
 
 // Append-only emission tails for the other machines, whose public
 // TransitionId otherwise follows catalog declaration order. A new arm sits
@@ -806,12 +1250,33 @@ const MACHINE_TRANSITION_ENUM_LATE_TAILS: &[(&str, &[&str])] = &[
             "ReleaseInstructionTargetOwnedBySession",
             "ResolveRunStartInstructionsApply",
             "ResolveRunStartInstructionsNoChange",
-            "ResolveRunStartInstructionsDeferredLeadingPrefix",
             "ResolveRunStartInstructionsDeferredUnavailable",
             "AuthorizeInstructionFoldAtRunStart",
             "AuthorizeInstructionFoldEffective",
             "RecoverSessionActivationBodies",
             "AuthorizeActivationBodyRetirement",
+            "RecoverSessionGuidance",
+            "ObserveGuidanceAtBuildBorn",
+            "ObserveGuidanceAtBuildHeld",
+            "ObserveGuidanceAtBuildOwedAfterFold",
+            "ObserveGuidanceAtBuildOwed",
+            "ObserveGuidanceAtBuildGovernedHost",
+            "ObserveGuidanceAtBuildSkillsUnavailable",
+            "ObserveGuidanceAtBuildNotApplicable",
+            "ObserveGuidanceAtBuildNothingDue",
+            "GiveGuidanceAtRunStart",
+            "GiveGuidanceAtRunStartUnresolved",
+            "GiveGuidanceAtRunStartNothingDue",
+            "FoldGuidance",
+            "FoldGuidanceNothingFolded",
+            "CarryGuidanceAtForkOwed",
+            "CarryGuidanceAtForkKept",
+            "ReplaceGuidancePromptOwed",
+            "ReplaceGuidancePromptKept",
+            "ObserveGuidanceAtBuildOwedAtFirstRun",
+            "CloseGuidanceAtRunStartGovernedHost",
+            "CloseGuidanceAtRunStartSkillsUnavailable",
+            "CloseGuidanceAtRunStartNothingClosed",
         ],
     ),
     (
@@ -833,6 +1298,15 @@ const MACHINE_TRANSITION_ENUM_LATE_TAILS: &[(&str, &[&str])] = &[
             // variant 0.9.14 published.
             "ReleaseClaimBeforeDispatchFromClaimed",
             "ReleaseClaimBeforeDispatchAfterSupersession",
+            // Latest wins among overdue occurrences: after every variant
+            // 0.9.19 published.
+            "SupersedeByLaterDueFromPending",
+            "PlanStandsForFromPending",
+            "RecordReplacedDueTimesFromClaimed",
+            // The host-checked condition of a schedule: after the latest
+            // wins variants.
+            "ConditionMetFromClaimed",
+            "ConditionNotMetSkipsFromClaimed",
         ],
     ),
     // The member residency twins (archive-only retirements, a Dormant
@@ -1397,6 +1871,106 @@ const MACHINE_TRANSITION_ENUM_LATE_TAILS: &[(&str, &[&str])] = &[
             // variant 0.9.16 published.
             "AuthorizeExternalPeerReciprocalTrustRemovalRunning",
             "AuthorizeExternalPeerReciprocalTrustRemovalStopped",
+            // The verdict on a peer wake ask, after every variant
+            // 0.9.19 published.
+            "ResolvePeerWakeAdmissionRunning",
+            // The close of a member's release: its begin, its two ends and
+            // the no-op twin of the closed end, after every variant 0.9.19
+            // published.
+            "BeginMemberReleaseCloseRunning",
+            "BeginMemberReleaseCloseStopped",
+            "BeginMemberReleaseCloseCompleted",
+            "ResolveMemberReleaseClosedRunning",
+            "ResolveMemberReleaseClosedStopped",
+            "ResolveMemberReleaseClosedCompleted",
+            "ResolveMemberReleaseClosedStaleRunning",
+            "ResolveMemberReleaseClosedStaleStopped",
+            "ResolveMemberReleaseClosedStaleCompleted",
+            "ResolveMemberReleaseClosedStaleDestroyed",
+            "EndMemberReleaseCloseRunning",
+            "EndMemberReleaseCloseStopped",
+            "EndMemberReleaseCloseCompleted",
+            "EndMemberReleaseCloseDestroyed",
+            // The host's keep of a mob past the archive of its owner
+            // session and its replay: after every variant 0.9.19 published
+            // and after the arm above.
+            "ClearOwnerArchiveCleanupRunning",
+            "ClearOwnerArchiveCleanupNothingToClear",
+            "RecoverOwnerArchiveCleanupClearedRunning",
+            // The keep asked while a lifecycle quiesce is open: after the
+            // three above.
+            "ClearOwnerArchiveCleanupLifecycleQuiescing",
+            // The end of a member's operation owner, its removal, the
+            // host's release of a member from its owner, their three
+            // replays, and the three twins of the session binding recovery
+            // that authorize no operation owner: after the arm above, in
+            // this order.
+            "MarkMemberOperationOwnerEndedRunning",
+            "MarkMemberOperationOwnerEndedNoChange",
+            "UnmarkMemberOperationOwnerEndedRunning",
+            "UnmarkMemberOperationOwnerEndedNoChange",
+            "ReleaseMemberOperationOwnerRecorded",
+            "ReleaseMemberOperationOwnerNothingRecorded",
+            "RecoverMemberOperationOwnerEndedRunning",
+            "RecoverMemberReleasedFromOperationOwnerRunning",
+            "RecoverMemberOperationOwnerEndNotAppliedRunning",
+            "RecoverMemberSessionBindingFreshOwnerEndedRunning",
+            "RecoverMemberSessionBindingReplacingOwnerEndedRunning",
+            "RecoverMemberSessionBindingAlreadyCurrentOwnerEndedRunning",
+            // The replay of a seat that wrote a new seat record, and the
+            // twin of the drift arm for a member marked as one whose
+            // operation owner ended: after the arm above, in this order.
+            "RecoverMemberSeatBeganRunning",
+            "ClassifyMemberLiveMaterializationOperationOwnerEndedRunning",
+            // The wake refused for a member whose operation owner ended,
+            // the three operation owner inputs in a stopped and in a
+            // completed mob, and the replay of their records in a
+            // completed mob: after the arm above, in this order.
+            "WakeMemberOperationOwnerEndedRunning",
+            "MarkMemberOperationOwnerEndedStopped",
+            "MarkMemberOperationOwnerEndedNoChangeStopped",
+            "UnmarkMemberOperationOwnerEndedStopped",
+            "UnmarkMemberOperationOwnerEndedNoChangeStopped",
+            "ReleaseMemberOperationOwnerRecordedStopped",
+            "ReleaseMemberOperationOwnerNothingRecordedStopped",
+            "MarkMemberOperationOwnerEndedCompleted",
+            "MarkMemberOperationOwnerEndedNoChangeCompleted",
+            "UnmarkMemberOperationOwnerEndedCompleted",
+            "UnmarkMemberOperationOwnerEndedNoChangeCompleted",
+            "ReleaseMemberOperationOwnerRecordedCompleted",
+            "ReleaseMemberOperationOwnerNothingRecordedCompleted",
+            "RecoverMemberOperationOwnerEndedCompleted",
+            "RecoverMemberReleasedFromOperationOwnerCompleted",
+            "RecoverMemberOperationOwnerEndNotAppliedCompleted",
+            // The explicit resume's member authorization for a member
+            // whose operation owner ended, in a running and in a stopped
+            // mob, and the replay of a seat row in a completed mob: after
+            // the arm above, in this order.
+            "AuthorizeExplicitResumeMemberOperationOwnerEndedRunning",
+            "AuthorizeExplicitResumeMemberOperationOwnerEndedStopped",
+            "RecoverMemberSeatBeganCompleted",
+            // The explicit resume's record of a member it found without a
+            // live session, marked as one whose operation owner ended:
+            // the recording arm and the arm for every other state, in a
+            // running and in a stopped mob: after the arm above, in this
+            // order.
+            "RecordExplicitResumeMemberOperationOwnerEndedDormantRunning",
+            "RecordExplicitResumeMemberOperationOwnerEndedDormantNoChangeRunning",
+            "RecordExplicitResumeMemberOperationOwnerEndedDormantStopped",
+            "RecordExplicitResumeMemberOperationOwnerEndedDormantNoChangeStopped",
+            // The quiesce a placed member's host runs for the member's
+            // retirement: its begin and its outcome, after every variant
+            // before them.
+            "BeginPlacedMemberRetirementQuiesceRunning",
+            "BeginPlacedMemberRetirementQuiesceStopped",
+            "ResolvePlacedMemberRetirementQuiesceRunning",
+            "ResolvePlacedMemberRetirementQuiesceStopped",
+            // The revoke of a host in a mob that is not running: the arms
+            // for a stopped and for a completed mob, after every variant
+            // before them. The arm for a running mob keeps its published
+            // name and place.
+            "RevokeHostNotRunningStopped",
+            "RevokeHostNotRunningCompleted",
         ],
     ),
     // The end of a grant with its subject (0.9.11), after every arm 0.9.10
@@ -1547,7 +2121,7 @@ enum PublicTransitionVariant<'a> {
     /// A transition of the schema.
     Live(&'a TransitionSchema),
     /// A published variant whose transition no longer exists
-    /// ([`MEERKAT_TRANSITION_ENUM_RETIRED`]).
+    /// ([`retired_transition_variants`]).
     Retired(&'static str),
 }
 
@@ -1564,10 +2138,7 @@ fn public_transition_enum_variants(
         .into_iter()
         .map(PublicTransitionVariant::Live)
         .collect();
-    if schema.machine.as_ref() != "MeerkatMachine" {
-        return Ok(variants);
-    }
-    for retired in MEERKAT_TRANSITION_ENUM_RETIRED {
+    for retired in retired_transition_variants(schema.machine.as_ref()) {
         if schema
             .transitions
             .iter()

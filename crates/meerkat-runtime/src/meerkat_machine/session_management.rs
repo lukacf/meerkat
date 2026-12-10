@@ -671,6 +671,18 @@ struct MachineManagedPostStopExecutor {
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
 #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 impl meerkat_core::lifecycle::CoreExecutor for MachineManagedPostStopExecutor {
+    // The loop speaks to this decorator; the executor inside it is the one
+    // that reads which dispatch an apply is. The body is the bare call: the
+    // effect-authority audit reads a pure forward as one tail call.
+    #[allow(clippy::semicolon_if_nothing_returned)]
+    fn state_first_dispatch(
+        &mut self,
+        run_id: &meerkat_core::lifecycle::RunId,
+        first_dispatch: meerkat_core::lifecycle::RunFirstDispatch,
+    ) {
+        self.inner.state_first_dispatch(run_id, first_dispatch)
+    }
+
     fn supports_work_authorization(&self) -> bool {
         self.inner.supports_work_authorization()
     }
@@ -987,6 +999,101 @@ mod machine_managed_executor_forwarding_tests {
         assert_eq!(compaction_aborts.load(Ordering::SeqCst), 1);
         assert_eq!(rejected_run_aborts.load(Ordering::SeqCst), 1);
     }
+
+    /// Keeps what it is told of a dispatch, with the run it names.
+    struct FirstDispatchProbe {
+        stated: Arc<
+            std::sync::Mutex<
+                Vec<(
+                    meerkat_core::RunId,
+                    meerkat_core::lifecycle::RunFirstDispatch,
+                )>,
+            >,
+        >,
+    }
+
+    #[async_trait::async_trait]
+    impl meerkat_core::lifecycle::CoreExecutor for FirstDispatchProbe {
+        fn state_first_dispatch(
+            &mut self,
+            run_id: &meerkat_core::RunId,
+            first_dispatch: meerkat_core::lifecycle::RunFirstDispatch,
+        ) {
+            self.stated
+                .lock()
+                .expect("the stated dispatches")
+                .push((run_id.clone(), first_dispatch));
+        }
+
+        async fn apply(
+            &mut self,
+            _run_id: meerkat_core::RunId,
+            _primitive: meerkat_core::lifecycle::run_primitive::RunPrimitive,
+        ) -> Result<
+            meerkat_core::lifecycle::core_executor::CoreApplyOutput,
+            meerkat_core::lifecycle::CoreExecutorError,
+        > {
+            Err(meerkat_core::lifecycle::CoreExecutorError::Internal(
+                "the first dispatch probe applies no turn".to_string(),
+            ))
+        }
+
+        async fn cancel_after_boundary(
+            &mut self,
+            _reason: String,
+        ) -> Result<(), meerkat_core::lifecycle::CoreExecutorError> {
+            Ok(())
+        }
+
+        async fn stop_runtime_executor(
+            &mut self,
+            _reason: String,
+        ) -> Result<(), meerkat_core::lifecycle::CoreExecutorError> {
+            Ok(())
+        }
+    }
+
+    /// The executor the machine wraps for its post-stop cleanup is the one
+    /// the loop speaks to. What the loop states of a dispatch reaches the
+    /// executor inside it, for the run it names: without that the inner
+    /// executor reads every dispatch as one that cannot be shown first.
+    #[test]
+    fn machine_managed_post_stop_decorator_hands_on_what_the_loop_states_of_a_dispatch() {
+        use meerkat_core::lifecycle::RunFirstDispatch;
+
+        let stated = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut executor = MachineManagedPostStopExecutor {
+            inner: Box::new(FirstDispatchProbe {
+                stated: Arc::clone(&stated),
+            }),
+            machine: std::sync::Weak::new(),
+            session_id: SessionId::new(),
+            attachment_id: RuntimeLoopAttachmentId::new(),
+            post_stop_fence: MachineManagedPostStopFence::AwaitingStop,
+        };
+        let first_run = meerkat_core::RunId::new();
+        let later_run = meerkat_core::RunId::new();
+
+        meerkat_core::lifecycle::CoreExecutor::state_first_dispatch(
+            &mut executor,
+            &first_run,
+            RunFirstDispatch::Shown,
+        );
+        meerkat_core::lifecycle::CoreExecutor::state_first_dispatch(
+            &mut executor,
+            &later_run,
+            RunFirstDispatch::NotShown,
+        );
+
+        assert_eq!(
+            *stated.lock().expect("the stated dispatches"),
+            vec![
+                (first_run, RunFirstDispatch::Shown),
+                (later_run, RunFirstDispatch::NotShown)
+            ],
+            "the inner executor is told each statement, with its run"
+        );
+    }
 }
 
 /// Mechanical result of publishing a runtime session entry. The generated
@@ -1053,13 +1160,17 @@ pub(super) fn replay_durable_unregister_progress(
 ) -> Result<(), RuntimeDriverError> {
     replay_durable_unregister_progress_id(
         authority,
+        // A test's own authority value counts for itself.
+        &crate::session_quiescence::SessionQuiescenceCounter::new(),
         &crate::meerkat_machine::dsl::SessionId::from_domain(session_id),
         progress,
     )
 }
 
+/// `quiescence` is the counter that belongs to `authority`.
 pub(super) fn replay_durable_unregister_progress_id(
     authority: &mut crate::meerkat_machine::dsl::MeerkatMachineAuthority,
+    quiescence: &crate::session_quiescence::SessionQuiescenceCounter,
     session_id: &crate::meerkat_machine::dsl::SessionId,
     progress: Option<&crate::store::MachineUnregisterProgressSnapshot>,
 ) -> Result<(), RuntimeDriverError> {
@@ -1098,7 +1209,7 @@ pub(super) fn replay_durable_unregister_progress_id(
         queued_inputs,
         requeue_max_age_ms,
     };
-    crate::meerkat_machine::dsl::MeerkatMachineMutator::apply(authority, begin).map_err(
+    crate::session_quiescence::doors::counted_apply(authority, quiescence, begin).map_err(
         |error| RuntimeDriverError::RecoveryCorruption {
             reason: format!(
                 "failed to replay durable unregister drain for session {}: {error}",
@@ -1132,7 +1243,7 @@ pub(super) fn replay_durable_unregister_progress_id(
         );
     }
     for input in feedback {
-        crate::meerkat_machine::dsl::MeerkatMachineMutator::apply(authority, input).map_err(
+        crate::session_quiescence::doors::counted_apply(authority, quiescence, input).map_err(
             |error| RuntimeDriverError::RecoveryCorruption {
                 reason: format!(
                     "failed to replay durable unregister feedback for session {}: {error}",
@@ -1212,8 +1323,13 @@ mod unregister_progress_recovery_tests {
                     .session_id
                     .clone()
                     .expect("the contract session is registered");
-                replay_durable_unregister_progress_id(&mut authority, &session_id, Some(&progress))
-                    .expect("the recovered convergence replays the unregister");
+                replay_durable_unregister_progress_id(
+                    &mut authority,
+                    &crate::session_quiescence::SessionQuiescenceCounter::new(),
+                    &session_id,
+                    Some(&progress),
+                )
+                .expect("the recovered convergence replays the unregister");
             }
 
             let active = driver.active_input_ids();
@@ -1280,8 +1396,13 @@ mod unregister_progress_recovery_tests {
                 .session_id
                 .clone()
                 .expect("the contract session is registered");
-            replay_durable_unregister_progress_id(&mut authority, &session_id, Some(&progress))
-                .expect("the unregister begins");
+            replay_durable_unregister_progress_id(
+                &mut authority,
+                &crate::session_quiescence::SessionQuiescenceCounter::new(),
+                &session_id,
+                Some(&progress),
+            )
+            .expect("the unregister begins");
             assert_eq!(
                 authority.state().unregister_queued_inputs,
                 crate::meerkat_machine::dsl::UnregisterQueuedInputsDisposition::Stop,
@@ -2579,9 +2700,14 @@ impl MeerkatMachine {
         let initial_runtime_state =
             super::dsl_authority::runtime_phase_from_authority(&recovered_authority);
         let dsl_authority = Arc::new(std::sync::Mutex::new(recovered_authority));
+        // The entry's quiescence counter is created with its authority and
+        // handed to everything that authority is handed to.
+        let quiescence = crate::session_quiescence::SessionQuiescenceCounter::new();
+        ops_lifecycle.bind_session_quiescence_counter(quiescence.clone());
         let entry = self.make_driver(
             runtime_id.clone(),
             Arc::clone(&dsl_authority),
+            quiescence.clone(),
             initial_runtime_state,
             None,
         )?;
@@ -2649,6 +2775,11 @@ impl MeerkatMachine {
             pending_user_interrupt_dispatch: None,
             provisional_materialization_claim_id: None,
             dsl_authority,
+            drain_in_flight: crate::session_quiescence::SessionDrainInFlightMarker::new(
+                quiescence.clone(),
+            ),
+            live_opens_admitted: crate::session_quiescence::SessionLiveOpensAdmitted::new(),
+            quiescence,
             dsl_commits: Arc::new(crate::tokio::sync::watch::Sender::new(0)),
             drain_slot: CommsDrainSlot::new(),
             composition_signal_dispatcher: None,
@@ -2746,9 +2877,14 @@ impl MeerkatMachine {
         let initial_runtime_state =
             super::dsl_authority::runtime_phase_from_authority(&recovered_authority);
         let dsl_authority = Arc::new(std::sync::Mutex::new(recovered_authority));
+        // The entry's quiescence counter is created with its authority and
+        // handed to everything that authority is handed to.
+        let quiescence = crate::session_quiescence::SessionQuiescenceCounter::new();
+        ops_lifecycle.bind_session_quiescence_counter(quiescence.clone());
         let mut entry = self.make_driver(
             runtime_id.clone(),
             Arc::clone(&dsl_authority),
+            quiescence.clone(),
             initial_runtime_state,
             None,
         )?;
@@ -2826,6 +2962,11 @@ impl MeerkatMachine {
             pending_user_interrupt_dispatch: None,
             provisional_materialization_claim_id: None,
             dsl_authority,
+            drain_in_flight: crate::session_quiescence::SessionDrainInFlightMarker::new(
+                quiescence.clone(),
+            ),
+            live_opens_admitted: crate::session_quiescence::SessionLiveOpensAdmitted::new(),
+            quiescence,
             dsl_commits: Arc::new(crate::tokio::sync::watch::Sender::new(0)),
             drain_slot: CommsDrainSlot::new(),
             composition_signal_dispatcher: None,
@@ -3058,6 +3199,12 @@ impl MeerkatMachine {
         let initial_runtime_state =
             super::dsl_authority::runtime_phase_from_authority(&recovery.authority);
         let dsl_authority = Arc::new(std::sync::Mutex::new(recovery.authority));
+        // The entry's quiescence counter is created with its authority and
+        // handed to everything that authority is handed to.
+        let quiescence = crate::session_quiescence::SessionQuiescenceCounter::new();
+        ops_state
+            .0
+            .bind_session_quiescence_counter(quiescence.clone());
         tracing::debug!(
             %session_id,
             %runtime_id,
@@ -3073,6 +3220,7 @@ impl MeerkatMachine {
         let mut entry = self.make_driver(
             runtime_id.clone(),
             Arc::clone(&dsl_authority),
+            quiescence.clone(),
             initial_runtime_state,
             durability_health.clone(),
         )?;
@@ -3210,6 +3358,11 @@ impl MeerkatMachine {
             pending_user_interrupt_dispatch: None,
             provisional_materialization_claim_id: None,
             dsl_authority,
+            drain_in_flight: crate::session_quiescence::SessionDrainInFlightMarker::new(
+                quiescence.clone(),
+            ),
+            live_opens_admitted: crate::session_quiescence::SessionLiveOpensAdmitted::new(),
+            quiescence,
             dsl_commits: Arc::new(crate::tokio::sync::watch::Sender::new(0)),
             drain_slot: CommsDrainSlot::new(),
             composition_signal_dispatcher: None,
@@ -4062,6 +4215,7 @@ impl MeerkatMachine {
                 Arc::clone(&entry.handle_teardown_gate),
                 claim_id,
                 Arc::clone(&claim_state),
+                Arc::downgrade(&self.shared),
             );
             let bindings = match entry.canonical_runtime_bindings.as_ref() {
                 Some(canonical) => canonical.__clone_with_runtime_authority(runtime_authority),
@@ -4707,7 +4861,7 @@ impl MeerkatMachine {
         expected_claim_state: &Arc<std::sync::Mutex<crate::RuntimeActorMaterializationClaimState>>,
         _mutation_guard: &crate::tokio::sync::OwnedMutexGuard<()>,
     ) -> Result<(), RuntimeDriverError> {
-        let (driver, dsl_authority, pending_lifecycle_persist) = {
+        let (driver, dsl_authority, quiescence, pending_lifecycle_persist) = {
             let mut sessions = self.sessions.write().await;
             let entry = sessions
                 .get_mut(session_id)
@@ -4791,6 +4945,7 @@ impl MeerkatMachine {
             (
                 Arc::clone(&entry.driver),
                 Arc::clone(&entry.dsl_authority),
+                entry.quiescence.clone(),
                 Arc::clone(&entry.pending_revival_lifecycle_persist),
             )
         };
@@ -4827,6 +4982,7 @@ impl MeerkatMachine {
 
             let exited = Self::stage_runtime_owner_dsl_transition_on_locked_authority(
                 &mut authority,
+                &quiescence,
                 crate::meerkat_machine_types::MeerkatMachineFieldlessRuntimeInternalInput::RuntimeExecutorExited,
             )
             .map_err(RuntimeDriverError::Internal)?;
@@ -4838,6 +4994,7 @@ impl MeerkatMachine {
             }
             let readmitted = Self::stage_dsl_transition_on_locked_authority(
                 &mut authority,
+                &quiescence,
                 dsl::MeerkatMachineInput::RegisterSession {
                     session_id: expected_session_id,
                     // Re-admission is a registration, so it restates the
@@ -4884,7 +5041,11 @@ impl MeerkatMachine {
             Ok(())
         })();
         if let Err(error) = normalize_result {
-            authority.restore_snapshot(previous_snapshot);
+            crate::session_quiescence::doors::counted_restore_snapshot(
+                &mut authority,
+                &quiescence,
+                previous_snapshot,
+            );
             return Err(error);
         }
 
@@ -4951,6 +5112,9 @@ impl MeerkatMachine {
                 ops_lifecycle: Arc<crate::ops_lifecycle::RuntimeOpsLifecycleRegistry>,
                 epoch_id: meerkat_core::RuntimeEpochId,
                 dsl_authority: Arc<std::sync::Mutex<dsl::MeerkatMachineAuthority>>,
+                // The claimed entry's quiescence counter (it belongs to
+                // `dsl_authority`).
+                quiescence: crate::session_quiescence::SessionQuiescenceCounter,
                 staged: Box<StagedSessionDslInput>,
                 repaired_dead_attachment: bool,
                 _gate_guard: crate::tokio::sync::OwnedMutexGuard<()>,
@@ -4968,6 +5132,7 @@ impl MeerkatMachine {
             ops_lifecycle,
             epoch_id,
             dsl_authority,
+            quiescence,
             staged_registration,
             repaired_dead_attachment,
             registration_gate,
@@ -5214,6 +5379,7 @@ impl MeerkatMachine {
                                 ops_lifecycle: entry.ops_lifecycle.clone(),
                                 epoch_id: entry.epoch_id.clone(),
                                 dsl_authority: Arc::clone(&entry.dsl_authority),
+                                quiescence: entry.quiescence.clone(),
                                 staged: Box::new(staged),
                                 repaired_dead_attachment,
                                 _gate_guard: gate_guard,
@@ -5284,6 +5450,10 @@ impl MeerkatMachine {
                 let initial_runtime_state =
                     super::dsl_authority::runtime_phase_from_authority(&recovery.authority);
                 let dsl_authority = Arc::new(std::sync::Mutex::new(recovery.authority));
+                // The entry's quiescence counter is created with its authority
+                // and handed to everything that authority is handed to.
+                let quiescence = crate::session_quiescence::SessionQuiescenceCounter::new();
+                recovered_ops.bind_session_quiescence_counter(quiescence.clone());
                 let (durability_health, rehydration_authority) = if self.store.is_some() {
                     let (health, rehydration) =
                         super::durability_health::begin_registration_cold_install();
@@ -5294,6 +5464,7 @@ impl MeerkatMachine {
                 let mut recovered_entry = self.make_driver(
                     runtime_id.clone(),
                     Arc::clone(&dsl_authority),
+                    quiescence.clone(),
                     initial_runtime_state,
                     durability_health.clone(),
                 )?;
@@ -5418,6 +5589,12 @@ impl MeerkatMachine {
                         pending_user_interrupt_dispatch: None,
                         provisional_materialization_claim_id: None,
                         dsl_authority: Arc::clone(&dsl_authority),
+                        drain_in_flight: crate::session_quiescence::SessionDrainInFlightMarker::new(
+                            quiescence.clone(),
+                        ),
+                        live_opens_admitted:
+                            crate::session_quiescence::SessionLiveOpensAdmitted::new(),
+                        quiescence: quiescence.clone(),
                         dsl_commits: Arc::new(crate::tokio::sync::watch::Sender::new(0)),
                         drain_slot: CommsDrainSlot::new(),
                         composition_signal_dispatcher: None,
@@ -5457,6 +5634,7 @@ impl MeerkatMachine {
                             ops_lifecycle: recovered_ops,
                             epoch_id: entry.epoch_id.clone(),
                             dsl_authority,
+                            quiescence,
                             staged: Box::new(staged),
                             repaired_dead_attachment: false,
                             _gate_guard: gate_guard,
@@ -5548,6 +5726,7 @@ impl MeerkatMachine {
                     ops_lifecycle,
                     epoch_id,
                     dsl_authority,
+                    quiescence,
                     staged,
                     repaired_dead_attachment,
                     _gate_guard,
@@ -5558,6 +5737,7 @@ impl MeerkatMachine {
                         ops_lifecycle,
                         epoch_id,
                         dsl_authority,
+                        quiescence,
                         staged,
                         repaired_dead_attachment,
                         gate,
@@ -5816,6 +5996,7 @@ impl MeerkatMachine {
             Err(error) => {
                 Self::restore_dsl_authority_snapshot(
                     &dsl_authority,
+                    &quiescence,
                     staged_registration.previous_snapshot.clone(),
                 );
                 driver
@@ -5890,6 +6071,7 @@ impl MeerkatMachine {
             }
             Self::restore_dsl_authority_snapshot(
                 &dsl_authority,
+                &quiescence,
                 staged_registration.previous_snapshot,
             );
             let mut driver_guard = driver.lock().await;
@@ -9567,14 +9749,33 @@ impl MeerkatMachine {
                 let worker = crate::tokio::spawn(runtime_stop_coordinator_poll_scope(
                     coordinator_id,
                     async move {
-                        worker_machine
+                        let result = worker_machine
                             .run_owned_runtime_stop_cleanup(
                                 &worker_session_id,
                                 &worker_epoch_id,
                                 teardown_slot,
                                 work,
                             )
-                            .await
+                            .await;
+                        // The stop swept the runtime's inputs: that is the
+                        // end of the session for the peer records the
+                        // machine held marked, and no completion bridge is
+                        // left for such an input. What the stop made owed
+                        // is sent by its own cleanup, before any caller is
+                        // answered, so a caller that left at its grace
+                        // loses nothing. The pass runs whatever the cleanup
+                        // answered: a cleanup that failed after its sweep's
+                        // commit landed has ended those inputs in the
+                        // store, and the claim of each answer is judged by
+                        // the session's durability health, which refuses
+                        // it where the commit did not land.
+                        worker_machine
+                            .send_owed_peer_end_answers_of_stopped_registration(
+                                &worker_session_id,
+                                &worker_epoch_id,
+                            )
+                            .await;
+                        result
                     },
                 ));
                 crate::tokio::spawn(async move {
@@ -10517,6 +10718,7 @@ impl MeerkatMachine {
             session_id,
             &driver,
             BeginUnregisterYield::Nothing,
+            UnregisterDisposition::STOP,
             "QuiescentCloseBeginUnregisterSession",
             "quiescent close unregister prefix",
         )
@@ -11030,7 +11232,12 @@ impl MeerkatMachine {
                 "BeginUnregisterSession",
             )
         };
-        Self::stage_dsl_transition_on_locked_authority(&mut authority, begin_input, context)
+        Self::stage_dsl_transition_on_locked_authority(
+            &mut authority,
+            &entry.quiescence,
+            begin_input,
+            context,
+        )
     }
 
     async fn stage_unregister_session_authority(
@@ -11043,7 +11250,7 @@ impl MeerkatMachine {
         ),
         RuntimeDriverError,
     > {
-        let (durability_input, unregister_input) = {
+        let (durability_input, untold_end_durability_input, unregister_input) = {
             let authority = self.session_dsl_authority(session_id).await.map_err(|reason| {
                 RuntimeDriverError::ValidationFailed {
                     reason: format!(
@@ -11068,6 +11275,13 @@ impl MeerkatMachine {
                     generation,
                     runtime_epoch_id: runtime_epoch_id.clone(),
                 },
+                crate::meerkat_machine::dsl::MeerkatMachineInput::ResolveRuntimeOpsLifecycleDurabilityForUntoldEnd {
+                    session_id: dsl_session_id.clone(),
+                    agent_runtime_id: agent_runtime_id.clone(),
+                    fence_token,
+                    generation,
+                    runtime_epoch_id: runtime_epoch_id.clone(),
+                },
                 crate::meerkat_machine::dsl::MeerkatMachineInput::UnregisterSession {
                     session_id: dsl_session_id,
                     agent_runtime_id,
@@ -11078,12 +11292,45 @@ impl MeerkatMachine {
             )
         };
         let authority = if self.store.is_some() {
-            let durability_effects = self
-                .preview_session_dsl_input(
-                    session_id,
-                    durability_input,
-                    "ResolveRuntimeOpsLifecycleDurability",
+            // Whether an end is still untold: the answer of the session's
+            // operation registry, whose machine holds the feed, the cursors
+            // and the rule. The shell only puts the answer to the session's
+            // own machine as the input it stages: the ordinary verdict, or
+            // the one that keeps the snapshot for the next registration. The
+            // registry is retired by now, so no end can land after this
+            // read. A session without a registry holds no end; a registry
+            // that cannot answer keeps the snapshot (an end is not given up
+            // on a failed read).
+            let completion_notice_owed = {
+                let registry = {
+                    let sessions = self.sessions.read().await;
+                    sessions
+                        .get(session_id)
+                        .map(|entry| Arc::clone(&entry.ops_lifecycle))
+                };
+                match registry.map(|registry| registry.completion_notice_owed()) {
+                    None => false,
+                    Some(Ok(owed)) => owed,
+                    Some(Err(error)) => {
+                        tracing::warn!(
+                            %session_id,
+                            %error,
+                            "the operation registry could not answer whether an end is untold; keeping its snapshot"
+                        );
+                        true
+                    }
+                }
+            };
+            let (durability_input, context) = if completion_notice_owed {
+                (
+                    untold_end_durability_input,
+                    "ResolveRuntimeOpsLifecycleDurabilityForUntoldEnd",
                 )
+            } else {
+                (durability_input, "ResolveRuntimeOpsLifecycleDurability")
+            };
+            let durability_effects = self
+                .preview_session_dsl_input(session_id, durability_input, context)
                 .await
                 .map_err(|reason| RuntimeDriverError::ValidationFailed { reason })?;
             runtime_ops_lifecycle_durability_authority_from_effects(
@@ -11109,6 +11356,7 @@ impl MeerkatMachine {
         entry.close_handle_teardown_gate();
         let staged = Self::stage_dsl_transition_on_authority(
             &entry.dsl_authority,
+            &entry.quiescence,
             unregister_input,
             "UnregisterSession",
         )
@@ -11203,9 +11451,40 @@ impl MeerkatMachine {
         session_id: &SessionId,
         driver: &SharedDriver,
     ) -> Result<(), RuntimeDriverError> {
-        self.begin_unregister_from_runtime_loop_teardown_inner(session_id, driver, false)
-            .await
-            .map(|_| ())
+        self.begin_unregister_from_runtime_loop_teardown_inner(
+            session_id,
+            driver,
+            false,
+            UnregisterDisposition::STOP,
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// [`Self::begin_unregister_from_runtime_loop_teardown`] for a teardown
+    /// that keeps the session's work for its next start: the unregister
+    /// begins with the disposition a graceful shutdown uses when its host
+    /// names none ([`Self::graceful_shutdown_queued_inputs`]), so a runtime
+    /// with a persistence store requeues and one without stops, as before.
+    /// An unregister already in progress keeps the disposition it began
+    /// with.
+    pub(crate) async fn begin_unregister_from_runtime_loop_teardown_keeping_work(
+        &self,
+        session_id: &SessionId,
+        driver: &SharedDriver,
+    ) -> Result<(), RuntimeDriverError> {
+        let disposition = self
+            .graceful_shutdown_queued_inputs()
+            .recorded()
+            .unwrap_or(UnregisterDisposition::STOP);
+        self.begin_unregister_from_runtime_loop_teardown_inner(
+            session_id,
+            driver,
+            false,
+            disposition,
+        )
+        .await
+        .map(|_| ())
     }
 
     /// Runtime-loop empty-resume teardown prefix: a resume batch ended with
@@ -11227,8 +11506,13 @@ impl MeerkatMachine {
         session_id: &SessionId,
         driver: &SharedDriver,
     ) -> Result<RuntimeLoopTeardownUnregisterAdmission, RuntimeDriverError> {
-        self.begin_unregister_from_runtime_loop_teardown_inner(session_id, driver, true)
-            .await
+        self.begin_unregister_from_runtime_loop_teardown_inner(
+            session_id,
+            driver,
+            true,
+            UnregisterDisposition::STOP,
+        )
+        .await
     }
 
     async fn begin_unregister_from_runtime_loop_teardown_inner(
@@ -11236,6 +11520,7 @@ impl MeerkatMachine {
         session_id: &SessionId,
         driver: &SharedDriver,
         empty_resume: bool,
+        disposition: UnregisterDisposition,
     ) -> Result<RuntimeLoopTeardownUnregisterAdmission, RuntimeDriverError> {
         let gate_guard = self
             .lock_current_runtime_loop_driver_authority(session_id, driver)
@@ -11251,6 +11536,7 @@ impl MeerkatMachine {
                 session_id,
                 driver,
                 yield_to,
+                disposition,
                 "TeardownRequiredBeginUnregisterSession",
                 "teardown-required runtime-loop unregister prefix",
             )
@@ -11264,26 +11550,87 @@ impl MeerkatMachine {
     }
 
     /// The gated unregister prefix shared by the runtime loop's teardown and
-    /// the same-registration quiescent close.
+    /// the same-registration quiescent close. `disposition` is what the
+    /// unregister does with the session's queued inputs when this call
+    /// begins it.
     ///
     /// The caller holds the session's mutation gate (`_held_gate`) for the
     /// whole call. Ingress admission and runtime-loop queue admission take
     /// that same gate, so no input can be admitted between the yield check
     /// and `BeginUnregisterSession`; once the drain window is open, every
     /// later admission fails closed.
+    #[allow(clippy::too_many_arguments)]
     async fn begin_unregister_under_mutation_gate(
         &self,
         _held_gate: &crate::tokio::sync::OwnedMutexGuard<()>,
         session_id: &SessionId,
         driver: &SharedDriver,
         yield_to: BeginUnregisterYield,
+        disposition: UnregisterDisposition,
         transition_context: &str,
         persist_context: &'static str,
     ) -> Result<GatedBeginUnregister, RuntimeDriverError> {
         if yield_to == BeginUnregisterYield::EmptyResumeVerdict {
             let queued_input_present = driver.lock().await.has_queued_input_in_any_lane();
+            // Whether a job the session's own agent started is still owed
+            // its end's turn: the answer of the session's operation registry,
+            // whose machine holds the rule. A session without a registry
+            // holds no such job; a registry that cannot answer keeps the
+            // registration (the turn is not given up on a failed read). The
+            // answer stays true until this verdict is acted on: a starter job
+            // is declared only by a tool call of a run, and no run can start
+            // under the mutation gate this caller holds; an end that lands
+            // meanwhile only keeps the job owed until the wake takes it.
+            let registry = {
+                let sessions = self.sessions.read().await;
+                sessions
+                    .get(session_id)
+                    .map(|entry| Arc::clone(&entry.ops_lifecycle))
+            };
+            let starter_job_outstanding = match registry
+                .as_ref()
+                .map(|registry| registry.starter_job_outstanding())
+            {
+                None => false,
+                Some(Ok(outstanding)) => outstanding,
+                Some(Err(error)) => {
+                    tracing::warn!(
+                        %session_id,
+                        %error,
+                        "the operation registry could not answer whether a starter job is outstanding; keeping the registration"
+                    );
+                    true
+                }
+            };
+            // Whether a job end that a run carried is still taken by no
+            // completed run: the same registry's answer, read the same way.
+            // Each fact has an input of its own on the machine, whose one
+            // arm answers what the fact means for the registration; the
+            // builder below only picks which one input is applied. The
+            // answer is stable under the gate too: only a run's boundary
+            // raises the carry and only a completed run's commit takes it.
+            let carried_job_end_outstanding = match registry
+                .as_ref()
+                .map(|registry| registry.carried_completion_outstanding())
+            {
+                None => false,
+                Some(Ok(outstanding)) => outstanding,
+                Some(Err(error)) => {
+                    tracing::warn!(
+                        %session_id,
+                        %error,
+                        "the operation registry could not answer whether a carried job end is outstanding; keeping the registration"
+                    );
+                    true
+                }
+            };
             match self
-                .resolve_empty_resume_retirement(session_id, queued_input_present)
+                .resolve_empty_resume_retirement(
+                    session_id,
+                    queued_input_present,
+                    starter_job_outstanding,
+                    carried_job_end_outstanding,
+                )
                 .await?
             {
                 crate::meerkat_machine::dsl::EmptyResumeRetirementVerdict::KeepServing => {
@@ -11293,7 +11640,7 @@ impl MeerkatMachine {
             }
         }
         match self
-            .stage_begin_unregister_session_authority(session_id, UnregisterDisposition::STOP)
+            .stage_begin_unregister_session_authority(session_id, disposition)
             .await
         {
             Ok(staged) => {
@@ -11318,10 +11665,17 @@ impl MeerkatMachine {
         Ok(GatedBeginUnregister::Began)
     }
 
-    /// MeerkatMachine's verdict for an empty resume
-    /// (`ResolveEmptyResumeRetirement`): `Retire` when nothing is queued and
-    /// the registration is session-owned, `KeepServing` when input is queued
-    /// or the composition owns the registration's residency. A pure verdict:
+    /// MeerkatMachine's verdict for an empty resume: `Retire` when nothing is
+    /// queued, no job of the session's own agent is still owed its end's
+    /// turn, no job end that a run carried is still taken by no completed
+    /// run, and the registration is session-owned; `KeepServing` when input
+    /// is queued, such a job or such an end is outstanding, or the
+    /// composition owns the registration's residency. With such a job
+    /// outstanding the question is put as `KeepEmptyResumeForStarterJob`;
+    /// otherwise, with such an end outstanding, as
+    /// `KeepEmptyResumeForCarriedJobEnd`; the one verdict of either is
+    /// `KeepServing`. Otherwise it is put as `ResolveEmptyResumeRetirement`.
+    /// Exactly one input is applied per verdict. A pure verdict:
     /// it changes no machine state. The caller holds the session mutation
     /// gate, so the queued-input observation it passes stays true until it
     /// acts on the verdict.
@@ -11329,15 +11683,29 @@ impl MeerkatMachine {
         &self,
         session_id: &SessionId,
         queued_input_present: bool,
+        starter_job_outstanding: bool,
+        carried_job_end_outstanding: bool,
     ) -> Result<crate::meerkat_machine::dsl::EmptyResumeRetirementVerdict, RuntimeDriverError> {
-        let (_, effects) = self
-            .apply_session_dsl_input(
-                session_id,
+        let (input, label) = if starter_job_outstanding {
+            (
+                crate::meerkat_machine::dsl::MeerkatMachineInput::KeepEmptyResumeForStarterJob,
+                "KeepEmptyResumeForStarterJob",
+            )
+        } else if carried_job_end_outstanding {
+            (
+                crate::meerkat_machine::dsl::MeerkatMachineInput::KeepEmptyResumeForCarriedJobEnd,
+                "KeepEmptyResumeForCarriedJobEnd",
+            )
+        } else {
+            (
                 crate::meerkat_machine::dsl::MeerkatMachineInput::ResolveEmptyResumeRetirement {
                     queued_input_present,
                 },
                 "ResolveEmptyResumeRetirement",
             )
+        };
+        let (_, effects) = self
+            .apply_session_dsl_input(session_id, input, label)
             .await
             .map_err(RuntimeDriverError::Internal)?;
         effects
@@ -11770,6 +12138,7 @@ ControlFlow::Break(()) => return Ok(()),
             loop_interrupt_handle,
             loop_interrupt_run_id,
             teardown_slot,
+            peer_ingress_runtime,
             drain_handle,
             rotation_handle,
             teardown_observations,
@@ -11784,6 +12153,7 @@ ControlFlow::Break(()) => return Ok(()),
                 loop_interrupt_handle,
                 loop_interrupt_run_id,
                 teardown_slot,
+                peer_ingress_runtime,
                 drain_handle,
                 rotation_slot,
                 teardown_observations,
@@ -11813,6 +12183,11 @@ ControlFlow::Break(()) => return Ok(()),
                             interrupt_handle,
                             interrupt_run_id,
                             entry.runtime_loop_teardown.clone(),
+                            // The runtime the session's drain serves,
+                            // read before the abort empties the slot:
+                            // the answers this teardown comes to owe
+                            // are sent through it (before Phase 7).
+                            entry.drain_slot.task_runtime(),
                             entry.drain_slot.abort_keeping_handle(),
                             Some(Arc::clone(&entry.supervisor_rotation_task)),
                             Arc::clone(&entry.unregister_teardown_observations),
@@ -11834,6 +12209,7 @@ ControlFlow::Break(()) => return Ok(()),
                 loop_interrupt_handle,
                 loop_interrupt_run_id,
                 teardown_slot,
+                peer_ingress_runtime,
                 drain_handle,
                 rotation_handle,
                 teardown_observations,
@@ -11844,6 +12220,20 @@ ControlFlow::Break(()) => return Ok(()),
             ControlFlow::Continue(handles) => handles,
             ControlFlow::Break(()) => return Ok(()),
         };
+        // The pass that sends the answers this teardown comes to owe for
+        // peer inputs is the teardown's own from here. It is bound while the
+        // teardown holds M, to this registration's machine and to the
+        // runtime its drain served, and it runs once: before Phase 7 where
+        // the teardown gets there, and as this owner drops where the
+        // teardown fails or leaves earlier, so an unregister that failed
+        // after its drain's sweep still sends what that sweep made owed.
+        // The claim of each answer is judged by the session's durability
+        // health, which refuses it where the sweep's commit did not land.
+        let mut peer_end_answers = crate::stack_relief::box_in_own_frame(|| {
+            self.owed_peer_end_answer_pass_through(session_id, peer_ingress_runtime)
+        })
+        .await;
+        peer_end_answers.owe();
         match crate::stack_relief::box_in_own_frame(|| async {
         // Phase 3: drop the mutation gate so the in-flight run and the runtime
         // loop can re-acquire it to commit and exit. Phase 4: await quiescence.
@@ -11854,6 +12244,8 @@ ControlFlow::Break(()) => return Ok(()),
         })
         .await
         .map_err(|error| RuntimeDriverError::Internal(error.to_string()))?;
+        #[cfg(feature = "test-support")]
+        self.run_unregister_drain_window_test_hold().await;
         tracing::info!(%session_id, "MeerkatMachine::unregister_session_inner_locked_authorized awaiting runtime-loop and comms-drain quiescence");
         // Track whether each producer concluded cleanly or had to be
         // force-aborted after its drain grace window. The feedback inputs
@@ -12411,10 +12803,11 @@ ControlFlow::Break(()) => return Ok(()),
         // Quiesce the remaining session-scoped operation producers before
         // final lifecycle deletion. Runtime-loop and comms producers are
         // already stopped above; this generated terminalization closes every
-        // live op while holding the registry write lock, persists each
-        // transition synchronously, then drops the registry's persistence
-        // sender. Only after the owned worker joins can the store tombstone
-        // this exact epoch without a late detached callback resurrecting it.
+        // live op under the registry's writers' turn, waits for each
+        // transition's snapshot to be durable, then drops the registry's
+        // persistence sender. Only after the owned worker joins can the
+        // store tombstone this exact epoch without a late detached callback
+        // resurrecting it.
         let ops_lifecycle = {
             let sessions = crate::stack_relief::box_in_own_frame(|| self.sessions.read()).await;
             let entry = sessions.get(session_id).ok_or_else(|| {
@@ -12444,11 +12837,12 @@ ControlFlow::Break(()) => return Ok(()),
             }
             Arc::clone(&entry_incarnation.ops_lifecycle)
         };
-        // Registry retirement may synchronously wait for persistence
-        // acknowledgements while holding the registry's own write lock. M is
-        // only the capture fence: release it before that work, while the exact
-        // coordinator, Draining state, and retained live lease continue to
-        // reject replacement and rematerialization.
+        // Registry retirement waits on its thread for persistence
+        // acknowledgements, holding the registry's writers' turn (not its
+        // state, which readers keep reading). M is only the capture fence:
+        // release it before that work, while the exact coordinator, Draining
+        // state, and retained live lease continue to reject replacement and
+        // rematerialization.
         drop(finalization_gate_guard);
         crate::stack_relief::box_in_own_frame(|| {
             retire_ops_lifecycle_owner_for_unregister(
@@ -12523,6 +12917,11 @@ Ok::<_, RuntimeDriverError>(ControlFlow::Continue(ops_lifecycle))
 ControlFlow::Continue(ops_lifecycle) => ops_lifecycle,
 ControlFlow::Break(()) => return Ok(()),
 };
+        // The drain abandoned what was still queued. Staging the final
+        // transition closes the session's handles, so the answers the
+        // machine owes for peer inputs this teardown ended unfinished
+        // are sent now, bounded, while a claim can still be applied.
+        crate::stack_relief::box_in_own_frame(|| peer_end_answers.release()).await;
         crate::stack_relief::box_in_own_frame(|| async {
         // Phase 7: stage + commit the final UnregisterSession.
         #[cfg(feature = "live")]
@@ -12739,6 +13138,7 @@ ControlFlow::Break(()) => return Ok(()),
                         {
                             Self::restore_dsl_authority_snapshot(
                                 &entry.dsl_authority,
+                                &entry.quiescence,
                                 unregister_rollback_snapshot.clone(),
                             );
                             entry.pending_unregister_finalization = None;
@@ -13368,6 +13768,102 @@ Ok::<(), RuntimeDriverError>(())
             .is_some()
     }
 
+    /// Report whether `session_id`'s registration is leaving: its drain
+    /// window is open (the unregister's opening is committed and ingress is
+    /// refused as not ready), an unregister of it is running (its teardown
+    /// coordinator is installed), or its unregister is owed
+    /// ([`Self::unregister_owed`]). `false` when the session is not
+    /// registered here. One read of the registration decides it.
+    ///
+    /// The drain window can be open while no unregister runs. The host
+    /// retires an idle session-owned registration from its own runtime loop:
+    /// the loop commits the unregister's opening and exits, and only then is
+    /// the teardown taken up. An unregister that failed after its opening
+    /// leaves the same.
+    ///
+    /// These are the registrations an executor claim does not serve as they
+    /// stand: it joins or starts their teardown first. A door reads it to
+    /// tell such a registration from one that serves: input a leaving
+    /// registration refuses met a teardown, which a caller may retry, and is
+    /// not a request the session cannot take.
+    pub async fn registration_leaving(&self, session_id: &SessionId) -> bool {
+        self.sessions
+            .read()
+            .await
+            .get(session_id)
+            .is_some_and(|entry| Self::registration_entry_is_leaving(entry, session_id))
+    }
+
+    /// Settle a leaving registration of `session_id`
+    /// ([`Self::registration_leaving`]): join the unregister that runs for
+    /// it, or start the one it is owed, and wait for that teardown's end at
+    /// most `bound`. `Ok(true)` when a leaving registration was met and its
+    /// teardown ended, `Ok(false)` when the session has no leaving
+    /// registration here (nothing was joined or started). A teardown that
+    /// still runs at the bound answers `UnregisterInProgress`; its
+    /// coordinator keeps owning it. A teardown that failed answers its own
+    /// error.
+    ///
+    /// It is the call an executor claim makes for such a registration,
+    /// offered to a caller that holds nothing the teardown takes. A caller
+    /// that holds its surface's turn-finalization boundary must not call
+    /// it: the teardown's cleanup after the runtime's stop takes that
+    /// boundary, so the two would wait for each other.
+    pub async fn settle_leaving_registration(
+        &self,
+        session_id: &SessionId,
+        bound: std::time::Duration,
+    ) -> Result<bool, RuntimeDriverError> {
+        let epoch_id = {
+            let sessions = self.sessions.read().await;
+            let Some(entry) = sessions.get(session_id) else {
+                return Ok(false);
+            };
+            if !Self::registration_entry_is_leaving(entry, session_id) {
+                return Ok(false);
+            }
+            // A predecessor settlement's internal registration leaves only
+            // through the settlement's exact removal: no teardown starts on
+            // it.
+            if entry.is_predecessor_settlement() {
+                return Err(RuntimeDriverError::UnregisterInProgress {
+                    runtime_id: entry.runtime_id.clone(),
+                });
+            }
+            entry.epoch_id.clone()
+        };
+        self.join_or_start_unregister_teardown_with_admission(
+            session_id,
+            Some(&epoch_id),
+            UnregisterTeardownCaller::Explicit,
+            UnregisterTeardownAdmission::AnyCurrentRegistration,
+            None,
+            UnregisterTeardownWait::CallerGrace(meerkat_core::time_compat::Instant::now() + bound),
+        )
+        .await?
+        .require_completed()?;
+        Ok(true)
+    }
+
+    /// Whether a registration entry is leaving: the facts by which an
+    /// executor claim decides that the registration needs its unregister
+    /// settled before anything else (draining, a teardown coordinator, a
+    /// pending finalization, the closed handle teardown gate), and the
+    /// predecessor settlement's internal registration, which never serves.
+    fn registration_entry_is_leaving(entry: &RuntimeSessionEntry, session_id: &SessionId) -> bool {
+        entry
+            .dsl_authority
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .state()
+            .registration_phase
+            == crate::meerkat_machine::dsl::RegistrationPhase::Draining
+            || entry.unregister_coordinator.is_some()
+            || entry
+                .dsl_mutation_blocked_by_unregister(session_id)
+                .is_some()
+    }
+
     /// The refusal a registration whose unregister is owed
     /// ([`Self::unregister_owed`]) answers every other lifecycle mutation
     /// with, typed: `UnregisterFinalizationOutcomeUnknown` while the
@@ -13562,14 +14058,133 @@ Ok::<(), RuntimeDriverError>(())
         (entered_rx, release_tx)
     }
 
-    /// Shorten this machine's unregister caller grace (the plain unregister's
-    /// bounded wait before it reports `UnregisterInProgress`) for a test.
+    /// Hold the next unregister this machine runs inside its drain window:
+    /// the registration's phase is draining, its mutation gate is let go,
+    /// and the runtime loop's quiescence is not yet awaited. The first
+    /// receiver resolves when the unregister reaches the hold; sending on
+    /// (or dropping) the returned sender lets it go on. While the hold
+    /// stands, ingress for the session is refused as not ready and
+    /// [`Self::registration_leaving`] answers `true`.
     #[cfg(feature = "test-support")]
+    pub fn test_hold_next_unregister_drain_window(
+        &self,
+    ) -> (
+        crate::tokio::sync::oneshot::Receiver<()>,
+        crate::tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (entered_tx, entered_rx) = crate::tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = crate::tokio::sync::oneshot::channel();
+        let replaced = self
+            .test_unregister_drain_window_hold
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .replace((entered_tx, release_rx));
+        assert!(
+            replaced.is_none(),
+            "unregister drain window test hold already armed"
+        );
+        (entered_rx, release_tx)
+    }
+
+    #[cfg(feature = "test-support")]
+    async fn run_unregister_drain_window_test_hold(&self) {
+        let hold = self
+            .test_unregister_drain_window_hold
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some((entered_tx, release_rx)) = hold {
+            let _ = entered_tx.send(());
+            let _ = release_rx.await;
+        }
+    }
+
+    /// Leave `session_id`'s registration draining with no unregister
+    /// running: the unregister's opening transition is committed and no
+    /// teardown coordinator is installed. It is the registration an
+    /// unregister that failed after its opening leaves behind, and the state
+    /// of a registration its own runtime loop retired before the teardown is
+    /// taken up, except that here the loop is still attached: ingress is
+    /// refused as not ready, [`Self::registration_leaving`] answers `true`,
+    /// nothing runs for it, and
+    /// [`Self::settle_leaving_registration`] or the next unregister takes it
+    /// up.
+    #[cfg(feature = "test-support")]
+    pub async fn test_leave_registration_draining_without_unregister(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<(), String> {
+        use crate::meerkat_machine::dsl;
+        let state = self
+            .session_dsl_state(session_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        self.apply_session_dsl_input(
+            session_id,
+            dsl::MeerkatMachineInput::BeginUnregisterSession {
+                session_id: dsl::SessionId::from_domain(session_id),
+                agent_runtime_id: state.active_runtime_id,
+                fence_token: state.active_fence_token,
+                generation: state.active_runtime_generation,
+                runtime_epoch_id: state.active_runtime_epoch_id,
+                queued_inputs: dsl::UnregisterQueuedInputsDisposition::Stop,
+                requeue_max_age_ms: 0,
+            },
+            "BeginUnregisterSession(test: a drain no unregister runs for)",
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// Park the watcher of `session_id`'s attached runtime loop right after
+    /// its wake, before it takes the loop's teardown up. After an empty
+    /// resume the loop retires its own registration (it commits the
+    /// unregister's opening) and exits; with the watcher parked the
+    /// registration stays in that span: draining, its loop gone, no
+    /// unregister running. The receiver resolves when the watcher parks;
+    /// sending on (or dropping) the returned sender lets it go on. `None`
+    /// when the session has no attached loop here.
+    #[cfg(feature = "test-support")]
+    pub async fn test_hold_runtime_loop_watcher_wake(
+        &self,
+        session_id: &SessionId,
+    ) -> Option<(
+        crate::tokio::sync::oneshot::Receiver<()>,
+        crate::tokio::sync::oneshot::Sender<()>,
+    )> {
+        let sessions = self.sessions.read().await;
+        let slot = sessions.get(session_id)?.runtime_loop_teardown.as_ref()?;
+        Some(slot.support_hold_watcher_wake())
+    }
+
+    /// Set this machine's unregister caller grace (the plain unregister's
+    /// bounded wait before it reports `UnregisterInProgress`) for a test.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn test_set_unregister_caller_wait_grace(&self, grace: std::time::Duration) {
         *self
             .test_unregister_caller_wait_grace
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(grace);
+    }
+
+    /// Hold this machine's map of sessions for writing while `body` runs:
+    /// the map is taken, `body` is awaited, and the map is let go before
+    /// this returns `body`'s output. While the hold stands the non-waiting
+    /// quiescence read (`session_quiescence`) answers unavailable with the
+    /// session map's reason for every session, as it does while a
+    /// registration or an executor claim holds the map. A fixture's seam for
+    /// that answer: the hold starts and ends where the caller's future says,
+    /// with no task and no timer of its own. Whatever waits for the map
+    /// waits until `body` has ended, so `body` must not wait for it.
+    #[cfg(feature = "test-support")]
+    pub async fn test_with_session_map_write_held<F>(&self, body: F) -> F::Output
+    where
+        F: std::future::Future,
+    {
+        let held = self.sessions.write().await;
+        let output = body.await;
+        drop(held);
+        output
     }
 
     /// Witness the wait the next caller dispatches on once it has started or
@@ -13655,7 +14270,7 @@ Ok::<(), RuntimeDriverError>(())
 
     /// The deadline for a plain unregister caller's bounded wait.
     fn unregister_caller_wait_deadline(&self) -> meerkat_core::time_compat::Instant {
-        #[cfg(feature = "test-support")]
+        #[cfg(any(test, feature = "test-support"))]
         if let Some(grace) = *self
             .test_unregister_caller_wait_grace
             .lock()
@@ -14400,10 +15015,14 @@ Ok::<(), RuntimeDriverError>(())
         };
 
         // The abandonment and its durable write run detached, owning M and the
-        // runless-terminal announcement: a caller dropped while that write is
-        // in flight cannot lose the notification of a write that commits
-        // later. The detached work hands back M before the announcement, so
-        // an abandoned hand-back releases M first and then tells.
+        // two announcements: a caller dropped while that write is in flight
+        // cannot lose the notification of a write that commits later, nor
+        // the pass for the answers that write made owed. The detached work
+        // hands back M before the announcements, so an abandoned hand-back
+        // releases M first, then tells, then starts the pass.
+        // The pass is bound here, under M: it acts on the registration this
+        // sweep ends.
+        let mut peer_end_answers = self.owed_peer_end_answer_pass(session_id).await;
         let abandonment = crate::tokio::spawn({
             let driver = Arc::clone(&driver);
             let completions = Arc::clone(&completions);
@@ -14415,16 +15034,18 @@ Ok::<(), RuntimeDriverError>(())
                     &completions,
                     reason,
                     &mut runless_terminal,
+                    &mut peer_end_answers,
                 )
                 .await;
-                (gate_guard, runless_terminal, outcome)
+                (gate_guard, runless_terminal, peer_end_answers, outcome)
             }
         });
-        let (gate_guard, mut runless_terminal, outcome) = abandonment.await.map_err(|error| {
-            RuntimeDriverError::Internal(format!(
-                "retired pending-input abandonment for session {session_id} failed: {error}"
-            ))
-        })?;
+        let (gate_guard, mut runless_terminal, mut peer_end_answers, outcome) =
+            abandonment.await.map_err(|error| {
+                RuntimeDriverError::Internal(format!(
+                    "retired pending-input abandonment for session {session_id} failed: {error}"
+                ))
+            })?;
         let prepared = outcome.and_then(|(abandoned, terminal_batches)| {
             let dispatch = match publication_handle {
                 Some(publication_handle) => {
@@ -14444,7 +15065,18 @@ Ok::<(), RuntimeDriverError>(())
         // its publication and before any error returns. Entering retirement
         // abandons nothing here and tells nothing.
         runless_terminal.release();
-        let (abandoned, terminal_batches, dispatch) = prepared?;
+        let (abandoned, terminal_batches, dispatch) = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                // The sweep failed after its durable step committed (its
+                // archival failed, or its publication could not be
+                // prepared), or its durable step did not commit. What a
+                // committed sweep made owed is sent before the error is
+                // answered; one that did not commit owes no pass.
+                peer_end_answers.release().await;
+                return Err(error);
+            }
+        };
 
         // The dispatch publishes every committed directed batch with its
         // nondirected siblings; its start permit is sent before anything is
@@ -14488,6 +15120,15 @@ Ok::<(), RuntimeDriverError>(())
                 .await
             }
         };
+        // The sweep ended the session for the peer records the machine held
+        // marked (a run cancelled after the retire marks the input a
+        // committed round of it had applied): what the sweep made owed is
+        // sent now, whatever the publication of the inputs it ended
+        // answered, since no completion bridge is left for such an input.
+        // The pass is the sweep's own: owed at its durable commit and run
+        // by the machine's cleanup runtime, so a caller dropped at any
+        // point after that commit leaves it running or starts it.
+        peer_end_answers.release().await;
         directed_result.and(nondirected_result)?;
         Ok(abandoned)
     }
@@ -14496,14 +15137,17 @@ Ok::<(), RuntimeDriverError>(())
     /// detached work that holds the session's M: abandon every pending input
     /// of the retired session, owing `runless_terminal` when the abandonment
     /// commits, and, when a later step fails, as a conservative re-observation
-    /// after a possibly committed transition. Returns the abandoned count and
-    /// the committed terminal batches, which name the inputs whose waiters the
-    /// abandonment terminates and each directed batch's outbox owner.
+    /// after a possibly committed transition. `peer_end_answers` is owed
+    /// where the abandonment is committed, and only there. Returns the
+    /// abandoned count and the committed terminal batches, which name the
+    /// inputs whose waiters the abandonment terminates and each directed
+    /// batch's outbox owner.
     async fn abandon_retired_pending_inputs_owing(
         driver: &SharedDriver,
         completions: &SharedCompletionRegistry,
         reason: String,
         runless_terminal: &mut super::RunlessTerminalAnnouncement,
+        peer_end_answers: &mut super::OwedPeerEndAnswerPass,
     ) -> Result<
         (
             usize,
@@ -14523,7 +15167,10 @@ Ok::<(), RuntimeDriverError>(())
             reason,
         )?;
         let abandoned = match driver
-            .abandon_pending_inputs(crate::input_state::InputAbandonReason::Retired)
+            .abandon_pending_inputs_owing_peer_end_answers(
+                crate::input_state::InputAbandonReason::Retired,
+                peer_end_answers,
+            )
             .await
         {
             Ok(abandoned) => abandoned,
@@ -14533,6 +15180,8 @@ Ok::<(), RuntimeDriverError>(())
                 // archival) failed, or left its commit uncertain: when inputs
                 // left the active set, a conservative re-observation after a
                 // possibly committed transition is owed, and the error stands.
+                // The pass for peer answers is not conservative: the driver
+                // owed it only if the commit landed.
                 if driver.as_driver().active_input_ids().len() < completion_input_ids.len() {
                     runless_terminal.owe();
                 }
@@ -14901,6 +15550,21 @@ Ok::<(), RuntimeDriverError>(())
         // than snapshotted.
         self.reconfigure_host_ready
             .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// The shell host installed for live LLM reconfiguration, if any.
+    ///
+    /// The machine holds one host, and
+    /// [`Self::set_session_llm_reconfigure_host`] replaces it. A composition
+    /// that installs a host on a machine that may already have one reads the
+    /// standing host here first, so its own host can hand that one the
+    /// sessions its own service does not hold.
+    #[must_use]
+    pub fn session_llm_reconfigure_host(&self) -> Option<Arc<dyn SessionLlmReconfigureHost>> {
+        self.llm_reconfigure_host
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Whether this concrete adapter has a shell host capable of realizing

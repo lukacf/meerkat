@@ -1,4 +1,9 @@
-#![recursion_limit = "2048"]
+// The schema registry (`emit.rs`, under the `schema` feature) builds one
+// `serde_json::json!` map with an entry for every wire type, and the depth
+// of the macro's expansion grows with the number of entries: 884 entries
+// built under a limit of 2048 and 885 did not. The limit is sized well
+// above the registry, so that one more wire type does not stop the build.
+#![recursion_limit = "4096"]
 
 //! Meerkat contracts — canonical wire types, surface schemas, and error contracts.
 //!
@@ -293,6 +298,8 @@ pub use wire::{
     MobIdParams,
     MobIngressInteractionParams,
     MobIngressInteractionResult,
+    MobKeepNotRecorded,
+    MobKeepNotRecordedReason,
     MobLifecycleParams,
     MobLifecycleResult,
     MobListMembersMatchingParams,
@@ -301,6 +308,8 @@ pub use wire::{
     MobMemberFilterWire,
     MobMemberHistoryParams,
     MobMemberHistoryResult,
+    MobMemberJobParams,
+    MobMemberJobResult,
     MobMemberListEntryWire,
     MobMemberLiveChannelParams,
     MobMemberLiveControlParams,
@@ -328,12 +337,18 @@ pub use wire::{
     MobReconcileParams,
     MobReconcileReportWire,
     MobReconcileResult,
+    MobReleaseMemberParams,
+    MobReleaseMemberRequest,
+    MobReleaseMemberResult,
+    MobReleaseOutcome,
+    MobReportingMember,
     MobResolveIdentityConvergenceBlockParams,
     MobResolveIdentityConvergenceBlockResult,
     MobRespawnParams,
     MobRespawnReceipt,
     MobRespawnResult,
     MobRestoreRetryResult,
+    MobRetireMemberResult,
     MobRetireResult,
     MobRevokeHostParams,
     MobRevokeHostResult,
@@ -358,6 +373,7 @@ pub use wire::{
     MobSpawnReceiptWire,
     MobSpawnResult,
     MobSpawnSpecParams,
+    MobStandingResult,
     MobStatusResult,
     MobStopMemberRunParams,
     MobStopMemberRunResult,
@@ -380,6 +396,7 @@ pub use wire::{
     MobWireResult,
     ModelsCatalogResponse,
     Occurrence,
+    OverdueAnswer,
     PeerAddress,
     PeerCapabilitySet,
     PeerDirectoryEntry,
@@ -430,10 +447,18 @@ pub use wire::{
     RuntimeHostRealmProjection,
     RuntimeStateResult,
     Schedule,
+    ScheduleAnswer,
+    ScheduleCreateParams,
+    ScheduleEndReasonAnswer,
+    ScheduleEndedAnswer,
     ScheduleIdParams,
+    ScheduleListAnswer,
     ScheduleListResult,
+    ScheduleOccurrencesAnswer,
     ScheduleOccurrencesParams,
     ScheduleOccurrencesResult,
+    ScheduleUpdateBody,
+    ScheduleUpdateParams,
     SendTaintOverride,
     SenderContentTaint,
     ServerCapabilities,
@@ -559,6 +584,7 @@ pub use wire::{
     WireInputStateHistoryEntry,
     WireInstructionEntryIdentity,
     WireInterruptOutcome,
+    WireJobCancelCause,
     WireLiveAdapterErrorCode,
     WireLiveAdapterObservation,
     WireLiveAdapterStatus,
@@ -646,7 +672,12 @@ pub use wire::{
     WireMobRunStatus,
     WireMobRunUsageAttribution,
     WireMobRuntimeMode,
+    WireMobStanding,
+    WireMobStandingComposed,
+    WireMobStandingCounts,
+    WireMobStandingReason,
     WireMobToolConfig,
+    WireMobUnknownCause,
     WireMobWireAction,
     WireModelBetaHeader,
     WireModelProfile,
@@ -731,9 +762,18 @@ pub use wire::{
     WireWorkExecutionLifecyclePhase,
     WireWorkGraphFlowExecutionBinding,
     WireWorkGraphFlowWorkRef,
+    WireWorkOrderRefusal,
     WireWorkOrigin,
+    WireWorkRegisterRefusal,
     WorkEventsResult,
     WorkItemsResult,
+    WorkOrderErrorData,
+    WorkOrderIdParams,
+    WorkOrderRefusalNotOnWire,
+    WorkOrdersResult,
+    WorkRegisterErrorData,
+    WorkRegisterReadParams,
+    WorkRegisterRefusalNotOnWire,
 };
 pub use wire::{
     CONSENT_NOTICE_NOTIFICATION, ConsentNoticeKind, ConsentNoticeParams, ConsentPresentationParams,
@@ -751,4 +791,21 @@ pub use wire::{
     WireInstructionTargetOwner, WireMemberInstructionDelivery, WireMemberInstructionDeliveryState,
     WireMemberInstructionSlot, WireMemberInstructionStatus, WireMobInstructionDisposition,
     WireSessionInstructionDisposition, WireSessionInstructionSlot,
+};
+// The member inbox read: its request, its result, and the parts, rows and
+// words the result is made of.
+pub use wire::{
+    MobMemberInboxParams, MobMemberInboxResult, WireMemberInboxCompleteness,
+    WireMemberInboxCountPart, WireMemberInboxDeliveredOutcome, WireMemberInboxDeliveredPart,
+    WireMemberInboxDeliveredRow, WireMemberInboxInputOutcome, WireMemberInboxInputRow,
+    WireMemberInboxInputsPart, WireMemberInboxItemKind, WireMemberInboxQueuedPart,
+    WireMemberInboxQueuedRow, WireMemberInboxSender, WireMemberInboxSenderCounts,
+    WireMemberInboxUnreadCause,
+};
+// The no-action record read: its request, its result and the record.
+pub use wire::{SessionNoActionRecordParams, SessionNoActionRecordResult, WireNoActionRecord};
+// Product guidance: the session read and its record.
+pub use wire::{
+    GuidanceStatusNotOnWire, SessionGuidanceStatusParams, SessionGuidanceStatusResult,
+    WireGuidanceReason, WireGuidanceRoad, WireGuidanceStatus, WireSessionGuidance,
 };

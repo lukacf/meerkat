@@ -1,0 +1,2184 @@
+//! The register service: what a host binds and what a party may ask.
+//!
+//! A register input is the act of a party, so every one of them needs the
+//! actor the HOST bound ([`WorkRegisterService::bound_to`]); no request
+//! field can name it. What an input stands on beyond the register's own
+//! records is asked of the host ([`WorkRegisterHostFacts`]) and held across
+//! the commit: the seat of a named member, a party's decision grant, a
+//! succession. An answer that changed since writes nothing, and a host that
+//! answers nothing admits nothing that stands on an answer.
+//!
+//! Which input is legal, by whom, at which version and on which facts is
+//! decided by two generated machines and nowhere else:
+//! `WorkResponsibilityLifecycleMachine` for a responsibility (open,
+//! delegate, name, record the decider, take over, and its version) and
+//! `WorkRulingLifecycleMachine` for a proposal and the ruling on it. This
+//! service states the request's shape, answers a replayed key, reads the
+//! stored records and the WorkGraph, gives the machine the facts as they
+//! came out, asks the host where the machine asks for an answer by name,
+//! and commits the move the machine answers inside the host's hold of
+//! every answer that move stands on. The item an open or a delegation
+//! stands on being held is read again by the store, inside that commit
+//! ([`WorkRegisterHeldWork`](crate::WorkRegisterHeldWork)): a claim that
+//! moved since the service looked admits nothing.
+//!
+//! Who may do what:
+//!
+//! - **Open**: a party that holds the piece of work (its claim on the item).
+//!   A mob member opens only as the seat the host seats NOW, on the host's
+//!   answer held across the commit: the claim is held under the member's
+//!   key, which names no seat, so a seat of the same name that the host
+//!   does not seat opens nothing. What this does not exclude, because it
+//!   is the item's own rule and not the register's: the claim records no
+//!   seat, so the member's current seat holds what an earlier seat of the
+//!   same key claimed, and may open the responsibility for it. No
+//!   register fact passes to it that way: none existed.
+//! - **Delegate, name a participant, record the decider**: the responsible
+//!   party only. A delegated child is a child item of the responsibility's
+//!   work, held by the party it was delegated to; the parent responsibility
+//!   is left as it is, and the child names it for good. The decider is
+//!   recorded only on the host's answer that the party holds a decision
+//!   grant for that scope and work.
+//! - **Propose and answer**: every party that takes part (responsible,
+//!   decider, consulted, informed). A proposal and an answer are recorded
+//!   with the first of those roles the party has, as its readback says it.
+//!   An answer decides nothing.
+//! - **Rule**: the decider the host bound, and nobody else: a consulted or
+//!   an informed participant and the responsible party are refused
+//!   `not_the_decider` and nothing is written. The proposal's scope must be
+//!   covered by the scope the decider is bound for, and the host must still
+//!   answer, held across the commit, that the decider holds a grant for it.
+//!   A ruling that replaces an earlier one leaves that one in the register,
+//!   marked superseded, in the same commit; its proposal covers the
+//!   replaced ruling's scope and affected work.
+//! - **Take over**: the member the host seated on the responsibility. It
+//!   becomes the responsible party; the earlier one is kept as its
+//!   predecessor. It was in none of the responsibility's inputs, so it
+//!   first reads what it must name, the id and the version, on the host's
+//!   answer that it succeeds ([`WorkRegisterService::succession_for_work`]);
+//!   the take-over then names that version, so a take-over and an input
+//!   of the earlier seat made on one version commit exactly once. A party
+//!   that does not succeed is answered `not_the_successor` whether or not
+//!   a responsibility stands for the work, and the other side of an
+//!   exchange is no party of the register here either.
+//! - **Read**: a party that takes part reads the responsibility whole
+//!   ([`WorkRegisterReadback`]); anybody else is answered as if there were
+//!   none.
+//!
+//! A refused input writes nothing: no record, no key, no ledger entry.
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+
+use crate::WorkGraphError;
+use crate::order::{WorkActor, WorkMemberSeat, WorkOrderDesignation, WorkOrderParty};
+use crate::order_service::{WorkOrderHoldAnswer, holds_item};
+use crate::register::{
+    WorkDeciderBinding, WorkDecisionGrant, WorkDecisionGrantAnswer, WorkDecisionScope,
+    WorkDelegationRead, WorkParticipant, WorkParticipantRole, WorkProposal, WorkProposalAnswer,
+    WorkProposalId, WorkProposalState, WorkRegisterError, WorkRegisterEvent, WorkRegisterInput,
+    WorkRegisterOutcome, WorkRegisterReadback, WorkRegisterReceipt, WorkRegisterRefusal,
+    WorkRegisterRequest, WorkRegisterRole, WorkRegisterSeatAnswer, WorkResponsibility,
+    WorkResponsibilityId, WorkResponsibilityState, WorkResponsibilityTenure, WorkRuling,
+    WorkRulingException, WorkRulingId, WorkRulingRead, WorkRulingState, WorkSuccessionAnswer,
+    WorkSuccessionRead, WorkSuccessionUseAnswer, WorkVerdict,
+};
+use crate::register_lifecycle::{
+    self, BindingGrant, Carried, FactsNeeded, GrantAnswer, HolderRelation, PartyKind, Replaced,
+    ResponsibilityAnswer, ResponsibilityFacts, ResponsibilityInput, RulingAnswer, RulingInput,
+    RulingPhase, SeatFact, StandingFact, SuccessionFact, SuccessionUseFact,
+};
+use crate::register_store::{
+    WorkRegisterCommitHold, WorkRegisterHeldStepOutcome, WorkRegisterHeldWork,
+    WorkRegisterStepCommit, WorkRegisterStepOutcome, WorkRegisterStore,
+};
+use crate::service::WorkGraphService;
+use crate::types::{WorkAdmission, WorkEdgeKind, WorkItemId, WorkNamespace, WorkOwnerKey};
+
+/// The answers about register inputs that only the host has.
+///
+/// Every method is required and none has a default: a reading that was not
+/// made is never a negative fact, so a host that implements this trait, or
+/// wraps another host's answers, says each answer itself. A host that
+/// cannot read what an answer stands on says so by the answer's own
+/// "not known" value, and the register refuses that input as not known,
+/// with nothing written; it never answers "no" in its place.
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+pub trait WorkRegisterHostFacts: Send + Sync {
+    /// The seat the local mob member named by `key` holds now.
+    async fn member_seat(&self, key: &WorkOwnerKey) -> WorkRegisterSeatAnswer;
+
+    /// Whether `party` holds a decision grant that covers `scope` for
+    /// `work`, and which grant, from which source. The host answers from
+    /// its own grants; the register never reads one.
+    async fn decision_grant(
+        &self,
+        party: &WorkOrderParty,
+        work: &WorkItemId,
+        scope: &WorkDecisionScope,
+    ) -> WorkDecisionGrantAnswer;
+
+    /// Whether the host seated `later` on the responsibility for `work`
+    /// that `earlier` held. The host answers from its own record of seats
+    /// and assignments, never from the two parties sharing a name.
+    async fn succession(
+        &self,
+        work: &WorkItemId,
+        earlier: &WorkOrderParty,
+        later: &WorkOrderParty,
+    ) -> WorkSuccessionAnswer;
+
+    /// Write, in the host's own record, that a take-over uses the
+    /// succession of `later` to the responsibility for `work` that
+    /// `earlier` held, by the host's row of `generation`: the generation
+    /// this host answered in [`WorkSuccessionAnswer::Succeeds`].
+    ///
+    /// The register asks this once per take-over, after the host answered
+    /// that the party succeeds and BEFORE anything of the take-over is
+    /// written; a take-over is made only on
+    /// [`WorkSuccessionUseAnswer::Written`]. The host's record decides:
+    /// it refuses a row it does not hold at that generation, a row a
+    /// take-over used already and a row whose release is owed. A host
+    /// that serves no such write answers
+    /// [`WorkSuccessionUseAnswer::NotServed`], and a host that cannot say
+    /// whether the write stands answers
+    /// [`WorkSuccessionUseAnswer::NotKnown`]: it never answers `Written`
+    /// for a write it did not see end, and never a refusal for one it
+    /// could not make.
+    ///
+    /// The host finds the row from its own record of the succession, not
+    /// from a name the caller supplies. It is called outside the store's
+    /// write boundary and may wait on the host's record.
+    async fn use_succession(
+        &self,
+        work: &WorkItemId,
+        earlier: &WorkOrderParty,
+        later: &WorkOrderParty,
+        generation: u64,
+    ) -> WorkSuccessionUseAnswer;
+
+    /// Invoke `commit` exactly once while this host would still give
+    /// EVERY one of `answers`, and answer
+    /// [`WorkOrderHoldAnswer::Held`]; or answer without invoking it:
+    /// [`WorkOrderHoldAnswer::NotCurrent`] where one of them is no longer
+    /// its answer, [`WorkOrderHoldAnswer::CouldNotHold`] where it could
+    /// not hold them across the commit now and read no change of one.
+    ///
+    /// The store calls this inside its write boundary: do not call back
+    /// into the register or the WorkGraph store here. Each answer that
+    /// invokes nothing is a statement of this host ("an answer changed",
+    /// "I could not hold them now"): a host that never holds its answers
+    /// across a commit admits no input that stands on one of them, and
+    /// says in its own implementation which of the two it answers.
+    fn commit_while_current(
+        &self,
+        answers: &[WorkRegisterHostAnswer],
+        commit: &mut dyn FnMut(),
+    ) -> WorkOrderHoldAnswer;
+}
+
+/// What a host answered about one fact a register input stands on: a
+/// value [`WorkRegisterHostFacts::commit_while_current`] is asked to hold.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum WorkRegisterHostAnswer {
+    /// The member `key` sits in `seat`.
+    #[non_exhaustive]
+    Seat {
+        /// The member's owner key.
+        key: WorkOwnerKey,
+        /// The seat the host answered.
+        seat: WorkMemberSeat,
+    },
+    /// `party` holds `grant`, which covers `scope` for `work`.
+    #[non_exhaustive]
+    Grant {
+        /// The party.
+        party: WorkOrderParty,
+        /// The work.
+        work: WorkItemId,
+        /// The scope asked about.
+        scope: WorkDecisionScope,
+        /// The grant the host answered.
+        grant: WorkDecisionGrant,
+    },
+    /// The host seated `later` on the responsibility for `work` that
+    /// `earlier` held, by its row of `generation`, and that row stands in
+    /// its record as USED: a take-over is committed only after its use
+    /// was written, so the answer it is held on is the used row and the
+    /// later party's seat.
+    #[non_exhaustive]
+    Succession {
+        /// The work.
+        work: WorkItemId,
+        /// The earlier responsible party.
+        earlier: WorkOrderParty,
+        /// The party the host seated on it.
+        later: WorkOrderParty,
+        /// The generation of the host's row that answered: a succession
+        /// the host recorded again for the same work and parties is
+        /// another generation, and does not hold this answer.
+        generation: u64,
+    },
+}
+
+/// The host's answers one register input stands on, held across its
+/// commit.
+struct HeldAnswers<'a> {
+    facts: &'a dyn WorkRegisterHostFacts,
+    answers: &'a [WorkRegisterHostAnswer],
+}
+
+impl WorkRegisterCommitHold for HeldAnswers<'_> {
+    fn commit_while_current(&self, commit: &mut dyn FnMut()) -> WorkOrderHoldAnswer {
+        self.facts.commit_while_current(self.answers, commit)
+    }
+}
+
+fn replay_outcome(recorded: WorkRegisterReceipt, digest: &str) -> WorkRegisterOutcome {
+    if recorded.identity.request_digest == digest {
+        WorkRegisterOutcome::Replayed { receipt: recorded }
+    } else {
+        WorkRegisterOutcome::Conflict {
+            input_key: recorded.identity.key,
+            step: recorded.step,
+        }
+    }
+}
+
+/// How often an input is given to its machine at most: once, and once
+/// more for every fact the machine can ask for.
+const STAGES: usize = 4;
+
+/// Whether the register's own record of `responsibility` holds a take-over
+/// made on the host's succession row of `generation`, from the party that
+/// is responsible now to `later`: a closed tenure of the responsible party
+/// that records that generation and that `later` followed.
+///
+/// A tenure with no recorded generation records no use, whatever the
+/// generation asked about is.
+pub(crate) fn taken_on(
+    responsibility: &WorkResponsibility,
+    later: &WorkOrderParty,
+    generation: u64,
+) -> bool {
+    let tenures = &responsibility.predecessors;
+    tenures.iter().enumerate().any(|(at, tenure)| {
+        let followed_by = tenures
+            .get(at + 1)
+            .map_or(&responsibility.responsible, |next| &next.party);
+        tenure.succession_generation == Some(generation)
+            && tenure.party == responsibility.responsible
+            && followed_by == later
+    })
+}
+
+/// A party a request designates, as far as it is pinned.
+struct Designated {
+    kind: PartyKind,
+    /// The host's answer about a named member's seat, once asked.
+    seat: SeatFact,
+    /// The pinned party: an owner that is no mob member from the start,
+    /// a mob member once the host answered a seat.
+    party: Option<WorkOrderParty>,
+    /// The host's answer to hold across the commit.
+    held: Option<WorkRegisterHostAnswer>,
+}
+
+/// What one input writes, before its receipt and ledger entry are made.
+struct Writes {
+    responsibility: WorkResponsibility,
+    expected_version: Option<u64>,
+    child: Option<WorkResponsibility>,
+    proposal: Option<WorkProposal>,
+    rulings: Vec<WorkRuling>,
+    proposal_id: Option<WorkProposalId>,
+    ruling_id: Option<WorkRulingId>,
+    supersedes: Option<WorkRulingId>,
+    held: Vec<WorkRegisterHostAnswer>,
+    /// The work the input stands on being held, read inside the commit.
+    held_work: Vec<WorkRegisterHeldWork>,
+}
+
+impl Writes {
+    fn of(responsibility: WorkResponsibility, expected_version: Option<u64>) -> Self {
+        Self {
+            responsibility,
+            expected_version,
+            child: None,
+            proposal: None,
+            rulings: Vec::new(),
+            proposal_id: None,
+            ruling_id: None,
+            supersedes: None,
+            held: Vec::new(),
+            held_work: Vec::new(),
+        }
+    }
+}
+
+/// The responsibility register of one WorkGraph realm and namespace.
+#[derive(Clone)]
+pub struct WorkRegisterService {
+    graph: WorkGraphService,
+    store: Arc<dyn WorkRegisterStore>,
+    actor: Option<WorkActor>,
+    host: Option<Arc<dyn WorkRegisterHostFacts>>,
+}
+
+impl WorkRegisterService {
+    /// The register of `graph`'s realm and namespace, kept in `store`.
+    /// Bound to no actor and with no host answers: it admits nothing yet.
+    pub fn new(graph: WorkGraphService, store: Arc<dyn WorkRegisterStore>) -> Self {
+        Self {
+            graph,
+            store,
+            actor: None,
+            host: None,
+        }
+    }
+
+    /// The same register, bound to the party the host established. Only
+    /// host code calls this.
+    #[must_use]
+    pub fn bound_to(mut self, actor: WorkActor) -> Self {
+        self.actor = Some(actor);
+        self
+    }
+
+    /// Keep the paired store and pinned party, but judge items by the
+    /// audience the surface resolved for this call.
+    pub(crate) fn for_item_reader(&self, grant: &crate::WorkGraphAudienceGrant) -> Self {
+        let mut bound = self.clone();
+        bound.graph = bound.graph.with_audience_grant(grant.clone());
+        bound
+    }
+
+    /// The same register, with the host's answers installed.
+    #[must_use]
+    pub fn with_host_facts(mut self, facts: Arc<dyn WorkRegisterHostFacts>) -> Self {
+        self.host = Some(facts);
+        self
+    }
+
+    fn actor(&self) -> Result<&WorkActor, WorkRegisterError> {
+        self.actor
+            .as_ref()
+            .ok_or_else(|| WorkRegisterRefusal::ActorRequired.into())
+    }
+
+    fn scope(&self) -> Result<(String, WorkNamespace), WorkRegisterError> {
+        Ok(self.graph.scope(None, None)?)
+    }
+
+    fn item_ref(&self, work: &WorkItemId) -> Result<crate::types::WorkItemRef, WorkRegisterError> {
+        let (realm_id, namespace) = self.scope()?;
+        Ok(crate::types::WorkItemRef {
+            realm_id,
+            namespace,
+            item_id: work.clone(),
+        })
+    }
+
+    /// Check the work named by a record without returning its id in a
+    /// refusal to the caller that named only the record.
+    async fn given_work(&self, work: &WorkItemId) -> Result<bool, WorkRegisterError> {
+        Ok(self
+            .graph
+            .reader_is_given_after_reading(&self.item_ref(work)?)
+            .await?)
+    }
+
+    async fn given_affected_work(&self, work: &[WorkItemId]) -> Result<bool, WorkRegisterError> {
+        for id in work {
+            if !self.given_work(id).await? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// All the work behind this answer must be visible together. The caller
+    /// named a responsibility, so do not identify an item it cannot read.
+    async fn require_answer_work(
+        &self,
+        owner: &WorkResponsibility,
+        related: &BTreeSet<WorkItemId>,
+    ) -> Result<(), WorkRegisterError> {
+        let (realm, namespace) = self.scope()?;
+        if self
+            .graph
+            .reader_is_given_work_together(&realm, &namespace, &owner.work, related)
+            .await?
+        {
+            Ok(())
+        } else {
+            Err(WorkRegisterRefusal::ResponsibilityNotFound.into())
+        }
+    }
+
+    /// A register role grants no item audience. For a limited reader,
+    /// bracket the record read by the graph's judgment, just as a binding
+    /// read is bracketed. No store error is treated as an absent row.
+    async fn as_given(
+        &self,
+        row: Option<WorkResponsibility>,
+    ) -> Result<Option<WorkResponsibility>, WorkRegisterError> {
+        let Some(first) = row else { return Ok(None) };
+        let work = self.item_ref(&first.work)?;
+        if !self.graph.an_audience_could_hide(&work).await? {
+            return Ok(Some(first));
+        }
+        if !self.graph.reader_is_given_after_reading(&work).await? {
+            return Ok(None);
+        }
+        let Some(second) = self
+            .store
+            .responsibility(&work.realm_id, &work.namespace, &first.id)
+            .await?
+        else {
+            return Ok(None);
+        };
+        if second.work != first.work || !self.graph.reader_is_given_after_reading(&work).await? {
+            return Ok(None);
+        }
+        Ok(Some(second))
+    }
+
+    async fn by_work_as_given(
+        &self,
+        work: &WorkItemId,
+    ) -> Result<Option<WorkResponsibility>, WorkRegisterError> {
+        let (realm_id, namespace) = self.scope()?;
+        let row = self
+            .store
+            .responsibility_for_work(&realm_id, &namespace, work)
+            .await?;
+        self.as_given(row).await
+    }
+
+    /// The responsibility `id` and the role the bound actor has in it. A
+    /// party that takes no part is answered as if there were none.
+    async fn load(
+        &self,
+        id: &WorkResponsibilityId,
+    ) -> Result<(WorkResponsibility, WorkRegisterRole), WorkRegisterError> {
+        let actor = self.actor()?;
+        let Some(responsibility) = self.taken_part_in(id, actor).await? else {
+            return Err(WorkRegisterRefusal::ResponsibilityNotFound.into());
+        };
+        let Some(role) = responsibility.role_of(actor.party()) else {
+            return Err(WorkRegisterRefusal::ResponsibilityNotFound.into());
+        };
+        Ok((responsibility, role))
+    }
+
+    /// Whether the local owner `key` holds the item `work` now.
+    async fn holds(
+        &self,
+        key: &WorkOwnerKey,
+        work: &WorkItemId,
+    ) -> Result<bool, WorkRegisterError> {
+        let (realm_id, namespace) = self.scope()?;
+        let item = match self
+            .graph
+            .get(Some(realm_id), Some(namespace), work.clone())
+            .await
+        {
+            Ok(item) => item,
+            // An absent item and an item this reader cannot see supply the same
+            // holder fact. The register machine decides the refusal in either case.
+            Err(WorkGraphError::NotFound { .. }) => return Ok(false),
+            Err(error) => return Err(error.into()),
+        };
+        let now = self.graph.store().get_store_time_utc().await?;
+        Ok(holds_item(&item, key, now))
+    }
+
+    /// The work under `responsibility`: its own, and the work of every
+    /// responsibility delegated under it, directly or further down.
+    async fn work_under(
+        &self,
+        responsibility: &WorkResponsibility,
+    ) -> Result<BTreeSet<WorkItemId>, WorkRegisterError> {
+        let (realm_id, namespace) = self.scope()?;
+        let mut work = BTreeSet::from([responsibility.work.clone()]);
+        let mut seen = BTreeSet::from([responsibility.id.clone()]);
+        let mut next = vec![responsibility.id.clone()];
+        while let Some(parent) = next.pop() {
+            for child in self
+                .store
+                .delegated_under(&realm_id, &namespace, &parent)
+                .await?
+            {
+                if seen.insert(child.id.clone()) {
+                    work.insert(child.work);
+                    next.push(child.id);
+                }
+            }
+        }
+        Ok(work)
+    }
+
+    /// A duplicate key is a read of an immutable receipt, not another input.
+    /// A later unrelated delegation need not be visible to read this receipt.
+    async fn replay_in_seat(
+        &self,
+        receipt: WorkRegisterReceipt,
+        digest: &str,
+    ) -> Result<WorkRegisterOutcome, WorkRegisterError> {
+        self.require_replay_reader(&receipt).await?;
+        Ok(replay_outcome(receipt, digest))
+    }
+
+    /// Check the historical receipt, independently of any full readback.
+    pub(crate) async fn require_replay_reader(
+        &self,
+        receipt: &WorkRegisterReceipt,
+    ) -> Result<(), WorkRegisterError> {
+        self.bound_seat_stands().await?;
+        self.check_receipt_reader(receipt)
+            .await
+            .map_err(|error| match error {
+                WorkRegisterError::Graph(WorkGraphError::NotFound { .. }) => {
+                    WorkRegisterRefusal::ResponsibilityNotFound.into()
+                }
+                other => other,
+            })?;
+        self.bound_seat_stands().await
+    }
+
+    async fn check_receipt_reader(
+        &self,
+        receipt: &WorkRegisterReceipt,
+    ) -> Result<(), WorkRegisterError> {
+        let owner = &receipt.responsibility_id;
+        let (realm, namespace) = self.scope()?;
+        let names_other_records = receipt.child_id.is_some()
+            || receipt.proposal_id.is_some()
+            || receipt.ruling_id.is_some()
+            || receipt.supersedes.is_some();
+        let (first, _) = self.load(owner).await?;
+        // An open receipt names only the owner. For other receipts the named
+        // records must exist under that owner even in an unrestricted scope.
+        if !names_other_records {
+            return Ok(());
+        }
+
+        let mut related = BTreeSet::new();
+        if let Some(id) = &receipt.child_id {
+            let child = self
+                .store
+                .responsibility(&realm, &namespace, id)
+                .await?
+                .filter(|row| row.parent.as_ref() == Some(owner))
+                .ok_or(WorkRegisterRefusal::ResponsibilityNotFound)?;
+            related.insert(child.work);
+        }
+        if let Some(id) = &receipt.proposal_id {
+            let proposal = self
+                .store
+                .proposal(&realm, &namespace, id)
+                .await?
+                .filter(|row| &row.responsibility == owner)
+                .ok_or(WorkRegisterRefusal::ResponsibilityNotFound)?;
+            related.extend(proposal.affects);
+        }
+        for id in receipt.ruling_id.iter().chain(&receipt.supersedes) {
+            let ruling = self
+                .store
+                .ruling(&realm, &namespace, id)
+                .await?
+                .filter(|row| &row.responsibility == owner)
+                .ok_or(WorkRegisterRefusal::ResponsibilityNotFound)?;
+            related.extend(ruling_work(&ruling).cloned());
+        }
+        // The receipt describes an earlier write. Recheck current participation
+        // and judge only that receipt's work together, not the current version
+        // or every item in a full readback.
+        let (current, _) = self.load(owner).await?;
+        if current.work != first.work {
+            return Err(WorkRegisterRefusal::ResponsibilityNotFound.into());
+        }
+        self.require_answer_work(&current, &related).await
+    }
+
+    /// Make one keyed input to the register.
+    pub async fn input(
+        &self,
+        request: WorkRegisterRequest,
+    ) -> Result<WorkRegisterOutcome, WorkRegisterError> {
+        let actor = self.actor()?.clone();
+        request.input.validate()?;
+        let (realm_id, namespace) = self.scope()?;
+        let digest = request.input.digest(&realm_id, &namespace, actor.party());
+        if let Some(recorded) = self
+            .store
+            .register_input(&realm_id, &namespace, actor.party(), &request.key)
+            .await?
+        {
+            return self.replay_in_seat(recorded, &digest).await;
+        }
+        let now = self.store.register_time_utc().await?;
+        let step = request.input.step();
+        let writes = match request.input {
+            WorkRegisterInput::Open { work } => self.open(&actor, work, now).await?,
+            WorkRegisterInput::Delegate {
+                responsibility,
+                expected_version,
+                child_work,
+                to,
+            } => {
+                self.delegate(
+                    &actor,
+                    &responsibility,
+                    expected_version,
+                    child_work,
+                    &to,
+                    now,
+                )
+                .await?
+            }
+            WorkRegisterInput::Name {
+                responsibility,
+                expected_version,
+                participant,
+                role,
+            } => {
+                self.name(
+                    &actor,
+                    &responsibility,
+                    expected_version,
+                    &participant,
+                    role,
+                    now,
+                )
+                .await?
+            }
+            WorkRegisterInput::BindDecider {
+                responsibility,
+                expected_version,
+                decider,
+                scope,
+            } => {
+                self.bind_decider(
+                    &actor,
+                    &responsibility,
+                    expected_version,
+                    &decider,
+                    scope,
+                    now,
+                )
+                .await?
+            }
+            WorkRegisterInput::Propose {
+                responsibility,
+                expected_version,
+                scope,
+                affects,
+                question,
+            } => {
+                self.propose(
+                    &actor,
+                    &responsibility,
+                    expected_version,
+                    scope,
+                    affects,
+                    question,
+                    now,
+                )
+                .await?
+            }
+            WorkRegisterInput::Answer {
+                responsibility,
+                expected_version,
+                proposal,
+                text,
+            } => {
+                self.answer(
+                    &actor,
+                    &responsibility,
+                    expected_version,
+                    &proposal,
+                    text,
+                    now,
+                )
+                .await?
+            }
+            WorkRegisterInput::Rule {
+                responsibility,
+                expected_version,
+                proposal,
+                verdict,
+                statement,
+                exceptions,
+                supersedes,
+            } => {
+                self.rule(
+                    &actor,
+                    &responsibility,
+                    expected_version,
+                    &proposal,
+                    Ruled {
+                        verdict,
+                        statement,
+                        exceptions,
+                        supersedes,
+                    },
+                    now,
+                )
+                .await?
+            }
+            WorkRegisterInput::TakeOver {
+                work,
+                expected_version,
+            } => self.take_over(&actor, &work, expected_version, now).await?,
+        };
+        let receipt = WorkRegisterReceipt {
+            responsibility_id: writes.responsibility.id.clone(),
+            responsibility_version: writes.responsibility.version,
+            step,
+            child_id: writes.child.as_ref().map(|child| child.id.clone()),
+            proposal_id: writes.proposal_id.clone(),
+            ruling_id: writes.ruling_id.clone(),
+            supersedes: writes.supersedes.clone(),
+            identity: WorkAdmission {
+                key: request.key,
+                request_digest: digest.clone(),
+            },
+            at: now,
+        };
+        let event = WorkRegisterEvent {
+            seq: 0,
+            realm_id,
+            namespace,
+            responsibility_id: receipt.responsibility_id.clone(),
+            responsibility_version: receipt.responsibility_version,
+            step,
+            actor: actor.record(),
+            proposal_id: receipt.proposal_id.clone(),
+            ruling_id: receipt.ruling_id.clone(),
+            at: now,
+        };
+        let expected_version = writes.expected_version;
+        let commit = WorkRegisterStepCommit {
+            caller: actor.party().clone(),
+            receipt: receipt.clone(),
+            responsibility: writes.responsibility,
+            expected_version,
+            held_work: writes.held_work,
+            item_reader: Some(self.graph.audience_grant().clone()),
+            child: writes.child,
+            proposal: writes.proposal,
+            rulings: writes.rulings,
+            event,
+        };
+        let outcome = if writes.held.is_empty() {
+            self.store.commit_step(commit, None).await
+        } else {
+            let Some(host) = &self.host else {
+                return Err(WorkRegisterRefusal::AuthorityNotLive.into());
+            };
+            let hold = HeldAnswers {
+                facts: host.as_ref(),
+                answers: &writes.held,
+            };
+            self.store.commit_step(commit, Some(&hold)).await
+        }
+        .map_err(|error| match error {
+            // A step can discover an affected item through a responsibility,
+            // proposal or ruling. Its id is not part of the caller's input.
+            WorkGraphError::NotFound { .. } => {
+                WorkRegisterError::from(WorkRegisterRefusal::ResponsibilityNotFound)
+            }
+            other => WorkRegisterError::from(other),
+        })?;
+        match outcome {
+            WorkRegisterHeldStepOutcome::Step(WorkRegisterStepOutcome::Committed) => {
+                Ok(WorkRegisterOutcome::Committed { receipt })
+            }
+            WorkRegisterHeldStepOutcome::Step(WorkRegisterStepOutcome::KeyRecorded(recorded)) => {
+                self.replay_in_seat(recorded, &digest).await
+            }
+            WorkRegisterHeldStepOutcome::Step(WorkRegisterStepOutcome::VersionMoved(stored)) => {
+                match (expected_version, stored) {
+                    (Some(expected), Some(stored)) => {
+                        // The store judged the version inside the hold. That
+                        // succession is evidence only for its exact predecessor
+                        // and only if this register has not taken it already.
+                        let held_successor = step == crate::WorkRegisterStep::TakeOver
+                            && writes.held.iter().any(|answer| matches!(answer,
+                                WorkRegisterHostAnswer::Succession { work, earlier, later, generation }
+                                    if work == &stored.work && earlier == &stored.responsible
+                                        && later == actor.party() && !taken_on(&stored, later, *generation)
+                            ));
+                        if stored.role_of(actor.party()).is_none() && !held_successor {
+                            return Err(WorkRegisterRefusal::ResponsibilityNotFound.into());
+                        }
+                        Err(WorkRegisterRefusal::StaleRegisterVersion {
+                            expected,
+                            current: stored.version,
+                        }
+                        .into())
+                    }
+                    _ => Err(register_lifecycle::fault(
+                        "the register store answered a version for a responsibility the step did not expect",
+                    )),
+                }
+            }
+            WorkRegisterHeldStepOutcome::Step(WorkRegisterStepOutcome::WorkTaken(_)) => {
+                Err(WorkRegisterRefusal::ResponsibilityExists.into())
+            }
+            // The item was held when the service looked and is not at the
+            // commit: the answer the lifecycle gives a party that does not
+            // hold the work.
+            WorkRegisterHeldStepOutcome::Step(WorkRegisterStepOutcome::WorkNotHeld(_)) => {
+                Err(WorkRegisterRefusal::WorkNotHeld.into())
+            }
+            WorkRegisterHeldStepOutcome::NotCurrent => {
+                Err(WorkRegisterRefusal::AuthorityNotLive.into())
+            }
+            WorkRegisterHeldStepOutcome::CouldNotHold => {
+                Err(WorkRegisterRefusal::AuthorityNotKnown.into())
+            }
+        }
+    }
+
+    /// The party `designation` names, as far as it is pinned before the
+    /// host is asked: an owner that is no mob member is the party it
+    /// names; a mob member waits for the host's seat; the other side of
+    /// an exchange is no party of the register, which the machine says.
+    fn designated(designation: &WorkOrderDesignation) -> Result<Designated, WorkRegisterError> {
+        let kind = register_lifecycle::kind_of_designation(designation);
+        let party = match (kind, designation) {
+            (PartyKind::Principal, WorkOrderDesignation::Local { key }) => {
+                Some(WorkOrderParty::local(key.clone())?)
+            }
+            _ => None,
+        };
+        Ok(Designated {
+            kind,
+            seat: SeatFact::NotAsked,
+            party,
+            held: None,
+        })
+    }
+
+    /// The host's answer about the seat of the member `designation`
+    /// names, asked where the machine asked for it and once.
+    async fn ask_seat(
+        &self,
+        designation: &WorkOrderDesignation,
+        designated: &mut Designated,
+    ) -> Result<(), WorkRegisterError> {
+        let (Some(host), WorkOrderDesignation::Local { key }, SeatFact::NotAsked) =
+            (&self.host, designation, designated.seat)
+        else {
+            return Err(register_lifecycle::fault(
+                "the responsibility lifecycle asked for a seat that no host answers, of no member, or twice",
+            ));
+        };
+        match host.member_seat(key).await {
+            WorkRegisterSeatAnswer::Seated(seat) => {
+                designated.seat = SeatFact::Seated;
+                designated.party = Some(WorkOrderParty::mob_member(key.clone(), seat)?);
+                designated.held = Some(WorkRegisterHostAnswer::Seat {
+                    key: key.clone(),
+                    seat,
+                });
+            }
+            WorkRegisterSeatAnswer::NotSeated => designated.seat = SeatFact::NotSeated,
+            WorkRegisterSeatAnswer::NotKnown => designated.seat = SeatFact::NotKnown,
+        }
+        Ok(())
+    }
+
+    async fn open(
+        &self,
+        actor: &WorkActor,
+        work: WorkItemId,
+        now: DateTime<Utc>,
+    ) -> Result<Writes, WorkRegisterError> {
+        let (realm_id, namespace) = self.scope()?;
+        let holds_work = match actor.owner_key() {
+            Some(key) => self.holds(key, &work).await?,
+            None => false,
+        };
+        let stands = self.by_work_as_given(&work).await?;
+        let state = register_lifecycle::standing_state_of(stands.as_ref())?;
+        let actor_kind = register_lifecycle::kind_of_party(actor.party());
+        // The opener's own seat as the host seats it now: asked where the
+        // machine asks, held across the commit where it is the seat the
+        // actor is bound in.
+        let mut own_seat = StandingFact::NotAsked;
+        let mut held = None;
+        for _ in 0..STAGES {
+            match register_lifecycle::apply_responsibility(
+                &state,
+                ResponsibilityInput::Open {
+                    bound: true,
+                    actor_kind,
+                    host_answers_installed: self.host.is_some(),
+                    standing: own_seat,
+                    holds_work,
+                },
+            )? {
+                ResponsibilityAnswer::Facts(ResponsibilityFacts::ActorSeat) => {
+                    let (Some(host), Some(key), Some(bound_in), StandingFact::NotAsked) = (
+                        &self.host,
+                        actor.owner_key(),
+                        actor.party().seat(),
+                        own_seat,
+                    ) else {
+                        return Err(register_lifecycle::fault(
+                            "the responsibility lifecycle asked for the seat of an actor that has none, of no host, or twice",
+                        ));
+                    };
+                    match host.member_seat(key).await {
+                        WorkRegisterSeatAnswer::Seated(seat) if seat == bound_in => {
+                            own_seat = StandingFact::Current;
+                            held = Some(WorkRegisterHostAnswer::Seat {
+                                key: key.clone(),
+                                seat,
+                            });
+                        }
+                        WorkRegisterSeatAnswer::Seated(_) | WorkRegisterSeatAnswer::NotSeated => {
+                            own_seat = StandingFact::NotCurrent;
+                        }
+                        WorkRegisterSeatAnswer::NotKnown => own_seat = StandingFact::NotKnown,
+                    }
+                }
+                ResponsibilityAnswer::Moved {
+                    version,
+                    carries: Carried::Nothing,
+                } => {
+                    // The machine admitted the open on the opener holding
+                    // the work when the service looked; the commit reads
+                    // the item again, inside its own write boundary.
+                    let held_work = actor
+                        .owner_key()
+                        .map(|key| WorkRegisterHeldWork::new(work.clone(), key.clone()));
+                    let mut writes = Writes::of(
+                        WorkResponsibility {
+                            id: WorkResponsibilityId::generated(),
+                            realm_id,
+                            namespace,
+                            version,
+                            work,
+                            state: WorkResponsibilityState::Held,
+                            responsible: actor.party().clone(),
+                            predecessors: Vec::new(),
+                            parent: None,
+                            delegated_by: None,
+                            participants: Vec::new(),
+                            decider: None,
+                            created_at: now,
+                            updated_at: now,
+                        },
+                        None,
+                    );
+                    writes.held.extend(held);
+                    writes.held_work.extend(held_work);
+                    return Ok(writes);
+                }
+                other => {
+                    return Err(register_lifecycle::responsibility_stop(
+                        other, 0, 0, "an open",
+                    ));
+                }
+            }
+        }
+        Err(register_lifecycle::fault(
+            "the responsibility lifecycle kept asking for facts at an open",
+        ))
+    }
+
+    async fn delegate(
+        &self,
+        actor: &WorkActor,
+        id: &WorkResponsibilityId,
+        expected_version: u64,
+        child_work: WorkItemId,
+        to: &WorkOrderDesignation,
+        now: DateTime<Utc>,
+    ) -> Result<Writes, WorkRegisterError> {
+        let (realm_id, namespace) = self.scope()?;
+        let stored = self.taken_part_in(id, actor).await?;
+        let relation = register_lifecycle::holder_relation_of(stored.as_ref(), Some(actor.party()));
+        let state = register_lifecycle::standing_state_of(stored.as_ref())?;
+        let current = stored.as_ref().map_or(0, |stored| stored.version);
+        let is_child = match &stored {
+            Some(parent) if relation == HolderRelation::Responsible => self
+                .graph
+                .item_edges(&realm_id, &namespace, &parent.work)
+                .await?
+                .iter()
+                .any(|edge| {
+                    edge.kind == WorkEdgeKind::Parent
+                        && edge.from_id == child_work
+                        && edge.to_id == parent.work
+                }),
+            _ => false,
+        };
+        // Whether the child's own record can be created is that record's
+        // answer: the version it would be created at, or none. Only the
+        // responsible party delegates, so only for it is the record that
+        // stands for the child work read: anybody else is answered about
+        // the responsibility it named, and reads no other.
+        let child_stands = if relation == HolderRelation::Responsible {
+            // The caller names the child. No responsibility or holder
+            // answer about it is made from the unfiltered register.
+            self.graph
+                .get(
+                    Some(realm_id.clone()),
+                    Some(namespace.clone()),
+                    child_work.clone(),
+                )
+                .await?;
+            self.by_work_as_given(&child_work).await?
+        } else {
+            None
+        };
+        let child_version = match register_lifecycle::apply_responsibility(
+            &register_lifecycle::standing_state_of(child_stands.as_ref())?,
+            ResponsibilityInput::OpenDelegated,
+        )? {
+            ResponsibilityAnswer::Moved {
+                version,
+                carries: Carried::Nothing,
+            } => Some(version),
+            ResponsibilityAnswer::Refused(_) => None,
+            other => {
+                return Err(register_lifecycle::responsibility_stop(
+                    other,
+                    expected_version,
+                    current,
+                    "a delegated child",
+                ));
+            }
+        };
+        let mut designated = Self::designated(to)?;
+        for _ in 0..STAGES {
+            let delegate_holds = match designated
+                .party
+                .as_ref()
+                .and_then(WorkOrderParty::owner_key)
+            {
+                Some(key) if relation == HolderRelation::Responsible => {
+                    self.holds(key, &child_work).await?
+                }
+                _ => false,
+            };
+            match register_lifecycle::apply_responsibility(
+                &state,
+                ResponsibilityInput::Delegate {
+                    actor: relation,
+                    expected_version,
+                    is_child,
+                    party_kind: designated.kind,
+                    host_answers_installed: self.host.is_some(),
+                    seat: designated.seat,
+                    delegate_holds,
+                    child_free: child_version.is_some(),
+                },
+            )? {
+                ResponsibilityAnswer::Facts(ResponsibilityFacts::PartySeat) => {
+                    self.ask_seat(to, &mut designated).await?;
+                }
+                ResponsibilityAnswer::Moved {
+                    version,
+                    carries: Carried::DelegatedChild,
+                } => {
+                    let (Some(mut parent), Some(party), Some(child_version)) =
+                        (stored, designated.party, child_version)
+                    else {
+                        return Err(register_lifecycle::fault(
+                            "the responsibility lifecycle admitted a delegation with no parent, party or child",
+                        ));
+                    };
+                    parent.version = version;
+                    parent.updated_at = now;
+                    let child = WorkResponsibility {
+                        id: WorkResponsibilityId::generated(),
+                        realm_id,
+                        namespace,
+                        version: child_version,
+                        work: child_work,
+                        state: WorkResponsibilityState::Held,
+                        responsible: party,
+                        predecessors: Vec::new(),
+                        parent: Some(parent.id.clone()),
+                        delegated_by: Some(actor.record()),
+                        participants: Vec::new(),
+                        decider: None,
+                        created_at: now,
+                        updated_at: now,
+                    };
+                    let mut writes = Writes::of(parent, Some(expected_version));
+                    // The delegate held the child work when the service
+                    // looked; the commit reads the item again.
+                    writes.held_work.extend(
+                        child
+                            .responsible
+                            .owner_key()
+                            .map(|key| WorkRegisterHeldWork::new(child.work.clone(), key.clone())),
+                    );
+                    writes.child = Some(child);
+                    writes.held.extend(designated.held);
+                    return Ok(writes);
+                }
+                other => {
+                    return Err(register_lifecycle::responsibility_stop(
+                        other,
+                        expected_version,
+                        current,
+                        "a delegation",
+                    ));
+                }
+            }
+        }
+        Err(register_lifecycle::fault(
+            "the responsibility lifecycle kept asking for facts at a delegation",
+        ))
+    }
+
+    async fn name(
+        &self,
+        actor: &WorkActor,
+        id: &WorkResponsibilityId,
+        expected_version: u64,
+        participant: &WorkOrderDesignation,
+        role: WorkParticipantRole,
+        now: DateTime<Utc>,
+    ) -> Result<Writes, WorkRegisterError> {
+        let stored = self.taken_part_in(id, actor).await?;
+        let relation = register_lifecycle::holder_relation_of(stored.as_ref(), Some(actor.party()));
+        let state = register_lifecycle::standing_state_of(stored.as_ref())?;
+        let current = stored.as_ref().map_or(0, |stored| stored.version);
+        let mut designated = Self::designated(participant)?;
+        for _ in 0..STAGES {
+            let already_named = match (&stored, &designated.party) {
+                (Some(stored), Some(party)) => stored
+                    .participants
+                    .iter()
+                    .any(|named| named.role == role && &named.party == party),
+                _ => false,
+            };
+            match register_lifecycle::apply_responsibility(
+                &state,
+                ResponsibilityInput::Name {
+                    actor: relation,
+                    expected_version,
+                    party_kind: designated.kind,
+                    host_answers_installed: self.host.is_some(),
+                    seat: designated.seat,
+                    already_named,
+                },
+            )? {
+                ResponsibilityAnswer::Facts(ResponsibilityFacts::PartySeat) => {
+                    self.ask_seat(participant, &mut designated).await?;
+                }
+                ResponsibilityAnswer::Moved {
+                    version,
+                    carries: Carried::Participant,
+                } => {
+                    let (Some(mut responsibility), Some(party)) = (stored, designated.party) else {
+                        return Err(register_lifecycle::fault(
+                            "the responsibility lifecycle named a participant with no responsibility or party",
+                        ));
+                    };
+                    responsibility.version = version;
+                    responsibility.updated_at = now;
+                    responsibility.participants.push(WorkParticipant {
+                        party,
+                        role,
+                        named_by: actor.record(),
+                        at: now,
+                    });
+                    let mut writes = Writes::of(responsibility, Some(expected_version));
+                    writes.held.extend(designated.held);
+                    return Ok(writes);
+                }
+                other => {
+                    return Err(register_lifecycle::responsibility_stop(
+                        other,
+                        expected_version,
+                        current,
+                        "the naming of a participant",
+                    ));
+                }
+            }
+        }
+        Err(register_lifecycle::fault(
+            "the responsibility lifecycle kept asking for facts at the naming of a participant",
+        ))
+    }
+
+    async fn bind_decider(
+        &self,
+        actor: &WorkActor,
+        id: &WorkResponsibilityId,
+        expected_version: u64,
+        decider: &WorkOrderDesignation,
+        scope: WorkDecisionScope,
+        now: DateTime<Utc>,
+    ) -> Result<Writes, WorkRegisterError> {
+        let stored = self.taken_part_in(id, actor).await?;
+        let relation = register_lifecycle::holder_relation_of(stored.as_ref(), Some(actor.party()));
+        let state = register_lifecycle::standing_state_of(stored.as_ref())?;
+        let current = stored.as_ref().map_or(0, |stored| stored.version);
+        let mut designated = Self::designated(decider)?;
+        // The host's answer about the party's grant: asked where the
+        // machine asks, after the party is pinned.
+        let mut grant_fact = BindingGrant::NotAsked;
+        let mut grant = None;
+        for _ in 0..STAGES {
+            match register_lifecycle::apply_responsibility(
+                &state,
+                ResponsibilityInput::BindDecider {
+                    actor: relation,
+                    expected_version,
+                    party_kind: designated.kind,
+                    host_answers_installed: self.host.is_some(),
+                    seat: designated.seat,
+                    grant: grant_fact,
+                },
+            )? {
+                ResponsibilityAnswer::Facts(ResponsibilityFacts::PartySeat) => {
+                    self.ask_seat(decider, &mut designated).await?;
+                }
+                ResponsibilityAnswer::Facts(ResponsibilityFacts::DecisionGrant) => {
+                    let (Some(host), Some(responsibility), Some(party), BindingGrant::NotAsked) =
+                        (&self.host, &stored, &designated.party, grant_fact)
+                    else {
+                        return Err(register_lifecycle::fault(
+                            "the responsibility lifecycle asked for a grant with no host, responsibility or party, or twice",
+                        ));
+                    };
+                    match host
+                        .decision_grant(party, &responsibility.work, &scope)
+                        .await
+                    {
+                        WorkDecisionGrantAnswer::Granted(granted) => {
+                            grant_fact = BindingGrant::Granted;
+                            grant = Some(granted);
+                        }
+                        WorkDecisionGrantAnswer::NotGranted => {
+                            grant_fact = BindingGrant::NotGranted;
+                        }
+                        WorkDecisionGrantAnswer::NotKnown => grant_fact = BindingGrant::NotKnown,
+                    }
+                }
+                ResponsibilityAnswer::Moved {
+                    version,
+                    carries: Carried::Decider,
+                } => {
+                    let (Some(mut responsibility), Some(party), Some(grant)) =
+                        (stored, designated.party, grant)
+                    else {
+                        return Err(register_lifecycle::fault(
+                            "the responsibility lifecycle recorded a decider with no responsibility, party or grant",
+                        ));
+                    };
+                    let mut held: Vec<WorkRegisterHostAnswer> =
+                        designated.held.into_iter().collect();
+                    held.push(WorkRegisterHostAnswer::Grant {
+                        party: party.clone(),
+                        work: responsibility.work.clone(),
+                        scope: scope.clone(),
+                        grant: grant.clone(),
+                    });
+                    responsibility.version = version;
+                    responsibility.updated_at = now;
+                    responsibility.decider = Some(WorkDeciderBinding {
+                        party,
+                        scope,
+                        grant,
+                        bound_by: actor.record(),
+                        at: now,
+                    });
+                    let mut writes = Writes::of(responsibility, Some(expected_version));
+                    writes.held = held;
+                    return Ok(writes);
+                }
+                other => {
+                    return Err(register_lifecycle::responsibility_stop(
+                        other,
+                        expected_version,
+                        current,
+                        "the binding of a decider",
+                    ));
+                }
+            }
+        }
+        Err(register_lifecycle::fault(
+            "the responsibility lifecycle kept asking for facts at the binding of a decider",
+        ))
+    }
+
+    /// The responsibility as `actor` takes part in it: none for a party
+    /// that takes no part. The records an input names are looked up under
+    /// it, so a caller with no part causes no read of a proposal or a
+    /// ruling: what it names is none to it, as the responsibility is.
+    fn as_party<'a>(
+        stored: Option<&'a WorkResponsibility>,
+        actor: &WorkActor,
+    ) -> Option<&'a WorkResponsibility> {
+        stored.filter(|responsibility| responsibility.role_of(actor.party()).is_some())
+    }
+
+    /// The stored responsibility `id` where `actor` takes part in it, and
+    /// none otherwise: the owned form of [`Self::as_party`], for an input
+    /// on the responsibility itself. A caller with no part is given
+    /// nothing of the record, so its machine state is not rebuilt for it:
+    /// the input is decided as if there were none, and a record that is no
+    /// state of the lifecycle is a fault only to a party that takes part.
+    async fn taken_part_in(
+        &self,
+        id: &WorkResponsibilityId,
+        actor: &WorkActor,
+    ) -> Result<Option<WorkResponsibility>, WorkRegisterError> {
+        let (realm_id, namespace) = self.scope()?;
+        let row = self
+            .store
+            .responsibility(&realm_id, &namespace, id)
+            .await?
+            .filter(|r| r.role_of(actor.party()).is_some());
+        Ok(self
+            .as_given(row)
+            .await?
+            .filter(|r| r.role_of(actor.party()).is_some()))
+    }
+
+    /// The stored proposal `id` with the ruling on it, where it is a
+    /// proposal of `responsibility` (the one the caller takes part in:
+    /// [`Self::as_party`]). A proposal of another responsibility is none
+    /// here.
+    async fn stored_proposal(
+        &self,
+        responsibility: Option<&WorkResponsibility>,
+        id: &WorkProposalId,
+    ) -> Result<Option<(WorkProposal, Option<WorkRuling>)>, WorkRegisterError> {
+        let Some(responsibility) = responsibility else {
+            return Ok(None);
+        };
+        let (realm_id, namespace) = self.scope()?;
+        let Some(proposal) = self
+            .store
+            .proposal(&realm_id, &namespace, id)
+            .await?
+            .filter(|proposal| proposal.responsibility == responsibility.id)
+        else {
+            return Ok(None);
+        };
+        if !self.given_affected_work(&proposal.affects).await? {
+            return Ok(None);
+        }
+        let ruling = match &proposal.ruling {
+            Some(ruling) => self.store.ruling(&realm_id, &namespace, ruling).await?,
+            None => None,
+        };
+        if let Some(record) = &ruling
+            && !self.given_affected_work(&record.affects).await?
+        {
+            return Ok(None);
+        }
+        Ok(Some((proposal, ruling)))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn propose(
+        &self,
+        actor: &WorkActor,
+        id: &WorkResponsibilityId,
+        expected_version: u64,
+        scope: WorkDecisionScope,
+        affects: Vec<WorkItemId>,
+        question: String,
+        now: DateTime<Utc>,
+    ) -> Result<Writes, WorkRegisterError> {
+        let stored = self.taken_part_in(id, actor).await?;
+        let relation = register_lifecycle::relation_of(stored.as_ref(), Some(actor.party()));
+        let current = stored.as_ref().map_or(0, |stored| stored.version);
+        let (affects, affects_under) = match &stored {
+            Some(responsibility) => {
+                let affects = if affects.is_empty() {
+                    vec![responsibility.work.clone()]
+                } else {
+                    affects
+                };
+                // Visibility and delegation answer different questions. Do
+                // not prune the delegation tree at an unreadable ancestor.
+                if !self.given_affected_work(&affects).await? {
+                    return Err(WorkRegisterRefusal::ResponsibilityNotFound.into());
+                }
+                let under = self.work_under(responsibility).await?;
+                let all_under = affects.iter().all(|work| under.contains(work));
+                (affects, all_under)
+            }
+            None => (affects, false),
+        };
+        match register_lifecycle::apply(
+            &register_lifecycle::absent(),
+            RulingInput::Propose {
+                actor: relation,
+                expected_version,
+                responsibility_version: current,
+                affects_under,
+            },
+        )? {
+            RulingAnswer::Moved {
+                to: RulingPhase::Proposed,
+                replaced: false,
+            } => {}
+            RulingAnswer::Refused(refused) => {
+                return Err(register_lifecycle::refusal(refused, expected_version, current).into());
+            }
+            other => return Err(register_lifecycle::unexpected(other, "a proposal")),
+        }
+        let (Some(mut responsibility), Some(role)) =
+            (stored, register_lifecycle::role_of(relation))
+        else {
+            return Err(register_lifecycle::fault(
+                "the ruling lifecycle admitted a proposal of no party on no responsibility",
+            ));
+        };
+        responsibility.version = register_lifecycle::version_after_proposal_step(&responsibility)?;
+        responsibility.updated_at = now;
+        let proposal = WorkProposal {
+            id: WorkProposalId::generated(),
+            responsibility: responsibility.id.clone(),
+            proposer: actor.record(),
+            proposer_role: role,
+            scope,
+            affects,
+            question,
+            state: WorkProposalState::Open,
+            answers: Vec::new(),
+            ruling: None,
+            created_at: now,
+        };
+        let mut writes = Writes::of(responsibility, Some(expected_version));
+        writes.proposal_id = Some(proposal.id.clone());
+        writes.proposal = Some(proposal);
+        Ok(writes)
+    }
+
+    async fn answer(
+        &self,
+        actor: &WorkActor,
+        id: &WorkResponsibilityId,
+        expected_version: u64,
+        proposal: &WorkProposalId,
+        text: String,
+        now: DateTime<Utc>,
+    ) -> Result<Writes, WorkRegisterError> {
+        let stored = self.taken_part_in(id, actor).await?;
+        let relation = register_lifecycle::relation_of(stored.as_ref(), Some(actor.party()));
+        let current = stored.as_ref().map_or(0, |stored| stored.version);
+        let record = self
+            .stored_proposal(Self::as_party(stored.as_ref(), actor), proposal)
+            .await?;
+        let state = match &record {
+            Some((proposal, ruling)) => register_lifecycle::state_of(proposal, ruling.as_ref())?,
+            None => register_lifecycle::absent(),
+        };
+        match register_lifecycle::apply(
+            &state,
+            RulingInput::Answer {
+                actor: relation,
+                expected_version,
+                responsibility_version: current,
+            },
+        )? {
+            RulingAnswer::Answered => {}
+            RulingAnswer::Refused(refused) => {
+                return Err(register_lifecycle::refusal(refused, expected_version, current).into());
+            }
+            other => return Err(register_lifecycle::unexpected(other, "an answer")),
+        }
+        let (Some(mut responsibility), Some(role), Some((mut proposal, _))) =
+            (stored, register_lifecycle::role_of(relation), record)
+        else {
+            return Err(register_lifecycle::fault(
+                "the ruling lifecycle recorded an answer of no party or to no proposal",
+            ));
+        };
+        proposal.answers.push(WorkProposalAnswer {
+            by: actor.record(),
+            role,
+            text,
+            at: now,
+        });
+        responsibility.version = register_lifecycle::version_after_proposal_step(&responsibility)?;
+        responsibility.updated_at = now;
+        let mut writes = Writes::of(responsibility, Some(expected_version));
+        writes.proposal_id = Some(proposal.id.clone());
+        writes.proposal = Some(proposal);
+        Ok(writes)
+    }
+
+    /// What a ruling names as the one it replaces, as that ruling's own
+    /// record answers the replacement: the fact, the ruling where it is
+    /// operative on `responsibility`, and whether `proposal` covers its
+    /// scope and affected work. `responsibility` is the one the caller
+    /// takes part in ([`Self::as_party`]): for a caller with no part the
+    /// named ruling is not read, and is none.
+    ///
+    /// The named ruling is looked up among the rulings of `responsibility`
+    /// and nowhere else. A ruling of another responsibility is no record
+    /// here: neither it nor its proposal is read, so a fault of a record
+    /// the input was not made on is never this input's answer.
+    async fn replaced_by(
+        &self,
+        earlier: Option<&WorkRulingId>,
+        responsibility: Option<&WorkResponsibility>,
+        proposal: Option<&WorkProposal>,
+    ) -> Result<(Replaced, Option<WorkRuling>, bool), WorkRegisterError> {
+        let Some(earlier) = earlier else {
+            return Ok((Replaced::Nothing, None, false));
+        };
+        let (realm_id, namespace) = self.scope()?;
+        let ruling = match responsibility {
+            Some(responsibility) => self
+                .store
+                .rulings_of(&realm_id, &namespace, &responsibility.id)
+                .await?
+                .into_iter()
+                .find(|ruling| &ruling.id == earlier),
+            None => None,
+        };
+        let ruling = match ruling {
+            Some(ruling) if self.given_affected_work(&ruling.affects).await? => Some(ruling),
+            _ => None,
+        };
+        let state = match &ruling {
+            Some(ruling) => {
+                let its_proposal = self
+                    .store
+                    .proposal(&realm_id, &namespace, &ruling.proposal)
+                    .await?
+                    .ok_or_else(|| {
+                        register_lifecycle::fault(format!(
+                            "the stored ruling {} has no proposal",
+                            ruling.id
+                        ))
+                    })?;
+                register_lifecycle::state_of(&its_proposal, Some(ruling))?
+            }
+            None => register_lifecycle::absent(),
+        };
+        // True for every ruling found: it was looked up under this
+        // responsibility. The fact is stated all the same, so the machine's
+        // answer does not rest on how the record was looked up.
+        let of_this_responsibility = match (&ruling, responsibility) {
+            (Some(ruling), Some(responsibility)) => ruling.responsibility == responsibility.id,
+            _ => false,
+        };
+        match register_lifecycle::apply(
+            &state,
+            RulingInput::Supersede {
+                of_this_responsibility,
+            },
+        )? {
+            RulingAnswer::Moved {
+                to: RulingPhase::Superseded,
+                replaced: false,
+            } => {
+                // A replacement decides at least what the replaced ruling
+                // decided: every topic of its scope and every piece of
+                // work it affects.
+                let covers = match (proposal, &ruling) {
+                    (Some(proposal), Some(ruling)) => {
+                        proposal.scope.covers(&ruling.scope)
+                            && ruling
+                                .affects
+                                .iter()
+                                .all(|work| proposal.affects.contains(work))
+                    }
+                    _ => false,
+                };
+                Ok((Replaced::Operative, ruling, covers))
+            }
+            RulingAnswer::Refused(_) => Ok((Replaced::NotOperative, None, false)),
+            other => Err(register_lifecycle::unexpected(other, "a replaced ruling")),
+        }
+    }
+
+    async fn rule(
+        &self,
+        actor: &WorkActor,
+        id: &WorkResponsibilityId,
+        expected_version: u64,
+        proposal: &WorkProposalId,
+        ruled: Ruled,
+        now: DateTime<Utc>,
+    ) -> Result<Writes, WorkRegisterError> {
+        let stored = self.taken_part_in(id, actor).await?;
+        let relation = register_lifecycle::ruling_relation_of(stored.as_ref(), Some(actor.party()));
+        let current = stored.as_ref().map_or(0, |stored| stored.version);
+        let taken_part_in = Self::as_party(stored.as_ref(), actor);
+        let record = self.stored_proposal(taken_part_in, proposal).await?;
+        let state = match &record {
+            Some((proposal, ruling)) => register_lifecycle::state_of(proposal, ruling.as_ref())?,
+            None => register_lifecycle::absent(),
+        };
+        let asked = record.as_ref().map(|(proposal, _)| proposal);
+        // The comparisons of typed values the machine decides on.
+        let scope_within_binding = match (
+            stored.as_ref().and_then(|stored| stored.decider.as_ref()),
+            asked,
+        ) {
+            (Some(binding), Some(proposal)) => binding.scope.covers(&proposal.scope),
+            _ => false,
+        };
+        let exceptions_within = asked.is_some_and(|proposal| {
+            ruled
+                .exceptions
+                .iter()
+                .filter_map(|exception| exception.work.as_ref())
+                .all(|work| proposal.affects.contains(work))
+        });
+        let (replaces, replaced, replacement_covers) = self
+            .replaced_by(ruled.supersedes.as_ref(), taken_part_in, asked)
+            .await?;
+        let facts = |grant: GrantAnswer| RulingInput::Rule {
+            actor: relation,
+            expected_version,
+            responsibility_version: current,
+            scope_within_binding,
+            exceptions_within,
+            replaces,
+            replacement_covers,
+            host_answers_installed: self.host.is_some(),
+            grant,
+        };
+        // The host last, and only where the machine asks for it: the
+        // grant the ruling rests on is the one the host answers now, and
+        // the commit runs only while it still does.
+        let mut answer = register_lifecycle::apply(&state, facts(GrantAnswer::NotAsked))?;
+        let mut grant = None;
+        if answer == RulingAnswer::Facts(FactsNeeded::DecisionGrant) {
+            let (Some(host), Some(responsibility), Some(proposal)) = (&self.host, &stored, asked)
+            else {
+                return Err(register_lifecycle::fault(
+                    "the ruling lifecycle asked for a grant with no host, responsibility or proposal",
+                ));
+            };
+            let host_answer = host
+                .decision_grant(actor.party(), &responsibility.work, &proposal.scope)
+                .await;
+            answer = register_lifecycle::apply(
+                &state,
+                facts(register_lifecycle::grant_fact(&host_answer)),
+            )?;
+            if let WorkDecisionGrantAnswer::Granted(granted) = host_answer {
+                grant = Some(granted);
+            }
+        }
+        let replaced_another = match answer {
+            RulingAnswer::Moved {
+                to: RulingPhase::Ruled,
+                replaced,
+            } => replaced,
+            RulingAnswer::Refused(refused) => {
+                return Err(register_lifecycle::refusal(refused, expected_version, current).into());
+            }
+            other => return Err(register_lifecycle::unexpected(other, "a ruling")),
+        };
+        let (Some(mut responsibility), Some((mut proposal, _)), Some(grant)) =
+            (stored, record, grant)
+        else {
+            return Err(register_lifecycle::fault(
+                "the ruling lifecycle admitted a ruling with no responsibility, proposal or grant",
+            ));
+        };
+        if replaced_another != replaced.is_some() {
+            return Err(register_lifecycle::fault(
+                "the ruling lifecycle and the register service disagree on what the ruling replaces",
+            ));
+        }
+        let ruling = WorkRuling {
+            id: WorkRulingId::generated(),
+            responsibility: responsibility.id.clone(),
+            proposal: proposal.id.clone(),
+            decider: actor.record(),
+            grant: grant.clone(),
+            scope: proposal.scope.clone(),
+            affects: proposal.affects.clone(),
+            verdict: ruled.verdict,
+            statement: ruled.statement,
+            exceptions: ruled.exceptions,
+            supersedes: ruled.supersedes.clone(),
+            superseded_by: None,
+            state: WorkRulingState::Operative,
+            ruled_at: now,
+        };
+        proposal.state = WorkProposalState::Ruled;
+        proposal.ruling = Some(ruling.id.clone());
+        responsibility.version = register_lifecycle::version_after_proposal_step(&responsibility)?;
+        responsibility.updated_at = now;
+        let held = vec![WorkRegisterHostAnswer::Grant {
+            party: actor.party().clone(),
+            work: responsibility.work.clone(),
+            scope: proposal.scope.clone(),
+            grant,
+        }];
+        let mut writes = Writes::of(responsibility, Some(expected_version));
+        writes.proposal_id = Some(proposal.id.clone());
+        writes.ruling_id = Some(ruling.id.clone());
+        writes.supersedes = ruled.supersedes;
+        writes.proposal = Some(proposal);
+        // The replaced ruling's own record moved to superseded (its
+        // machine admitted that above): it is written again as it was
+        // ruled, with that state and the ruling that replaced it.
+        if let Some(mut replaced) = replaced {
+            replaced.state = WorkRulingState::Superseded;
+            replaced.superseded_by = Some(ruling.id.clone());
+            writes.rulings.push(replaced);
+        }
+        writes.rulings.push(ruling);
+        writes.held = held;
+        Ok(writes)
+    }
+
+    async fn take_over(
+        &self,
+        actor: &WorkActor,
+        work: &WorkItemId,
+        expected_version: u64,
+        now: DateTime<Utc>,
+    ) -> Result<Writes, WorkRegisterError> {
+        let stored = self.by_work_as_given(work).await?;
+        let state = register_lifecycle::standing_state_of(stored.as_ref())?;
+        let relation = register_lifecycle::holder_relation_of(stored.as_ref(), Some(actor.party()));
+        let actor_kind = register_lifecycle::kind_of_party(actor.party());
+        let current = stored.as_ref().map_or(0, |stored| stored.version);
+        // The host's answer about the succession: asked where the machine
+        // asks, which is never for a party of another graph, for the
+        // responsible party itself or where no responsibility stands.
+        let mut succession = SuccessionFact::NotAsked;
+        // The host's answer to the use of that succession: asked where
+        // the machine asks, which is only once the host answered that the
+        // party succeeds and the input names the version that stands.
+        let mut succession_use = SuccessionUseFact::NotAsked;
+        // The generation of the host's row that answered: the use is
+        // asked for it, the commit is held on it, and the tenure the
+        // take-over closes records it.
+        let mut answered_generation = None;
+        // Whether this register's own record holds a take-over made on
+        // that generation, from the party that is responsible now. Read
+        // only with an answer that carries a generation.
+        let mut generation_taken = false;
+        for _ in 0..STAGES {
+            match register_lifecycle::apply_responsibility(
+                &state,
+                ResponsibilityInput::TakeOver {
+                    actor: relation,
+                    actor_kind,
+                    expected_version,
+                    host_answers_installed: self.host.is_some(),
+                    succession,
+                    succession_use,
+                    generation_taken,
+                },
+            )? {
+                ResponsibilityAnswer::Facts(ResponsibilityFacts::Succession) => {
+                    let (Some(host), Some(responsibility), SuccessionFact::NotAsked) =
+                        (&self.host, &stored, succession)
+                    else {
+                        return Err(register_lifecycle::fault(
+                            "the responsibility lifecycle asked for a succession with no host or responsibility, or twice",
+                        ));
+                    };
+                    succession = match host
+                        .succession(work, &responsibility.responsible, actor.party())
+                        .await
+                    {
+                        WorkSuccessionAnswer::Succeeds { generation } => {
+                            answered_generation = Some(generation);
+                            generation_taken = taken_on(responsibility, actor.party(), generation);
+                            SuccessionFact::Succeeds
+                        }
+                        WorkSuccessionAnswer::Used { generation } => {
+                            answered_generation = Some(generation);
+                            generation_taken = taken_on(responsibility, actor.party(), generation);
+                            SuccessionFact::Used
+                        }
+                        WorkSuccessionAnswer::DoesNotSucceed => SuccessionFact::DoesNotSucceed,
+                        WorkSuccessionAnswer::NotKnown => SuccessionFact::NotKnown,
+                    };
+                }
+                ResponsibilityAnswer::Facts(ResponsibilityFacts::SuccessionUse) => {
+                    let (
+                        Some(host),
+                        Some(responsibility),
+                        Some(generation),
+                        SuccessionUseFact::NotAsked,
+                    ) = (&self.host, &stored, answered_generation, succession_use)
+                    else {
+                        return Err(register_lifecycle::fault(
+                            "the responsibility lifecycle asked for the use of a succession with no host, responsibility or answered generation, or twice",
+                        ));
+                    };
+                    // The use is the write of the host's record, and it
+                    // comes before the take-over: nothing of this register
+                    // is written unless the host answers that it is
+                    // written.
+                    succession_use = match host
+                        .use_succession(
+                            work,
+                            &responsibility.responsible,
+                            actor.party(),
+                            generation,
+                        )
+                        .await
+                    {
+                        WorkSuccessionUseAnswer::Written => SuccessionUseFact::Written,
+                        WorkSuccessionUseAnswer::Refused(_) => SuccessionUseFact::Refused,
+                        WorkSuccessionUseAnswer::NotServed => SuccessionUseFact::NotServed,
+                        WorkSuccessionUseAnswer::NotKnown => SuccessionUseFact::NotKnown,
+                    };
+                }
+                ResponsibilityAnswer::Moved {
+                    version,
+                    carries: Carried::TakeOver,
+                } => {
+                    let Some(mut responsibility) = stored else {
+                        return Err(register_lifecycle::fault(
+                            "the responsibility lifecycle admitted a take-over of no responsibility",
+                        ));
+                    };
+                    let Some(generation) = answered_generation else {
+                        return Err(register_lifecycle::fault(
+                            "the responsibility lifecycle admitted a take-over on no answer of the host",
+                        ));
+                    };
+                    let earlier = responsibility.responsible.clone();
+                    // The tenure the take-over closes records the
+                    // generation it was made on: that is what tells a
+                    // later take-over on the same used row that this one
+                    // was made.
+                    responsibility.predecessors.push(WorkResponsibilityTenure {
+                        party: earlier.clone(),
+                        until: now,
+                        succession_generation: Some(generation),
+                    });
+                    responsibility.responsible = actor.party().clone();
+                    responsibility.version = version;
+                    responsibility.updated_at = now;
+                    let mut writes = Writes::of(responsibility, Some(expected_version));
+                    // The commit is held on the later party's seat and on
+                    // the host's row of that generation standing as USED.
+                    writes.held = vec![WorkRegisterHostAnswer::Succession {
+                        work: work.clone(),
+                        earlier,
+                        later: actor.party().clone(),
+                        generation,
+                    }];
+                    return Ok(writes);
+                }
+                other => {
+                    return Err(register_lifecycle::responsibility_stop(
+                        other,
+                        expected_version,
+                        current,
+                        "a take-over",
+                    ));
+                }
+            }
+        }
+        Err(register_lifecycle::fault(
+            "the responsibility lifecycle kept asking for facts at a take-over",
+        ))
+    }
+
+    /// What the bound actor must name to take over the responsibility
+    /// that stands for `work`: its id and its version.
+    ///
+    /// A member the host seated later on a responsibility was in none of
+    /// its inputs, so it has no version to name; it reads it here, on the
+    /// host's answer that it succeeds and on nothing else. A party that
+    /// takes part reads the same two facts. Everybody else is answered as
+    /// if no responsibility stood for the work, and the other side of an
+    /// exchange is asked nothing about: it is no party of the register.
+    ///
+    /// Like every read, it is made for a member in the seat the host seats
+    /// it in now: the bound member's seat is judged first, before any
+    /// record is read, so a service kept from a seat the member has left
+    /// reads neither the id nor the version (`responsibility_not_found`,
+    /// as a party with no part), and while the host cannot read its roster
+    /// a member is answered `authority_not_known` whatever the work is. A
+    /// successful read checks that seat again after the host and store reads.
+    ///
+    /// A limit: the succession itself is asked of the host only where a
+    /// responsibility stands, so while the host can read its roster and
+    /// cannot read its record of successions (and for a bound principal,
+    /// which has no seat), a caller that takes no part is answered
+    /// `authority_not_known` where one stands and
+    /// `responsibility_not_found` where none does. For that time the two
+    /// answers tell such a caller that a responsibility stands for the
+    /// work, and nothing else of it. A take-over has the same limit
+    /// (`authority_not_known` against `not_the_successor`).
+    pub async fn succession_for_work(
+        &self,
+        work: &WorkItemId,
+    ) -> Result<WorkSuccessionRead, WorkRegisterError> {
+        self.bound_seat_stands().await?;
+        let actor = self.actor()?;
+        let Some(responsibility) = self.by_work_as_given(work).await? else {
+            return Err(WorkRegisterRefusal::ResponsibilityNotFound.into());
+        };
+        let takes_part = responsibility.role_of(actor.party()).is_some();
+        let succeeds = match (&self.host, actor.owner_key()) {
+            _ if takes_part => true,
+            (Some(host), Some(_)) => {
+                match host
+                    .succession(work, &responsibility.responsible, actor.party())
+                    .await
+                {
+                    WorkSuccessionAnswer::Succeeds { .. } => true,
+                    // A used row whose take-over this register does not
+                    // hold: the party completes it, and names the version
+                    // it reads here. A used row whose take-over was made
+                    // gives nothing.
+                    WorkSuccessionAnswer::Used { generation } => {
+                        !taken_on(&responsibility, actor.party(), generation)
+                    }
+                    WorkSuccessionAnswer::DoesNotSucceed => false,
+                    WorkSuccessionAnswer::NotKnown => {
+                        return Err(WorkRegisterRefusal::AuthorityNotKnown.into());
+                    }
+                }
+            }
+            _ => false,
+        };
+        if !succeeds {
+            return Err(WorkRegisterRefusal::ResponsibilityNotFound.into());
+        }
+        // The register and the succession can each await a host or store.
+        // Neither the id nor the version is for a seat the caller has left.
+        self.bound_seat_stands().await?;
+        Ok(WorkSuccessionRead {
+            responsibility: responsibility.id,
+            work: responsibility.work,
+            version: responsibility.version,
+        })
+    }
+
+    /// What the bound actor reads of the responsibility `id`.
+    ///
+    /// A read is made for the party the actor is bound as, and for a mob
+    /// member that is the member in the seat the host seats it in NOW. The
+    /// seat is judged at each call, before any record is read, so a service
+    /// kept from a seat the member has left reads nothing through any
+    /// surface: a member the
+    /// host moved or seats nowhere, and a service with no host answers
+    /// installed, read `responsibility_not_found`, exactly as a party with
+    /// no part; a host that cannot read its roster answers
+    /// `authority_not_known`.
+    pub async fn readback(
+        &self,
+        id: &WorkResponsibilityId,
+    ) -> Result<WorkRegisterReadback, WorkRegisterError> {
+        self.bound_seat_stands().await?;
+        let (responsibility, role) = self.load(id).await?;
+        self.read(responsibility, role).await
+    }
+
+    /// What the bound actor reads of the responsibility that stands for
+    /// `work`. The bound member's seat is judged first, as for
+    /// [`Self::readback`].
+    pub async fn readback_for_work(
+        &self,
+        work: &WorkItemId,
+    ) -> Result<WorkRegisterReadback, WorkRegisterError> {
+        self.bound_seat_stands().await?;
+        let actor = self.actor()?;
+        let Some(responsibility) = self.by_work_as_given(work).await? else {
+            return Err(WorkRegisterRefusal::ResponsibilityNotFound.into());
+        };
+        let Some(role) = responsibility.role_of(actor.party()) else {
+            return Err(WorkRegisterRefusal::ResponsibilityNotFound.into());
+        };
+        self.read(responsibility, role).await
+    }
+
+    /// Whether the bound actor is still the party it is bound as: for a
+    /// mob member, whether the host seats that member NOW in the seat the
+    /// actor is bound in. Asked of the host (its own read of its roster)
+    /// before any record is read, so the answer says nothing about any
+    /// responsibility:
+    ///
+    /// - the same seat: the actor stands;
+    /// - another seat, no seat, or no host answers installed: the actor is
+    ///   answered as a party with no part (`responsibility_not_found`), so
+    ///   a member that moved cannot be told from one that never took part;
+    /// - the host cannot read its roster now: `authority_not_known`, and
+    ///   nothing is read.
+    ///
+    /// A party with no seat (a principal the host bound) is asked nothing.
+    async fn bound_seat_stands(&self) -> Result<(), WorkRegisterError> {
+        let actor = self.actor()?;
+        let (Some(key), Some(bound_in)) = (actor.owner_key(), actor.party().seat()) else {
+            return Ok(());
+        };
+        let Some(host) = &self.host else {
+            return Err(WorkRegisterRefusal::ResponsibilityNotFound.into());
+        };
+        match host.member_seat(key).await {
+            WorkRegisterSeatAnswer::Seated(seat) if seat == bound_in => Ok(()),
+            WorkRegisterSeatAnswer::Seated(_) | WorkRegisterSeatAnswer::NotSeated => {
+                Err(WorkRegisterRefusal::ResponsibilityNotFound.into())
+            }
+            WorkRegisterSeatAnswer::NotKnown => Err(WorkRegisterRefusal::AuthorityNotKnown.into()),
+        }
+    }
+
+    /// [`Self::readback`] under the name that says what every read does:
+    /// it is made only while the bound actor still sits in the seat it is
+    /// bound in. The two names are one read; a surface that keeps one
+    /// bound service across calls (a server) uses this one to say so.
+    pub async fn readback_in_seat(
+        &self,
+        id: &WorkResponsibilityId,
+    ) -> Result<WorkRegisterReadback, WorkRegisterError> {
+        self.readback(id).await
+    }
+
+    /// [`Self::readback_for_work`] under the name that says what every
+    /// read does (see [`Self::readback_in_seat`]).
+    pub async fn readback_for_work_in_seat(
+        &self,
+        work: &WorkItemId,
+    ) -> Result<WorkRegisterReadback, WorkRegisterError> {
+        self.readback_for_work(work).await
+    }
+
+    async fn read(
+        &self,
+        responsibility: WorkResponsibility,
+        reader_role: WorkRegisterRole,
+    ) -> Result<WorkRegisterReadback, WorkRegisterError> {
+        let (realm_id, namespace) = self.scope()?;
+        let mut delegated = Vec::new();
+        let mut related = BTreeSet::new();
+        for child in self
+            .store
+            .delegated_under(&realm_id, &namespace, &responsibility.id)
+            .await?
+        {
+            // A whole handoff cannot report a hidden delegation as no delegation.
+            let child = self
+                .as_given(Some(child))
+                .await?
+                .ok_or(WorkRegisterRefusal::ResponsibilityNotFound)?;
+            related.insert(child.work.clone());
+            delegated.push(WorkDelegationRead {
+                responsibility: child.id,
+                work: child.work,
+                responsible: child.responsible,
+            });
+        }
+        let mut rulings: Vec<WorkRulingRead> = self
+            .store
+            .rulings_of(&realm_id, &namespace, &responsibility.id)
+            .await?
+            .into_iter()
+            .map(|ruling| WorkRulingRead {
+                ruling,
+                inherited_from: None,
+            })
+            .collect();
+        // The rulings of the responsibilities this one was delegated
+        // under that affect its work: a delegated child, and its
+        // successor, find them here.
+        let mut seen = BTreeSet::from([responsibility.id.clone()]);
+        let mut parent = responsibility.parent.clone();
+        while let Some(ancestor) = parent {
+            if !seen.insert(ancestor.clone()) {
+                break;
+            }
+            let source = self
+                .store
+                .responsibility(&realm_id, &namespace, &ancestor)
+                .await?;
+            let Some(source) = self.as_given(source).await? else {
+                // A missing or unreadable ancestor is not evidence that
+                // it passed down no governing ruling.
+                return Err(WorkRegisterRefusal::ResponsibilityNotFound.into());
+            };
+            rulings.extend(
+                self.store
+                    .rulings_of(&realm_id, &namespace, &ancestor)
+                    .await?
+                    .into_iter()
+                    .filter(|ruling| ruling.affects.contains(&responsibility.work))
+                    .map(|ruling| WorkRulingRead {
+                        ruling,
+                        inherited_from: Some(ancestor.clone()),
+                    }),
+            );
+            related.insert(source.work);
+            parent = source.parent;
+        }
+        rulings.sort_by(|left, right| {
+            (left.ruling.ruled_at, &left.ruling.id).cmp(&(right.ruling.ruled_at, &right.ruling.id))
+        });
+        for row in &rulings {
+            related.extend(ruling_work(&row.ruling).cloned());
+        }
+        let (operative, superseded) = rulings
+            .into_iter()
+            .partition(|read| read.ruling.state == WorkRulingState::Operative);
+        let proposals = self
+            .store
+            .proposals_of(&realm_id, &namespace, &responsibility.id)
+            .await?;
+        for proposal in &proposals {
+            related.extend(proposal.affects.iter().cloned());
+        }
+        // A takeover can change the reader's role, while a change to a
+        // child's audience need not change this responsibility at all. Judge
+        // the work in the assembled answer together, including ancestors.
+        let (current, current_role) = self.load(&responsibility.id).await?;
+        self.require_answer_work(&responsibility, &related).await?;
+        self.bound_seat_stands().await?;
+        if current.version != responsibility.version || current_role != reader_role {
+            return Err(WorkGraphError::Conflict(
+                "the responsibility changed during the read; read it again".to_string(),
+            )
+            .into());
+        }
+        Ok(WorkRegisterReadback {
+            responsibility,
+            reader_role,
+            delegated,
+            operative,
+            superseded,
+            proposals,
+        })
+    }
+}
+
+/// Work named by a ruling, including item-specific exceptions.
+fn ruling_work(ruling: &WorkRuling) -> impl Iterator<Item = &WorkItemId> {
+    ruling.affects.iter().chain(
+        ruling
+            .exceptions
+            .iter()
+            .filter_map(|exception| exception.work.as_ref()),
+    )
+}
+
+/// What a ruling input states.
+struct Ruled {
+    verdict: WorkVerdict,
+    statement: String,
+    exceptions: Vec<WorkRulingException>,
+    supersedes: Option<WorkRulingId>,
+}

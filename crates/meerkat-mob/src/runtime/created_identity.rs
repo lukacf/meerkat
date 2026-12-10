@@ -169,11 +169,15 @@ pub(super) async fn recover_created_identity_entries(
                 if record.pending_role_migration.is_some() {
                     recovered.role_migrations_owed.insert(identity.clone());
                 }
-                if record.label_restamp_owed {
-                    recovered.label_restamps_owed.insert(identity.clone());
-                }
-                if record.adopted_from_roster() {
-                    recovered.adopted_from_roster.insert(identity.clone());
+                // What the row says of its member's seat labels, by the one
+                // reading a cold read of the stored roster makes too.
+                if let Some(row) = observation.seat_label_row() {
+                    if row.label_restamp_owed {
+                        recovered.label_restamps_owed.insert(identity.clone());
+                    }
+                    if row.adopted_from_roster {
+                        recovered.adopted_from_roster.insert(identity.clone());
+                    }
                 }
             }
             if let CreatedIdentityObservation::Created(record) = observation
@@ -389,6 +393,15 @@ fn owed_created_seats(state: &mob_dsl::MobMachineState) -> Vec<(AgentIdentity, O
 }
 
 impl super::MobHandle {
+    /// Whether this composition is the mob's authoritative one, by the
+    /// published machine state. A composition that is not (a host's
+    /// candidate launch over the shared mob store) may not act on that
+    /// store.
+    fn composition_is_authoritative(&self) -> bool {
+        self.machine_state_watch_rx.borrow().composition_authority
+            == mob_dsl::CompositionAuthorityKind::Authoritative
+    }
+
     /// Carry out at a start what the store-owned rows keep owed (see the
     /// module docs): the row of each published construction a crash kept
     /// pending, the entries owed their seat
@@ -396,11 +409,19 @@ impl super::MobHandle {
     /// each role migration whose restamp a crash prevented, in its own
     /// declared apply. Never fails its caller: what it cannot carry out
     /// stays owed, and the failure is logged.
+    ///
+    /// A composition that is not authoritative carries out none of it: no
+    /// row is settled, no owned edge is realized and no role migration is
+    /// declared again. What the rows keep owed stays owed for the
+    /// authoritative launch.
     pub(super) async fn carry_out_store_owned_rows_at_start(
         &self,
         role_migrations_owed: std::collections::BTreeSet<AgentIdentity>,
         pending_constructions: std::collections::BTreeSet<AgentIdentity>,
     ) {
+        if !self.composition_is_authoritative() {
+            return;
+        }
         self.settle_published_construction_rows(pending_constructions)
             .await;
         self.reseat_owed_created_entries().await;
@@ -415,7 +436,10 @@ impl super::MobHandle {
                 crate::control_policy::MobControlPrincipal::Owner,
             ),
         );
-        crate::tokio::spawn(async move {
+        // Between two of its commands nothing of the actor holds this
+        // task: it holds a work guard from here to its end.
+        let work_guard = self.work_guards.take("store_owned_role_migrations");
+        crate::tokio::spawn(work_guard.settled_after(async move {
             for identity in role_migrations_owed {
                 if let Err(error) = owner.redeclare_store_owned_identity(&identity).await {
                     tracing::warn!(
@@ -426,7 +450,7 @@ impl super::MobHandle {
                     );
                 }
             }
-        });
+        }));
     }
 
     /// Seat, while the mob runs, every store-owned identity that is owed its
@@ -441,13 +465,19 @@ impl super::MobHandle {
     /// also carries out what the rows keep owed besides a seat, as a start
     /// does: the retirement of a removed or archived identity whose member
     /// is not retiring yet. A mob that is not running, and a candidate
-    /// composition, seat nothing.
+    /// composition, seat nothing; under a candidate composition the pass
+    /// retires no member either, on a running mob or a stopped one.
     ///
     /// Answers the identities still owed their seat afterwards, in identity
     /// order: empty when every one was seated. It never fails its caller;
     /// an identity it could not seat stays owed its seat, and the failure
-    /// is logged.
+    /// is logged. The answer is empty also when the composition is not
+    /// authoritative: nothing was carried out, no owned edge was realized,
+    /// and what is owed stays owed.
     pub async fn seat_owed_store_owned_identities(&self) -> Vec<AgentIdentity> {
+        if !self.composition_is_authoritative() {
+            return Vec::new();
+        }
         self.reseat_owed_created_entries().await;
         self.realize_owned_identity_edges().await;
         let mut owed: Vec<AgentIdentity> =
@@ -611,8 +641,20 @@ impl super::MobHandle {
     /// cause, off the caller's path, each retirement in its own task to its
     /// end. A retirement that fails leaves the mark, and the next start, or
     /// a retry of the change, retires the member again.
+    ///
+    /// This step finishes them only under an authoritative composition. A
+    /// non-authoritative composition (a host's candidate launch over the
+    /// shared mob store) may not act on that store: under it this step
+    /// retires no member, whatever the mob's phase, and the endings stay
+    /// owed for the authoritative launch.
     pub(super) fn redrive_owed_entry_endings(&self) {
-        let owed = super::identity_entry::owed_entry_endings(&self.machine_state_watch_rx.borrow());
+        let owed = {
+            let state = self.machine_state_watch_rx.borrow();
+            if state.composition_authority != mob_dsl::CompositionAuthorityKind::Authoritative {
+                return;
+            }
+            super::identity_entry::owed_entry_endings(&state)
+        };
         for identity in owed {
             // The mob's own obligation, whoever started it.
             let owner = self.non_owning().with_command_authority(
@@ -620,7 +662,10 @@ impl super::MobHandle {
                     crate::control_policy::MobControlPrincipal::Owner,
                 ),
             );
-            crate::tokio::spawn(async move {
+            // Until its retire command is in the actor's queue nothing of
+            // the actor holds this task: it holds a work guard to its end.
+            let work_guard = self.work_guards.take("owed_entry_ending_retire");
+            crate::tokio::spawn(work_guard.settled_after(async move {
                 if let Err(error) = owner.retire(identity.clone()).await {
                     tracing::warn!(
                         mob_id = %owner.mob_id(),
@@ -629,7 +674,7 @@ impl super::MobHandle {
                         "an identity's owed ending did not retire its member"
                     );
                 }
-            });
+            }));
         }
     }
 

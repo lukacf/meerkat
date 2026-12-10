@@ -1197,6 +1197,51 @@ impl WorkGraphMachine {
         Ok((item, event))
     }
 
+    /// Set or clear the item's audience: the machine's `SetAudience`, bound
+    /// to the revision the writer read. Nothing else of the item changes.
+    /// Whether the writer may set this audience is the host's grant, which
+    /// the service checks before it calls this.
+    pub fn set_audience(
+        mut item: WorkItem,
+        expected_revision: u64,
+        audience: Option<&crate::WorkAudience>,
+        now: DateTime<Utc>,
+    ) -> Result<(WorkItem, WorkGraphEvent), WorkGraphError> {
+        let dsl_state = apply_item_dsl(
+            &item,
+            item.machine_state.unresolved_blocker_count,
+            wg_dsl::WorkGraphLifecycleInput::SetAudience {
+                expected_revision,
+                audience: audience.map(crate::WorkAudience::to_machine),
+            },
+            Some(expected_revision),
+        )?;
+        item.machine_state = dsl_state;
+        sync_item_from_machine_state(&mut item)?;
+        item.updated_at = now;
+        let event = item_event(&item, WorkGraphEventKind::Updated, now)?;
+        Ok((item, event))
+    }
+
+    /// Create a work item that is confidential to `audience` from its first
+    /// stored row: the machine's create and its `SetAudience`, before
+    /// anything is stored. One `Created` event carries the item as it is
+    /// stored, so no row and no event of the item exists without its
+    /// audience.
+    pub fn create_item_in_audience(
+        request: CreateWorkItemRequest,
+        realm_id: String,
+        namespace: WorkNamespace,
+        now: DateTime<Utc>,
+        audience: &crate::WorkAudience,
+    ) -> Result<(WorkItem, WorkGraphEvent), WorkGraphError> {
+        let (item, _) = Self::create_item(request, realm_id, namespace, now)?;
+        let revision = item.revision;
+        let (item, _) = Self::set_audience(item, revision, Some(audience), now)?;
+        let event = item_event(&item, WorkGraphEventKind::Created, now)?;
+        Ok((item, event))
+    }
+
     pub fn close_item(
         mut item: WorkItem,
         request: CloseWorkItemRequest,
@@ -1490,6 +1535,10 @@ fn work_graph_error_kind(error: &WorkGraphError) -> wg_dsl::WorkGraphErrorKind {
             wg_dsl::WorkGraphErrorKind::UnpairedAdmissionIdentity
         }
         WorkGraphError::SchemaMismatch { .. } => wg_dsl::WorkGraphErrorKind::SchemaMismatch,
+        WorkGraphError::AttentionMarkNotMade { .. } => {
+            wg_dsl::WorkGraphErrorKind::AttentionMarkNotMade
+        }
+        WorkGraphError::CommitNotKnown { .. } => wg_dsl::WorkGraphErrorKind::CommitNotKnown,
     }
 }
 
@@ -2015,7 +2064,9 @@ fn validate_item_machine_projection(item: &WorkItem) -> Result<(), WorkGraphErro
     Ok(())
 }
 
-fn work_owner_key(owner: &crate::types::WorkOwner) -> Result<wg_dsl::WorkOwnerKey, WorkGraphError> {
+pub(crate) fn work_owner_key(
+    owner: &crate::types::WorkOwner,
+) -> Result<wg_dsl::WorkOwnerKey, WorkGraphError> {
     let kind = match owner.key.kind {
         crate::types::WorkOwnerKind::Principal => wg_dsl::WorkOwnerKind::Principal,
         crate::types::WorkOwnerKind::Agent => wg_dsl::WorkOwnerKind::Agent,
@@ -2173,7 +2224,7 @@ fn edge_kind_key(kind: WorkEdgeKind) -> &'static str {
     }
 }
 
-fn datetime_to_millis(dt: DateTime<Utc>) -> u64 {
+pub(crate) fn datetime_to_millis(dt: DateTime<Utc>) -> u64 {
     u64::try_from(dt.timestamp_millis()).unwrap_or(0)
 }
 
@@ -3003,6 +3054,19 @@ mod tests {
             (
                 WorkGraphError::UnsupportedBackend("backend".to_string()),
                 WorkGraphPublicErrorClass::CapabilityUnavailable,
+            ),
+            (
+                WorkGraphError::AttentionMarkNotMade {
+                    binding_id: Some("binding".to_string()),
+                    detail: "the record does not read".to_string(),
+                },
+                WorkGraphPublicErrorClass::StoreError,
+            ),
+            (
+                WorkGraphError::CommitNotKnown {
+                    detail: "the commit call failed".to_string(),
+                },
+                WorkGraphPublicErrorClass::StoreError,
             ),
         ];
 

@@ -74,6 +74,63 @@ fn persisted_background_job_record_is_durable_and_sent_once() {
     assert!(refresh.is_synthetic_refresh_projection());
 }
 
+/// A refresh notice of a background job states its detail in its body; the
+/// block carries the same detail typed. The model reads it once. A notice
+/// without a body still reads its block's detail.
+#[test]
+fn a_refresh_job_notice_is_read_with_its_detail_once() {
+    let block = SystemNoticeBlock::BackgroundJob {
+        job_id: "job-7".to_string(),
+        display_name: Some("shell".to_string()),
+        status: crate::event::BackgroundJobTerminalStatus::Completed,
+        detail: Some("exit code 0 (0.4s)\nRESULT-ONCE".to_string()),
+        persisted: false,
+    };
+    let body = "Background job `shell` (id=job-7) completed: exit code 0 (0.4s)\nRESULT-ONCE\n\
+                Use shell_job_status to get the full output.";
+    let refresh = SystemNoticeMessage::with_block(
+        SystemNoticeKind::BackgroundJob,
+        Some(body.to_string()),
+        block.clone(),
+    );
+    assert_eq!(refresh.model_projection_text(), body);
+    assert_eq!(refresh.model_projection_lead_text(), body);
+    assert_eq!(
+        serde_json::to_string(&refresh)
+            .unwrap()
+            .matches("RESULT-ONCE")
+            .count(),
+        2,
+        "the stored notice keeps the typed detail beside its text"
+    );
+
+    let bare = SystemNoticeMessage::with_block(SystemNoticeKind::BackgroundJob, None, block);
+    assert_eq!(
+        bare.model_projection_text(),
+        "exit code 0 (0.4s)\nRESULT-ONCE"
+    );
+
+    // A notice that holds a record and a refresh block together: the body is
+    // the record's header and does not hold the refresh block's detail, so
+    // both blocks are read, each once.
+    let mut mixed = SystemNoticeMessage::persisted_background_job(
+        "shell",
+        "job-7",
+        crate::event::BackgroundJobTerminalStatus::Completed,
+        "RECORD-RESULT".to_string(),
+    );
+    mixed.blocks.push(SystemNoticeBlock::BackgroundJob {
+        job_id: "job-8".to_string(),
+        display_name: Some("shell".to_string()),
+        status: crate::event::BackgroundJobTerminalStatus::Completed,
+        detail: Some("REFRESH-TEXT".to_string()),
+        persisted: false,
+    });
+    let projected = mixed.model_projection_text();
+    assert_eq!(projected.matches("RECORD-RESULT").count(), 1, "{projected}");
+    assert_eq!(projected.matches("REFRESH-TEXT").count(), 1, "{projected}");
+}
+
 #[test]
 fn test_session_id_encoding() {
     // UUID v7 format test
@@ -800,6 +857,57 @@ fn runtime_notice_lead_text_leaves_its_content_to_ordered_lowering() {
         plain.model_projection_lead_text(),
         plain.model_projection_text()
     );
+}
+
+/// A tool's structured result is built from a value, whose keys are written
+/// in sorted order, and the JSON layer refuses text in which an object's
+/// first key is its own reserved one. So a result in which that key would
+/// stand first is refused where the result is built, before anything of it
+/// is kept, and a result that is taken reads back as it was written: with
+/// the key behind one that sorts before it, under another name of the
+/// namespace, or only resembled.
+#[test]
+fn a_structured_result_with_the_json_layers_own_key_is_refused_or_reads_back() {
+    for refused in [
+        json!({ "$serde_json::private::RawValue": "{}" }),
+        json!({ "rows": 2, "$serde_json::private::RawValue": "{}" }),
+        json!({ "rows": [{ "id": 1, "$serde_json::private::RawValue": "[1]" }] }),
+    ] {
+        assert!(
+            ContentBlock::structured(&refused).is_err(),
+            "{refused}: refused where the result is built"
+        );
+    }
+
+    for taken in [
+        json!({ "!rows": 2, "$serde_json::private::RawValue": "{}" }),
+        json!({ "rows": 2, "$serde_json::private::Other": 1 }),
+        json!({ "$serde_json": 1, "$serde_json::private": 2 }),
+        json!({ "text": "$serde_json::private::RawValue" }),
+    ] {
+        let block = ContentBlock::structured(&taken)
+            .unwrap_or_else(|error| panic!("{taken}: taken where the result is built: {error}"));
+        let message = Message::tool_results(vec![ToolResult::with_blocks(
+            "tc_1".to_string(),
+            vec![block],
+            false,
+        )]);
+        let written = serde_json::to_string(&message)
+            .unwrap_or_else(|error| panic!("{taken}: the message is written: {error}"));
+        let read: Message = serde_json::from_str(&written)
+            .unwrap_or_else(|error| panic!("{taken}: the message reads back: {error}"));
+        let Message::ToolResults { results, .. } = read else {
+            panic!("{taken}: a tool results message reads back as one");
+        };
+        let data = results[0].content[0]
+            .structured_data()
+            .unwrap_or_else(|| panic!("{taken}: the block reads back as structured content"));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(data.get()).unwrap(),
+            taken,
+            "the result reads back as it was written"
+        );
+    }
 }
 
 #[test]

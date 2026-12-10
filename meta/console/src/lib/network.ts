@@ -940,3 +940,73 @@ export function subscribeTimelineEvents(
     },
   });
 }
+
+// ---------------------------------------------------------------------------
+// The reasons of an agent's tools
+// ---------------------------------------------------------------------------
+
+/**
+ * The reason tokens of an agent's tools as the gateway writes them: why a
+ * tool cannot be added or handed back in the read of an agent's tools
+ * (`meta/identity/tools`, each entry's `add.reason` and
+ * `hand_back.reason`), and the feature of a refused save of tool choices
+ * (kind `unsupported`). A closed set: every token has exactly one arm in
+ * {@link toolReasonSentence}, and nothing else in the console says a token
+ * in words.
+ */
+export const TOOL_REASON_TOKENS = [
+  "tool_choices_not_taken_by_this_build",
+  "access_denied",
+  "no_access_configuration",
+  "tool_grant_required",
+  "tool_family_has_no_table",
+  "tool_given_by_profile",
+  "tool_not_offered_by_host",
+  "tool_held_by_a_member",
+  "tool_overrides_of_a_placed_agent",
+  "tool_overrides_by_an_agent",
+] as const;
+
+export type ToolReasonToken = (typeof TOOL_REASON_TOKENS)[number];
+
+/** `value` as a reason token of the closed set; null for anything else. */
+export function toolReasonTokenOf(value: unknown): ToolReasonToken | null {
+  return typeof value === "string" && (TOOL_REASON_TOKENS as readonly string[]).includes(value) ? value as ToolReasonToken : null;
+}
+
+/**
+ * One reason token in one sentence a person can act on. Each sentence says
+ * what is, and promises nothing: in particular the sentence of a caller who
+ * is refused does not say that someone else can, which the gateway alone
+ * knows (where the host lists no admin, nobody can).
+ */
+export function toolReasonSentence(token: ToolReasonToken): string {
+  switch (token) {
+    case "tool_choices_not_taken_by_this_build":
+      return "This host takes no tool choices for an agent in this build.";
+    case "access_denied":
+      return "The host's access settings do not allow you to do this.";
+    case "no_access_configuration":
+      return "No administrator is listed in this host's access settings, so tools cannot be added or handed back here.";
+    case "tool_grant_required":
+      return "The host's access settings give you no grant for this tool.";
+    case "tool_family_has_no_table":
+      return "The tools of this family cannot be added one by one in this version.";
+    case "tool_given_by_profile":
+      return "The agent's profile already gives this tool.";
+    case "tool_not_offered_by_host":
+      return "This host does not offer this tool.";
+    case "tool_held_by_a_member":
+      return "This tool cannot be handed back while a running helper of this agent still holds it. Try again when it has finished.";
+    case "tool_overrides_of_a_placed_agent":
+      return "This agent is placed by its host's configuration (on another host or an outside runtime). Tool choices are not kept for such an agent.";
+    case "tool_overrides_by_an_agent":
+      return "An agent's tool choices are made by people and by the host's operator, not by an agent.";
+    default: {
+      // Every token of the set has its arm above: a token added to the set
+      // without one does not compile.
+      const missing: never = token;
+      return missing;
+    }
+  }
+}

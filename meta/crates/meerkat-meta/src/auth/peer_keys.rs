@@ -36,7 +36,7 @@ pub const KEY_FILE_NAME: &str = "peer_key.ed25519";
 ///
 /// Cheap to clone (the underlying `SigningKey` is small and `Arc`-shared
 /// at the wrapper level). Treat as opaque — callers should reach for
-/// [`Self::verifying_key`] / [`Self::pubkey_bytes`] / [`Self::pubkey_b64`]
+/// [`Self::pubkey_bytes`] / [`Self::pubkey_b64`] / [`Self::sign`]
 /// rather than touching the secret material.
 #[derive(Clone)]
 pub struct GatewayPeerKeys {
@@ -101,6 +101,25 @@ impl GatewayPeerKeys {
         let mut keys = Self::load(&key_path)?;
         keys.state_root = Some(Arc::new(state_dir.to_path_buf()));
         Ok(keys)
+    }
+
+    /// Load the keypair from `<state_dir>/peer_key.ed25519` when the file
+    /// is there, and mint none when it is not: `Ok(None)`. For a launch
+    /// that writes nothing to its state directory.
+    ///
+    /// An installation that recorded host pairings and holds no key
+    /// refuses ([`GatewayPeerKeyError::EnrolledWithoutKey`]), as
+    /// [`load_or_create`](Self::load_or_create) does.
+    pub fn load_if_present(state_dir: &Path) -> Result<Option<Self>, GatewayPeerKeyError> {
+        let key_path = state_dir.join(KEY_FILE_NAME);
+        if key_path.exists() {
+            return Self::load_existing(state_dir).map(Some);
+        }
+        let pairings = state_dir.join(crate::runtime::remote_host::HOST_PAIRING_FILE_NAME);
+        if pairings.exists() {
+            return Err(GatewayPeerKeyError::EnrolledWithoutKey { path: key_path });
+        }
+        Ok(None)
     }
 
     /// Mint a fresh keypair held in memory only.
@@ -183,7 +202,16 @@ impl GatewayPeerKeys {
         self.inner.public.to_bytes()
     }
 
+    /// Signs `message` with this gateway's key and returns the 64 bytes of
+    /// the Ed25519 signature as RFC 8032 encodes it (R followed by S). The
+    /// key whose bytes [`Self::pubkey_bytes`] gives verifies it.
+    pub fn sign(&self, message: &[u8]) -> [u8; 64] {
+        use ed25519_dalek::Signer as _;
+        self.inner.signing.sign(message).to_bytes()
+    }
+
     /// Borrow the verifying key.
+    #[deprecated(note = "returns a type of the signing dependency; use `pubkey_bytes`")]
     pub fn verifying_key(&self) -> &VerifyingKey {
         &self.inner.public
     }
@@ -191,6 +219,7 @@ impl GatewayPeerKeys {
     /// Borrow the signing key. Tests use this to build inbound envelopes
     /// that need to be signed by the peer; production callers should not
     /// reach for this directly.
+    #[deprecated(note = "returns a type of the signing dependency; use `sign`")]
     pub fn signing_key(&self) -> &SigningKey {
         &self.inner.signing
     }
@@ -306,6 +335,7 @@ impl std::fmt::Display for PubkeyDecodeError {
 impl std::error::Error for PubkeyDecodeError {}
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;

@@ -703,8 +703,12 @@ fn decompile_portable_spec_with_env(
             mob: spec.profile.tools.mob,
             schedule: spec.profile.tools.schedule,
             image_generation: spec.profile.tools.image_generation,
+            web_search: spec.profile.tools.web_search,
             read_only: spec.profile.tools.read_only,
             deny: spec.profile.tools.deny.clone(),
+            // Nor does the portable spec carry a discovery choice: a member
+            // placed on this host is built with none.
+            discovery: Default::default(),
             // The host-surface MCP allowlist and rust bundles are
             // structurally absent from the portable vocabulary (A4) —
             // nothing to map.
@@ -737,6 +741,10 @@ fn decompile_portable_spec_with_env(
     profile.tools.image_generation = category_overrides
         .image_generation
         .resolve(profile.tools.image_generation);
+    profile.tools.web_search = category_overrides
+        .web_search
+        .to_override()
+        .or(profile.tools.web_search);
 
     // Minimal definition shim: exactly the extract facts the compiler reads.
     let mut definition = MobDefinition::explicit(spec.mob_id.as_str());
@@ -1676,6 +1684,19 @@ impl HostMemberMaterializer {
         self.live_runtimes.remove(session_id);
         self.upcall_binding_stamps.remove(session_id);
         Ok(verdict)
+    }
+
+    /// End the work a member's session has admitted, ahead of the member's
+    /// retirement (the cancels of the disposal arc, without its archive):
+    /// the session stays live and registered on this host.
+    pub(super) async fn cancel_admitted_work_before_retire_until(
+        &self,
+        session_id: &SessionId,
+        deadline: std::time::Instant,
+    ) -> Result<(), SessionError> {
+        self.disposal
+            .cancel_admitted_work_before_retire_until(session_id, deadline)
+            .await
     }
 
     /// Runtime-retire-only disposal (non-persistent backend arm, DEC-P3H-6):
@@ -3085,17 +3106,24 @@ impl HostMemberMaterializer {
             },
         };
 
+        // No composition of local tool sources precedes this build, so it is
+        // handed no tool discovery choice and reads the role itself. It calls
+        // the build's own function, so that the build is polled at the depth
+        // it had on this worker stack before the handed pair existed.
         let mut config = match resumed_session {
             Some(session) => {
-                crate::build::build_resumed_agent_config(BuildResumedAgentConfigParams {
-                    base,
-                    expected_session_id: session_id,
-                    resume_from_role,
-                    resumed_session: session,
-                })
+                crate::build::build_resumed_agent_config_reading(
+                    BuildResumedAgentConfigParams {
+                        base,
+                        expected_session_id: session_id,
+                        resume_from_role,
+                        resumed_session: session,
+                    },
+                    None,
+                )
                 .await?
             }
-            None => crate::build::build_agent_config(base).await?,
+            None => crate::build::build_agent_config_reading(base, None).await?,
         };
 
         if matches!(decompiled.system_prompt, DecompiledSystemPrompt::Disable)
@@ -3126,7 +3154,7 @@ impl HostMemberMaterializer {
         config.keep_alive = true;
         // Realm-scoped auth binding resolves on THIS host at factory build.
         config.auth_binding = decompiled.auth_binding.clone();
-        config.override_web_search = decompiled.web_search_override;
+        crate::build::apply_spawn_web_search_override(&mut config, decompiled.web_search_override);
         config.application_tool_policy = decompiled.application_tool_policy.clone();
         config.tool_consequence_policy_registry =
             self.substrate.tool_consequence_policy_registry.clone();
@@ -3219,29 +3247,41 @@ impl HostMemberMaterializer {
                 .cloned()
                 .collect::<std::collections::HashSet<String>>(),
         );
-        let runtime = meerkat_comms::CommsRuntime::inproc_only_session_scoped_with_silent_intents(
-            comms_name,
-            namespace,
-            self.substrate.member_identity_root.clone(),
-            session_id,
-            silent_intents,
-            claim_handle,
-        )
-        .await
-        .map_err(
-            |err| match crate::error::comms_name_occupancy_holder(&err) {
-                Some(holder_pubkey) => MaterializeServeError::ParticipantNameOccupied {
-                    participant_name: comms_name.to_string(),
-                    holder_pubkey,
+        let mut runtime =
+            meerkat_comms::CommsRuntime::inproc_only_session_scoped_with_silent_intents(
+                comms_name,
+                namespace,
+                self.substrate.member_identity_root.clone(),
+                session_id,
+                silent_intents,
+                claim_handle,
+            )
+            .await
+            .map_err(
+                |err| match crate::error::comms_name_occupancy_holder(&err) {
+                    Some(holder_pubkey) => MaterializeServeError::ParticipantNameOccupied {
+                        participant_name: comms_name.to_string(),
+                        holder_pubkey,
+                    },
+                    None => MaterializeServeError::Comms {
+                        detail: err.to_string(),
+                    },
                 },
-                None => MaterializeServeError::Comms {
-                    detail: err.to_string(),
-                },
-            },
-        )?;
+            )?;
         if let Some(meta) = config.peer_meta.clone() {
             runtime.set_peer_meta(meta);
         }
+        // The member's sends read what they attach from the store its
+        // session's owner gives the session, and until that is given (the
+        // session is built after this runtime) and where none is given,
+        // from the host machine's own blob store. On a machine without one
+        // (an ephemeral machine) a session no owner gave a store has none,
+        // and such a member's attachments stay refused as not readable.
+        runtime.set_blob_store(
+            self.substrate
+                .runtime_adapter
+                .peer_attachment_blob_store_for_sends(session_id),
+        );
         // Acceptor-demux ack keypair: the durable per-session key FILE the
         // runtime just loaded/persisted is the identity owner; this second
         // read observes the same fact for registry registration
@@ -3458,6 +3498,7 @@ mod tests {
                     mob: true,
                     schedule: false,
                     image_generation: false,
+                    web_search: None,
                     read_only: false,
                     deny: Vec::new(),
                     mcp_servers: BTreeMap::new(),

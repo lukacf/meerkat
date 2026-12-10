@@ -140,36 +140,31 @@ impl OpenAiRealtimeTextAdapter {
     }
 }
 
-#[async_trait]
-impl LlmClient for OpenAiRealtimeTextAdapter {
-    /// The adapter lowers its requests itself and serves one route: the
-    /// route of a projection is the route it reports.
-    fn reasoning_route_of(
-        &self,
-        _projection: &meerkat_llm_core::LlmReplayProjection,
-    ) -> Option<meerkat_core::ReasoningRouteObservation> {
-        self.reasoning_route()
-    }
+/// Count an inference at entry into the WebSocket send, even if its future
+/// never finishes. Connecting, session updates, and history replay are not
+/// inference requests.
+async fn send_text_event<F, E>(
+    event: ClientEvent,
+    counter: Option<&meerkat_core::ModelRequestCounter>,
+    send: impl FnOnce(ClientEvent) -> F,
+) -> Result<Option<meerkat_core::ModelRequestDispatch>, E>
+where
+    F: Future<Output = Result<(), E>>,
+{
+    let dispatch = match (&event, counter) {
+        (ClientEvent::ResponseCreate { .. }, Some(counter)) => Some(counter.begin_dispatch(None)),
+        _ => None,
+    };
+    send(event).await?;
+    Ok(dispatch)
+}
 
-    /// The realtime API of the OpenAI API backend: the adapter connects
-    /// with an API key to the public realtime endpoint and is built for no
-    /// other backend.
-    fn reasoning_route(&self) -> Option<meerkat_core::ReasoningRouteObservation> {
-        Some(meerkat_core::ReasoningRouteObservation {
-            backend: meerkat_core::ReasoningBackend::OpenAi(
-                meerkat_core::provider_matrix::OpenAiBackendKind::OpenAiApi,
-            ),
-            api: meerkat_core::ModelApi::Realtime,
-            account: meerkat_core::AccountLevelStatement::NotApplicable,
-            operator_levels: None,
-        })
-    }
-
-    fn project_replay_messages(&self, messages: &[Message]) -> Result<Vec<Message>, LlmError> {
-        project_realtime_replay_messages(messages)
-    }
-
-    fn stream<'a>(&'a self, request: &'a LlmRequest) -> LlmStream<'a> {
+impl OpenAiRealtimeTextAdapter {
+    fn stream_model_request<'a>(
+        &'a self,
+        request: &'a LlmRequest,
+        counter: Option<&'a meerkat_core::ModelRequestCounter>,
+    ) -> LlmStream<'a> {
         let api_key = self.api_key.clone();
         self.redacted_stream(Box::pin(try_stream! {
             // The realtime text session is opened without a tool-choice
@@ -206,24 +201,27 @@ impl LlmClient for OpenAiRealtimeTextAdapter {
                     ..SessionUpdateConfig::default()
                 },
             };
-            client
-                .send(ClientEvent::SessionUpdate {
-                    event_id: None,
-                    session: Box::new(session_update),
-                })
-                .await
-                .map_err(map_oai_error)?;
+            let _ = send_text_event(
+                ClientEvent::SessionUpdate { event_id: None, session: Box::new(session_update) },
+                counter,
+                |event| client.send(event),
+            )
+            .await
+            .map_err(map_oai_error)?;
 
             // Replay prior turns as conversation.item.create events.
             for item in history_items {
-                client
-                    .send(ClientEvent::ConversationItemCreate {
+                let _ = send_text_event(
+                    ClientEvent::ConversationItemCreate {
                         event_id: None,
                         previous_item_id: None,
                         item: Box::new(item),
-                    })
-                    .await
-                    .map_err(map_oai_error)?;
+                    },
+                    counter,
+                    |event| client.send(event),
+                )
+                .await
+                .map_err(map_oai_error)?;
             }
 
             // Kick off inference. Stateless conversation mode to avoid
@@ -249,17 +247,19 @@ impl LlmClient for OpenAiRealtimeTextAdapter {
                 temperature,
                 ..ResponseConfig::default()
             };
-            client
-                .send(ClientEvent::ResponseCreate {
+            let dispatch = send_text_event(
+                ClientEvent::ResponseCreate {
                     event_id: None,
                     response: Some(Box::new(response_config)),
-                })
-                .await
-                .map_err(map_oai_error)?;
+                },
+                counter,
+                |event| client.send(event),
+            )
+            .await
+            .map_err(map_oai_error)?;
 
             // Pump server events until response.done or error.
             let mut stop_reason = StopReason::EndTurn;
-            let mut last_usage: Option<Usage> = None;
 
             loop {
                 let event = match client.next_event().await {
@@ -309,10 +309,14 @@ impl LlmClient for OpenAiRealtimeTextAdapter {
                         };
                     }
                     ServerEvent::ResponseDone { response, .. } => {
-                        if let Some(usage) = response.usage.as_ref() {
-                            last_usage = Some(map_usage(usage, &request.model));
-                        }
-                        if let Some(usage) = last_usage.clone() {
+                        if let Some(wire_usage) = response.usage.as_ref() {
+                            let usage = map_usage(wire_usage, &request.model);
+                            if let Some(dispatch) = &dispatch {
+                                let mut report = meerkat_core::ModelRequestTokenUsage::new(Some(usage.input_tokens), Some(usage.output_tokens));
+                                report.total_tokens = Some(u64::from(wire_usage.total_tokens));
+                                report.cache_read_tokens = usage.cache_read_tokens;
+                                dispatch.record_reported_usage(report);
+                            }
                             yield LlmEvent::UsageUpdate {
                                 usage: meerkat_core::TurnUsage::try_from_usage(usage)
                                     .map_err(|error| LlmError::Unknown {
@@ -346,6 +350,58 @@ impl LlmClient for OpenAiRealtimeTextAdapter {
                 }
             }
         }))
+    }
+}
+
+#[async_trait]
+impl LlmClient for OpenAiRealtimeTextAdapter {
+    fn counts_model_requests(&self, _: &meerkat_llm_core::PreparedLlmRequest) -> bool {
+        true
+    }
+
+    /// The adapter lowers its requests itself and serves one route: the
+    /// route of a projection is the route it reports.
+    fn reasoning_route_of(
+        &self,
+        _projection: &meerkat_llm_core::LlmReplayProjection,
+    ) -> Option<meerkat_core::ReasoningRouteObservation> {
+        self.reasoning_route()
+    }
+
+    /// The adapter connects with an API key to the public Realtime endpoint.
+    fn reasoning_route(&self) -> Option<meerkat_core::ReasoningRouteObservation> {
+        Some(meerkat_core::ReasoningRouteObservation {
+            backend: meerkat_core::ReasoningBackend::OpenAi(
+                meerkat_core::provider_matrix::OpenAiBackendKind::OpenAiApi,
+            ),
+            api: meerkat_core::ModelApi::Realtime,
+            account: meerkat_core::AccountLevelStatement::NotApplicable,
+            operator_levels: None,
+        })
+    }
+
+    fn project_replay_messages(&self, messages: &[Message]) -> Result<Vec<Message>, LlmError> {
+        project_realtime_replay_messages(messages)
+    }
+
+    fn stream<'a>(&'a self, request: &'a LlmRequest) -> LlmStream<'a> {
+        self.stream_model_request(request, None)
+    }
+
+    fn stream_prepared<'a>(
+        &'a self,
+        request: &'a meerkat_llm_core::PreparedLlmRequest,
+    ) -> LlmStream<'a> {
+        // This adapter has no governed WebSocket entry check. As on an
+        // uncounted request, refuse before connecting rather than drop it.
+        if request.authorization().is_some() {
+            return Box::pin(futures::stream::once(async {
+                Err(LlmError::operation_refused(
+                    meerkat_core::authorization::OperationRefusalKind::MalformedFacts,
+                ))
+            }));
+        }
+        self.stream_model_request(request.request(), request.model_request_counter())
     }
 
     fn provider(&self) -> meerkat_core::Provider {
@@ -703,6 +759,74 @@ mod structured_output_tests;
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn counted_transport_realtime_only_enters_on_response_create() {
+        use std::future::{pending, ready};
+        let counter = meerkat_core::ModelRequestCounter::default();
+        let setup = ClientEvent::SessionUpdate {
+            event_id: None,
+            session: Box::new(SessionUpdate {
+                config: SessionUpdateConfig::default(),
+            }),
+        };
+        let replay = ClientEvent::ConversationItemCreate {
+            event_id: None,
+            previous_item_id: None,
+            item: Box::new(Item::Message {
+                id: None,
+                status: None,
+                phase: None,
+                role: Role::User,
+                content: vec![ContentPart::InputText {
+                    text: "history".into(),
+                }],
+            }),
+        };
+        for event in [setup, replay] {
+            let dispatch = send_text_event(event, Some(&counter), |_| ready(Ok::<(), ()>(())))
+                .await
+                .unwrap();
+            assert!(dispatch.is_none());
+        }
+        assert_eq!(counter.count(), Some(0));
+        {
+            let create = ClientEvent::ResponseCreate {
+                event_id: None,
+                response: None,
+            };
+            let mut send = std::pin::pin!(send_text_event(create, Some(&counter), |event| {
+                assert!(matches!(event, ClientEvent::ResponseCreate { .. }));
+                assert_eq!(counter.count(), Some(1), "count at transport entry");
+                pending::<Result<(), ()>>()
+            }));
+            assert_eq!(
+                counter.count(),
+                Some(0),
+                "constructing a future sends nothing"
+            );
+            assert!(futures::poll!(send.as_mut()).is_pending());
+        }
+        assert_eq!(
+            counter.count(),
+            Some(1),
+            "dropping a started send does not undo it"
+        );
+        assert_eq!(counter.observed_requests()[0].reported_usage, None);
+
+        // A typed number may attest zero only if its decoder does not fill in
+        // that zero for an omitted field. Pin this contract of the WS library.
+        let zero = serde_json::json!({"total_tokens": 0, "input_tokens": 0, "output_tokens": 0});
+        assert!(serde_json::from_value::<OaiUsage>(zero.clone()).is_ok());
+        for key in ["total_tokens", "input_tokens", "output_tokens"] {
+            let mut missing = zero.clone();
+            missing.as_object_mut().unwrap().remove(key);
+            assert!(
+                serde_json::from_value::<OaiUsage>(missing).is_err(),
+                "an absent {key} must not look like a reported zero"
+            );
+        }
+    }
 
     fn done_response(status: ResponseStatus, reason: Option<&str>) -> Response {
         Response {

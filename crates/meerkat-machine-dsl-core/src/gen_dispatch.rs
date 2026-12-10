@@ -730,6 +730,39 @@ fn gen_transition_chain(
     }
 }
 
+/// A debug-only check over the original pre-state, before any arm updates it.
+/// Unguarded arms are enabled too, matching the schema/TLA interpretation.
+/// Keep names in the diagnostic, but allocate only on an assertion failure.
+fn gen_exclusivity_check(
+    def: &MachineDef,
+    transitions: &[&&TransitionDef],
+    conditions: &[TokenStream],
+    trigger: &TokenStream,
+) -> TokenStream {
+    if !cfg!(feature = "transition-exclusivity-checks") || transitions.len() < 2 {
+        return TokenStream::new();
+    }
+    let machine = def.name.to_string();
+    let names = transitions.iter().map(|t| t.name.to_string());
+    let enabled = format_ident!(
+        "__enabled_transitions",
+        span = proc_macro2::Span::mixed_site()
+    );
+    quote! {
+        #[cfg(debug_assertions)]
+        {
+            let #enabled = [#((#conditions, #names)),*];
+            debug_assert!(
+                #enabled.iter().filter(|(enabled, _)| *enabled).count() <= 1,
+                "ambiguous transitions in {} for {} at {:?}: {:?}",
+                #machine, #trigger, from_phase,
+                #enabled.iter().filter_map(|(enabled, name)| enabled.then_some(*name))
+                    .collect::<::std::vec::Vec<_>>()
+            );
+        }
+    }
+}
+
 /// A chain with strict map reads (#1811). Each arm's condition is bound
 /// first (guards are pure), and a strict arm misses when its lazy
 /// definedness predicate fails, recording the absent field. With no arm
@@ -743,6 +776,7 @@ fn gen_strict_transition_chain(
     trigger: TokenStream,
 ) -> TokenStream {
     let mut bindings = Vec::new();
+    let mut conditions = Vec::new();
     let mut arms = Vec::new();
     let mut has_unguarded = false;
     for (i, t) in transitions.iter().enumerate() {
@@ -763,7 +797,7 @@ fn gen_strict_transition_chain(
                         .unwrap_or_else(|| "map".to_string());
                     quote! {
                         if #defined {
-                            #combined
+                            (#combined)
                         } else {
                             if __absent_field.is_none() {
                                 __absent_field = ::core::option::Option::Some(#field);
@@ -775,12 +809,14 @@ fn gen_strict_transition_chain(
                 None => combined,
             };
             bindings.push(quote! { let #arm: bool = #cond; });
+            conditions.push(quote! { #arm });
             if i == 0 {
                 arms.push(quote! { if #arm { #body } });
             } else {
                 arms.push(quote! { else if #arm { #body } });
             }
         } else {
+            conditions.push(quote! { true });
             has_unguarded = true;
             arms.push(quote! { else { #body } });
         }
@@ -800,6 +836,7 @@ fn gen_strict_transition_chain(
             });
         } });
     }
+    let exclusivity = gen_exclusivity_check(def, transitions, &conditions, &trigger);
     quote! {
         let __absent_map_key = |field: &'static str| #error_name::AbsentMapKey {
             phase: from_phase,
@@ -808,6 +845,7 @@ fn gen_strict_transition_chain(
         };
         let mut __absent_field: ::core::option::Option<&'static str> = ::core::option::Option::None;
         #(#bindings)*
+        #exclusivity
         #(#arms)*
     }
 }
@@ -842,6 +880,8 @@ fn gen_transition_chain_inner(
             gen_transition_body(def, t)
         }
     } else {
+        let mut bindings = Vec::new();
+        let mut conditions = Vec::new();
         let mut arms = Vec::new();
         for (i, t) in transitions.iter().enumerate() {
             let body = gen_transition_body(def, t);
@@ -852,12 +892,33 @@ fn gen_transition_chain_inner(
                     .map(|g| gen_expr(&g.expr, FieldPrefix::AuthorityState))
                     .collect();
                 let combined = quote! { #(#guard_exprs)&&* };
-                if i == 0 {
-                    arms.push(quote! { if #combined { #body } });
+                let condition = if cfg!(feature = "transition-exclusivity-checks") {
+                    let arm = format_ident!("__arm_{}", i, span = proc_macro2::Span::mixed_site());
+                    bindings.push(quote! {
+                        #[cfg(debug_assertions)]
+                        let #arm: bool = #combined;
+                    });
+                    conditions.push(quote! { #arm });
+                    // Opt-in debug builds evaluate each arm once. Release
+                    // and ordinary builds retain lazy first-match guards.
+                    quote! {
+                        {
+                            #[cfg(debug_assertions)]
+                            { #arm }
+                            #[cfg(not(debug_assertions))]
+                            { (#combined) }
+                        }
+                    }
                 } else {
-                    arms.push(quote! { else if #combined { #body } });
+                    combined
+                };
+                if i == 0 {
+                    arms.push(quote! { if #condition { #body } });
+                } else {
+                    arms.push(quote! { else if #condition { #body } });
                 }
             } else {
+                conditions.push(quote! { true });
                 arms.push(quote! { else { #body } });
             }
         }
@@ -870,7 +931,12 @@ fn gen_transition_chain_inner(
                 });
             } });
         }
-        quote! { #(#arms)* }
+        let exclusivity = gen_exclusivity_check(def, transitions, &conditions, &trigger);
+        quote! {
+            #(#bindings)*
+            #exclusivity
+            #(#arms)*
+        }
     }
 }
 
@@ -910,6 +976,49 @@ fn gen_transition_body(def: &MachineDef, t: &TransitionDef) -> TokenStream {
     quote! { #(#stmts)* }
 }
 
+/// The receiver of a collection read (`contains`, `get`, `len`, the keys, a
+/// quantifier's domain). A read needs its collection by reference only. A
+/// binding lowers to a clone wherever its value is used, and a clone of the
+/// receiver copied the whole map or set at every read: inside a helper's
+/// quantifier that is once per element, so a guard over a table of n rows
+/// cost n squared copies of row text for each input.
+fn gen_receiver(expr: &ExprDef, prefix: FieldPrefix) -> TokenStream {
+    match expr {
+        ExprDef::Binding(name) => quote! { #name },
+        other => gen_expr(other, prefix),
+    }
+}
+
+/// The iterator a quantifier ranges over. The keys of a map are walked in
+/// place, in the order the collected key set would have: collecting them
+/// first copied every key for each evaluation of the quantifier.
+fn gen_quantifier_domain(over: &ExprDef, prefix: FieldPrefix) -> TokenStream {
+    match over {
+        ExprDef::MapKeys(map) => {
+            let map = gen_receiver(map, prefix);
+            quote! { #map.keys() }
+        }
+        other => {
+            let collection = gen_receiver(other, prefix);
+            quote! { #collection.iter() }
+        }
+    }
+}
+
+/// Whether two maps hold the same keys, compared in place. A map walks its
+/// keys in order, so the two walks are equal exactly when the key sets are.
+/// Collecting each side into a set first copied every key of both maps for
+/// one comparison; an invariant that says a row is whole compares the keys of
+/// eight maps, and every transition of a debug build checks it.
+fn gen_key_sets_equal(left: &ExprDef, right: &ExprDef, prefix: FieldPrefix) -> Option<TokenStream> {
+    let (ExprDef::MapKeys(left), ExprDef::MapKeys(right)) = (left, right) else {
+        return None;
+    };
+    let left = gen_receiver(left, prefix);
+    let right = gen_receiver(right, prefix);
+    Some(quote! { (#left.keys().eq(#right.keys())) })
+}
+
 /// Generate Rust expression from an ExprDef.
 pub(crate) fn gen_expr(expr: &ExprDef, prefix: FieldPrefix) -> TokenStream {
     match expr {
@@ -941,7 +1050,7 @@ pub(crate) fn gen_expr(expr: &ExprDef, prefix: FieldPrefix) -> TokenStream {
             quote! { #enum_name::#variant }
         }
         ExprDef::FieldAccess { base, field } => {
-            let base = gen_expr(base, prefix);
+            let base = gen_receiver(base, prefix);
             quote! { #base.#field.clone() }
         }
         ExprDef::EnumVariantIs {
@@ -986,11 +1095,17 @@ pub(crate) fn gen_expr(expr: &ExprDef, prefix: FieldPrefix) -> TokenStream {
             quote! { (#(#parts)||*) }
         }
         ExprDef::Eq(l, r) => {
+            if let Some(equal) = gen_key_sets_equal(l, r, prefix) {
+                return equal;
+            }
             let left = gen_expr(l, prefix);
             let right = gen_expr(r, prefix);
             quote! { (#left == #right) }
         }
         ExprDef::Neq(l, r) => {
+            if let Some(equal) = gen_key_sets_equal(l, r, prefix) {
+                return quote! { (!#equal) };
+            }
             let left = gen_expr(l, prefix);
             let right = gen_expr(r, prefix);
             quote! { (#left != #right) }
@@ -1026,36 +1141,45 @@ pub(crate) fn gen_expr(expr: &ExprDef, prefix: FieldPrefix) -> TokenStream {
             quote! { (#left - #right) }
         }
         ExprDef::Contains { collection, value } => {
-            let coll = gen_expr(collection, prefix);
             let val = gen_expr(value, prefix);
+            // A key set holds a value exactly when its map holds the key.
+            if let ExprDef::MapKeys(map) = collection.as_ref() {
+                let map = gen_receiver(map, prefix);
+                return quote! { #map.contains_key(&#val) };
+            }
+            let coll = gen_receiver(collection, prefix);
             quote! { #coll.contains(&#val) }
         }
         ExprDef::MapContainsKey { map, key } => {
-            let m = gen_expr(map, prefix);
+            let m = gen_receiver(map, prefix);
             let k = gen_expr(key, prefix);
             quote! { #m.contains_key(&#k) }
         }
         ExprDef::Len(inner) => {
-            let e = gen_expr(inner, prefix);
+            // A key set is as long as its map.
+            let e = match inner.as_ref() {
+                ExprDef::MapKeys(map) => gen_receiver(map, prefix),
+                other => gen_receiver(other, prefix),
+            };
             quote! { #e.len() as u64 }
         }
         ExprDef::Count { collection, value } => {
-            let collection = gen_expr(collection, prefix);
+            let collection = gen_receiver(collection, prefix);
             let value = gen_expr(value, prefix);
             quote! { #collection.iter().filter(|candidate| *candidate == &#value).count() as u64 }
         }
         ExprDef::MapGet { map, key } => {
-            let m = gen_expr(map, prefix);
+            let m = gen_receiver(map, prefix);
             let k = gen_expr(key, prefix);
             quote! { #m.get(&#k) }
         }
         ExprDef::MapGetCopied { map, key } => {
-            let m = gen_expr(map, prefix);
+            let m = gen_receiver(map, prefix);
             let k = gen_expr(key, prefix);
             quote! { #m.get(&#k).copied() }
         }
         ExprDef::MapGetCloned { map, key } => {
-            let m = gen_expr(map, prefix);
+            let m = gen_receiver(map, prefix);
             let k = gen_expr(key, prefix);
             quote! { #m.get(&#k).cloned() }
         }
@@ -1067,7 +1191,7 @@ pub(crate) fn gen_expr(expr: &ExprDef, prefix: FieldPrefix) -> TokenStream {
                 ExprDef::Field(name) => name.to_string(),
                 _ => "map".to_string(),
             };
-            let m = gen_expr(map, prefix);
+            let m = gen_receiver(map, prefix);
             let k = gen_expr(key, prefix);
             quote! {
                 match #m.get(&#k).cloned() {
@@ -1079,15 +1203,15 @@ pub(crate) fn gen_expr(expr: &ExprDef, prefix: FieldPrefix) -> TokenStream {
             }
         }
         ExprDef::MapKeys(inner) => {
-            let e = gen_expr(inner, prefix);
+            let e = gen_receiver(inner, prefix);
             quote! { #e.keys().cloned().collect::<std::collections::BTreeSet<_>>() }
         }
         ExprDef::IsSome(inner) => {
-            let e = gen_expr(inner, prefix);
+            let e = gen_receiver(inner, prefix);
             quote! { #e.is_some() }
         }
         ExprDef::IsNone(inner) => {
-            let e = gen_expr(inner, prefix);
+            let e = gen_receiver(inner, prefix);
             quote! { #e.is_none() }
         }
         ExprDef::ForAll {
@@ -1095,24 +1219,26 @@ pub(crate) fn gen_expr(expr: &ExprDef, prefix: FieldPrefix) -> TokenStream {
             over,
             body,
         } => {
-            let over_e = gen_expr(over, prefix);
+            let domain = gen_quantifier_domain(over, prefix);
             let body_e = gen_expr(body, prefix);
-            quote! { #over_e.iter().all(|#binding| #body_e) }
+            quote! { #domain.all(|#binding| #body_e) }
         }
         ExprDef::Exists {
             binding,
             over,
             body,
         } => {
-            let over_e = gen_expr(over, prefix);
+            let domain = gen_quantifier_domain(over, prefix);
             let body_e = gen_expr(body, prefix);
-            quote! { #over_e.iter().any(|#binding| #body_e) }
+            quote! { #domain.any(|#binding| #body_e) }
         }
         ExprDef::Call { helper, args } => {
+            // A helper takes every parameter by reference, so a binding is
+            // lent as it stands; any other argument is a value to lend.
             let arg_exprs: Vec<_> = args
                 .iter()
                 .map(|a| {
-                    let e = gen_expr(a, prefix);
+                    let e = gen_receiver(a, prefix);
                     quote! { &#e }
                 })
                 .collect();
@@ -1141,6 +1267,12 @@ fn gen_update(update: &UpdateDef, prefix: FieldPrefix) -> TokenStream {
     match update {
         UpdateDef::Assign { field, value } => {
             let val = gen_expr(value, prefix);
+            // Reading another state field must leave its value in the state.
+            let val = if matches!(value, ExprDef::Field(_)) {
+                quote! { ::core::clone::Clone::clone(&(#val)) }
+            } else {
+                val
+            };
             match prefix {
                 FieldPrefix::AuthorityState => quote! { self.state.#field = #val; },
                 FieldPrefix::DirectSelf => quote! { self.#field = #val; },
@@ -1278,31 +1410,28 @@ fn gen_helper(helper: &HelperDef) -> TokenStream {
         })
         .collect();
 
-    if helper.params.is_empty() {
-        quote! {
+    if params.is_empty() {
+        return quote! {
             fn #name(&self) -> #return_ty {
                 #body
             }
-        }
-    } else if helper
+        };
+    }
+
+    // A `String` parameter stays `&String`: `chain.contains(entry)` needs it.
+    let string_param = helper
         .params
         .iter()
         .any(|p| matches!(p.ty, crate::ast::TypeDef::String))
-    {
-        // A `String` parameter stays `&String`: helper bodies compare it with
-        // owned strings (`chain.contains(entry)` needs `&String`), so it
-        // cannot become `&str`. Allowed as on the generated input methods.
-        quote! {
-            #[allow(clippy::ptr_arg)]
-            fn #name(#(#params),*) -> #return_ty {
-                #body
-            }
-        }
-    } else {
-        quote! {
-            fn #name(#(#params),*) -> #return_ty {
-                #body
-            }
+        .then(|| quote! { #[allow(clippy::ptr_arg)] });
+    let wide_signature = (params.len() > 7).then(|| {
+        quote! { #[allow(clippy::too_many_arguments, reason = "one parameter per declared DSL operand")] }
+    });
+    quote! {
+        #string_param
+        #wide_signature
+        fn #name(#(#params),*) -> #return_ty {
+            #body
         }
     }
 }

@@ -421,7 +421,8 @@ impl RuntimeDeliveryOwner {
     ) -> Result<RuntimeDeliveryOwnerHandle, RuntimeDeliveryOwnerAlreadyArmed> {
         let ownership = self.runtime_inbox.claim_delivery_ownership()?;
         let (passes, passes_rx) = watch::channel(RuntimeDeliveryPass::default());
-        let job_commits = self.job_store.outbox_commit_signal().subscribe();
+        let job_signal = self.job_store.outbox_commit_signal();
+        let job_commits = job_signal.subscribe();
         let inbox_commits = self.runtime_inbox.subscribe_commits();
         let capability = self.runtime_inbox.hosting_capability();
         // Order matters (#1813): the watch starts BEFORE the reconcile pass
@@ -449,6 +450,7 @@ impl RuntimeDeliveryOwner {
             router: Arc::new(HostRouter(Arc::clone(&host))),
             host,
             job_commits,
+            job_signal,
             inbox_commits,
             attachment_commits: self.attachment_commits,
             run_settlements: self.run_settlements,
@@ -799,6 +801,12 @@ struct OwnerLoop {
     passes: watch::Sender<RuntimeDeliveryPass>,
     capability: HostingCapability,
     store_watch: StoreWake,
+    /// The job store's signal. A store tick that says another process may
+    /// have written the shared store (the delivery generation moved, or a
+    /// sweep passed) is recorded on its store-change channel, so what waits
+    /// in this process on another process's jobs is judged again: a shell
+    /// job held back by a mob's or the realm's limit.
+    job_signal: meerkat_jobs::JobOutboxCommitSignal,
     /// The store's durable delivery generation as last reconciled; a store
     /// tick reconciles only when it moved.
     last_delivery_generation: Option<u64>,
@@ -938,6 +946,14 @@ impl OwnerLoop {
                 Ok(current) if self.last_delivery_generation == Some(current) => {}
                 Ok(_) | Err(_) => wake.reconcile = true,
             }
+        }
+        // Another process may have written the store: its delivery
+        // generation moved, or a sweep passed (a sweep is the bound for
+        // what raises no notification). A job that ended in another
+        // process frees a place there; this process's waiting jobs are
+        // judged again.
+        if swept || wake.reconcile {
+            self.job_signal.record_store_change();
         }
         let applies_cold = self.cold.applies_cold_deliveries();
         // Resolving an address calls into the host, which can wait (it can

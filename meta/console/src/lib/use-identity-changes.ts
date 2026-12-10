@@ -27,6 +27,7 @@ import {
   type IdentityRefusal,
 } from "./identity-changes";
 import { errorMessage } from "./errors";
+import { parseAgentTools, toolsAccessRefused, type AgentTools } from "./agent-tools";
 
 /** The console commands of the family (lib/headless.ts). */
 export type IdentityCommand =
@@ -40,6 +41,7 @@ export type IdentityCommand =
   | "listAgentRecords"
   | "getAgentChange"
   | "listAgentDirectory"
+  | "getAgentTools"
   | "planAgentChange";
 
 /** Runs one command of the family and answers its result; a refusal is the
@@ -81,6 +83,18 @@ export type IdentityPlanResult =
    * change is judged when it is sent. */
   | { kind: "unknown" };
 
+/** What reading an agent's tools came to. */
+export type AgentToolsResult =
+  /** The gateway's answer, as the model reads it (lib/agent-tools.ts). */
+  | { kind: "tools"; tools: AgentTools }
+  /** The read was answered with a refusal: the family's own (no agent of
+   * that name, which is also what a caller who may not see the agent is
+   * told; no such profile), or another the gateway answered. */
+  | { kind: "refused"; refusal: IdentityRefusal }
+  /** No answer the console can read: the call was lost, or it answered no
+   * units. Nothing is known of the tools, and nothing is assumed. */
+  | { kind: "unreadable" };
+
 /** A request of this page that waits for a person's decision. */
 export interface PendingIdentityRequest {
   requestId: string;
@@ -90,6 +104,13 @@ export interface PendingIdentityRequest {
   /** The agent as people know it. */
   name: string;
   deadlineMs: number;
+}
+
+/** A request of this page that waited for a decision and ended refused. */
+export interface EndedIdentityRequest {
+  requestId: string;
+  /** The refusal the operation's read answered. */
+  refusal: IdentityRefusal;
 }
 
 export interface IdentityDirectory {
@@ -110,6 +131,12 @@ export interface IdentityChangesApi {
   /** One agent's record, read now: its spec digest is what a change of it
    * names. */
   loadRecord(name: string): Promise<AgentRecord>;
+  /** The tool families of the agent `name`, or of `profile` alone (what a
+   * new agent of it would get); with both, the agent as it would stand on
+   * that profile. Read now, and only when it is called: the console reads
+   * no tools on its own. Null where the gateway does not serve the read:
+   * then there is nothing to show of tools, and no section for them. */
+  loadTools: ((asked: { name?: string; profile?: string }) => Promise<AgentToolsResult>) | null;
   /** The agents without a member, so without a row of the roster: the
    * archived ones, and those that still wait for their host. */
   loadOffRoster(): Promise<AgentSummary[]>;
@@ -125,6 +152,11 @@ export interface IdentityChangesApi {
   withdraw(requestId: string): Promise<IdentityChangeResult | { kind: "withdrawn" }>;
   /** This page's requests that wait for a decision. */
   pending: PendingIdentityRequest[];
+  /** This page's requests that waited for a decision and ended refused,
+   * each with the refusal the gateway answered when the request was read
+   * again. A request that ended in a change, or of which the gateway says
+   * nothing more, is not among them. */
+  ended: EndedIdentityRequest[];
   /** Read each waiting request again: a decided or ended one leaves the
    * list. */
   refreshPending(): Promise<void>;
@@ -142,20 +174,25 @@ function failure(error: unknown): IdentityChangeResult {
  * called after a change that committed or may have. `readable` says that
  * the gateway serves the family's reads: the archived agents are then
  * listed even where no change is offered, and the flags alone decide the
- * controls. Null while the gateway serves neither.
+ * controls. `toolsReadable` says that the gateway serves the read of an
+ * agent's tools; where it is not said, the read is not served. Null while
+ * the gateway serves neither the changes nor the reads.
  */
 export function useIdentityChanges({
   flags,
   readable,
+  toolsReadable = false,
   run,
   onChanged,
 }: {
   flags: IdentityChangeFlags;
   readable: boolean;
+  toolsReadable?: boolean;
   run: IdentityCommandRunner;
   onChanged: () => void;
 }): IdentityChangesApi | null {
   const [pending, setPending] = React.useState<PendingIdentityRequest[]>([]);
+  const [ended, setEnded] = React.useState<EndedIdentityRequest[]>([]);
   const [revision, setRevision] = React.useState(0);
   const runRef = React.useRef(run);
   runRef.current = run;
@@ -168,6 +205,9 @@ export function useIdentityChanges({
   // request that waits for a decision is read again and withdrawn by its
   // id alone, and still goes where its agent is.
   const aboutRef = React.useRef(new Map<string, string>());
+  // The request ids this page has sent a change under: one that is sent
+  // under such an id is the same request sent again.
+  const sentRef = React.useRef(new Set<string>());
   const api = React.useMemo(() => {
     const changed = () => {
       setRevision((current) => current + 1);
@@ -190,12 +230,54 @@ export function useIdentityChanges({
       let answer: unknown;
       const about = agentOf(request);
       if (about) aboutRef.current.set(requestId, about);
+      const sentAgain = sentRef.current.has(requestId);
+      sentRef.current.add(requestId);
+      const waits = (outcome: Extract<IdentityOutcome, { outcome: "pending_decision" }>): IdentityChangeResult => {
+        setPending((current) => [
+          ...current.filter((entry) => entry.requestId !== requestId),
+          { requestId, decisionId: outcome.decisionId, change: kind, name, deadlineMs: outcome.deadlineMs },
+        ]);
+        return { kind: "outcome", outcome };
+      };
+      // The change was made (or is committed with its host's preparation
+      // pending): the request waits for nothing, and the roster is read again.
+      const made = (outcome: Extract<IdentityOutcome, { outcome: "done" | "pending_preparation" }>): IdentityChangeResult => {
+        setPending((current) => current.filter((entry) => entry.requestId !== requestId));
+        changed();
+        return { kind: "outcome", outcome };
+      };
       try {
         answer = await ask(CHANGE_COMMANDS[kind], { ...request, request_id: requestId }, about);
       } catch (error) {
         const result = failure(error);
         // A lost answer may be a change that was made.
         if (result.kind === "failed") changed();
+        // A request that is sent AGAIN and refused is not judged by that
+        // refusal alone. Its first answer may have been lost after the
+        // gateway held it for a person's decision, or after the gateway
+        // made the change; and a gateway may judge a request that is sent
+        // again anew, against the team as it has become, before it finds
+        // the one it holds. The refusal of the request sent again neither
+        // ends a held request nor undoes a change. So the operation is
+        // read, and where it says that the request waits, or that the
+        // change was made, that is the answer: a decision is not lost, and
+        // a change that was made is not said to have changed nothing.
+        // A request the console itself did not send is not read for.
+        if (result.kind === "refused" && sentAgain && result.refusal.origin !== "console") {
+          let read: IdentityOutcome | null = null;
+          let answered = true;
+          try {
+            read = parseIdentityOutcome(await ask("getAgentChange", { request_id: requestId }, about));
+          } catch {
+            answered = false;
+          }
+          if (read?.outcome === "pending_decision") return waits(read);
+          if (read?.outcome === "done" || read?.outcome === "pending_preparation") return made(read);
+          // The read gave no answer: a request this page already shows as
+          // waiting is still said to wait, by what the page holds of it.
+          const shown = answered ? undefined : pendingRef.current.find((entry) => entry.requestId === requestId);
+          if (shown) return { kind: "outcome", outcome: { outcome: "pending_decision", operationId: "", decisionId: shown.decisionId, deadlineMs: shown.deadlineMs } };
+        }
         return result;
       }
       const outcome = parseIdentityOutcome(answer);
@@ -204,15 +286,10 @@ export function useIdentityChanges({
         return { kind: "failed", message: "The gateway's answer could not be read." };
       }
       if (outcome.outcome === "refused") return { kind: "refused", refusal: outcome.refusal };
-      if (outcome.outcome === "pending_decision") {
-        setPending((current) => [
-          ...current.filter((entry) => entry.requestId !== requestId),
-          { requestId, decisionId: outcome.decisionId, change: kind, name, deadlineMs: outcome.deadlineMs },
-        ]);
-      } else {
-        setPending((current) => current.filter((entry) => entry.requestId !== requestId));
-        changed();
-      }
+      if (outcome.outcome === "pending_decision") return waits(outcome);
+      if (outcome.outcome === "done" || outcome.outcome === "pending_preparation") return made(outcome);
+      setPending((current) => current.filter((entry) => entry.requestId !== requestId));
+      changed();
       return { kind: "outcome", outcome };
     };
     return {
@@ -229,6 +306,25 @@ export function useIdentityChanges({
         return { profiles, peers };
       },
       loadRecord,
+      loadTools: async (asked: { name?: string; profile?: string }): Promise<AgentToolsResult> => {
+        const name = asked.name || undefined;
+        const profile = asked.profile || undefined;
+        // A read that names neither is no question: nothing is asked.
+        if (!name && !profile) return { kind: "unreadable" };
+        let answer: unknown;
+        try {
+          // A read for an agent is about that agent, and goes to its team.
+          answer = await ask("getAgentTools", { ...(name ? { name } : {}), ...(profile ? { profile } : {}) }, name);
+        } catch (error) {
+          // An answered refusal is kept apart from a call that was lost, as
+          // for every other call of the family.
+          const refusal = answeredRefusalOf(error);
+          return refusal ? { kind: "refused", refusal } : { kind: "unreadable" };
+        }
+        // Whether there is an agent is the question's, never the answer's.
+        const tools = parseAgentTools(answer, name ? { name } : {});
+        return tools ? { kind: "tools", tools } : { kind: "unreadable" };
+      },
       loadOffRoster: async (): Promise<AgentSummary[]> => {
         const agents = await readAllPages(async (after) => {
           const page = parseAgentPage(await runRef.current("listAgentRecords", { include_archived: true, ...(after ? { after } : {}) }));
@@ -242,11 +338,16 @@ export function useIdentityChanges({
         try {
           answer = await ask("planAgentChange", { ...request, change: kind, request_id: createConsoleId("agent-plan") }, agentOf(request));
         } catch (error) {
-          // Only the family's own refusal is the gateway's judgment of the
-          // change. A plan that was not answered, not asked or refused as a
-          // read says nothing about it.
+          // The family's own refusal is the gateway's judgment of the
+          // change. So is one refusal of the gateway's own: that it takes
+          // no tool choices from the caller, which it answers a change
+          // that names tool choices or would carry stored ones, and the
+          // plan of one. A plan that was not answered, not asked or
+          // refused as a read says nothing about the change.
           const refusal = identityRefusalOf(error);
-          return refusal ? { kind: "refused", refusal } : { kind: "unknown" };
+          if (refusal) return { kind: "refused", refusal };
+          const answered = answeredRefusalOf(error);
+          return answered?.origin === "gateway" && toolsAccessRefused(answered) ? { kind: "refused", refusal: answered } : { kind: "unknown" };
         }
         const plan = parseChangePlan(answer);
         return plan ? { kind: "plan", plan } : { kind: "unknown" };
@@ -262,6 +363,7 @@ export function useIdentityChanges({
       },
       refreshPending: async (): Promise<void> => {
         const settled: string[] = [];
+        const refused: EndedIdentityRequest[] = [];
         let committed = false;
         for (const entry of pendingRef.current) {
           let outcome: IdentityOutcome | null;
@@ -279,8 +381,14 @@ export function useIdentityChanges({
           if (!outcome || outcome.outcome === "pending_decision") continue;
           settled.push(entry.requestId);
           if (outcome.outcome === "done" || outcome.outcome === "pending_preparation") committed = true;
+          // A request that ended refused: the refusal is kept, so that what
+          // became of the request can be said where it was made.
+          if (outcome.outcome === "refused") refused.push({ requestId: entry.requestId, refusal: outcome.refusal });
         }
         if (settled.length === 0) return;
+        // Set before the request leaves the list, in the one update: a
+        // panel that sees the request gone finds its refusal already here.
+        if (refused.length > 0) setEnded((current) => [...current.filter((entry) => !settled.includes(entry.requestId)), ...refused]);
         setPending((current) => current.filter((entry) => !settled.includes(entry.requestId)));
         if (committed) changed();
       },
@@ -289,7 +397,9 @@ export function useIdentityChanges({
 
   const { available, canCreate, canChange, canRemove } = flags;
   return React.useMemo(
-    () => (available || readable ? { ...api, flags: { available, canCreate, canChange, canRemove }, pending, revision } : null),
-    [api, available, readable, canCreate, canChange, canRemove, pending, revision],
+    () => (available || readable
+      ? { ...api, loadTools: toolsReadable ? api.loadTools : null, flags: { available, canCreate, canChange, canRemove }, pending, ended, revision }
+      : null),
+    [api, available, readable, toolsReadable, canCreate, canChange, canRemove, pending, ended, revision],
   );
 }

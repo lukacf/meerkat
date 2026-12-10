@@ -31,7 +31,7 @@ import {
   shellQuote,
   tlcSelection,
 } from "./affected-tests.mjs";
-import { INTEGRATION_SUITES, LIVE_ONLY_FEATURES } from "./ci-cargo-lanes.mjs";
+import { INTEGRATION_SUITES, LIVE_ONLY_FEATURES, UNIT_SPLIT_PACKAGES } from "./ci-cargo-lanes.mjs";
 import { parseNonRustReaders } from "./ci-non-rust-readers.mjs";
 import { loadProducts, testFeaturesOf } from "./ci-products.mjs";
 import { packageDir, readMetadata, workspacePackages } from "./rust-test-selector.mjs";
@@ -626,6 +626,100 @@ check("readers: features, live-only readers and whole packages", () => {
   assert.ok(meta.notes.some((note) => note.includes("under meta/ outside its crates")));
 });
 
+check("readers: a row whose named tests are all ignored is named, not run", () => {
+  // nextest skips an #[ignore]d test, so such a row would select nothing and
+  // end as "no tests to run". The planner names the reader (reader_ignored);
+  // the local selection names it too and prints no command for it.
+  const inventory = parseNonRustReaders({
+    schema_version: 1,
+    paths: {
+      "sdk/": [
+        { package: "meerkat-sqlite", target: "test:feature_only", scope: "target", tests: ["sdk_parity_contracts"], sources: ["crates/meerkat-sqlite/tests/feature_only.rs"] },
+        { package: "meerkat-sqlite", target: "test:lane_only", scope: "target", sources: ["crates/meerkat-sqlite/tests/lane_only.rs"] },
+        { package: "meerkat-sqlite", target: "test:lock_sources", scope: "target", tests: ["every_host_is_listed"], sources: ["crates/meerkat-sqlite/tests/lock_sources.rs"] },
+      ],
+    },
+  });
+  const sources = {
+    feature_only: "#[test]\n#[ignore] // needs a Python environment\nfn sdk_parity_contracts() {}\n\n#[test]\nfn another_that_runs() {}\n",
+    lane_only: '#[test]\n#[ignore = "lane:e2e-system"]\nfn a() {}\n\n#[tokio::test]\n#[ignore = "lane:e2e-system"]\nasync fn b() {}\n',
+    lock_sources: "#[test]\nfn every_host_is_listed() {}\n",
+  };
+  const ctx = fixtureContext();
+  ctx.inventory = inventory;
+  ctx.targetTexts = (name, target) => (name === "meerkat-sqlite" && sources[target] ? [sources[target]] : []);
+  const selection = selectCommands({ paths: ["sdk/client.py"], push: pushPlan(), pr: NO_PR, ctx });
+  assert.deepEqual(
+    lines(selection, "tests"),
+    [
+      nextest(`-p meerkat-sqlite --test lane_only --profile ${ROW_PROFILE} --no-tests=fail`),
+      nextest(`-p meerkat-sqlite --test lock_sources --profile ${ROW_PROFILE} -E 'test(/(^|::)(every_host_is_listed)$/)' --no-tests=fail`),
+    ],
+    "the reader whose named test is ignored gets no command; a reader of a whole target is not judged",
+  );
+  const note = "reader meerkat-sqlite --test feature_only: the 1 test the inventory names is ignored (needs a Python environment): not run";
+  assert.ok(selection.notes.includes(note), `${note}\n${selection.notes.join("\n")}`);
+  assert.ok(!selection.notes.some((line) => line.startsWith("reader meerkat-sqlite --test lane_only")), selection.notes.join("\n"));
+  // A context that cannot read a target's sources judges nothing: the rows
+  // are printed as before.
+  const blind = fixtureContext();
+  blind.inventory = inventory;
+  assert.equal(lines(selectCommands({ paths: ["sdk/client.py"], push: pushPlan(), pr: NO_PR, ctx: blind }), "tests").length, 3);
+});
+
+check("readers: a library whose tests compile in parts runs the planner's part rows", () => {
+  // Meta's library test binary compiles in parts (the planner's
+  // UNIT_SPLIT_PACKAGES): a reader of it runs the part rows the planner
+  // plans, never `-p meerkat-meta --lib` over the whole binary.
+  const split = UNIT_SPLIT_PACKAGES.find((entry) => entry.package === "meerkat-meta");
+  const inventory = parseNonRustReaders({
+    schema_version: 1,
+    paths: {
+      "meta/console/": [
+        { package: "meerkat-meta", target: "lib", scope: "target", tests: ["writes_the_console_sandbox_sources_over_stale_copies"], sources: ["meta/crates/meerkat-meta/src/mcp_apps_sandbox.rs"] },
+      ],
+      "meta/outside/": [{ package: "meerkat-meta", target: "lib", scope: "target", tests: ["reads_a_file"], sources: ["meta/crates/meerkat-meta/tests/outside_reader.rs"] }],
+      "meta/skills/": [{ package: "meerkat-meta", target: "lib", scope: "package", sources: ["meta/crates/meerkat-meta/src/mobpack.rs"] }],
+    },
+  });
+  const ctx = fixtureContext();
+  ctx.inventory = inventory;
+  const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+  const metaPackage = ctx.packages.get("meerkat-meta");
+  ctx.packages.set("meerkat-meta", {
+    ...metaPackage,
+    targets: [
+      { name: "meerkat_meta", kind: ["lib"], src_path: resolve(repoRoot, "meta/crates/meerkat-meta/src/lib.rs") },
+      { name: "meta_gateway", kind: ["bin"], src_path: resolve(repoRoot, "meta/crates/meerkat-meta/src/bin/meta_gateway.rs") },
+      { name: "meta_gateway_bootstrap", kind: ["test"], src_path: resolve(repoRoot, "meta/crates/meerkat-meta/tests/meta_gateway_bootstrap.rs") },
+    ],
+  });
+  const onMeta = (rest) => `RUST_MIN_STACK=${META_STACK} ${nextest(rest)}`;
+  const partFlags = (part) => `-p meerkat-meta --features ${split.split},${split.part}${part}`;
+  const named = selectCommands({ paths: ["meta/console/app.ts"], push: pushPlan(), pr: NO_PR, ctx });
+  assert.deepEqual(lines(named, "tests"), [
+    onMeta(`${partFlags(1)} --lib --profile ${ROW_PROFILE} -E 'test(/(^|::)(writes_the_console_sandbox_sources_over_stale_copies)$/)' --no-tests=fail`),
+  ]);
+  // A reader in library code: the unit lane's part rows (the bins in the
+  // first, each later part its own modules), then the package's test
+  // targets, which build no library test.
+  const whole = lines(selectCommands({ paths: ["meta/skills/x.md"], push: pushPlan(), pr: NO_PR, ctx }), "tests");
+  assert.equal(whole.length, split.parts + 1, whole.join("\n"));
+  assert.equal(whole[0], onMeta(`${partFlags(1)} --lib --bins --profile ${TEST_PROFILE} --no-tests=fail`));
+  for (let part = 2; part <= split.parts; part += 1) {
+    assert.ok(whole[part - 1].startsWith(`RUST_MIN_STACK=${META_STACK} ./scripts/repo-cargo nextest run ${partFlags(part)} --lib --profile ${TEST_PROFILE} -E 'test(/^(`), whole[part - 1].slice(0, 200));
+  }
+  assert.equal(whole[split.parts], onMeta(`-p meerkat-meta --test '*' --profile ${TEST_PROFILE} --no-tests=fail`));
+  assert.ok(!whole.some((line) => / -p meerkat-meta (--lib|--profile)/.test(line)), "no command builds the whole library test binary");
+  // A source that cannot be placed keeps the whole binary, and says so.
+  const outside = selectCommands({ paths: ["meta/outside/x.txt"], push: pushPlan(), pr: NO_PR, ctx });
+  assert.deepEqual(lines(outside, "tests"), [onMeta(`-p meerkat-meta --lib --profile ${ROW_PROFILE} -E 'test(/(^|::)(reads_a_file)$/)' --no-tests=fail`)]);
+  assert.ok(
+    outside.notes.some((note) => note.includes("meerkat-meta lib keeps the whole library test binary") && note.includes("outside_reader.rs is outside meta/crates/meerkat-meta/src")),
+    outside.notes.join("\n"),
+  );
+});
+
 check("machine authority regenerates, then runs TLC for the touched machine", () => {
   const push = pushPlan({ machine_authority: true });
   const selection = selectCommands({ paths: [`${DSL_DIR}alpha.rs`], push, pr: NO_PR, ctx: fixtureContext() });
@@ -718,14 +812,15 @@ check("end to end: a test target change is narrowed", () => {
       return crateGate(text).state === "always" && tests.tests > tests.ignored;
     });
     if (target && !dir.startsWith("meta/") && !dir.startsWith("connect/")) {
-      pick = { pkg: pkg.name, target: target.name, path: `${dir}/tests/${target.name}.rs` };
+      pick = { pkg: pkg.name, target: target.name, path: `${dir}/tests/${target.name}.rs`, features: testFeaturesOf(pkg).sort() };
       break;
     }
   }
   assert.ok(pick, "some Core package has a tests/*.rs target");
   const out = cli("--", pick.path);
   assert.equal(out.status, 0, out.stderr);
-  assert.ok(out.stdout.some((line) => line.includes(`nextest run -p ${pick.pkg} --test ${pick.target} --profile ${TEST_PROFILE}`)), `${pick.path} runs its target`);
+  const featureArgs = pick.features.length > 0 ? ` --features ${pick.features.join(",")}` : "";
+  assert.ok(out.stdout.some((line) => line.includes(`nextest run -p ${pick.pkg}${featureArgs} --test ${pick.target} --profile ${TEST_PROFILE}`)), `${pick.path} runs its target with its package's test features`);
   assert.ok(!out.stdout.some((line) => line.includes(" check -p ")), "no reverse-dependency closure");
   assert.ok(out.stderr.includes("only test targets changed"), out.stderr);
 });
@@ -738,8 +833,10 @@ check("end to end: a gated, a live-gated and a lane-only test target", () => {
     "crates/meerkat-rpc/tests/live_smoke_rpc.rs",
   );
   assert.equal(out.status, 0, out.stderr);
+  const kernels = workspacePackages(readMetadata()).find((pkg) => pkg.name === "meerkat-machine-kernels");
+  const features = [...new Set(["test-oracle", ...testFeaturesOf(kernels)])].sort();
   assert.ok(
-    out.stdout.some((line) => line.includes(`nextest run -p meerkat-machine-kernels --features test-oracle --test kernel_typed_round_trip --profile ${TEST_PROFILE}`)),
+    out.stdout.some((line) => line.includes(`nextest run -p meerkat-machine-kernels --features ${features.join(",")} --test kernel_typed_round_trip --profile ${TEST_PROFILE}`)),
     `the crate-level test-oracle gate is passed as a feature:\n${out.stdout.join("\n")}`,
   );
   assert.ok(!out.stdout.some((line) => /system_cli_realm_mcp|live_smoke_rpc/.test(line)), "the live-gated and lane-only targets are named, not run");
@@ -785,7 +882,7 @@ check("end to end: a narrowed target carries its package's test features", () =>
 
 check("end to end: every feature-bearing integration suite keeps its features for a narrowed target", () => {
   const packages = new Map(workspacePackages(readMetadata()).map((pkg) => [pkg.name, pkg]));
-  for (const suite of INTEGRATION_SUITES.filter((entry) => entry.features?.length > 0)) {
+  for (const suite of INTEGRATION_SUITES.filter((entry) => entry.features?.length > 0 && !entry.transition_exclusivity_mode)) {
     const pkg = packages.get(suite.package);
     const target = pkg.targets.find((candidate) => {
       if (!candidate.kind.includes("test") || !candidate.src_path.endsWith(`${sep}tests${sep}${candidate.name}.rs`) || candidate.name.startsWith("e2e_")) return false;
@@ -802,6 +899,23 @@ check("end to end: every feature-bearing integration suite keeps its features fo
     const out = cli("--", path);
     assert.equal(out.status, 0, out.stderr);
     assert.ok(runsWithFeatures(out.stdout, suite.package, target.name, suite.features), `${name}: ${path}\n${out.stdout.join("\n")}`);
+  }
+});
+
+check("end to end: an emitter change runs both isolated no-op fixture modes", () => {
+  const out = cli("--", "crates/meerkat-machine-dsl-core/src/gen_dispatch.rs");
+  assert.equal(out.status, 0, out.stderr);
+  for (const mode of ["feature-off", "debug-assertions-off"]) {
+    assert.ok(out.stdout.includes(`bash scripts/check-transition-exclusivity-mode ${mode}`), out.stdout.join("\n"));
+  }
+});
+
+check("end to end: an exclusivity fixture-only edit keeps both isolated no-op modes", () => {
+  const out = cli("--", "tests/fixtures/machine-dsl-tests/tests/transition_exclusivity.rs");
+  assert.equal(out.status, 0, out.stderr);
+  assert.ok(runsWithFeatures(out.stdout, "machine-dsl-tests", "transition_exclusivity", ["transition-exclusivity-checks"]), out.stdout.join("\n"));
+  for (const mode of ["feature-off", "debug-assertions-off"]) {
+    assert.ok(out.stdout.includes(`bash scripts/check-transition-exclusivity-mode ${mode}`), out.stdout.join("\n"));
   }
 });
 

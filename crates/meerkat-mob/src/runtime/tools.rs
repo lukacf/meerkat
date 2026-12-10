@@ -993,8 +993,17 @@ pub(crate) fn attach_declared_bundle_tools(
     }
 }
 
+/// Compose a member's local tool sources for a build on `profile`: the mob
+/// tools its profile opts into, its registered bundles, and the host's
+/// per-spawn and default external tools.
+///
+/// `tool_discovery` is the role-resolved choice supplied by
+/// [`crate::build::member_tool_discovery`], never a second reading of
+/// `profile`'s own sub-table. The local operator keeps that typed choice for
+/// its catalogue capability; its tools and dispatch authority stay live.
 pub(super) fn compose_external_tools_for_profile(
     profile: &crate::profile::Profile,
+    tool_discovery: &crate::build::MemberToolDiscovery,
     tool_bundles: &BTreeMap<String, Arc<dyn AgentToolDispatcher>>,
     mob_handle: MobHandle,
     default_external_tools: Option<Arc<dyn AgentToolDispatcher>>,
@@ -1044,7 +1053,8 @@ pub(super) fn compose_external_tools_for_profile(
             mob_handle,
             profile.tools.mob,
             authority_context.clone(),
-        );
+        )
+        .with_tool_discovery(tool_discovery.as_build().clone());
         if bind_persisted_context {
             dispatcher.bind_session_mob_tool_authority(Some(Arc::new(std::sync::RwLock::new(
                 authority_context,
@@ -1188,10 +1198,11 @@ pub(super) fn compose_external_tools_for_profile(
 /// `force_cancel_member`, `wire_members`, `unwire_members`,
 /// `list_members`, `spawn_member` and `spawn_many_members` (the source of
 /// a fork launch, and the member a resumed session is bound to), and the
-/// mob tools' `mob_check_member`, `mob_retire_member`, `mob_wire`,
-/// `mob_unwire`, `mob_list_members`, `council` and `mob_destroy` (the
-/// members its report names). A member the audience hides from the calling
-/// member is
+/// mob tools' `mob_check_member`, `mob_member_inbox`,
+/// `mob_member_input_cause`, `mob_member_load`, `mob_retire_member`,
+/// `mob_wire`, `mob_unwire`, `mob_list_members`, `council` and `mob_destroy`
+/// (the members its report names). A member the audience hides from the
+/// calling member is
 /// answered exactly as a member the mob does not hold, before any check
 /// that answers differently for a member the mob holds: nothing tells the
 /// caller it exists, nothing is done to it, and a list leaves it out.
@@ -1224,12 +1235,32 @@ pub trait MemberToolAudience: Send + Sync {
         target: &AgentIdentity,
         target_labels: Option<&BTreeMap<String, String>>,
     ) -> bool;
+
+    /// Whether `caller` is entitled to see every member of mob `mob_id`,
+    /// whoever they are or will be: the rule hides nobody from this caller.
+    ///
+    /// A read that leaves out what the audience hides asks this to say
+    /// whether its answer may be incomplete. The answer depends on the
+    /// caller alone, never on which members the mob holds: a rule that would
+    /// answer from the members there are would tell a caller that a hidden
+    /// one exists. The default says no: a host that installs an audience and
+    /// does not answer this is taken to hide someone from everyone, so every
+    /// such read says that it may be incomplete.
+    fn shows_every_member_to(
+        &self,
+        _mob_id: &MobId,
+        _caller: Option<&AgentIdentity>,
+        _caller_labels: Option<&BTreeMap<String, String>>,
+    ) -> bool {
+        false
+    }
 }
 
 pub(crate) struct MobOperatorToolDispatcher {
     handle: MobHandle,
     authority: OperatorAuthority,
     tools: Arc<[Arc<ToolDef>]>,
+    tool_discovery: meerkat_core::ToolDiscovery,
     /// The upper bound every member a flow run provisions carries, when the
     /// run is member-initiated (the controlling side's upcall executor sets
     /// the requesting member's recorded ceiling here).
@@ -1402,9 +1433,16 @@ impl MobOperatorToolDispatcher {
             handle,
             authority,
             tools: defs.into(),
+            tool_discovery: Default::default(),
             flow_provision_bound: None,
             placed_requester: None,
         }
+    }
+
+    /// Configure this member's source from its explicit profile setting.
+    pub(crate) fn with_tool_discovery(mut self, discovery: meerkat_core::ToolDiscovery) -> Self {
+        self.tool_discovery = discovery;
+        self
     }
 
     /// Name the placed member whose request this dispatcher serves: the
@@ -1923,6 +1961,9 @@ pub const AGENT_MOB_TOOL_NAMES: &[&str] = &[
     "mob_spawn_member",
     "mob_retire_member",
     "mob_check_member",
+    "mob_member_inbox",
+    "mob_member_input_cause",
+    "mob_member_load",
     "mob_list_members",
     "mob_list",
     "mob_wire",
@@ -2246,6 +2287,13 @@ struct FlowStatusArgs {
 #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
 impl AgentToolDispatcher for MobOperatorToolDispatcher {
+    fn tool_catalog_capabilities(&self) -> meerkat_core::ToolCatalogCapabilities {
+        meerkat_core::ToolCatalogCapabilities {
+            exact_catalog: self.tool_discovery.asks_for_deferral(),
+            may_require_catalog_control_plane: false,
+        }
+    }
+
     fn tools(&self) -> Arc<[Arc<ToolDef>]> {
         if self.listed() {
             Arc::clone(&self.tools)
@@ -2801,6 +2849,33 @@ mod structured_error_tests {
         assert_eq!(data["provider"], "openai");
         assert_eq!(data["realm_id"], "project");
         assert_eq!(data["binding_id"], "openai");
+    }
+
+    /// A member tool answers the typed refusal of a retired operation
+    /// owner as an execution failure, as it answered the internal error
+    /// this refusal used to be; the tool error now carries the refusal's
+    /// data, which names no one, and the published phrase stays in its text.
+    #[test]
+    fn operator_tool_mapper_gives_a_retired_operation_owner_its_data_and_names_no_one() {
+        let before = mob_error_to_tool_error(
+            TOOL_SPAWN_MEMBER,
+            MobError::Internal("operation owner is retired".to_string()),
+        );
+        assert!(before.structured_data().is_none());
+
+        let error = mob_error_to_tool_error(TOOL_SPAWN_MEMBER, MobError::MemberOperationOwnerEnded);
+        assert_eq!(
+            error.structured_data(),
+            Some(serde_json::json!({
+                "kind": "member_operation_owner_ended",
+                "retryable": false,
+            }))
+        );
+        assert_eq!(error.error_code(), before.error_code());
+        assert!(
+            error.to_string().contains("operation owner is retired"),
+            "{error}"
+        );
     }
 }
 

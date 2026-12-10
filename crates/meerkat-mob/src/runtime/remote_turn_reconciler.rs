@@ -650,6 +650,22 @@ impl EpochEventCache {
     }
 }
 
+/// Whether a start recovered remote turn rows: a run its recovery left to
+/// the reconciler, or the private row of a turn still owed. A resume reads
+/// both from its stores before its actor starts; a create hands both
+/// empty, and so does a resume whose stores held no such row.
+///
+/// The reconciler of a start that recovered some holds a work guard from
+/// its spawn until its first scan that proves it quiescent, so the mob is
+/// not closed idle before a scan has read those rows. A start that
+/// recovered none holds no guard before its first scan.
+pub(crate) fn start_recovered_remote_turns(
+    recovered_runs: &BTreeSet<RunId>,
+    recovered_private_turns: &[crate::event::RemoteTurnObligationEvent],
+) -> bool {
+    !recovered_runs.is_empty() || !recovered_private_turns.is_empty()
+}
+
 /// Load and validate private replay rows for the current epoch.
 ///
 /// An intent can be current without a public Record carrier only when its
@@ -1136,6 +1152,8 @@ pub(crate) struct RemoteTurnIntentReconciler {
 }
 
 impl RemoteTurnIntentReconciler {
+    // The loop's owned parts, each handed over once by its spawner.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn run_owned(
         mob_id: MobId,
         handle: MobHandle,
@@ -1143,6 +1161,14 @@ impl RemoteTurnIntentReconciler {
         tickets: Arc<RemoteFlowTicketRegistry>,
         recovered_runs: BTreeSet<RunId>,
         event_seed: RemoteTurnEventSeed,
+        // The work guard this loop holds from its spawn, when its spawner
+        // took one: a start that recovered remote turn rows takes it before
+        // the loop is handed to its task, so those rows count before the
+        // first scan has read them. Any other start hands none.
+        first_scan_guard: Option<super::work_guard::WorkGuard>,
+        // Where the loop records, after every scan, whether that scan could
+        // read its store: the idle scan reads it.
+        idle_marks: Arc<super::idle_marks::IdleScanMarks>,
     ) {
         let events_cache = EpochEventCache::from_seed(mob_id.clone(), event_seed);
         let reconciler = Self {
@@ -1152,10 +1178,26 @@ impl RemoteTurnIntentReconciler {
             tickets,
             recovered_runs,
         };
-        reconciler.run(events_cache).await;
+        reconciler
+            .run(events_cache, first_scan_guard, idle_marks)
+            .await;
     }
 
-    async fn run(self, mut events_cache: EpochEventCache) {
+    async fn run(
+        self,
+        mut events_cache: EpochEventCache,
+        first_scan_guard: Option<super::work_guard::WorkGuard>,
+        idle_marks: Arc<super::idle_marks::IdleScanMarks>,
+    ) {
+        // The loop's work guard (see `work_guard`): held from the spawn of
+        // the loop of a start that recovered remote turn rows to the end of
+        // the first scan that proves the loop quiescent (durable rows and
+        // machine custody both empty, no retry backlog, every recovered run
+        // converged, no adopted completion awaited), and, for every loop,
+        // from the end of any scan that does not prove it (a failed scan
+        // included) to the end of the next one that does. The loop of a
+        // start that recovered none holds none before its first scan.
+        let mut unsettled_work = first_scan_guard;
         let mut completion_waiters = FuturesUnordered::<AdoptedCompletionFuture>::new();
         let mut adopted = BTreeSet::<RemoteTurnKey>::new();
         // A positive bridge ACK means the remote host owns the exact input.
@@ -1277,6 +1319,9 @@ impl RemoteTurnIntentReconciler {
                     for adoption in new_adoptions {
                         completion_waiters.push(adoption.into_future());
                     }
+                    // What the idle scan reads of this loop: whether its
+                    // last scan could read its store.
+                    idle_marks.set_remote_turn_scan_failed(scan_result.is_err());
                     match scan_result {
                         Ok(summary) => {
                             let scan_completed_at = Instant::now();
@@ -1318,9 +1363,24 @@ impl RemoteTurnIntentReconciler {
                             next_scan_after = (next_scan_after * 2).min(RECONCILE_MAX_RETRY_DELAY);
                         }
                     }
+                    if previous_scan_quiescent {
+                        if let Some(work_guard) = unsettled_work.take() {
+                            work_guard.settle();
+                        }
+                    } else if unsettled_work.is_none() {
+                        unsettled_work = Some(
+                            self.handle
+                                .work_guards
+                                .take("remote_turn_intent_reconciler"),
+                        );
+                    }
                     deadline.rearm(Instant::now(), next_scan_after);
                 }
             }
+        }
+        // The actor's queue closed: the loop's proper end.
+        if let Some(work_guard) = unsettled_work.take() {
+            work_guard.settle();
         }
     }
 
@@ -2208,12 +2268,14 @@ mod tests {
         async fn append_creation(
             &self,
             event: NewMobEvent,
+            owner_binding: Option<NewMobEvent>,
             incarnation: meerkat_core::service::MobIncarnationId,
             provenance: &crate::MobProvenance,
         ) -> Result<MobEvent, MobStoreError> {
             private::MobEventStoreSealed::append_creation(
                 &self.inner,
                 event,
+                owner_binding,
                 incarnation,
                 provenance,
             )
@@ -2274,6 +2336,17 @@ mod tests {
 
         async fn replay_all(&self) -> Result<Vec<MobEvent>, MobStoreError> {
             self.inner.replay_all().await
+        }
+
+        async fn append_record(
+            &self,
+            record: crate::event::NewMobJournalRecord,
+        ) -> Result<crate::event::MobJournalRecord, MobStoreError> {
+            self.inner.append_record(record).await
+        }
+
+        async fn replay_journal(&self) -> Result<crate::event::MobJournal, MobStoreError> {
+            self.inner.replay_journal().await
         }
 
         async fn latest_cursor(&self) -> Result<u64, MobStoreError> {

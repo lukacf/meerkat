@@ -29,23 +29,24 @@ pub use predicate::{
     PredicatePollingPolicy, PredicateSource, PredicateWatch, PredicateWatchError, PredicateWatchId,
     ScheduleIdRef,
 };
-pub use service::DetachedJobService;
+pub use service::{CapacityAttemptClaim, DetachedJobService};
 #[cfg(not(target_arch = "wasm32"))]
 pub use sqlite_store::{JOBS_DOMAIN, SqliteDetachedJobStore};
 pub use store::{
-    DetachedJobStore, InsertJobOutcome, JobOutboxCommitSignal, MemoryDetachedJobStore,
+    CapacityClaimOutcome, DetachedJobStore, InsertJobOutcome, JobCapacityLimit, JobCapacityRequest,
+    JobCapacityScope, JobOutboxCommitSignal, MemoryDetachedJobStore,
     MemoryDetachedJobStoreSnapshot, PredicateDeliveryCommitOutcome, StoredJob,
 };
 pub use types::{
     AttemptClaim, AttemptClaimReceipt, AttemptId, AttemptWriteAuthority, CanonicalArgumentsHash,
-    CheckpointRef, ExecutionIntentId, FenceToken, InteractionLineageId, JobDeliveryKind,
-    JobDescription, JobFailureCode, JobHealthCondition, JobHealthCoverage, JobHealthReading,
-    JobHealthSnapshot, JobId, JobNotification, JobNotificationReceipt, JobOutboxEntry,
-    JobOutboxPayload, JobPhase, JobProgress, JobProgressKind, JobReceipt, JobReference,
-    JobResultRef, JobSnapshot, JobSpec, JobSubmissionKey, JobSubscription, JobSubscriptionId,
-    JobTerminalApplication, JobTerminalKind, JobTerminalResult, NotificationId,
-    NotificationIdempotencyKey, OriginMemberId, PredicateDeliveryCommit,
-    PredicateDeliveryIdempotencyKey, PredicateDeliveryIdentity,
+    CheckpointRef, ExecutionIntentId, FenceToken, InteractionLineageId, JobCancelCause,
+    JobCapacityWait, JobDeliveryKind, JobDescription, JobEndHostEvent, JobEndHostEventClaim,
+    JobFailureCode, JobHealthCondition, JobHealthCoverage, JobHealthReading, JobHealthSnapshot,
+    JobId, JobNotification, JobNotificationReceipt, JobOutboxEntry, JobOutboxPayload, JobPhase,
+    JobProgress, JobProgressKind, JobReceipt, JobReference, JobResultRef, JobSnapshot, JobSpec,
+    JobSubmissionKey, JobSubscription, JobSubscriptionId, JobTerminalApplication, JobTerminalKind,
+    JobTerminalResult, NotificationId, NotificationIdempotencyKey, OriginMemberId,
+    PredicateDeliveryCommit, PredicateDeliveryIdempotencyKey, PredicateDeliveryIdentity,
     PredicateDeliveryNotificationReceipt, PredicateDeliveryOutcome, PredicateDeliveryReceipt,
     PredicateEvaluationReceipt, RestartClass, RunnerHandleRef, RunnerIdentity,
     RunnerSpecificationRef, ToolIdentity, WorkerId,

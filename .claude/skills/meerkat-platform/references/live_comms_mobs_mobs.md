@@ -272,7 +272,8 @@ succeeds after it. `MobError` is `#[non_exhaustive]`. Details in
 |---|---|
 | `tools.comms = true` | Required for every spawned member |
 | `tools.read_only = true` | Only tools declared read-only may execute; tools stay listed, other calls are refused `access_denied` |
-| `tools.deny = [...]` | Named tools are hidden from members (0.8.52+) and refused by name; an unknown name fails the build (`DeclaredToolUnknown`) |
+| `tools.deny = [...]` | Named tools are hidden from members (0.8.52+) and refused by name; an unknown name fails the build (`DeclaredToolUnknown`) unless the build leaves unknown names to call time (three cases: `references/mcp_tools_skills_tools.md`) |
+| `[profiles.<name>.tools.discovery]` | `mode = "inline"`: every tool with every request, no catalog tool. `inline = [...]`: the named tools are sent with every request; the rest that may wait (MCP tools, a host's deferrable tools) are left to the deferred tool catalog. `mode = "deferred"`: supported locally hosted mob members may defer eligible MCP and host tools when every composed source reports an exact catalog; permitted mob and comms tools stay inline. Without that mode, mob members keep their previous offering. Meta announcement and remote/upcall compositions are not supported for deferred discovery. It changes how a tool is offered, never who may use it; an unknown name pins nothing; an unknown mode refuses the definition. A host's key: read at every build from the member's profile in the definition; the profile an agent writes refuses it |
 | `tools.bundles = [...]` | 0.9.4+: host tool bundles a child mob's inline profile opts into; only bundles the host offers to child mobs |
 | `model_fallback` / top-level `[runtime] model_fallback` | Fallback model; precedence is profile, then mob runtime, then host config |
 | `resume_overrides = ["model", "provider", "provider_params"]` | Profile fields that win over a resumed member's durable session |

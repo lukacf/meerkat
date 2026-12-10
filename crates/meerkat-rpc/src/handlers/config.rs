@@ -2,7 +2,6 @@
 
 use std::sync::Arc;
 
-use serde_json::Value;
 use serde_json::value::RawValue;
 
 use meerkat_core::config::{Config, ConfigDelta};
@@ -26,7 +25,6 @@ use meerkat_contracts::wire::{
     WireLiveHotSwapSkip, WireLiveHotSwapSkipReason, WireLiveRefreshFailure, WireLiveSwapFailure,
 };
 
-use super::{RpcResponseExt, parse_params};
 use crate::error;
 use crate::protocol::{RpcId, RpcResponse};
 use crate::session_runtime::SessionRuntime;
@@ -269,6 +267,24 @@ fn validate_config_for_runtime(
                 format!("Invalid config: {err}"),
             )
         })?;
+    // A skill resource declaration that is wrong without a look at the
+    // file system is refused here; nothing was written. The refusal's data
+    // names the configuration key and the reason code.
+    meerkat::validate_skill_resource_declarations(config).map_err(|refused| {
+        match serde_json::to_value(refused.wire()) {
+            Ok(data) => RpcResponse::error_with_data(
+                id.clone(),
+                error::INVALID_PARAMS,
+                format!("Invalid config: {refused}"),
+                data,
+            ),
+            Err(serialize_error) => RpcResponse::error(
+                id.clone(),
+                error::INTERNAL_ERROR,
+                format!("failed to serialize config refusal data: {serialize_error}"),
+            ),
+        }
+    })?;
     build_registry_for_runtime(id, config, runtime).map(|_| ())
 }
 
@@ -332,6 +348,19 @@ pub async fn handle_get(
     }
 }
 
+/// The params' JSON text. The config write methods read their params from
+/// the text, not from a JSON value read first: a value keeps the last of a
+/// repeated member, and the reader of a config body refuses one.
+#[allow(clippy::result_large_err)]
+fn params_text<'a>(
+    id: Option<&RpcId>,
+    params: Option<&'a RawValue>,
+) -> Result<&'a str, RpcResponse> {
+    params
+        .map(RawValue::get)
+        .ok_or_else(|| RpcResponse::error(id.cloned(), error::INVALID_PARAMS, "Missing params"))
+}
+
 /// Handle `config/set`.
 pub async fn handle_set(
     id: Option<RpcId>,
@@ -340,12 +369,32 @@ pub async fn handle_set(
     config_store: &Arc<dyn ConfigStore>,
     config_runtime: Option<Arc<ConfigRuntime>>,
 ) -> RpcResponse {
-    let value: Value = match parse_params(params) {
-        Ok(v) => v,
-        Err(resp) => return resp.with_id(id),
+    let text = match params_text(id.as_ref(), params) {
+        Ok(text) => text,
+        Err(response) => return response,
     };
 
-    let (config, expected_generation) = match serde_json::from_value::<ConfigSetParams>(value) {
+    // A full replace writes the typed configuration, which cannot state the
+    // two keys of the WorkGraph attention ledger and would drop them
+    // without a word. Judged on the payload as sent, wrapped or direct,
+    // before it is typed: a payload that names either, on or off, is
+    // refused, and a payload that names neither keeps what the document
+    // states. A text that is no JSON value names nothing here and is
+    // refused by the typed reader below.
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(text)
+        && let Some(key) = [value.get("config"), Some(&value)]
+            .into_iter()
+            .flatten()
+            .find_map(meerkat_core::WorkGraphAttentionHostKeys::named_in_json)
+    {
+        return RpcResponse::error(
+            id,
+            error::INVALID_PARAMS,
+            meerkat_core::WorkGraphAttentionHostKeys::full_replace_refusal(key),
+        );
+    }
+
+    let (config, expected_generation) = match serde_json::from_str::<ConfigSetParams>(text) {
         Ok(ConfigSetParams::Wrapped {
             config,
             expected_generation,
@@ -489,19 +538,29 @@ pub async fn handle_patch(
     config_store: &Arc<dyn ConfigStore>,
     config_runtime: Option<Arc<ConfigRuntime>>,
 ) -> RpcResponse {
-    let value: Value = match parse_params(params) {
-        Ok(v) => v,
-        Err(resp) => return resp.with_id(id),
+    let text = match params_text(id.as_ref(), params) {
+        Ok(text) => text,
+        Err(response) => return response,
     };
-    let (patch, expected_generation) =
-        if let Ok(payload) = serde_json::from_value::<ConfigPatchParams>(value.clone()) {
-            match payload.patch {
-                Some(patch) => (patch, payload.expected_generation),
-                None => (value, None),
-            }
-        } else {
-            (value, None)
-        };
+    // The params are a merge patch (the direct form) or
+    // `{patch, expected_generation}` (the wrapped form), read by their form:
+    // params with a top-level `patch` member are the wrapped form alone, and
+    // are never taken whole as a direct patch when that form does not read.
+    // A patch that is no patch of a config document is refused here, for
+    // every store.
+    let mut body = serde_json::Deserializer::from_str(text);
+    let read = meerkat_contracts::wire::read_config_patch_body(&mut body)
+        .and_then(|read| body.end().map(|()| read));
+    let (patch, expected_generation) = match read {
+        Ok(read) => read,
+        Err(error) => {
+            return RpcResponse::error(
+                id,
+                error::INVALID_PARAMS,
+                format!("Failed to parse config patch: {error}"),
+            );
+        }
+    };
 
     if let Some(config_runtime) = config_runtime {
         let current = match config_runtime.get().await {

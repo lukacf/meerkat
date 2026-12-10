@@ -88,6 +88,13 @@ pub struct PersistentRuntimeDriver {
     /// a later step failed.
     #[cfg(test)]
     pub(crate) force_queued_abandon_archive_failure_for_test: bool,
+    /// Test-only failure: the next archival of terminal inputs that follows
+    /// a durable commit of this driver fails
+    /// ([`Self::archive_archivable_terminal_inputs_with_staged_audit`]).
+    /// Tests use it to pin what an end does when a step after its commit
+    /// fails.
+    #[cfg(test)]
+    pub(crate) force_lifecycle_archive_failure_for_test: bool,
     /// Test-only staging: the next [`Self::abandon_queued_input`] first steps
     /// its input out of the queue (applied, with no run), so the machine
     /// answers that the input is not queued to a caller that read it as
@@ -152,6 +159,33 @@ async fn whole_blob_row_sha256_off_worker(
     #[cfg(target_arch = "wasm32")]
     {
         Ok(token(bytes.as_slice()))
+    }
+}
+
+/// The failure of a cold recovery's input write, for the start that asked
+/// for it. A store failure is tried again later (the store may be busy or
+/// briefly unavailable), with one exception: a delete the store refuses for
+/// a row it keeps ([`crate::store::RuntimeStoreError::RecoveryInputDeleteRefused`]).
+/// Trying again cannot clear that: the same row is refused every time. The
+/// recovery's own classification never produces such a delete, so it is
+/// durable recovery state that cannot be replayed through the runtime's
+/// authority, and the start fails closed with the row and the reason named.
+fn recovery_input_write_error(
+    context: &str,
+    error: crate::store::RuntimeStoreError,
+) -> RuntimeDriverError {
+    match error {
+        refused @ crate::store::RuntimeStoreError::RecoveryInputDeleteRefused { .. } => {
+            RuntimeDriverError::RecoveryCorruption {
+                reason: format!(
+                    "cold recovery asked the store to delete an input row the store keeps: \
+                     {refused}"
+                ),
+            }
+        }
+        other => RuntimeDriverError::RecoveryBackoff {
+            reason: format!("{context}: {other}"),
+        },
     }
 }
 
@@ -473,8 +507,8 @@ impl PersistentRuntimeDriver {
                 &mutations,
             )
             .await
-            .map_err(|err| RuntimeDriverError::RecoveryBackoff {
-                reason: format!("recovered input exact-batch CAS failed: {err}"),
+            .map_err(|error| {
+                recovery_input_write_error("recovered input exact-batch CAS failed", error)
             })? {
             InputStateBatchCasOutcome::Swapped => Ok(report),
             InputStateBatchCasOutcome::Stale => Err(RuntimeDriverError::RecoveryBackoff {
@@ -485,7 +519,8 @@ impl PersistentRuntimeDriver {
 
     /// Recover durable input work and publish the normalized target image only
     /// while both the original input rows and the caller's external authority
-    /// fence remain current.
+    /// fence remain current. A store failure of that write is classified by
+    /// [`recovery_input_write_error`].
     pub(crate) async fn recover_inputs_after_runtime_authority_with_fence(
         &mut self,
         recovered_unregister_progress: Option<&crate::store::MachineUnregisterProgressSnapshot>,
@@ -506,8 +541,8 @@ impl PersistentRuntimeDriver {
                         &mutations,
                     )
                     .await
-                    .map_err(|error| RuntimeDriverError::RecoveryBackoff {
-                        reason: format!("recovered input exact-batch CAS failed: {error}"),
+                    .map_err(|error| {
+                        recovery_input_write_error("recovered input exact-batch CAS failed", error)
                     })? {
                     InputStateBatchCasOutcome::Swapped => Ok(report),
                     InputStateBatchCasOutcome::Stale => Err(RuntimeDriverError::RecoveryBackoff {
@@ -535,9 +570,10 @@ impl PersistentRuntimeDriver {
                                 ),
                             }
                         }
-                        other => RuntimeDriverError::RecoveryBackoff {
-                            reason: format!("fenced recovered input persistence failed: {other}"),
-                        },
+                        other => recovery_input_write_error(
+                            "fenced recovered input persistence failed",
+                            other,
+                        ),
                     })? {
                     FencedInputStateBatchCasOutcome::Swapped => Ok(report),
                     FencedInputStateBatchCasOutcome::Stale => {
@@ -578,6 +614,8 @@ impl PersistentRuntimeDriver {
                 crate::driver::ephemeral::RuntimeControlProjection::default(),
             )),
             crate::driver::ephemeral::new_ingress_dsl_authority(),
+            // A driver built outside a session entry counts for itself.
+            crate::session_quiescence::SessionQuiescenceCounter::new(),
         )
     }
 
@@ -587,13 +625,18 @@ impl PersistentRuntimeDriver {
         blob_store: Arc<dyn BlobStore>,
         control: Arc<StdRwLock<crate::driver::ephemeral::RuntimeControlProjection>>,
         dsl: SharedIngressDslAuthority,
+        quiescence: crate::session_quiescence::SessionQuiescenceCounter,
     ) -> Self {
         let execution_custody = store
             .execution_custody()
             .map(|owner| owner.try_acquire_shared().map(Arc::new))
             .transpose();
-        let mut inner =
-            EphemeralRuntimeDriver::new_with_control_and_dsl(runtime_id.clone(), control, dsl);
+        let mut inner = EphemeralRuntimeDriver::new_with_control_and_dsl(
+            runtime_id.clone(),
+            control,
+            dsl,
+            quiescence,
+        );
         inner.set_durable_replay_authority();
         inner.set_consent_scope_domain(store.hosting_capability().domain_ref());
         Self {
@@ -608,6 +651,8 @@ impl PersistentRuntimeDriver {
             force_input_snapshot_failure_for_test: false,
             #[cfg(test)]
             force_queued_abandon_archive_failure_for_test: false,
+            #[cfg(test)]
+            force_lifecycle_archive_failure_for_test: false,
             #[cfg(test)]
             step_input_out_of_queue_before_next_abandon_for_test: false,
             #[cfg(test)]
@@ -634,25 +679,35 @@ impl PersistentRuntimeDriver {
             blob_store,
             control,
             dsl,
+            // A driver built outside a session entry counts for itself.
+            crate::session_quiescence::SessionQuiescenceCounter::new(),
             durability_health,
             custody,
         )
     }
 
+    /// `quiescence` is the counter created with `dsl`: the session entry's
+    /// own for a session's driver.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_with_control_health_and_execution_custody(
         runtime_id: LogicalRuntimeId,
         store: Arc<dyn RuntimeStore>,
         blob_store: Arc<dyn BlobStore>,
         control: Arc<StdRwLock<crate::driver::ephemeral::RuntimeControlProjection>>,
         dsl: SharedIngressDslAuthority,
+        quiescence: crate::session_quiescence::SessionQuiescenceCounter,
         durability_health: crate::meerkat_machine::DurabilityHealthHandle,
         execution_custody: Result<
             Option<Arc<crate::store::RuntimeStoreExecutionClaim>>,
             crate::store::RuntimeStoreExecutionCustodyError,
         >,
     ) -> Self {
-        let mut inner =
-            EphemeralRuntimeDriver::new_with_control_and_dsl(runtime_id.clone(), control, dsl);
+        let mut inner = EphemeralRuntimeDriver::new_with_control_and_dsl(
+            runtime_id.clone(),
+            control,
+            dsl,
+            quiescence,
+        );
         inner.set_work_durability_health(durability_health.clone());
         inner.set_durable_replay_authority();
         inner.set_consent_scope_domain(store.hosting_capability().domain_ref());
@@ -669,6 +724,8 @@ impl PersistentRuntimeDriver {
             #[cfg(test)]
             force_queued_abandon_archive_failure_for_test: false,
             #[cfg(test)]
+            force_lifecycle_archive_failure_for_test: false,
+            #[cfg(test)]
             step_input_out_of_queue_before_next_abandon_for_test: false,
             #[cfg(test)]
             admission_commit_gate_for_test: None,
@@ -680,6 +737,15 @@ impl PersistentRuntimeDriver {
         write_fence: Arc<dyn RuntimeStoreWriteFence>,
     ) {
         self.input_state_write_fence = Some(write_fence);
+    }
+
+    /// Give this driver the blob store of its session: the store the
+    /// session's owner resolved from the session's member binding
+    /// ([`meerkat_core::blob_store_of_member`]), which is the one the
+    /// session's agent reads its inputs' images back from. Until it is
+    /// given one the driver keeps the store it was made with, its machine's.
+    pub(crate) fn bind_blob_store(&mut self, blob_store: Arc<dyn BlobStore>) {
+        self.blob_store = blob_store;
     }
 
     pub(crate) fn require_durability_ready(&self) -> Result<(), RuntimeDriverError> {
@@ -742,6 +808,42 @@ impl PersistentRuntimeDriver {
         }
     }
 
+    /// [`Self::mark_durability_reload_required`] for a failure that followed
+    /// the durable commit of an end of the session: the archival of the
+    /// inputs that end swept. Its callers are the destroy
+    /// (`destroy_terminal_archive`), the stop of the runtime and the
+    /// unregister of the session, which share one archival
+    /// (`stop_terminal_archive`), and the committing abandonment
+    /// (`abandon_pending_inputs_archive`), which serves a retire of a
+    /// runtime with no loop attached, the sweep of a retired runtime, the
+    /// sweep an executor attachment makes of the attachment it replaces,
+    /// the abandonment of a recovered predecessor's inputs, and a
+    /// predecessor settlement's abandonment with its terminal rows. The
+    /// end is in the store, so a
+    /// shell that was a verified image until then degrades to the state that
+    /// still lets the answers it owes for peer inputs be claimed and sent
+    /// (`DurabilityHealthState::ReloadRequiredAfterCommittedEnd`);
+    /// one that was degraded already stays as it was.
+    fn committed_end_failure(
+        &self,
+        operation: &'static str,
+        reason: impl Into<String>,
+    ) -> RuntimeDriverError {
+        let reason = reason.into();
+        if let Some(health) = self.durability_health.as_ref() {
+            health.mark_reload_required_after_committed_end(operation, reason.clone());
+            RuntimeDriverError::RecoveryRepairBlocked {
+                evidence_digest: None,
+                reason: format!(
+                    "durable state may differ from the live runtime after `{operation}`; \
+                     registration-authorized cold reload is required: {reason}"
+                ),
+            }
+        } else {
+            RuntimeDriverError::Internal(reason)
+        }
+    }
+
     fn persistence_rollback_checkpoint(&self) -> Option<EphemeralDriverRollbackSnapshot> {
         self.durability_health
             .is_none()
@@ -785,6 +887,7 @@ impl PersistentRuntimeDriver {
     async fn durable_idempotency_duplicate(
         &self,
         input: &Input,
+        operator_notice: Option<crate::input::OperatorNoticeMark>,
         replay_policy: crate::accept::InputReplayPolicy,
     ) -> Result<Option<(InputId, InputStateSeed)>, RuntimeDriverError> {
         use crate::input_authority::NativeReplayLookup;
@@ -873,12 +976,29 @@ impl PersistentRuntimeDriver {
                 existing_id: stored.state.input_id.clone(),
             }),
         )?;
-        crate::input_state::PromptReplayIdentity::verify_replay(
+        crate::input_state::PromptReplayIdentity::verify_admission_replay(
             &stored.state,
             input,
+            operator_notice,
             replay_policy,
         )?;
-        Ok(Some((stored.state.input_id, stored.seed)))
+        // The store never holds an ephemeral input as bound to its run
+        // (`input_rows_for_store_write`), so while this process runs such an
+        // input its stored seed is the admission's. The duplicate is told
+        // what a status read answers: the live driver's seed.
+        let existing_seed = if stored.seed.terminal_outcome.is_none()
+            && crate::meerkat_machine::driver::machine_classify_recovered_input_durability(
+                &stored.state,
+                false,
+            )? == crate::meerkat_machine::dsl::RecoveredInputRecoveryDisposition::Discard
+        {
+            self.inner
+                .stored_input_state(&stored.state.input_id)
+                .map_or(stored.seed, |live| live.seed)
+        } else {
+            stored.seed
+        };
+        Ok(Some((stored.state.input_id, existing_seed)))
     }
 
     /// Get immutable reference to the inner ephemeral driver.
@@ -1238,6 +1358,12 @@ impl PersistentRuntimeDriver {
         &mut self,
         input_ids: &[InputId],
     ) -> Result<(), RuntimeDriverError> {
+        #[cfg(test)]
+        if std::mem::take(&mut self.force_lifecycle_archive_failure_for_test) {
+            return Err(RuntimeDriverError::Internal(
+                "forced terminal-input archive failure after the durable commit".to_string(),
+            ));
+        }
         let archivable = self.inner.archivable_terminal_input_ids_in(input_ids)?;
         self.archive_terminal_inputs_with_staged_audit(&archivable)
             .await
@@ -1807,6 +1933,62 @@ impl PersistentRuntimeDriver {
         self.inner.is_idle()
     }
 
+    /// The rows of `input_ids` a store write carries: every row of the
+    /// change set as the live driver materializes it
+    /// ([`EphemeralRuntimeDriver::authorized_stored_input_states_for_ids`]),
+    /// except the row that binds to a run an input cold recovery discards.
+    ///
+    /// A row binds its input to a run when it is Staged, Applied or
+    /// AppliedPendingConsumption with a last run. Recovery discards an
+    /// unfinished input by the generated durability classification
+    /// ([`crate::meerkat_machine::driver::machine_classify_recovered_input_durability`],
+    /// asked here as recovery asks it for a row of the nonterminal set): an
+    /// ephemeral one. Such an input is never stored as bound. Its stored row
+    /// stays the row its admission wrote (Queued, no run) until its terminal
+    /// row, so for that time the stored row and the live row differ in
+    /// phase, on purpose and for this class only; the live driver holds the
+    /// input's real phase and run, and every status read answers from it.
+    ///
+    /// The reason is what a restart reads. A run's provisional tail names
+    /// the run's inputs, and a host continues that run only when the store
+    /// holds every one of them bound to it. With no bound row, a host that
+    /// restarts finds the tail naming an input that is not bound: it closes
+    /// the tail as an interrupted run's and discards the queued row. A host
+    /// that counted the bound row and then discarded it, as 0.9.19 does,
+    /// kept the run marked resumable with nothing left to resume it with.
+    ///
+    /// A row whose durability is unsaid is kept by recovery and written as
+    /// before, like every durable or derived row and every terminal row.
+    fn input_rows_for_store_write(
+        &self,
+        input_ids: &[InputId],
+    ) -> Result<Vec<InputStatePersistenceRecord>, RuntimeDriverError> {
+        let records = self
+            .inner
+            .authorized_stored_input_states_for_ids(input_ids)?;
+        let mut rows = Vec::with_capacity(records.len());
+        for record in records {
+            let stored = record.as_stored();
+            let binds_a_run = stored.seed.last_run_id.is_some()
+                && matches!(
+                    stored.seed.phase,
+                    InputLifecycleState::Staged
+                        | InputLifecycleState::Applied
+                        | InputLifecycleState::AppliedPendingConsumption
+                );
+            if binds_a_run
+                && crate::meerkat_machine::driver::machine_classify_recovered_input_durability(
+                    &stored.state,
+                    false,
+                )? == crate::meerkat_machine::dsl::RecoveredInputRecoveryDisposition::Discard
+            {
+                continue;
+            }
+            rows.push(record);
+        }
+        Ok(rows)
+    }
+
     /// Ask generated MeerkatMachine authority for the store-visible lifecycle.
     fn runtime_state_for_persistence(&self) -> Result<RuntimeState, RuntimeDriverError> {
         Self::runtime_state_for_persistence_from_inner(&self.inner)
@@ -1985,9 +2167,7 @@ impl PersistentRuntimeDriver {
                 format!("{context} terminal payload retirement failed: {err}"),
             ));
         }
-        let input_states_result = self
-            .inner
-            .authorized_stored_input_states_for_ids(changed_input_ids);
+        let input_states_result = self.input_rows_for_store_write(changed_input_ids);
         #[cfg(test)]
         let input_states_result = if self.force_input_snapshot_failure_for_test {
             Err(RuntimeDriverError::Internal(
@@ -2466,7 +2646,11 @@ impl PersistentRuntimeDriver {
             .authenticate_work_with_credential(&input, custody)?;
         self.inner.ensure_contract_session_authority()?;
         if let Some((existing_id, existing_seed)) = self
-            .durable_idempotency_duplicate(&input, resolved.replay_policy())
+            .durable_idempotency_duplicate(
+                &input,
+                resolved.operator_notice(),
+                resolved.replay_policy(),
+            )
             .await?
         {
             let input_id = input.id().clone();
@@ -2505,7 +2689,12 @@ impl PersistentRuntimeDriver {
 
         let flags = resolved.coarse_flags();
         let changed_input_ids = resolved.persistence_changed_input_ids(&expected_input_id);
-        let mut input_for_recovery = input.clone();
+        // An urgent operator notice is stored as the prompt with its notice
+        // line first, exactly as the in-memory admission keeps it.
+        let mut input_for_recovery = match resolved.operator_notice() {
+            Some(_) => crate::operator_notice::stored_notice_input(&input),
+            None => input.clone(),
+        };
         externalize_input_images(self.blob_store.as_ref(), &mut input_for_recovery)
             .await
             .map_err(|err| {
@@ -2598,10 +2787,7 @@ impl PersistentRuntimeDriver {
                 error.to_string(),
             ));
         }
-        let records = match self
-            .inner
-            .authorized_stored_input_states_for_ids(&changed_input_ids)
-        {
+        let records = match self.input_rows_for_store_write(&changed_input_ids) {
             Ok(records) => records,
             Err(error) => {
                 return Err(self.post_transition_failure(
@@ -2695,7 +2881,11 @@ impl PersistentRuntimeDriver {
     ) -> Result<AcceptOutcome, RuntimeDriverError> {
         self.require_durability_ready()?;
         if let Some((existing_id, existing_seed)) = self
-            .durable_idempotency_duplicate(&input, resolved.replay_policy())
+            .durable_idempotency_duplicate(
+                &input,
+                resolved.operator_notice(),
+                resolved.replay_policy(),
+            )
             .await?
         {
             return Ok(AcceptOutcome::Deduplicated {
@@ -2731,10 +2921,7 @@ impl PersistentRuntimeDriver {
                 error.to_string(),
             ));
         }
-        let records = match self
-            .inner
-            .authorized_stored_input_states_for_ids(std::slice::from_ref(input_id))
-        {
+        let records = match self.input_rows_for_store_write(std::slice::from_ref(input_id)) {
             Ok(records) => records,
             Err(error) => {
                 return Err(self.post_transition_failure(
@@ -2928,9 +3115,7 @@ impl PersistentRuntimeDriver {
         input_ids: &[InputId],
     ) -> Result<(), RuntimeDriverError> {
         self.require_durability_ready()?;
-        let records = self
-            .inner
-            .authorized_stored_input_states_for_ids(input_ids)?;
+        let records = self.input_rows_for_store_write(input_ids)?;
         if records.is_empty() {
             return Ok(());
         }
@@ -2961,9 +3146,7 @@ impl PersistentRuntimeDriver {
         }
         self.require_durability_ready()?;
         let cleared = self.inner.clear_stop_requeue_marks(input_ids);
-        let records = self
-            .inner
-            .authorized_stored_input_states_for_ids(&cleared)?;
+        let records = self.input_rows_for_store_write(&cleared)?;
         if records.is_empty() {
             return Ok(());
         }
@@ -2984,7 +3167,20 @@ impl PersistentRuntimeDriver {
         &mut self,
         reason: InputAbandonReason,
     ) -> Result<usize, RuntimeDriverError> {
-        self.abandon_pending_inputs_with_terminal_rows(reason, &[])
+        self.abandon_pending_inputs_committing(reason, &[], None)
+            .await
+    }
+
+    /// [`Self::abandon_pending_inputs`] for an end that owes a pass for the
+    /// answers its sweep makes owed for peer inputs: `peer_end_answers` is
+    /// owed once the abandonment is durably committed, before the archival
+    /// that follows it.
+    pub(crate) async fn abandon_pending_inputs_owing_peer_end_answers(
+        &mut self,
+        reason: InputAbandonReason,
+        peer_end_answers: &mut crate::meerkat_machine::OwedPeerEndAnswerPass,
+    ) -> Result<usize, RuntimeDriverError> {
+        self.abandon_pending_inputs_committing(reason, &[], Some(peer_end_answers))
             .await
     }
 
@@ -2997,6 +3193,16 @@ impl PersistentRuntimeDriver {
         &mut self,
         reason: InputAbandonReason,
         terminal_rows: &[InputId],
+    ) -> Result<usize, RuntimeDriverError> {
+        self.abandon_pending_inputs_committing(reason, terminal_rows, None)
+            .await
+    }
+
+    async fn abandon_pending_inputs_committing(
+        &mut self,
+        reason: InputAbandonReason,
+        terminal_rows: &[InputId],
+        peer_end_answers: Option<&mut crate::meerkat_machine::OwedPeerEndAnswerPass>,
     ) -> Result<usize, RuntimeDriverError> {
         self.require_durability_ready()?;
         let mut changed_input_ids = self.inner.active_input_ids();
@@ -3032,15 +3238,18 @@ impl PersistentRuntimeDriver {
                 format!("pending input abandon persist failed: {err}"),
             ));
         }
+        // The abandonment is durably committed from here, whatever the
+        // archival below does.
+        if let Some(peer_end_answers) = peer_end_answers {
+            peer_end_answers.owe();
+        }
         if let Err(error) = self
             .archive_archivable_terminal_inputs_with_staged_audit(&changed_input_ids)
             .await
         {
-            return Err(self.post_transition_failure(
-                None,
-                "abandon_pending_inputs_archive",
-                error.to_string(),
-            ));
+            return Err(
+                self.committed_end_failure("abandon_pending_inputs_archive", error.to_string())
+            );
         }
         Ok(abandoned)
     }
@@ -3147,6 +3356,53 @@ impl PersistentRuntimeDriver {
             }
         }
         Ok(adopted)
+    }
+
+    /// Acknowledge `input_id` for the session's member and commit the row
+    /// that now carries the time
+    /// ([`EphemeralRuntimeDriver::acknowledge_input`]). Only the
+    /// acknowledging arm writes; every other answer changes nothing.
+    pub(crate) async fn acknowledge_input(
+        &mut self,
+        input_id: &meerkat_core::lifecycle::InputId,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Option<crate::input_acknowledgement::InputAcknowledgement>, RuntimeDriverError>
+    {
+        self.require_durability_ready()?;
+        let checkpoint = self.persistence_rollback_checkpoint();
+        let answer = match self.inner.acknowledge_input(input_id, now) {
+            Ok(answer) => answer,
+            Err(error) => {
+                return Err(self.post_transition_failure(
+                    checkpoint,
+                    "acknowledge_input",
+                    error.to_string(),
+                ));
+            }
+        };
+        if !matches!(
+            answer,
+            Some(crate::input_acknowledgement::InputAcknowledgement::Acknowledged { .. })
+        ) {
+            return Ok(answer);
+        }
+        let (checkpoint, input_states, commit) = self.lifecycle_persistence_payload_with_rollback(
+            checkpoint,
+            std::slice::from_ref(input_id),
+            "input acknowledgement",
+        )?;
+        if let Err(error) = self
+            .store
+            .commit_machine_lifecycle(&self.runtime_id, commit, &input_states)
+            .await
+        {
+            return Err(self.post_transition_failure(
+                checkpoint,
+                "acknowledge_input_commit",
+                format!("input acknowledgement persist failed: {error}"),
+            ));
+        }
+        Ok(answer)
     }
 
     pub(crate) async fn abandon_queued_input(
@@ -3443,6 +3699,7 @@ impl PersistentRuntimeDriver {
         &mut self,
         changed_input_ids: Vec<InputId>,
         runless_terminal: &mut crate::meerkat_machine::RunlessTerminalAnnouncement,
+        peer_end_answers: &mut crate::meerkat_machine::OwedPeerEndAnswerPass,
     ) -> Result<(), RuntimeDriverError> {
         self.require_durability_ready()?;
         let target_state = match self.runtime_state_for_persistence() {
@@ -3457,8 +3714,12 @@ impl PersistentRuntimeDriver {
         };
         self.commit_lifecycle_with_rollback(None, &changed_input_ids, target_state, "destroy")
             .await?;
-        // The destroyed inputs are durably terminal from here, whatever the
-        // archival below does.
+        // The destroy is durably committed from here, whatever the archival
+        // below does: the answers its sweep made owed for peer inputs are
+        // to be sent, also for a record the sweep ended with no input left
+        // to abandon.
+        peer_end_answers.owe();
+        // The destroyed inputs are durably terminal from here as well.
         if !changed_input_ids.is_empty() {
             runless_terminal.owe();
         }
@@ -3466,11 +3727,7 @@ impl PersistentRuntimeDriver {
             .archive_archivable_terminal_inputs_with_staged_audit(&changed_input_ids)
             .await
         {
-            return Err(self.post_transition_failure(
-                None,
-                "destroy_terminal_archive",
-                error.to_string(),
-            ));
+            return Err(self.committed_end_failure("destroy_terminal_archive", error.to_string()));
         }
         self.inner.sync_control_projection_from_dsl_authority();
         Ok(())
@@ -3519,15 +3776,14 @@ impl PersistentRuntimeDriver {
         };
         self.commit_lifecycle_with_rollback(checkpoint, &changed_input_ids, target_state, "stop")
             .await?;
+        // The stop's sweep is durably committed from here: an archival
+        // that fails below leaves the answers that sweep made owed for
+        // peer inputs claimable.
         if let Err(error) = self
             .archive_archivable_terminal_inputs_with_staged_audit(&changed_input_ids)
             .await
         {
-            return Err(self.post_transition_failure(
-                None,
-                "stop_terminal_archive",
-                error.to_string(),
-            ));
+            return Err(self.committed_end_failure("stop_terminal_archive", error.to_string()));
         }
         self.inner.sync_control_projection_from_dsl_authority();
         Ok(())
@@ -3574,7 +3830,7 @@ impl PersistentRuntimeDriver {
                 ));
             }
         };
-        let input_updates = match self.inner.authorized_stored_input_states_for_ids(input_ids) {
+        let input_updates = match self.input_rows_for_store_write(input_ids) {
             Ok(input_updates) => input_updates,
             Err(err) => {
                 return Err(self.post_transition_failure(
@@ -3706,10 +3962,7 @@ impl PersistentRuntimeDriver {
                 },
             );
         }
-        let records = match self
-            .inner
-            .authorized_stored_input_states_for_ids(std::slice::from_ref(input_id))
-        {
+        let records = match self.input_rows_for_store_write(std::slice::from_ref(input_id)) {
             Ok(records) => records,
             Err(error) => {
                 return Err(self.post_transition_failure(
@@ -3756,10 +4009,7 @@ impl PersistentRuntimeDriver {
         if resolution.requeued.is_empty() {
             return Ok(resolution);
         }
-        let records = match self
-            .inner
-            .authorized_stored_input_states_for_ids(&resolution.requeued)
-        {
+        let records = match self.input_rows_for_store_write(&resolution.requeued) {
             Ok(records) => records,
             Err(error) => {
                 return Err(self.post_transition_failure(
@@ -3858,10 +4108,7 @@ impl PersistentRuntimeDriver {
                 ));
             }
         };
-        let input_updates = match self
-            .inner
-            .authorized_stored_input_states_for_ids(std::slice::from_ref(input_id))
-        {
+        let input_updates = match self.input_rows_for_store_write(std::slice::from_ref(input_id)) {
             Ok(input_updates) => input_updates,
             Err(err) => {
                 return Err(self.post_transition_failure(
@@ -3906,9 +4153,7 @@ impl PersistentRuntimeDriver {
         owner_session_id: &meerkat_core::types::SessionId,
     ) -> Result<PreparedRuntimeSessionCommitResult, RuntimeDriverError> {
         self.require_durability_ready()?;
-        let input_updates = self
-            .inner
-            .authorized_stored_input_states_for_ids(&receipt.contributing_input_ids)?;
+        let input_updates = self.input_rows_for_store_write(&receipt.contributing_input_ids)?;
         let request = self
             .prepare_success_boundary(
                 session,
@@ -4513,7 +4758,7 @@ mod tests {
 
         let cold = PersistentRuntimeDriver::new(runtime_id, store, blobs);
         assert_eq!(
-            cold.durable_idempotency_duplicate(&input, InputReplayPolicy::ExactPrompt)
+            cold.durable_idempotency_duplicate(&input, None, InputReplayPolicy::ExactPrompt)
                 .await
                 .unwrap()
                 .unwrap()
@@ -4525,11 +4770,11 @@ mod tests {
             prompt.content = "changed human intent".into();
         }
         assert!(matches!(
-            cold.durable_idempotency_duplicate(&input, InputReplayPolicy::ExactPrompt).await,
+            cold.durable_idempotency_duplicate(&input, None, InputReplayPolicy::ExactPrompt).await,
             Err(RuntimeDriverError::InputIdempotencyConflict { existing_id }) if existing_id == input_id,
         ));
         assert!(
-            cold.durable_idempotency_duplicate(&input, InputReplayPolicy::KeyOnly)
+            cold.durable_idempotency_duplicate(&input, None, InputReplayPolicy::KeyOnly)
                 .await
                 .unwrap()
                 .is_some(),
@@ -4941,9 +5186,14 @@ mod tests {
                     .expect("the destroy prepares");
                 let mut runless_terminal =
                     crate::meerkat_machine::RunlessTerminalAnnouncement::default();
-                next.commit_prepared_destroy_lifecycle(changed_input_ids, &mut runless_terminal)
-                    .await
-                    .expect("the destroy commits");
+                let mut peer_end_answers = crate::meerkat_machine::OwedPeerEndAnswerPass::default();
+                next.commit_prepared_destroy_lifecycle(
+                    changed_input_ids,
+                    &mut runless_terminal,
+                    &mut peer_end_answers,
+                )
+                .await
+                .expect("the destroy commits");
                 InputAbandonReason::Destroyed
             } else {
                 next.abandon_pending_inputs(InputAbandonReason::Retired)
@@ -5840,7 +6090,11 @@ mod tests {
             "the live state alone cannot decide a durable-only replay"
         );
         let duplicate = durable
-            .durable_idempotency_duplicate(&retry, crate::accept::InputReplayPolicy::default())
+            .durable_idempotency_duplicate(
+                &retry,
+                None,
+                crate::accept::InputReplayPolicy::default(),
+            )
             .await
             .unwrap();
         assert_eq!(

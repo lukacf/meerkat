@@ -46,6 +46,8 @@ struct ScriptedClient {
     /// How many of the next requests answer with a `peers` tool call once
     /// released ([`Self::call_a_tool_when_released`]).
     held_tool_rounds: Arc<std::sync::atomic::AtomicUsize>,
+    /// Answer the first request with the built-in no-action declaration.
+    declare_no_action: bool,
 }
 
 impl ScriptedClient {
@@ -56,6 +58,7 @@ impl ScriptedClient {
             released,
             tool_rounds: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             held_tool_rounds: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            declare_no_action: false,
         }
     }
 
@@ -136,6 +139,7 @@ impl meerkat_client::LlmClient for ScriptedClient {
                     |rounds| rounds.checked_sub(1),
                 )
                 .is_ok();
+        let no_action = self.declare_no_action && sequence == 1;
         let mut released = self.released.subscribe();
         Box::pin(async_stream::try_stream! {
             if !tool_round {
@@ -145,7 +149,14 @@ impl meerkat_client::LlmClient for ScriptedClient {
                     }
                 }
             }
-            if tool_round || held_tool_round {
+            if no_action {
+                yield meerkat_client::LlmEvent::ToolCallComplete {
+                    id: format!("declare-{sequence}"),
+                    name: meerkat_core::NO_ACTION_TOOL_NAME.into(),
+                    args: serde_json::json!({"reason": "nothing_to_do"}),
+                    meta: None,
+                };
+            } else if tool_round || held_tool_round {
                 yield meerkat_client::LlmEvent::ToolCallComplete {
                     id: format!("round-call-{sequence}"),
                     name: "peers".to_string(),
@@ -165,7 +176,7 @@ impl meerkat_client::LlmClient for ScriptedClient {
                     Usage::default(),
                 ),
             };
-            let stop = if tool_round || held_tool_round {
+            let stop = if no_action || tool_round || held_tool_round {
                 meerkat_core::StopReason::ToolUse
             } else {
                 meerkat_core::StopReason::EndTurn
@@ -933,6 +944,88 @@ async fn host_human_requester_reaches_the_member_input_and_its_turn() {
                 if reason == "a requester rides only host human input"
         ),
         "generic work refuses a requester: {:?}",
+        refused.as_ref().map(|_| ())
+    );
+    assert_eq!(
+        fixture.input_count().await,
+        rows_before,
+        "the refused work admitted nothing"
+    );
+    fixture.finish().await;
+}
+
+/// The operator's urgent mark a host sets on its host human input reaches
+/// the member's admitted runtime input: the stored row reads as a notice the
+/// member was told of. Work that is not host human input refuses the mark
+/// before any admission, rather than delivering the turn without it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn host_human_urgent_notice_reaches_the_member_input_and_other_work_refuses_the_mark() {
+    let fixture = Fixture::new().await;
+    let urgent = delivery("urgent-notice-human");
+    let turn = fixture
+        .start(
+            WorkSpec::new(HUMAN, WorkOrigin::External)
+                .with_interaction_id(interaction(&urgent))
+                .with_operator_notice(meerkat_runtime::OperatorNoticeMark::Urgent),
+            HandlingMode::Queue,
+            urgent.clone(),
+        )
+        .await
+        .expect("host human input carries the operator's notice mark");
+    completed(turn).await;
+    let observed = fixture.input_for_delivery(&urgent).await;
+    let notice = observed.state().state.operator_notice;
+    assert!(
+        notice.is_some_and(|notice| notice.told_at.is_some()),
+        "the member's admitted input is a notice its turn told the member of: {notice:?}"
+    );
+
+    // Host human input without the mark stays ordinary.
+    let plain = delivery("plain-human");
+    let turn = fixture
+        .start(
+            WorkSpec::new("ordinary question", WorkOrigin::External)
+                .with_interaction_id(interaction(&plain)),
+            HandlingMode::Queue,
+            plain.clone(),
+        )
+        .await
+        .expect("ordinary host human input");
+    completed(turn).await;
+    assert_eq!(
+        fixture
+            .input_for_delivery(&plain)
+            .await
+            .state()
+            .state
+            .operator_notice,
+        None
+    );
+
+    let rows_before = fixture.input_count().await;
+    let scope = fixture
+        .handle
+        .capture_member_delivery_scope(&fixture.entry.agent_identity)
+        .await
+        .expect("capture the member's delivery scope");
+    let refused = fixture
+        .handle
+        .submit_work_with_mode_and_delivery_identity_bounded(
+            &scope,
+            WorkSpec::new("generic work", WorkOrigin::External)
+                .with_operator_notice(meerkat_runtime::OperatorNoticeMark::Urgent),
+            HandlingMode::Queue,
+            delivery("urgent-notice-generic"),
+            deadline(),
+        )
+        .await;
+    assert!(
+        matches!(
+            &refused,
+            Err(MobError::UnsupportedForMode { reason, .. })
+                if reason == "an operator notice rides only host human input"
+        ),
+        "generic work refuses the operator's notice mark: {:?}",
         refused.as_ref().map(|_| ())
     );
     assert_eq!(
@@ -2444,12 +2537,14 @@ async fn open_stop_host_composed(
     held: &[AgentIdentity],
     llm_reconfigure: bool,
 ) -> StopHost {
+    // Only the declaration fixture asks for the built-in no-action tool.
+    let builtins = client.declare_no_action;
     let factory = meerkat::AgentFactory::new(root.join("factory-store"))
         .user_config_root(root.join("config"))
         .runtime_root(root.join("runtime"))
         .project_root(root.join("project"))
         .context_root(root.join("context"))
-        .builtins(false)
+        .builtins(builtins)
         .comms(true);
     let mut config = meerkat::Config::default();
     config.agent.model = "gpt-5.5".to_string();
@@ -2511,6 +2606,7 @@ async fn open_stop_host_composed(
             lead.model = "gpt-5.5".to_string();
             lead.runtime_mode = crate::MobRuntimeMode::AutonomousHost;
             lead.tools = ToolConfig {
+                builtins,
                 comms: true,
                 ..ToolConfig::default()
             };
@@ -6797,6 +6893,408 @@ async fn a_draining_deploy_keeps_a_durable_autonomous_members_kickoff_for_the_ne
         .expect("mob shutdown");
 }
 
+/// A spawn can answer after admission but before the runtime starts its
+/// first turn. Reopen the same mob and runtime stores: the one queued input
+/// runs and resolves the kickoff, without admitting a second input.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_turn_driven_spawn_cut_after_admission_runs_the_same_input_once() {
+    check_queued_spawn_first_turn(QueuedKickoff::HostWork).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_spawn_kickoff_reuses_the_released_direct_input_without_a_correlation_id() {
+    check_queued_spawn_first_turn(QueuedKickoff::ReleasedDirect).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reattached_live_kickoff_survives_a_rolled_back_boundary() {
+    check_queued_spawn_first_turn(QueuedKickoff::Rollback).await;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QueuedKickoff {
+    HostWork,
+    ReleasedDirect,
+    Rollback,
+}
+
+async fn check_queued_spawn_first_turn(case: QueuedKickoff) {
+    use crate::roster::MobMemberKickoffPhase::{Started, Starting};
+    use meerkat_runtime::SessionServiceRuntimeExt as _;
+    let (_root, root) = stop_root();
+    let client_for_case = || ScriptedClient {
+        declare_no_action: case == QueuedKickoff::HostWork,
+        ..ScriptedClient::new(true)
+    };
+    let first = client_for_case();
+    let incarnation = CrashableMobIncarnation::new();
+    let identity = AgentIdentity::from(format!("kickoff-held-{}", Uuid::new_v4().simple()));
+    let (host, session, key, input_id, before, route) = {
+        let root = root.clone();
+        let client = first.clone();
+        let identity = identity.clone();
+        incarnation
+            .install(async move {
+                let host = open_stop_host(&root, &client, Some("spawn-held-kickoff")).await;
+                let hold =
+                    crate::runtime::actor::spawn_activation::hold_spawn_activation_start_for_test(
+                        host.handle.mob_id(),
+                        &identity,
+                    );
+                let mut entered = hold.entered.clone();
+                let h = host.handle.clone();
+                let spec = SpawnMemberSpec::new("lead", identity.clone())
+                    .with_runtime_mode(crate::MobRuntimeMode::TurnDriven)
+                    .with_initial_message(KEPT_KICKOFF);
+                let spawning = tokio::spawn(async move { h.spawn_spec(spec).await });
+                tokio::time::timeout(WAIT, entered.wait_for(|entered| *entered))
+                    .await
+                    .expect("membership committed")
+                    .expect("activation is held");
+                let rows = host
+                    .handle
+                    .events
+                    .replay_all()
+                    .await
+                    .expect("read the member row");
+                let spawned = rows
+                    .iter()
+                    .filter_map(|row| row.kind.member_spawned())
+                    .find(|spawned| spawned.agent_identity == identity)
+                    .expect("member row");
+                let session = spawned
+                    .bridge_member_ref()
+                    .and_then(|member| member.bridge_session_id())
+                    .cloned()
+                    .expect("local member session");
+                host.adapter
+                    .hold_run_starts(
+                        &session,
+                        meerkat_runtime::RunStartHoldReason::ToolsNotPublished,
+                    )
+                    .await
+                    .expect("hold the session before the initial turn");
+                let before: std::collections::BTreeSet<_> = host
+                    .runtime_store
+                    .load_input_states_strict(&LogicalRuntimeId::for_session(&session))
+                    .await
+                    .expect("read every input before first-turn admission")
+                    .into_iter()
+                    .map(|stored| stored.state.input_id.to_string())
+                    .collect();
+                let seeded_id = if case == QueuedKickoff::ReleasedDirect {
+                    // The released producer sent an ordinary durable prompt, with the
+                    // incarnation key and no correlation or interaction ID.
+                    let input = meerkat_runtime::Input::Prompt(meerkat_runtime::PromptInput {
+                        header: meerkat_runtime::InputHeader {
+                            ingress_context: None,
+                            retained_resume: None,
+                            authority_association: None,
+                            id: meerkat_core::InputId::new(),
+                            timestamp: chrono::Utc::now(),
+                            source: meerkat_runtime::InputOrigin::Operator,
+                            durability: meerkat_runtime::InputDurability::Durable,
+                            visibility: Default::default(),
+                            idempotency_key: Some(meerkat_runtime::IdempotencyKey::new(format!(
+                                "mob-kickoff:{}",
+                                spawned.agent_runtime_id
+                            ))),
+                            supersession_key: None,
+                            correlation_id: None,
+                            requester: None,
+                        },
+                        content: KEPT_KICKOFF.into(),
+                        typed_turn_appends: Vec::new(),
+                        injected_context: Vec::new(),
+                        turn_metadata: None,
+                    });
+                    let id = input.id().clone();
+                    let (outcome, _) = host
+                        .adapter
+                        .accept_input_with_completion(&session, input)
+                        .await
+                        .expect("direct input accepted");
+                    assert!(matches!(
+                        outcome,
+                        meerkat_runtime::AcceptOutcome::Accepted { .. }
+                    ));
+                    Some(id)
+                } else {
+                    None
+                };
+                hold.release.send(true).expect("release activation");
+                let spawned = tokio::time::timeout(WAIT, spawning)
+                    .await
+                    .expect("spawn answers at admission")
+                    .expect("spawn task")
+                    .expect("spawn admitted");
+                let key = meerkat_runtime::identifiers::IdempotencyKey::new(
+                    crate::runtime::provisioner::kickoff_key_text(&spawned.agent_runtime_id),
+                );
+                let row = host
+                    .runtime_store
+                    .load_input_state_by_idempotency_key(
+                        &LogicalRuntimeId::for_session(&session),
+                        &key,
+                    )
+                    .await
+                    .expect("durable key lookup")
+                    .expect("input admitted before the process ended");
+                let input_id = row.state().state.input_id.clone();
+                if case == QueuedKickoff::HostWork {
+                    let Some(meerkat_runtime::Input::Prompt(prompt)) =
+                        &row.state().state.persisted_input
+                    else {
+                        panic!("the queued first turn must retain its prompt");
+                    };
+                    assert_eq!(prompt.header.idempotency_key.as_ref(), Some(&key));
+                    assert_eq!(prompt.header.correlation_id, None);
+                    assert_eq!(
+                        prompt
+                            .turn_metadata
+                            .as_ref()
+                            .and_then(|meta| meta.turn_tool_overlay.as_ref())
+                            .and_then(|overlay| overlay.dispatch_context.get(
+                                meerkat_core::service::OPERATOR_PROMPT_IS_HOST_WORK_CONTEXT_KEY
+                            )),
+                        Some(&serde_json::Value::Bool(true)),
+                        "the admitted internal first turn must be host work"
+                    );
+                }
+                if let Some(original) = seeded_id {
+                    assert_eq!(
+                        input_id, original,
+                        "spawn must reuse the released admission"
+                    );
+                }
+                assert_eq!(
+                    host.handle
+                        .get_member(&identity)
+                        .await
+                        .expect("roster read")
+                        .expect("member")
+                        .kickoff
+                        .expect("kickoff")
+                        .phase,
+                    Starting
+                );
+                assert_eq!(requests_carrying(&client.requests(), KEPT_KICKOFF), 0);
+                let route = host
+                    .service
+                    .comms_runtime(&session)
+                    .await
+                    .map(|c| Arc::downgrade(&c));
+                (host, session, key, input_id, before, route)
+            })
+            .await
+    };
+    incarnation.crash().await;
+    assert!(host.handle.command_tx.is_closed());
+    let mob_id = host.handle.mob_id().clone();
+    drop(host);
+    if let Some(route) = route.and_then(|route| route.upgrade()) {
+        route.retire_inproc_route();
+    }
+    await_supervisor_route_release(&mob_id).await;
+
+    let executing_client = client_for_case();
+    let reload_client = if case == QueuedKickoff::Rollback {
+        roll_back_reattached_first_turn(
+            &root,
+            &identity,
+            &session,
+            &input_id,
+            executing_client.clone(),
+        )
+        .await;
+        client_for_case()
+    } else {
+        executing_client.clone()
+    };
+    let reopened = open_stop_host(&root, &reload_client, None).await;
+    tokio::time::timeout(WAIT, async {
+        loop {
+            if reopened
+                .handle
+                .get_member(&identity)
+                .await
+                .expect("roster read")
+                .and_then(|member| member.kickoff)
+                .is_some_and(|k| k.phase == Started)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the kept input resolves the kickoff");
+    let row = reopened
+        .runtime_store
+        .load_input_state_by_idempotency_key(&LogicalRuntimeId::for_session(&session), &key)
+        .await
+        .expect("durable key lookup")
+        .expect("same admitted input");
+    assert_eq!(row.state().state.input_id, input_id);
+    let after: std::collections::BTreeSet<_> = reopened
+        .runtime_store
+        .load_input_states_strict(&LogicalRuntimeId::for_session(&session))
+        .await
+        .expect("read all admitted inputs after restart")
+        .into_iter()
+        .map(|stored| stored.state.input_id.to_string())
+        .collect();
+    assert!(!before.contains(&input_id.to_string()));
+    let mut expected = before;
+    expected.insert(input_id.to_string());
+    assert_eq!(
+        after, expected,
+        "the first turn added just the original input, regardless of key"
+    );
+    let receipt = reopened
+        .adapter
+        .input_terminal_receipt(
+            &session,
+            meerkat_runtime::terminal_status::InteractionSelector::InputId(input_id.clone()),
+        )
+        .await
+        .expect("read terminal receipt")
+        .expect("original input exists");
+    let meerkat_runtime::terminal_status::InputTerminalReceiptRead::Finalized(finalized) =
+        receipt.report
+    else {
+        panic!("the original first-turn input has no finalized receipt");
+    };
+    assert_eq!(finalized.input_id(), &input_id);
+    if case == QueuedKickoff::HostWork {
+        let declared = reopened
+            .service
+            .read_no_action_record(&session)
+            .await
+            .expect("read the declaration")
+            .expect("internal first turn could declare no action");
+        assert_eq!(
+            declared.declaration.reason.known(),
+            Some(meerkat_core::KnownNoActionReason::NothingToDo)
+        );
+        assert_eq!(
+            Some(&declared.run_id),
+            row.state().seed.last_run_id.as_ref()
+        );
+    }
+    let phases: Vec<_> = reopened
+        .handle
+        .events
+        .replay_all()
+        .await
+        .expect("read kickoff journal")
+        .into_iter()
+        .filter_map(|row| match row.kind {
+            MobEventKind::MemberKickoffUpdated { member, kickoff } if member == identity => {
+                Some(kickoff.phase)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        phases,
+        [
+            crate::roster::MobMemberKickoffPhase::Pending,
+            Starting,
+            Started
+        ]
+    );
+    assert!(matches!(
+        (*finalized).into_outcome(),
+        meerkat_runtime::CompletionOutcome::Completed(_)
+            | meerkat_runtime::CompletionOutcome::CompletedWithoutResult
+    ));
+    assert_eq!(requests_carrying(&first.requests(), KEPT_KICKOFF), 0);
+    // After rollback a new host can settle the completed turn without another
+    // model call. Count the client that executed the queued input; the input
+    // inventory and its own receipt above establish what survived the reload.
+    assert_eq!(
+        requests_carrying(&executing_client.requests(), KEPT_KICKOFF),
+        1
+    );
+    tokio::time::timeout(WAIT, reopened.handle.shutdown())
+        .await
+        .expect("shutdown answers")
+        .expect("shutdown");
+}
+
+/// Run the queued input on a second host. Its terminal SQLite transaction
+/// rolls back *after* the mob attached a live waiter. Neither the rollback
+/// nor a temporarily unreadable receipt is a terminal for the kickoff.
+async fn roll_back_reattached_first_turn(
+    root: &std::path::Path,
+    member: &AgentIdentity,
+    session: &SessionId,
+    input_id: &meerkat_core::InputId,
+    client: ScriptedClient,
+) {
+    use meerkat_runtime::SessionServiceRuntimeExt as _;
+    let second = CrashableMobIncarnation::new();
+    let db_path = root.join("realm.db");
+    let root = root.to_owned();
+    let member = member.clone();
+    let session = session.clone();
+    let input_id = input_id.clone();
+    let (host, route, read) = second.install(async move {
+        client.block();
+        let host = open_stop_host(&root, &client, None).await;
+        client.wait_for_requests(1).await;
+        assert_eq!(requests_carrying(&client.requests(), KEPT_KICKOFF), 1,
+            "the blocked host received the queued first-turn prompt");
+        let run = tokio::time::timeout(WAIT, async {
+            loop {
+                if let Some(snapshot) = host.adapter.meerkat_machine_archive_snapshot(&session).await
+                    && snapshot.completion_waiters.waiting_inputs.iter().any(|w| w.input_id == input_id && w.waiter_count > 0)
+                {
+                    break snapshot.control.current_run_id.expect("blocked first turn has an active run");
+                }
+                tokio::task::yield_now().await;
+            }
+        }).await.expect("the mob reattached to the still-live original input");
+        let row = host.runtime_store.load_input_state(&LogicalRuntimeId::for_session(&session), &input_id)
+            .await.expect("read original input").expect("input");
+        assert_eq!(row.seed.last_run_id.as_ref(), Some(&run),
+            "the blocked host is executing the originally admitted input");
+        let (found, witness) = host.adapter.accept_existing_input_with_completion(&session,
+            row.state.persisted_input.expect("live input"),
+        ).await.expect("observe existing input only");
+        assert!(matches!(found, meerkat_runtime::AcceptOutcome::Deduplicated { existing_id, .. } if existing_id == input_id));
+        let db_path = root.join("realm.db");
+        rusqlite::Connection::open(&db_path).expect("fixture database").execute_batch(
+            "CREATE TRIGGER reject_terminal_boundary BEFORE INSERT ON runtime_boundary_receipts
+             BEGIN SELECT RAISE(ABORT, 'fixture boundary rollback'); END;"
+        ).expect("reject the next boundary in this disposable database");
+        let read = crate::runtime::actor::receipt_retry_fixture::arm(session.clone(), input_id.clone());
+        client.release();
+        let error = tokio::time::timeout(WAIT, witness.expect("still-live completion").wait())
+            .await.expect("the boundary answered").expect_err("rejected boundary");
+        assert!(error.is_boundary_rolled_back(), "expected a rolled back boundary, got {error:?}");
+        tokio::time::timeout(WAIT, read.retried()).await.expect("the reattached waiter followed its input to the receipt reader");
+        assert_eq!(host.handle.get_member(&member).await.expect("roster").expect("member").kickoff.expect("kickoff").phase,
+            crate::roster::MobMemberKickoffPhase::Starting);
+        let route = host.service.comms_runtime(&session).await.map(|c| Arc::downgrade(&c));
+        (host, route, read)
+    }).await;
+    second.crash().await;
+    assert!(host.handle.command_tx.is_closed());
+    drop(read);
+    let mob_id = host.handle.mob_id().clone();
+    drop(host);
+    if let Some(route) = route.and_then(|route| route.upgrade()) {
+        route.retire_inproc_route();
+    }
+    await_supervisor_route_release(&mob_id).await;
+    rusqlite::Connection::open(db_path)
+        .expect("fixture database")
+        .execute_batch("DROP TRIGGER reject_terminal_boundary")
+        .expect("allow the same input to finish on reload");
+}
+
 /// A kickoff the durable record still calls starting while its input has
 /// already ended (the run finished just as the process stopped, before its
 /// kickoff record): the restarted mob finds the input by its incarnation key
@@ -6884,6 +7382,157 @@ async fn a_kept_kickoff_whose_input_already_ended_resolves_from_its_receipt() {
         .await
         .expect("mob shutdown finishes")
         .expect("mob shutdown");
+}
+
+/// A receipt lookup can fail even though the input already ran. Recovery
+/// keeps Starting until it can observe that same input's terminal receipt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_turn_driven_kickoff_retries_an_unavailable_receipt_without_resubmitting() {
+    use crate::roster::MobMemberKickoffPhase::{Started, Starting};
+    let (_directory, root) = stop_root();
+    let first = ScriptedClient::new(true);
+    let host = open_stop_host(&root, &first, Some("kickoff-receipt-retry")).await;
+    let mob_id = host.handle.mob_id().clone();
+    let member = AgentIdentity::from(format!("receipt-retry-{}", Uuid::new_v4().simple()));
+    let spawned = host
+        .handle
+        .spawn_spec(
+            SpawnMemberSpec::new("lead", member.clone())
+                .with_runtime_mode(crate::MobRuntimeMode::TurnDriven)
+                .with_initial_message(KEPT_KICKOFF),
+        )
+        .await
+        .expect("first turn accepted");
+    let original = tokio::time::timeout(WAIT, async {
+        loop {
+            let entry = host
+                .handle
+                .get_member(&member)
+                .await
+                .expect("read member")
+                .expect("member");
+            if entry.kickoff.as_ref().is_some_and(|k| k.phase == Started) {
+                break entry;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("first turn settled");
+    let session = original
+        .member_ref
+        .bridge_session_id()
+        .expect("local member")
+        .clone();
+    let key = meerkat_runtime::IdempotencyKey::new(crate::runtime::provisioner::kickoff_key_text(
+        &spawned.agent_runtime_id,
+    ));
+    let id = host
+        .runtime_store
+        .load_input_state_by_idempotency_key(&LogicalRuntimeId::for_session(&session), &key)
+        .await
+        .expect("read input")
+        .expect("admitted input")
+        .state()
+        .state
+        .input_id
+        .clone();
+    assert_eq!(requests_carrying(&first.requests(), KEPT_KICKOFF), 1);
+    tokio::time::timeout(WAIT, host.handle.shutdown_with_report(stop_options()))
+        .await
+        .expect("shutdown answered")
+        .expect("shutdown");
+    drop(host);
+    await_supervisor_route_release(&mob_id).await;
+
+    // Model the durable boundary between the terminal runtime receipt and
+    // the mob recording its outcome, without changing the runtime store.
+    let storage = MobStorage::persistent(root.join("mob.db")).expect("reopen mob store");
+    let starting = storage
+        .events
+        .append(crate::event::NewMobEvent::for_test(
+            mob_id.clone(),
+            MobEventKind::MemberKickoffUpdated {
+                member: member.clone(),
+                kickoff: crate::roster::MobMemberKickoffSnapshot {
+                    phase: Starting,
+                    error: None,
+                    ..original.kickoff.expect("original kickoff")
+                },
+            },
+        ))
+        .await
+        .expect("journal starting");
+    drop(storage);
+    let fault = crate::runtime::actor::receipt_retry_fixture::arm(session.clone(), id.clone());
+    let client = ScriptedClient::new(true);
+    let reopened = open_stop_host(&root, &client, None).await;
+    tokio::time::timeout(WAIT, fault.retried())
+        .await
+        .expect("receipt was retried after the read error");
+    assert_eq!(
+        reopened
+            .handle
+            .get_member(&member)
+            .await
+            .expect("roster")
+            .expect("member")
+            .kickoff
+            .expect("kickoff")
+            .phase,
+        Starting
+    );
+    assert_eq!(requests_carrying(&client.requests(), KEPT_KICKOFF), 0);
+    drop(fault);
+    tokio::time::timeout(WAIT, async {
+        loop {
+            if reopened
+                .handle
+                .get_member(&member)
+                .await
+                .expect("roster")
+                .expect("member")
+                .kickoff
+                .is_some_and(|k| k.phase == Started)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the original receipt resolves the kickoff");
+    let phases: Vec<_> = reopened
+        .handle
+        .events
+        .replay_all()
+        .await
+        .expect("read journal")
+        .into_iter()
+        .filter(|row| row.cursor > starting.cursor)
+        .filter_map(|row| match row.kind {
+            MobEventKind::MemberKickoffUpdated {
+                member: target,
+                kickoff,
+            } if target == member => Some(kickoff.phase),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(phases, [Started]);
+    let after = reopened
+        .runtime_store
+        .load_input_states_strict(&LogicalRuntimeId::for_session(&session))
+        .await
+        .expect("all session inputs");
+    assert_eq!(
+        after.iter().map(|r| &r.state.input_id).collect::<Vec<_>>(),
+        [&id]
+    );
+    assert_eq!(requests_carrying(&client.requests(), KEPT_KICKOFF), 0);
+    tokio::time::timeout(WAIT, reopened.handle.shutdown())
+        .await
+        .expect("shutdown answered")
+        .expect("shutdown");
 }
 
 /// The Keep row of a member whose kickoff run is still in flight at the

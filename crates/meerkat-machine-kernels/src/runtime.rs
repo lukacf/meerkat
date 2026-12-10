@@ -37,6 +37,7 @@ pub const KERNEL_NATIVE_HELPERS: &[(&str, usize)] = &[
     ("meerkat_machine_run_contributor_count", 3),
     ("meerkat_machine_run_contributor_limit", 0),
     ("mob_machine_external_peer_identity_absent", 2),
+    ("mob_machine_identity_has_session_binding", 2),
     ("mob_machine_next_respawn_generation", 2),
     ("mob_machine_next_minted_generation", 3),
     ("mob_machine_u64_is_exact_successor", 2),
@@ -46,6 +47,7 @@ pub const KERNEL_NATIVE_HELPERS: &[(&str, usize)] = &[
     ("mob_machine_fresh_rotation_sessions", 2),
     ("mob_machine_placed_cleanup_absent_for_identity", 2),
     ("mob_machine_placed_cleanup_obligation", 7),
+    ("mob_machine_host_binding_generation_tombstone", 2),
     ("mob_machine_instruction_widest_snapshot_slots", 2),
     ("mob_machine_instruction_widest_snapshot_active_bytes", 4),
     ("mob_machine_instruction_write_snapshot_slots", 5),
@@ -70,6 +72,8 @@ const COORDINATION_GAP: &str =
     "mob coordination lease predicate on coordination inputs no Mob parity probe drives";
 const MEERKAT_PEER_DIRECTORY_GAP: &str = "MeerkatMachine peer-directory predicate; the oracle \
      refuses `unknown helper` on any row that reaches it";
+const INVARIANT_ONLY_GAP: &str = "predicate of a state invariant only; the oracle evaluates no \
+     invariant, so no transition row reaches it";
 
 /// Native helpers that canonical machine schemas call and this test oracle
 /// does not implement, each with the reason it is still missing.
@@ -122,11 +126,6 @@ pub const KERNEL_UNIMPLEMENTED_NATIVE_HELPERS: &[(&str, &str)] = &[
         "peer id projection in the WireExternalPeer and UnwireExternalPeer trust effects",
     ),
     (
-        "mob_machine_identity_has_session_binding",
-        "SubscribeAgentEvents guard behind identity_present, which the audit's projected \
-         pre-state (no identity_to_runtime) fails first",
-    ),
-    (
         "mob_machine_member_peer_endpoint_peer_id",
         "peer id projection in the AuthorizeMemberPeerRebind, AuthorizeMemberPeerOverlay and \
          remote CommitSpawnMembership guards, behind identity checks the audit's projected \
@@ -148,23 +147,10 @@ pub const KERNEL_UNIMPLEMENTED_NATIVE_HELPERS: &[(&str, &str)] = &[
         "mob_machine_member_peer_overlay_peer_ids_unique",
         "AuthorizeMemberPeerOverlay guard behind identity_present",
     ),
-    (
-        "mob_machine_placed_carrier_binding_active",
-        "placed-member guard of SubmitWork, Retire, ForceCancel and the event subscription arms; \
-         the Mob parity probes place no member",
-    ),
-    (
-        "mob_machine_placed_carrier_binding_confirmed_revoked",
-        "placed-member Retire guard; the Mob parity probes place no member",
-    ),
     // No Mob parity probe triggers an arm that calls these.
     (
         "mob_machine_adaptive_run_custody_drained",
         "adaptive-run custody guard on runtime-internal adaptive inputs no Mob parity probe drives",
-    ),
-    (
-        "mob_machine_host_binding_generation_tombstone",
-        "placed-host binding tombstone on host-binding inputs; the Mob parity probes bind no host",
     ),
     ("mob_machine_remote_turn_custody_admits", PLACED_CUSTODY_GAP),
     (
@@ -329,10 +315,24 @@ pub const KERNEL_UNIMPLEMENTED_NATIVE_HELPERS: &[(&str, &str)] = &[
         "RuntimeDeliveryMachine recipient-outcome fold; the oracle refuses `unknown helper` on \
          any row that reaches it",
     ),
+    // Added after 0.9.19, at the end: the released entries above keep their
+    // places.
+    (
+        "mob_machine_member_peer_id_ownership_is_global",
+        INVARIANT_ONLY_GAP,
+    ),
+    (
+        "mob_machine_live_member_peer_ids_are_unique",
+        INVARIANT_ONLY_GAP,
+    ),
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum KernelValue {
+    // Some is represented by a one-entry Map. Derived ordering must put
+    // None below it to match Rust Option, including nested collection values.
+    // The separately tagged KernelValueRepr owns the serialization format.
+    None,
     Bool(bool),
     U64(u64),
     String(String),
@@ -347,7 +347,6 @@ pub enum KernelValue {
     Seq(Vec<KernelValue>),
     Set(BTreeSet<KernelValue>),
     Map(BTreeMap<KernelValue, KernelValue>),
-    None,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1695,6 +1694,15 @@ impl GeneratedMachineKernel {
             "mob_machine_external_peer_identity_absent" => {
                 self.eval_mob_machine_external_peer_identity_absent(args, transition_name)
             }
+            "mob_machine_identity_has_session_binding" => {
+                let [KernelValue::Map(bindings), identity] = args.as_slice() else {
+                    return Err(self.eval_error(
+                        transition_name,
+                        "mob_machine_identity_has_session_binding expected a map and an identity",
+                    ));
+                };
+                Ok(KernelValue::Bool(bindings.contains_key(identity)))
+            }
             "mob_machine_next_respawn_generation" => {
                 self.eval_mob_machine_next_respawn_generation(args, transition_name)
             }
@@ -1718,6 +1726,24 @@ impl GeneratedMachineKernel {
             }
             "mob_machine_placed_cleanup_absent_for_identity" => {
                 self.eval_mob_machine_placed_cleanup_absent_for_identity(args, transition_name)
+            }
+            "mob_machine_host_binding_generation_tombstone" => {
+                let [host_id, binding_generation]: [KernelValue; 2] =
+                    args.try_into().map_err(|_| {
+                        self.eval_error(
+                            transition_name,
+                            "mob_machine_host_binding_generation_tombstone expects two args",
+                        )
+                    })?;
+                let type_name = NamedTypeId::parse("HostBindingGenerationTombstone")
+                    .map_err(|error| self.eval_error(transition_name, error.to_string()))?;
+                Ok(KernelValue::Named {
+                    type_name,
+                    value: Box::new(KernelValue::Map(BTreeMap::from([
+                        (string_key("host_id"), host_id),
+                        (string_key("binding_generation"), binding_generation),
+                    ]))),
+                })
             }
             "mob_machine_placed_cleanup_obligation" => {
                 self.eval_mob_machine_placed_cleanup_obligation(args, transition_name)
@@ -5546,6 +5572,106 @@ mod tests {
 
     #[allow(clippy::expect_used)]
     #[test]
+    fn symbolic_binding_helpers_execute_in_the_kernel_with_typed_tombstones() {
+        let kernel = GeneratedMachineKernel::new(mob_machine());
+        let state = kernel.initial_state().expect("state");
+        let identity = named_string("AgentIdentity", "member.a");
+        let host = named_string("HostId", "host.a");
+        let generations = [None, Some(0), Some(1), Some(2), Some(u64::MAX)];
+        let mut checked = 0;
+        for placed in [false, true] {
+            for generation in generations {
+                for host_generation in generations {
+                    for phase in [None, Some("Requested"), Some("Bound")] {
+                        for tombstone in generations {
+                            let map = |entry: Option<(KernelValue, KernelValue)>| {
+                                KernelValue::Map(entry.into_iter().collect())
+                            };
+                            let placement = map(placed.then(|| (identity.clone(), host.clone())));
+                            let current =
+                                map(generation
+                                    .map(|value| (identity.clone(), KernelValue::U64(value))));
+                            let host_generations = map(host_generation
+                                .map(|value| (host.clone(), KernelValue::U64(value))));
+                            let phases = map(phase.map(|variant| {
+                                (
+                                    host.clone(),
+                                    KernelValue::NamedVariant {
+                                        enum_name: EnumTypeId::parse("HostBindPhase")
+                                            .expect("enum type"),
+                                        variant: EnumVariantId::parse(variant)
+                                            .expect("enum variant"),
+                                    },
+                                )
+                            }));
+                            // Construct the expected record independently of the native
+                            // constructor exercised inside the symbolic revoked helper.
+                            let revocations = KernelValue::Set(
+                                tombstone
+                                    .map(|value| KernelValue::Named {
+                                        type_name: named_type_id("HostBindingGenerationTombstone"),
+                                        value: Box::new(KernelValue::Map(BTreeMap::from([
+                                            (super::string_key("host_id"), host.clone()),
+                                            (
+                                                super::string_key("binding_generation"),
+                                                KernelValue::U64(value),
+                                            ),
+                                        ]))),
+                                    })
+                                    .into_iter()
+                                    .collect(),
+                            );
+                            let mut args = BTreeMap::from([
+                                (field_id("member_placement"), placement),
+                                (field_id("current_binding_generations"), current),
+                                (field_id("host_bind_phase"), phases),
+                                (field_id("agent_identity"), identity.clone()),
+                            ]);
+                            args.insert(field_id("host_binding_generations"), host_generations);
+                            let active = kernel
+                                .evaluate_helper(
+                                    &state,
+                                    "mob_machine_placed_carrier_binding_active",
+                                    &args,
+                                )
+                                .expect("active helper");
+                            args.remove(&field_id("host_binding_generations"));
+                            args.insert(field_id("confirmed_revocations"), revocations);
+                            let revoked = kernel
+                                .evaluate_helper(
+                                    &state,
+                                    "mob_machine_placed_carrier_binding_confirmed_revoked",
+                                    &args,
+                                )
+                                .expect("revoked helper");
+                            let valid_generation =
+                                placed && generation.is_some_and(|value| value > 0);
+                            assert_eq!(
+                                active,
+                                KernelValue::Bool(
+                                    valid_generation
+                                        && phase == Some("Bound")
+                                        && host_generation == generation
+                                )
+                            );
+                            assert_eq!(
+                                revoked,
+                                KernelValue::Bool(
+                                    valid_generation
+                                        && phase != Some("Bound")
+                                        && tombstone == generation
+                                )
+                            );
+                            checked += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(checked, 750);
+    }
+
+    #[test]
     fn mob_wave_g2_native_helpers_execute() {
         let kernel = GeneratedMachineKernel::new(mob_machine());
         let transition = transition_id("BeginSpawnExecFresh");
@@ -6251,5 +6377,117 @@ mod map_literal_tests {
                 .eval_expr(&state, &BTreeMap::new(), &read, &transition)
                 .is_err()
         );
+    }
+}
+
+#[cfg(test)]
+mod option_order_tests {
+    #![allow(clippy::expect_used)]
+
+    use super::*;
+
+    /// Drive the interpreter's comparison expressions, using Rust's typed
+    /// ordering as the oracle rather than the KernelValue representation.
+    fn assert_order<T: Ord + std::fmt::Debug>(values: &[T], encode: impl Fn(&T) -> KernelValue) {
+        let kernel = GeneratedMachineKernel::new(
+            meerkat_machine_schema::catalog::dsl::dsl_runtime_delivery_machine(),
+        );
+        let state = kernel.initial_state().expect("initial state");
+        let transition = TransitionId::parse("OptionOrderProbe").expect("transition id");
+        for left in values {
+            for right in values {
+                let bindings = BTreeMap::from([
+                    ("left".into(), encode(left)),
+                    ("right".into(), encode(right)),
+                ]);
+                let a = Box::new(Expr::Binding("left".into()));
+                let b = Box::new(Expr::Binding("right".into()));
+                for (expr, expected) in [
+                    (Expr::Lt(a.clone(), b.clone()), left < right),
+                    (Expr::Lte(a.clone(), b.clone()), left <= right),
+                    (Expr::Gt(a.clone(), b.clone()), left > right),
+                    (Expr::Gte(a.clone(), b.clone()), left >= right),
+                    (Expr::Eq(a.clone(), b.clone()), left == right),
+                    (Expr::Neq(a, b), left != right),
+                ] {
+                    assert_eq!(
+                        kernel
+                            .eval_expr(&state, &bindings, &expr, &transition)
+                            .expect("comparison evaluates"),
+                        KernelValue::Bool(expected),
+                        "{expr:?}: {left:?} versus {right:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    fn optional_u64(value: &Option<u64>) -> KernelValue {
+        value.map_or(KernelValue::None, |v| option_some(KernelValue::U64(v)))
+    }
+
+    #[test]
+    fn option_comparisons_follow_rust_order_including_nested_options() {
+        assert_order(&[None, Some(0), Some(1), Some(u64::MAX)], optional_u64);
+        assert_order(&[None, Some(false), Some(true)], |v| {
+            v.map_or(KernelValue::None, |v| option_some(KernelValue::Bool(v)))
+        });
+        assert_order(&[None, Some(""), Some("a"), Some("b")], |v| {
+            v.map_or(KernelValue::None, |v| {
+                option_some(KernelValue::String(v.into()))
+            })
+        });
+        assert_order(&[None, Some(None), Some(Some(0)), Some(Some(1))], |v| {
+            v.as_ref()
+                .map_or(KernelValue::None, |v| option_some(optional_u64(v)))
+        });
+    }
+
+    #[test]
+    fn old_none_last_collection_json_keeps_its_values_when_read() {
+        // The old derived order wrote Some(0) before None. Keep literal
+        // old-order input: serializing with today's code would miss this.
+        let some_zero = serde_json::json!({"type": "map", "entries": [[
+            {"type": "string", "value": "value"},
+            {"type": "u64", "value": 0}
+        ]]});
+        let none = serde_json::json!({"type": "none"});
+        for (old_json, expected) in [
+            (
+                serde_json::json!({"type": "set", "items": [some_zero, none]}),
+                KernelValue::Set(BTreeSet::from([
+                    option_some(KernelValue::U64(0)),
+                    KernelValue::None,
+                ])),
+            ),
+            (
+                serde_json::json!({"type": "map", "entries": [
+                    [some_zero, {"type": "string", "value": "present"}],
+                    [none, {"type": "string", "value": "absent"}]
+                ]}),
+                KernelValue::Map(BTreeMap::from([
+                    (
+                        option_some(KernelValue::U64(0)),
+                        KernelValue::String("present".into()),
+                    ),
+                    (KernelValue::None, KernelValue::String("absent".into())),
+                ])),
+            ),
+        ] {
+            let decoded: KernelValue = serde_json::from_value(old_json.clone()).expect("old JSON");
+            assert_eq!(
+                decoded, expected,
+                "membership and key/value associations survive"
+            );
+            let rewritten = serde_json::to_value(&decoded).expect("encode reordered collection");
+            assert_ne!(
+                rewritten, old_json,
+                "iteration order intentionally changes bytes"
+            );
+            assert_eq!(
+                serde_json::from_value::<KernelValue>(rewritten).expect("new JSON"),
+                expected
+            );
+        }
     }
 }

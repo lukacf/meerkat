@@ -663,6 +663,7 @@ mod tests {
         async fn append_creation(
             &self,
             event: NewMobEvent,
+            owner_binding: Option<NewMobEvent>,
             incarnation: meerkat_core::service::MobIncarnationId,
             provenance: &crate::MobProvenance,
         ) -> Result<MobEvent, MobStoreError> {
@@ -672,9 +673,12 @@ mod tests {
                 &mut events,
                 &mut creation,
                 event,
+                owner_binding,
+                0,
                 incarnation,
                 provenance,
             )
+            .map(|(stored, _owner_binding)| stored)
         }
 
         async fn assign_legacy_incarnation(
@@ -770,6 +774,22 @@ mod tests {
 
         async fn replay_all(&self) -> Result<Vec<MobEvent>, MobStoreError> {
             Ok(self.events.read().await.clone())
+        }
+
+        async fn append_record(
+            &self,
+            _record: crate::event::NewMobJournalRecord,
+        ) -> Result<crate::event::MobJournalRecord, MobStoreError> {
+            Err(MobStoreError::Internal(
+                "this test store keeps no host records".to_string(),
+            ))
+        }
+
+        async fn replay_journal(&self) -> Result<crate::event::MobJournal, MobStoreError> {
+            Ok(crate::event::MobJournal::new(
+                self.events.read().await.clone(),
+                Vec::new(),
+            ))
         }
 
         async fn latest_cursor(&self) -> Result<u64, MobStoreError> {

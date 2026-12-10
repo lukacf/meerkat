@@ -379,7 +379,8 @@ pub struct CouncilFixture {
     pub continuations: Option<FixtureContinuations>,
     pub calls: Arc<AtomicUsize>,
     pub root: std::path::PathBuf,
-    pub temp: tempfile::TempDir,
+    // A cross-process fixture borrows its directory from the parent test.
+    _owned_temp: Option<tempfile::TempDir>,
 }
 
 /// The factory builder and durable session store every fixture service
@@ -545,6 +546,13 @@ impl FixtureContinuations {
         S: meerkat_core::service::SessionServiceControlExt + Send + Sync + 'static,
     {
         let bindings = Arc::new(meerkat::ContinuationHostBindings::default());
+        if source_hints {
+            // A product host gets this install from its persistence bundle,
+            // which makes it for the runtime it builds: the runtime then
+            // tells these bindings each time it, or a host of its sessions,
+            // changes a fact a blocked delivery waits on without a run.
+            bindings.announce_runless_input_terminals_of(runtime);
+        }
         let job_store: Arc<dyn meerkat::DetachedJobStore> =
             Arc::new(meerkat::MemoryDetachedJobStore::new());
         let host = Arc::new(
@@ -885,12 +893,46 @@ impl CouncilFixture {
         runtime_store: Option<Arc<dyn meerkat_runtime::RuntimeStore>>,
     ) -> Self {
         let temp = tempfile::tempdir().expect("council temp dir");
-        let root = temp.path().to_path_buf();
+        Self::build_at(
+            temp.path().to_path_buf(),
+            Some(temp),
+            script,
+            customize,
+            runtime,
+            runtime_store.unwrap_or_else(|| Arc::new(meerkat_runtime::InMemoryRuntimeStore::new())),
+        )
+    }
+
+    /// Both process lifetimes use the same JSONL content store, WholeBlob
+    /// SQLite runtime authority and council custody. The parent owns `root`.
+    pub(super) fn open_on_disk(
+        root: &std::path::Path,
+        script: impl Fn(&LlmRequest) -> ScriptedTurn + Send + Sync + 'static,
+    ) -> Self {
+        let store =
+            meerkat_runtime::SqliteRuntimeStore::new_whole_blob(root.join("runtime.sqlite3"))
+                .expect("open the council fixture's runtime store");
+        Self::build_at(
+            root.to_owned(),
+            None,
+            script,
+            |state, _root| state,
+            FixtureRuntime::RuntimeBacked,
+            Arc::new(store),
+        )
+    }
+
+    fn build_at(
+        root: std::path::PathBuf,
+        owned_temp: Option<tempfile::TempDir>,
+        script: impl Fn(&LlmRequest) -> ScriptedTurn + Send + Sync + 'static,
+        customize: impl FnOnce(MobMcpState, &std::path::Path) -> MobMcpState,
+        runtime: FixtureRuntime,
+        runtime_store: Arc<dyn meerkat_runtime::RuntimeStore>,
+    ) -> Self {
         let scope = uuid::Uuid::new_v4().simple().to_string()[..12].to_string();
         let client = Arc::new(ScriptedCouncilClient::new(script));
         let calls = client.calls();
-        let runtime_store: Arc<dyn meerkat_runtime::RuntimeStore> =
-            runtime_store.unwrap_or_else(|| Arc::new(meerkat_runtime::InMemoryRuntimeStore::new()));
         let (service, runtime_adapter) = if matches!(
             runtime,
             FixtureRuntime::RuntimeBacked
@@ -947,7 +989,7 @@ impl CouncilFixture {
             continuations,
             calls,
             root,
-            temp,
+            _owned_temp: owned_temp,
         }
     }
 
@@ -1143,6 +1185,81 @@ impl CouncilFixture {
             .into_shared();
     }
 
+    /// [`Self::restart_cold_with`] for a host one of whose mobs may have
+    /// stopped on its own (its actor fail-stopped): what the shutdown of
+    /// each mob answered is returned, not asserted.
+    pub async fn restart_cold_reading_shutdowns_with(
+        &mut self,
+        script: impl Fn(&LlmRequest) -> ScriptedTurn + Send + Sync + 'static,
+        customize: impl FnOnce(MobMcpState, &std::path::Path) -> MobMcpState,
+    ) -> Vec<(MobId, Result<(), meerkat_mob::MobError>)> {
+        assert!(
+            self.runtime_adapter.is_none(),
+            "a cold restart of a runtime-backed fixture is not modelled here"
+        );
+        let mut shutdowns = Vec::new();
+        for (mob_id, handle) in self.state.mob_handles_snapshot().await.unwrap_or_default() {
+            shutdowns.push((mob_id, handle.shutdown().await));
+        }
+        self.service
+            .try_shutdown()
+            .await
+            .expect("shut the previous lifetime's sessions down");
+        let client = Arc::new(ScriptedCouncilClient::new(script));
+        self.calls = client.calls();
+        self.service = persistent_service(&self.root, self.runtime_store.clone(), client);
+        let state_root = self.root.join("state");
+        self.state = customize(Self::state_over(&self.service, None), &state_root)
+            .try_with_persistent_storage_root(Some(state_root))
+            .expect("reopen rooted council + capability custody")
+            .into_shared();
+        shutdowns
+    }
+
+    /// [`Self::restart_cold_reading_shutdowns_with`] after a host that was
+    /// ended by force: each mob of the previous lifetime is stopped as a
+    /// crash stops it (no graceful shutdown: its durable work is kept, not
+    /// terminalized), its sessions are shut down, and a fresh service and
+    /// state come back over the same durable stores. What the forced stop
+    /// of each mob answered is returned, not asserted: a mob whose actor
+    /// had already stopped on its own answers an error.
+    #[allow(dead_code)]
+    pub async fn restart_cold_after_crash_reading_stops_with(
+        &mut self,
+        script: impl Fn(&LlmRequest) -> ScriptedTurn + Send + Sync + 'static,
+        customize: impl FnOnce(MobMcpState, &std::path::Path) -> MobMcpState,
+    ) -> Vec<(MobId, Result<(), meerkat_mob::MobError>)> {
+        assert!(
+            self.runtime_adapter.is_none(),
+            "a cold restart of a runtime-backed fixture is not modelled here"
+        );
+        let mobs = self
+            .state
+            .mob_handles_snapshot()
+            .await
+            .expect("list the previous lifetime's mobs");
+        let mut stops = Vec::new();
+        for (mob_id, handle) in mobs {
+            stops.push((
+                mob_id,
+                handle.crash_stop_preserving_durable_work_for_test().await,
+            ));
+        }
+        self.service
+            .try_shutdown()
+            .await
+            .expect("shut the previous lifetime's sessions down");
+        let client = Arc::new(ScriptedCouncilClient::new(script));
+        self.calls = client.calls();
+        self.service = persistent_service(&self.root, self.runtime_store.clone(), client);
+        let state_root = self.root.join("state");
+        self.state = customize(Self::state_over(&self.service, None), &state_root)
+            .try_with_persistent_storage_root(Some(state_root))
+            .expect("reopen rooted council + capability custody")
+            .into_shared();
+        stops
+    }
+
     /// [`Self::restart_cold_with`], with the new service's members mounting
     /// the real agent mob tools: its default mob-tools slot holds the
     /// generated `AgentMobToolSurfaceFactory` over the restarted state, as
@@ -1162,6 +1279,47 @@ impl CouncilFixture {
                 .shutdown()
                 .await
                 .expect("shut the previous lifetime's mob down");
+        }
+        self.service
+            .try_shutdown()
+            .await
+            .expect("shut the previous lifetime's sessions down");
+        let client = Arc::new(ScriptedCouncilClient::new(script));
+        self.calls = client.calls();
+        let (service, mob_tools_slot) =
+            persistent_service_with_mob_tools_slot(&self.root, self.runtime_store.clone(), client);
+        self.service = service;
+        let state_root = self.root.join("state");
+        self.state = customize(Self::state_over(&self.service, None), &state_root)
+            .try_with_persistent_storage_root(Some(state_root))
+            .expect("reopen rooted council + capability custody")
+            .into_shared();
+        *mob_tools_slot
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(
+            meerkat_mob_mcp::AgentMobToolSurfaceFactory::new(Arc::clone(&self.state)),
+        ));
+    }
+
+    /// [`Self::restart_cold_with_agent_mob_tools`] after a host that died
+    /// mid-run: the previous lifetime's mobs are stopped as a crash stops
+    /// them (their durable active work is kept, not terminalized as a
+    /// graceful shutdown would), its sessions are shut down, and a fresh
+    /// service and state come back over the same durable stores.
+    pub async fn restart_cold_after_crash_with_agent_mob_tools(
+        &mut self,
+        script: impl Fn(&LlmRequest) -> ScriptedTurn + Send + Sync + 'static,
+        customize: impl FnOnce(MobMcpState, &std::path::Path) -> MobMcpState,
+    ) {
+        assert!(
+            self.runtime_adapter.is_none(),
+            "a cold restart of a runtime-backed fixture is not modelled here"
+        );
+        for (_, handle) in self.state.mob_handles_snapshot().await.unwrap_or_default() {
+            handle
+                .crash_stop_preserving_durable_work_for_test()
+                .await
+                .expect("crash-stop the previous lifetime's mob");
         }
         self.service
             .try_shutdown()

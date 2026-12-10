@@ -1055,9 +1055,11 @@ impl super::UnifiedRuntime {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 #[path = "continuity_mirror_blob_tests.rs"]
 mod blob_tests;
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[path = "continuity_mirror_core_tests.rs"]
 mod core_tests;

@@ -197,6 +197,9 @@ pub use meerkat_core::{
     // Tool category override (tri-state for resume upgrade semantics)
     ToolCategoryOverride,
     ToolDef,
+    // What the host of a build says about tool discovery
+    ToolDiscovery,
+    ToolDiscoveryMode,
     ToolGateway,
     ToolGatewayBuilder,
     // Canonical typed tool identity (K8a fold)
@@ -279,6 +282,12 @@ pub use runtime_delivery_owner::{
     RuntimeDeliveryOwnerRetirementIncomplete, RuntimeDeliveryPass, default_address_resolution,
 };
 #[cfg(not(target_arch = "wasm32"))]
+mod starter_job_end;
+#[cfg(not(target_arch = "wasm32"))]
+pub use starter_job_end::{
+    STARTER_JOB_END_NAMESPACE, StarterJobEndContinuationCarrier, starter_job_end_producer,
+};
+#[cfg(not(target_arch = "wasm32"))]
 mod consent_delivery;
 #[cfg(not(target_arch = "wasm32"))]
 pub use consent_delivery::{
@@ -292,7 +301,7 @@ pub use job_composition::{
     ScheduledJobTemplate,
 };
 mod job_surface;
-pub use job_surface::{project_job_description, project_job_receipt};
+pub use job_surface::{project_job_cancel_cause, project_job_description, project_job_receipt};
 #[cfg(feature = "schedule")]
 mod predicate_schedule;
 #[cfg(feature = "schedule")]
@@ -308,6 +317,9 @@ pub use meerkat_core::{
     ConfigEnvelope, ConfigResolvedPaths, ConfigRuntime, ConfigRuntimeError, ConfigSnapshot,
     ConfigStore, ConfigStoreMetadata, FileConfigStore, MemoryConfigStore, TaggedConfigStore,
 };
+// What a host's configuration documents state about the WorkGraph attention
+// weighing ledger: read from the documents, not a member of `Config`.
+pub use meerkat_core::WorkGraphAttentionHostKeys;
 
 // Re-export comms types from meerkat_comms
 #[cfg(feature = "comms")]
@@ -326,6 +338,10 @@ pub use meerkat_core::{
 };
 pub use meerkat_core::{
     CompactionCurator, CompactionCuratorError, CompactionWindow, CuratedCompactionSummary,
+};
+pub use meerkat_core::{
+    CountedRunFailure, CountedRunResult, ModelRequestCounter, ModelRequestDispatch,
+    ModelRequestDispatchId, ModelRequestTokenUsage, ObservedModelRequest,
 };
 pub use meerkat_core::{
     RetainedTranscriptRevisionRows, SYSTEM_ROW_PRUNE_REASON_KIND,
@@ -370,47 +386,260 @@ pub use meerkat_schedule::{
     TriggerSpec, UpdateScheduleRequest, dispatch_schedule_list_where, handle_schedule_tools_call,
     schedule_session_creation_not_allowed, schedule_target_not_a_peer, schedule_tools_list,
 };
+// What a schedule's definition holds beside the released request, and the
+// hosts a surface attaches for it: the items `ScheduleService`'s
+// `create_with_options` and `update_with_options` and
+// `SharedScheduleTargetAdapter`'s builders take.
+pub use meerkat_schedule::{
+    OverdueCatchUp, SCHEDULE_CONDITION_NAME_MAX_BYTES, SCHEDULE_READ_AT_WAKE_MAX_REFERENCES,
+    SCHEDULE_WAKE_FILE_PATH_MAX_BYTES, SCHEDULE_WAKE_READ_TEXT_MAX_BYTES,
+    SCHEDULE_WAKE_WORK_ITEM_ID_MAX_BYTES, ScheduleConditionChange, ScheduleConditionHost,
+    ScheduleConditionName, ScheduleConditionVerdict, ScheduleDefinitionOptions, ScheduleEndReason,
+    ScheduleEnded, ScheduleExpiryChange, ScheduleExpiryHost, ScheduleExpiryNotTold,
+    ScheduleSuccessorChange, ScheduleWakeAnswer, ScheduleWakeRead, ScheduleWakeReader,
+    ScheduleWakeReference, UnknownScheduleWakeReference,
+};
+/// A schedule's end and the facts of a scheduled wake, and the refusal of a
+/// caller's schedule on a host runnable the host keeps for itself.
+pub use meerkat_schedule::{ReservedHostRunnable, ScheduleWake};
 pub use meerkat_tools::ToolError;
 #[cfg(not(target_arch = "wasm32"))]
 pub use meerkat_workgraph::SqliteWorkGraphStore;
+// The notice of a committed write, and what a host's producer of owed
+// attention turns hands over and is answered, in statements of their own:
+// the list below is rewritten by several lines of this release.
 pub use meerkat_workgraph::{
     AddEvidenceRequest, AttentionBindingRequest, AttentionBindingResult,
     AttentionContextProjection, AttentionContinueOutcome, AttentionContinueResult,
-    AttentionDelegatedAuthority, AttentionListRequest, AttentionListResult, AttentionPauseRequest,
-    AttentionProjectionPolicy, AttentionProjectionRequest, AttentionProjectionResult,
-    AttentionProjectionText, AttentionPruneRequest, AttentionPruneResult, AttentionReassignRequest,
-    AttentionReassignResult, AttentionResumeRequest, AttentionTargetRealmResolver,
-    BreakGlassAttentionReassignRequest, BreakGlassReleaseWorkItemRequest, CancelledChildJoinPolicy,
-    ChildJoinDisposition, ClaimWorkItemRequest, CloseWorkItemRequest, CreateWorkItemRequest,
-    DisabledWorkGraphStore, ExternalWorkRef, FailedChildJoinPolicy, GoalAttentionTarget,
-    GoalBindExistingRequest, GoalConfirmRequest, GoalConfirmResult, GoalCreateRequest,
-    GoalCreateResult, GoalRequestCloseRequest, GoalRequestCloseResult, GoalStatusRequest,
-    GoalStatusResult, GoalTerminalStatus, LinkWorkItemsRequest, MAX_WORK_CLAIM_LEASE_SECONDS,
-    MemoryWorkGraphStore, MobAgentOwner, ObserveLeaseExpiryRequest, ObserveReadinessRequest,
-    PolicyEscalateRequest, ProjectedAttentionAuthority, PublicGoalCompletionPolicy,
-    PublicGoalCreateRequest, PublicGoalRequestCloseRequest, ReadyWorkFilter,
-    ReleaseWorkItemRequest, UpdateWorkItemRequest, WORKGRAPH_ATTENTION_DISPATCH_CONTEXT_KEY,
-    WorkAdmission, WorkAdmissionKey, WorkAdmissionOutcome, WorkAttentionBinding,
-    WorkAttentionBindingId, WorkAttentionMachine, WorkAttentionMachineState, WorkAttentionMode,
-    WorkAttentionStatus, WorkAttentionTarget, WorkClaim, WorkCompletionPolicy, WorkEdge,
-    WorkEdgeKind, WorkEvidenceRef, WorkExecutionAuthority, WorkExecutionBinding,
-    WorkExecutionBindingFilter, WorkExecutionBindingId, WorkExecutionBridge,
-    WorkExecutionEvidenceKind, WorkExecutionEvidenceProjection, WorkExecutionLifecycleEffect,
-    WorkExecutionLifecycleState, WorkExecutionMachine, WorkExecutionMachineState,
-    WorkExecutionObservation, WorkExecutionTarget, WorkExecutionTransition, WorkGraphError,
-    WorkGraphEvent, WorkGraphEventFilter, WorkGraphEventKind, WorkGraphEventsResponse,
-    WorkGraphFact, WorkGraphIdParams, WorkGraphItemsResponse, WorkGraphMachine,
-    WorkGraphMachineState, WorkGraphNamespaceRead, WorkGraphPublicErrorClass, WorkGraphRestRoute,
-    WorkGraphService, WorkGraphSnapshot, WorkGraphSnapshotFilter, WorkGraphStore,
-    WorkGraphStoreKind, WorkGraphToolCapability, WorkGraphToolContract, WorkGraphToolError,
-    WorkGraphToolErrorCode, WorkGraphToolSource, WorkGraphToolSurface, WorkItem, WorkItemFilter,
-    WorkItemId, WorkItemRef, WorkNamespace, WorkOwner, WorkOwnerKey, WorkOwnerKind, WorkPriority,
-    WorkStatus, handle_unscoped_workgraph_tools_call, mob_agent_owner_id_parts,
-    unscoped_workgraph_tools_list, validate_workgraph_attention_projection_current,
-    workgraph_attention_continuation_key, workgraph_attention_projection_from_overlay,
-    workgraph_attention_supersession_key, workgraph_attention_turn_append,
-    workgraph_platform_capability_manifest, workgraph_rest_path_catalog,
-    workgraph_rest_request_response_schema, workgraph_tools_list,
+    AttentionContinuityWitnessPlace, AttentionDelegatedAuthority, AttentionLedgerHost,
+    AttentionLedgerHostStart, AttentionLedgerHostStartOutcome, AttentionLedgerOptIn,
+    AttentionListRequest, AttentionListResult, AttentionPauseRequest, AttentionProjectionPolicy,
+    AttentionProjectionRequest, AttentionProjectionResult, AttentionProjectionText,
+    AttentionPruneRequest, AttentionPruneResult, AttentionReassignRequest, AttentionReassignResult,
+    AttentionResumeRequest, AttentionTargetRealmResolver, AttentionTurnsClosed,
+    AttentionWitnessPlace, BreakGlassAttentionReassignRequest, BreakGlassReleaseWorkItemRequest,
+    CancelledChildJoinPolicy, ChildJoinDisposition, ClaimWorkItemRequest, CloseWorkItemRequest,
+    CreateWorkItemRequest, DisabledWorkGraphStore, ExternalWorkRef, FailedChildJoinPolicy,
+    GoalAttentionTarget, GoalBindExistingRequest, GoalConfirmRequest, GoalConfirmResult,
+    GoalCreateRequest, GoalCreateResult, GoalRequestCloseRequest, GoalRequestCloseResult,
+    GoalStatusRequest, GoalStatusResult, GoalTerminalStatus, LinkWorkItemsRequest,
+    MAX_WORK_CLAIM_LEASE_SECONDS, MemoryWorkGraphStore, MobAgentOwner, ObserveLeaseExpiryRequest,
+    ObserveReadinessRequest, PolicyEscalateRequest, ProjectedAttentionAuthority,
+    PublicGoalCompletionPolicy, PublicGoalCreateRequest, PublicGoalRequestCloseRequest,
+    ReadyWorkFilter, ReleaseWorkItemRequest, UpdateWorkItemRequest,
+    WORKGRAPH_ATTENTION_DISPATCH_CONTEXT_KEY, WorkAdmission, WorkAdmissionKey,
+    WorkAdmissionOutcome, WorkAttentionBinding, WorkAttentionBindingId, WorkAttentionMachine,
+    WorkAttentionMachineState, WorkAttentionMode, WorkAttentionStatus, WorkAttentionTarget,
+    WorkClaim, WorkCompletionPolicy, WorkEdge, WorkEdgeKind, WorkEvidenceRef,
+    WorkExecutionAuthority, WorkExecutionBinding, WorkExecutionBindingFilter,
+    WorkExecutionBindingId, WorkExecutionBridge, WorkExecutionEvidenceKind,
+    WorkExecutionEvidenceProjection, WorkExecutionLifecycleEffect, WorkExecutionLifecycleState,
+    WorkExecutionMachine, WorkExecutionMachineState, WorkExecutionObservation, WorkExecutionTarget,
+    WorkExecutionTransition, WorkGraphAudienceKeeping, WorkGraphError, WorkGraphEvent,
+    WorkGraphEventFilter, WorkGraphEventKind, WorkGraphEventsResponse, WorkGraphFact,
+    WorkGraphIdParams, WorkGraphItemsResponse, WorkGraphMachine, WorkGraphMachineState,
+    WorkGraphNamespaceRead, WorkGraphPublicErrorClass, WorkGraphRestRoute, WorkGraphService,
+    WorkGraphSnapshot, WorkGraphSnapshotFilter, WorkGraphStore, WorkGraphStoreKind,
+    WorkGraphToolCapability, WorkGraphToolContract, WorkGraphToolError, WorkGraphToolErrorCode,
+    WorkGraphToolSource, WorkGraphToolSurface, WorkItem, WorkItemFilter, WorkItemId, WorkItemRef,
+    WorkNamespace, WorkOwner, WorkOwnerKey, WorkOwnerKind, WorkPriority, WorkStatus,
+    handle_unscoped_workgraph_tools_call, mob_agent_owner_id_parts, unscoped_workgraph_tools_list,
+    validate_workgraph_attention_projection_current, workgraph_attention_continuation_key,
+    workgraph_attention_projection_from_overlay, workgraph_attention_supersession_key,
+    workgraph_attention_turn_append, workgraph_platform_capability_manifest,
+    workgraph_rest_path_catalog, workgraph_rest_request_response_schema, workgraph_tools_list,
+};
+// A work item's targets, carried beside the released item and request types.
+pub use meerkat_workgraph::{
+    CreateWorkItemWithTargets, GoalCreateWithTargets, PublicGoalCreateWithTargets,
+    UpdateWorkItemWithTargets, WorkFinishByUpdate, WorkGoalView, WorkGraphItemViewsResponse,
+    WorkGraphSnapshotView, WorkItemTargets, WorkItemTargetsUpdate, WorkItemView,
+};
+/// WorkGraph waits: the hosted tool and the lists a surface offers over a
+/// service, the wait and its wakes, and the host side a schedule host
+/// serves them through.
+pub use meerkat_workgraph::{
+    CurrentSessionWorkGraphToolDispatcher, ObserveWaitDeadlineRequest, OpenWorkWaitRequest,
+    RecordWaitWakeDeliveredRequest, WORK_WAIT_OWNER_NOT_FOUND_AGE, WorkGraphHostedToolContract,
+    WorkWait, WorkWaitCondition, WorkWaitConditionOutcome, WorkWaitDeadlineObservation,
+    WorkWaitDeadlineOutcome, WorkWaitDescriptor, WorkWaitEndedBy, WorkWaitEvidenceOutcome,
+    WorkWaitHost, WorkWaitId, WorkWaitMachine, WorkWaitMachineState, WorkWaitOn, WorkWaitOpenError,
+    WorkWaitOwedWake, WorkWaitPage, WorkWaitPageCursor, WorkWaitReceipt, WorkWaitState,
+    WorkWaitStatus, WorkWaitStatusPage, WorkWaitStatusRequest, WorkWaitStatusRow, WorkWaitSweep,
+    WorkWaitSweepFailure, WorkWaitSweepFailureCause, WorkWaitTimer, WorkWaitTimerArmed,
+    WorkWaitTimerError, WorkWaitTimerRequest, WorkWaitTimerSlot, WorkWaitUnreadable, WorkWaitWake,
+    WorkWaitWakeDelivery, WorkWaitWakeDeliveryOutcome, WorkWaitWakePage, WorkWaitWakeReason,
+    WorkWaitWakeRecipient, WorkWaitWakeRecipientKind, WorkWaitWakeState, WorkWaitWakeTargetKind,
+    offered_unscoped_workgraph_tools_list, offered_workgraph_tools_list,
+    workgraph_hosted_tool_names,
+};
+// The notice of a committed WorkGraph write, in a statement of its own.
+pub use meerkat_workgraph::{
+    AttentionTurnResolvedNotice, WorkGraphCommitNotice, WorkGraphCommitObserver,
+    WorkGraphCommitOrigin,
+};
+// What a host needs around an attention turn that is started through the
+// WorkGraph attention weighing ledger, in a statement of its own for the
+// same reason as the next one.
+pub use meerkat_workgraph::{
+    AttentionProjectionCurrency, AttentionTurnAttempt, AttentionTurnCarrierRefusal,
+    AttentionTurnEndRecorded, AttentionTurnHandOver, AttentionTurnHandOverAgain,
+    AttentionTurnHandOverDeduplication, AttentionTurnHandOverError,
+    AttentionTurnNotHandedOverAgain, AttentionTurnNotStarted, AttentionTurnRefusal,
+    AttentionTurnResume, AttentionTurnResumeHeld, AttentionTurnRunEnd, AttentionTurnRunTerminal,
+    AttentionTurnStart, StartedAttentionTurn, WORKGRAPH_ATTENTION_TURN_START_DISPATCH_CONTEXT_KEY,
+    workgraph_attention_attempt_continuation_key, workgraph_attention_overlay_with_started_turn,
+    workgraph_attention_projection_currency, workgraph_attention_session_handover_target,
+    workgraph_attention_started_turn_from_overlay,
+};
+pub use meerkat_workgraph::{
+    WORK_AUDIENCE_MAX_BYTES, WORK_AUDIENCE_MEMBERSHIP_MEMBER, WorkAudience,
+    WorkAudienceMembershipMarker, WorkAudienceReach, WorkGraphAudienceGrant,
+    WorkGraphAudienceMembership, WorkGraphToolRefusal, answer_unscoped_workgraph_tools_call,
+};
+// The attention weighing read's view types, in a statement of their own:
+// the list above is rewritten by several lines of this release, and stays
+// as they write it.
+pub use meerkat_workgraph::{
+    AttentionContinuityVerdict, AttentionContinuityView, AttentionIncompleteEndRecordView,
+    AttentionIncompleteEndsView, AttentionLedgerEvidence, AttentionMarkedByView,
+    AttentionReconciliationView, AttentionStartPass, AttentionStartPassDecision,
+    AttentionStartPassNotRunReason, AttentionStartPassSource, AttentionTurnStarts,
+    AttentionWeighingReading, AttentionWeighingRecordValue, AttentionWeighingVerdictValue,
+    AttentionWeighingView, AttentionWitnessView, GoalAttentionStatus,
+};
+// The host operator's reconciliation of an attention weighing record, in a
+// statement of its own for the same reason.
+pub use meerkat_workgraph::{
+    AttentionAwaitingRecordOutcome, AttentionLedgerNamespaceRows, AttentionMachineRefusal,
+    AttentionOperatorReconciliation, AttentionReconciledRecord, AttentionReconciliationRefusal,
+    AttentionReconciliationScope, AttentionRecordAwaitingReconciliation,
+};
+// The WorkGraph event feed: an event as its store recorded it, the feed's
+// page and filters, the store face that records who wrote an event, and
+// what that face's bounded read answers, so that a store written against
+// this crate can name it and override the read.
+pub use meerkat_workgraph::{
+    WorkGraphAttributedStore, WorkGraphEventRecord, WorkGraphEventRecordsRead, WorkGraphFeedFilter,
+    WorkGraphFeedPage,
+};
+
+// Work orders. The order service is on `WorkGraphService`: a host binds the
+// acting party (`bound_to`), installs its answers about an acceptor
+// (`with_order_host_facts`) and relays `offer_order`, `order_input`,
+// `get_order` and `orders_page`. These are the items that takes: the actor
+// and its seat, the host's answers, the request and response shapes, the
+// read made for its reader, and the typed refusal. A host that withdraws
+// an exchange ends its halves with `with_sever_origin` and `sever_order`,
+// which take the sever's request, origin and reference.
+pub use meerkat_workgraph::{
+    OfferWorkOrderRequest, ProposedWorkItem, SeverWorkOrderRequest, WORK_ORDER_PROTOCOL,
+    WORK_ORDER_REFUSAL_CODES, WorkActor, WorkActorRecord, WorkActorSource, WorkAuthorityBasis,
+    WorkCounterpartOrderRef, WorkCounterpartPartyRef, WorkExchangeAnswer, WorkExchangeId,
+    WorkExchangeLocalSide, WorkExchangeUse, WorkMemberSeat, WorkMemberSeatFact, WorkOfferApplyFact,
+    WorkOrder, WorkOrderCarried, WorkOrderCloseOutcome, WorkOrderClosure, WorkOrderDecision,
+    WorkOrderDesignation, WorkOrderError, WorkOrderEvidenceRef, WorkOrderFilter,
+    WorkOrderHoldAnswer, WorkOrderHostAnswer, WorkOrderHostFacts, WorkOrderId, WorkOrderInput,
+    WorkOrderInputKind, WorkOrderInputRequest, WorkOrderItemChange, WorkOrderKind,
+    WorkOrderLapseCause, WorkOrderOperation, WorkOrderOutcome, WorkOrderParent, WorkOrderParty,
+    WorkOrderPinFact, WorkOrderRead, WorkOrderReadDecision, WorkOrderReason, WorkOrderReasonCode,
+    WorkOrderReceipt, WorkOrderRefusal, WorkOrderRole, WorkOrderScope, WorkOrderSeverCause,
+    WorkOrderSeverOrigin, WorkOrderSeverReference, WorkOrderStanding, WorkOrderState,
+    WorkOrderStep, WorkOrderSubject, WorkOrderTerms, WorkSeatEndFact,
+    work_order_protocol_operations,
+};
+// What the host's own sever service lists of the exchange it withdraws.
+pub use meerkat_workgraph::WorkOrderCarriedHalf;
+pub use meerkat_workgraph::{WorkOrderDisclosure, WorkOrderObservation, undisclosed_work_title};
+
+// The seat a received half was sent from, as a host answers it with an
+// exchange's generation and is handed it back at its hold.
+pub use meerkat_workgraph::{WorkSendingSeat, WorkSendingSeatRead};
+
+// The applied exchange declaration of a host realm: `WorkExchangeLifecycle`
+// holds the lifecycle machine that decides which rows are in force, what a
+// declaration is against the table, the phases of an apply and of a settle,
+// the seats an apply marked and the uses a row admits. The owner of a
+// host's exchange reads and writes the record and hands the machine typed
+// values; these are the values it takes and answers.
+pub use meerkat_workgraph::{
+    WorkExchangeApplyAnswer, WorkExchangeApplyOutcome, WorkExchangeAuthority,
+    WorkExchangeDeclaration, WorkExchangeDeclarationVerdict, WorkExchangeDeclaredRow,
+    WorkExchangeFault, WorkExchangeGraphReading, WorkExchangeLaunchAnswer,
+    WorkExchangeLaunchRefusal, WorkExchangeLaunchStanding, WorkExchangeLifecycle,
+    WorkExchangeLifecycleInvalid, WorkExchangeLifecycleRefusal, WorkExchangeMember,
+    WorkExchangeOfferAnswer, WorkExchangeOutcome, WorkExchangeRecord, WorkExchangeRecordAnswer,
+    WorkExchangeRecordRead, WorkExchangeRecordReading, WorkExchangeRowAnswer, WorkExchangeRowKey,
+    WorkExchangeRowOfferers, WorkExchangeRowRoute, WorkExchangeRowUse, WorkExchangeRowUseAnswer,
+    WorkExchangeSeatMark, WorkExchangeSeatsRead, WorkExchangeTableAnswer, WorkExchangeTableRow,
+    WorkExchangeTableStanding, WorkExchangeWriteEnd, WorkExchangeWriteEndAnswer,
+};
+
+// The agent-facing work order tools (`workgraph_order_*`): offered by a
+// `WorkGraphToolSurface` its host asked them of (`with_order_tools`), and
+// callable directly by a host that wraps them.
+pub use meerkat_workgraph::{
+    WorkOrderAcceptArgs, WorkOrderCloseArgs, WorkOrderDeclineArgs, WorkOrderGetArgs,
+    WorkOrderListAnswer, WorkOrderOfferArgs, WorkOrderPageResult, WorkOrderPendingArgs,
+    WorkOrderReadResult, WorkOrderRow, WorkOrderRowsResult, WorkOrderSeverArgs,
+    WorkOrderToolContract, WorkOrderToolError, WorkOrderWithdrawArgs, WorkOrderWriteAnswer,
+    handle_work_order_tools_call, work_order_tool_names, work_order_tools_list,
+};
+// The agent-facing tools of the responsibility register
+// (`workgraph_register_*`), unstable while the register is built: offered
+// by a `WorkGraphToolSurface` its host asked them of
+// (`with_register_tools`, which takes that agent's `WorkRegisterService`),
+// and callable directly by a host that wraps them.
+pub use meerkat_workgraph::{
+    WorkRegisterService, WorkRegisterToolContract, WorkRegisterToolError, WorkRegisterWriteAnswer,
+    handle_work_register_tools_call, work_register_tool_names, work_register_tools_list,
+};
+// What a host of the responsibility register takes beside the service
+// above. UNSTABLE, as the register is in `meerkat-workgraph`: every name
+// here may change in any release without a note under Breaking. A host
+// binds the acting party on the service (`bound_to`), gives it its answers
+// (`with_host_facts`, a `WorkRegisterHostFacts`) and serves it over a
+// `WorkRegisterStore` beside its WorkGraph store. These are the answers a
+// host gives, the input and its receipt, the typed refusal, and what a
+// party reads back.
+pub use meerkat_workgraph::{
+    MemoryWorkRegisterStore, WORK_REGISTER_REFUSAL_CODES, WorkDeciderBinding, WorkDecisionGrant,
+    WorkDecisionGrantAnswer, WorkDecisionScope, WorkDecisionTopic, WorkDelegationRead,
+    WorkGrantRef, WorkGrantSource, WorkParticipant, WorkParticipantRole, WorkProposal,
+    WorkProposalAnswer, WorkProposalId, WorkProposalState, WorkRegisterError, WorkRegisterEvent,
+    WorkRegisterHostAnswer, WorkRegisterHostFacts, WorkRegisterInput, WorkRegisterOutcome,
+    WorkRegisterReadback, WorkRegisterReceipt, WorkRegisterRefusal, WorkRegisterRequest,
+    WorkRegisterRole, WorkRegisterSeatAnswer, WorkRegisterStep, WorkRegisterStore,
+    WorkResponsibility, WorkResponsibilityId, WorkResponsibilityState, WorkResponsibilityTenure,
+    WorkRuling, WorkRulingException, WorkRulingId, WorkRulingRead, WorkRulingState,
+    WorkSuccessionAnswer, WorkSuccessionRead, WorkSuccessionUseAnswer, WorkSuccessionUseRefusal,
+    WorkVerdict,
+};
+// A host's record of the decision grants it declared and the successions it
+// recorded, UNSTABLE as the register is: `WorkDeclaredRows` holds the
+// lifecycle machine that decides which rows the record holds, what a
+// declaration, a withdrawal and a release with a mob do to it, the three
+// ends of a write of it, and the image of the record that the loads of the
+// host's mobs answer from. The owner of the record reads and writes it and
+// hands the machine typed values; these are the values it takes and answers.
+pub use meerkat_workgraph::{
+    WORK_DECLARED_GRANT_NAME_MAX_BYTES, WorkDeclaration, WorkDeclaredContent,
+    WorkDeclaredDeclareAnswer, WorkDeclaredGrant, WorkDeclaredImage, WorkDeclaredImageOrder,
+    WorkDeclaredLeftOut, WorkDeclaredLeftOutRow, WorkDeclaredMobStanding, WorkDeclaredOwedRelease,
+    WorkDeclaredRecord, WorkDeclaredRecordAnswer, WorkDeclaredRecordRead,
+    WorkDeclaredReleaseAnswer, WorkDeclaredRow, WorkDeclaredRows, WorkDeclaredRowsFault,
+    WorkDeclaredRowsInvalid, WorkDeclaredRowsOutcome, WorkDeclaredRowsRefusal, WorkDeclaredSlot,
+    WorkDeclaredSpeaking, WorkDeclaredSuccession, WorkDeclaredSuccessionBasis,
+    WorkDeclaredUseAnswer, WorkDeclaredWithdrawAnswer, WorkDeclaredWrite,
+    WorkDeclaredWriteEndAnswer, WorkDeclaredWriteOutcome,
+};
+// The work order guidance: the text a host that offers the order tools
+// delivers to its agents (the body of the builtin skill `work-orders`), and
+// its typed version.
+pub use meerkat_workgraph::{
+    WORK_ORDER_GUIDANCE_SKILL, WORK_ORDER_GUIDANCE_VERSION, WORK_ORDER_GUIDANCE_VERSIONS,
+    WorkOrderGuidanceVersion, work_order_guidance_text, work_order_product_guidance,
+    work_order_tools_composed,
 };
 
 // AgentFactory and build_agent types
@@ -435,6 +664,8 @@ pub mod controller_route;
 mod factory;
 #[cfg(not(target_arch = "wasm32"))]
 mod host_auth;
+mod inline_by_choice;
+mod kept_native_tools;
 #[cfg(not(target_arch = "wasm32"))]
 mod mcp_service_secrets;
 #[cfg(not(target_arch = "wasm32"))]
@@ -465,13 +696,14 @@ mod process_custody;
 #[cfg(not(target_arch = "wasm32"))]
 pub use factory::ExperimentalLiveTargetPreparation;
 pub use factory::{
-    AgentBuildConfig, AgentFactory, BuildAgentError, CreateSessionModelResolution,
-    CreateSessionModelResolutionError, CreateSessionModelResolutionRequest, DynAgent,
-    GrantGateBuildError, LlmIdentityPreflightError, PreparedAgent, PreparedCatalogEntry,
-    PreparedToolCatalog, PreparedToolSurface, decode_llm_client_override_from_service,
-    encode_llm_client_override_for_service, member_tool_grant_applies, provider_key,
-    resolve_create_session_default_model, resolve_create_session_model, resolve_grant_target,
-    resolve_provider_catalog_default_model, tool_family_names, wire_member_tool_grant_gate,
+    AgentBuildConfig, AgentFactory, BUILTINS_SWITCH_TOOL_FAMILIES, BuildAgentError,
+    CreateSessionModelResolution, CreateSessionModelResolutionError,
+    CreateSessionModelResolutionRequest, DynAgent, GrantGateBuildError, LlmIdentityPreflightError,
+    PreparedAgent, PreparedCatalogEntry, PreparedToolCatalog, PreparedToolSurface,
+    decode_llm_client_override_from_service, encode_llm_client_override_for_service,
+    member_tool_grant_applies, provider_key, resolve_create_session_default_model,
+    resolve_create_session_model, resolve_grant_target, resolve_provider_catalog_default_model,
+    tool_family_names, tool_family_switch_names, wire_member_tool_grant_gate,
 };
 #[cfg(all(feature = "mcp", not(target_arch = "wasm32")))]
 pub use factory::{
@@ -615,13 +847,13 @@ pub use meerkat_jobs::SqliteDetachedJobStore;
 pub use meerkat_jobs::{
     AttemptClaim, AttemptClaimReceipt, AttemptId, AttemptWriteAuthority, CanonicalArgumentsHash,
     CheckpointRef, DetachedJobError, DetachedJobService, DetachedJobStore, ExecutionIntentId,
-    FenceToken, InteractionLineageId, JobDeliveryKind, JobDescription, JobFailureCode,
-    JobHealthCondition, JobHealthCoverage, JobHealthReading, JobHealthSnapshot, JobId,
-    JobNotification, JobOutboxCommitSignal, JobOutboxEntry, JobPhase, JobProgress, JobProgressKind,
-    JobReceipt, JobReference, JobResultRef, JobSnapshot, JobSpec, JobSubmissionKey,
-    JobSubscription, JobSubscriptionId, JobTerminalApplication, JobTerminalKind, JobTerminalResult,
-    MemoryDetachedJobStore, OriginMemberId, RestartClass, RunnerHandleRef, RunnerIdentity,
-    RunnerSpecificationRef, ToolIdentity, WorkerId,
+    FenceToken, InteractionLineageId, JobCancelCause, JobDeliveryKind, JobDescription,
+    JobFailureCode, JobHealthCondition, JobHealthCoverage, JobHealthReading, JobHealthSnapshot,
+    JobId, JobNotification, JobOutboxCommitSignal, JobOutboxEntry, JobPhase, JobProgress,
+    JobProgressKind, JobReceipt, JobReference, JobResultRef, JobSnapshot, JobSpec,
+    JobSubmissionKey, JobSubscription, JobSubscriptionId, JobTerminalApplication, JobTerminalKind,
+    JobTerminalResult, MemoryDetachedJobStore, OriginMemberId, RestartClass, RunnerHandleRef,
+    RunnerIdentity, RunnerSpecificationRef, ToolIdentity, WorkerId,
 };
 pub use meerkat_runtime::{InMemoryRuntimeStore, Input, PromptInput, RuntimeStore};
 #[cfg(feature = "session-compaction")]
@@ -757,6 +989,12 @@ pub use meerkat_tools::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use meerkat_tools::{FileTaskStore, ensure_rkat_dir, find_project_root};
+// The limits a host sets on its sessions' shell processes, for
+// `AgentFactory::with_shell_limits`.
+#[cfg(not(target_arch = "wasm32"))]
+pub use meerkat_tools::builtin::shell::{
+    ShellHostLimits, ShellJobLimits, ShellLimitVariableRefusal, ShellLimitVariableRefusalReason,
+};
 
 // Re-export MCP client
 #[cfg(feature = "mcp")]
@@ -794,6 +1032,174 @@ pub use meerkat_core::skills::{
     SkillCollection, SkillDescriptor, SkillDocument, SkillFilter, SkillIntrospectionEntry,
     SkillRuntime, SkillScope,
 };
+
+/// A configuration write refused for a declaration of `[skills.resources]`:
+/// the configuration key of the declaration, the reason as a stable code,
+/// and the reason in words.
+///
+/// Its `Display` is `<key>: <words> (<code>)`. A surface that refuses the
+/// write with it attaches [`SkillResourceDeclarationRefused::wire`] as the
+/// refusal's typed data.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkillResourceDeclarationRefused {
+    key: String,
+    reason: meerkat_core::skills_config::SkillResourceRefusalReason,
+    cause: String,
+}
+
+impl SkillResourceDeclarationRefused {
+    /// The configuration key of the refused declaration, for example
+    /// `skills.resources.shared_documents[1]` (the second shared document,
+    /// counted from zero).
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+
+    /// Why the declaration is refused, as a stable code.
+    pub fn reason(&self) -> meerkat_core::skills_config::SkillResourceRefusalReason {
+        self.reason
+    }
+
+    /// The refusal as the typed data of a surface's answer: the key and the
+    /// reason code, never the words.
+    pub fn wire(&self) -> meerkat_contracts::wire::WireConfigDeclarationRefusal {
+        meerkat_contracts::wire::WireConfigDeclarationRefusal::SkillResourceDeclarationRefused {
+            key: self.key.clone(),
+            reason: self.reason,
+        }
+    }
+}
+
+impl std::fmt::Display for SkillResourceDeclarationRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {} ({})", self.key, self.cause, self.reason)
+    }
+}
+
+impl std::error::Error for SkillResourceDeclarationRefused {}
+
+impl From<SkillResourceDeclarationRefused> for meerkat_core::ConfigError {
+    fn from(refused: SkillResourceDeclarationRefused) -> Self {
+        Self::Validation(refused.to_string())
+    }
+}
+
+/// Check the skill resource declarations (`[skills.resources]`) of a
+/// configuration that a write is about to store.
+///
+/// Every stock surface asks this before a configuration write: `rkat
+/// config`, JSON-RPC `config/set` and `config/patch`, REST `PUT /config`
+/// and `PATCH /config`, the MCP server's config tool, and the Rust
+/// `SdkConfigStore`. A declaration that is wrong without a look at the
+/// file system is refused with the configuration key of the first such
+/// declaration and its reason: a shared document that names no skill, a
+/// plugin root that is not absolute, a document path the filesystem skill
+/// source refuses, one listed name for two files of a skill, more shared
+/// documents than one skill is served. The declarations are judged by the
+/// source's own constructors (`meerkat_skills::validate_skill_resources`),
+/// which repository resolution applies again when it builds a source, and
+/// the reason code is read from their typed cause.
+///
+/// Whether a plugin root, a document or a skill exists is not judged
+/// here: nothing is read from a file system. A write that goes around this
+/// check (a host's own `ConfigStore` or `ConfigRuntime` call, a document
+/// edited by hand) is met when a build resolves its skill sources: the
+/// declaration is logged by its key and serves nothing. A build without
+/// the `skills` feature, and wasm32, serve no skill resource and judge
+/// nothing.
+pub fn validate_skill_resource_declarations(
+    config: &meerkat_core::Config,
+) -> Result<(), SkillResourceDeclarationRefused> {
+    #[cfg(all(feature = "skills", not(target_arch = "wasm32")))]
+    {
+        meerkat_skills::validate_skill_resources(&config.skills.resources).map_err(|refused| {
+            SkillResourceDeclarationRefused {
+                key: refused.key().to_string(),
+                reason: refused.reason(),
+                cause: refused.refusal().to_string(),
+            }
+        })
+    }
+    #[cfg(not(all(feature = "skills", not(target_arch = "wasm32"))))]
+    {
+        let _ = config;
+        Ok(())
+    }
+}
+
+/// Whether the skill resource declarations `candidate` grant something
+/// that `committed` do not: a skill named for its own resources, or a
+/// shared document a skill is served. A section that is kept, written in
+/// another order or narrowed does not widen.
+///
+/// A host that lets a writer narrow `[skills.resources]` and not add to it
+/// asks this for the section before and after the write (the MCP server's
+/// config tool does, for a realm's own document and for what the realm
+/// composes). The two sections are compared by what the filesystem skill
+/// source's own constructors take from them
+/// (`meerkat_skills::SkillResourceGrants`), not declaration by
+/// declaration: of two shared documents that give one skill one listed
+/// name for two files only the earlier one is served, so taking the
+/// earlier one away serves the skill another file, and that widens.
+///
+/// A build without the `skills` feature, and wasm32, serve no skill
+/// resource and cannot make the comparison: there every difference between
+/// the two sections counts as a widening.
+pub fn skill_resource_declarations_widen(
+    committed: &meerkat_core::skills_config::SkillResourcesConfig,
+    candidate: &meerkat_core::skills_config::SkillResourcesConfig,
+) -> bool {
+    #[cfg(all(feature = "skills", not(target_arch = "wasm32")))]
+    {
+        !meerkat_skills::SkillResourceGrants::of(candidate)
+            .is_within(&meerkat_skills::SkillResourceGrants::of(committed))
+    }
+    #[cfg(not(all(feature = "skills", not(target_arch = "wasm32"))))]
+    {
+        candidate != committed
+    }
+}
+
+/// The source ids whose skills the skill resource declarations `resources`
+/// grant something, as the filesystem skill source's own constructors take
+/// the declarations (`meerkat_skills::SkillResourceGrants::sources`).
+///
+/// A declaration follows its source id, not a directory: the filesystem
+/// repository configured under one of these ids decides where the declared
+/// skills, and their own resources, are read from. A host that lets a
+/// writer change skill repositories and not skill resources asks this to
+/// know which repositories are the host's alone (the MCP server's config
+/// tool does).
+///
+/// A build without the `skills` feature, and wasm32, serve no skill
+/// resource and cannot ask the source: there every source id a key of the
+/// section names is answered.
+pub fn skill_resource_declared_sources(
+    resources: &meerkat_core::skills_config::SkillResourcesConfig,
+) -> std::collections::BTreeSet<meerkat_core::skills::SourceUuid> {
+    #[cfg(all(feature = "skills", not(target_arch = "wasm32")))]
+    {
+        meerkat_skills::SkillResourceGrants::of(resources)
+            .sources()
+            .into_iter()
+            .cloned()
+            .collect()
+    }
+    #[cfg(not(all(feature = "skills", not(target_arch = "wasm32"))))]
+    {
+        resources
+            .skills
+            .iter()
+            .chain(
+                resources
+                    .shared_documents
+                    .iter()
+                    .flat_map(|document| &document.skills),
+            )
+            .map(|key| key.source_uuid.clone())
+            .collect()
+    }
+}
 
 // Contracts re-exports
 pub use meerkat_contracts::{
@@ -871,6 +1277,9 @@ fn compose_tools_with_comms_and_post_commit_hooks(
     tool_usage_instructions: String,
     material: meerkat_comms::CommsToolMaterial,
     post_commit_hooks: std::sync::Arc<meerkat_core::PostCommitHookDispatcher>,
+    // The session's own acknowledgement authority, when its runtime bindings
+    // carry one: with it the comms tools offer `acknowledge_arrival`.
+    arrival_acknowledger: Option<meerkat_runtime::SessionArrivalAcknowledger>,
 ) -> Result<
     (
         std::sync::Arc<dyn meerkat_core::AgentToolDispatcher>,
@@ -889,6 +1298,12 @@ fn compose_tools_with_comms_and_post_commit_hooks(
         runtime,
         post_commit_hooks,
     );
+    let comms_surface = match arrival_acknowledger {
+        Some(session) => comms_surface.with_arrival_acknowledger(Arc::new(
+            meerkat_tools::RuntimeArrivalAcknowledger::new(session),
+        )),
+        None => comms_surface,
+    };
     let composite =
         meerkat_core::DynamicToolComposite::new(vec![base_tools, Arc::new(comms_surface)]);
     let mut instructions = tool_usage_instructions;

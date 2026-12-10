@@ -803,10 +803,38 @@ impl RecallCoordinator {
         budget_bytes: usize,
     ) -> Result<Option<String>, AgentMemoryError> {
         let metas = manifest_for_injection(&self.provider, &self.config, scope).await?;
+        // A row names its record by the record's id, which stays the same
+        // across edits, not by the id of the revision that is active now.
+        // Where the provider cannot say, the revision's id stands: it names
+        // the same record wherever a record id is taken.
+        let revision_ids: Vec<String> = metas.iter().map(|meta| meta.id.clone()).collect();
+        let record_ids = if revision_ids.is_empty() {
+            Vec::new()
+        } else {
+            match tokio::time::timeout(
+                Duration::from_millis(self.config.recall_timeout_ms),
+                self.provider.record_ids(scope.realm(), &revision_ids),
+            )
+            .await
+            {
+                Ok(Ok(record_ids)) if record_ids.len() == revision_ids.len() => record_ids,
+                Ok(Ok(_)) => revision_ids,
+                Ok(Err(err)) => {
+                    tracing::debug!(error = %err, "agent memory index rows keep their revision ids");
+                    revision_ids
+                }
+                Err(_) => {
+                    tracing::debug!(
+                        "agent memory index rows keep their revision ids after a timeout"
+                    );
+                    revision_ids
+                }
+            }
+        };
         let mut section = format!("{}:", scope_label(scope));
         let mut rows = 0usize;
-        for meta in &metas {
-            let row = render_index_row(meta);
+        for (meta, record_id) in metas.iter().zip(&record_ids) {
+            let row = render_index_row(meta, record_id);
             if section.len() + row.len() > budget_bytes {
                 break;
             }
@@ -1137,7 +1165,9 @@ pub(crate) fn render_injection_annotated(
     })
 }
 
-fn render_index_row(meta: &RecordMeta) -> String {
+/// One index row of the record `record_id` names, whose active revision
+/// `meta` describes.
+fn render_index_row(meta: &RecordMeta, record_id: &str) -> String {
     let title = truncate_utf8_boundary(&compact_whitespace(&meta.title), MAX_INJECTED_TITLE_BYTES);
     let description = truncate_utf8_boundary(
         &compact_whitespace(&meta.description),
@@ -1145,7 +1175,7 @@ fn render_index_row(meta: &RecordMeta) -> String {
     );
     let mut row = format!(
         "\n- {} [{}, {}] {}",
-        meta.id,
+        record_id,
         meta.kind.as_str(),
         age_phrase(meta.age_days),
         title
@@ -1219,7 +1249,7 @@ pub(crate) fn defang_text(text: &str, header: &str) -> (String, usize) {
 
 /// ASCII case-insensitive literal replacement. `to_ascii_lowercase` is
 /// byte-length preserving, so lowercase indices map 1:1 onto the original.
-fn replace_ascii_ci(haystack: &str, needle: &str, replacement: &str) -> (String, usize) {
+pub(crate) fn replace_ascii_ci(haystack: &str, needle: &str, replacement: &str) -> (String, usize) {
     let lower_haystack = haystack.to_ascii_lowercase();
     let lower_needle = needle.to_ascii_lowercase();
     if lower_needle.is_empty() {
@@ -1303,6 +1333,7 @@ fn now_ms() -> u64 {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
     use super::*;

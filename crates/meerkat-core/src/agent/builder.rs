@@ -78,6 +78,8 @@ pub struct AgentBuilder {
     pub(super) compaction_commit_coordinator:
         Option<Arc<dyn crate::memory::CompactionCommitCoordinator>>,
     pub(super) skill_engine: Option<Arc<crate::skills::SkillRuntime>>,
+    pub(super) product_guidance: Vec<crate::ProductGuidance>,
+    pub(super) product_guidance_road: crate::GuidanceBuildRoad,
     pub(super) checkpointer: Option<Arc<dyn crate::SessionCheckpointer>>,
     pub(super) model_routing_handoff_staging:
         Option<Arc<crate::session::model_routing_handoff_staging::ModelRoutingHandoffStagingSlot>>,
@@ -115,6 +117,7 @@ pub struct AgentBuilder {
     pub(super) auth_credential_identity: Option<crate::AuthCredentialIdentity>,
     pub(super) mcp_server_lifecycle_handle:
         Option<Arc<dyn crate::handles::McpServerLifecycleHandle>>,
+    pub(super) tool_call_outer_bound: Option<Arc<crate::ToolCallOuterBoundSlot>>,
     pub(super) operator_instruction_lowering: Option<crate::InstructionLowering>,
 }
 
@@ -262,6 +265,10 @@ impl AgentBuilder {
             memory_store: None,
             compaction_commit_coordinator: None,
             skill_engine: None,
+            product_guidance: Vec::new(),
+            // No guidance, so no road is asked; the closed one is the
+            // fail-closed value.
+            product_guidance_road: crate::GuidanceBuildRoad::SkillsUnavailable,
             checkpointer: None,
             model_routing_handoff_staging: None,
             blob_store: None,
@@ -294,6 +301,7 @@ impl AgentBuilder {
             auth_lease_handle: None,
             auth_credential_identity: None,
             mcp_server_lifecycle_handle: None,
+            tool_call_outer_bound: None,
             operator_instruction_lowering: None,
         }
     }
@@ -783,6 +791,7 @@ impl AgentBuilder {
             last_input_tokens: 0,
             run_usage_baseline: crate::types::Usage::default(),
             run_request_usage: Vec::new(),
+            run_model_request_counter: None,
             run_reasoning_effort: None,
             run_usage_suspended_run: None,
             compaction_cadence,
@@ -796,6 +805,8 @@ impl AgentBuilder {
             in_flight_compaction_stage: None,
             skill_engine: self.skill_engine,
             pending_skill_references: None,
+            product_guidance: self.product_guidance,
+            product_guidance_road: self.product_guidance_road,
             terminal_error_detail: None,
             terminal_error_metadata: None,
             run_completed_hooks_applied: false,
@@ -809,6 +820,7 @@ impl AgentBuilder {
             round_commits: Default::default(),
             run_start_input_ids: Vec::new(),
             pending_resumed_round: None,
+            pending_resumed_no_action: None,
             tool_application_observations: Default::default(),
             durable_row_floor,
             blob_store: self.blob_store,
@@ -850,6 +862,7 @@ impl AgentBuilder {
             auth_lease_handle: self.auth_lease_handle,
             auth_credential_identity: self.auth_credential_identity,
             mcp_server_lifecycle_handle: self.mcp_server_lifecycle_handle,
+            tool_call_outer_bound: self.tool_call_outer_bound,
             cancel_after_boundary_tx,
             cancel_after_boundary_rx,
             model_defaults_resolver: self.model_defaults_resolver,
@@ -867,6 +880,8 @@ impl AgentBuilder {
             noncommitting_live_bridge_run: false,
             turn_tool_dispatch_metadata: Default::default(),
             turn_tool_choice_plan: Vec::new(),
+            turn_output_form_required: false,
+            turn_answers_operator_prompt: false,
             tools_config: self.tools_config,
             owned_releases: Vec::new(),
         };
@@ -959,59 +974,19 @@ impl AgentBuilder {
 
         let has_initial_visibility_state = initial_visibility_authority.is_some();
         if let Some(incoming) = initial_visibility_authority {
-            let mut incoming = incoming.into_initial_visibility_state();
-            // The handed-off ceiling is an exact witnessed upper bound, not a
-            // claim that this agent mounts the tool now: a name whose source
-            // is still connecting keeps its witness, and its tool lists only
-            // once a projection from that exact source arrives.
-            //
-            // A retained identity witness is never reinterpreted: a handoff
-            // naming a tool the durable state already witnesses under a
-            // different identity admits nothing for that name, and a handoff
-            // that is not an allow-ceiling cannot be fitted that way, so it
-            // is refused rather than merged.
-            let conflicting: Vec<crate::types::ToolName> = incoming
-                .filter_witnesses
-                .iter()
-                .filter(|(name, witness)| {
-                    visibility_state
-                        .filter_witnesses
-                        .get(*name)
-                        .is_some_and(|retained| retained != *witness)
-                })
-                .map(|(name, _)| name.clone())
-                .collect();
-            if !conflicting.is_empty() {
-                let ToolFilter::Allow(names) = &incoming.inherited_base_filter else {
-                    return Err(AgentBuildPolicyError::ToolVisibilityRestore {
-                        message: format!(
-                            "inherited tool visibility handoff conflicts with the retained \
-                             identity of {conflicting:?}"
-                        ),
-                    });
-                };
-                let admitted: crate::types::ToolNameSet = names
-                    .iter()
-                    .filter(|name| !conflicting.contains(*name))
-                    .cloned()
-                    .collect();
-                incoming.inherited_base_filter = ToolFilter::Allow(admitted);
-                for name in &conflicting {
-                    incoming.filter_witnesses.remove(name);
-                }
-            }
-            // A handed-off ceiling only narrows: on a resumed session it is
-            // composed with the durable inherited ceiling, so a broader new
-            // parent snapshot never replaces the original one.
-            visibility_state.inherited_base_filter = visibility_state
-                .inherited_base_filter
-                .narrowed_by(&incoming.inherited_base_filter);
-            for (name, witness) in incoming.filter_witnesses {
-                visibility_state
-                    .filter_witnesses
-                    .entry(name)
-                    .or_insert(witness);
-            }
+            // An inherited ceiling is not a claim that the tool is mounted
+            // now. Keep its source witness even while that source connects.
+            incoming
+                .apply_to_retained(
+                    &mut visibility_state.inherited_base_filter,
+                    &mut visibility_state.filter_witnesses,
+                )
+                .map_err(|error| AgentBuildPolicyError::ToolVisibilityRestore {
+                    message: format!(
+                        "inherited tool visibility handoff conflicts with the retained identity of {:?}",
+                        error.names
+                    ),
+                })?;
         }
 
         if runtime_tool_visibility_owner_required
@@ -1175,6 +1150,23 @@ impl AgentBuilder {
     /// Set the skill engine for per-turn `/skill-ref` activation.
     pub fn with_skill_engine(mut self, engine: Arc<crate::skills::SkillRuntime>) -> Self {
         self.skill_engine = Some(engine);
+        self
+    }
+
+    /// The product guidance the build matched to this agent's session. A
+    /// fresh run start gives the session each one
+    /// that the session's guidance state holds as due, as one typed
+    /// skill-context block at the head of the run's input. `road` is what
+    /// the build says of the run-start road: the agent states it to the
+    /// session's document authority at every run start, which decides what
+    /// that road closes and gives.
+    pub fn with_product_guidance(
+        mut self,
+        guidance: Vec<crate::ProductGuidance>,
+        road: crate::GuidanceBuildRoad,
+    ) -> Self {
+        self.product_guidance = guidance;
+        self.product_guidance_road = road;
         self
     }
 
@@ -1370,6 +1362,21 @@ impl AgentBuilder {
         handle: Arc<dyn crate::handles::McpServerLifecycleHandle>,
     ) -> Self {
         self.mcp_server_lifecycle_handle = Some(handle);
+        self
+    }
+
+    /// Set the slot of the session's outer bound on its tool calls
+    /// ([`crate::ToolCallOuterBoundSlot`]), from the session's runtime
+    /// bindings.
+    ///
+    /// When a host that runs the session for a bounded caller has set a
+    /// bound in the slot, the agent loop bounds every tool call it
+    /// dispatches by what that bound allows, as one more contributor to the
+    /// call's deadline chain: the narrowest deadline wins, so a shorter
+    /// configured deadline stays. Without a slot, or with an empty one,
+    /// nothing changes.
+    pub fn with_tool_call_outer_bound(mut self, slot: Arc<crate::ToolCallOuterBoundSlot>) -> Self {
+        self.tool_call_outer_bound = Some(slot);
         self
     }
 
@@ -2774,6 +2781,107 @@ mod tests {
             agent.tool_scope.visible_tool_names().unwrap(),
             names(&["echo", "kept"]),
             "the witnessed tool lists once a projection from its own source arrives"
+        );
+    }
+
+    /// A build on a generated owner that an earlier build of the session
+    /// left in place, as a runtime registration that outlived its session's
+    /// task holds it, is not refused for a tool the session loaded from the
+    /// catalog. The earlier build loaded `echo` while it waited behind the
+    /// catalog; this build mounts no tool of that name. The owner keeps the
+    /// load, and the tool is offered again once a boundary mounts it.
+    #[cfg(feature = "workspace-tests")]
+    #[tokio::test]
+    async fn a_build_on_a_kept_owner_is_not_refused_for_a_tool_the_session_loaded() {
+        let kept = test_tool_with_provenance("kept", "kept-source");
+        let loaded = test_tool_with_provenance("echo", "echo-source");
+        let owner = Arc::new(crate::tool_scope::GeneratedTestToolVisibilityOwner::new());
+        let names = |list: &[&str]| -> BTreeSet<crate::types::ToolName> {
+            list.iter()
+                .map(|name| crate::types::ToolName::from(*name))
+                .collect()
+        };
+        {
+            let earlier: Arc<[Arc<ToolDef>]> = vec![Arc::clone(&kept), Arc::clone(&loaded)].into();
+            let scope = crate::tool_scope::ToolScope::new_with_visibility_owner(
+                Arc::clone(&earlier),
+                std::collections::HashSet::new(),
+                [loaded.name.clone()].into_iter().collect(),
+                generated_visibility_owner_from(owner.clone()),
+            )
+            .expect("the earlier build installs its catalogs");
+            scope
+                .add_requested_deferred_authorities(&[crate::DeferredToolLoadAuthority::new(
+                    "echo",
+                    crate::ToolVisibilityWitness {
+                        last_seen_provenance: loaded.provenance.clone(),
+                    },
+                )])
+                .expect("the load is accepted");
+            scope
+                .apply_staged(earlier)
+                .expect("the boundary applies the load");
+        }
+        assert_eq!(
+            owner
+                .visibility_state()
+                .unwrap()
+                .active_requested_deferred_names,
+            names(&["echo"]),
+            "the kept owner holds the load"
+        );
+        // The session stored what its owner holds, as a persisted session
+        // does, so this build runs its first step and then the restore of
+        // that state.
+        let mut session = Session::new();
+        session
+            .set_tool_visibility_state(
+                AuthorizedSessionToolVisibilityState::from_generated_authority(
+                    owner.visibility_state().unwrap(),
+                ),
+            )
+            .expect("visibility state should serialize");
+
+        let agent = AgentBuilder::new()
+            .resume_session(session)
+            .with_epoch_cursor_state(Arc::new(crate::runtime_epoch::EpochCursorState::new()))
+            .with_runtime_test_visibility_owner(generated_visibility_owner_from(owner.clone()))
+            .build_inner(
+                Arc::new(MockClient),
+                Arc::new(StaticTools::new(vec![Arc::clone(&kept)].into())),
+                Arc::new(MockStore),
+            )
+            .await
+            .expect("the build on the kept owner is not refused for the loaded name");
+
+        assert_eq!(
+            agent.tool_scope.visible_tool_names().unwrap(),
+            names(&["kept"]),
+            "a name no tool of the build carries is not offered"
+        );
+        assert_eq!(
+            owner
+                .visibility_state()
+                .unwrap()
+                .active_requested_deferred_names,
+            names(&["echo"]),
+            "the owner still holds the load"
+        );
+
+        let current = agent.tool_scope.visibility_state().unwrap();
+        agent
+            .tool_scope
+            .apply_staged_projection(
+                vec![Arc::clone(&kept), Arc::clone(&loaded)].into(),
+                std::collections::HashSet::new(),
+                [loaded.name.clone()].into_iter().collect(),
+                &current,
+            )
+            .expect("the boundary that mounts the tool applies");
+        assert_eq!(
+            agent.tool_scope.visible_tool_names().unwrap(),
+            names(&["echo", "kept"]),
+            "the load still stands once the tool is mounted again"
         );
     }
 

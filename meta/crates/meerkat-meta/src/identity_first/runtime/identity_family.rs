@@ -194,6 +194,19 @@ impl IdentityRuntime {
         self.identity_family.attach_gate(gate, changes_enabled);
     }
 
+    /// The attached family as one caller calls it (as a caller that sees
+    /// the agents `seen` admits, when the caller has a view), with whether
+    /// it is the launch's own: both from one read of what is attached, for
+    /// the whole of a request. Only the launch's own family is handed the
+    /// caller's view, so only for it a surface judges a change of tools by
+    /// its caller's right.
+    pub(crate) fn identity_family_for_a_caller(
+        &self,
+        seen: Option<Arc<dyn PeerVisibility>>,
+    ) -> Option<crate::identity_creation::ServedFamily> {
+        self.identity_family.for_a_caller(seen)
+    }
+
     /// The mob this runtime serves, as the handle its composition gave
     /// its services: one that does not keep the mob owned. The family's
     /// background work (a change carried out after a person approved it)
@@ -362,6 +375,7 @@ impl IdentityRuntime {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 

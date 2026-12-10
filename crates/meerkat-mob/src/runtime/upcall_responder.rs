@@ -1337,6 +1337,14 @@ async fn serve_candidate(
         .await;
         return;
     }
+    // A peer wake ask is read before the bridge decode: it is not a bridge
+    // command. One the mob admits records itself as this signer's inbound
+    // request and ends here without an answer; every other one goes on, is
+    // recorded below like any request, and is rejected as one this inbox
+    // cannot decode.
+    if serve_peer_wake_ask(handle, runtime, candidate, params).await {
+        return;
+    }
     // Record the inbound request under complete request/response authority
     // BEFORE any decode or side effect (host responder boundary discipline).
     if !record_inbound_request(runtime, candidate) {
@@ -1345,19 +1353,8 @@ async fn serve_candidate(
     let command = match decode_bridge_command(params.clone()) {
         Ok(command) => command,
         Err(error) => {
-            let cause = match &error {
-                BridgeCommandDecodeError::UnsupportedProtocolVersion(_) => {
-                    BridgeRejectionCause::UnsupportedProtocolVersion
-                }
-                BridgeCommandDecodeError::Invalid(_) => BridgeRejectionCause::Unsupported,
-            };
-            send_failure(
-                runtime,
-                candidate,
-                cause,
-                format!("invalid bridge command: {error}"),
-            )
-            .await;
+            let (cause, reason) = undecodable_command_rejection(&error);
+            send_failure(runtime, candidate, cause, reason).await;
             return;
         }
     };
@@ -1401,6 +1398,188 @@ async fn serve_candidate(
     send_reply(runtime, candidate, host_reply).await;
 }
 
+/// Serve a peer wake ask ([`meerkat_core::comms::PeerWakeAsk`]): a sender in
+/// another process found nothing listening at a member's address and asks
+/// the mob to make the member ready. Answers whether the ask ends here.
+///
+/// The ask's signer is the key of the envelope's signature, never a value
+/// from the ask's text. That key is a verified fact only because this inbox
+/// is the supervisor runtime's: every constructor of a control endpoint
+/// builds its listener with peer auth required, so an envelope whose
+/// signature its `from` key did not make never reaches this queue. An
+/// open-auth listener stamps the claimed key instead; this function must
+/// not serve such an inbox.
+///
+/// MobMachine decides whether one of the member's external peer edges names
+/// that signer ([`MobHandle::resolve_peer_wake_admission`]). An ask it
+/// admits is served once: it is recorded as an inbound request of its
+/// signer on this runtime's peer interaction authority
+/// ([`claim_served_wake_ask`]), sent no answer, and the member is woken off
+/// the responder's loop, so the member-originated requests behind it do not
+/// wait for a member's build. The same ask handed over again finds its id
+/// held and wakes nobody.
+///
+/// Everything else is not served here and is `false`: params that are not
+/// an ask, an ask without a signer, one for a peer no member is, one from a
+/// signer no edge names, and an admitted ask that finds the mob's
+/// admission closed (nothing is claimed for it: its id stays unspent, and
+/// its sender may ask again). The caller then treats the request exactly as
+/// before the ask existed and rejects it as a bridge request it cannot
+/// decode, with a cause and a text that come from the request's bytes alone
+/// ([`undecodable_command_rejection`]), so such a sender cannot tell a
+/// dormant member from no member by the answer. Nothing on that path loads
+/// a member, opens a store or logs a member's name.
+async fn serve_peer_wake_ask(
+    handle: &MobHandle,
+    runtime: &Arc<dyn CoreCommsRuntime>,
+    candidate: &PeerInputCandidate,
+    params: &serde_json::Value,
+) -> bool {
+    let Ok(meerkat_core::comms::PeerWakeAsk::PeerWake { recipient, .. }) =
+        serde_json::from_value::<meerkat_core::comms::PeerWakeAsk>(params.clone())
+    else {
+        return false;
+    };
+    let Some(signer) = candidate
+        .ingress
+        .signing_pubkey
+        .map(|pubkey| meerkat_core::comms::PeerId::from_ed25519_pubkey(&pubkey))
+    else {
+        return false;
+    };
+    let Some(member) = handle
+        .resolve_peer_wake_admission(&recipient, &signer)
+        .await
+    else {
+        return false;
+    };
+    // The guard first, then the claim, then the hand-over: see
+    // [`wake_for_claimed_ask`].
+    let claimed = wake_for_claimed_ask(handle, member, || {
+        let served_first = claim_served_wake_ask(runtime, candidate, signer);
+        runtime.mark_interaction_complete(&candidate.interaction.id);
+        served_first
+    });
+    match claimed {
+        ClaimedAsk::Wake(wake) => {
+            tokio::spawn(wake);
+            true
+        }
+        ClaimedAsk::ServedBefore => true,
+        ClaimedAsk::AdmissionClosed => false,
+    }
+}
+
+/// The wake of a claimed peer wake ask, as the responder hands it to a
+/// task of its own.
+pub(super) type ClaimedAskWake = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+
+/// What became of an admitted peer wake ask ([`wake_for_claimed_ask`]).
+pub(super) enum ClaimedAsk {
+    /// The ask was claimed now: the member's wake, for a task of the
+    /// responder's own.
+    Wake(ClaimedAskWake),
+    /// The ask was served before (its id was held): nobody is woken.
+    ServedBefore,
+    /// The mob's admission is closed. Nothing was claimed, the ask's id is
+    /// unspent and nobody is woken: the ask is not served here.
+    AdmissionClosed,
+}
+
+/// Take a work guard of the mob for the wake of `member`, read whether the
+/// mob's admission is closed, then claim the admitted ask through `claim`,
+/// and answer the wake as the future the responder hands to a task of its
+/// own ([`ClaimedAsk::Wake`]). [`ClaimedAsk::ServedBefore`] when `claim`
+/// answers that the ask was served before: nobody is woken and the guard
+/// is settled. [`ClaimedAsk::AdmissionClosed`] when admission is closed:
+/// `claim` is not called, so the ask's id is unspent, and the guard is
+/// settled.
+///
+/// The order is the point. The claim spends the ask's id, and until the
+/// wake's command is in the actor's queue (after the session lookup and the
+/// live session probe) no task set or table of the actor holds the wake.
+/// The guard is taken before the claim, on the responder's side, and moved
+/// into the future: from before the id is spent to the wake's end the idle
+/// scan counts the wake as guarded work, polled or not, so the mob's
+/// standing does not read idle between an ask's admission and its wake.
+/// The wake's end, whatever its answer, settles the guard.
+///
+/// The read of the closed admission comes after the take and before the
+/// claim, under the lock a close is decided under. An idle close and a
+/// last-owner close count the open guards under that same lock, so of an
+/// ask and such a close one sees the other: the close finds the guard and
+/// closes nothing, or the ask finds the close and claims nothing. No ask
+/// is claimed and then refused by a mob that closed idle under it. A close
+/// that does not ask whether the mob is idle (a shutdown, a destroy, an
+/// unconditional close) can still close after the claim; the wake's
+/// command is then refused with the close's reason.
+pub(super) fn wake_for_claimed_ask(
+    handle: &MobHandle,
+    member: AgentIdentity,
+    claim: impl FnOnce() -> bool,
+) -> ClaimedAsk {
+    let work_guard = handle.work_guards.take("peer_wake_ask_wake");
+    // The guard is counted from here. An idle close or a last-owner close
+    // decided after this line counts it and closes nothing; one decided
+    // before it shows here, read under the lock it was decided under. So
+    // an ask is claimed only on a mob that no such close closes under it.
+    if handle.ownership.closed_and_leases().0.is_some() {
+        work_guard.settle();
+        return ClaimedAsk::AdmissionClosed;
+    }
+    if !claim() {
+        work_guard.settle();
+        return ClaimedAsk::ServedBefore;
+    }
+    let handle = handle.clone();
+    ClaimedAsk::Wake(Box::pin(work_guard.settled_after(async move {
+        if let Err(error) = handle.wake_member_for_peer_delivery(&member).await {
+            tracing::debug!(%member, %error, "a peer wake ask did not make its member ready");
+        }
+    })))
+}
+
+/// Record an admitted peer wake ask as an inbound request of `signer` on the
+/// runtime's peer interaction authority, under the ask's own interaction
+/// id. `true` when this is the first time the id is recorded.
+///
+/// The record is never answered, so it stands for as long as the runtime
+/// does: the same ask handed over again, by anyone, is refused by the
+/// record's own guard (an id is recorded once) and is `false`. That
+/// retention is the replay protection. An ask on a runtime without that
+/// authority is `false` too: an ask that cannot be recorded is not served.
+fn claim_served_wake_ask(
+    runtime: &Arc<dyn CoreCommsRuntime>,
+    candidate: &PeerInputCandidate,
+    signer: meerkat_core::comms::PeerId,
+) -> bool {
+    let Some(authority) = runtime.peer_request_response_authority_handle() else {
+        return false;
+    };
+    authority
+        .request_received(
+            meerkat_core::PeerCorrelationId::from_uuid(candidate.interaction.id.0),
+            candidate.interaction.handling_mode,
+            signer,
+        )
+        .is_ok()
+}
+
+/// The rejection of a bridge request whose params did not decode as a
+/// command: its cause and its text. Both come from the decode error, which
+/// comes from the params alone.
+fn undecodable_command_rejection(
+    error: &BridgeCommandDecodeError,
+) -> (BridgeRejectionCause, String) {
+    let cause = match error {
+        BridgeCommandDecodeError::UnsupportedProtocolVersion(_) => {
+            BridgeRejectionCause::UnsupportedProtocolVersion
+        }
+        BridgeCommandDecodeError::Invalid(_) => BridgeRejectionCause::Unsupported,
+    };
+    (cause, format!("invalid bridge command: {error}"))
+}
+
 /// Record the inbound request on the generated peer-interaction authority.
 /// `false` means the candidate must not be decoded or served: it was
 /// completed, or another requester's outstanding request holds its id
@@ -1418,18 +1597,29 @@ fn record_inbound_request(
         return false;
     };
     let corr_id = meerkat_core::PeerCorrelationId::from_uuid(candidate.interaction.id.0);
-    // Only the outstanding request's own requester may send its id again.
-    // Another peer's bridge request under the id is dropped before decode or
-    // dispatch, and the outstanding request's interaction stays open.
-    match handle.inbound_id_claim(candidate) {
-        meerkat_core::InboundIdClaim::Unclaimed => {}
-        meerkat_core::InboundIdClaim::ClaimedBySender => return true,
-        _ => {
+    // Only an outstanding request's own requester may send its id again.
+    // Any other bridge request under an id that is held on this side is
+    // dropped before decode or dispatch, and the holder's interaction stays
+    // open. A classification the machine could not make holds nothing
+    // open: the request is rejected and its interaction completed.
+    match handle.resolve_inbound_id_claim(candidate) {
+        Ok(meerkat_core::InboundIdClaim::Unclaimed) => {}
+        Ok(meerkat_core::InboundIdClaim::ClaimedBySender) => return true,
+        Ok(_) => {
             tracing::warn!(
                 corr_id = %corr_id,
                 sender = ?candidate.from_peer_id(),
-                "upcall responder: dropped a bridge request under another requester's outstanding id"
+                "upcall responder: dropped a bridge request under an interaction id that another outstanding interaction holds"
             );
+            return false;
+        }
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                corr_id = %corr_id,
+                "upcall responder: the holder of a bridge request's interaction id could not be classified; the request is rejected"
+            );
+            runtime.mark_interaction_complete(&candidate.interaction.id);
             return false;
         }
     }
@@ -1650,6 +1840,72 @@ mod tests {
                 .expect("the machine judges the addressee"),
             meerkat_core::PeerResponseAddresseeVerdict::Requester,
             "the outstanding request keeps its requester"
+        );
+    }
+
+    /// An admitted wake ask is recorded once under its own id: the first
+    /// hand-over claims it, and the same ask handed over again, by its
+    /// signer or by another sender, claims nothing. No interaction is
+    /// completed by the claim.
+    #[test]
+    fn a_served_wake_ask_is_claimed_once() {
+        use crate::runtime::bridge_request_claim_test_support::{
+            ClaimRecordingRuntime, bridge_request_from, registered_peer_handle,
+        };
+
+        let recording = Arc::new(ClaimRecordingRuntime::new(registered_peer_handle()));
+        let runtime: Arc<dyn meerkat_core::agent::CommsRuntime> = recording.clone();
+        let id = meerkat_core::interaction::InteractionId(uuid::Uuid::new_v4());
+        let signer = meerkat_core::comms::PeerId::from_ed25519_pubkey(&[3u8; 32]);
+        let another = meerkat_core::comms::PeerId::from_ed25519_pubkey(&[4u8; 32]);
+
+        assert!(
+            claim_served_wake_ask(&runtime, &bridge_request_from(signer, id), signer),
+            "the first hand-over of an admitted ask claims its id"
+        );
+        assert!(
+            !claim_served_wake_ask(&runtime, &bridge_request_from(signer, id), signer),
+            "the same ask handed over again by its signer claims nothing"
+        );
+        assert!(
+            !claim_served_wake_ask(&runtime, &bridge_request_from(another, id), another),
+            "the same id handed over by another sender claims nothing"
+        );
+        assert!(
+            claim_served_wake_ask(
+                &runtime,
+                &bridge_request_from(
+                    signer,
+                    meerkat_core::interaction::InteractionId(uuid::Uuid::new_v4())
+                ),
+                signer
+            ),
+            "a new ask of the same signer claims its own id"
+        );
+        assert_eq!(recording.completed(), 0, "a claim completes no interaction");
+    }
+
+    /// The rejection of an ask this inbox does not serve comes from the
+    /// ask's form alone: two asks that name different members and different
+    /// envelopes are rejected with the same cause and the same text, the
+    /// rejection of a bridge request that does not decode as a command.
+    #[test]
+    fn an_unserved_wake_ask_is_rejected_by_its_form_alone() {
+        let rejection = |key: u8| {
+            let ask = serde_json::to_value(meerkat_core::comms::PeerWakeAsk::PeerWake {
+                recipient: meerkat_core::comms::PeerId::from_ed25519_pubkey(&[key; 32]),
+                envelope_id: uuid::Uuid::new_v4(),
+            })
+            .expect("the ask serializes");
+            let error = decode_bridge_command(ask).expect_err("an ask is no bridge command");
+            undecodable_command_rejection(&error)
+        };
+        let (cause, text) = rejection(5);
+        assert_eq!(cause, BridgeRejectionCause::Unsupported);
+        assert_eq!(
+            (cause, text),
+            rejection(6),
+            "the rejection names nothing of the ask but its form"
         );
     }
 

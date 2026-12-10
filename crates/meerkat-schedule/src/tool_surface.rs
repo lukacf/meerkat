@@ -3,23 +3,25 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use meerkat_core::AgentToolDispatcher;
 use meerkat_core::error::ToolError;
-use meerkat_core::types::{ToolCallView, ToolDef, ToolProvenance, ToolResult, ToolSourceKind};
+use meerkat_core::types::{ToolCallView, ToolDef, ToolResult};
 use serde_json::Value;
 
-use crate::tools::{refuse_write_out_of_reach, run_schedule_tools_call};
-use crate::{ScheduleService, schedule_tools_list};
+use crate::ScheduleService;
+use crate::tools::{
+    MutationAnswer, OfferedScheduleTools, refuse_write_out_of_reach, run_schedule_tools_call,
+};
 
 /// Reusable tool dispatcher that exposes the built-in schedule tool surface.
 pub struct ScheduleToolSurface {
     service: ScheduleService,
-    tool_defs: Arc<[Arc<ToolDef>]>,
+    tool_defs: OfferedScheduleTools,
 }
 
 impl ScheduleToolSurface {
     pub fn new(service: ScheduleService) -> Self {
         Self {
             service,
-            tool_defs: build_tool_defs(),
+            tool_defs: OfferedScheduleTools::new(),
         }
     }
 
@@ -32,7 +34,7 @@ impl ScheduleToolSurface {
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl AgentToolDispatcher for ScheduleToolSurface {
     fn tools(&self) -> Arc<[Arc<ToolDef>]> {
-        Arc::clone(&self.tool_defs)
+        Arc::clone(self.tool_defs.offered_by(&self.service))
     }
 
     async fn dispatch(
@@ -50,8 +52,7 @@ impl AgentToolDispatcher for ScheduleToolSurface {
         call: ToolCallView<'_>,
         context: &meerkat_core::ToolDispatchContext,
     ) -> Result<meerkat_core::ops::ToolDispatchOutcome, ToolError> {
-        let is_schedule_tool = self.tool_defs.iter().any(|tool| tool.name == call.name);
-        if !is_schedule_tool {
+        if !self.tool_defs.names(call.name) {
             return Err(ToolError::NotFound {
                 name: call.name.into(),
             });
@@ -64,40 +65,23 @@ impl AgentToolDispatcher for ScheduleToolSurface {
             )
         })?;
         refuse_write_out_of_reach(&self.service, call.name, &args, context).await?;
-        let result = run_schedule_tools_call(&self.service, call.name, &args)
-            .await
-            .map_err(|failure| {
-                failure
-                    .unavailable_tool_error(call.name)
-                    .unwrap_or_else(|| {
-                        let error = failure.into_wire_error();
-                        ToolError::ExecutionFailed {
-                            message: format!("{} (code {})", error.message, error.code),
-                        }
-                    })
-            })?;
+        // An agent's tool dispatch: a write that names no answer answers its
+        // receipt.
+        let result =
+            run_schedule_tools_call(&self.service, call.name, &args, MutationAnswer::Receipt)
+                .await
+                .map_err(|failure| {
+                    failure
+                        .unavailable_tool_error(call.name)
+                        .unwrap_or_else(|| {
+                            let error = failure.into_wire_error();
+                            ToolError::ExecutionFailed {
+                                message: format!("{} (code {})", error.message, error.code),
+                            }
+                        })
+                })?;
         Ok(ToolResult::new(call.id.to_string(), result.to_string(), false).into())
     }
-}
-
-fn build_tool_defs() -> Arc<[Arc<ToolDef>]> {
-    schedule_tools_list()
-        .into_iter()
-        .map(|tool| {
-            Arc::new(ToolDef {
-                audience: Default::default(),
-                name: tool["name"].as_str().unwrap_or_default().into(),
-                description: tool["description"].as_str().unwrap_or_default().to_string(),
-                input_schema: tool["inputSchema"].clone(),
-                provenance: Some(ToolProvenance {
-                    kind: ToolSourceKind::Schedule,
-                    source_id: "schedule".into(),
-                    artifact: None,
-                }),
-            })
-        })
-        .collect::<Vec<_>>()
-        .into()
 }
 
 #[cfg(test)]

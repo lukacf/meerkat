@@ -19,6 +19,9 @@ const readline = require("node:readline");
 const { spawn, spawnSync } = require("node:child_process");
 const { setTimeout: sleep } = require("node:timers/promises");
 
+const { embeddedStylesheet } = require("./embedded-stylesheet.cjs");
+const { COMPACT_CSS } = require("./generated-assets.cjs");
+
 const ROOT = path.resolve(__dirname, "..");
 const ASSETS = path.join(__dirname, "test-assets", "voice-live");
 const PRIMARY = "voice-primary";
@@ -29,7 +32,7 @@ const COVERAGE = {
   ownerAckBoundary: "Separate upstream deterministic owner tests gate append after generated authorization and before provider ACK",
   appendObservability: "No public provider-append count; this lane checks peer sends, canonical finals and native spoken-result duplicates",
 };
-const HELP = `PAID Meta console voice acceptance (gpt-live-1 + original gpt-5.5 agent)
+const HELP = `PAID Meta console voice acceptance (gpt-live-1.1 + original gpt-5.5 agent)
 
   npm --prefix console run e2e:voice:live
   node console/voice-e2e-live.cjs --self-test
@@ -849,11 +852,14 @@ function buildGateway() {
     fs.accessSync(binary, fs.constants.X_OK);
     return binary;
   }
-  for (const name of ["console-app.js", "console-app.css", "index.html"]) {
+  for (const name of ["console-app.js", "index.html"]) {
     assert.ok(fs.readFileSync(path.join(__dirname, "dist", name))
       .equals(fs.readFileSync(path.join(ROOT, "crates", "meerkat-meta", "console-dist", name))),
     "Prepare the current embedded console first: cd console && npm run build");
   }
+  const css = fs.readFileSync(path.join(__dirname, "dist", "console-app.css"), "utf8");
+  assert.equal(fs.readFileSync(path.join(ROOT, "crates", "meerkat-meta", "console-dist", COMPACT_CSS), "utf8"),
+    embeddedStylesheet(css), "Prepare the current embedded stylesheet first: cd console && npm run build");
   log("build", { binary: "meta_gateway", features: "openai-live", incremental: false });
   const run = spawnSync(path.join(ROOT, "scripts", "repo-cargo"),
     ["build", "--locked", "-p", "meerkat-meta", "--bin", "meta_gateway", "--features", "openai-live", "--message-format=json"],
@@ -1050,13 +1056,18 @@ provider_default = true
     assert.ok([401, 403].includes(unauthorized.status), "Gateway must reject unauthenticated access");
     const ready = await preflight("authenticated proxy experience", `${url}/console/experience`);
     assert.equal(ready.status, 200, "Authenticated loopback proxy must reach the real gateway");
-    const servedBundle = await preflight("embedded console bundle", `${url}/console/assets/console-app.js`);
+    const [servedBundle, servedCss] = await Promise.all([
+      preflight("embedded console bundle", `${url}/console/assets/console-app.js`),
+      preflight("embedded console stylesheet", `${url}/console/assets/console-app.css`),
+    ]);
     assert.equal(servedBundle.status, 200);
+    assert.equal(servedCss.status, 200);
     const currentBundle = servedBundle.bytes.equals(
-      fs.readFileSync(path.join(ROOT, "crates", "meerkat-meta", "console-dist", "console-app.js")));
+      fs.readFileSync(path.join(ROOT, "crates", "meerkat-meta", "console-dist", "console-app.js")))
+      && servedCss.bytes.equals(fs.readFileSync(path.join(__dirname, "dist", "console-app.css")));
     if (options.allowStaleBundle) log("embedded-console-bundle", { matchesCurrentBuild: currentBundle });
     else assert.ok(currentBundle, "Gateway embeds a stale console: prepare npm run build, then rebuild the openai-live binary");
-    log("gateway-ready", { pid: gateway.pid, model: "gpt-5.5", voiceModel: "gpt-live-1" });
+    log("gateway-ready", { pid: gateway.pid, model: "gpt-5.5", voiceModel: "gpt-live-1.1" });
     return { url, stop };
   } catch (error) {
     await stop();

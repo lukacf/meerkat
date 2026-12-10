@@ -37,7 +37,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crate::contact_directory::ContactDirectory;
-use crate::identity_first::gateway_bridges::SDK_CALLBACK_SOURCE_ID;
+use crate::identity_first::gateway_bridges::{CallbackToolDiscovery, SDK_CALLBACK_SOURCE_ID};
 use crate::runtime::cross_mob_control::{ControlAuthorizer, ControlGrantTable, ControlListenAddr};
 use crate::shutdown_signal::ShutdownSignal;
 use crate::unified_runtime::EventLogError;
@@ -64,14 +64,15 @@ use meerkat::{
     AgentEvent, AgentFactory, Config, CreateSessionRequest, FactoryAgent, FactoryAgentBuilder,
     SessionAgentBuilder, SessionError,
 };
-use meerkat_core::ContentBlock;
 use meerkat_core::error::{AgentError, ToolError};
 use meerkat_core::ops::ToolDispatchOutcome;
 use meerkat_core::types::{ToolCallView, ToolDef, ToolProvenance, ToolResult, ToolSourceKind};
 use meerkat_core::{
-    AgentToolDispatcher, ToolCatalogCapabilities, ToolCatalogEntry, ToolDeadlineContributor,
-    ToolDeadlineOwner, ToolExecutionContract, ToolExecutionMode,
+    AgentToolDispatcher, ToolCatalogCapabilities, ToolCatalogEntry, ToolExecutionContract,
+    ToolExecutionMode,
 };
+#[cfg(test)]
+use meerkat_core::{ToolDeadlineContributor, ToolDeadlineOwner};
 use meerkat_mob::{MobDefinition, MobStorage};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -123,6 +124,10 @@ struct GatewayRuntimeOptions {
     /// gateway serves lists the mobs nested under its own mob. Absent, it
     /// does.
     console_nested_mobs: crate::console_aggregator::NestedMobListing,
+    /// `runtime_options.console_log = {"retention_ms": N}`: how long the
+    /// console log keeps the frames retention removes. Absent, or an object
+    /// without `retention_ms`, the log keeps every frame.
+    console_log_retention: Option<crate::console_aggregator::ConsoleLogRetention>,
     access: Option<crate::AccessController>,
     /// `runtime_options.decisions`: the decision ingresses whose attested
     /// people decide durable decisions on this stdio host.
@@ -144,10 +149,22 @@ struct GatewayRuntimeOptions {
     /// Scoped caller grants for the cross-mob control listener. The empty
     /// default is deny-all, never an implicit open listener.
     control_grants: ControlGrantTable,
+    /// `runtime_options.work_order_exchange_toml`: the host's work order
+    /// exchange declaration for this launch. A newer one than the applied
+    /// declaration is applied before the launch serves anything. It names
+    /// the pairs of the run and marks no member: with it or without it,
+    /// each load of a mob waits for `meta/workgraph/exchanges/apply` before
+    /// a member a row names takes or sends work under it. Absent, what
+    /// was applied before stands.
+    work_order_exchange: Option<crate::work_order_exchange::ExchangeDeclaration>,
     agent_memory: Option<GatewayAgentMemoryOptions>,
     /// WorkGraph service construction switch (default on). `false` disables
     /// the store, member tools, overlays, and the meta/workgraph/* RPCs.
     workgraph: GatewayWorkgraphOption,
+    /// Whether the launch offers its mobs' members the responsibility
+    /// register's tools (`workgraph_register_*`), over the register store
+    /// of its own WorkGraph store (default off). It needs the WorkGraph.
+    work_register_tools: bool,
     /// Live (realtime) transport opt-in (default off). Persistent mode only.
     live: GatewayLiveOption,
     /// DEPRECATED strict experimental GPT Live registration (private
@@ -157,7 +174,7 @@ struct GatewayRuntimeOptions {
     /// projection fail-closed. Mutually exclusive with `openai_live`.
     #[cfg(feature = "experimental-gpt-live")]
     experimental_live: Option<GatewayExperimentalLiveOption>,
-    /// Public OpenAI Live (`gpt-live-1`) registration. Independent from the
+    /// Public OpenAI Live (`gpt-live-1.1`) registration. Independent from the
     /// ordinary WebSocket live option so opting in does not mount an HTTP
     /// route. The host names the principal, realm, configured OpenAI API-key
     /// binding, and voice; absence keeps capability projection fail-closed.
@@ -201,6 +218,11 @@ struct GatewayRuntimeOptions {
     /// refuses init; `None` keeps `Config::default()`. A native realm's
     /// effective configuration takes this slot when the launch names one.
     host_config: Option<Config>,
+    /// What the host configuration states about the WorkGraph attention
+    /// weighing ledger: the two `[tools]` keys, read from the same file as
+    /// `host_config` (or from the native realm's documents) at init. The
+    /// typed `host_config` does not carry them. The default states neither.
+    host_workgraph_attention: meerkat::WorkGraphAttentionHostKeys,
     /// The files `runtime_options.meerkat_config_path`,
     /// `routing_config_path`, `gating_config_path` and `console_config_path`
     /// name, kept beside what was read from them: the launch declares each
@@ -340,9 +362,9 @@ struct GatewayExperimentalLiveOption {
     execution_profiles: Vec<GatewayExperimentalLiveExecutionProfile>,
 }
 
-/// `runtime_options.openai_live`: the public Live (`gpt-live-1`) host
+/// `runtime_options.openai_live`: the public Live (`gpt-live-1.1`) host
 /// registration. The execution identity is fixed by the gateway (provider
-/// OpenAI, model `gpt-live-1`, this configured binding); the host supplies
+/// OpenAI, model `gpt-live-1.1`, this configured binding); the host supplies
 /// only the principal, realm, binding, voice, and optional trusted session
 /// instructions. There is no factory identity, Gate0 qualification, or named
 /// execution profile catalogue on this path.
@@ -374,6 +396,14 @@ struct GatewayAgentMemoryOptions {
     /// default; enablement is the application's call (mechanism from
     /// Meta, policy from the app).
     steward: crate::memory::steward::StewardConfig,
+    steward_write_scopes: crate::memory::StewardWriteScopes,
+    /// What each engine is given beside its block's config: the
+    /// `guidance` of `agent_memory.distiller` and of `agent_memory.steward`.
+    /// None by default.
+    engines_options: crate::memory_wiring::MemoryEnginesOptions,
+    /// `agent_memory.steward.promotion_gate`: who decides the steward's
+    /// promotion gates and how long one stays open. Neither, by default.
+    steward_promotion_gate: GatewayPromotionGate,
     /// `agent_memory.own_memory_only_profiles`: the profiles whose agents
     /// are listed their own memory only
     /// ([`crate::memory::own_memory_only`]), as the host wrote them. None
@@ -510,6 +540,7 @@ impl Default for GatewayRuntimeOptions {
             console_read_only: None,
             console_fetch_timeout_ms: None,
             console_nested_mobs: crate::console_aggregator::NestedMobListing::default(),
+            console_log_retention: None,
             access: None,
             decision_ingresses: None,
             mcp_accounts: None,
@@ -517,8 +548,10 @@ impl Default for GatewayRuntimeOptions {
             member_comms_address: None,
             contacts: None,
             control_grants: ControlGrantTable::new(),
+            work_order_exchange: None,
             agent_memory: None,
             workgraph: GatewayWorkgraphOption::Enabled,
+            work_register_tools: false,
             live: GatewayLiveOption::Disabled,
             #[cfg(feature = "experimental-gpt-live")]
             experimental_live: None,
@@ -531,6 +564,7 @@ impl Default for GatewayRuntimeOptions {
             composition_authority: crate::mob_composition_manifest::CompositionAuthority::default(),
             compaction: None,
             host_config: None,
+            host_workgraph_attention: meerkat::WorkGraphAttentionHostKeys::default(),
             named_config_files: Vec::new(),
             native_realm: None,
             member_auth_binding: None,
@@ -748,18 +782,19 @@ fn uncatalogued_provider_annotated_model_warnings(
 }
 
 /// `meta/init` params that are `runtime_options` fields on this binary: the
-/// first five are top-level init params on `meta_gateway`, and the member
+/// first six are top-level init params on `meta_gateway`, and the member
 /// route options exist only here. A host that sends one at the top level is
 /// told so, with the field's home named, instead of being bound to loopback
-/// with the default config (or its members to the default binding) in
-/// silence: the same refuse-only rule `meta_gateway` applies to a
-/// `runtime_options` object.
-const RUNTIME_OPTIONS_ONLY_KEYS: [&str; 7] = [
+/// with the default config (or its members to the default binding, or its
+/// console log to no retention) in silence: the same refuse-only rule
+/// `meta_gateway` applies to a `runtime_options` object.
+const RUNTIME_OPTIONS_ONLY_KEYS: [&str; 8] = [
     "http_listen",
     "allow_remote",
     "http_public_base_url",
     "meerkat_config_path",
     "provider_credentials_root",
+    "console_log",
     "native_realm",
     "member_auth_binding",
 ];
@@ -1025,6 +1060,27 @@ fn minimal_decision_state() -> RuntimeDecisionState {
     RuntimeDecisionState::local_console(ConsolePolicy::default(), None)
 }
 
+/// What the gateway warns at start when its console refuses every caller
+/// (`ConsoleAuthPosture::ClosedToEveryCaller`). It names what that means for
+/// the questions a member asks with `ask_user`: the console cannot answer
+/// them, and where the gateway holds them the program that embeds it still
+/// can. The warning is logged on the sign-in posture alone, and a gateway
+/// holds a question set only on a launch with a persistent state directory
+/// and a roster, so the text says where the second half applies. It also
+/// says what a launch without a roster does: its gateway serves no
+/// questions, and still notices and lists a question set its store already
+/// holds, which the two question methods neither return nor take there.
+const CONSOLE_CLOSED_TO_EVERY_CALLER_WARNING: &str = "console requires app auth but trusts no signing key: every console request will be \
+     refused with 401. Pass runtime_options.auth_config to trust an issuer, or set \
+     runtime_options.console_require_app_auth = false for an explicitly open local console. \
+     Until then no person can answer a member's `ask_user` questions in the console; where \
+     this gateway holds them (a launch with a persistent state directory and a roster), the \
+     program that embeds this gateway can still answer them over its own connection \
+     (meta/gating/questions, meta/gating/decide). On a launch without a roster this gateway \
+     serves no questions: an `ask_user` call holds nothing, and a question set already in its \
+     store is still noticed (meta/decisions/notice) and listed (meta/decisions/list), but \
+     meta/gating/questions returns none and meta/gating/decide does not take its id";
+
 /// The HTTP listener exposure gate, run before any bootstrap work. The
 /// decision state it consults is the one the console will serve with:
 /// `auth_config` when the host passed one, else the keyless fallback, so
@@ -1136,6 +1192,7 @@ fn parse_gateway_modules(params: &Value) -> (Vec<ModuleConfig>, Vec<PreSpawnData
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 mod tests {
     use super::*;
 
@@ -1699,6 +1756,86 @@ mod tests {
         };
         assert!(
             err.contains("unsupported runtime_options fields: blob_storage"),
+            "{err}"
+        );
+    }
+
+    /// `runtime_options.work_order_exchange_toml` carries the host's work
+    /// order exchange declaration: a TOML document with a
+    /// `[work_order_exchange]` section, read at parse and refused as a
+    /// whole when it is no declaration, or when it holds a row of another
+    /// gateway. No other key carries one.
+    #[test]
+    fn gateway_runtime_options_read_a_work_order_exchange_declaration() {
+        let absent = parse_gateway_runtime_options(&json!({ "runtime_options": {} }), None)
+            .expect("runtime options");
+        assert!(absent.work_order_exchange.is_none());
+
+        let declared = parse_gateway_runtime_options(
+            &json!({
+                "runtime_options": {
+                    "work_order_exchange_toml": "[work_order_exchange]\nrevision = 3\n"
+                }
+            }),
+            None,
+        )
+        .expect("runtime options");
+        assert_eq!(
+            declared
+                .work_order_exchange
+                .as_ref()
+                .map(crate::work_order_exchange::ExchangeDeclaration::revision),
+            Some(3)
+        );
+
+        for (value, expected) in [
+            (json!(7), "must be a TOML string"),
+            (json!("[mobs]\nremote = \"inproc\"\n"), "is invalid"),
+            (json!("[work_order_exchange]\nrevision = 0\n"), "is invalid"),
+        ] {
+            let err = match parse_gateway_runtime_options(
+                &json!({ "runtime_options": { "work_order_exchange_toml": value } }),
+                None,
+            ) {
+                Err(err) => err,
+                Ok(_) => panic!("{value} must be refused"),
+            };
+            assert!(
+                err.contains("runtime_options.work_order_exchange_toml") && err.contains(expected),
+                "{err}"
+            );
+        }
+
+        // A declaration that holds a row of another gateway is refused
+        // here too, before anything is built, in the words meta_gateway's
+        // init parameter is refused with.
+        let across_gateways = "[work_order_exchange]\nrevision = 1\n\n\
+            [[work_order_exchange.pair]]\nid = \"desk-to-finance\"\n\
+            offerer_mob = \"desk\"\nofferer_members = [\"liaison\"]\n\
+            acceptor_mob = \"finance\"\nacceptor_member = \"clerk\"\n\
+            to_gateway = \"finance-gateway\"\n";
+        let err = match parse_gateway_runtime_options(
+            &json!({ "runtime_options": { "work_order_exchange_toml": across_gateways } }),
+            None,
+        ) {
+            Err(err) => err,
+            Ok(_) => panic!("a row of another gateway must be refused"),
+        };
+        assert!(
+            err.contains("runtime_options.work_order_exchange_toml is refused: route_not_served")
+                && err.contains("desk-to-finance"),
+            "{err}"
+        );
+
+        let err = match parse_gateway_runtime_options(
+            &json!({ "runtime_options": { "work_order_exchange": "[work_order_exchange]\nrevision = 1\n" } }),
+            None,
+        ) {
+            Err(err) => err,
+            Ok(_) => panic!("the key without _toml is no option"),
+        };
+        assert!(
+            err.contains("unsupported runtime_options fields: work_order_exchange"),
             "{err}"
         );
     }
@@ -2611,6 +2748,120 @@ default_binding = "local"
         );
     }
 
+    /// A host tool call that reaches the stdio bridge with a millisecond left
+    /// of its narrowest time bound is not sent: no line is written for the
+    /// host, the bridge keeps no slot for an answer, and the call ends with
+    /// the cut of that bound, under the gateway's limit and under an
+    /// operator's tool timeout alike. A call with half its bound left is
+    /// written and names what it has left.
+    #[tokio::test]
+    async fn the_stdio_bridge_sends_no_host_tool_call_with_a_millisecond_left() {
+        use crate::host_tool_call::{
+            HOST_TOOL_CALL_TIME_LIMIT, HostToolCallBounds, HostToolCallCut, HostToolCallCutReason,
+            HostToolCallFailure, HostToolCalls as _, deadline_contributor,
+        };
+
+        let started_ago = |ago: Duration| {
+            meerkat_core::ToolDispatchContext::default().with_dispatch_started(
+                meerkat_core::time_compat::Instant::now()
+                    .checked_sub(ago)
+                    .expect("an instant before now"),
+            )
+        };
+        let operator = Duration::from_secs(2);
+        let operator_plan = meerkat_core::ToolExecutionContract::default()
+            .resolve_default(
+                meerkat_core::ToolDeadlineChain::new(vec![
+                    meerkat_core::ToolDeadlineContributor::per_tool_override(
+                        meerkat_core::ToolDeadlineOwner::CoreToolDispatch,
+                        operator,
+                    ),
+                ])
+                .expect("deadline chain")
+                .with_contributor(deadline_contributor())
+                .expect("deadline chain"),
+            )
+            .expect("execution plan");
+        let (stdout_tx, mut stdout_rx) = mpsc::channel::<GatewayStdoutLine>(4);
+        let bridge = StdioCallbackBridge::new(stdout_tx);
+
+        for (bounds, cut) in [
+            (
+                HostToolCallBounds::of_limit(Some(&started_ago(
+                    HOST_TOOL_CALL_TIME_LIMIT.saturating_sub(Duration::from_millis(1)),
+                ))),
+                HostToolCallCut {
+                    reason: HostToolCallCutReason::HostToolCallTimeLimit,
+                    limit: HOST_TOOL_CALL_TIME_LIMIT,
+                },
+            ),
+            (
+                HostToolCallBounds::of_plan(
+                    &started_ago(operator.saturating_sub(Duration::from_millis(1))),
+                    &operator_plan,
+                ),
+                HostToolCallCut {
+                    reason: HostToolCallCutReason::ToolTimeout,
+                    limit: operator,
+                },
+            ),
+        ] {
+            let ended = tokio::time::timeout(
+                Duration::from_secs(2),
+                bridge.call_host_tool("build-1", "slow", json!({"tool": "slow"}), bounds),
+            )
+            .await;
+            assert!(
+                matches!(&ended, Ok(Err(HostToolCallFailure::Cut(made))) if *made == cut),
+                "{ended:?}"
+            );
+            assert!(
+                stdout_rx.try_recv().is_err(),
+                "a line was written for the host ({cut:?})"
+            );
+            assert!(
+                bridge.state.lock().await.pending.is_empty(),
+                "the bridge keeps a slot for an answer ({cut:?})"
+            );
+        }
+
+        let bounds = HostToolCallBounds::of_plan(&started_ago(operator / 2), &operator_plan);
+        let sent = tokio::spawn({
+            let bridge = bridge.clone();
+            async move {
+                bridge
+                    .call_host_tool("build-1", "slow", json!({"tool": "slow"}), bounds)
+                    .await
+            }
+        });
+        let line = tokio::time::timeout(Duration::from_secs(5), stdout_rx.recv())
+            .await
+            .expect("a line for the host")
+            .expect("the bridge's channel");
+        let request: Value = serde_json::from_str(&line).expect("callback request JSON");
+        assert_eq!(request["method"], "callback/call_tool");
+        let left = request["params"]["time_limit_ms"]
+            .as_u64()
+            .expect("time_limit_ms");
+        assert!(
+            (750..=1_000).contains(&left),
+            "about half of the two seconds: {left} ms"
+        );
+        bridge
+            .route_callback_response(json!({
+                "jsonrpc": "2.0",
+                "id": request["id"],
+                "result": {"content": "done"},
+            }))
+            .await;
+        assert_eq!(
+            sent.await
+                .expect("the call's task")
+                .expect("the host's answer"),
+            json!({"content": "done"})
+        );
+    }
+
     /// Every gateway branch builds its callback builder through
     /// `for_gateway`, so the continuity-backed branch verifies callback
     /// artifacts against the same installed set: an unassociated callback is
@@ -2711,6 +2962,207 @@ default_binding = "local"
              does: a model that takes a system instruction only ahead of the conversation, and \
              one that takes it after conversation rows"
         );
+    }
+
+    /// The gateway's builder (`for_gateway`) over a factory builder that
+    /// reads `config`. The rows that compare the two builders' answers keep
+    /// the directory and the receiver alive for their whole body.
+    fn gateway_builder_over(
+        config: Config,
+    ) -> (
+        StdioCallbackAgentBuilder,
+        tempfile::TempDir,
+        mpsc::Receiver<GatewayStdoutLine>,
+    ) {
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let (stdout_tx, stdout_rx) = mpsc::channel(1);
+        let builder = StdioCallbackAgentBuilder::for_gateway(
+            FactoryAgentBuilder::new(AgentFactory::new(tmp.path()), config),
+            StdioCallbackBridge::new(stdout_tx),
+            true,
+            None,
+            None,
+            &GatewayRuntimeOptions::default(),
+            None,
+        );
+        (builder, tmp, stdout_rx)
+    }
+
+    fn named_binding(realm: &str, binding: &str) -> meerkat_core::AuthBindingRef {
+        meerkat_core::AuthBindingRef {
+            realm: meerkat_core::RealmId::parse(realm).expect("realm id"),
+            binding: meerkat_core::BindingId::parse(binding).expect("binding id"),
+            profile: None,
+            origin: meerkat_core::BindingOrigin::Configured,
+        }
+    }
+
+    /// A realm section that declares one binding, `binding`, with a backend
+    /// and an auth profile of the same name. Names only: the key is an
+    /// environment variable no row sets, and telling a binding's recorded
+    /// form reads no credential.
+    fn realm_declaring(binding: &str, parent: Option<&str>) -> meerkat_core::RealmConfigSection {
+        let mut section = meerkat_core::RealmConfigSection {
+            parent: parent.map(|parent| meerkat_core::RealmId::parse(parent).expect("realm id")),
+            ..Default::default()
+        };
+        section.backend.insert(
+            binding.to_string(),
+            meerkat_core::BackendProfileConfig {
+                provider: "openai".to_string(),
+                backend_kind: "openai_api".to_string(),
+                base_url: Some("http://127.0.0.1:9/v1".to_string()),
+                options: Value::Null,
+                server: None,
+            },
+        );
+        section.auth.insert(
+            binding.to_string(),
+            meerkat_core::AuthProfileConfig {
+                provider: "openai".to_string(),
+                auth_method: "api_key".to_string(),
+                source: meerkat_core::CredentialSourceSpec::Env {
+                    env: "GATEWAY_BUILDER_FORWARD_ROWS_UNSET_KEY".to_string(),
+                    fallback: Vec::new(),
+                },
+                constraints: Default::default(),
+                metadata_defaults: Default::default(),
+            },
+        );
+        section.binding.insert(
+            binding.to_string(),
+            meerkat_core::ProviderBindingConfig {
+                backend_profile: binding.to_string(),
+                auth_profile: binding.to_string(),
+                credential_account: None,
+                default_model: None,
+                policy: Default::default(),
+                provider_default: false,
+            },
+        );
+        section
+    }
+
+    /// Three realms: `owning-parent` declares the binding `shared`,
+    /// `inheriting-child` declares nothing and has `owning-parent` as its
+    /// parent, and `unrelated-sibling` declares `sibling-only` and is on
+    /// neither's chain.
+    fn realms_with_an_inherited_binding() -> Config {
+        let mut config = Config::default();
+        config
+            .realm
+            .insert("owning-parent".to_string(), realm_declaring("shared", None));
+        config.realm.insert(
+            "inheriting-child".to_string(),
+            meerkat_core::RealmConfigSection {
+                parent: Some(meerkat_core::RealmId::parse("owning-parent").expect("realm id")),
+                ..Default::default()
+            },
+        );
+        config.realm.insert(
+            "unrelated-sibling".to_string(),
+            realm_declaring("sibling-only", None),
+        );
+        config
+    }
+
+    /// The gateway's builder tells the form a build records a named auth
+    /// binding in exactly as the factory builder it wraps tells it: stamped
+    /// with the realm that declares the binding. A live session is kept for
+    /// a member only when it records the binding the member names, as named
+    /// or in this form, and the session service asks its builder for the
+    /// form. The trait's default answers that there is no other form, so
+    /// over a builder that does not forward the question only the named
+    /// form would count. Each case states the inner builder's answer and
+    /// then holds the gateway's builder to it.
+    #[tokio::test]
+    async fn the_gateway_callback_builder_tells_a_bindings_recorded_form_as_its_inner_builder_does()
+    {
+        let (builder, _tmp, _stdout_rx) = gateway_builder_over(realms_with_an_inherited_binding());
+        for (named, recorded, case) in [
+            (
+                named_binding("owning-parent", "shared"),
+                named_binding("owning-parent", "shared"),
+                "a binding named under the realm that declares it",
+            ),
+            (
+                named_binding("inheriting-child", "shared"),
+                named_binding("owning-parent", "shared"),
+                "a binding named under a realm that inherits it from its parent",
+            ),
+            (
+                named_binding("unrelated-sibling", "sibling-only"),
+                named_binding("unrelated-sibling", "sibling-only"),
+                "a binding of a realm on no other realm's chain",
+            ),
+        ] {
+            let inner = SessionAgentBuilder::recorded_auth_binding(&builder.inner, &named)
+                .await
+                .expect("the factory builder resolves a declared binding");
+            assert_eq!(
+                inner,
+                Some(recorded),
+                "{case}: the factory builder answers the binding under its declaring realm"
+            );
+            assert_eq!(
+                SessionAgentBuilder::recorded_auth_binding(&builder, &named)
+                    .await
+                    .expect("the gateway's builder resolves a declared binding"),
+                inner,
+                "{case}: the gateway's builder answers as the factory builder it wraps"
+            );
+        }
+    }
+
+    /// A binding the factory builder does not resolve is refused by the
+    /// gateway's builder with the same error: the forward adds no fallback
+    /// and no answer of its own. Where nothing is configured, where the
+    /// realm is unknown, where the realm declares no such binding, and where
+    /// only a realm off the chain declares it, neither builder tells a
+    /// recorded form, so a caller still has the named form alone.
+    #[tokio::test]
+    async fn the_gateway_callback_builder_refuses_a_binding_its_inner_builder_refuses() {
+        let (unconfigured, _tmp_a, _stdout_rx_a) = gateway_builder_over(Config::default());
+        let (configured, _tmp_b, _stdout_rx_b) =
+            gateway_builder_over(realms_with_an_inherited_binding());
+        for (builder, named, case) in [
+            (
+                &unconfigured,
+                named_binding("owning-parent", "shared"),
+                "no realm is configured at all",
+            ),
+            (
+                &configured,
+                named_binding("never-configured", "shared"),
+                "the named realm is not configured",
+            ),
+            (
+                &configured,
+                named_binding("owning-parent", "never-declared"),
+                "the realm's chain declares no such binding",
+            ),
+            (
+                &configured,
+                named_binding("inheriting-child", "sibling-only"),
+                "only a realm off the named realm's chain declares the binding",
+            ),
+        ] {
+            let inner = SessionAgentBuilder::recorded_auth_binding(&builder.inner, &named).await;
+            let refusal = match &inner {
+                Err(error) => error.to_string(),
+                Ok(answer) => panic!("{case}: the factory builder answered {answer:?}"),
+            };
+            assert!(
+                refusal.contains("does not resolve"),
+                "{case}: the factory builder's refusal is its own: {refusal}"
+            );
+            let outer = SessionAgentBuilder::recorded_auth_binding(builder, &named).await;
+            assert_eq!(
+                format!("{outer:?}"),
+                format!("{inner:?}"),
+                "{case}: the gateway's builder refuses as the factory builder it wraps"
+            );
+        }
     }
 
     /// Under a member auth binding the SDK build callback's answer is checked
@@ -3182,6 +3634,63 @@ default_binding = "local"
             blobs,
         )
         .with_runtime_delivery(&delivery)
+    }
+
+    /// A session's jobs keep their blobs in the store the launch answers for
+    /// the session, on every clone of the runtime, and in the runtime's one
+    /// store where the launch said nothing. A session the launch answers no
+    /// store for has none: nothing of it is kept in the runtime's own.
+    #[tokio::test]
+    async fn a_sessions_jobs_keep_their_blobs_in_the_sessions_own_store() {
+        let runtime = detached_runtime_over(Arc::new(meerkat_runtime::InMemoryRuntimeStore::new()));
+        let of_a_member = meerkat_core::SessionId::new();
+        let of_no_store = meerkat_core::SessionId::new();
+
+        let unsaid = runtime
+            .blob_store_of(&of_a_member)
+            .await
+            .expect("the runtime's one store");
+        assert!(std::ptr::addr_eq(
+            Arc::as_ptr(&unsaid),
+            Arc::as_ptr(&runtime.blob_store)
+        ));
+
+        let of_the_mob: Arc<dyn meerkat_core::BlobStore> =
+            Arc::new(meerkat_store::MemoryBlobStore::new());
+        let answered = Arc::clone(&of_the_mob);
+        let member = of_a_member.clone();
+        let clone = runtime.clone();
+        runtime.resolve_session_blob_stores_with(Arc::new(move |session_id| {
+            let answered = Arc::clone(&answered);
+            let member = member.clone();
+            Box::pin(async move {
+                if session_id == member {
+                    Ok(answered)
+                } else {
+                    Err(SessionBlobStoreRefusal::Other(
+                        "the session has no store".to_string(),
+                    ))
+                }
+            })
+        }));
+
+        let store = clone
+            .blob_store_of(&of_a_member)
+            .await
+            .expect("the session's own store");
+        assert!(std::ptr::addr_eq(
+            Arc::as_ptr(&store),
+            Arc::as_ptr(&of_the_mob)
+        ));
+        let kept = store
+            .put_artifact(CALLBACK_ARGUMENTS_MEDIA_TYPE, "e30=")
+            .await
+            .expect("the session's store keeps the artifact");
+        assert!(matches!(
+            runtime.blob_store.get(&kept.blob_id).await,
+            Err(meerkat_core::BlobStoreError::NotFound(_))
+        ));
+        assert!(clone.blob_store_of(&of_no_store).await.is_err());
     }
 
     /// One request on the job door, with the jobs runtime of the fixture.
@@ -3865,6 +4374,341 @@ default_binding = "local"
             "{error}"
         );
         assert!(!runtime.monitor_recovery_completed.load(Ordering::Acquire));
+        Ok(())
+    }
+
+    /// A gateway start recovers every session's recorded monitors through a
+    /// monitor manager of its own, built from the shell configuration alone:
+    /// it holds no secret slot and cannot know what a session is granted. A
+    /// recorded monitor whose stored specification names a secret slot is
+    /// therefore not the gateway's to run, nor, while its session stands, to
+    /// end: the start's recovery claims no attempt for it, its script does
+    /// not run, and its record is left exactly as stored (no end, no
+    /// attention state, nothing in the runtime inbox), for the session's own
+    /// tools.
+    #[tokio::test]
+    async fn a_gateway_start_leaves_a_monitor_recorded_under_a_secret_slot_as_it_is()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        use base64::Engine as _;
+
+        let temp = tempfile::tempdir()?;
+        let (runtime, _none, _owner) = launch_job_fixture(
+            temp.path(),
+            crate::mob_composition_manifest::CompositionAuthority::Authoritative,
+            crate::mob_composition_manifest::CompositionAuthority::Authoritative,
+            false,
+        )
+        .await?;
+
+        // The record as a session's own monitor tool stores it when the
+        // session's shell commands receive the slot `ROW_SLOT`.
+        let ran = temp.path().join("monitor-ran");
+        let specification = json!({
+            "command": format!(
+                "printf ran > '{}'; printf '%s\\n' '{{\"type\":\"complete\"}}'",
+                ran.display()
+            ),
+            "working_dir": ".",
+            "placement": meerkat_core::ExecutionPlacement::new(
+                None::<String>,
+                None::<std::path::PathBuf>,
+                std::iter::empty::<std::path::PathBuf>(),
+                None::<String>,
+            )?,
+            "timeout_secs": 5,
+            "monitor": {
+                "protocol": meerkat_tools::builtin::shell::MonitorOutputProtocol::FramedJsonl,
+                "limits": meerkat_tools::builtin::shell::MonitorProtocolLimits::default(),
+                "delivery": meerkat::JobDeliveryKind::Record,
+            },
+            "secret_slots": ["ROW_SLOT"],
+        });
+        let blob = runtime
+            .blob_store
+            .put_artifact(
+                "application/vnd.meerkat.shell-runner+json",
+                &base64::engine::general_purpose::STANDARD
+                    .encode(serde_json::to_vec(&specification)?),
+            )
+            .await?;
+        let job_id = runtime
+            .service
+            .submit(
+                meerkat::JobSpec::new(
+                    crate::storage_provider::DEFAULT_MEERKAT_LEVEL_REALM_ID,
+                    meerkat_core::SessionId::new(),
+                    meerkat::ExecutionIntentId::new(),
+                    meerkat::InteractionLineageId::new(),
+                    meerkat::ToolIdentity::new("monitor_start", "v2")?,
+                    meerkat::RunnerIdentity::new("meerkat.monitor_script", "v1")?,
+                    meerkat::RestartClass::Replayable,
+                    meerkat::CanonicalArgumentsHash::new(blob.blob_id.to_string())?,
+                    meerkat::JobSubmissionKey::new("recorded-under-a-slot")?,
+                )
+                .with_runner_specification_ref(
+                    meerkat::RunnerSpecificationRef::new(blob.blob_id.to_string())?,
+                ),
+            )
+            .await?
+            .job_id;
+        let before = runtime.service.get(&job_id).await?.expect("stored job");
+
+        runtime.recover_monitor_jobs().await?;
+        assert!(
+            runtime.monitor_recovery_completed.load(Ordering::Acquire),
+            "the start's recovery ran"
+        );
+        assert_eq!(
+            runtime.monitor_managers.lock().await.len(),
+            1,
+            "through the gateway's own manager for the monitor's session"
+        );
+        let after = runtime.service.get(&job_id).await?.expect("stored job");
+        assert!(
+            after.attempt_count == before.attempt_count && !ran.exists(),
+            "the gateway's manager started the recorded monitor: attempts {}, {:?}",
+            after.attempt_count,
+            std::fs::read_to_string(&ran)
+        );
+        assert_eq!(
+            after, before,
+            "the gateway's start leaves the record as it is, for the session's own tools"
+        );
+        assert_eq!(runtime.runtime_inbox_backlog_count().await, Ok(0));
+        Ok(())
+    }
+
+    /// Executor startup recovery starts no shell job that waits for a slot of
+    /// its session. The gateway recovers through a monitor manager of its own
+    /// for every session with jobs. That manager serves no shell tool and
+    /// counts in a registry of its own, so it judges no session's queue: the
+    /// waiting job stays exactly as stored while the session's one slot is
+    /// held, and the session's own tools start it once the slot is free.
+    #[tokio::test]
+    async fn executor_startup_starts_no_waiting_shell_job_of_a_session()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        async fn shell_call(
+            dispatcher: &dyn meerkat_core::AgentToolDispatcher,
+            id: &str,
+            name: &str,
+            args: Value,
+        ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+            let raw = serde_json::value::RawValue::from_string(args.to_string())?;
+            let outcome = dispatcher
+                .dispatch(meerkat_core::ToolCallView {
+                    id,
+                    name,
+                    args: &raw,
+                })
+                .await
+                .map_err(|error| format!("{name} was refused: {error}"))?;
+            Ok(outcome.result.text_content())
+        }
+        async fn background_job(
+            dispatcher: &dyn meerkat_core::AgentToolDispatcher,
+            id: &str,
+            command: &str,
+        ) -> Result<meerkat::JobId, Box<dyn std::error::Error + Send + Sync>> {
+            let receipt = shell_call(
+                dispatcher,
+                id,
+                "shell",
+                json!({ "command": command, "background": true }),
+            )
+            .await?;
+            let receipt: Value = serde_json::from_str(&receipt)?;
+            let job_id = receipt["job_id"]
+                .as_str()
+                .ok_or_else(|| format!("the receipt names no job: {receipt}"))?;
+            Ok(meerkat::JobId::new(job_id)?)
+        }
+
+        let temp = tempfile::tempdir()?;
+        let (runtime, _, _owner) = launch_job_fixture(
+            temp.path(),
+            crate::mob_composition_manifest::CompositionAuthority::Authoritative,
+            crate::mob_composition_manifest::CompositionAuthority::Authoritative,
+            false,
+        )
+        .await?;
+        let root = temp.path().join("work");
+        std::fs::create_dir_all(&root)?;
+        let root = root.canonicalize()?;
+
+        // The session's own tools over the gateway's stores, with room for
+        // one process: the first background job holds it, the second waits.
+        let session = meerkat_core::SessionId::new();
+        let durable = meerkat_tools::builtin::shell::DurableShellJobRuntime::new(
+            runtime.realm_id.clone(),
+            session.clone(),
+            Arc::clone(&runtime.store),
+            Arc::clone(&runtime.blob_store),
+            runtime.shell_delivery_projector()?,
+        )
+        .map_err(|error| error.to_string())?;
+        let mut tools = meerkat_tools::builtin::BuiltinToolConfig::default();
+        for name in ["shell", "shell_job_status"] {
+            tools.policy.enable.insert(name.to_string());
+        }
+        let dispatcher =
+            meerkat_tools::builtin::CompositeDispatcher::new_with_ops_lifecycle_and_durable_shell(
+                Arc::new(meerkat_tools::builtin::MemoryTaskStore::new()),
+                &tools,
+                None,
+                Some(meerkat_tools::builtin::shell::ShellConfig {
+                    enabled: true,
+                    default_timeout_secs: 30,
+                    shell: "sh".to_string(),
+                    shell_path: Some(PathBuf::from("/bin/sh")),
+                    project_root: root.clone(),
+                    security_mode: meerkat_tools::builtin::shell::SecurityMode::Unrestricted,
+                    max_concurrent_processes: 1,
+                    ..meerkat_tools::builtin::shell::ShellConfig::default()
+                }),
+                None,
+                Some(session.to_string()),
+                Some(Arc::new(meerkat_runtime::RuntimeOpsLifecycleRegistry::new())),
+                Some(durable),
+            )
+            .map_err(|error| error.to_string())?;
+        let holder = background_job(
+            &dispatcher,
+            "call-1",
+            "while [ ! -e release ]; do sleep 0.05; done; echo first done",
+        )
+        .await?;
+        let waiting = background_job(
+            &dispatcher,
+            "call-2",
+            "touch second-started; echo second done",
+        )
+        .await?;
+        let before = runtime.service.get(&waiting).await?.expect("stored job");
+        assert_eq!(before.phase, meerkat::JobPhase::Queued, "{before:?}");
+
+        runtime.recover_monitor_jobs().await?;
+        assert_eq!(
+            runtime.monitor_managers.lock().await.len(),
+            1,
+            "the gateway recovered the session's jobs through a manager of its own"
+        );
+        assert!(runtime.monitor_recovery_completed.load(Ordering::Acquire));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let after = runtime.service.get(&waiting).await?.expect("stored job");
+        assert_eq!(
+            after, before,
+            "the session's one slot is held: the gateway's recovery starts no waiting job"
+        );
+        assert!(!root.join("second-started").exists());
+        let held = runtime.service.get(&holder).await?.expect("stored job");
+        assert_eq!(held.phase, meerkat::JobPhase::Running, "{held:?}");
+
+        // The slot comes free: the session's own tools start the waiting job.
+        std::fs::write(root.join("release"), "")?;
+        let ended = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let status = shell_call(
+                    &dispatcher,
+                    "status",
+                    "shell_job_status",
+                    json!({ "job_id": waiting.as_str() }),
+                )
+                .await?;
+                let state = status.lines().next().unwrap_or_default();
+                if !state.contains(" running (") && !state.contains(" queued") {
+                    break Ok::<_, Box<dyn std::error::Error + Send + Sync>>(status);
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await??;
+        assert!(root.join("second-started").exists(), "{ended}");
+        assert!(ended.ends_with("second done"), "{ended}");
+        Ok(())
+    }
+
+    /// The gateway's monitor route takes the host's limits, as the factories
+    /// that build its members' sessions do. With a host limit of one
+    /// operation per session, a second monitor started through the gateway
+    /// for one session is refused by the session's limit of 1, typed, and
+    /// stores nothing.
+    #[tokio::test]
+    async fn the_gateways_monitor_route_takes_the_hosts_shell_limits()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let temp = tempfile::tempdir()?;
+        let (runtime, _, _owner) = launch_job_fixture(
+            temp.path(),
+            crate::mob_composition_manifest::CompositionAuthority::Authoritative,
+            crate::mob_composition_manifest::CompositionAuthority::Authoritative,
+            false,
+        )
+        .await?;
+        let mut limits = meerkat::ShellHostLimits::default();
+        limits.max_concurrent_processes = 1;
+        let mut runtime = runtime.with_monitor_limits(&limits);
+        // A shell this host has, for the monitors' own commands. The limit
+        // is not written here: the route takes it from the host's limits.
+        let project = temp.path().canonicalize()?;
+        runtime.monitor_shell_config = Some(meerkat_tools::builtin::shell::ShellConfig {
+            enabled: true,
+            default_timeout_secs: 30,
+            shell: "sh".to_string(),
+            shell_path: Some(PathBuf::from("/bin/sh")),
+            project_root: project.clone(),
+            security_mode: meerkat_tools::builtin::shell::SecurityMode::Unrestricted,
+            ..meerkat_tools::builtin::shell::ShellConfig::default()
+        });
+
+        let session = meerkat_core::SessionId::new();
+        let manager = runtime.monitor_manager(&session).await?;
+        let step = Duration::from_secs(20);
+        let first = tokio::time::timeout(
+            step,
+            manager.spawn_monitor_for_call(
+                "while [ ! -e release ]; do sleep 0.05; done",
+                None,
+                30,
+                "gateway-monitor-1",
+                meerkat_tools::builtin::shell::MonitorStartOptions::default(),
+            ),
+        )
+        .await?
+        .map_err(|error| format!("the first monitor takes the session's one place: {error}"))?;
+        let second = tokio::time::timeout(
+            step,
+            manager.spawn_monitor_for_call(
+                "true",
+                None,
+                30,
+                "gateway-monitor-2",
+                meerkat_tools::builtin::shell::MonitorStartOptions::default(),
+            ),
+        )
+        .await?;
+        std::fs::write(project.join("release"), "")?;
+        let Err(refused) = second else {
+            return Err(format!(
+                "the host's limit of one operation per session must refuse a second monitor on \
+                 the gateway's route; it started beside {first}"
+            )
+            .into());
+        };
+        let refusal = meerkat_tools::builtin::shell::ShellCapacityRefusal::of(&refused)
+            .ok_or_else(|| format!("the refusal is the limit's: {refused}"))?;
+        assert_eq!(
+            (refusal.scope, refusal.limit),
+            (meerkat_tools::builtin::shell::JobQueueScope::Session, 1),
+            "{refusal}"
+        );
+        let stored = runtime
+            .store
+            .list_for_origin(&runtime.realm_id, &session, usize::MAX)
+            .await?;
+        assert_eq!(
+            stored.len(),
+            1,
+            "the refused monitor stored nothing: {stored:?}"
+        );
         Ok(())
     }
 
@@ -4796,6 +5640,525 @@ default_binding = "local"
         assert_eq!(sent[0]["method"], "callback/job/start");
         assert_eq!(sent[0]["params"]["authority"]["job_id"], job_id);
         assert_eq!(sent[0]["params"]["arguments"], json!({"target": "build-8"}));
+    }
+
+    /// A cancel request stands until the job ends. These rows hold a
+    /// detached callback job that no worker holds (waiting for a retry, or
+    /// lost) while its cancel request is set, and ask what the gateway's
+    /// start and its two passes do with it. A queued job has no such form:
+    /// it is queued only by its submission, and a cancel request ends it.
+    mod a_cancel_request_that_stands_on_a_job_no_worker_holds {
+        use super::*;
+        use crate::mob_composition_manifest::CompositionAuthority;
+
+        /// One detached `security_scan` job of runner version 1 in stores
+        /// of its own, and the gateway dispatcher that reads those stores.
+        struct Held {
+            jobs: Arc<meerkat::MemoryDetachedJobStore>,
+            service: meerkat::DetachedJobService,
+            dispatcher: Arc<CallbackToolDispatcher>,
+            bridge: StdioCallbackBridge,
+            stdout_rx: mpsc::Receiver<GatewayStdoutLine>,
+            job_id: meerkat::JobId,
+        }
+
+        /// The form a job is brought to before the gateway acts.
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Form {
+            /// Waiting for a retry that is due, with its cancel request set.
+            RequestedDueRetry,
+            /// Waiting for a retry that is due in an hour, with its cancel
+            /// request set.
+            RequestedLaterRetry,
+            /// Lost (its worker's lease ran out) after a cancel was
+            /// requested of the running attempt.
+            RequestedLost,
+            /// Lost, with no cancel request.
+            PlainLost,
+            /// Waiting for a retry that is due in an hour, with no cancel
+            /// request.
+            PlainLaterRetry,
+        }
+
+        impl Held {
+            /// A queued job, read by a dispatcher that declares the tool on
+            /// runner `declared_runner_version` as a launch of `authority`.
+            async fn queued(
+                key: &str,
+                declared_runner_version: &str,
+                authority: CompositionAuthority,
+            ) -> Self {
+                use base64::Engine as _;
+                let jobs = Arc::new(meerkat::MemoryDetachedJobStore::new());
+                let store: Arc<dyn meerkat::DetachedJobStore> = jobs.clone();
+                let binary: Arc<dyn BinaryBlobStore> = Arc::new(ObjectStoreBlobStore::memory());
+                let blobs: Arc<dyn meerkat_core::BlobStore> =
+                    Arc::new(Base64BlobStoreAdapter::new(binary));
+                let specification = blobs
+                    .put_artifact(
+                        CALLBACK_ARGUMENTS_MEDIA_TYPE,
+                        &base64::engine::general_purpose::STANDARD
+                            .encode(br#"{"target":"build-9"}"#),
+                    )
+                    .await
+                    .expect("callback arguments");
+                let service = meerkat::DetachedJobService::new(Arc::clone(&store));
+                let receipt = service
+                    .submit(
+                        meerkat::JobSpec::new(
+                            crate::storage_provider::DEFAULT_MEERKAT_LEVEL_REALM_ID,
+                            meerkat_core::SessionId::new(),
+                            meerkat::ExecutionIntentId::from_string(format!("intent:{key}"))
+                                .expect("intent"),
+                            meerkat::InteractionLineageId::from_string(format!("lineage:{key}"))
+                                .expect("lineage"),
+                            meerkat::ToolIdentity::new("security_scan", "1").expect("tool"),
+                            meerkat::RunnerIdentity::new("example.security_scan", "1")
+                                .expect("runner"),
+                            meerkat::RestartClass::Adoptable,
+                            meerkat::CanonicalArgumentsHash::new(format!(
+                                "sha256:{}",
+                                "c".repeat(64)
+                            ))
+                            .expect("arguments hash"),
+                            meerkat::JobSubmissionKey::new(format!("callback:{key}"))
+                                .expect("submission key"),
+                        )
+                        .with_runner_specification_ref(
+                            meerkat::RunnerSpecificationRef::new(specification.blob_id.to_string())
+                                .expect("specification ref"),
+                        ),
+                    )
+                    .await
+                    .expect("submit");
+                let (stdout_tx, stdout_rx) = mpsc::channel::<GatewayStdoutLine>(4);
+                let bridge = StdioCallbackBridge::new(stdout_tx);
+                let dispatcher = Arc::new(CallbackToolDispatcher::new(
+                    bridge.clone(),
+                    "build-1".to_string(),
+                    vec![
+                        CallbackToolSpec::parse(&detached_security_scan(declared_runner_version))
+                            .expect("tool spec"),
+                    ],
+                    Some(
+                        DetachedCallbackJobRuntime::new(
+                            crate::storage_provider::DEFAULT_MEERKAT_LEVEL_REALM_ID,
+                            store,
+                            blobs,
+                        )
+                        .with_launch_authority(authority),
+                    ),
+                ));
+                Self {
+                    jobs,
+                    service,
+                    dispatcher,
+                    bridge,
+                    stdout_rx,
+                    job_id: receipt.job_id,
+                }
+            }
+
+            /// A job in `form`, read by the authoritative launch of the
+            /// dispatcher that owns it.
+            async fn owned(form: Form, key: &str) -> Self {
+                Self::in_form(form, key, "1", CompositionAuthority::Authoritative).await
+            }
+
+            async fn in_form(
+                form: Form,
+                key: &str,
+                declared_runner_version: &str,
+                authority: CompositionAuthority,
+            ) -> Self {
+                let held = Self::queued(key, declared_runner_version, authority).await;
+                match form {
+                    Form::RequestedDueRetry => {
+                        held.lose_the_worker(false).await;
+                        held.service
+                            .schedule_retry(&held.job_id, 4)
+                            .await
+                            .expect("retry");
+                        held.write_the_cancel_request().await;
+                    }
+                    Form::RequestedLaterRetry => {
+                        held.lose_the_worker(false).await;
+                        held.schedule_a_retry_in_an_hour().await;
+                        held.write_the_cancel_request().await;
+                    }
+                    Form::RequestedLost => held.lose_the_worker(true).await,
+                    Form::PlainLost => held.lose_the_worker(false).await,
+                    Form::PlainLaterRetry => {
+                        held.lose_the_worker(false).await;
+                        held.schedule_a_retry_in_an_hour().await;
+                    }
+                }
+                let now = held.snapshot().await;
+                let (phase, cancel_requested) = match form {
+                    Form::RequestedDueRetry | Form::RequestedLaterRetry => {
+                        (meerkat::JobPhase::RetryScheduled, true)
+                    }
+                    Form::RequestedLost => (meerkat::JobPhase::LossObserved, true),
+                    Form::PlainLost => (meerkat::JobPhase::LossObserved, false),
+                    Form::PlainLaterRetry => (meerkat::JobPhase::RetryScheduled, false),
+                };
+                assert_eq!(
+                    (now.phase, now.cancel_requested, now.terminal_result.clone()),
+                    (phase, cancel_requested, None),
+                    "{form:?} is the form the row starts from"
+                );
+                held
+            }
+
+            async fn schedule_a_retry_in_an_hour(&self) {
+                let in_an_hour = callback_unix_time_ms()
+                    .expect("clock")
+                    .saturating_add(3_600_000);
+                self.service
+                    .schedule_retry(&self.job_id, in_an_hour)
+                    .await
+                    .expect("retry");
+            }
+
+            /// A worker claims the job at 1 with a lease until 2, a cancel is
+            /// requested of that attempt where `cancel_first`, and the lease
+            /// is observed expired at 3.
+            async fn lose_the_worker(&self, cancel_first: bool) {
+                let claim = self
+                    .service
+                    .claim_attempt(
+                        &self.job_id,
+                        meerkat::AttemptClaim::new(
+                            meerkat::WorkerId::new("worker-original").expect("worker"),
+                            1,
+                            2,
+                            meerkat::RunnerHandleRef::new("external:scan-original")
+                                .expect("handle"),
+                        ),
+                    )
+                    .await
+                    .expect("claim");
+                if cancel_first {
+                    self.service
+                        .request_cancel(&self.job_id)
+                        .await
+                        .expect("cancel request");
+                }
+                self.service
+                    .observe_lease_expired(
+                        &self.job_id,
+                        meerkat::AttemptWriteAuthority {
+                            attempt_id: claim.attempt_id.clone(),
+                            fence: claim.fence,
+                        },
+                        3,
+                    )
+                    .await
+                    .expect("lease expiry");
+            }
+
+            /// Set the cancel request on the stored record. A retry is
+            /// refused to a job whose cancel was requested, so only a
+            /// record written before that refusal existed waits for a
+            /// retry with its request set: it is written here through the
+            /// store.
+            async fn write_the_cancel_request(&self) {
+                let mut stored = meerkat::DetachedJobStore::get(&*self.jobs, &self.job_id)
+                    .await
+                    .expect("read")
+                    .expect("job");
+                stored.machine_state.cancel_requested = true;
+                let revision = stored.revision;
+                meerkat::DetachedJobStore::compare_and_swap(&*self.jobs, revision, stored)
+                    .await
+                    .expect("write");
+            }
+
+            /// A second job of the same runner in the same stores, claimed by
+            /// a worker whose lease has not run out: the reconcile offers its
+            /// attempt to the host and waits for the answer.
+            async fn a_second_job_runs(&self, key: &str) -> meerkat::JobId {
+                let receipt = self
+                    .service
+                    .submit(meerkat::JobSpec::new(
+                        crate::storage_provider::DEFAULT_MEERKAT_LEVEL_REALM_ID,
+                        meerkat_core::SessionId::new(),
+                        meerkat::ExecutionIntentId::from_string(format!("intent:{key}"))
+                            .expect("intent"),
+                        meerkat::InteractionLineageId::from_string(format!("lineage:{key}"))
+                            .expect("lineage"),
+                        meerkat::ToolIdentity::new("security_scan", "1").expect("tool"),
+                        meerkat::RunnerIdentity::new("example.security_scan", "1").expect("runner"),
+                        meerkat::RestartClass::Adoptable,
+                        meerkat::CanonicalArgumentsHash::new(format!("sha256:{}", "d".repeat(64)))
+                            .expect("arguments hash"),
+                        meerkat::JobSubmissionKey::new(format!("callback:{key}"))
+                            .expect("submission key"),
+                    ))
+                    .await
+                    .expect("submit");
+                self.service
+                    .claim_attempt(
+                        &receipt.job_id,
+                        meerkat::AttemptClaim::new(
+                            meerkat::WorkerId::new("worker-live").expect("worker"),
+                            100,
+                            u64::MAX,
+                            meerkat::RunnerHandleRef::new("external:scan-live").expect("handle"),
+                        ),
+                    )
+                    .await
+                    .expect("claim");
+                receipt.job_id
+            }
+
+            async fn snapshot(&self) -> meerkat::JobSnapshot {
+                self.service
+                    .get(&self.job_id)
+                    .await
+                    .expect("read")
+                    .expect("job")
+            }
+
+            /// The method of the next line the gateway has already written
+            /// to its host, if it wrote one.
+            fn asked_of_the_host(&mut self) -> Option<Value> {
+                self.stdout_rx.try_recv().ok().map(|line| {
+                    serde_json::from_str::<Value>(&line).expect("callback json")["method"].clone()
+                })
+            }
+        }
+
+        /// How a job ended: its phase, its terminal result, and the count
+        /// of its attempts.
+        fn ending(
+            job: &meerkat::JobSnapshot,
+        ) -> (meerkat::JobPhase, Option<meerkat::JobTerminalResult>, u64) {
+            (job.phase, job.terminal_result.clone(), job.attempt_count)
+        }
+
+        /// Start a callback attempt for a job in `form` and require that the
+        /// start ended it cancelled and claimed nothing: no attempt is
+        /// added and the host is not asked to start the job.
+        async fn a_start_ends_and_claims_nothing(form: Form, key: &str) {
+            let mut held = Held::owned(form, key).await;
+            let before = held.snapshot().await;
+            let runtime = held
+                .dispatcher
+                .detached_jobs
+                .clone()
+                .expect("the dispatcher's job runtime");
+
+            let mut start = tokio::spawn(start_detached_callback_attempt(
+                runtime,
+                held.bridge.clone(),
+                held.job_id.clone(),
+            ));
+            let asked = tokio::select! {
+                ended = &mut start => {
+                    ended.expect("the start task").expect("the start");
+                    None
+                }
+                line = held.stdout_rx.recv() => line.map(|line| {
+                    serde_json::from_str::<Value>(&line).expect("callback json")["method"]
+                        .clone()
+                }),
+            };
+            start.abort();
+            assert_eq!(asked, None, "the host is not asked to start the job");
+            assert_eq!(
+                ending(&held.snapshot().await),
+                (
+                    meerkat::JobPhase::Cancelled,
+                    Some(meerkat::JobTerminalResult::Cancelled),
+                    before.attempt_count
+                ),
+                "the start ends the job cancelled, on the attempts it had"
+            );
+        }
+
+        /// The start of a callback attempt ends a record that waits for a
+        /// retry with its cancel request set, and does not claim it. The
+        /// retry is due, so the claim was open to it.
+        #[tokio::test]
+        async fn a_start_ends_a_job_whose_due_retry_waits_with_its_cancel_request_set() {
+            a_start_ends_and_claims_nothing(Form::RequestedDueRetry, "start-due-retry").await;
+        }
+
+        /// The same for a retry that is not yet due: the start ends the
+        /// record at once and does not leave it waiting.
+        #[tokio::test]
+        async fn a_start_ends_a_job_whose_later_retry_waits_with_its_cancel_request_set() {
+            a_start_ends_and_claims_nothing(Form::RequestedLaterRetry, "start-later-retry").await;
+        }
+
+        /// One of the gateway's two passes over its callback jobs.
+        #[derive(Clone, Copy, Debug)]
+        enum Pass {
+            /// `reconcile_detached_jobs`.
+            Reconcile,
+            /// `start_due_detached_jobs`.
+            StartDue,
+        }
+
+        /// Run `pass` over a job in `form` and require that the job is
+        /// cancelled when the pass returns, on the attempts it had, and
+        /// that the host was asked nothing.
+        async fn a_pass_ends_the_job(form: Form, key: &str, pass: Pass) {
+            let mut held = Held::owned(form, key).await;
+            let before = held.snapshot().await;
+
+            match pass {
+                Pass::Reconcile => held.dispatcher.reconcile_detached_jobs().await,
+                Pass::StartDue => held.dispatcher.start_due_detached_jobs().await,
+            }
+            .expect("the pass");
+            assert_eq!(
+                ending(&held.snapshot().await),
+                (
+                    meerkat::JobPhase::Cancelled,
+                    Some(meerkat::JobTerminalResult::Cancelled),
+                    before.attempt_count
+                ),
+                "{pass:?} ends the job cancelled, on the attempts it had"
+            );
+            tokio::task::yield_now().await;
+            assert_eq!(held.asked_of_the_host(), None, "no host is asked");
+        }
+
+        /// The reconcile ends a lost job whose cancel request stands (a
+        /// loss an earlier pass observed and ended nothing for). It has no
+        /// live attempt, so no host is asked.
+        #[tokio::test]
+        async fn a_reconcile_ends_a_lost_job_whose_cancel_request_stands() {
+            a_pass_ends_the_job(Form::RequestedLost, "reconcile-lost", Pass::Reconcile).await;
+        }
+
+        /// The reconcile ends such a job before it asks the host anything. A
+        /// second job's live attempt is offered to a host that does not
+        /// answer, so the pass has not reached the pass that starts due
+        /// jobs, and the lost job is already cancelled when the offer is
+        /// seen.
+        #[tokio::test]
+        async fn a_reconcile_ends_a_lost_job_before_it_asks_the_host() {
+            let mut held = Held::owned(Form::RequestedLost, "before-the-host-lost").await;
+            let before = held.snapshot().await;
+            let live = held.a_second_job_runs("before-the-host-live").await;
+
+            let dispatcher = Arc::clone(&held.dispatcher);
+            let reconcile = tokio::spawn(async move { dispatcher.reconcile_detached_jobs().await });
+            let line = tokio::time::timeout(Duration::from_secs(5), held.stdout_rx.recv())
+                .await
+                .expect("the live attempt is offered to the host")
+                .expect("callback line");
+            let offer: Value = serde_json::from_str(&line).expect("callback json");
+            assert_eq!(offer["method"], "callback/job/reconcile");
+            assert_eq!(
+                offer["params"]["attempts"][0]["authority"]["job_id"],
+                json!(live.to_string()),
+                "the offer is the live attempt's"
+            );
+            assert_eq!(
+                ending(&held.snapshot().await),
+                (
+                    meerkat::JobPhase::Cancelled,
+                    Some(meerkat::JobTerminalResult::Cancelled),
+                    before.attempt_count
+                ),
+                "the lost job is ended before the host is asked"
+            );
+            assert!(
+                !reconcile.is_finished(),
+                "the reconcile still waits for the host's answer"
+            );
+            reconcile.abort();
+        }
+
+        /// The reconcile ends a record that waits for a retry with its
+        /// cancel request set before it starts a job: a retry that is due
+        /// in an hour is cancelled when the pass returns.
+        #[tokio::test]
+        async fn a_reconcile_ends_a_job_whose_retry_waits_with_its_cancel_request_set() {
+            a_pass_ends_the_job(
+                Form::RequestedLaterRetry,
+                "reconcile-later-retry",
+                Pass::Reconcile,
+            )
+            .await;
+        }
+
+        /// The pass that starts due jobs ends such a record itself and
+        /// spawns no start for it.
+        #[tokio::test]
+        async fn the_start_pass_ends_a_job_whose_retry_waits_with_its_cancel_request_set() {
+            a_pass_ends_the_job(
+                Form::RequestedLaterRetry,
+                "pass-later-retry",
+                Pass::StartDue,
+            )
+            .await;
+        }
+
+        /// What the passes end is only that. Left exactly as it is: a lost
+        /// job and a waiting job with no cancel request, and a job with a
+        /// standing request that this dispatcher does not own (it declares
+        /// another runner version) or that it reads as a candidate launch.
+        #[tokio::test]
+        async fn a_reconcile_leaves_every_other_job_as_it_is() {
+            for (form, key, declared_runner_version, authority) in [
+                (
+                    Form::PlainLost,
+                    "left-lost-no-request",
+                    "1",
+                    CompositionAuthority::Authoritative,
+                ),
+                (
+                    Form::PlainLaterRetry,
+                    "left-waiting-no-request",
+                    "1",
+                    CompositionAuthority::Authoritative,
+                ),
+                (
+                    Form::RequestedLost,
+                    "left-other-runner-lost",
+                    "2",
+                    CompositionAuthority::Authoritative,
+                ),
+                (
+                    Form::RequestedLaterRetry,
+                    "left-other-runner-waiting",
+                    "2",
+                    CompositionAuthority::Authoritative,
+                ),
+                (
+                    Form::RequestedLost,
+                    "left-candidate-lost",
+                    "1",
+                    CompositionAuthority::NonAuthoritative,
+                ),
+                (
+                    Form::RequestedLaterRetry,
+                    "left-candidate-waiting",
+                    "1",
+                    CompositionAuthority::NonAuthoritative,
+                ),
+            ] {
+                let mut held = Held::in_form(form, key, declared_runner_version, authority).await;
+                let before = held.snapshot().await;
+
+                held.dispatcher
+                    .reconcile_detached_jobs()
+                    .await
+                    .expect("reconcile");
+                assert_eq!(
+                    held.snapshot().await,
+                    before,
+                    "{key}: the job is left exactly as it is"
+                );
+                tokio::task::yield_now().await;
+                assert_eq!(held.asked_of_the_host(), None, "{key}: no host is asked");
+            }
+        }
     }
 
     /// A person in an OIDC issuer's trust domain, as the console names a
@@ -5805,6 +7168,52 @@ ingress_subjects = [{ ingress = "chat", subject = "U123" }]
             ConsoleAuthPosture::of(&decisions),
             ConsoleAuthPosture::ClosedToEveryCaller
         );
+    }
+
+    /// The start warning of a console that refuses every caller names what
+    /// that means for the questions a member asks: no person can answer
+    /// them in the console, and where the gateway holds them the program
+    /// that embeds it still can. It never says that nobody can answer, and
+    /// it never promises an answer on a launch that holds no questions: it
+    /// names the roster such a launch needs, and says that a launch without
+    /// one still notices and lists a set it can neither return nor take.
+    #[test]
+    fn the_closed_console_warning_names_what_it_means_for_questions() {
+        let warning = CONSOLE_CLOSED_TO_EVERY_CALLER_WARNING;
+        assert!(
+            warning.starts_with(
+                "console requires app auth but trusts no signing key: every console request \
+                 will be refused with 401."
+            ),
+            "{warning}"
+        );
+        assert!(warning.contains("`ask_user`"), "{warning}");
+        assert!(warning.contains("no person can answer"), "{warning}");
+        assert!(
+            warning.contains(
+                "where this gateway holds them (a launch with a persistent state directory and \
+                 a roster), the program that embeds this gateway can still answer"
+            ),
+            "{warning}"
+        );
+        assert!(
+            warning.contains("On a launch without a roster this gateway serves no questions"),
+            "{warning}"
+        );
+        assert!(
+            warning.contains(
+                "is still noticed (meta/decisions/notice) and listed (meta/decisions/list), but \
+                 meta/gating/questions returns none and meta/gating/decide does not take its id"
+            ),
+            "{warning}"
+        );
+        let lowered = warning.to_lowercase();
+        for never in ["nobody can answer", "no one can answer"] {
+            assert!(
+                !lowered.contains(never),
+                "the warning says `{never}`: {warning}"
+            );
+        }
     }
 
     #[test]
@@ -7247,6 +8656,179 @@ comms = true
     }
 
     #[test]
+    fn gateway_steward_write_scopes_parses_each_value_and_refuses_an_unknown_one() {
+        use crate::memory::steward::StewardWriteScopes;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let parse = |steward| {
+            parse_gateway_runtime_options(
+                &json!({
+                    "runtime_options": { "agent_memory": { "steward": steward } }
+                }),
+                Some(tmp.path()),
+            )
+            .map(|options| {
+                let memory = options.agent_memory.expect("agent memory");
+                (memory.steward.enabled, memory.steward_write_scopes)
+            })
+        };
+
+        for enabled in [false, true] {
+            for steward in [json!(enabled), json!({ "enabled": enabled })] {
+                assert_eq!(
+                    parse(steward).expect("parses"),
+                    (enabled, StewardWriteScopes::All)
+                );
+            }
+        }
+        for (value, expected) in [
+            ("all", StewardWriteScopes::All),
+            ("identity", StewardWriteScopes::Identity),
+            ("own_identity", StewardWriteScopes::OwnIdentity),
+        ] {
+            assert_eq!(
+                parse(json!({ "write_scopes": value })).expect("parses"),
+                (true, expected)
+            );
+        }
+        // A disabled steward does not make an invalid policy valid.
+        for bad in [
+            json!("mob"),
+            json!("Identity"),
+            json!(["identity"]),
+            json!(true),
+            Value::Null,
+        ] {
+            for enabled in [false, true] {
+                let err = parse(json!({ "enabled": enabled, "write_scopes": bad }))
+                    .expect_err("invalid write_scopes must fail at the host boundary");
+                assert!(err.contains("write_scopes must be one of"), "{bad}: {err}");
+            }
+        }
+    }
+
+    /// `agent_memory.steward.promotion_gate` names who decides the steward's
+    /// promotion gates and how long one stays open. Each key may come alone
+    /// and an empty object is accepted; a value the gateway cannot honour is
+    /// refused at init, with the steward on or off, and never read as "no
+    /// approver" or clamped.
+    #[test]
+    fn gateway_steward_promotion_gate_parses_and_refuses_what_it_cannot_honour() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let parse = |steward: Value| {
+            parse_gateway_runtime_options(
+                &json!({
+                    "runtime_options": { "agent_memory": { "steward": steward } }
+                }),
+                Some(tmp.path()),
+            )
+            .map(|_| ())
+        };
+
+        for gate in [
+            json!({}),
+            json!({ "requested_approver": "archivist" }),
+            json!({ "approval_timeout_ms": 1_000 }),
+            json!({ "approval_timeout_ms": 604_800_000_u64 }),
+            json!({
+                "requested_approver": "role:memory-review",
+                "approval_timeout_ms": 1_800_000,
+            }),
+        ] {
+            for enabled in [false, true] {
+                parse(json!({ "enabled": enabled, "promotion_gate": gate.clone() }))
+                    .unwrap_or_else(|refusal| panic!("{gate}, enabled {enabled}: {refusal}"));
+            }
+        }
+
+        let gate = "runtime_options.agent_memory.steward.promotion_gate";
+        for (bad, refused_as) in [
+            (Value::Null, format!("{gate} must be an object")),
+            (json!("archivist"), format!("{gate} must be an object")),
+            (json!(["archivist"]), format!("{gate} must be an object")),
+            (
+                json!({ "approver": "archivist" }),
+                format!("unsupported {gate} fields: approver"),
+            ),
+            // The gate's recipient and channel are not named here.
+            (
+                json!({ "approval_recipient": "desk", "approval_channel": "mail" }),
+                format!("unsupported {gate} fields: approval_channel, approval_recipient"),
+            ),
+            (
+                json!({ "requested_approver": "" }),
+                format!("{gate}.requested_approver must be a non-empty string"),
+            ),
+            (
+                json!({ "requested_approver": " archivist" }),
+                format!("{gate}.requested_approver must be a non-empty string"),
+            ),
+            (
+                json!({ "requested_approver": "archivist " }),
+                format!("{gate}.requested_approver must be a non-empty string"),
+            ),
+            // Blank: the gating owner would read it as "no approver".
+            (
+                json!({ "requested_approver": "   " }),
+                format!("{gate}.requested_approver must be a non-empty string"),
+            ),
+            (
+                json!({ "requested_approver": "\t" }),
+                format!("{gate}.requested_approver must be a non-empty string"),
+            ),
+            (
+                json!({ "requested_approver": 7 }),
+                format!("{gate}.requested_approver must be a non-empty string"),
+            ),
+            (
+                json!({ "requested_approver": null }),
+                format!("{gate}.requested_approver must be a non-empty string"),
+            ),
+            // The steward is the actor of its gates and approves none of them.
+            (
+                json!({ "requested_approver": "memory-steward:default" }),
+                format!("{gate}.requested_approver must not be the steward's own actor id"),
+            ),
+            (
+                json!({ "approval_timeout_ms": 999 }),
+                format!("{gate}.approval_timeout_ms must be an integer between 1000 and 604800000"),
+            ),
+            (
+                json!({ "approval_timeout_ms": 604_800_001_u64 }),
+                format!("{gate}.approval_timeout_ms must be an integer between 1000 and 604800000"),
+            ),
+            (
+                json!({ "approval_timeout_ms": 0 }),
+                format!("{gate}.approval_timeout_ms must be an integer between 1000 and 604800000"),
+            ),
+            (
+                json!({ "approval_timeout_ms": -60_000 }),
+                format!("{gate}.approval_timeout_ms must be an integer between 1000 and 604800000"),
+            ),
+            (
+                json!({ "approval_timeout_ms": 1_800_000.5 }),
+                format!("{gate}.approval_timeout_ms must be an integer between 1000 and 604800000"),
+            ),
+            (
+                json!({ "approval_timeout_ms": "30m" }),
+                format!("{gate}.approval_timeout_ms must be an integer between 1000 and 604800000"),
+            ),
+            (
+                json!({ "approval_timeout_ms": null }),
+                format!("{gate}.approval_timeout_ms must be an integer between 1000 and 604800000"),
+            ),
+        ] {
+            for enabled in [false, true] {
+                let refusal = parse(json!({ "enabled": enabled, "promotion_gate": bad.clone() }))
+                    .expect_err("a promotion gate the gateway cannot honour fails at init");
+                assert!(
+                    refusal.contains(&refused_as),
+                    "{bad}, enabled {enabled}: {refusal}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn gateway_steward_max_output_tokens_reaches_effective_memory_profile() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let parse = |steward| {
@@ -7821,6 +9403,90 @@ comms = true
             };
             assert!(err.contains("runtime_options.workgraph"), "{err}");
         }
+    }
+
+    /// The pursuit line's launch key is gone: the host's switch for the
+    /// attention ledger is the one opt-in, and a launch that names the
+    /// key is refused as naming a field this gateway does not know.
+    #[test]
+    fn gateway_runtime_options_refuse_the_removed_workgraph_pursuit_key() {
+        for value in [json!(true), json!(false)] {
+            let error = parse_gateway_runtime_options(
+                &json!({ "runtime_options": { "workgraph_pursuit": value } }),
+                Some(std::path::Path::new("/var/lib/meta/state")),
+            )
+            .map(|_| ())
+            .expect_err("the removed key is refused");
+            assert!(
+                error.contains("unsupported runtime_options fields: workgraph_pursuit"),
+                "{error}"
+            );
+        }
+    }
+
+    /// The register's member tools are off unless the host turns them on,
+    /// by a boolean alone, and they need the WorkGraph: an option that
+    /// could do nothing is refused at init.
+    #[test]
+    fn gateway_runtime_options_work_register_tools_is_off_by_default_and_needs_the_workgraph() {
+        let defaults = parse_gateway_runtime_options(&json!({}), None).expect("defaults parse");
+        assert!(!defaults.work_register_tools, "off by default");
+        let unnamed = parse_gateway_runtime_options(
+            &json!({ "runtime_options": { "workgraph": true } }),
+            None,
+        )
+        .expect("other options parse");
+        assert!(!unnamed.work_register_tools, "off where it is not named");
+
+        let on = parse_gateway_runtime_options(
+            &json!({ "runtime_options": { "work_register_tools": true } }),
+            None,
+        )
+        .expect("true parses");
+        assert!(on.work_register_tools);
+        let on_a_durable_graph = parse_gateway_runtime_options(
+            &json!({ "runtime_options": {
+                "work_register_tools": true,
+                "workgraph": "/var/lib/meta/workgraph",
+            } }),
+            None,
+        )
+        .expect("true parses beside a durable WorkGraph directory");
+        assert!(on_a_durable_graph.work_register_tools);
+        let off = parse_gateway_runtime_options(
+            &json!({ "runtime_options": { "work_register_tools": false, "workgraph": false } }),
+            None,
+        )
+        .expect("false parses, also without a WorkGraph");
+        assert!(!off.work_register_tools);
+
+        for invalid in [
+            json!(1),
+            json!("true"),
+            json!(null),
+            json!({ "enabled": true }),
+        ] {
+            let err = match parse_gateway_runtime_options(
+                &json!({ "runtime_options": { "work_register_tools": invalid } }),
+                None,
+            ) {
+                Ok(_) => panic!("a value that is no boolean should fail: {invalid}"),
+                Err(err) => err,
+            };
+            assert!(err.contains("runtime_options.work_register_tools"), "{err}");
+        }
+        let err = match parse_gateway_runtime_options(
+            &json!({ "runtime_options": { "work_register_tools": true, "workgraph": false } }),
+            None,
+        ) {
+            Ok(_) => panic!("the register tools without a WorkGraph should fail"),
+            Err(err) => err,
+        };
+        assert!(
+            err.contains("runtime_options.work_register_tools")
+                && err.contains("runtime_options.workgraph"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -8466,6 +10132,11 @@ comms = true
             accepted["result"]["provider_callback_timeout_ms"],
             PROVIDER_CALLBACK_TIMEOUT.as_millis() as u64
         );
+        // The host tool call limit is advertised beside it, and is the
+        // shorter of the two: the gateway cuts a host tool call itself,
+        // before the callback wire deadline could.
+        assert_eq!(accepted["result"]["host_tool_call_time_limit_ms"], 120_000);
+        assert!(crate::host_tool_call::HOST_TOOL_CALL_TIME_LIMIT < PROVIDER_CALLBACK_TIMEOUT);
         opted_in.accepted.store(true, Ordering::Release);
 
         let progress = opted_in
@@ -9224,6 +10895,96 @@ comms = true
             .abort_absent_session_compaction_stages(&session_id)
             .await
             .expect("callback wrapper must preserve the inner factory's durable-memory seam");
+    }
+
+    /// The gateway's wrapping builder ends an archived session's background
+    /// shell jobs as the factory builder it wraps ends them. The trait's
+    /// default ends nothing, so without the forward the shell jobs of a
+    /// retired member of a gateway's mob would run on.
+    #[tokio::test]
+    async fn callback_builder_forwards_the_end_of_an_archived_sessions_background_work() {
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let job_store: Arc<dyn meerkat::DetachedJobStore> =
+            Arc::new(meerkat::MemoryDetachedJobStore::new());
+        let mut inner = FactoryAgentBuilder::new(AgentFactory::new(tmp.path()), Config::default());
+        inner.default_detached_job_store = Some(Arc::clone(&job_store));
+        let (stdout_tx, _stdout_rx) = mpsc::channel(1);
+        let builder = StdioCallbackAgentBuilder {
+            inner,
+            bridge: StdioCallbackBridge::new(stdout_tx),
+            has_session_builder: false,
+            session_store: None,
+            detached_jobs: None,
+            installed_artifacts: None,
+            member_build_guard: None,
+        };
+
+        // A session built under a mob's realm tag, as a member's is, with one
+        // shell job of its own that no worker has claimed.
+        let realm = meerkat_core::mob_realm_id("gateway-team").expect("mob realm id");
+        let mut session = meerkat_core::Session::new();
+        session
+            .set_session_metadata(meerkat_core::SessionMetadata {
+                schema_version: meerkat_core::SESSION_METADATA_SCHEMA_VERSION,
+                model: "gpt-5.5".to_string(),
+                model_fallback: None,
+                max_tokens: 1024,
+                structured_output_retries: meerkat_core::config::default_structured_output_retries(
+                ),
+                provider: meerkat_core::Provider::OpenAI,
+                self_hosted_server_id: None,
+                provider_params: None,
+                tooling: meerkat_core::SessionTooling::default(),
+                keep_alive: false,
+                comms_name: None,
+                peer_meta: None,
+                realm_id: Some(realm.clone()),
+                instance_id: None,
+                backend: None,
+                config_generation: None,
+                auth_binding: None,
+                mob_member_binding: None,
+            })
+            .expect("record the session's realm");
+        let jobs = meerkat::DetachedJobService::new(Arc::clone(&job_store));
+        let receipt = jobs
+            .submit(meerkat::JobSpec::new(
+                realm.as_str(),
+                session.id().clone(),
+                meerkat::ExecutionIntentId::new(),
+                meerkat::InteractionLineageId::new(),
+                meerkat::ToolIdentity::new("shell", "1").expect("tool"),
+                meerkat::RunnerIdentity::new("meerkat.shell", "1").expect("runner"),
+                meerkat::RestartClass::Adoptable,
+                meerkat::CanonicalArgumentsHash::new("hash-archived-session").expect("hash"),
+                meerkat::JobSubmissionKey::new("archived-session").expect("submission key"),
+            ))
+            .await
+            .expect("submit the session's shell job");
+
+        builder
+            .end_archived_session_background_work(
+                &session,
+                std::time::Instant::now() + std::time::Duration::from_secs(30),
+            )
+            .await
+            .expect(
+                "the callback wrapper ends the archived session's jobs through its inner builder",
+            );
+
+        let after = jobs
+            .get(&receipt.job_id)
+            .await
+            .expect("read the job")
+            .expect("the job");
+        assert_eq!(
+            after.terminal_result,
+            Some(meerkat::JobTerminalResult::Cancelled),
+            "the archived session's shell job is cancelled through the gateway's builder \
+             (phase {:?}, cancel requested: {})",
+            after.phase,
+            after.cancel_requested
+        );
     }
 
     /// `cleanup_completed` is a four-way conjunction, and the response used to
@@ -10110,10 +11871,12 @@ fn parse_gateway_runtime_options(
         "console_read_only",
         "console_fetch_timeout_ms",
         "console_list_nested_mobs",
+        "console_log",
         "demo_llm",
         "member_comms_address",
         "contacts_toml",
         "control_grants_toml",
+        "work_order_exchange_toml",
         "max_sessions",
         "installed_artifacts",
         "event_log",
@@ -10121,6 +11884,7 @@ fn parse_gateway_runtime_options(
         "implicit_delegate_idle_retire_secs",
         "implicit_delegate_idle_sweep_interval_ms",
         "workgraph",
+        "work_register_tools",
         "live",
         #[cfg(feature = "experimental-gpt-live")]
         "experimental_live",
@@ -10213,6 +11977,13 @@ fn parse_gateway_runtime_options(
             crate::gateway_composition::load_gateway_host_config(std::path::Path::new(path))
                 .map_err(|error| format!("runtime_options.meerkat_config_path: {error}"))?,
         );
+        // The two keys about the WorkGraph attention ledger, from the same
+        // file: the typed configuration above does not carry them.
+        parsed.host_workgraph_attention =
+            crate::gateway_composition::load_gateway_host_workgraph_attention(
+                std::path::Path::new(path),
+            )
+            .map_err(|error| format!("runtime_options.meerkat_config_path: {error}"))?;
         parsed.named_config_files.push(PathBuf::from(path));
     }
     if let Some(value) = runtime_options.get("http_listen") {
@@ -10376,6 +12147,13 @@ fn parse_gateway_runtime_options(
                 || "runtime_options.console_list_nested_mobs must be a boolean".to_string(),
             )?);
     }
+    if let Some(value) = runtime_options.get("console_log") {
+        parsed.console_log_retention =
+            crate::console_aggregator::ConsoleLogRetention::from_launch_options(
+                value,
+                "runtime_options.console_log",
+            )?;
+    }
     if let Some(value) = runtime_options.get("console_fetch_timeout_ms") {
         if !value.is_null() {
             let timeout_ms = value.as_u64().ok_or_else(|| {
@@ -10406,6 +12184,21 @@ fn parse_gateway_runtime_options(
                 );
             }
         };
+    }
+    if let Some(value) = runtime_options.get("work_register_tools") {
+        parsed.work_register_tools = value
+            .as_bool()
+            .ok_or_else(|| "runtime_options.work_register_tools must be a boolean".to_string())?;
+    }
+    // The register is kept in the launch's WorkGraph: a launch without one
+    // has no register to offer tools of, and says so at init instead of
+    // starting with an option that does nothing.
+    if parsed.work_register_tools && parsed.workgraph == GatewayWorkgraphOption::Disabled {
+        return Err(
+            "runtime_options.work_register_tools needs the WorkGraph, and \
+             runtime_options.workgraph is false"
+                .to_string(),
+        );
     }
     if let Some(value) = runtime_options.get("live") {
         parsed.live = match value {
@@ -10441,10 +12234,9 @@ fn parse_gateway_runtime_options(
                 }
             }
             _ => {
-                return Err(
-                    "runtime_options.live must be a boolean or an object                      ({enabled?, public_base_url?, seed_max_chars?})"
-                        .to_string(),
-                );
+                return Err("runtime_options.live must be a boolean or an object \
+                     ({enabled?, public_base_url?, seed_max_chars?})"
+                    .to_string());
             }
         };
     }
@@ -10555,6 +12347,19 @@ fn parse_gateway_runtime_options(
                 "runtime_options.control_grants_toml must contain a [control_grants] section"
                     .to_string()
             })?;
+    }
+    if let Some(value) = runtime_options.get("work_order_exchange_toml") {
+        let text = value.as_str().ok_or_else(|| {
+            "runtime_options.work_order_exchange_toml must be a TOML string".to_string()
+        })?;
+        // The check meta_gateway's init parameter passes, with its words:
+        // a document that is no declaration, and a declaration that holds
+        // a row of another gateway, refuse the launch here, before
+        // anything is built.
+        parsed.work_order_exchange = Some(
+            crate::UnifiedRuntime::work_order_exchange_of_a_launch(text)
+                .map_err(|error| format!("runtime_options.work_order_exchange_toml {error}"))?,
+        );
     }
     if let Some(value) = runtime_options.get("max_sessions") {
         let max_sessions = value
@@ -11270,6 +13075,9 @@ fn parse_gateway_agent_memory_config(
             store: GatewayAgentMemoryStoreKind::default(),
             distiller: crate::memory::distiller::DistillerConfig::default(),
             steward: crate::memory::steward::StewardConfig::default(),
+            steward_write_scopes: crate::memory::StewardWriteScopes::All,
+            engines_options: crate::memory_wiring::MemoryEnginesOptions::default(),
+            steward_promotion_gate: GatewayPromotionGate::default(),
             own_memory_only_profiles: Vec::new(),
         }));
     }
@@ -11566,10 +13374,22 @@ fn parse_gateway_agent_memory_config(
         Some(value) => parse_gateway_distiller_config(value)?,
     };
     // §8.5 steward block: fail-loud parse; enabled defaults false.
-    let steward = match object.get("steward") {
-        None => crate::memory::steward::StewardConfig::default(),
+    let (steward, steward_write_scopes) = match object.get("steward") {
+        None => (
+            crate::memory::StewardConfig::default(),
+            crate::memory::StewardWriteScopes::All,
+        ),
         Some(value) => parse_gateway_steward_config(value)?,
     };
+    // Each stage's deployment guidance, a key of the stage's own block.
+    let mut engines_options = crate::memory_wiring::MemoryEnginesOptions::default();
+    if let Some(block) = object.get("distiller") {
+        engines_options.distiller.guidance = parse_gateway_stage_guidance("distiller", block)?;
+    }
+    if let Some(block) = object.get("steward") {
+        engines_options.steward.guidance = parse_gateway_stage_guidance("steward", block)?;
+    }
+    let steward_promotion_gate = parse_gateway_promotion_gate(object.get("steward"))?;
     // §8.6 Hygienist is parked. Keep only the disabled compatibility forms;
     // any activation intent is a typed invalid-params refusal.
     if let Some(value) = object.get("hygienist") {
@@ -11663,8 +13483,34 @@ fn parse_gateway_agent_memory_config(
         store,
         distiller,
         steward,
+        steward_write_scopes,
+        engines_options,
+        steward_promotion_gate,
         own_memory_only_profiles,
     }))
+}
+
+/// A stage block's `guidance`
+/// (`runtime_options.agent_memory.<stage>.guidance`): the deployment's
+/// guidance for that stage. An absent key, and a block that is a boolean,
+/// give the stage none. A value that is no string is refused, and so is a
+/// text that is empty, longer than the bound or holds a marker of its
+/// section ([`crate::memory::StageGuidance::new`]): refused whole, never
+/// cut. It is read whether or not the block enables its stage, so a
+/// disabled stage does not make an invalid text valid.
+fn parse_gateway_stage_guidance(
+    stage: &str,
+    block: &Value,
+) -> Result<Option<crate::memory::StageGuidance>, String> {
+    let Some(value) = block.as_object().and_then(|block| block.get("guidance")) else {
+        return Ok(None);
+    };
+    let text = value
+        .as_str()
+        .ok_or_else(|| format!("runtime_options.agent_memory.{stage}.guidance must be a string"))?;
+    crate::memory::StageGuidance::new(text)
+        .map(Some)
+        .map_err(|err| format!("runtime_options.agent_memory.{stage}.guidance: {err}"))
 }
 
 /// Fail-loud parse of `runtime_options.agent_memory.distiller` (§8.4):
@@ -11687,6 +13533,7 @@ fn parse_gateway_distiller_config(
         "min_interactions",
         "model",
         "max_output_tokens",
+        "guidance",
     ];
     let unsupported = object
         .keys()
@@ -11768,11 +13615,18 @@ fn parse_gateway_distiller_config(
 /// cadence uses the scheduling subsystem's interval-marker grammar.
 fn parse_gateway_steward_config(
     value: &Value,
-) -> Result<crate::memory::steward::StewardConfig, String> {
-    let mut config = crate::memory::steward::StewardConfig::default();
+) -> Result<
+    (
+        crate::memory::StewardConfig,
+        crate::memory::StewardWriteScopes,
+    ),
+    String,
+> {
+    let mut config = crate::memory::StewardConfig::default();
+    let mut write_scopes = crate::memory::StewardWriteScopes::All;
     if let Some(enabled) = value.as_bool() {
         config.enabled = enabled;
-        return Ok(config);
+        return Ok((config, write_scopes));
     }
     let object = value.as_object().ok_or_else(|| {
         "runtime_options.agent_memory.steward must be a boolean or object".to_string()
@@ -11785,6 +13639,10 @@ fn parse_gateway_steward_config(
         "runs_per_day",
         "min_signals",
         "max_output_tokens",
+        "write_scopes",
+        "guidance",
+        // Read by `parse_gateway_promotion_gate`.
+        "promotion_gate",
     ];
     let unsupported = object
         .keys()
@@ -11796,6 +13654,18 @@ fn parse_gateway_steward_config(
             "unsupported runtime_options.agent_memory.steward fields: {}",
             unsupported.join(", ")
         ));
+    }
+    // Where the steward may write. A closed set: an unknown value is an
+    // error, never read as "no limit".
+    if let Some(value) = object.get("write_scopes") {
+        write_scopes = value
+            .as_str()
+            .and_then(crate::memory::steward::StewardWriteScopes::parse)
+            .ok_or_else(|| {
+                "runtime_options.agent_memory.steward.write_scopes must be one of \"all\", \
+                 \"identity\", \"own_identity\""
+                    .to_string()
+            })?;
     }
     if let Some(enabled) = object.get("enabled") {
         config.enabled = enabled.as_bool().ok_or_else(|| {
@@ -11877,8 +13747,112 @@ fn parse_gateway_steward_config(
         }
         config.min_signals = min as u32;
     }
-    Ok(config)
+    Ok((config, write_scopes))
 }
+
+/// What a launch says of the gates its steward raises for a promotion into
+/// shared memory (`runtime_options.agent_memory.steward.promotion_gate`).
+/// A launch that says nothing raises them as every release before did: no
+/// approver named, open for the gating default.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct GatewayPromotionGate {
+    /// The approver each gate names: the one id whose decision the gate
+    /// takes. `None` names none, and any id but the steward's own decides.
+    requested_approver: Option<String>,
+    /// How long each gate stays open, in milliseconds. `None` is the gating
+    /// default.
+    approval_timeout_ms: Option<u64>,
+}
+
+/// The prefix of the actor id a steward raises its gates under
+/// (`memory-steward:<realm>`).
+const STEWARD_GATE_ACTOR_PREFIX: &str = "memory-steward:";
+
+/// Fail-loud parse of `runtime_options.agent_memory.steward.promotion_gate`
+/// out of the steward block `steward` (absent, or a boolean, names no gate
+/// options): `{requested_approver, approval_timeout_ms}`, each optional.
+/// What the gateway cannot honour is refused here, with the steward enabled
+/// or not, and is never read as "no approver" or clamped: an unknown key, an
+/// approver that is empty, padded or a steward's own actor id (the actor of
+/// a gate approves none of its own, so such a gate could only run out), and
+/// a window outside the bounds the gating owner keeps.
+fn parse_gateway_promotion_gate(steward: Option<&Value>) -> Result<GatewayPromotionGate, String> {
+    const GATE: &str = "runtime_options.agent_memory.steward.promotion_gate";
+    let Some(value) = steward
+        .and_then(Value::as_object)
+        .and_then(|steward| steward.get("promotion_gate"))
+    else {
+        return Ok(GatewayPromotionGate::default());
+    };
+    let object = value
+        .as_object()
+        .ok_or_else(|| format!("{GATE} must be an object"))?;
+    let mut unsupported = object
+        .keys()
+        .filter(|key| !matches!(key.as_str(), "requested_approver" | "approval_timeout_ms"))
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    if !unsupported.is_empty() {
+        unsupported.sort_unstable();
+        return Err(format!(
+            "unsupported {GATE} fields: {}",
+            unsupported.join(", ")
+        ));
+    }
+    let requested_approver = match object.get("requested_approver") {
+        None => None,
+        Some(value) => {
+            let approver = value
+                .as_str()
+                .filter(|approver| !approver.is_empty() && approver.trim() == *approver)
+                .ok_or_else(|| {
+                    format!(
+                        "{GATE}.requested_approver must be a non-empty string with no \
+                         surrounding whitespace"
+                    )
+                })?;
+            if approver.starts_with(STEWARD_GATE_ACTOR_PREFIX) {
+                return Err(format!(
+                    "{GATE}.requested_approver must not be the steward's own actor id \
+                     ('{STEWARD_GATE_ACTOR_PREFIX}<realm>'): the steward raises these gates and \
+                     approves none of them"
+                ));
+            }
+            Some(approver.to_string())
+        }
+    };
+    let approval_timeout_ms = match object.get("approval_timeout_ms") {
+        None => None,
+        Some(value) => Some(
+            value
+                .as_u64()
+                .filter(|window| {
+                    (crate::runtime::GATING_APPROVAL_TIMEOUT_MIN_MS
+                        ..=crate::runtime::GATING_APPROVAL_TIMEOUT_MAX_MS)
+                        .contains(window)
+                })
+                .ok_or_else(|| {
+                    format!(
+                        "{GATE}.approval_timeout_ms must be an integer between {} and {}",
+                        crate::runtime::GATING_APPROVAL_TIMEOUT_MIN_MS,
+                        crate::runtime::GATING_APPROVAL_TIMEOUT_MAX_MS
+                    )
+                })?,
+        ),
+    };
+    Ok(GatewayPromotionGate {
+        requested_approver,
+        approval_timeout_ms,
+    })
+}
+
+// A promotion gate's window never outlasts the store's backstop for a
+// promotion nobody settled: a gate still open would otherwise decide a
+// promotion the store had already expired.
+const _: () = assert!(
+    crate::runtime::GATING_APPROVAL_TIMEOUT_MAX_MS
+        <= crate::memory::capabilities::GATED_PROMOTION_EXPIRY_MS
+);
 
 /// Compatibility parser for a parked public surface. Missing is handled by
 /// the caller; `false` and `{enabled:false}` remain accepted so upgrades do
@@ -12711,6 +14685,10 @@ impl InitSession {
                 "init_state": "accepted",
                 "init_id": init_id,
                 "provider_callback_timeout_ms": PROVIDER_CALLBACK_TIMEOUT.as_millis() as u64,
+                // How long the gateway waits for the host's answer to one
+                // host tool call (`callback/call_tool`). Wire-additive.
+                "host_tool_call_time_limit_ms":
+                    crate::host_tool_call::HOST_TOOL_CALL_TIME_LIMIT.as_millis() as u64,
                 "stdio_shutdown_handshake": true,
                 "stdio_shutdown_horizon_ms": self.shutdown_horizon_ms,
             }
@@ -13457,6 +15435,20 @@ impl StdioCallbackBridge {
         }
     }
 
+    /// Fail one pending callback whose SDK reply was refused before it was
+    /// parsed (it uses a key the JSON layer reserves for itself, or nests
+    /// deeper than a value is kept), instead of letting it wait out its
+    /// deadline. `message` is the refusal.
+    async fn fail_refused_callback_response(&self, id: &str, message: String) {
+        if let Some(tx) = self.state.lock().await.pending.remove(id) {
+            let _ = tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32600, "message": message },
+            }));
+        }
+    }
+
     async fn route_callback_response(&self, msg: Value) {
         let id = msg
             .get("id")
@@ -13488,11 +15480,181 @@ impl crate::identity_first::gateway_bridges::CallbackBridge for StdioCallbackBri
     }
 }
 
+/// How long a cut's notification may wait for room in the host's channel
+/// when the channel is full at the cut.
+const HOST_TOOL_CALL_CUT_NOTICE_BOUND: Duration = Duration::from_secs(5);
+
+/// What the stdio bridge does for the watch of one host tool call: it tells
+/// the host of a cut with a notification, and gives up the call's pending
+/// answer. Neither waits: both run where a wait is being given up.
+struct StdioHostToolCallChannel {
+    stdout_tx: mpsc::Sender<GatewayStdoutLine>,
+    state: Arc<Mutex<StdioCallbackState>>,
+    callback_id: String,
+}
+
+impl crate::host_tool_call::HostToolCallChannel for StdioHostToolCallChannel {
+    fn tell_cut(
+        &self,
+        scope_id: &str,
+        tool: &str,
+        cut: crate::host_tool_call::HostToolCallCut,
+    ) -> bool {
+        let notification =
+            crate::host_tool_call::cut_notification(&self.callback_id, scope_id, tool, cut);
+        let Ok(line) = serde_json::to_string(&notification) else {
+            return false;
+        };
+        match self.stdout_tx.try_send(GatewayStdoutLine::plain(line)) {
+            Ok(()) => true,
+            // The host's channel is full: the line follows as soon as it
+            // has room, without holding the caller that gives up its wait.
+            // A line that finds no room within the bound is dropped, and
+            // that is logged: the host was not told.
+            Err(mpsc::error::TrySendError::Full(line)) => {
+                let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+                    return false;
+                };
+                let stdout_tx = self.stdout_tx.clone();
+                let callback_id = self.callback_id.clone();
+                let (scope_id, tool) = (scope_id.to_string(), tool.to_string());
+                runtime.spawn(async move {
+                    let written =
+                        tokio::time::timeout(HOST_TOOL_CALL_CUT_NOTICE_BOUND, stdout_tx.send(line))
+                            .await;
+                    if !matches!(written, Ok(Ok(()))) {
+                        tracing::warn!(
+                            tool = %tool,
+                            scope_id = %scope_id,
+                            callback_id = %callback_id,
+                            bound_secs = HOST_TOOL_CALL_CUT_NOTICE_BOUND.as_secs(),
+                            "the host was not told that its tool call was cut: its channel had \
+                             no room for the notification within the bound"
+                        );
+                    }
+                });
+                true
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
+        }
+    }
+
+    fn give_up(&self) {
+        if let Ok(mut state) = self.state.try_lock() {
+            state.pending.remove(&self.callback_id);
+            return;
+        }
+        // The callback state is in use: the slot is removed right after.
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let state = Arc::clone(&self.state);
+            let callback_id = self.callback_id.clone();
+            runtime.spawn(async move {
+                state.lock().await.pending.remove(&callback_id);
+            });
+        }
+    }
+}
+
+#[async_trait]
+impl crate::host_tool_call::HostToolCalls for StdioCallbackBridge {
+    /// One `callback/call_tool` over stdio. The request names what the call
+    /// has left (`time_limit_ms`). The wait for the answer ends at the
+    /// gateway's host tool call limit; a wait that ends at a time bound is
+    /// logged and told to the host with `callback/call_tool/cut`
+    /// ([`crate::host_tool_call`]). A call that has too little time left is
+    /// not sent: no line is written for the host and no slot is kept for an
+    /// answer.
+    async fn call_host_tool(
+        &self,
+        scope_id: &str,
+        tool: &str,
+        mut params: Value,
+        bounds: crate::host_tool_call::HostToolCallBounds,
+    ) -> Result<Value, crate::host_tool_call::HostToolCallFailure> {
+        use crate::host_tool_call::{HostToolCallFailure, HostToolCallWatch};
+
+        if let Some(cut) = crate::host_tool_call::cut_unsent(scope_id, tool, &bounds) {
+            return Err(HostToolCallFailure::Cut(cut));
+        }
+        let id = self
+            .counter
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let id_str = format!("cb-{id}");
+        let (tx, mut rx) = oneshot::channel();
+        {
+            let mut state = self.state.lock().await;
+            if state.closed {
+                return Err(HostToolCallFailure::Bridge(
+                    "callback transport closed".to_string(),
+                ));
+            }
+            state.pending.insert(id_str.clone(), tx);
+        }
+        // From here the bridge keeps a slot for the call's answer. The watch
+        // gives it up whenever the wait ends without the host's answer, and
+        // reports the wait's end when a time bound of the call ended it.
+        let watch = HostToolCallWatch::new(
+            StdioHostToolCallChannel {
+                stdout_tx: self.stdout_tx.clone(),
+                state: Arc::clone(&self.state),
+                callback_id: id_str.clone(),
+            },
+            scope_id,
+            tool,
+            bounds,
+        );
+        params["time_limit_ms"] = json!(bounds.time_left_ms());
+        let request = json!({
+            "jsonrpc": "2.0",
+            "id": id_str,
+            "method": "callback/call_tool",
+            "params": params,
+        });
+        let line = serde_json::to_string(&request)
+            .map_err(|error| HostToolCallFailure::Bridge(error.to_string()))?;
+        // The request's admission to the host's channel keeps the bridge's
+        // wire deadline; the wait as a whole ends at the gateway's limit.
+        let wire_deadline = tokio::time::Instant::now() + PROVIDER_CALLBACK_TIMEOUT;
+        let answer = tokio::time::timeout(bounds.own_wait(), async {
+            self.send_callback(GatewayStdoutLine::plain(line), &mut rx, wire_deadline)
+                .await
+                .map_err(HostToolCallFailure::Bridge)?;
+            (&mut rx).await.map_err(|_| {
+                HostToolCallFailure::Bridge("callback response channel dropped".to_string())
+            })
+        })
+        .await;
+        match answer {
+            Ok(Ok(value)) => {
+                // The answer's router took the slot.
+                watch.settled();
+                match value.get("error") {
+                    Some(error) => Err(HostToolCallFailure::HostAnswered(
+                        error
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown")
+                            .to_string(),
+                    )),
+                    None => Ok(value.get("result").cloned().unwrap_or(Value::Null)),
+                }
+            }
+            // The bridge failed, which is no cut: the watch reports nothing,
+            // whatever bound has passed meanwhile, and gives the slot up.
+            Ok(Err(failure)) => {
+                watch.failed();
+                Err(failure)
+            }
+            Err(_) => Err(HostToolCallFailure::Cut(watch.cut_at_own_limit())),
+        }
+    }
+}
+
 /// One SDK-registered callback tool as it crosses the `callback/build_agent`
 /// response wire: a bare name string (legacy shape) or
-/// `{name, description?, input_schema?}` so the agent — and the live
-/// projection's `live_visible_tool_defs` — see the real argument schema
-/// instead of the permissive `{"type": "object"}` placeholder.
+/// `{name, description?, input_schema?, discovery?}`, so that the agent and
+/// the live projection's `live_visible_tool_defs` see the real argument
+/// schema instead of the permissive `{"type": "object"}` placeholder.
 struct CallbackToolSpec {
     name: String,
     description: Option<String>,
@@ -13501,6 +15663,9 @@ struct CallbackToolSpec {
     /// The installed artifact this tool's handler came from; verified against
     /// the host's installed artifacts before the build publishes any tool.
     artifact: Option<meerkat_core::ToolArtifactRef>,
+    /// Whether the tool is sent with every request or may wait behind the
+    /// member's deferred tool catalog. A bare name is inline.
+    discovery: CallbackToolDiscovery,
 }
 
 /// Typed outcome of the runtime-inbox backlog read behind the
@@ -13615,12 +15780,50 @@ impl GatewayRuntimeDelivery {
     }
 }
 
+/// Answers the blob store of a session by its id: the store of the
+/// session's mob, as the launch's session service resolves it.
+type SessionBlobStoreResolver = Arc<
+    dyn Fn(
+            meerkat_core::SessionId,
+        ) -> futures::future::BoxFuture<
+            'static,
+            Result<Arc<dyn meerkat_core::BlobStore>, SessionBlobStoreRefusal>,
+        > + Send
+        + Sync,
+>;
+
+/// Why the store of a session was not answered. Each holds the answering
+/// side's own words, which a caller hands on unchanged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SessionBlobStoreRefusal {
+    /// The session service holds no such session, live or committed: the
+    /// session has no store.
+    SessionNotHeld(String),
+    /// Every other refusal: a read that failed, the store's refusal of the
+    /// session's mob, a session service that has ended.
+    Other(String),
+}
+
+impl std::fmt::Display for SessionBlobStoreRefusal {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SessionNotHeld(said) | Self::Other(said) => formatter.write_str(said),
+        }
+    }
+}
+
 #[derive(Clone)]
 struct DetachedCallbackJobRuntime {
     realm_id: String,
     store: Arc<dyn meerkat::DetachedJobStore>,
     service: meerkat::DetachedJobService,
     blob_store: Arc<dyn meerkat_core::BlobStore>,
+    /// How the store of a session is found, once the launch that owns
+    /// this runtime said ([`Self::resolve_session_blob_stores_with`]):
+    /// what a session's jobs keep (a detached call's arguments, a
+    /// monitor's results) is kept in the session's own store, never in
+    /// another mob's. Shared by every clone.
+    session_blob_stores: Arc<std::sync::OnceLock<SessionBlobStoreResolver>>,
     runtime_inbox: Option<meerkat_runtime::RuntimeDeliveryInbox>,
     /// Latched on the first typed `Unsupported` answer to the runtime-inbox
     /// backlog read; the WARN naming the operation fires on that transition
@@ -13635,6 +15838,9 @@ struct DetachedCallbackJobRuntime {
     delivery_driver_started: Arc<AtomicBool>,
     monitor_recovery_completed: Arc<AtomicBool>,
     monitor_shell_config: Option<meerkat_tools::builtin::shell::ShellConfig>,
+    /// The host's limits on shell processes, which the monitor route takes
+    /// as the factories that build its members' sessions do.
+    monitor_limits: meerkat::ShellHostLimits,
     monitor_managers: Arc<Mutex<HashMap<String, Arc<meerkat_tools::builtin::shell::JobManager>>>>,
     callback_runners: Arc<std::sync::RwLock<BTreeSet<(String, String, String)>>>,
 }
@@ -13650,6 +15856,7 @@ impl DetachedCallbackJobRuntime {
             service: meerkat::DetachedJobService::new(Arc::clone(&store)),
             store,
             blob_store,
+            session_blob_stores: Arc::new(std::sync::OnceLock::new()),
             runtime_inbox: None,
             runtime_inbox_unsupported_announced: Arc::new(AtomicBool::new(false)),
             runtime_delivery: None,
@@ -13657,6 +15864,7 @@ impl DetachedCallbackJobRuntime {
             delivery_driver_started: Arc::new(AtomicBool::new(false)),
             monitor_recovery_completed: Arc::new(AtomicBool::new(false)),
             monitor_shell_config: None,
+            monitor_limits: meerkat::ShellHostLimits::default(),
             monitor_managers: Arc::new(Mutex::new(HashMap::new())),
             callback_runners: Arc::new(std::sync::RwLock::new(BTreeSet::new())),
         }
@@ -13689,6 +15897,14 @@ impl DetachedCallbackJobRuntime {
         self
     }
 
+    /// Give the monitor route the host's limits on shell processes: the
+    /// most operations of one session at once, and the limits its durable
+    /// job runtime holds. A runtime that is given none holds the defaults.
+    fn with_monitor_limits(mut self, limits: &meerkat::ShellHostLimits) -> Self {
+        self.monitor_limits = limits.clone();
+        self
+    }
+
     fn shell_delivery_projector(
         &self,
     ) -> Result<Arc<dyn meerkat_tools::builtin::shell::ShellJobDeliveryProjector>, String> {
@@ -13702,6 +15918,94 @@ impl DetachedCallbackJobRuntime {
         )))
     }
 
+    /// The launch says how the store of a session is found. The first
+    /// word stands.
+    fn resolve_session_blob_stores_with(&self, resolver: SessionBlobStoreResolver) {
+        let _ = self.session_blob_stores.set(resolver);
+    }
+
+    /// The store the jobs of the session `session_id` keep their blobs
+    /// in: the session's own where the launch said how it is found, and
+    /// this runtime's one store on a launch that keeps one for every
+    /// session. An error is the resolver's: the session has no store,
+    /// and nothing of it is kept in this runtime's own.
+    async fn blob_store_of(
+        &self,
+        session_id: &meerkat_core::SessionId,
+    ) -> Result<Arc<dyn meerkat_core::BlobStore>, String> {
+        self.session_blob_store(session_id)
+            .await
+            .map_err(|refusal| refusal.to_string())
+    }
+
+    /// [`Self::blob_store_of`], with the refusal as the resolver gave it:
+    /// for the caller that must tell a session the session service does not
+    /// hold from a store that could not be answered.
+    async fn session_blob_store(
+        &self,
+        session_id: &meerkat_core::SessionId,
+    ) -> Result<Arc<dyn meerkat_core::BlobStore>, SessionBlobStoreRefusal> {
+        match self.session_blob_stores.get() {
+            Some(resolve) => resolve(session_id.clone()).await,
+            None => Ok(Arc::clone(&self.blob_store)),
+        }
+    }
+
+    /// The session service's own words when it holds no session
+    /// `session_id`, live or committed. `None` for a session it holds, for a
+    /// launch that keeps one store for every session, and for a store that
+    /// was refused for another reason: that says nothing of the session.
+    async fn session_not_held(&self, session_id: &meerkat_core::SessionId) -> Option<String> {
+        match self.session_blob_store(session_id).await {
+            Err(SessionBlobStoreRefusal::SessionNotHeld(said)) => Some(said),
+            Ok(_) | Err(SessionBlobStoreRefusal::Other(_)) => None,
+        }
+    }
+
+    /// End the stored shell jobs and monitors of a session the session
+    /// service no longer holds. The session is over: nothing reads a result
+    /// of its jobs, no store is its own, and none of its jobs is run again.
+    /// Each of them that has not ended gets the end the jobs of an archived
+    /// session get (`end_session_shell_jobs`): it is cancelled as a job
+    /// whose origin session is over, a lapsed lease observed first. A job
+    /// whose attempt still holds its lease keeps the durable request until
+    /// that attempt reads it or its lease runs out.
+    ///
+    /// Returns whether every such job has ended.
+    ///
+    /// # Errors
+    /// The jobs could not be listed, or the store refused a job's end: the
+    /// caller asks again.
+    async fn end_shell_jobs_of_session_not_held(
+        &self,
+        session_id: &meerkat_core::SessionId,
+    ) -> Result<bool, String> {
+        let end = meerkat_tools::builtin::shell::end_session_shell_jobs(
+            Arc::clone(&self.store),
+            &self.realm_id,
+            session_id,
+            None,
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+        if !(end.cancelled.is_empty() && end.cancel_requested.is_empty()) {
+            tracing::warn!(
+                %session_id,
+                cancelled = end.cancelled.len(),
+                cancel_requested = end.cancel_requested.len(),
+                "the session service holds no such session: its stored shell jobs and \
+                 monitors are ended as cancelled and are not run again"
+            );
+        }
+        if let Some((job_id, refused)) = end.unanswered.first() {
+            return Err(format!(
+                "the end of job {job_id} of session {session_id}, which the session service \
+                 does not hold, was refused: {refused}"
+            ));
+        }
+        Ok(end.cancel_requested.is_empty())
+    }
+
     async fn monitor_manager(
         &self,
         session_id: &meerkat_core::SessionId,
@@ -13711,17 +16015,23 @@ impl DetachedCallbackJobRuntime {
         if let Some(manager) = managers.get(&key) {
             return Ok(Arc::clone(manager));
         }
-        let config = self.monitor_shell_config.clone().ok_or_else(|| {
+        let mut config = self.monitor_shell_config.clone().ok_or_else(|| {
             "monitors/start requires shell tooling to be enabled for this Meta runtime".to_string()
         })?;
+        // The host's limits, as the factories give them to a session's own
+        // tools: the most operations of one session at once, and the limits
+        // of the durable job runtime.
+        config.max_concurrent_processes = self.monitor_limits.max_concurrent_processes;
+        let blob_store = self.blob_store_of(session_id).await?;
         let durable = meerkat_tools::builtin::shell::DurableShellJobRuntime::new(
             self.realm_id.clone(),
             session_id.clone(),
             Arc::clone(&self.store),
-            Arc::clone(&self.blob_store),
+            blob_store,
             self.shell_delivery_projector()?,
         )
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| error.to_string())?
+        .with_job_limits(self.monitor_limits.jobs.clone());
         let manager = Arc::new(
             meerkat_tools::builtin::shell::JobManager::new(config)
                 .with_durable_job_runtime(durable)
@@ -13793,12 +16103,41 @@ impl DetachedCallbackJobRuntime {
                 (session_id.to_string(), session_id)
             })
             .collect::<BTreeMap<_, _>>();
+        // A session the session service no longer holds has no store, so it
+        // gets no manager and none of its jobs is run again: each of its
+        // stored jobs that has not ended is ended here, and the sessions
+        // listed after it are still recovered on this pass. Recovery is
+        // complete once every session the service holds is recovered and no
+        // job of another is left to end. Every other failure ends the pass,
+        // which the delivery driver runs again.
+        let mut ends_owed = false;
+        let mut end_refused = None;
         for session_id in sessions.into_values() {
-            self.monitor_manager(&session_id)
-                .await?
+            let manager = match self.monitor_manager(&session_id).await {
+                Ok(manager) => manager,
+                Err(error) => {
+                    if self.session_not_held(&session_id).await.is_none() {
+                        return Err(error);
+                    }
+                    match self.end_shell_jobs_of_session_not_held(&session_id).await {
+                        Ok(all_ended) => ends_owed |= !all_ended,
+                        Err(refused) => {
+                            end_refused.get_or_insert(refused);
+                        }
+                    }
+                    continue;
+                }
+            };
+            manager
                 .list_jobs()
                 .await
                 .map_err(|error| error.to_string())?;
+        }
+        if let Some(refused) = end_refused {
+            return Err(refused);
+        }
+        if ends_owed {
+            return Ok(());
         }
         self.monitor_recovery_completed
             .store(true, Ordering::Release);
@@ -14059,6 +16398,7 @@ impl CallbackToolSpec {
                 input_schema: None,
                 execution: ToolExecutionContract::default(),
                 artifact: None,
+                discovery: CallbackToolDiscovery::default(),
             });
         }
         let Some(object) = value.as_object() else {
@@ -14108,12 +16448,14 @@ impl CallbackToolSpec {
                     .map_err(|error| format!("tool '{name}' artifact is invalid: {error}"))?,
             ),
         };
+        let discovery = CallbackToolDiscovery::of_wire_tool(&name, object)?;
         Ok(Self {
             name,
             description,
             input_schema,
             execution,
             artifact,
+            discovery,
         })
     }
 }
@@ -14199,7 +16541,7 @@ impl CallbackToolDispatcher {
         tools: Vec<CallbackToolSpec>,
         detached_jobs: Option<DetachedCallbackJobRuntime>,
     ) -> Self {
-        let entries: Vec<(Arc<ToolDef>, ToolExecutionContract)> = tools
+        let entries: Vec<(Arc<ToolDef>, ToolExecutionContract, CallbackToolDiscovery)> = tools
             .into_iter()
             .map(|tool| {
                 (
@@ -14223,17 +16565,23 @@ impl CallbackToolDispatcher {
                         }),
                     }),
                     tool.execution,
+                    tool.discovery,
                 )
             })
             .collect();
         let tool_defs = entries
             .iter()
-            .map(|(tool, _)| Arc::clone(tool))
+            .map(|(tool, _, _)| Arc::clone(tool))
             .collect::<Vec<_>>();
+        // A tool that opted into discovery is a deferred entry, owned by the
+        // SDK host's callback source; every other tool is the inline entry it
+        // always was.
         let tool_catalog = entries
             .into_iter()
-            .map(|(tool, execution)| {
-                ToolCatalogEntry::session_inline(tool, true).with_execution_contract(execution)
+            .map(|(tool, execution, discovery)| {
+                discovery
+                    .catalog_entry(tool)
+                    .with_execution_contract(execution)
             })
             .collect::<Vec<_>>();
         let reconcile_registered_catalog = detached_jobs
@@ -14250,19 +16598,26 @@ impl CallbackToolDispatcher {
     }
 
     /// Send one `callback/call_tool` request for `call`, naming `requester`
-    /// when the run it serves has one, and turn the SDK host's answer into
-    /// the call's result.
+    /// when the run it serves has one, wait for the SDK host's answer within
+    /// the call's time `bounds`, and turn the answer into the call's result.
     async fn call_tool(
         &self,
         call: ToolCallView<'_>,
         requester: Option<&meerkat_core::TurnRequester>,
+        bounds: crate::host_tool_call::HostToolCallBounds,
     ) -> Result<ToolDispatchOutcome, ToolError> {
+        use crate::host_tool_call::HostToolCalls as _;
+
         let params = crate::identity_first::gateway_bridges::callback_call_tool_params(
             &self.scope_id,
             call,
             requester,
         )?;
-        match self.bridge.call("callback/call_tool", params).await {
+        match self
+            .bridge
+            .call_host_tool(&self.scope_id, call.name, params, bounds)
+            .await
+        {
             Ok(result) => Ok(ToolResult {
                 host_metadata: Default::default(),
                 tool_use_id: call.id.to_string(),
@@ -14273,16 +16628,7 @@ impl CallbackToolDispatcher {
                 settlement_failures: Vec::new(),
             }
             .into()),
-            Err(err) => Ok(ToolResult {
-                host_metadata: Default::default(),
-                tool_use_id: call.id.to_string(),
-                content: vec![ContentBlock::Text {
-                    text: format!("Tool execution failed: {err}"),
-                }],
-                is_error: true,
-                settlement_failures: Vec::new(),
-            }
-            .into()),
+            Err(failure) => Ok(crate::host_tool_call::failure_outcome(call, failure)),
         }
     }
 
@@ -14303,7 +16649,14 @@ impl CallbackToolDispatcher {
         // The blob contract carries base64-encoded bytes: store the base64 of
         // the exact argument bytes the call carried.
         let specification = runtime
-            .blob_store
+            .blob_store_of(&spec.origin_session_id)
+            .await
+            .map_err(|error| {
+                ToolError::execution_failed(format!(
+                    "the calling session has no store for a detached callback specification: \
+                     {error}"
+                ))
+            })?
             .put_artifact(
                 CALLBACK_ARGUMENTS_MEDIA_TYPE,
                 &base64::engine::general_purpose::STANDARD.encode(call.args.get().as_bytes()),
@@ -14352,6 +16705,11 @@ impl CallbackToolDispatcher {
 
     /// Rehydrate exact committed authority. Offering an attempt to the host
     /// never claims, retries, or advances its fence.
+    ///
+    /// A cancel request stands until the job ends: a job of this dispatcher
+    /// that is lost, or that waits for a retry, with its request standing
+    /// is ended cancelled first, before the host is asked anything and
+    /// before a job is started.
     async fn reconcile_detached_jobs(&self) -> Result<(), String> {
         let Some(runtime) = self.detached_jobs.clone() else {
             return Ok(());
@@ -14362,6 +16720,8 @@ impl CallbackToolDispatcher {
         if runtime.launch_is_candidate() {
             return Ok(());
         }
+        self.end_detached_jobs_whose_cancel_request_stands(&runtime)
+            .await?;
         let jobs = runtime.store.list_all(usize::MAX).await.map_err(|error| {
             format!("failed to enumerate detached callbacks for reconciliation: {error}")
         })?;
@@ -14457,17 +16817,29 @@ impl CallbackToolDispatcher {
                         .map_err(|e| e.to_string())?,
                     fence: meerkat::FenceToken::new(attempt.authority.fence),
                 };
-                match runtime
+                let lost = match runtime
                     .service
                     .observe_lease_expired(&job_id, write, now_ms)
                     .await
                 {
-                    Ok(_) => {}
+                    Ok(lost) => lost,
                     Err(
                         meerkat::DetachedJobError::StaleRevision { .. }
                         | meerkat::DetachedJobError::InvalidTransition { .. },
                     ) => continue,
                     Err(error) => return Err(error.to_string()),
+                };
+                // A cancel requested before the worker was lost is still
+                // the job's intent: it ends cancelled, before the loss is
+                // classified or a retry is considered, and the pass goes on
+                // to the attempts after it.
+                if lost.cancel_requested {
+                    runtime
+                        .service
+                        .request_cancel(&job_id)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    continue;
                 }
                 match attempt.restart_class {
                     meerkat_contracts::JobRestartClass::NonResumable => {
@@ -14517,10 +16889,18 @@ impl CallbackToolDispatcher {
         self.start_due_detached_jobs().await
     }
 
+    /// Start the queued and the retry-scheduled callback jobs this
+    /// dispatcher owns, each at its due time. A job whose cancel request
+    /// stands is ended first and gets no start: the reconcile that calls
+    /// this pass may have waited for the host's answer since its own
+    /// ending, and a record that came to that form meanwhile is not left
+    /// waiting for its due time.
     async fn start_due_detached_jobs(&self) -> Result<(), String> {
         let Some(runtime) = self.detached_jobs.clone() else {
             return Ok(());
         };
+        self.end_detached_jobs_whose_cancel_request_stands(&runtime)
+            .await?;
         let now_ms = callback_unix_time_ms()?;
         let jobs = runtime.store.list_all(usize::MAX).await.map_err(|error| {
             format!("failed to enumerate detached callbacks for runnable work: {error}")
@@ -14548,6 +16928,48 @@ impl CallbackToolDispatcher {
                     tracing::warn!(%error, "runnable detached callback start did not complete");
                 }
             });
+        }
+        Ok(())
+    }
+
+    /// End this dispatcher's own callback jobs whose cancel request stands
+    /// and that no worker holds: a lost job, and a job that waits for a
+    /// retry. A retry is refused to a job whose cancel was requested, so
+    /// only a record written before that refusal existed waits for one with
+    /// its request set. Neither has a live attempt to ask and neither is
+    /// offered to the host, so no callback is sent: the plain cancel request
+    /// ends it. Called by an authoritative launch's passes only (a candidate
+    /// launch returns before them and ends nothing).
+    async fn end_detached_jobs_whose_cancel_request_stands(
+        &self,
+        runtime: &DetachedCallbackJobRuntime,
+    ) -> Result<(), String> {
+        let jobs = runtime.store.list_all(usize::MAX).await.map_err(|error| {
+            format!(
+                "failed to enumerate detached callbacks with a standing cancel request: {error}"
+            )
+        })?;
+        for job in jobs.iter().filter(|job| {
+            job.spec.realm_id == runtime.realm_id
+                && self.owns_detached_callback_spec(&job.spec)
+                && job.machine_state.cancel_requested
+                && matches!(
+                    job.machine_state.lifecycle_phase,
+                    meerkat::JobPhase::LossObserved | meerkat::JobPhase::RetryScheduled
+                )
+        }) {
+            match runtime.service.request_cancel(&job.job_id).await {
+                Ok(_) => {}
+                // The machine does not take the stored record: it is left
+                // as it is and named by its id, and the pass goes on.
+                Err(meerkat::DetachedJobError::InvalidTransition { .. }) => {
+                    tracing::warn!(
+                        job_id = %job.job_id,
+                        "a detached callback job whose cancel request stands was not ended"
+                    );
+                }
+                Err(error) => return Err(error.to_string()),
+            }
         }
         Ok(())
     }
@@ -14689,17 +17111,28 @@ async fn reconcile_missing_callback_after_lease(
                 .map_err(|error| error.to_string())?,
             fence: meerkat::FenceToken::new(authority.fence),
         };
-        match runtime
+        let lost = match runtime
             .service
             .observe_lease_expired(&job_id, write, now_ms)
             .await
         {
-            Ok(_) => {}
+            Ok(lost) => lost,
             Err(
                 meerkat::DetachedJobError::StaleRevision { .. }
                 | meerkat::DetachedJobError::InvalidTransition { .. },
             ) => return Ok(()),
             Err(error) => return Err(error.to_string()),
+        };
+        // A cancel requested before the worker was lost is still the job's
+        // intent: it ends cancelled, before the loss is classified or a
+        // retry is considered, and no attempt of it is started again.
+        if lost.cancel_requested {
+            runtime
+                .service
+                .request_cancel(&job_id)
+                .await
+                .map_err(|error| error.to_string())?;
+            return Ok(());
         }
         let retry = match current.spec.restart_class {
             meerkat::RestartClass::NonResumable => {
@@ -14774,11 +17207,10 @@ impl AgentToolDispatcher for CallbackToolDispatcher {
             .ok_or_else(|| meerkat_core::ToolExecutionResolutionError::NotFound {
                 tool_name: call.name.to_string(),
             })?;
+        // The gateway's host tool call limit, as its contribution to the
+        // call's deadline chain ([`crate::host_tool_call`]).
         let resolution_context =
-            resolution_context.with_deadline(ToolDeadlineContributor::finite(
-                ToolDeadlineOwner::ToolInternal,
-                Duration::from_mins(2),
-            ))?;
+            resolution_context.with_deadline(crate::host_tool_call::deadline_contributor())?;
         entry
             .execution
             .resolve_default(resolution_context.deadlines().clone())
@@ -14786,7 +17218,12 @@ impl AgentToolDispatcher for CallbackToolDispatcher {
     }
 
     async fn dispatch(&self, call: ToolCallView<'_>) -> Result<ToolDispatchOutcome, ToolError> {
-        self.call_tool(call, None).await
+        self.call_tool(
+            call,
+            None,
+            crate::host_tool_call::HostToolCallBounds::of_limit(None),
+        )
+        .await
     }
 
     /// A `callback/call_tool` request that names the original requester of
@@ -14796,7 +17233,12 @@ impl AgentToolDispatcher for CallbackToolDispatcher {
         call: ToolCallView<'_>,
         context: &meerkat_core::ToolDispatchContext,
     ) -> Result<ToolDispatchOutcome, ToolError> {
-        self.call_tool(call, context.requester()).await
+        self.call_tool(
+            call,
+            context.requester(),
+            crate::host_tool_call::HostToolCallBounds::of_limit(Some(context)),
+        )
+        .await
     }
 
     async fn dispatch_resolved_with_context(
@@ -14806,7 +17248,15 @@ impl AgentToolDispatcher for CallbackToolDispatcher {
         plan: &meerkat_core::ResolvedToolExecutionPlan,
     ) -> Result<ToolDispatchOutcome, ToolError> {
         match plan.mode() {
-            ToolExecutionMode::Fast => self.dispatch_with_context(call, context).await,
+            // The call's time bounds are those of its resolved plan.
+            ToolExecutionMode::Fast => {
+                self.call_tool(
+                    call,
+                    context.requester(),
+                    crate::host_tool_call::HostToolCallBounds::of_plan(context, plan),
+                )
+                .await
+            }
             ToolExecutionMode::Detached => self.submit_detached(call, context, plan).await,
             ToolExecutionMode::Streaming => Err(ToolError::unavailable(
                 call.name,
@@ -14936,7 +17386,7 @@ async fn resubmit_under_recorded_arguments(
             meerkat::DetachedJobError::SubmissionConflict.to_string(),
         ));
     };
-    if read_callback_arguments(runtime, &recorded_ref)
+    if read_callback_arguments(runtime, &admitted.spec.origin_session_id, &recorded_ref)
         .await
         .map_err(ToolError::execution_failed)?
         != *arguments
@@ -14957,10 +17407,19 @@ async fn resubmit_under_recorded_arguments(
 /// Read the retained arguments of a detached callback job.
 async fn read_callback_arguments(
     runtime: &DetachedCallbackJobRuntime,
+    session_id: &meerkat_core::SessionId,
     reference: &meerkat::RunnerSpecificationRef,
 ) -> Result<Value, String> {
-    let payload = runtime
-        .blob_store
+    read_callback_arguments_in(&*runtime.blob_store_of(session_id).await?, reference).await
+}
+
+/// Read the retained arguments of a detached callback job from `store`, its
+/// session's own.
+async fn read_callback_arguments_in(
+    store: &dyn meerkat_core::BlobStore,
+    reference: &meerkat::RunnerSpecificationRef,
+) -> Result<Value, String> {
+    let payload = store
         .get(&meerkat_core::BlobId::new(reference.as_str()))
         .await
         .map_err(|error| error.to_string())?;
@@ -15076,6 +17535,22 @@ async fn start_detached_callback_attempt(
         .await
         .map_err(|error| error.to_string())?
         .ok_or_else(|| format!("detached callback job {job_id} disappeared after submission"))?;
+    // A cancel request stands until the job ends. A record that waits for a
+    // retry with its request set is ended by that request and is not
+    // claimed: the claim would start an attempt with the request cleared.
+    // Every start of a callback attempt passes here (after a submit, from
+    // the start pass, from the lease tracker after it scheduled a retry,
+    // and from `jobs/retry`), before anything else is read for the attempt.
+    if stored.machine_state.lifecycle_phase == meerkat::JobPhase::RetryScheduled
+        && stored.machine_state.cancel_requested
+    {
+        return runtime
+            .service
+            .request_cancel(&job_id)
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string());
+    }
     let claimed_at_ms = callback_unix_time_ms()?;
     let runnable = stored.machine_state.lifecycle_phase == meerkat::JobPhase::Queued
         || (stored.machine_state.lifecycle_phase == meerkat::JobPhase::RetryScheduled
@@ -15086,6 +17561,33 @@ async fn start_detached_callback_attempt(
     if !runnable {
         return Ok(());
     }
+    // The job's arguments are kept in its session's own store, so that store
+    // is found before anything is claimed. A session the session service no
+    // longer holds has none and its job is not run: the job ends as one
+    // whose origin session is over, with nothing claimed. A store refused
+    // for any other reason claims nothing either, and the job stays as it
+    // is for the next start.
+    let arguments_store = match runtime
+        .session_blob_store(&stored.spec.origin_session_id)
+        .await
+    {
+        Ok(store) => store,
+        Err(SessionBlobStoreRefusal::SessionNotHeld(_)) => {
+            runtime
+                .service
+                .request_cancel_for_archived_origin(&job_id)
+                .await
+                .map_err(|error| error.to_string())?;
+            tracing::warn!(
+                %job_id,
+                session_id = %stored.spec.origin_session_id,
+                "the session service holds no such session: its stored callback job is ended \
+                 as cancelled and is not run"
+            );
+            return Ok(());
+        }
+        Err(refusal @ SessionBlobStoreRefusal::Other(_)) => return Err(refusal.to_string()),
+    };
     let lease_expires_at_ms = claimed_at_ms
         .checked_add(120_000)
         .ok_or_else(|| "detached callback lease timestamp overflowed".to_string())?;
@@ -15120,7 +17622,7 @@ async fn start_detached_callback_attempt(
         .runner_specification_ref
         .as_ref()
         .ok_or_else(|| format!("detached callback job {job_id} has no runner specification"))?;
-    let arguments = read_callback_arguments(&runtime, specification_ref).await?;
+    let arguments = read_callback_arguments_in(&*arguments_store, specification_ref).await?;
     let credential_scopes = stored
         .spec
         .credential_context_refs
@@ -15312,15 +17814,35 @@ async fn handle_callback_job_rpc(
                     stored.spec.runner.name(),
                     "meerkat.shell" | "meerkat.monitor_script"
                 ) {
-                    let manager = runtime
+                    match runtime
                         .monitor_manager(&stored.spec.origin_session_id)
-                        .await?;
-                    manager
-                        .cancel_job(&meerkat_tools::builtin::shell::JobId::from_string(
-                            job_id.to_string(),
-                        ))
                         .await
-                        .map_err(|error| error.to_string())?;
+                    {
+                        Ok(manager) => {
+                            manager
+                                .cancel_job(&meerkat_tools::builtin::shell::JobId::from_string(
+                                    job_id.to_string(),
+                                ))
+                                .await
+                                .map_err(|error| error.to_string())?;
+                        }
+                        // A session the session service no longer holds has
+                        // no manager. Its jobs are ended where they are met,
+                        // as the recovery of stored jobs ends them, and the
+                        // answer is the job's record.
+                        Err(error) => {
+                            if runtime
+                                .session_not_held(&stored.spec.origin_session_id)
+                                .await
+                                .is_none()
+                            {
+                                return Err(error);
+                            }
+                            runtime
+                                .end_shell_jobs_of_session_not_held(&stored.spec.origin_session_id)
+                                .await?;
+                        }
+                    }
                 } else {
                     let snapshot = runtime
                         .service
@@ -15440,6 +17962,26 @@ async fn handle_callback_job_rpc(
                     stored.spec.runner.name(),
                     "meerkat.shell" | "meerkat.monitor_script"
                 );
+                // Whatever would run the job again is found before the retry
+                // is recorded: a job of a session the session service no
+                // longer holds is not run again, so its retry is refused
+                // with nothing recorded.
+                let manager = if shell_owned {
+                    Some(
+                        runtime
+                            .monitor_manager(&stored.spec.origin_session_id)
+                            .await?,
+                    )
+                } else {
+                    if runtime.owns_callback_job(&stored.spec)
+                        && let Some(not_held) = runtime
+                            .session_not_held(&stored.spec.origin_session_id)
+                            .await
+                    {
+                        return Err(not_held);
+                    }
+                    None
+                };
                 runtime
                     .service
                     .schedule_retry(&job_id, params.retry_due_at_ms)
@@ -15447,10 +17989,7 @@ async fn handle_callback_job_rpc(
                     .map_err(|error| error.to_string())?;
                 let now = callback_unix_time_ms()?;
                 let delay_ms = params.retry_due_at_ms.saturating_sub(now);
-                if shell_owned {
-                    let manager = runtime
-                        .monitor_manager(&stored.spec.origin_session_id)
-                        .await?;
+                if let Some(manager) = manager {
                     let public_job_id =
                         meerkat_tools::builtin::shell::JobId::from_string(job_id.to_string());
                     tokio::spawn(async move {
@@ -16250,6 +18789,22 @@ impl SessionAgentBuilder for StdioCallbackAgentBuilder {
         self.inner.instruction_lowering_for_identity(identity).await
     }
 
+    // Forwarded: the inner factory builder builds every agent and records a
+    // named auth binding stamped with the realm that declares it, so it is
+    // the builder that tells that form. This wrapper resolves no binding.
+    // The trait's default answers that there is no other form, and a session
+    // service over this builder would then compare the named form alone: a
+    // live session that recorded an inherited binding under its owning realm
+    // would not be recognised as running the binding its member names. The
+    // answer is the inner builder's, unchanged: its resolved form, and its
+    // own error for a binding it refuses.
+    async fn recorded_auth_binding(
+        &self,
+        auth_binding: &meerkat_core::AuthBindingRef,
+    ) -> Result<Option<meerkat_core::AuthBindingRef>, SessionError> {
+        self.inner.recorded_auth_binding(auth_binding).await
+    }
+
     async fn abort_absent_session_compaction_stages(
         &self,
         session_id: &meerkat_core::SessionId,
@@ -16274,6 +18829,28 @@ impl SessionAgentBuilder for StdioCallbackAgentBuilder {
         // owed compaction projections finalizes into.
         self.inner
             .finalize_absent_session_compaction_stages(session_id, projections)
+            .await
+    }
+
+    // Forwarded: the inner factory builder holds the detached-job store its
+    // builds record a session's background shell jobs in. The trait's
+    // default ends nothing, and a retired member's jobs would then run on.
+    async fn end_archived_session_background_work(
+        &self,
+        session: &meerkat_core::Session,
+        deadline: meerkat_core::time_compat::Instant,
+    ) -> Result<(), SessionError> {
+        self.inner
+            .end_archived_session_background_work(session, deadline)
+            .await
+    }
+
+    async fn archived_session_background_work_not_ended(
+        &self,
+        session: &meerkat_core::Session,
+    ) -> Result<Option<Vec<String>>, SessionError> {
+        self.inner
+            .archived_session_background_work_not_ended(session)
             .await
     }
 
@@ -18163,6 +20740,13 @@ impl GatewayRunResources {
 }
 
 fn decode_gateway_init_request(line: &str) -> Result<Value, String> {
+    // The init line is the first JSON this gateway takes from outside. A
+    // line that uses a key the JSON layer reserves for itself, or nests
+    // deeper than a value is kept, is refused
+    // before it is parsed, under its own id when that can be read.
+    if let Some(refused) = meerkat::surface::RefusedJsonRpcLine::of(line) {
+        return Err(crate::reserved_json_keys::json_rpc_refusal(&refused).to_string());
+    }
     let request: Value = serde_json::from_str(line).map_err(|error| {
         json!({
             "jsonrpc": "2.0",
@@ -18218,6 +20802,36 @@ async fn read_gateway_stdin<R: tokio::io::AsyncBufRead + Unpin>(
         }
         let trimmed = line.trim();
         if trimmed.is_empty() {
+            continue;
+        }
+        // A line in which an object uses a key the JSON layer reserves for
+        // itself, or whose arrays and objects nest deeper than a value is
+        // kept, is refused here, before it is parsed, and is never queued.
+        // It is never skipped in silence: a request is answered under its
+        // own id, a line whose id cannot be read with a null id, and a
+        // callback response fails its callback now. A notification has
+        // nobody to answer. The line itself is not logged.
+        if let Some(refused) = meerkat::surface::RefusedJsonRpcLine::of(trimmed) {
+            tracing::warn!(
+                bytes = trimmed.len(),
+                kind = ?refused.kind(),
+                refusal = %refused.message(),
+                "refused a stdin line before it was parsed"
+            );
+            match refused.kind() {
+                meerkat::surface::RefusedJsonRpcLineKind::Response => {
+                    if let Some(id) = refused.id().and_then(Value::as_str) {
+                        bridge
+                            .fail_refused_callback_response(id, refused.message())
+                            .await;
+                    }
+                }
+                meerkat::surface::RefusedJsonRpcLineKind::Notification => {}
+                _ => {
+                    let answer = crate::reserved_json_keys::json_rpc_refusal(&refused).to_string();
+                    let _ = stdout_tx.send(GatewayStdoutLine::plain(answer)).await;
+                }
+            }
             continue;
         }
         let msg: Value = match serde_json::from_str(trimmed) {
@@ -18462,6 +21076,16 @@ async fn run_persistent_inner(
     // everything. Shared with meta_gateway so the two gateways cannot
     // drift on observability posture.
     crate::gateway_composition::init_gateway_tracing(GATEWAY_TRACING_TARGET);
+
+    // The host's limits on its members' shell processes, read once from the
+    // four operational variables. A variable that is set to something the
+    // host cannot take refuses the launch before any init request is read:
+    // it is never ignored and never replaced by the default. The launching
+    // process reads the refusal as an id-less error on the protocol channel.
+    let shell_limits = meerkat::ShellHostLimits::from_host_environment()
+        .map_err(|refusal| fail_init(&Value::Null, -32603, refusal.to_string()))?;
+    // The limits in force, as every member session's factory is given them.
+    tracing::info!("{shell_limits}");
 
     let stdin = tokio::io::stdin();
     let mut reader = BufReader::new(stdin);
@@ -18795,10 +21419,11 @@ external_addressable = true
     // anything durable is touched or any factory is built, and neither falls
     // back to the default configuration or the default binding.
     if let Some(realm) = gateway_options.native_realm.as_ref() {
-        let config = crate::native_realm::read_native_realm_config(realm)
+        let (config, workgraph_attention) = crate::native_realm::read_native_realm_host(realm)
             .await
             .map_err(|refusal| fail_member_route(&request_id, &refusal))?;
         gateway_options.host_config = Some(config);
+        gateway_options.host_workgraph_attention = workgraph_attention;
     }
     if let Some(binding) = gateway_options.member_auth_binding.clone() {
         let recorded = crate::native_realm::validate_member_auth_binding(
@@ -18943,6 +21568,19 @@ external_addressable = true
     // closes and settles before cleanup is reported (see
     // `crate::member_mcp_custody`).
     let member_mcp_custody = crate::member_mcp_custody::MemberMcpCustody::new();
+    // Whether this state directory was in use before this start: the durable
+    // mob store's file is there now, before any store opens. Read here,
+    // because every later moment finds the file this start itself made. With
+    // in-memory mob storage the question has no such answer and stays
+    // unanswered. It is read for the report of the trust this start is
+    // missing and decides nothing.
+    let mob_store_was_there = persistent_state.is_some()
+        && !gateway_options.mob.mob_storage_ephemeral
+        && storage_layout.event_log_db().exists();
+    // The signing key's path, when this start mints the key over a state
+    // directory that was already in use: set where the key is loaded, and
+    // handed to the report of the trust this start is missing.
+    let mut minted_key_over_used_state: Option<PathBuf> = None;
     // One Meta runtime per state directory: claim it before any store opens
     // in it. The claim lives with this run's resources, which drop after the
     // runtime is shut down.
@@ -19381,8 +22019,15 @@ external_addressable = true
                     ));
                 }
             };
-        let blob_store: Arc<dyn meerkat_core::BlobStore> =
-            Arc::new(Base64BlobStoreAdapter::new(binary_blob_store.clone()));
+        // The launch's store, and beside it one store for each mob this
+        // host creates, in the directory the launch keeps for that mob: the
+        // session service, the runtime machine and the job runtime are all
+        // given this one face, which answers a mob's own store for that
+        // mob's members.
+        let host_blob_stores = crate::host_blob_stores::HostBlobStores::over_directory(Arc::new(
+            Base64BlobStoreAdapter::new(binary_blob_store.clone()),
+        ));
+        let blob_store: Arc<dyn meerkat_core::BlobStore> = host_blob_stores.core();
         // The typed source of the repair commands in a session repair hold:
         // the exact database this launch opened.
         let runtime_store_locator = Some(crate::storage_health::RuntimeStoreLocator::SqliteFile {
@@ -19393,6 +22038,10 @@ external_addressable = true
         let adapter = Arc::new(
             crate::mob_handle_runtime::persistent_runtime_machine(
                 Arc::clone(&runtime_store),
+                // A session's driver is given its session's own store by
+                // the session service; until then it has the launch's, as
+                // every session's driver had before a host kept a mob's
+                // blobs apart.
                 Arc::clone(&blob_store),
                 grant_configuration,
             )
@@ -19413,8 +22062,27 @@ external_addressable = true
         let mut factory = AgentFactory::new(state_path)
             .builtins(false)
             .shell(shell)
+            .with_shell_limits(shell_limits.clone())
             .comms(true)
             .mcp_apps(gateway_options.console_ui.mcp_apps_sandbox_url.is_some());
+        // The state directory is the members' runtime root: Meerkat keeps
+        // the record of each process a member's tool starts under it, so a
+        // start that follows a kill stops what the killed process left
+        // running and answers a shell call that was in flight as
+        // interrupted, in place of running it again. The root's two other
+        // readers (the skill repositories' root and the realm scope root)
+        // fell back to this same directory before.
+        //
+        // A candidate launch takes no root. Giving one starts the sweep that
+        // stops and records the processes of every session under it, and a
+        // candidate acts nowhere; it builds no member, so it has no call of
+        // its own to record.
+        if gateway_options
+            .composition_authority
+            .speaks_for_composition()
+        {
+            factory = factory.runtime_root(state_path);
+        }
         // This launch's provider credential store replaces the process
         // default before the host composes the factory (its host auth service
         // and realm MCP installation read it) and before the factory is
@@ -19572,8 +22240,12 @@ external_addressable = true
         // bootstrap spec (mob-executor attention overlays + child-mob
         // inheritance), the schedule host, and the RPC surface. The
         // state dir travels along for the cross-process admission
-        // sidecar (a durable store is shareable across processes).
-        let (workgraph, workgraph_slot) = match &gateway_options.workgraph {
+        // sidecar (a durable store is shareable across processes). The
+        // register's store is the same store: the launch keeps it for the
+        // members' register tools, which it offers only where
+        // runtime_options.work_register_tools says so.
+        let mut work_register_store: Option<Arc<dyn meerkat::WorkRegisterStore>> = None;
+        let (opened_workgraph, workgraph_slot) = match &gateway_options.workgraph {
             GatewayWorkgraphOption::Disabled => (
                 None,
                 crate::storage_health::StorageSlotSummary::declared_ephemeral(
@@ -19583,18 +22255,22 @@ external_addressable = true
                 ),
             ),
             GatewayWorkgraphOption::Enabled => {
-                match crate::workgraph_wiring::attach_workgraph_tools_reporting(
-                    &inner_builder,
-                    storage_layout.state_dir(),
-                    &schedule_owner_id,
-                ) {
-                    Ok((service, slot)) => (
-                        Some((service, slot, storage_layout.state_dir().to_path_buf())),
-                        crate::storage_health::StorageSlotSummary::persistent(
-                            "workgraph",
-                            "SqliteWorkGraphStore",
-                        ),
-                    ),
+                match crate::workgraph_wiring::WorkGraphStores::open(storage_layout.state_dir()) {
+                    Ok(stores) => {
+                        let service = stores.service_for_host(
+                            &schedule_owner_id,
+                            Some(storage_layout.state_dir()),
+                            &gateway_options.host_workgraph_attention,
+                        );
+                        work_register_store = Some(stores.register());
+                        (
+                            Some((service, storage_layout.state_dir().to_path_buf())),
+                            crate::storage_health::StorageSlotSummary::persistent(
+                                "workgraph",
+                                "SqliteWorkGraphStore",
+                            ),
+                        )
+                    }
                     Err(error) => (
                         None,
                         crate::storage_health::StorageSlotSummary::degraded(
@@ -19609,18 +22285,22 @@ external_addressable = true
                 // Open failure keeps the boot-without-workgraph posture
                 // (health-visible as a degraded slot).
                 let _ = std::fs::create_dir_all(dir);
-                match crate::workgraph_wiring::attach_workgraph_tools_reporting(
-                    &inner_builder,
-                    dir,
-                    &schedule_owner_id,
-                ) {
-                    Ok((service, slot)) => (
-                        Some((service, slot, dir.clone())),
-                        crate::storage_health::StorageSlotSummary::persistent(
-                            "workgraph",
-                            "SqliteWorkGraphStore",
-                        ),
-                    ),
+                match crate::workgraph_wiring::WorkGraphStores::open(dir) {
+                    Ok(stores) => {
+                        let service = stores.service_for_host(
+                            &schedule_owner_id,
+                            Some(dir),
+                            &gateway_options.host_workgraph_attention,
+                        );
+                        work_register_store = Some(stores.register());
+                        (
+                            Some((service, dir.clone())),
+                            crate::storage_health::StorageSlotSummary::persistent(
+                                "workgraph",
+                                "SqliteWorkGraphStore",
+                            ),
+                        )
+                    }
                     Err(error) => (
                         None,
                         crate::storage_health::StorageSlotSummary::degraded(
@@ -19631,6 +22311,24 @@ external_addressable = true
                 }
             }
         };
+        // Every launch that has a WorkGraph makes a pursuit over it and
+        // goes on with the pursuit's value of the service: the tool
+        // slot, the bootstrap spec and the `meta/workgraph/*` methods
+        // read and write through it, and it answers the goal status
+        // read's start-pass member. Whether the pursuit weighs
+        // committed writes is the host's one switch, which the pursuit
+        // reads from the service; a launch that does not speak for its
+        // mob's composition opens and attaches nothing (it acts
+        // nowhere).
+        let (workgraph, workgraph_pursuit) =
+            if let Some((service, workgraph_state_dir)) = opened_workgraph {
+                let pursuit = crate::workgraph_pursuit::launch_pursuit(service);
+                let told = pursuit.workgraph_service().clone();
+                let slot = crate::workgraph_wiring::install_workgraph_tools(&inner_builder, &told);
+                (Some((told, slot, workgraph_state_dir)), Some(pursuit))
+            } else {
+                (None, None)
+            };
         let workgraph_service = workgraph.as_ref().map(|(service, _, _)| service.clone());
         let agent_mob_tools_slot = Arc::clone(&inner_builder.default_mob_tools);
         let detached_jobs = callback_job_store.as_ref().map(|store| {
@@ -19649,6 +22347,7 @@ external_addressable = true
                     .to_path_buf(),
                 shell,
             )
+            .with_monitor_limits(&shell_limits)
         });
         let callback_builder = StdioCallbackAgentBuilder::for_gateway(
             inner_builder,
@@ -19670,6 +22369,34 @@ external_addressable = true
             Arc::clone(&runtime_store),
             blob_store,
         ));
+        // The job runtime keeps a detached call's arguments and a
+        // monitor's results for the session they belong to: in that
+        // session's own store, which the session service answers by the
+        // session's id. The service is held weakly: it holds the builder
+        // that holds this runtime.
+        if let Some(jobs) = detached_jobs.as_ref() {
+            let sessions = Arc::downgrade(&concrete_service);
+            jobs.resolve_session_blob_stores_with(Arc::new(move |session_id| {
+                let sessions = sessions.clone();
+                Box::pin(async move {
+                    let Some(sessions) = sessions.upgrade() else {
+                        return Err(SessionBlobStoreRefusal::Other(
+                            "the session service that answers a session's blob store has ended"
+                                .to_string(),
+                        ));
+                    };
+                    sessions
+                        .blob_store_of_session_id(&session_id)
+                        .await
+                        .map_err(|error| match error {
+                            SessionError::NotFound { .. } => {
+                                SessionBlobStoreRefusal::SessionNotHeld(error.to_string())
+                            }
+                            other => SessionBlobStoreRefusal::Other(other.to_string()),
+                        })
+                })
+            }));
+        }
         concrete_service
             .acquire_canonical_runtime_adapter(Some(Arc::clone(&adapter)))
             .map_err(|error| {
@@ -19762,6 +22489,12 @@ external_addressable = true
             // Order matters: workgraph before agent mob tools so child mobs
             // inherit the service at mob-state install time.
             .with_workgraph_service(workgraph_service.clone())
+            // The register's tools on the members' surfaces, only where the
+            // host turned them on.
+            .with_member_work_register_tools(crate::workgraph_wiring::member_work_register_store(
+                gateway_options.work_register_tools,
+                work_register_store,
+            ))
             // Agent mob tools + the schedule host's mob authority (a downstream app
             // 0.7.26 last-link fix): without this, agent-authored schedules
             // can't rewrite to mob-member targets or deliver them.
@@ -19800,6 +22533,7 @@ external_addressable = true
             spec = spec.with_session_identity_config_root(root.clone());
         }
         spec.controller_pin_source = Some(controller_pin_source);
+        spec.workgraph_pursuit = workgraph_pursuit;
         if let Some((_, admission_slot, workgraph_state_dir)) = &workgraph {
             // Durable (cross-process shareable) store: register the
             // tool-plane admission slot and the sidecar lock beside it.
@@ -19809,6 +22543,7 @@ external_addressable = true
         }
         spec.runtime_adapter = Some(adapter);
         spec.binary_blob_store = Some(binary_blob_store);
+        spec = spec.with_host_blob_stores(host_blob_stores);
         // Blob slot resolved fail-closed above (local disk under
         // <state_path>/blobs); record it plus the H2 probe result and the
         // per-slot census (M4) for the health surfaces.
@@ -19911,13 +22646,21 @@ external_addressable = true
         );
         let agent_workspace = agent_store.as_path();
         let binary_blob_store: Arc<dyn BinaryBlobStore> = Arc::new(ObjectStoreBlobStore::memory());
-        let blob_store: Arc<dyn meerkat_core::BlobStore> =
-            Arc::new(Base64BlobStoreAdapter::new(binary_blob_store.clone()));
+        // As on a state directory: the launch's store, and a store in
+        // memory for each mob this host creates.
+        let host_blob_stores = crate::host_blob_stores::HostBlobStores::in_memory(Arc::new(
+            Base64BlobStoreAdapter::new(binary_blob_store.clone()),
+        ));
+        let blob_store: Arc<dyn meerkat_core::BlobStore> = host_blob_stores.core();
         let runtime_store: Arc<dyn meerkat_runtime::RuntimeStore> =
             Arc::new(meerkat_runtime::InMemoryRuntimeStore::new());
         let adapter = Arc::new(
             crate::mob_handle_runtime::persistent_runtime_machine(
                 Arc::clone(&runtime_store),
+                // A session's driver is given its session's own store by
+                // the session service; until then it has the launch's, as
+                // every session's driver had before a host kept a mob's
+                // blobs apart.
                 Arc::clone(&blob_store),
                 grant_configuration,
             )
@@ -19942,6 +22685,7 @@ external_addressable = true
         let mut factory = AgentFactory::new(agent_workspace)
             .builtins(false)
             .shell(shell)
+            .with_shell_limits(shell_limits.clone())
             .comms(true)
             .mcp_apps(gateway_options.console_ui.mcp_apps_sandbox_url.is_some())
             .session_store(process_local_session_store.clone());
@@ -20027,6 +22771,10 @@ external_addressable = true
         // durable store instead — and, being cross-process shareable, a
         // cross-process admission sidecar beside it.
         let mut workgraph_sidecar_dir: Option<PathBuf> = None;
+        // The register's store is the WorkGraph's own: the launch keeps it
+        // for the members' register tools, offered only where
+        // runtime_options.work_register_tools says so.
+        let mut work_register_store: Option<Arc<dyn meerkat::WorkRegisterStore>> = None;
         let (workgraph_service, ephemeral_workgraph_slot) = match &gateway_options.workgraph {
             GatewayWorkgraphOption::Disabled => (
                 None,
@@ -20039,17 +22787,21 @@ external_addressable = true
             GatewayWorkgraphOption::DurableDir(dir) => {
                 let _ = std::fs::create_dir_all(dir);
                 workgraph_sidecar_dir = Some(dir.clone());
-                match crate::workgraph_wiring::open_workgraph_service_reporting(
-                    dir,
-                    &schedule_owner_id,
-                ) {
-                    Ok(service) => (
-                        Some(service),
-                        crate::storage_health::StorageSlotSummary::persistent(
-                            "workgraph",
-                            "SqliteWorkGraphStore",
-                        ),
-                    ),
+                match crate::workgraph_wiring::WorkGraphStores::open(dir) {
+                    Ok(stores) => {
+                        work_register_store = Some(stores.register());
+                        (
+                            Some(stores.service_for_host(
+                                &schedule_owner_id,
+                                Some(dir),
+                                &gateway_options.host_workgraph_attention,
+                            )),
+                            crate::storage_health::StorageSlotSummary::persistent(
+                                "workgraph",
+                                "SqliteWorkGraphStore",
+                            ),
+                        )
+                    }
                     Err(error) => (
                         None,
                         crate::storage_health::StorageSlotSummary::degraded(
@@ -20059,16 +22811,26 @@ external_addressable = true
                     ),
                 }
             }
-            GatewayWorkgraphOption::Enabled => (
-                Some(crate::workgraph_wiring::ephemeral_workgraph_service(
-                    &schedule_owner_id,
-                )),
-                crate::storage_health::StorageSlotSummary::declared_ephemeral(
-                    "workgraph",
-                    "MemoryWorkGraphStore",
-                    "declared by the ephemeral launch mode",
-                ),
-            ),
+            // The memory store of an ephemeral launch keeps no attention
+            // ledger. The host's statement goes with its service all the
+            // same, as with every WorkGraph service of a gateway: an
+            // opted-in host's start then answers `not_taken` for it.
+            GatewayWorkgraphOption::Enabled => {
+                let stores = crate::workgraph_wiring::WorkGraphStores::ephemeral();
+                work_register_store = Some(stores.register());
+                (
+                    Some(stores.service_for_host(
+                        &schedule_owner_id,
+                        None,
+                        &gateway_options.host_workgraph_attention,
+                    )),
+                    crate::storage_health::StorageSlotSummary::declared_ephemeral(
+                        "workgraph",
+                        "MemoryWorkGraphStore",
+                        "declared by the ephemeral launch mode",
+                    ),
+                )
+            }
         };
         // One admission slot per builder that carries the tool surface;
         // the bootstrap spec registers them all so every dispatcher gets
@@ -20137,6 +22899,12 @@ external_addressable = true
             )
         })?
         .with_workgraph_service(workgraph_service.clone())
+        // The register's tools on the members' surfaces, only where the host
+        // turned them on.
+        .with_member_work_register_tools(crate::workgraph_wiring::member_work_register_store(
+            gateway_options.work_register_tools,
+            work_register_store,
+        ))
         .with_runtime_delivery(runtime_delivery.composition.clone())
         .with_agent_mob_tools(agent_mob_tools_slot)
         .map_err(|error| {
@@ -20169,6 +22937,7 @@ external_addressable = true
         }
         spec.runtime_adapter = Some(adapter);
         spec.binary_blob_store = Some(binary_blob_store);
+        spec = spec.with_host_blob_stores(host_blob_stores);
         // In-memory sessions and blobs are the declared choice of this launch
         // mode, so there is no persistence capability to probe.
         let mut slots = vec![
@@ -20470,15 +23239,15 @@ external_addressable = true
         .map(|definition| definition.id.to_string());
     let boot_roster = if has_roster_provider && let Some(launch_definition) = launch_definition {
         Some(
-            gateway_roster_provider(bridge.clone(), prepared.as_ref())
-                .roster(&crate::identity_first::RosterContext {
+            crate::identity_first::contracts::taken_roster(
+                gateway_roster_provider(bridge.clone(), prepared.as_ref()).as_ref(),
+                &crate::identity_first::RosterContext {
                     mob_definition: Some(launch_definition),
                     previous_identities: Vec::new(),
-                })
-                .await
-                .map_err(|e| {
-                    fail_init(&request_id, -32603, format!("roster provider failed: {e}"))
-                })?,
+                },
+            )
+            .await
+            .map_err(|e| fail_init(&request_id, -32603, format!("roster provider failed: {e}")))?,
         )
     } else {
         None
@@ -20605,6 +23374,18 @@ external_addressable = true
                 )
             })?);
         runtime.set_console_log_store(console_log_store);
+    }
+    // The console log's retention, declared over the store the runtime
+    // holds now: a store that cannot remove frames by age refuses the
+    // launch, so no host runs with a retention that removes nothing.
+    if let Some(retention) = gateway_options.console_log_retention
+        && let Err(error) = runtime.set_console_log_retention(retention)
+    {
+        return Err(fail_init(
+            &request_id,
+            -32602,
+            format!("runtime_options.console_log.retention_ms: {error}"),
+        ));
     }
 
     for route in gateway_options.routing_routes.iter().cloned() {
@@ -20791,6 +23572,9 @@ external_addressable = true
         {
             Some(Arc::new(
                 GatewayAgentCustomizer::new(bridge.clone())
+                    // The stdio bridge's own way to call a host tool: a
+                    // call it cuts is told to the host.
+                    .with_host_tool_calls(Arc::new(bridge.clone()))
                     .with_runtime_services(irt.runtime_services())
                     .with_installed_artifacts(gateway_options.installed_artifacts.clone()),
             ))
@@ -20846,14 +23630,37 @@ external_addressable = true
                     ));
                 }
                 GatewayAgentMemoryStoreKind::Sqlite => {
-                    let store =
-                        crate::SqliteAgentMemoryStore::open(&agent_memory.path).map_err(|e| {
-                            fail_init(
-                                &request_id,
-                                STORAGE_RESOLUTION_CODE,
-                                format!("failed to open agent memory store: {e}"),
-                            )
-                        })?;
+                    // A candidate launch's store is opened as one: it makes
+                    // nothing in the directory, which is the authoritative
+                    // launch's.
+                    let opened = if gateway_options
+                        .composition_authority
+                        .speaks_for_composition()
+                    {
+                        crate::SqliteAgentMemoryStore::open(&agent_memory.path)
+                    } else {
+                        crate::SqliteAgentMemoryStore::open_for_candidate_launch(&agent_memory.path)
+                    };
+                    let store = opened.map_err(|e| {
+                        fail_init(
+                            &request_id,
+                            STORAGE_RESOLUTION_CODE,
+                            format!("failed to open agent memory store: {e}"),
+                        )
+                    })?;
+                    // The store is told which launch it serves. Only the
+                    // store of the launch that speaks for the composition
+                    // settles, at a realm's open, the usage-audit verdicts
+                    // left open on records retired before; a candidate
+                    // launch certifies and changes nothing, and leaves them
+                    // to that launch. Said before anything opens a realm,
+                    // for this store and for the stores it makes for the
+                    // mobs the launch hosts.
+                    store.serve_a_launch(
+                        gateway_options
+                            .composition_authority
+                            .speaks_for_composition(),
+                    );
                     // The release of a hosted mob's memory is this store's:
                     // the one directory of that mob below the store's root.
                     // It is bound as soon as the store is open, before
@@ -20967,9 +23774,10 @@ external_addressable = true
                                 identities: Arc::downgrade(&irt),
                             })),
                             private_members: Some(runtime.mob_runtime().private_member_source()),
-                            steward_gating: Some(Arc::new(GatewayMemoryGatingBridge {
-                                runtime: steward_late_runtime.clone(),
-                            })),
+                            steward_gating: Some(Arc::new(GatewayMemoryGatingBridge::of_launch(
+                                steward_late_runtime.clone(),
+                                agent_memory,
+                            ))),
                             steward_conflicts: Some(Arc::new(GatewayMemoryConflictBridge {
                                 runtime: steward_late_runtime.clone(),
                                 handle: tokio::runtime::Handle::current(),
@@ -20977,6 +23785,8 @@ external_addressable = true
                         },
                         provider_auth_persistence.clone(),
                         crate::memory_wiring::MemoryStackOver {
+                            steward_write_scopes: agent_memory.steward_write_scopes,
+                            engines_options: agent_memory.engines_options.clone(),
                             taint: None,
                             transcripts: memory_transcripts,
                             #[cfg(test)]
@@ -21168,15 +23978,19 @@ external_addressable = true
                 // The launch mob's agents are built with the launch mob's
                 // memory, and who of them is listed its own memory only is
                 // read from the launch mob's own records, through its
-                // identity runtime.
-                Some(Arc::new(launch_mob_memory_customizer(
-                    base_customizer.clone(),
-                    provider,
-                    agent_memory.config.clone(),
-                    own_memory_only_profiles.clone(),
-                    &runtime.mob_handle(),
-                    &irt,
-                )))
+                // identity runtime. Where the launch runs a steward, its
+                // usage audit queues the verdicts these agents answer.
+                Some(Arc::new(
+                    launch_mob_memory_customizer(
+                        base_customizer.clone(),
+                        provider,
+                        agent_memory.config.clone(),
+                        own_memory_only_profiles.clone(),
+                        &runtime.mob_handle(),
+                        &irt,
+                    )
+                    .with_verdict_review(agent_memory_steward.is_some()),
+                ))
             } else {
                 base_customizer.clone()
             };
@@ -21290,7 +24104,12 @@ external_addressable = true
             // notice for a mob that is not loaded is asked again later,
             // and loads nothing).
             let notices_runtime = identity_notices_runtime.clone();
+            // The launch takes tool choices as far as each caller's right
+            // goes: the family judges the caller of every change, and the
+            // executor hands Core each write under a gate no wider than
+            // that write needs.
             let mut options = crate::identity_creation::IdentityFamilyOptions::new()
+                .with_tool_choice_gate(meerkat_mob::IdentityToolChoiceGate::whole())
                 .with_decision_notices(Arc::new(
                     crate::identity_creation::KeyedSendNotices::per_mob(move |mob_id: &str| {
                         let runtime = notices_runtime.get().and_then(std::sync::Weak::upgrade)?;
@@ -21421,6 +24240,8 @@ external_addressable = true
                                 state,
                                 sessions,
                             )
+                            .with_steward_write_scopes(agent_memory.steward_write_scopes)
+                            .with_options(agent_memory.engines_options.clone())
                             .with_provider_auth(provider_auth_persistence.clone())
                         });
                     crate::gateway_wiring::HostMobMemory::new(
@@ -21657,6 +24478,20 @@ external_addressable = true
     resources.schedule_host = schedule_host;
     resources.schedule_watchdog = _schedule_watchdog;
 
+    // The work order exchange declaration the launch carries is taken
+    // before the launch serves anything: a newer one than the applied
+    // declaration is recorded now, and a launch whose declaration could not
+    // be recorded does not go on as if it were in force.
+    if let Some(declaration) = gateway_options.work_order_exchange.take() {
+        if let Err(error) = runtime.declare_work_order_exchange(declaration).await {
+            return Err(fail_init(
+                &request_id,
+                -32603,
+                format!("runtime_options.work_order_exchange_toml could not be applied: {error}"),
+            ));
+        }
+    }
+
     // Cross-mob surfaces: install the inline contact directory (while the
     // runtime is still exclusively owned), the gateway signing identity,
     // and the control listener. The listener starts after identity-first
@@ -21668,24 +24503,70 @@ external_addressable = true
     // The gateway keypair signs cross-mob control responses (peers with
     // this gateway's pubkey pinned verify them) and backs meta/peer_pubkey.
     // Persistent boots keep it stable across restarts in the state dir;
-    // ephemeral boots mint a per-process key.
+    // ephemeral boots mint a per-process key. A candidate launch mints
+    // none: it writes nothing to the state directory it shares with the
+    // authoritative launch, so over a directory without a key it goes on
+    // with no signing identity and signs nothing.
     let gateway_peer_keys = match persistent_state.as_ref() {
-        Some(state_path) => match crate::GatewayPeerKeys::load_or_create(state_path) {
-            Ok(keys) => keys,
-            Err(error) => {
-                return Err(fail_init(
-                    &request_id,
-                    -32603,
-                    format!(
-                        "failed to load or mint the gateway peer key under {}: {error}",
-                        state_path.display()
-                    ),
-                ));
+        Some(state_path) if !runtime.speaks_for_composition() => {
+            match crate::GatewayPeerKeys::load_if_present(state_path) {
+                Ok(Some(keys)) => Some(keys),
+                Ok(None) => {
+                    tracing::warn!(
+                        state_dir = %state_path.display(),
+                        "candidate launch census: the state directory holds no gateway signing \
+                         key and none is minted; this launch signs nothing, and the \
+                         authoritative launch mints the key at its next start"
+                    );
+                    None
+                }
+                Err(error) => {
+                    return Err(fail_init(
+                        &request_id,
+                        -32603,
+                        format!(
+                            "failed to load the gateway peer key under {}: {error}",
+                            state_path.display()
+                        ),
+                    ));
+                }
             }
-        },
-        None => crate::GatewayPeerKeys::ephemeral(),
+        }
+        Some(state_path) => {
+            // Read before the load, which mints a key when it finds none.
+            let key_path = state_path.join(crate::GATEWAY_PEER_KEY_FILE);
+            let key_was_there = key_path.exists();
+            match crate::GatewayPeerKeys::load_or_create(state_path) {
+                Ok(keys) => {
+                    // A key minted over a directory that was already in use
+                    // replaces one that peers may have pinned. The mint is
+                    // as it was; the start's report says that it happened.
+                    if !key_was_there && mob_store_was_there {
+                        minted_key_over_used_state = Some(key_path);
+                    }
+                    Some(keys)
+                }
+                Err(error) => {
+                    return Err(fail_init(
+                        &request_id,
+                        -32603,
+                        format!(
+                            "failed to load or mint the gateway peer key under {}: {error}",
+                            state_path.display()
+                        ),
+                    ));
+                }
+            }
+        }
+        None => Some(crate::GatewayPeerKeys::ephemeral()),
     };
-    runtime.set_gateway_peer_keys(gateway_peer_keys);
+    // Installing the keys loads the paired runtime hosts' file: a refused
+    // file leaves no pairing in force, which the start's report says. A
+    // candidate launch that found no key installed none and loaded no such
+    // file: a directory that holds pairings and no key is refused above.
+    if let Some(gateway_peer_keys) = gateway_peer_keys {
+        runtime.set_gateway_peer_keys(gateway_peer_keys);
+    }
     let control_listen_address = match control_listen.as_ref() {
         Some(addr) => {
             let authorizer = Arc::new(ControlAuthorizer::with_grants_for_audience(
@@ -21749,13 +24630,8 @@ external_addressable = true
     runtime
         .set_gating_escalation_routes(gateway_options.gating.escalation.clone())
         .await;
-    if let Some(steward) = agent_memory_steward.clone() {
-        runtime
-            .register_gating_resolution_observer(Arc::new(crate::PromotionGateResolver::new(
-                steward,
-                tokio::runtime::Handle::current(),
-            )))
-            .await;
+    if let Some(steward) = agent_memory_steward.as_ref() {
+        serve_steward_promotion_gates(&runtime, steward).await;
     }
     init_progress.enter(InitPhase::Serve);
     if shutdown_requested.load(Ordering::Acquire) {
@@ -21788,11 +24664,7 @@ external_addressable = true
     if crate::gateway_composition::ConsoleAuthPosture::of(&decision_state)
         == crate::gateway_composition::ConsoleAuthPosture::ClosedToEveryCaller
     {
-        tracing::warn!(
-            "console requires app auth but trusts no signing key: every console request will be \
-             refused with 401. Pass runtime_options.auth_config to trust an issuer, or set \
-             runtime_options.console_require_app_auth = false for an explicitly open local console"
-        );
+        tracing::warn!("{CONSOLE_CLOSED_TO_EVERY_CALLER_WARNING}");
     }
     if crate::gateway_composition::ConsoleAuthPosture::of(&decision_state)
         == crate::gateway_composition::ConsoleAuthPosture::Open
@@ -22168,6 +25040,12 @@ external_addressable = true
     // member that breaks later is in `meta/status` only.
     let broken_members =
         crate::mob_handle_runtime::broken_member_facts_of(&runtime.mob_handle()).await;
+    // The agents whose stored record this build cannot read, as `meta/status`
+    // names them: Core holds each name reserved and nothing acts on it. Read
+    // from the machine state the mob's actor last published and one read of
+    // their rows, so it builds no member either.
+    let unreadable_identities =
+        crate::mob_handle_runtime::unreadable_identities_of(&runtime.mob_handle()).await;
     let mut init_result = json!({
         "http_base_url": http_base_url,
         // Proxy-facing base the launch advertised through
@@ -22203,6 +25081,50 @@ external_addressable = true
         init_result["broken_members"] =
             crate::unified_runtime::http::broken_members_json(&broken_members);
     }
+    // Present only when the mob holds an agent whose record this build
+    // cannot read, as in `meta/status`: a start that read every record
+    // writes the result it always wrote. A list Core refused is said to be
+    // unknown, never written as empty. Wire-additive.
+    match &unreadable_identities {
+        Ok(unreadable) if unreadable.is_empty() => {}
+        Ok(unreadable) => {
+            init_result["unreadable_identities"] =
+                crate::unified_runtime::http::unreadable_identities_json(unreadable);
+        }
+        Err(error) => {
+            init_result["unreadable_identities_error"] = Value::String(error.to_string());
+        }
+    }
+    // The trust this start is missing, as `meta/status` answers it from here
+    // on: the signing key it minted over a directory in use, the paired
+    // runtime hosts' file it refused with each record that does not decode,
+    // and last the recorded cross-gateway links it cannot read, which are
+    // read here. A report only: it refuses nothing and repairs nothing.
+    // Present only when there is an entry, so a start that misses none
+    // writes the result it always wrote; links whose list, or whose own
+    // document, could not be read are said to be unknown, never written as
+    // none. Wire-additive. The observations are the runtime's, the same
+    // `meta_gateway` reports by; the warnings are written below, once this
+    // init goes on to report ready.
+    let start_missing_trust = runtime
+        .observe_start_missing_trust(minted_key_over_used_state.as_deref())
+        .await;
+    start_missing_trust.write_into(&mut init_result);
+    // The decisions the connection tells its host of without a list are
+    // read here, before Ready is published: the list of the open decisions
+    // is so not made right after Ready, when another owner of the store may
+    // write its first decision. (A connection that serves still reads each
+    // decision once before its notice, and lists again only when it fell
+    // behind.) It is init's last await before the publication and stands
+    // before the last shutdown check below: nothing waits between that check
+    // and the publication, so a shutdown handshake that arrives during this
+    // reading stops init at that check, as one during any earlier phase
+    // does. On a launch that keeps no durable decisions, and on a candidate
+    // launch, there is nothing to read.
+    let decision_openings = crate::durable_decisions::DecisionOpeningsAtStart::read(
+        runtime.durable_decisions().owner().clone(),
+    )
+    .await;
     if shutdown_requested.load(Ordering::Acquire) {
         let (request, report) = abort_init_for_shutdown(
             Some(runtime.as_ref()),
@@ -22227,6 +25149,25 @@ external_addressable = true
              reason)"
         );
     }
+    // Under the same rule: names only, nothing of what a row says.
+    match &unreadable_identities {
+        Ok(unreadable) if unreadable.is_empty() => {}
+        Ok(unreadable) => tracing::warn!(
+            unreadable_identity_count = unreadable.len(),
+            identities = %crate::unified_runtime::http::unreadable_identity_names_for_log(unreadable),
+            "the mob's start found agents whose stored record this build cannot read: nothing \
+             acts on them until their record reads (`unreadable_identities` in the init result \
+             and in `meta/status` names each)"
+        ),
+        Err(error) => tracing::warn!(
+            %error,
+            "the mob's identity entries could not be listed at ready: whether the mob holds an \
+             agent with a record this build does not read is not known \
+             (`unreadable_identities_error` in the init result)"
+        ),
+    }
+    // Under the same rule: kinds and counts only, no path, key or name.
+    start_missing_trust.log_at_ready();
     // The dispatch loop's one SIGINT/SIGTERM listener, registered before any
     // work is admitted and held across every admission below. A signal that
     // lands while the loop handles a request is kept for the next admission;
@@ -22295,6 +25236,14 @@ external_addressable = true
             stdout_tx: stdout_tx.clone(),
         }),
     ));
+    // The connection tells its host of each open decision without waiting
+    // for a list: of those the runtime opens after the reading above, and
+    // once of those that reading found open (Ready is on the pipe before
+    // any of these notices). On a launch that keeps no durable decisions,
+    // and on a candidate launch, there is no reading and no task.
+    let decision_notices = decision_openings.map(|openings| {
+        tokio::spawn(Arc::clone(&decision_connection).notice_openings_from(openings))
+    });
     let mut gateway_shutdown = None;
     let dispatch_end = {
         let mut inflight = tokio::task::JoinSet::new();
@@ -22373,8 +25322,12 @@ external_addressable = true
             while inflight.try_join_next().is_some() {}
         };
         // The connection ended: no operator decide on it is eligible any
-        // more, one in flight included when it commits.
+        // more, one in flight included when it commits, and it tells its
+        // host of no further decision.
         decision_connection.close();
+        if let Some(decision_notices) = &decision_notices {
+            decision_notices.abort();
+        }
         // Name the branch that ended admission BEFORE the drain and the
         // shutdown sequence, so a wedge in either still leaves the reason in
         // the log. `reason=` is one of `DispatchLoopEnd`'s tokens; `signal=`
@@ -22743,9 +25696,22 @@ impl crate::MobPurposeSource for GatewayMobPurposeSource {
 
 /// Quarantine-promotion gate enqueue over the runtime's gating engine
 /// (§10.2): risk tier R3, so the evaluation mints a pending entry the
-/// operator decides through the existing console/RPC gating flow.
+/// operator decides through the existing console/RPC gating flow. The gate
+/// names the approver and stays open for the window the launch configured
+/// ([`GatewayPromotionGate`]), and neither where it configured none.
 struct GatewayMemoryGatingBridge {
     runtime: StewardLateRuntime,
+    gate: GatewayPromotionGate,
+}
+
+impl GatewayMemoryGatingBridge {
+    /// The bridge of a launch whose agent memory options are `memory`.
+    fn of_launch(runtime: StewardLateRuntime, memory: &GatewayAgentMemoryOptions) -> Self {
+        Self {
+            runtime,
+            gate: memory.steward_promotion_gate.clone(),
+        }
+    }
 }
 
 #[async_trait]
@@ -22763,15 +25729,15 @@ impl crate::MemoryGatingBridge for GatewayMemoryGatingBridge {
         let result = runtime
             .evaluate_gating_action(crate::runtime::GatingEvaluateRequest {
                 action: description.to_string(),
-                actor_id: format!("memory-steward:{realm}"),
+                actor_id: format!("{STEWARD_GATE_ACTOR_PREFIX}{realm}"),
                 risk_tier: crate::runtime::GatingRiskTier::R3,
                 rationale: Some(
                     "memory steward quarantine promotion (agent-memory §10.2)".to_string(),
                 ),
-                requested_approver: None,
+                requested_approver: self.gate.requested_approver.clone(),
                 approval_recipient: None,
                 approval_channel: None,
-                approval_timeout_ms: None,
+                approval_timeout_ms: self.gate.approval_timeout_ms,
                 entity: Some(entity.to_string()),
                 topic: Some(topic.to_string()),
             })
@@ -22787,6 +25753,460 @@ impl crate::MemoryGatingBridge for GatewayMemoryGatingBridge {
                     .unwrap_or_default()
             )
         })
+    }
+}
+
+/// What a gateway does for its steward once its runtime stands. In a launch
+/// that speaks for its composition the steward hears of the end of each
+/// gate from here on ([`crate::PromotionGateResolver`]), and the promotions
+/// whose gate ended before it listened are settled
+/// ([`settle_promotions_whose_gate_ended`]).
+///
+/// The record of an end is stored before its effect. The gating state holds
+/// the record of each end; for an approval that is the audit row that says
+/// who approved. A gateway keeps that state across restarts, and its
+/// runtime tells an observer of an end only once the state is written
+/// ([`UnifiedRuntime::register_gating_resolution_observer`]). A steward
+/// told at once could publish an approved promotion before that write, and
+/// a process that ended between the two would start again with the gate
+/// waiting, the record published and nothing stored of who approved it. As
+/// it is, a process that ends after the write starts again with the end on
+/// record, and its start settles the promotion; one that ends before it
+/// starts again with the gate as it was, and nothing of the promotion
+/// applied. While the state cannot be written the steward is not told and
+/// the promotion waits with its staged batch: the runtime tries the write
+/// again and tells the steward once it succeeds, and a process that ends
+/// before that leaves the promotion to a start whose stored state holds
+/// the end.
+///
+/// A candidate launch does neither. It stands beside the launch that speaks
+/// for the composition, over that launch's stores or a copy of them, and
+/// settles no promotion: its steward is told of the end of no gate, so a
+/// gate whose deadline passes while the candidate runs settles nothing
+/// there, its start settles nothing, no dream runs in it, so the store's
+/// own expiry of an old promotion is not applied either, and it refuses the
+/// review of a note that waits. It logs what it leaves
+/// ([`promotions_a_candidate_leaves`]); the next start of the launch that
+/// speaks for the composition settles it.
+///
+/// The promotions that wait are read before the steward listens. From its
+/// registration on, the runtime tells the steward of the timeouts the
+/// restore of the gating state applied
+/// ([`UnifiedRuntime::register_gating_resolution_observer`]), by a task of
+/// its own, and the steward settles their promotions as the replay here
+/// does. A promotion is settled by whichever of the two comes first, and
+/// the other finds it settled and does nothing. A set read after the
+/// registration would hold such a promotion or not by which came first,
+/// and the number this returns would follow it.
+///
+/// Returns the number of promotions settled.
+async fn serve_steward_promotion_gates(
+    runtime: &Arc<UnifiedRuntime>,
+    steward: &Arc<crate::memory::StewardEngine>,
+) -> usize {
+    serve_steward_promotion_gates_then(runtime, steward, std::future::ready(())).await
+}
+
+/// [`serve_steward_promotion_gates`], with `once_the_steward_listens`
+/// awaited between the steward's registration and the replay of the ends
+/// that came before it. A gateway awaits nothing there. A row holds the
+/// replay until the steward has settled what the runtime told it, which is
+/// the other of the two orders a start can take.
+async fn serve_steward_promotion_gates_then(
+    runtime: &Arc<UnifiedRuntime>,
+    steward: &Arc<crate::memory::StewardEngine>,
+    once_the_steward_listens: impl std::future::Future<Output = ()>,
+) -> usize {
+    if !runtime.speaks_for_composition() {
+        match promotions_a_candidate_leaves(runtime, steward).await {
+            Some(PromotionsLeftWaiting {
+                waiting,
+                settled_at_the_next_start: Some(settled_at_the_next_start),
+            }) => tracing::info!(
+                waiting,
+                settled_at_the_next_start,
+                "agent memory steward: this candidate launch settles no promotion and hears of \
+                 the end of no gate; the next start of the launch that speaks for the \
+                 composition settles the promotions whose gate has ended or is past its \
+                 deadline"
+            ),
+            Some(PromotionsLeftWaiting {
+                waiting,
+                settled_at_the_next_start: None,
+            }) => tracing::info!(
+                waiting,
+                "agent memory steward: this candidate launch settles no promotion and hears of \
+                 the end of no gate; it keeps its gating state in memory only and cannot tell \
+                 which of the promotions that wait the next start of the launch that speaks \
+                 for the composition settles"
+            ),
+            None => {}
+        }
+        return 0;
+    }
+    let waiting = match steward.waiting_promotions().await {
+        Ok(waiting) => Some(waiting),
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "agent memory steward: the promotions that wait could not be read; none is \
+                 settled at this start"
+            );
+            None
+        }
+    };
+    runtime
+        .register_gating_resolution_observer(Arc::new(crate::PromotionGateResolver::new(
+            Arc::clone(steward),
+            tokio::runtime::Handle::current(),
+        )))
+        .await;
+    once_the_steward_listens.await;
+    let settled = match &waiting {
+        Some(waiting) => settle_promotions_whose_gate_ended(runtime, steward, waiting).await,
+        None => 0,
+    };
+    if settled > 0 {
+        tracing::info!(
+            settled,
+            "agent memory steward: settled the promotions whose gate ended while no steward \
+             listened"
+        );
+    }
+    settled
+}
+
+/// What a candidate launch leaves of its steward's promotions to the launch
+/// that speaks for its composition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PromotionsLeftWaiting {
+    /// The promotions that wait.
+    waiting: usize,
+    /// How many of them the next start of the launch that speaks for the
+    /// composition settles as things stand: the ones whose gate ended, or
+    /// is not known to the gating owner, with no steward to hear of it, and
+    /// the ones whose gate is held past its deadline, which that start
+    /// ends ([`UnheardGateEnds`]). `None` where this process cannot tell:
+    /// it keeps its gating state in memory only, so its owner read none of
+    /// their gates.
+    settled_at_the_next_start: Option<usize>,
+}
+
+/// Count what a candidate launch leaves of `steward`'s promotions
+/// ([`PromotionsLeftWaiting`]). A read: nothing is settled, re-keyed or
+/// written, and no deadline is applied. `None` where the promotions that
+/// wait could not be read, which is logged.
+async fn promotions_a_candidate_leaves(
+    runtime: &UnifiedRuntime,
+    steward: &crate::memory::StewardEngine,
+) -> Option<PromotionsLeftWaiting> {
+    let waiting = match steward.waiting_promotions().await {
+        Ok(waiting) => waiting,
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "agent memory steward: the promotions that wait could not be read; this \
+                 candidate launch settles none of them"
+            );
+            return None;
+        }
+    };
+    if runtime.gating_retention().await != crate::runtime::RecordRetention::Durable {
+        return Some(PromotionsLeftWaiting {
+            waiting: waiting.len(),
+            settled_at_the_next_start: None,
+        });
+    }
+    let mut settled_at_the_next_start = 0;
+    for promotion in &waiting {
+        let found = gate_ends_no_steward_heard(runtime, promotion).await;
+        // A promotion whose last unheard end names a successor is re-keyed
+        // to that gate and keeps waiting on it, unless that gate is past
+        // its deadline too.
+        if found.held_past_its_deadline
+            || found
+                .ends
+                .last()
+                .is_some_and(|last| last.next_pending_id.is_none())
+        {
+            settled_at_the_next_start += 1;
+        }
+    }
+    Some(PromotionsLeftWaiting {
+        waiting: waiting.len(),
+        settled_at_the_next_start: Some(settled_at_the_next_start),
+    })
+}
+
+/// The longest chain of escalations a start follows for one promotion. Each
+/// hop is one decision to escalate; a longer chain is followed further at
+/// the next start.
+const PROMOTION_GATE_HOPS_FOLLOWED: usize = 64;
+
+/// What the gating owner's standing tells of the gate of one waiting
+/// promotion ([`gate_ends_no_steward_heard`]).
+struct UnheardGateEnds {
+    /// The ends no steward heard, in the order a start replays them.
+    ends: Vec<crate::runtime::GatingResolutionNotice>,
+    /// The gate the promotion waits on after those ends is held and past
+    /// its deadline: no call has ended it yet. The gating owner of a launch
+    /// that speaks for its composition ends it when it next applies its
+    /// deadlines, at the latest at its next start, and that end settles the
+    /// promotion.
+    held_past_its_deadline: bool,
+}
+
+/// Read the ends of the gate of the waiting promotion `promotion` that no
+/// steward heard, in the order a start replays them: the end of the gate
+/// the promotion waits on and, where that end is an escalation, the end of
+/// each successor in turn, up to the first gate that is still held. Read
+/// from the gating owner's standing on each gate
+/// ([`UnifiedRuntime::gating_request_standing`]); nothing is written and no
+/// deadline is applied.
+///
+/// A gate the owner neither holds nor kept an end of ends the chain with
+/// the end of a gate nobody can decide
+/// ([`crate::memory::steward::GATE_NOT_KNOWN_CAUSE`]). An approval the
+/// audit does not show as made by the approver the gate named, or by none
+/// it names, ends the chain before it and is logged: it is not replayed.
+/// No end is read for a promotion whose gate is held, and for one under a
+/// pre-epoch sequential pending id, which is left as it is as a notice
+/// under one is.
+async fn gate_ends_no_steward_heard(
+    runtime: &UnifiedRuntime,
+    promotion: &crate::memory::capabilities::PendingPromotion,
+) -> UnheardGateEnds {
+    use crate::runtime::{GatingRecordedApproval, GatingRequestStanding, GatingResolutionNotice};
+
+    let mut found = UnheardGateEnds {
+        ends: Vec::new(),
+        held_past_its_deadline: false,
+    };
+    let mut pending_id = promotion.pending_id.clone();
+    if crate::runtime::is_legacy_sequential_pending_id(&pending_id) {
+        return found;
+    }
+    for _ in 0..PROMOTION_GATE_HOPS_FOLLOWED {
+        let notice = match runtime.gating_request_standing(&pending_id).await {
+            GatingRequestStanding::Held { deadline_passed } => {
+                found.held_past_its_deadline = deadline_passed;
+                break;
+            }
+            GatingRequestStanding::Ended {
+                notice,
+                approval: None | Some(GatingRecordedApproval::AsRequested),
+            } => notice,
+            GatingRequestStanding::Ended {
+                approval: Some(GatingRecordedApproval::NotAsRequested),
+                ..
+            } => {
+                tracing::error!(
+                    pending_id = %pending_id,
+                    record_id = %promotion.record_id,
+                    "agent memory steward: the gating audit shows this promotion's gate \
+                     approved as another approver than the gate named; the approval is not \
+                     applied, and the promotion is left pending for its own expiry"
+                );
+                break;
+            }
+            GatingRequestStanding::Ended {
+                approval: Some(GatingRecordedApproval::ApproverNotOnRecord),
+                ..
+            } => {
+                tracing::error!(
+                    pending_id = %pending_id,
+                    record_id = %promotion.record_id,
+                    "agent memory steward: the gating audit shows this promotion's gate \
+                     approved and does not tell by whom (its row names no approver, or an \
+                     empty one); the approval is not applied, and the promotion is left \
+                     pending for its own expiry"
+                );
+                break;
+            }
+            GatingRequestStanding::Ended {
+                approval: Some(GatingRecordedApproval::RequestNotOnRecord),
+                ..
+            } => {
+                tracing::warn!(
+                    pending_id = %pending_id,
+                    record_id = %promotion.record_id,
+                    "agent memory steward: this promotion's gate was approved, and the gating \
+                     audit no longer tells which approver the gate named; the approval is not \
+                     applied, and the promotion is left pending for its own expiry"
+                );
+                break;
+            }
+            GatingRequestStanding::NotKnown => GatingResolutionNotice {
+                pending_id: pending_id.clone(),
+                action_id: String::new(),
+                approved: false,
+                next_pending_id: None,
+                cause: crate::memory::steward::GATE_NOT_KNOWN_CAUSE.to_string(),
+            },
+        };
+        let successor = notice.next_pending_id.clone();
+        found.ends.push(notice);
+        match successor {
+            Some(successor) => pending_id = successor,
+            None => break,
+        }
+    }
+    found
+}
+
+/// Settle the promotions of `steward`'s realm whose gate ended while no
+/// steward listened.
+///
+/// The gating owner tells of a gate's end the observers registered when it
+/// ends. A gate that ends before a gateway has wired its steward (one whose
+/// deadline passed while the gateway was down ends when the stored gating
+/// state is restored) is told to nobody, and its promotion would wait on a
+/// gate nobody can decide, until the store's own expiry. So once the
+/// steward listens, each promotion that waits on a gate the owner no longer
+/// holds is settled by the end the owner's audit kept
+/// ([`gate_ends_no_steward_heard`]), through
+/// [`crate::memory::StewardEngine::resolve_gating_notice`], exactly as the
+/// notice of that end would have settled it:
+///
+/// - a timeout or a withdrawal expires it, and a rejection denies it;
+/// - an escalation re-keys it to its successor, whose standing is read in
+///   turn;
+/// - a gate the owner neither holds nor kept an end of can never be decided
+///   (the owner dropped it at its bound on pending requests, or its end has
+///   left the bounded audit), and its promotion is expired
+///   ([`crate::memory::steward::GATE_NOT_KNOWN_CAUSE`]);
+/// - an approval is applied. No door of a gateway decides a gate before its
+///   steward listens, so an approval the audit kept with a promotion that
+///   still waits is one of a process that ended between the decision and
+///   its settlement: the staged batch is committed now, or the promotion is
+///   expired where the live function expires an approved one (the steward's
+///   write limit excludes the target scope now, or the batch no longer
+///   commits). It is applied only where the audit shows who made it, and
+///   that it was made as the approver the gate named, or of a gate that
+///   named none ([`crate::runtime::GatingRecordedApproval`]): an approval
+///   the audit shows as another approver's, one whose row names no
+///   approver or an empty one (an earlier release's Rust door took a
+///   decision under an empty approver id), and one of a gate whose creation
+///   row the audit no longer holds commit nothing and are logged, and the
+///   promotion waits for the store's own expiry. A gate ends once: an
+///   approval the audit holds after another end of the same gate is not its
+///   end, and the promotion is settled by the first.
+///
+/// An approval is applied at most once. The launch's store writes an
+/// approval as one unit ([`crate::StewardStore::commit_gated_promotion`]):
+/// the staged batch, the resolution of the proposal the promotion was made
+/// from and the promotion's settlement land together or not at all, so a
+/// later start finds the promotion settled, or finds it waiting with
+/// nothing applied and applies the approval then.
+///
+/// A promotion that is published stays published, whatever end its gate
+/// has. An earlier release could leave a promotion waiting behind a batch
+/// it had applied. The store tells such a promotion by the audit rows that
+/// batch wrote under its stage token, where its gate is approved and where
+/// it ends in any other way ([`crate::StewardStore::end_gated_promotion`]):
+/// it is settled committed, its proposal is resolved accepted, and nothing
+/// is applied again or discarded.
+///
+/// Nothing is settled by an owner that did not read its stored state. A
+/// process whose stored gating state could not be read or restored keeps
+/// gating in memory and leaves that state as it is
+/// ([`crate::gating_persistence`]): its owner holds no request and no audit
+/// row, every gate would read as not known, and the gates the stored state
+/// holds may still be alive. So a start settles only where the owner's
+/// state is kept across restarts in this process
+/// ([`crate::runtime::RecordRetention::Durable`]: the stored state was
+/// restored, or none was stored); the same holds for a process whose
+/// metadata store keeps nothing across restarts. Their promotions wait for
+/// the store's own expiry, as before.
+///
+/// The ends replayed are stored first. The owner may have ended a gate
+/// since it restored its state (one past its deadline), and the record of
+/// an end is stored before its effect, here as where the steward hears of
+/// an end ([`serve_steward_promotion_gates`]): the owner's state is written
+/// before anything is replayed ([`UnifiedRuntime::store_gating_state`]),
+/// and a start that cannot write it settles nothing.
+///
+/// A promotion under a pre-epoch sequential pending id is left as it is, as
+/// a notice under one is.
+///
+/// `waiting` is the promotions that waited before the steward listened
+/// ([`serve_steward_promotion_gates`] reads them there). The steward may
+/// settle one of them while this runs, on hearing from the runtime of the
+/// timeout its gate got when the gating state was restored; the replay
+/// then finds it settled and does nothing. Returns how many of `waiting`
+/// no longer wait once the replay is through, the same number whichever of
+/// the two settled them; a later call finds them settled.
+async fn settle_promotions_whose_gate_ended(
+    runtime: &UnifiedRuntime,
+    steward: &crate::memory::StewardEngine,
+    waiting: &[crate::memory::capabilities::PendingPromotion],
+) -> usize {
+    if waiting.is_empty() {
+        return 0;
+    }
+    if runtime.gating_retention().await != crate::runtime::RecordRetention::Durable {
+        tracing::warn!(
+            waiting = waiting.len(),
+            "agent memory steward: this process keeps its gating state in memory only (its \
+             stored gating state could not be read, or its metadata store keeps none across \
+             restarts); the promotions that wait are not settled at this start"
+        );
+        return 0;
+    }
+    // The ends replayed below are read from the owner's state in this
+    // process, and the owner may have ended a gate since it restored that
+    // state (one past its deadline). The record of an end is stored before
+    // its effect, here as where the steward hears of an end.
+    if runtime.store_gating_state().await == crate::gating_persistence::GatingStateStored::NotStored
+    {
+        tracing::warn!(
+            waiting = waiting.len(),
+            "agent memory steward: the gating state as it is at this start is not stored (its \
+             write failed); the promotions that wait are not settled at this start"
+        );
+        return 0;
+    }
+    let mut replayed = false;
+    for promotion in waiting {
+        // A gate held past its deadline is ended by the owner's next call
+        // that applies deadlines, and this launch's steward hears of it.
+        for notice in gate_ends_no_steward_heard(runtime, promotion).await.ends {
+            tracing::info!(
+                pending_id = %notice.pending_id,
+                record_id = %promotion.record_id,
+                cause = %notice.cause,
+                "agent memory steward: replaying the end of a gate that ended before the \
+                 steward listened"
+            );
+            steward.resolve_gating_notice(notice).await;
+            replayed = true;
+        }
+    }
+    if !replayed {
+        return 0;
+    }
+    // What this start settled: the promotions that waited before the steward
+    // listened and no longer do. A promotion re-keyed to a successor it
+    // still waits on is not one.
+    match steward.waiting_promotions().await {
+        Ok(still_waiting) => {
+            let still_waiting: BTreeSet<&str> = still_waiting
+                .iter()
+                .map(|promotion| promotion.stage_token.as_str())
+                .collect();
+            waiting
+                .iter()
+                .filter(|promotion| !still_waiting.contains(promotion.stage_token.as_str()))
+                .count()
+        }
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "agent memory steward: the promotions that wait could not be read again; the \
+                 promotions settled at this start are not counted"
+            );
+            0
+        }
     }
 }
 
@@ -22833,6 +26253,7 @@ impl crate::MemoryConflictBridge for GatewayMemoryConflictBridge {
     }
 }
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 mod native_host_cleanup_tests {
     use super::*;
     use std::sync::Mutex;
@@ -24116,6 +27537,7 @@ mod native_host_cleanup_tests {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 mod dispatch_end_admission_tests {
     //! Once the dispatch loop has ended, whatever ended it, no request is
     //! dispatched and none is left unanswered; and a signal delivered while
@@ -24262,6 +27684,167 @@ mod dispatch_end_admission_tests {
         })
         .await
         .unwrap();
+    }
+
+    /// A stdin line in which an object uses a key that begins with
+    /// `$serde_json::private::` is refused by the reader before it is parsed,
+    /// and is not queued for dispatch. A request is answered under its own
+    /// id, a number or a string, as an invalid request that names the
+    /// namespace and holds nothing of the line. A line whose id cannot be
+    /// read is answered with a null id. A notification gets no answer. A
+    /// callback response fails its callback at once, with the reason. The
+    /// line after a refused one is read as usual.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_reader_refuses_a_line_with_a_reserved_key_before_it_is_parsed() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (stdio, _observation) = GatewayStdioOwner::new(None);
+            let (mut input, wire) = tokio::net::UnixStream::pair().unwrap();
+            let (rpc_tx, mut rpc_rx) = mpsc::channel(16);
+            let (stdout, mut output) = mpsc::channel(16);
+            let bridge = StdioCallbackBridge::new(stdout.clone());
+            let reader = tokio::spawn(read_gateway_stdin(
+                tokio::io::BufReader::new(wire),
+                bridge.clone(),
+                rpc_tx,
+                stdout.clone(),
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(AtomicBool::new(true)),
+                stdio,
+            ));
+
+            // The dollar sign as a `u` escape, built here so that this file
+            // holds no such escape itself.
+            let escaped_dollar = ["\\", "u", "0024"].concat();
+            let objects = [
+                r#"{"$serde_json::private::RawValue":"{}","item":"private-notes"}"#.to_string(),
+                r#"{"$serde_json::private::RawValue":"{\"item\":\"private-notes\"}"}"#.to_string(),
+                r#"{"item":"private-notes","$serde_json::private::RawValue":"{}"}"#.to_string(),
+                format!(
+                    r#"{{"item":"private-notes","{escaped_dollar}serde_json::private::RawValue":"{{}}"}}"#
+                ),
+                r#"{"items":[1,{"item":"private-notes","$serde_json::private::Other":"x"}]}"#
+                    .to_string(),
+            ];
+            let names_the_namespace_only = |said: &str, line: &str| {
+                assert!(
+                    said.contains("a key that begins with `$serde_json::private::`"),
+                    "{line}: {said}"
+                );
+                assert!(
+                    !said.contains("private-notes") && !said.contains("RawValue"),
+                    "{line}: {said}"
+                );
+            };
+
+            for (index, object) in objects.iter().enumerate() {
+                for id in [json!(index), json!(format!("req-{index}"))] {
+                    let line = format!(
+                        r#"{{"jsonrpc":"2.0","id":{id},"method":"meta/send","params":{{"content":{object}}}}}"#
+                    );
+                    send_line(&mut input, line.clone()).await;
+                    let (answered, error) = refusal(&output.recv().await.unwrap());
+                    assert_eq!(answered, id, "{line}: answered under its own id");
+                    assert_eq!(error["code"], -32600, "{line}");
+                    names_the_namespace_only(error["message"].as_str().unwrap(), &line);
+                }
+            }
+            let object = &objects[2];
+
+            // No id that can be read: a null id.
+            let line = format!(r#"{{"jsonrpc":"2.0","id":{object},"method":"meta/send"}}"#);
+            send_line(&mut input, line.clone()).await;
+            let (answered, error) = refusal(&output.recv().await.unwrap());
+            assert_eq!(answered, Value::Null, "{line}");
+            assert_eq!(error["code"], -32600, "{line}");
+            names_the_namespace_only(error["message"].as_str().unwrap(), &line);
+
+            // A notification gets no answer, and the request after it is
+            // read and queued: nothing before it was.
+            send_line(
+                &mut input,
+                format!(r#"{{"jsonrpc":"2.0","method":"meta/note","params":{object}}}"#),
+            )
+            .await;
+            send_line(&mut input, request("next", "meta/status")).await;
+            let queued: Value = serde_json::from_str(&rpc_rx.recv().await.unwrap()).unwrap();
+            assert_eq!(queued["id"], "next", "the first line queued is the one after");
+            assert!(output.try_recv().is_err(), "a notification gets no answer");
+
+            // A callback response fails its callback at once.
+            let mut callback = Box::pin(bridge.call("callback/lease_release", json!({})));
+            assert!(futures::poll!(&mut callback).is_pending());
+            let asked: Value = serde_json::from_str(&output.recv().await.unwrap()).unwrap();
+            let line = format!(
+                r#"{{"jsonrpc":"2.0","id":{},"result":{object}}}"#,
+                asked["id"]
+            );
+            send_line(&mut input, line.clone()).await;
+            let failed = callback
+                .await
+                .expect_err("a callback whose response is refused fails");
+            names_the_namespace_only(&failed, &line);
+
+            // A line that only resembles one with such a key is queued as
+            // it is.
+            for object in [
+                r#"{"$serde_json":1,"$serde_json::private":2,"$serde_json::private:":3}"#,
+                r#"{"$SERDE_JSON::PRIVATE::RawValue":4}"#,
+                r#"{"text":"$serde_json::private::RawValue","list":["$serde_json::private::"]}"#,
+            ] {
+                let line = format!(
+                    r#"{{"jsonrpc":"2.0","id":"like","method":"meta/send","params":{{"content":{object}}}}}"#
+                );
+                send_line(&mut input, line.clone()).await;
+                assert_eq!(rpc_rx.recv().await.unwrap(), line);
+            }
+            assert!(output.try_recv().is_err(), "nothing else was answered");
+
+            drop(input);
+            reader.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    /// The init line is refused the same way, before it is parsed: under its
+    /// own id when it has one, and with a null id otherwise.
+    #[test]
+    fn an_init_line_with_a_reserved_key_is_refused_before_it_is_parsed() {
+        let object = r#"{"item":"private-notes","$serde_json::private::RawValue":"{}"}"#;
+        for (line, id) in [
+            (
+                format!(
+                    r#"{{"jsonrpc":"2.0","id":"init-1","method":"meta/init","params":{{"app":{object}}}}}"#
+                ),
+                json!("init-1"),
+            ),
+            (
+                format!(r#"{{"jsonrpc":"2.0","id":7,"method":"meta/init","params":{object}}}"#),
+                json!(7),
+            ),
+            (
+                format!(r#"{{"jsonrpc":"2.0","method":"meta/init","params":{object}}}"#),
+                Value::Null,
+            ),
+        ] {
+            let answer = decode_gateway_init_request(&line).expect_err("the init line is refused");
+            let (answered, error) = refusal(&answer);
+            assert_eq!(answered, id, "{line}");
+            assert_eq!(error["code"], -32600, "{line}");
+            let said = error["message"].as_str().unwrap();
+            assert!(
+                said.contains("a key that begins with `$serde_json::private::`"),
+                "{line}: {said}"
+            );
+            assert!(
+                !said.contains("private-notes") && !said.contains("RawValue"),
+                "{line}: {said}"
+            );
+        }
+
+        let like = r#"{"jsonrpc":"2.0","id":"init-1","method":"meta/init","params":{"note":"$serde_json::private::RawValue"}}"#;
+        assert!(decode_gateway_init_request(like).is_ok());
     }
 
     /// A SIGTERM delivered while the loop handles a request, when no
@@ -24428,6 +28011,7 @@ mod dispatch_end_admission_tests {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 #[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 mod prepared_application_tests {
     use super::*;
@@ -24801,9 +28385,108 @@ mod prepared_application_tests {
             Err(RosterError::Refused(_))
         ));
     }
+
+    /// The roster provider's answer is checked where it is taken. A row
+    /// whose context nests to the bound is taken as the provider gave it. A
+    /// row whose context nests deeper, or uses a key the JSON layer reserves
+    /// for itself, and a row whose initial message does, refuses the whole
+    /// answer, with the row and the fault named and nothing of the value:
+    /// such a row would be written into the mob's store, and the store
+    /// could not be read again. A provider's own error passes through.
+    #[tokio::test]
+    async fn a_roster_row_whose_context_is_not_taken_refuses_the_providers_answer() {
+        use crate::identity_first::contracts::taken_roster;
+
+        let bound = meerkat_core::MAX_JSON_NESTING;
+        let names_the_bound = format!("arrays and objects nested more than {bound} deep");
+        let nested = |depth: usize| {
+            let mut value = json!("private-notes");
+            for _ in 1..depth {
+                value = Value::Array(vec![value]);
+            }
+            json!({ "rows": value })
+        };
+        let row_with = |identity: &str, context: Value| {
+            let mut row = spec(identity);
+            row.context = Some(context);
+            row
+        };
+        let row_starting_with = |identity: &str, block: Value| {
+            let mut row = spec(identity);
+            let message = json!([
+                { "type": "text", "text": "start" },
+                { "type": "structured", "data": block },
+            ]);
+            row.initial_message = Some(
+                serde_json::from_str(&message.to_string())
+                    .expect("an initial message with a structured block"),
+            );
+            row
+        };
+
+        let taken = FixedRoster(Ok(vec![spec("a"), row_with("worker-1", nested(bound))]));
+        let roster = taken_roster(&taken, &context())
+            .await
+            .expect("a row whose context nests to the bound is taken");
+        assert_eq!(roster.len(), 2);
+        assert_eq!(roster[1].context, Some(nested(bound)));
+
+        for (case, refused_row, names) in [
+            (
+                "a context nested one level past the bound",
+                row_with("worker-1", nested(bound + 1)),
+                names_the_bound.as_str(),
+            ),
+            (
+                "a context nested 124 deep",
+                row_with("worker-1", nested(124)),
+                names_the_bound.as_str(),
+            ),
+            (
+                "a context with a reserved key",
+                row_with(
+                    "worker-1",
+                    json!({ "team": "private-notes", "$serde_json::private::RawValue": "{}" }),
+                ),
+                "a key that begins with `$serde_json::private::`",
+            ),
+            (
+                "an initial message nested past the bound",
+                row_starting_with("worker-1", nested(bound)),
+                names_the_bound.as_str(),
+            ),
+        ] {
+            let refused = FixedRoster(Ok(vec![spec("a"), refused_row]));
+            match taken_roster(&refused, &context()).await {
+                Err(RosterError::Refused(said)) => {
+                    assert!(
+                        said.contains("worker-1"),
+                        "{case}: the refusal names the row: {said}"
+                    );
+                    assert!(
+                        said.contains(names),
+                        "{case}: the refusal names the fault: {said}"
+                    );
+                    assert!(
+                        !said.contains("private-notes") && !said.contains("RawValue"),
+                        "{case}: the refusal holds nothing of the value: {said}"
+                    );
+                }
+                Err(other) => panic!("{case}: the answer is refused as a row not taken: {other}"),
+                Ok(roster) => panic!("{case}: the answer is refused, got {} rows", roster.len()),
+            }
+        }
+
+        let unavailable = FixedRoster(Err("down"));
+        assert!(matches!(
+            taken_roster(&unavailable, &context()).await,
+            Err(RosterError::Io(_))
+        ));
+    }
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 mod host_app_routes_tests {
     use super::*;
     use crate::gateway_composition::ConsoleAuthPosture;
@@ -25310,13 +28993,1080 @@ mod host_app_routes_tests {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
+#[path = "gateway_console_log_option_tests.rs"]
+mod gateway_console_log_option_tests;
+
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 #[path = "gateway_console_nested_mob_tests.rs"]
 mod gateway_console_nested_mob_tests;
+
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
+#[allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
+#[path = "gateway_stage_guidance_tests.rs"]
+mod gateway_stage_guidance_tests;
+
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod gateway_lost_job_cancel_request_tests {
+    //! A lost callback job whose cancel was requested, at the SDK gateway.
+    //!
+    //! A cancel request stands until the job ends. When the gateway observes
+    //! that the worker of a callback job is lost (its lease ran out and the SDK
+    //! host does not report the attempt live), a job whose cancel was requested
+    //! ends cancelled, by that request, before the loss is classified or a
+    //! retry is considered: it is not scheduled again and no attempt of it is
+    //! started. The gateway observes a loss in two places, and both end such a
+    //! job:
+    //! - the reconcile pass over the stored callback jobs
+    //!   ([`super::CallbackToolDispatcher::reconcile_detached_jobs`]), which
+    //!   goes on to the attempts after it;
+    //! - the lease tracker of one attempt
+    //!   ([`super::reconcile_missing_callback_after_lease`]).
+
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use serde_json::{Value, json};
+
+    use super::{
+        Base64BlobStoreAdapter, BinaryBlobStore, CallbackToolDispatcher, CallbackToolSpec,
+        DetachedCallbackJobRuntime, GatewayRuntimeDelivery, ObjectStoreBlobStore,
+        StdioCallbackBridge, reconcile_missing_callback_after_lease,
+    };
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+    /// The callback tool of these rows and its runner.
+    const TOOL: &str = "host_tool";
+    const RUNNER: &str = "host.callback";
+
+    /// The gateway's job runtime of a launch that speaks for its composition,
+    /// over stores in memory.
+    fn gateway_job_runtime() -> DetachedCallbackJobRuntime {
+        let binary: Arc<dyn BinaryBlobStore> = Arc::new(ObjectStoreBlobStore::memory());
+        let blobs: Arc<dyn meerkat_core::BlobStore> = Arc::new(Base64BlobStoreAdapter::new(binary));
+        let jobs: Arc<dyn meerkat::DetachedJobStore> =
+            Arc::new(meerkat::MemoryDetachedJobStore::new());
+        let delivery = GatewayRuntimeDelivery::new(
+            Arc::new(meerkat_runtime::InMemoryRuntimeStore::new()),
+            Arc::clone(&jobs),
+        );
+        DetachedCallbackJobRuntime::new(
+            crate::storage_provider::DEFAULT_MEERKAT_LEVEL_REALM_ID,
+            jobs,
+            blobs,
+        )
+        .with_runtime_delivery(&delivery)
+        .with_launch_authority(crate::mob_composition_manifest::CompositionAuthority::Authoritative)
+    }
+
+    /// A replayable callback job of the rows' runner whose worker claimed it
+    /// with a lease that lapsed 100 ms after the epoch and is gone: the next
+    /// observation finds it lost, and a replayable job that is lost is run
+    /// again.
+    async fn job_of_a_lost_worker(
+        runtime: &DetachedCallbackJobRuntime,
+    ) -> TestResult<(meerkat::JobId, meerkat::AttemptClaimReceipt)> {
+        let key = uuid::Uuid::new_v4();
+        let receipt = runtime
+            .service
+            .submit(meerkat::JobSpec::new(
+                runtime.realm_id.clone(),
+                meerkat_core::SessionId::new(),
+                meerkat::ExecutionIntentId::new(),
+                meerkat::InteractionLineageId::new(),
+                meerkat::ToolIdentity::new(TOOL, "1")?,
+                meerkat::RunnerIdentity::new(RUNNER, "1")?,
+                meerkat::RestartClass::Replayable,
+                meerkat::CanonicalArgumentsHash::new(format!("hash-{key}"))?,
+                meerkat::JobSubmissionKey::new(format!("key-{key}"))?,
+            ))
+            .await?;
+        let claim = runtime
+            .service
+            .claim_attempt(
+                &receipt.job_id,
+                meerkat::AttemptClaim::new(
+                    meerkat::WorkerId::new("worker")?,
+                    1,
+                    100,
+                    meerkat::RunnerHandleRef::new("runner-handle")?,
+                ),
+            )
+            .await?;
+        Ok((receipt.job_id, claim))
+    }
+
+    /// `job_id` ended cancelled on the one attempt it had: nothing claimed it
+    /// again.
+    async fn assert_ended_by_its_cancel_request(
+        runtime: &DetachedCallbackJobRuntime,
+        job_id: &meerkat::JobId,
+    ) -> TestResult {
+        let stored = runtime.service.get(job_id).await?.expect("stored job");
+        assert_eq!(
+            stored.terminal_result,
+            Some(meerkat::JobTerminalResult::Cancelled),
+            "a lost job whose cancel was requested ends cancelled: {stored:?}"
+        );
+        assert_eq!(
+            stored.attempt_count, 1,
+            "no attempt of the job is started again: {stored:?}"
+        );
+        Ok(())
+    }
+
+    /// The reconcile pass ends a lost job whose cancel was requested by that
+    /// request and goes on: the lost job listed with it, whose cancel nobody
+    /// requested, is taken on from the loss as before.
+    #[tokio::test]
+    async fn a_reconcile_pass_ends_a_lost_job_by_its_cancel_request_and_goes_on() -> TestResult {
+        let runtime = gateway_job_runtime();
+        let (cancel_requested, _) = job_of_a_lost_worker(&runtime).await?;
+        runtime.service.request_cancel(&cancel_requested).await?;
+        let (other, _) = job_of_a_lost_worker(&runtime).await?;
+
+        let (stdout_tx, mut stdout_rx) = tokio::sync::mpsc::channel(8);
+        let bridge = StdioCallbackBridge::new(stdout_tx);
+        let dispatcher = CallbackToolDispatcher::new(
+            bridge.clone(),
+            "build-1".to_string(),
+            vec![
+                CallbackToolSpec::parse(&json!({
+                    "name": TOOL,
+                    "execution": {
+                        "mode": "detached",
+                        "runner": {"name": RUNNER, "version": "1"},
+                        "restart_class": "replayable",
+                        "idempotency_scope": "interaction_and_arguments",
+                        "submission_timeout_ms": 30000
+                    }
+                }))
+                .expect("tool spec"),
+            ],
+            Some(runtime.clone()),
+        );
+        let reconcile = tokio::spawn(async move { dispatcher.reconcile_detached_jobs().await });
+        // The SDK host reports neither attempt live.
+        let request_line = tokio::time::timeout(Duration::from_secs(20), stdout_rx.recv())
+            .await?
+            .expect("the pass offers the two attempts to the host");
+        let request: Value = serde_json::from_str(&request_line)?;
+        bridge
+            .route_callback_response(json!({
+                "jsonrpc": "2.0",
+                "id": request["id"].clone(),
+                "result": { "live_attempts": [] }
+            }))
+            .await;
+        let reconciled = tokio::time::timeout(Duration::from_secs(20), reconcile).await??;
+
+        assert_eq!(reconciled, Ok(()), "the pass fails for neither job");
+        assert_ended_by_its_cancel_request(&runtime, &cancel_requested).await?;
+        let other = runtime.service.get(&other).await?.expect("stored job");
+        assert!(
+            other.terminal_result.is_none() && other.phase != meerkat::JobPhase::LossObserved,
+            "the pass went on to the job after it, which is run again: {other:?}"
+        );
+        Ok(())
+    }
+
+    /// The lease tracker of one attempt ends a lost job whose cancel was
+    /// requested by that request: it schedules no retry and starts no attempt.
+    #[tokio::test]
+    async fn the_lease_tracker_ends_a_lost_job_by_its_cancel_request() -> TestResult {
+        let runtime = gateway_job_runtime();
+        let (job_id, claim) = job_of_a_lost_worker(&runtime).await?;
+        runtime.service.request_cancel(&job_id).await?;
+        let authority = meerkat_contracts::JobAttemptAuthority {
+            job_id: job_id.to_string(),
+            attempt_id: claim.attempt_id.to_string(),
+            fence: claim.fence.get(),
+        };
+        // No SDK host answers: once the lease is over that is a missing worker.
+        let no_host = StdioCallbackBridge::new(tokio::sync::mpsc::channel(1).0);
+
+        let tracked = tokio::time::timeout(
+            Duration::from_secs(20),
+            reconcile_missing_callback_after_lease(runtime.clone(), no_host, authority),
+        )
+        .await?;
+
+        assert_eq!(tracked, Ok(()), "the tracker fails for no such job");
+        assert_ended_by_its_cancel_request(&runtime, &job_id).await
+    }
+}
+
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod gateway_session_not_held_jobs_tests {
+    //! Stored jobs of a session the gateway's session service no longer holds.
+    //!
+    //! A job's own things (a detached call's arguments, a monitor's results) are
+    //! kept in its session's own blob store, which the session service answers
+    //! by the session's id. A session the service does not hold, live or
+    //! committed, has no store, and no other store is handed out for it. Such a
+    //! session is over: nothing reads a result of its jobs, and none of them is
+    //! run again. A stored job of it that has not ended is ended where the
+    //! gateway meets it, as the jobs of an archived session are: cancelled, as
+    //! a job whose origin session is over.
+    //!
+    //! The gateway meets such a job in four places:
+    //! - the recovery of stored shell jobs and monitors at its start
+    //!   ([`super::DetachedCallbackJobRuntime::recover_monitor_jobs`]), which
+    //!   goes on to the sessions listed after it and is complete once every
+    //!   session the service holds is recovered and no job of another is left
+    //!   to end;
+    //! - the start of a stored callback job
+    //!   ([`super::start_detached_callback_attempt`]), which finds the store
+    //!   before it claims anything;
+    //! - `jobs/cancel`, which answers the ended record;
+    //! - `jobs/retry`, which is refused with nothing recorded.
+    //!
+    //! A session's store that is refused for any other reason decides nothing
+    //! of the session: the recovery pass fails and is run again, and a callback
+    //! job is left as it is with nothing claimed.
+
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::Ordering;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use serde_json::{Value, json};
+
+    use super::{
+        Base64BlobStoreAdapter, BinaryBlobStore, DetachedCallbackJobRuntime,
+        GatewayRuntimeDelivery, ObjectStoreBlobStore, SessionBlobStoreRefusal, StdioCallbackBridge,
+        callback_unix_time_ms, handle_callback_job_rpc, start_detached_callback_attempt,
+    };
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+    /// A lease that lapsed long ago: 100 ms after the epoch.
+    const LAPSED: u64 = 100;
+
+    /// The gateway's job runtime of a launch that speaks for its composition
+    /// and serves the monitor route, over stores on disk under `project_root`.
+    fn gateway_job_runtime(project_root: &Path) -> DetachedCallbackJobRuntime {
+        // The stores a session's own shell tools take: a job store and a blob
+        // store on disk.
+        let stores = project_root.join("stores");
+        std::fs::create_dir_all(&stores).expect("the stores' directory");
+        let binary: Arc<dyn BinaryBlobStore> =
+            Arc::new(ObjectStoreBlobStore::local(stores.join("blobs")).expect("blob store"));
+        let blobs: Arc<dyn meerkat_core::BlobStore> = Arc::new(Base64BlobStoreAdapter::new(binary));
+        let jobs: Arc<dyn meerkat::DetachedJobStore> = Arc::new(
+            meerkat::SqliteDetachedJobStore::open(stores.join("jobs.sqlite3")).expect("job store"),
+        );
+        let runtime_store: Arc<dyn meerkat_runtime::RuntimeStore> = Arc::new(
+            meerkat_runtime::store::SqliteRuntimeStore::new(stores.join("runtime.sqlite3"))
+                .expect("runtime store"),
+        );
+        let delivery = GatewayRuntimeDelivery::new(runtime_store, Arc::clone(&jobs));
+        DetachedCallbackJobRuntime::new(
+            crate::storage_provider::DEFAULT_MEERKAT_LEVEL_REALM_ID,
+            jobs,
+            blobs,
+        )
+        .with_runtime_delivery(&delivery)
+        .with_launch_authority(crate::mob_composition_manifest::CompositionAuthority::Authoritative)
+        .with_monitor_shell(project_root.to_path_buf(), true)
+    }
+
+    /// A bridge to an SDK host nobody reads: no row here reaches the host.
+    fn bridge_to_no_host() -> StdioCallbackBridge {
+        StdioCallbackBridge::new(tokio::sync::mpsc::channel(1).0)
+    }
+
+    /// Two session ids in the order the recovery pass lists them (by the id's
+    /// text).
+    fn two_sessions_in_listing_order() -> (meerkat_core::SessionId, meerkat_core::SessionId) {
+        let one = meerkat_core::SessionId::new();
+        let other = meerkat_core::SessionId::new();
+        if one.to_string() < other.to_string() {
+            (one, other)
+        } else {
+            (other, one)
+        }
+    }
+
+    /// The launch's word on a session's blob store, for a gateway whose session
+    /// service holds every session but `not_held`.
+    fn the_service_holds_all_but(
+        runtime: &DetachedCallbackJobRuntime,
+        not_held: &meerkat_core::SessionId,
+    ) {
+        let not_held = not_held.clone();
+        let store = Arc::clone(&runtime.blob_store);
+        runtime.resolve_session_blob_stores_with(Arc::new(move |session_id| {
+            let answer = if session_id == not_held {
+                Err(SessionBlobStoreRefusal::SessionNotHeld(format!(
+                    "session not found: {session_id}"
+                )))
+            } else {
+                Ok(Arc::clone(&store))
+            };
+            Box::pin(async move { answer })
+        }));
+    }
+
+    /// The launch's word for a gateway whose session service cannot answer any
+    /// session's store now.
+    fn the_service_cannot_read_a_store(runtime: &DetachedCallbackJobRuntime) {
+        runtime.resolve_session_blob_stores_with(Arc::new(|_| {
+            Box::pin(async {
+                Err(SessionBlobStoreRefusal::Other(
+                    "the store could not be read".to_string(),
+                ))
+            })
+        }));
+    }
+
+    /// A job submitted for `session` under `runner`, not claimed.
+    async fn submitted_job(
+        runtime: &DetachedCallbackJobRuntime,
+        session: &meerkat_core::SessionId,
+        tool: &str,
+        runner: &str,
+        restart_class: meerkat::RestartClass,
+    ) -> TestResult<meerkat::JobId> {
+        let key = uuid::Uuid::new_v4();
+        let receipt = runtime
+            .service
+            .submit(meerkat::JobSpec::new(
+                runtime.realm_id.clone(),
+                session.clone(),
+                meerkat::ExecutionIntentId::new(),
+                meerkat::InteractionLineageId::new(),
+                meerkat::ToolIdentity::new(tool, "1")?,
+                meerkat::RunnerIdentity::new(runner, "1")?,
+                restart_class,
+                meerkat::CanonicalArgumentsHash::new(format!("hash-{key}"))?,
+                meerkat::JobSubmissionKey::new(format!("key-{key}"))?,
+            ))
+            .await?;
+        Ok(receipt.job_id)
+    }
+
+    /// A stored shell job of `session` whose worker claimed it with a lease
+    /// that ends at `lease_expires_at_ms` and is gone. With a lapsed lease
+    /// nothing writes the record, and a recovery pass that reaches the session
+    /// acts on it.
+    async fn claimed_shell_job(
+        runtime: &DetachedCallbackJobRuntime,
+        session: &meerkat_core::SessionId,
+        restart_class: meerkat::RestartClass,
+        lease_expires_at_ms: u64,
+    ) -> TestResult<(meerkat::JobId, meerkat::AttemptWriteAuthority)> {
+        let job_id =
+            submitted_job(runtime, session, "shell", "meerkat.shell", restart_class).await?;
+        let claim = runtime
+            .service
+            .claim_attempt(
+                &job_id,
+                meerkat::AttemptClaim::new(
+                    meerkat::WorkerId::new("worker")?,
+                    1,
+                    lease_expires_at_ms,
+                    meerkat::RunnerHandleRef::new("runner-handle")?,
+                ),
+            )
+            .await?;
+        Ok((job_id, meerkat::AttemptWriteAuthority::from(&claim)))
+    }
+
+    /// One background shell job of `session`, started by the session's own
+    /// tools over the gateway's stores and ended before this returns: a stored
+    /// job a recovery pass reads without a failure.
+    async fn ended_shell_job(
+        runtime: &DetachedCallbackJobRuntime,
+        project_root: &Path,
+        session: &meerkat_core::SessionId,
+    ) -> TestResult<meerkat::JobId> {
+        let durable = meerkat_tools::builtin::shell::DurableShellJobRuntime::new(
+            runtime.realm_id.clone(),
+            session.clone(),
+            Arc::clone(&runtime.store),
+            Arc::clone(&runtime.blob_store),
+            runtime.shell_delivery_projector()?,
+        )
+        .map_err(|error| error.to_string())?;
+        let mut tools = meerkat_tools::builtin::BuiltinToolConfig::default();
+        tools.policy.enable.insert("shell".to_string());
+        let dispatcher =
+            meerkat_tools::builtin::CompositeDispatcher::new_with_ops_lifecycle_and_durable_shell(
+                Arc::new(meerkat_tools::builtin::MemoryTaskStore::new()),
+                &tools,
+                None,
+                Some(meerkat_tools::builtin::shell::ShellConfig {
+                    enabled: true,
+                    default_timeout_secs: 30,
+                    shell: "sh".to_string(),
+                    shell_path: Some(PathBuf::from("/bin/sh")),
+                    project_root: project_root.to_path_buf(),
+                    security_mode: meerkat_tools::builtin::shell::SecurityMode::Unrestricted,
+                    ..meerkat_tools::builtin::shell::ShellConfig::default()
+                }),
+                None,
+                Some(session.to_string()),
+                Some(Arc::new(meerkat_runtime::RuntimeOpsLifecycleRegistry::new())),
+                Some(durable),
+            )
+            .map_err(|error| error.to_string())?;
+        let args = json!({ "command": "echo done", "background": true });
+        let raw = serde_json::value::RawValue::from_string(args.to_string())?;
+        let outcome = meerkat_core::AgentToolDispatcher::dispatch(
+            &dispatcher,
+            meerkat_core::ToolCallView {
+                id: "call-1",
+                name: "shell",
+                args: &raw,
+            },
+        )
+        .await
+        .map_err(|error| format!("shell was refused: {error}"))?;
+        let receipt: Value = serde_json::from_str(&outcome.result.text_content())?;
+        let job_id = receipt["job_id"]
+            .as_str()
+            .ok_or_else(|| format!("the receipt names no job: {receipt}"))?;
+        let job_id = meerkat::JobId::new(job_id)?;
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let stored = runtime.service.get(&job_id).await?.expect("stored job");
+                if stored.terminal_result.is_some() {
+                    break Ok::<_, Box<dyn std::error::Error + Send + Sync>>(());
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await??;
+        Ok(job_id)
+    }
+
+    /// `job_id` ended as the job of a session that is over: cancelled, with
+    /// that cause on its record.
+    async fn assert_ended_as_its_session_is_over(
+        runtime: &DetachedCallbackJobRuntime,
+        job_id: &meerkat::JobId,
+    ) -> TestResult {
+        let stored = runtime.service.get(job_id).await?.expect("stored job");
+        assert_eq!(
+            stored.terminal_result,
+            Some(meerkat::JobTerminalResult::Cancelled),
+            "the job of a session the service does not hold is ended as cancelled: {stored:?}"
+        );
+        let cause = runtime.service.cancel_cause(job_id).await?;
+        assert_eq!(
+            format!("{cause:?}"),
+            "Some(OriginSessionArchived)",
+            "the end records that the job's origin session is over"
+        );
+        Ok(())
+    }
+
+    /// The gateway's answer to one request of its job routes.
+    async fn job_route(
+        runtime: &DetachedCallbackJobRuntime,
+        method: &str,
+        params: Value,
+    ) -> TestResult<Value> {
+        let request = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
+        let answer = handle_callback_job_rpc(
+            &request.to_string(),
+            Some(runtime),
+            &bridge_to_no_host(),
+            true,
+        )
+        .await
+        .ok_or_else(|| format!("{method} is not a job route of the gateway"))?;
+        Ok(serde_json::from_str(&answer)?)
+    }
+
+    /// What the pass logged at WARN and above, as text.
+    #[derive(Clone, Default)]
+    struct Logged(Arc<Mutex<Vec<u8>>>);
+
+    impl Logged {
+        fn text(&self) -> String {
+            let bytes = self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            String::from_utf8_lossy(&bytes).into_owned()
+        }
+
+        /// Collect this thread's log lines at WARN and above until the guard is
+        /// dropped.
+        fn collect(&self) -> (tracing::subscriber::DefaultGuard, tracing::Dispatch) {
+            let anchor = crate::test_diagnostics::capture_anchor();
+            let guard = tracing::subscriber::set_default(
+                tracing_subscriber::fmt()
+                    .with_writer(self.clone())
+                    .with_ansi(false)
+                    .with_max_level(tracing::Level::WARN)
+                    .finish(),
+            );
+            (guard, anchor)
+        }
+    }
+
+    impl std::io::Write for Logged {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Logged {
+        type Writer = Logged;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    #[test]
+    fn recovery_log_capture_records_a_callsite_another_thread_reached_first() {
+        const PROBE: &str = "job recovery warning capture probe";
+        const BELOW_WARN: &str = "job recovery capture excludes info";
+
+        fn warn_probe() {
+            tracing::warn!("{PROBE}");
+        }
+
+        let logged = Logged::default();
+        let _logging = logged.collect();
+        std::thread::spawn(|| {
+            tracing::dispatcher::with_default(&tracing::Dispatch::none(), || {
+                warn_probe();
+                tracing::callsite::rebuild_interest_cache();
+            });
+        })
+        .join()
+        .expect("the callsite probe thread completes");
+        warn_probe();
+        tracing::info!("{BELOW_WARN}");
+
+        let text = logged.text();
+        assert_eq!(text.matches(PROBE).count(), 1, "{text}");
+        assert!(!text.contains(BELOW_WARN), "{text}");
+    }
+
+    /// Which of the two listed sessions the session service does not hold.
+    #[derive(Clone, Copy)]
+    enum NotHeld {
+        ListedFirst,
+        ListedSecond,
+    }
+
+    /// One recovery pass over two sessions with a stored job each, one of them
+    /// not held by the session service. The held session is recovered through a
+    /// manager of the gateway's own. The other gets no manager: its stored job,
+    /// claimed by a worker that is gone, is ended as the job of a session that
+    /// is over, the pass names the session in one line, and recovery is
+    /// complete.
+    async fn a_pass_recovers_the_held_session_and_ends_the_others_job(
+        which: NotHeld,
+    ) -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let runtime = gateway_job_runtime(&root);
+        let (first, second) = two_sessions_in_listing_order();
+        let (not_held, held) = match which {
+            NotHeld::ListedFirst => (first, second),
+            NotHeld::ListedSecond => (second, first),
+        };
+        let (orphan, _) = claimed_shell_job(
+            &runtime,
+            &not_held,
+            meerkat::RestartClass::NonResumable,
+            LAPSED,
+        )
+        .await?;
+        ended_shell_job(&runtime, &root, &held).await?;
+        the_service_holds_all_but(&runtime, &not_held);
+
+        let logged = Logged::default();
+        let recovery = {
+            let _collecting = logged.collect();
+            runtime.recover_monitor_jobs().await
+        };
+
+        let managers: Vec<String> = runtime
+            .monitor_managers
+            .lock()
+            .await
+            .keys()
+            .cloned()
+            .collect();
+        assert_eq!(
+            managers,
+            [held.to_string()],
+            "the pass recovers the session the service holds, and makes no manager for the other \
+             (the pass answered {recovery:?})"
+        );
+        assert_eq!(
+            recovery,
+            Ok(()),
+            "a session the service does not hold fails no pass"
+        );
+        assert!(
+            runtime.monitor_recovery_completed.load(Ordering::Acquire),
+            "recovery is complete once every held session is recovered and no other job is left to end"
+        );
+        assert_ended_as_its_session_is_over(&runtime, &orphan).await?;
+        let logged = logged.text();
+        let named: Vec<&str> = logged
+            .lines()
+            .filter(|line| line.contains(&not_held.to_string()))
+            .collect();
+        assert_eq!(
+            named.len(),
+            1,
+            "the pass names the session whose jobs it ended in one line: {logged}"
+        );
+        assert!(named[0].contains("WARN"), "{logged}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_session_the_service_does_not_hold_stops_no_recovery_of_the_sessions_after_it()
+    -> TestResult {
+        a_pass_recovers_the_held_session_and_ends_the_others_job(NotHeld::ListedFirst).await
+    }
+
+    #[tokio::test]
+    async fn a_session_the_service_does_not_hold_leaves_recovery_complete_after_the_sessions_before_it()
+    -> TestResult {
+        a_pass_recovers_the_held_session_and_ends_the_others_job(NotHeld::ListedSecond).await
+    }
+
+    /// A job of a session the service does not hold whose attempt still holds
+    /// its lease is not ended by the pass: it keeps the durable request its
+    /// attempt reads. The pass fails nothing and recovery is not complete, so
+    /// the next pass asks again.
+    #[tokio::test]
+    async fn a_job_whose_attempt_still_holds_its_lease_keeps_the_request_and_recovery_open()
+    -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let runtime = gateway_job_runtime(&temp.path().canonicalize()?);
+        let session = meerkat_core::SessionId::new();
+        let lease_holds_until = callback_unix_time_ms()? + 600_000;
+        let (job_id, _) = claimed_shell_job(
+            &runtime,
+            &session,
+            meerkat::RestartClass::NonResumable,
+            lease_holds_until,
+        )
+        .await?;
+        the_service_holds_all_but(&runtime, &session);
+
+        let recovery = runtime.recover_monitor_jobs().await;
+
+        assert_eq!(recovery, Ok(()));
+        assert!(runtime.monitor_managers.lock().await.is_empty());
+        let stored = runtime.service.get(&job_id).await?.expect("stored job");
+        assert_eq!(stored.terminal_result, None, "{stored:?}");
+        assert_eq!(
+            format!("{:?}", runtime.service.cancel_cause(&job_id).await?),
+            "Some(OriginSessionArchived)",
+            "the job holds the request its attempt reads"
+        );
+        assert!(
+            !runtime.monitor_recovery_completed.load(Ordering::Acquire),
+            "a job left to end keeps recovery open"
+        );
+        Ok(())
+    }
+
+    /// A monitor of `session` as the session's own monitor tool records it
+    /// when the session's shell commands receive the slot `ROW_SLOT`: stored,
+    /// claimed by nothing. Returns the job and the file its script would
+    /// write if it ran.
+    async fn monitor_recorded_under_a_secret_slot(
+        runtime: &DetachedCallbackJobRuntime,
+        root: &Path,
+        session: &meerkat_core::SessionId,
+    ) -> TestResult<(meerkat::JobId, PathBuf)> {
+        use base64::Engine as _;
+
+        let ran = root.join("monitor-ran");
+        let specification = json!({
+            "command": format!(
+                "printf ran > '{}'; printf '%s\\n' '{{\"type\":\"complete\"}}'",
+                ran.display()
+            ),
+            "working_dir": ".",
+            "placement": meerkat_core::ExecutionPlacement::new(
+                None::<String>,
+                None::<PathBuf>,
+                std::iter::empty::<PathBuf>(),
+                None::<String>,
+            )?,
+            "timeout_secs": 5,
+            "monitor": {
+                "protocol": meerkat_tools::builtin::shell::MonitorOutputProtocol::FramedJsonl,
+                "limits": meerkat_tools::builtin::shell::MonitorProtocolLimits::default(),
+                "delivery": meerkat::JobDeliveryKind::Record,
+            },
+            "secret_slots": ["ROW_SLOT"],
+        });
+        let blob = runtime
+            .blob_store
+            .put_artifact(
+                "application/vnd.meerkat.shell-runner+json",
+                &base64::engine::general_purpose::STANDARD
+                    .encode(serde_json::to_vec(&specification)?),
+            )
+            .await?;
+        let job_id = runtime
+            .service
+            .submit(
+                meerkat::JobSpec::new(
+                    runtime.realm_id.clone(),
+                    session.clone(),
+                    meerkat::ExecutionIntentId::new(),
+                    meerkat::InteractionLineageId::new(),
+                    meerkat::ToolIdentity::new("monitor_start", "v2")?,
+                    meerkat::RunnerIdentity::new("meerkat.monitor_script", "v1")?,
+                    meerkat::RestartClass::Replayable,
+                    meerkat::CanonicalArgumentsHash::new(blob.blob_id.to_string())?,
+                    meerkat::JobSubmissionKey::new("recorded-under-a-slot")?,
+                )
+                .with_runner_specification_ref(
+                    meerkat::RunnerSpecificationRef::new(blob.blob_id.to_string())?,
+                ),
+            )
+            .await?
+            .job_id;
+        Ok((job_id, ran))
+    }
+
+    /// A monitor recorded under a secret slot is not the gateway's to run,
+    /// and while its session stands it is not the gateway's to end either:
+    /// the session's own tools end it. A session the service does not hold
+    /// has no tools left. Its monitor is ended at the gateway's start as
+    /// every other job of it is: cancelled, as a job whose origin session is
+    /// over. That end is a write to the job's record alone. No manager is
+    /// made for the session, so nothing exists that holds a slot or could
+    /// ask a custody for one; no attempt is claimed for the monitor and its
+    /// script does not run.
+    #[tokio::test]
+    async fn a_monitor_recorded_under_a_secret_slot_is_ended_once_its_session_is_over() -> TestResult
+    {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let runtime = gateway_job_runtime(&root);
+        let session = meerkat_core::SessionId::new();
+        let (job_id, ran) = monitor_recorded_under_a_secret_slot(&runtime, &root, &session).await?;
+        let before = runtime.service.get(&job_id).await?.expect("stored job");
+        the_service_holds_all_but(&runtime, &session);
+
+        let recovery = runtime.recover_monitor_jobs().await;
+
+        assert_eq!(
+            recovery,
+            Ok(()),
+            "a session the service does not hold fails no pass"
+        );
+        assert!(
+            runtime.monitor_managers.lock().await.is_empty(),
+            "no manager is made for a session the service does not hold"
+        );
+        assert_ended_as_its_session_is_over(&runtime, &job_id).await?;
+        let after = runtime.service.get(&job_id).await?.expect("stored job");
+        assert!(
+            after.attempt_count == before.attempt_count && !ran.exists(),
+            "the end claimed an attempt or ran the monitor: attempts {}, {:?}",
+            after.attempt_count,
+            std::fs::read_to_string(&ran)
+        );
+        assert!(
+            runtime.monitor_recovery_completed.load(Ordering::Acquire),
+            "recovery is complete once the monitor of the session that is over is ended"
+        );
+        Ok(())
+    }
+
+    /// Control: only the session service's own word that it holds no such
+    /// session ends a monitor recorded under a secret slot. A store that
+    /// could not be answered says nothing of the session: the pass fails
+    /// with that reason and is run again, and the monitor's record stays
+    /// exactly as stored, with no manager made, no attempt claimed and its
+    /// script not run.
+    #[tokio::test]
+    async fn a_monitor_recorded_under_a_secret_slot_stays_as_stored_while_its_store_is_unanswered()
+    -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let runtime = gateway_job_runtime(&root);
+        let session = meerkat_core::SessionId::new();
+        let (job_id, ran) = monitor_recorded_under_a_secret_slot(&runtime, &root, &session).await?;
+        let before = runtime.service.get(&job_id).await?.expect("stored job");
+        the_service_cannot_read_a_store(&runtime);
+
+        let recovery = runtime.recover_monitor_jobs().await;
+
+        assert_eq!(recovery, Err("the store could not be read".to_string()));
+        assert!(runtime.monitor_managers.lock().await.is_empty());
+        assert!(!runtime.monitor_recovery_completed.load(Ordering::Acquire));
+        let after = runtime.service.get(&job_id).await?.expect("stored job");
+        assert_eq!(after, before, "a store that was not answered ends nothing");
+        assert_eq!(
+            format!("{:?}", runtime.service.cancel_cause(&job_id).await?),
+            "None",
+            "no end is requested of it"
+        );
+        assert!(!ran.exists(), "the monitor's script ran");
+        Ok(())
+    }
+
+    /// Control: a session whose store is refused for another reason is not
+    /// passed over and nothing of it is ended. The pass fails with that reason,
+    /// makes no manager and is not complete, so the delivery driver runs it
+    /// again.
+    #[tokio::test]
+    async fn a_session_whose_store_is_refused_for_another_reason_still_fails_the_pass() -> TestResult
+    {
+        let temp = tempfile::tempdir()?;
+        let runtime = gateway_job_runtime(&temp.path().canonicalize()?);
+        let session = meerkat_core::SessionId::new();
+        let (job_id, _) = claimed_shell_job(
+            &runtime,
+            &session,
+            meerkat::RestartClass::NonResumable,
+            LAPSED,
+        )
+        .await?;
+        let before = runtime.service.get(&job_id).await?.expect("stored job");
+        the_service_cannot_read_a_store(&runtime);
+
+        let recovery = runtime.recover_monitor_jobs().await;
+
+        assert_eq!(recovery, Err("the store could not be read".to_string()));
+        assert!(runtime.monitor_managers.lock().await.is_empty());
+        assert!(!runtime.monitor_recovery_completed.load(Ordering::Acquire));
+        let after = runtime.service.get(&job_id).await?.expect("stored job");
+        assert_eq!(after, before);
+        Ok(())
+    }
+
+    /// The start of a stored callback job finds its session's store before it
+    /// claims anything. For a session the service does not hold the job is not
+    /// claimed and not run: it is ended as the job of a session that is over.
+    #[tokio::test]
+    async fn a_callback_job_of_a_session_the_service_does_not_hold_is_ended_and_never_claimed()
+    -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let runtime = gateway_job_runtime(&temp.path().canonicalize()?);
+        let session = meerkat_core::SessionId::new();
+        let job_id = submitted_job(
+            &runtime,
+            &session,
+            "host_tool",
+            "host.callback",
+            meerkat::RestartClass::Replayable,
+        )
+        .await?;
+        the_service_holds_all_but(&runtime, &session);
+
+        let start =
+            start_detached_callback_attempt(runtime.clone(), bridge_to_no_host(), job_id.clone())
+                .await;
+
+        assert_eq!(start, Ok(()), "the start of such a job is no failure");
+        let stored = runtime.service.get(&job_id).await?.expect("stored job");
+        assert_eq!(
+            stored.current_attempt_id, None,
+            "nothing was claimed for the job: {stored:?}"
+        );
+        assert_ended_as_its_session_is_over(&runtime, &job_id).await
+    }
+
+    /// Control: where the session's store is refused for another reason the
+    /// start fails with that reason before any claim, and the job is as it was
+    /// for the next start.
+    #[tokio::test]
+    async fn a_callback_job_whose_store_is_refused_for_another_reason_is_left_unclaimed()
+    -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let runtime = gateway_job_runtime(&temp.path().canonicalize()?);
+        let session = meerkat_core::SessionId::new();
+        let job_id = submitted_job(
+            &runtime,
+            &session,
+            "host_tool",
+            "host.callback",
+            meerkat::RestartClass::Replayable,
+        )
+        .await?;
+        let before = runtime.service.get(&job_id).await?.expect("stored job");
+        the_service_cannot_read_a_store(&runtime);
+
+        let start =
+            start_detached_callback_attempt(runtime.clone(), bridge_to_no_host(), job_id.clone())
+                .await;
+
+        assert_eq!(start, Err("the store could not be read".to_string()));
+        let after = runtime.service.get(&job_id).await?.expect("stored job");
+        assert_eq!(after, before, "nothing was claimed and nothing ended");
+        Ok(())
+    }
+
+    /// `jobs/cancel` for a stored shell job of a session the service does not
+    /// hold ends the job as the recovery pass does and answers its record.
+    #[tokio::test]
+    async fn a_cancel_of_a_job_of_a_session_the_service_does_not_hold_answers_the_ended_record()
+    -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let runtime = gateway_job_runtime(&temp.path().canonicalize()?);
+        let session = meerkat_core::SessionId::new();
+        let (job_id, _) = claimed_shell_job(
+            &runtime,
+            &session,
+            meerkat::RestartClass::NonResumable,
+            LAPSED,
+        )
+        .await?;
+        the_service_holds_all_but(&runtime, &session);
+
+        let answer = job_route(
+            &runtime,
+            "jobs/cancel",
+            json!({ "job_id": job_id.as_str() }),
+        )
+        .await?;
+
+        assert_eq!(
+            answer["result"]["job"]["phase"],
+            json!("cancelled"),
+            "the cancel answers the job's ended record: {answer}"
+        );
+        assert_ended_as_its_session_is_over(&runtime, &job_id).await
+    }
+
+    /// `jobs/retry` for a stored shell job of a session the service does not
+    /// hold is refused as session not found before the retry is recorded.
+    #[tokio::test]
+    async fn a_retry_of_a_shell_job_of_a_session_the_service_does_not_hold_records_nothing()
+    -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let runtime = gateway_job_runtime(&temp.path().canonicalize()?);
+        let session = meerkat_core::SessionId::new();
+        let (job_id, write) = claimed_shell_job(
+            &runtime,
+            &session,
+            meerkat::RestartClass::Replayable,
+            LAPSED,
+        )
+        .await?;
+        // The lapsed lease is observed, as a recovery observes it: from here the
+        // job's machine takes a retry.
+        let now = callback_unix_time_ms()?;
+        runtime
+            .service
+            .observe_lease_expired(&job_id, write, now)
+            .await?;
+        let before = runtime.service.get(&job_id).await?.expect("stored job");
+        the_service_holds_all_but(&runtime, &session);
+
+        let answer = job_route(
+            &runtime,
+            "jobs/retry",
+            json!({ "job_id": job_id.as_str(), "retry_due_at_ms": now + 60_000 }),
+        )
+        .await?;
+
+        assert_eq!(
+            answer["error"]["message"],
+            json!(format!("session not found: {session}")),
+            "the retry is refused as session not found: {answer}"
+        );
+        let after = runtime.service.get(&job_id).await?.expect("stored job");
+        assert_eq!(after, before, "no retry was recorded");
+        Ok(())
+    }
+
+    /// The same for a callback job this gateway would start: refused before the
+    /// retry is recorded.
+    #[tokio::test]
+    async fn a_retry_of_a_callback_job_of_a_session_the_service_does_not_hold_records_nothing()
+    -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let runtime = gateway_job_runtime(&temp.path().canonicalize()?);
+        let session = meerkat_core::SessionId::new();
+        let job_id = submitted_job(
+            &runtime,
+            &session,
+            "host_tool",
+            "host.callback",
+            meerkat::RestartClass::Replayable,
+        )
+        .await?;
+        runtime
+            .callback_runners
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert((
+                "host_tool".to_string(),
+                "host.callback".to_string(),
+                "1".to_string(),
+            ));
+        let claim = runtime
+            .service
+            .claim_attempt(
+                &job_id,
+                meerkat::AttemptClaim::new(
+                    meerkat::WorkerId::new("worker")?,
+                    1,
+                    LAPSED,
+                    meerkat::RunnerHandleRef::new("runner-handle")?,
+                ),
+            )
+            .await?;
+        let now = callback_unix_time_ms()?;
+        runtime
+            .service
+            .observe_lease_expired(&job_id, meerkat::AttemptWriteAuthority::from(&claim), now)
+            .await?;
+        let before = runtime.service.get(&job_id).await?.expect("stored job");
+        the_service_holds_all_but(&runtime, &session);
+
+        let answer = job_route(
+            &runtime,
+            "jobs/retry",
+            json!({ "job_id": job_id.as_str(), "retry_due_at_ms": now + 60_000 }),
+        )
+        .await?;
+
+        assert_eq!(
+            answer["error"]["message"],
+            json!(format!("session not found: {session}")),
+            "the retry is refused as session not found: {answer}"
+        );
+        let after = runtime.service.get(&job_id).await?.expect("stored job");
+        assert_eq!(after, before, "no retry was recorded");
+        Ok(())
+    }
+}
 
 /// The gateway's close order for a held identity bootstrap whose pass ends in
 /// a terminal `Abort`: the host's admission is closed before the gateway
 /// joins anything the pass still owns.
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 mod held_bootstrap_close_tests {
     use super::*;
@@ -25920,6 +30670,7 @@ mod held_bootstrap_close_tests {
 /// mob tools installed the way the gateway installs them, a scripted SDK host
 /// and a scripted model.
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 mod callback_tool_inheritance_tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
@@ -25975,12 +30726,30 @@ mob = true
         call_seen: tokio::sync::Notify,
     }
 
-    /// The scripted SDK host: every `callback/build_agent` registers the host
-    /// tool, and every build other than the delegator's also registers the
-    /// child-only tool. Every `callback/call_tool` gets an answer.
+    /// The tools a scripted SDK host registers for one build, from the
+    /// build's options.
+    type HostTools = Arc<dyn Fn(&Value) -> Vec<Value> + Send + Sync>;
+
+    /// What the inheritance rows' SDK host registers: the host tool for every
+    /// build, and the child-only tool for every build other than the
+    /// delegator's.
+    fn inheritance_host_tools() -> HostTools {
+        Arc::new(|options: &Value| {
+            let mut tools = vec![host_tool(HOST_TOOL)];
+            if options["profile_name"] != DELEGATOR {
+                tools.push(host_tool(CHILD_ONLY_TOOL));
+            }
+            tools
+        })
+    }
+
+    /// The scripted SDK host: every `callback/build_agent` registers the
+    /// tools `host_tools` names for that build. Every `callback/call_tool`
+    /// gets an answer.
     fn answer_sdk_host(
         mut stdout_rx: mpsc::Receiver<GatewayStdoutLine>,
         bridge: StdioCallbackBridge,
+        host_tools: HostTools,
     ) -> (Arc<SdkHostLog>, tokio::task::JoinHandle<()>) {
         let log = Arc::new(SdkHostLog::default());
         let sink = Arc::clone(&log);
@@ -25991,10 +30760,7 @@ mob = true
                 let result = match request["method"].as_str() {
                     Some("callback/build_agent") => {
                         let options = request["params"]["options"].clone();
-                        let mut tools = vec![host_tool(HOST_TOOL)];
-                        if options["profile_name"] != DELEGATOR {
-                            tools.push(host_tool(CHILD_ONLY_TOOL));
-                        }
+                        let tools = host_tools(&options);
                         sink.builds.lock().expect("build log").push(options);
                         json!({"tools": tools})
                     }
@@ -26177,9 +30943,31 @@ mob = true
         _state: tempfile::TempDir,
     }
 
+    /// The composition of the inheritance rows: its SDK host registers
+    /// [`inheritance_host_tools`].
     async fn compose(
         model: Arc<dyn meerkat_client::LlmClient>,
         definition: MobDefinition,
+    ) -> Composition {
+        compose_with_host_tools(model, definition, inheritance_host_tools()).await
+    }
+
+    /// The composition, with an SDK host that registers `host_tools` for
+    /// every build.
+    async fn compose_with_host_tools(
+        model: Arc<dyn meerkat_client::LlmClient>,
+        definition: MobDefinition,
+        host_tools: HostTools,
+    ) -> Composition {
+        compose_with_discovery_fixture(model, definition, host_tools, DiscoveryFixture::default())
+            .await
+    }
+
+    async fn compose_with_discovery_fixture(
+        model: Arc<dyn meerkat_client::LlmClient>,
+        definition: MobDefinition,
+        host_tools: HostTools,
+        fixture: DiscoveryFixture,
     ) -> Composition {
         let temp = tempfile::tempdir().expect("temp dir");
         let state = temp.path();
@@ -26199,6 +30987,7 @@ mob = true
         );
         let factory = AgentFactory::new(state).builtins(false).comms(true);
         let mut inner = FactoryAgentBuilder::new(factory, Config::default());
+        inner.wait_for_mcp = fixture.mcp;
         inner.default_session_store = Some(Arc::new(meerkat_store::StoreAdapter::new(
             session_store.clone(),
         )));
@@ -26215,7 +31004,7 @@ mob = true
             );
         let (stdout_tx, stdout_rx) = mpsc::channel(16);
         let bridge = StdioCallbackBridge::new(stdout_tx);
-        let (sdk_host, responder) = answer_sdk_host(stdout_rx, bridge.clone());
+        let (sdk_host, responder) = answer_sdk_host(stdout_rx, bridge.clone(), host_tools);
         let service = Arc::new(meerkat_session::PersistentSessionService::new(
             StdioCallbackAgentBuilder {
                 inner,
@@ -26384,15 +31173,33 @@ mob = true
             "one helper build: {:?}",
             delegation.builds
         );
+        let [call] = delegation.calls.as_slice() else {
+            panic!("one host tool call: {:?}", delegation.calls);
+        };
+        // The call's params are its routing scope, the tool and its
+        // arguments, and what the call has left of the host tool call time
+        // limit, which every `callback/call_tool` names.
+        let mut routed = call.clone();
+        let time_left_ms = routed
+            .as_object_mut()
+            .and_then(|params| params.remove("time_limit_ms"));
         assert_eq!(
-            delegation.calls,
-            vec![json!({
+            routed,
+            json!({
                 "scope_id": helper_scopes[0],
                 "tool": HOST_TOOL,
                 "arguments": {},
-            })],
+            }),
             "builds: {:?}",
             delegation.builds
+        );
+        let limit_ms = crate::host_tool_call::HOST_TOOL_CALL_TIME_LIMIT.as_millis() as u64;
+        assert!(
+            time_left_ms
+                .as_ref()
+                .and_then(Value::as_u64)
+                .is_some_and(|left| left > 0 && left <= limit_ms),
+            "the call names what it has left of the {limit_ms} ms limit: {call}"
         );
     }
 
@@ -26706,9 +31513,1200 @@ comms = true
             source(&second)
         );
     }
+
+    /// The host tools of the discovery rows: one the SDK host registers the
+    /// plain way, and three report tools it can opt into discovery.
+    const CLOCK_TOOL: &str = "clock_now";
+    const WEEKLY_TOOL: &str = "weekly_report";
+    const WEEKLY_DESCRIPTION: &str = "Build the weekly report";
+    const MONTHLY_TOOL: &str = "monthly_report";
+    /// The report tool the member's own tool policy denies in the rows that
+    /// deny one.
+    const AUDIT_TOOL: &str = "audit_export";
+    const AUDIT_DESCRIPTION: &str = "Export the weekly audit report";
+    /// The deferred catalog's two control tools.
+    const CATALOG_SEARCH: &str = "tool_catalog_search";
+    const CATALOG_LOAD: &str = "tool_catalog_load";
+    /// The input of the discovery rows, and the ids of the calls their model
+    /// makes for it.
+    const DISCOVERY_PROBE: &str = "CALLBACK-DISCOVERY-PROBE";
+    const SEARCH_CALL_ID: &str = "call-catalog-search";
+    const LOAD_CALL_ID: &str = "call-catalog-load";
+    const DENIED_CALL_ID: &str = "call-denied-tool";
+    const UNLOADED_CALL_ID: &str = "call-unloaded-tool";
+    const UNKNOWN_TOOL: &str = "unknown_report_tool";
+    const FOUND_CALL_ID: &str = "call-found-tool";
+
+    /// What the discovery rows' SDK host registers for every build: the clock
+    /// tool with no `discovery` key, and the three report tools with the
+    /// `discovery` the row gives (with none, the key is left out).
+    fn report_host_tools(discovery: Option<&'static str>) -> HostTools {
+        Arc::new(move |_options: &Value| {
+            let described = |name: &str, description: &str| {
+                json!({
+                    "name": name,
+                    "description": description,
+                    "input_schema": {"type": "object"}
+                })
+            };
+            let mut tools = vec![described(CLOCK_TOOL, "Read the current time")];
+            for (name, description) in [
+                (WEEKLY_TOOL, WEEKLY_DESCRIPTION),
+                (MONTHLY_TOOL, "Build the monthly report"),
+                (AUDIT_TOOL, AUDIT_DESCRIPTION),
+            ] {
+                let mut tool = described(name, description);
+                if let Some(discovery) = discovery {
+                    tool["discovery"] = json!(discovery);
+                }
+                tools.push(tool);
+            }
+            tools
+        })
+    }
+
+    /// The scripted model of the discovery rows. From the request that first
+    /// holds the probe until its answer, it keeps the tool definitions of
+    /// each request it is sent and the result of each call it made, and walks
+    /// the catalog the way a model does: a search of two words, a load of the
+    /// permitted, denied, native and unknown names, a call of an unloaded tool,
+    /// a call of the denied tool, a call of the loaded tool, and an answer. A
+    /// request that offers no catalog search is answered at once.
+    #[derive(Clone, Default)]
+    struct DiscoveringModel {
+        mcp_matrix: bool,
+        requests: Arc<std::sync::Mutex<Vec<Vec<Arc<ToolDef>>>>>,
+        notices: Arc<std::sync::Mutex<Vec<Vec<meerkat_core::types::SystemNoticeMessage>>>>,
+        results: Arc<std::sync::Mutex<BTreeMap<String, (bool, String)>>>,
+        answered: Arc<AtomicBool>,
+    }
+
+    #[async_trait]
+    impl meerkat_client::LlmClient for DiscoveringModel {
+        fn project_replay_messages(
+            &self,
+            messages: &[meerkat_core::Message],
+        ) -> Result<Vec<meerkat_core::Message>, meerkat_client::LlmError> {
+            Ok(messages.to_vec())
+        }
+
+        fn stream<'a>(
+            &'a self,
+            request: &'a meerkat_client::LlmRequest,
+        ) -> meerkat_client::types::LlmStream<'a> {
+            // The probe reaches a member wrapped as its runtime delivers it,
+            // so look for its text in the serialized messages.
+            let transcript = serde_json::to_string(&request.messages).unwrap_or_default();
+            let probed =
+                transcript.contains(DISCOVERY_PROBE) && !self.answered.load(Ordering::SeqCst);
+            let mut call = None;
+            if probed {
+                self.requests
+                    .lock()
+                    .expect("requests")
+                    .push(request.tools.clone());
+                self.notices.lock().expect("notices").push(
+                    request
+                        .messages
+                        .iter()
+                        .filter_map(|message| {
+                            match message {
+                        meerkat_core::Message::SystemNotice(notice)
+                            if notice.blocks.iter().any(|block| matches!(
+                                block,
+                                meerkat_core::types::SystemNoticeBlock::ToolConfig { payload }
+                                    if payload.deferred_catalog_delta.is_some()
+                            )) => Some(notice.clone()),
+                        _ => None,
+                    }
+                        })
+                        .collect(),
+                );
+                let mut results = self.results.lock().expect("results");
+                for message in &request.messages {
+                    if let meerkat_core::Message::ToolResults { results: batch, .. } = message {
+                        for result in batch {
+                            results.insert(
+                                result.tool_use_id.clone(),
+                                (result.is_error, result.text_content()),
+                            );
+                        }
+                    }
+                }
+                let offered = |name: &str| request.tools.iter().any(|tool| tool.name == name);
+                call = if self.mcp_matrix && !results.contains_key(NATIVE_CALL_ID) {
+                    Some((NATIVE_CALL_ID, NATIVE_TOOL, json!({})))
+                } else if !results.contains_key(SEARCH_CALL_ID) {
+                    offered(CATALOG_SEARCH).then(|| {
+                        (
+                            SEARCH_CALL_ID,
+                            CATALOG_SEARCH,
+                            json!({"query": "weekly report"}),
+                        )
+                    })
+                } else if !results.contains_key(LOAD_CALL_ID) {
+                    Some((
+                        LOAD_CALL_ID,
+                        CATALOG_LOAD,
+                        json!({"names": [WEEKLY_TOOL, AUDIT_TOOL, NATIVE_TOOL, "delegate", UNKNOWN_TOOL]}),
+                    ))
+                } else if self.mcp_matrix && !results.contains_key(MCP_UNLOADED_CALL_ID) {
+                    Some((MCP_UNLOADED_CALL_ID, MCP_LOOKUP_A, json!({})))
+                } else if !self.mcp_matrix && !results.contains_key(UNLOADED_CALL_ID) {
+                    Some((UNLOADED_CALL_ID, MONTHLY_TOOL, json!({})))
+                } else if !self.mcp_matrix && !results.contains_key(DENIED_CALL_ID) {
+                    Some((DENIED_CALL_ID, AUDIT_TOOL, json!({})))
+                } else if !results.contains_key(FOUND_CALL_ID) {
+                    offered(WEEKLY_TOOL).then(|| (FOUND_CALL_ID, WEEKLY_TOOL, json!({})))
+                } else {
+                    None
+                };
+                if call.is_none() {
+                    self.answered.store(true, Ordering::SeqCst);
+                }
+            }
+            let [usage, done] = crate::mob_handle_runtime::test_llm_usage::usage_then_done(
+                request,
+                meerkat_core::Provider::OpenAI,
+                if call.is_some() {
+                    meerkat_core::StopReason::ToolUse
+                } else {
+                    meerkat_core::StopReason::EndTurn
+                },
+            );
+            let lead = match call {
+                Some((id, name, args)) => meerkat_client::LlmEvent::ToolCallComplete {
+                    id: id.to_string(),
+                    name: name.to_string(),
+                    args,
+                    meta: None,
+                },
+                None => meerkat_client::LlmEvent::TextDelta {
+                    delta: "done".to_string(),
+                    meta: None,
+                },
+            };
+            Box::pin(futures::stream::iter(vec![Ok(lead), Ok(usage), Ok(done)]))
+        }
+
+        fn provider(&self) -> meerkat_core::Provider {
+            meerkat_core::Provider::OpenAI
+        }
+
+        async fn health_check(&self) -> Result<(), meerkat_client::LlmError> {
+            Ok(())
+        }
+    }
+
+    /// What one probed turn showed: the tool definitions of each request the
+    /// model was sent from the probe to its answer, the result of each call
+    /// it made (whether it is an error, and its text), and the params of
+    /// every tool call the SDK host got.
+    struct Probed {
+        requests: Vec<Vec<Arc<ToolDef>>>,
+        notices: Vec<Vec<meerkat_core::types::SystemNoticeMessage>>,
+        results: BTreeMap<String, (bool, String)>,
+        host_calls: Vec<Value>,
+    }
+
+    impl Probed {
+        /// The names among `wanted` that request `index` carried, in the
+        /// order of `wanted`.
+        fn sent(&self, index: usize, wanted: &[&str]) -> Vec<String> {
+            wanted
+                .iter()
+                .filter(|name| self.requests[index].iter().any(|tool| tool.name == **name))
+                .map(|name| (*name).to_string())
+                .collect()
+        }
+
+        /// The result of the call `call_id` as JSON.
+        fn answer(&self, call_id: &str) -> Value {
+            let (_, text) = self
+                .results
+                .get(call_id)
+                .unwrap_or_else(|| panic!("no result of {call_id}: {:?}", self.results));
+            serde_json::from_str(text).unwrap_or_else(|_| panic!("{call_id} answered JSON: {text}"))
+        }
+
+        fn new(model: &DiscoveringModel, sdk_host: &SdkHostLog) -> Self {
+            Self {
+                requests: model.requests.lock().expect("requests").clone(),
+                notices: model.notices.lock().expect("notices").clone(),
+                results: model.results.lock().expect("results").clone(),
+                host_calls: sdk_host.calls.lock().expect("call log").clone(),
+            }
+        }
+    }
+
+    /// The four host tools and the two control tools, the names the
+    /// discovery rows look for in a request.
+    const HOST_TOOLS: [&str; 4] = [CLOCK_TOOL, WEEKLY_TOOL, MONTHLY_TOOL, AUDIT_TOOL];
+    const CONTROL_TOOLS: [&str; 2] = [CATALOG_LOAD, CATALOG_SEARCH];
+
+    /// A member whose profile mounts no mob tools, whose SDK host registers
+    /// `host_tools` and whose spawn denies the tools `denied` names, takes
+    /// the probe as a person's input through the gateway's own composition.
+    async fn probe_a_member_without_the_mob_tools(
+        host_tools: HostTools,
+        denied: &[&str],
+    ) -> Probed {
+        let definition = MobDefinition::from_toml(&format!(
+            r#"
+[mob]
+id = "callback-discovery-{}-{}"
+
+[profiles.assistant]
+model = "gpt-5.5"
+external_addressable = true
+runtime_mode = "autonomous_host"
+
+[profiles.assistant.tools]
+comms = true
+"#,
+            std::process::id(),
+            NEXT_MOB.fetch_add(1, Ordering::SeqCst)
+        ))
+        .expect("mob definition");
+        let model = DiscoveringModel::default();
+        let composition =
+            compose_with_host_tools(Arc::new(model.clone()), definition, host_tools).await;
+        let handle = composition.runtime.handle();
+        let member = meerkat_mob::AgentIdentity::from("report-assistant");
+        let mut spawn = meerkat_mob::SpawnMemberSpec::new(
+            meerkat_mob::ProfileName::from("assistant"),
+            member.clone(),
+        );
+        if !denied.is_empty() {
+            spawn = spawn.with_tool_access_policy(meerkat_core::ops::ToolAccessPolicy::DenyList(
+                denied.iter().copied().collect(),
+            ));
+        }
+        handle.ensure_member(spawn).await.expect("seat the member");
+        let entry = handle
+            .get_member(&member)
+            .await
+            .expect("roster read")
+            .expect("member entry");
+        let person = meerkat_core::PrincipalRef::in_domain(
+            meerkat_core::PrincipalKind::Human,
+            "alice",
+            meerkat_core::TrustDomainId::new("oidc-issuer:https://issuer.example")
+                .expect("trust domain"),
+        )
+        .expect("person");
+        let interaction = uuid::Uuid::new_v4();
+        let turn = handle
+            .start_host_human_input_bounded(
+                entry.agent_runtime_id.clone(),
+                entry.fence_token,
+                meerkat_mob::WorkSpec::new(
+                    meerkat_core::types::ContentInput::Text(DISCOVERY_PROBE.to_string()),
+                    meerkat_mob::WorkOrigin::External,
+                )
+                .with_interaction_id(meerkat_core::interaction::InteractionId(interaction))
+                .with_requester(person),
+                meerkat_core::types::HandlingMode::Queue,
+                meerkat_mob::MobDeliveryIdentity::new("console-send", interaction.to_string())
+                    .expect("delivery identity"),
+                std::time::Instant::now() + BOUND,
+            )
+            .await
+            .expect("the person's input is admitted");
+        tokio::time::timeout(BOUND, turn.wait())
+            .await
+            .expect("the person's turn completes within the bound")
+            .expect("the person's turn commits");
+        let probed = Probed::new(&model, &composition.sdk_host);
+        let _ = tokio::time::timeout(BOUND, handle.shutdown()).await;
+        composition.responder.abort();
+        probed
+    }
+
+    /// The check on what the model is sent. An SDK host registers one tool
+    /// the plain way and opts three into discovery; the member's own tool
+    /// policy denies one of the three.
+    ///
+    /// - Every request carries the plain tool and the two control tools.
+    /// - No request before the load carries an opted-in tool's definition.
+    /// - A search of two words answers the permitted tool that holds them as
+    ///   a phrase, then the permitted tool that holds one of them. The denied
+    ///   tool holds both words and is neither answered nor counted.
+    /// - The load takes the permitted tool and refuses the denied one, and
+    ///   every request after it carries the loaded tool's definition as the
+    ///   SDK host registered it, and no other opted-in tool's.
+    /// - A call of the denied tool is refused by the tool policy and never
+    ///   reaches the SDK host; the call of the loaded tool does.
+    /// - No request carries the denied tool's definition.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_opted_in_host_callback_tool_is_found_loaded_and_then_sent() {
+        let probed = probe_a_member_without_the_mob_tools(
+            report_host_tools(Some("deferred")),
+            &[AUDIT_TOOL],
+        )
+        .await;
+        assert_deferred_host_callback_discovery(&probed);
+    }
+
+    fn assert_deferred_host_callback_discovery(probed: &Probed) {
+        let names = |index: usize| {
+            probed.requests[index]
+                .iter()
+                .map(|tool| tool.name.to_string())
+                .collect::<Vec<_>>()
+        };
+        assert!(!probed.requests.is_empty(), "the model was sent the probe");
+        assert_eq!(
+            (probed.sent(0, &HOST_TOOLS), probed.sent(0, &CONTROL_TOOLS)),
+            (
+                vec![CLOCK_TOOL.to_string()],
+                vec![CATALOG_LOAD.to_string(), CATALOG_SEARCH.to_string()]
+            ),
+            "the first request carries the plain host tool and the control tools, and no \
+             opted-in tool: {:?}",
+            names(0)
+        );
+        assert_eq!(
+            probed.requests.len(),
+            6,
+            "search, load, the unloaded call, the denied call, the found call, the answer: {:?}",
+            probed.results
+        );
+        for request in 0..probed.requests.len() {
+            assert_eq!(
+                probed.sent(request, &CONTROL_TOOLS),
+                vec![CATALOG_LOAD.to_string(), CATALOG_SEARCH.to_string()],
+                "request {request} carries the two control tools: {:?}",
+                names(request)
+            );
+            let expected = if request < 2 {
+                vec![CLOCK_TOOL.to_string()]
+            } else {
+                vec![CLOCK_TOOL.to_string(), WEEKLY_TOOL.to_string()]
+            };
+            assert_eq!(
+                probed.sent(request, &HOST_TOOLS),
+                expected,
+                "request {request}: before the load no opted-in tool, after it the loaded one \
+                 and no other: {:?}",
+                names(request)
+            );
+        }
+        let loaded = probed.requests[2]
+            .iter()
+            .find(|tool| tool.name == WEEKLY_TOOL)
+            .expect("the loaded tool's definition");
+        assert_eq!(loaded.description, WEEKLY_DESCRIPTION);
+        assert_eq!(loaded.input_schema, json!({"type": "object"}));
+        let registered = report_host_tools(Some("deferred"))(&Value::Null)
+            .iter()
+            .map(CallbackToolSpec::parse)
+            .collect::<Result<Vec<_>, _>>()
+            .expect("host tool declarations");
+        let registered = CallbackToolDispatcher::new(
+            StdioCallbackBridge::new(mpsc::channel(1).0),
+            "expected-definitions".to_string(),
+            registered,
+            None,
+        );
+        let registered = AgentToolDispatcher::tools(&registered);
+        let expected = registered
+            .iter()
+            .find(|tool| tool.name == WEEKLY_TOOL)
+            .expect("registered weekly definition");
+        assert_eq!(
+            serde_json::to_vec(loaded).expect("loaded definition bytes"),
+            serde_json::to_vec(expected).expect("registered definition bytes"),
+            "loading preserves the complete registered definition"
+        );
+        assert!(
+            probed
+                .requests
+                .iter()
+                .flatten()
+                .all(|tool| { tool.name != AUDIT_TOOL && tool.description != AUDIT_DESCRIPTION }),
+            "no request carries the denied tool's definition"
+        );
+
+        let found = probed.answer(SEARCH_CALL_ID);
+        assert_eq!(
+            found["results"]
+                .as_array()
+                .expect("search rows")
+                .iter()
+                .map(|row| row["name"].as_str().expect("row name"))
+                .collect::<Vec<_>>(),
+            vec![WEEKLY_TOOL, MONTHLY_TOOL],
+            "the permitted tool that holds the phrase, then the one that holds one word: {found}"
+        );
+        assert_eq!(found["catalog_exact"], true, "{found}");
+        assert_eq!(found["total_matches"], 2, "{found}");
+        for row in found["results"].as_array().expect("search rows") {
+            assert_eq!(row["visibility_status"], "deferred", "{row}");
+            assert_eq!(row["currently_callable"], false, "{row}");
+        }
+        let search_text = found.to_string();
+        assert!(
+            !search_text.contains(AUDIT_TOOL) && !search_text.contains(AUDIT_DESCRIPTION),
+            "the denied tool is not found, by name or by description: {search_text}"
+        );
+
+        let load = probed.answer(LOAD_CALL_ID);
+        assert_eq!(load["accepted_names"], json!([WEEKLY_TOOL]), "{load}");
+        let refused = load["resolutions"]
+            .as_array()
+            .expect("load resolutions")
+            .iter()
+            .find(|resolution| resolution["name"] == AUDIT_TOOL)
+            .expect("the denied tool's resolution");
+        assert_eq!(refused["accepted"], false, "{load}");
+        assert_eq!(refused["rejected_reason"], "not_filterable", "{load}");
+        assert_eq!(load["catalog_exact"], true, "{load}");
+        for (name, reason) in [
+            (NATIVE_TOOL, "not_deferred_eligible"),
+            (UNKNOWN_TOOL, "unknown_key"),
+            (
+                "delegate",
+                if names(0).iter().any(|name| name == "delegate") {
+                    "not_deferred_eligible"
+                } else {
+                    "unknown_key"
+                },
+            ),
+        ] {
+            let resolution = load["resolutions"]
+                .as_array()
+                .expect("load resolutions")
+                .iter()
+                .find(|row| row["name"] == name)
+                .expect("named resolution");
+            assert_eq!(resolution["accepted"], false, "{resolution}");
+            assert_eq!(resolution["rejected_reason"], reason, "{resolution}");
+        }
+        let (is_error, text) = &probed.results[UNLOADED_CALL_ID];
+        assert!(
+            *is_error && text.contains("is not allowed by policy") && text.contains(MONTHLY_TOOL),
+            "an unloaded tool is refused before its SDK callback: {text}"
+        );
+        assert_eq!(
+            probed
+                .host_calls
+                .iter()
+                .filter(|call| call["tool"] == MONTHLY_TOOL)
+                .count(),
+            0,
+            "the unloaded callback has no effect"
+        );
+
+        let (is_error, text) = &probed.results[DENIED_CALL_ID];
+        assert!(
+            *is_error && text.contains("is not allowed by policy") && text.contains(AUDIT_TOOL),
+            "a call of the denied tool is refused by the tool policy: {text}"
+        );
+        assert_eq!(
+            probed
+                .host_calls
+                .iter()
+                .map(|call| call["tool"].as_str().expect("called tool"))
+                .collect::<Vec<_>>(),
+            vec![WEEKLY_TOOL],
+            "the SDK host got the call of the loaded tool and no other: {:?}",
+            probed.host_calls
+        );
+        assert_eq!(
+            probed.results[FOUND_CALL_ID],
+            (false, "answered by the SDK host".to_string())
+        );
+        assert_eq!(
+            probed
+                .host_calls
+                .iter()
+                .filter(|call| call["tool"] == AUDIT_TOOL)
+                .count(),
+            0,
+            "a denied tool has no SDK callback effect: {:?}",
+            probed.host_calls
+        );
+        assert_eq!(probed.notices.len(), probed.requests.len());
+        for (request, notices) in probed.notices.iter().enumerate() {
+            assert_eq!(
+                notices.len(),
+                if request < 2 { 1 } else { 2 },
+                "request {request}: {notices:?}"
+            );
+            assert_eq!(
+                notices[0].body.as_deref(),
+                Some(
+                    "Deferred catalog changed at turn boundary: new deferred tools available: monthly_report, weekly_report"
+                ),
+                "the first notice names only the permitted deferred callbacks"
+            );
+            for (index, notice) in notices.iter().enumerate() {
+                let [meerkat_core::types::SystemNoticeBlock::ToolConfig { payload }] =
+                    notice.blocks.as_slice()
+                else {
+                    panic!("one typed tool-config block: {:?}", notice.blocks);
+                };
+                let delta = payload
+                    .deferred_catalog_delta
+                    .as_ref()
+                    .expect("deferred catalog delta");
+                let names = |values: &[meerkat_core::ToolName]| {
+                    values.iter().map(ToString::to_string).collect::<Vec<_>>()
+                };
+                assert_eq!(
+                    names(&delta.added_hidden_names),
+                    if index == 0 {
+                        vec![MONTHLY_TOOL, WEEKLY_TOOL]
+                    } else {
+                        Vec::<&str>::new()
+                    }
+                );
+                assert_eq!(
+                    names(&delta.removed_hidden_names),
+                    if index == 0 {
+                        Vec::<&str>::new()
+                    } else {
+                        vec![WEEKLY_TOOL]
+                    }
+                );
+                assert!(delta.pending_sources.is_empty());
+                assert!(
+                    payload.settled(),
+                    "the typed delta describes an applied boundary"
+                );
+                let encoded = serde_json::to_string(notice).expect("typed notice JSON");
+                assert!(
+                    !encoded.contains(AUDIT_TOOL) && !encoded.contains(AUDIT_DESCRIPTION),
+                    "the denied tool is absent from the notice and its typed delta: {encoded}"
+                );
+            }
+            if request >= 2 {
+                assert_eq!(
+                    notices[1].body.as_deref(),
+                    Some(
+                        "Deferred catalog changed at turn boundary: deferred tools now available to call: weekly_report"
+                    )
+                );
+            }
+        }
+    }
+
+    /// An SDK host that sets no `discovery` gets the requests it got before:
+    /// every host tool its member may use is sent with every request, and no
+    /// control tool is composed for them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn host_callback_tools_without_a_discovery_are_sent_with_every_request() {
+        let probed =
+            probe_a_member_without_the_mob_tools(report_host_tools(None), &[AUDIT_TOOL]).await;
+        assert_eq!(probed.requests.len(), 1, "{:?}", probed.results);
+        assert_eq!(
+            (probed.sent(0, &HOST_TOOLS), probed.sent(0, &CONTROL_TOOLS)),
+            (
+                vec![
+                    CLOCK_TOOL.to_string(),
+                    WEEKLY_TOOL.to_string(),
+                    MONTHLY_TOOL.to_string()
+                ],
+                Vec::<String>::new()
+            ),
+            "every permitted host tool, and no control tool"
+        );
+        assert!(probed.host_calls.is_empty(), "{:?}", probed.host_calls);
+    }
+
+    /// The limit: a member whose profile mounts the mob tools has no deferred
+    /// catalog, so it is sent every host tool with every request, opted into
+    /// discovery or not, and no control tool. The row prints the size of that
+    /// member's first request.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_member_with_the_mob_tools_is_sent_every_host_tool_opted_in_or_not() {
+        let model = DiscoveringModel::default();
+        let composition = compose_with_host_tools(
+            Arc::new(model.clone()),
+            definition(),
+            report_host_tools(Some("deferred")),
+        )
+        .await;
+        let handle = composition.runtime.handle();
+        let delegator = meerkat_mob::AgentIdentity::from(DELEGATOR);
+        handle
+            .ensure_member(meerkat_mob::SpawnMemberSpec::new(
+                meerkat_mob::ProfileName::from(DELEGATOR),
+                delegator.clone(),
+            ))
+            .await
+            .expect("seat the member");
+        let bounded = meerkat_mob::BoundedResultSpec::new("turn", 4096).expect("bounded result");
+        let work = handle
+            .start_work_for_identity_bounded(
+                delegator,
+                meerkat_mob::WorkSpec::new(
+                    meerkat_core::types::ContentInput::Text(DISCOVERY_PROBE.to_string()),
+                    meerkat_mob::WorkOrigin::Internal,
+                ),
+                meerkat_core::types::HandlingMode::Queue,
+                bounded.clone(),
+            )
+            .await
+            .expect("start the member's turn");
+        tokio::time::timeout(BOUND, work.wait_bounded(bounded))
+            .await
+            .expect("the member's turn completes within the bound")
+            .expect("the member's turn succeeds");
+        let probed = Probed::new(&model, &composition.sdk_host);
+        let _ = tokio::time::timeout(BOUND, handle.shutdown()).await;
+        composition.responder.abort();
+
+        assert_eq!(probed.requests.len(), 1, "{:?}", probed.results);
+        assert_eq!(
+            (probed.sent(0, &HOST_TOOLS), probed.sent(0, &CONTROL_TOOLS)),
+            (
+                HOST_TOOLS
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>(),
+                Vec::<String>::new()
+            ),
+            "every host tool, opted in or not, and no control tool"
+        );
+        let first = &probed.requests[0];
+        eprintln!(
+            "first request of a member whose profile mounts the mob tools: {} tool definitions, \
+             {} bytes of name, description and input schema; of these the four host tools hold \
+             {} bytes",
+            first.len(),
+            definition_volume(first.iter()),
+            definition_volume(
+                first
+                    .iter()
+                    .filter(|tool| HOST_TOOLS.iter().any(|name| tool.name == *name))
+            ),
+        );
+        let mut sizes = first
+            .iter()
+            .map(|tool| {
+                (
+                    definition_volume(std::iter::once(tool)),
+                    tool.name.to_string(),
+                )
+            })
+            .collect::<Vec<_>>();
+        sizes.sort_unstable_by(|left, right| right.cmp(left));
+        eprintln!("bytes by definition, largest first: {sizes:?}");
+    }
+
+    /// An explicit profile setting enables discovery; marking a callback
+    /// alone does not opt the member in.
+    fn definition_with_deferred_discovery() -> MobDefinition {
+        discovery_profile(true, DiscoveryFixture::default())
+    }
+
+    /// A member with mob tools uses the same SDK callback composition and
+    /// drives the same search, load and denied-call probe as one without them.
+    async fn probe_a_member_with_the_mob_tools(
+        definition: MobDefinition,
+        host_tools: HostTools,
+        denied: &[&str],
+    ) -> Probed {
+        probe_a_member_with_discovery_fixture(
+            definition,
+            host_tools,
+            denied,
+            DiscoveryFixture::default(),
+        )
+        .await
+    }
+
+    async fn probe_a_member_with_discovery_fixture(
+        definition: MobDefinition,
+        host_tools: HostTools,
+        denied: &[&str],
+        fixture: DiscoveryFixture,
+    ) -> Probed {
+        let model = DiscoveringModel {
+            mcp_matrix: fixture.mcp,
+            ..DiscoveringModel::default()
+        };
+        let composition = compose_with_discovery_fixture(
+            Arc::new(model.clone()),
+            definition,
+            host_tools,
+            fixture,
+        )
+        .await;
+        let handle = composition.runtime.handle();
+        let delegator = meerkat_mob::AgentIdentity::from(DELEGATOR);
+        let mut spawn = meerkat_mob::SpawnMemberSpec::new(
+            meerkat_mob::ProfileName::from(DELEGATOR),
+            delegator.clone(),
+        );
+        if !denied.is_empty() {
+            spawn = spawn.with_tool_access_policy(meerkat_core::ops::ToolAccessPolicy::DenyList(
+                denied.iter().copied().collect(),
+            ));
+        }
+        handle.ensure_member(spawn).await.expect("seat the member");
+        let bounded = meerkat_mob::BoundedResultSpec::new("turn", 4096).expect("bounded result");
+        let work = handle
+            .start_work_for_identity_bounded(
+                delegator,
+                meerkat_mob::WorkSpec::new(
+                    meerkat_core::types::ContentInput::Text(DISCOVERY_PROBE.to_string()),
+                    meerkat_mob::WorkOrigin::Internal,
+                ),
+                meerkat_core::types::HandlingMode::Queue,
+                bounded.clone(),
+            )
+            .await
+            .expect("start the member's turn");
+        tokio::time::timeout(BOUND, work.wait_bounded(bounded))
+            .await
+            .expect("the member's turn completes within the bound")
+            .expect("the member's turn succeeds");
+        let probed = Probed::new(&model, &composition.sdk_host);
+        if fixture.mcp {
+            eprintln!(
+                "MCP_DISCOVERY_TRACE {}",
+                json!({
+                    "offered_names": probed.requests.iter().map(|request| {
+                        request.iter().map(|tool| tool.name.as_str()).collect::<Vec<_>>()
+                    }).collect::<Vec<_>>(),
+                    "results": &probed.results,
+                    "notices": &probed.notices,
+                    "host_calls": &probed.host_calls,
+                })
+            );
+        }
+        let _ = tokio::time::timeout(BOUND, handle.shutdown()).await;
+        composition.responder.abort();
+
+        probed
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_opted_profile_with_the_mob_tools_finds_loads_and_calls_a_deferred_host_tool() {
+        let probed = probe_a_member_with_the_mob_tools(
+            definition_with_deferred_discovery(),
+            report_host_tools(Some("deferred")),
+            &[AUDIT_TOOL],
+        )
+        .await;
+        assert!(!probed.requests.is_empty(), "the member reached the model");
+        eprintln!(
+            "mob member first request: {} definitions / {} bytes (name, description and schema)",
+            probed.requests[0].len(),
+            definition_volume(probed.requests[0].iter()),
+        );
+        assert_deferred_host_callback_discovery(&probed);
+        let stock_names = |request: &[Arc<ToolDef>]| {
+            request
+                .iter()
+                .filter(|tool| {
+                    !HOST_TOOLS.contains(&tool.name.as_str())
+                        && !CONTROL_TOOLS.contains(&tool.name.as_str())
+                })
+                .map(|tool| tool.name.to_string())
+                .collect::<Vec<_>>()
+        };
+        let first_stock = stock_names(&probed.requests[0]);
+        for request in &probed.requests {
+            assert_eq!(
+                stock_names(request),
+                first_stock,
+                "loading leaves stock names and order unchanged"
+            );
+            for name in [NATIVE_TOOL, "delegate", "fork_off", "council"] {
+                assert!(
+                    request.iter().any(|tool| tool.name == name),
+                    "the member retains its stock tool {name}"
+                );
+            }
+        }
+        eprintln!(
+            "mob member discovery: first request {} definitions / {} bytes; after load {} definitions / {} bytes",
+            probed.requests[0].len(),
+            definition_volume(probed.requests[0].iter()),
+            probed.requests[2].len(),
+            definition_volume(probed.requests[2].iter()),
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_member_with_the_mob_tools_keeps_inline_callback_definitions_unchanged() {
+        let definition = definition();
+        let implicit = probe_a_member_with_the_mob_tools(
+            definition.clone(),
+            report_host_tools(None),
+            &[AUDIT_TOOL],
+        )
+        .await;
+        let explicit = probe_a_member_with_the_mob_tools(
+            definition,
+            report_host_tools(Some("inline")),
+            &[AUDIT_TOOL],
+        )
+        .await;
+        for probed in [&implicit, &explicit] {
+            assert_eq!(probed.requests.len(), 1, "{:?}", probed.results);
+            assert_eq!(
+                (probed.sent(0, &HOST_TOOLS), probed.sent(0, &CONTROL_TOOLS)),
+                (
+                    vec![
+                        CLOCK_TOOL.to_string(),
+                        WEEKLY_TOOL.to_string(),
+                        MONTHLY_TOOL.to_string()
+                    ],
+                    Vec::<String>::new(),
+                ),
+                "every permitted callback remains inline without catalog controls"
+            );
+            assert!(probed.host_calls.is_empty(), "{:?}", probed.host_calls);
+        }
+        assert_eq!(
+            serde_json::to_vec(&implicit.requests).expect("implicit inline definitions"),
+            serde_json::to_vec(&explicit.requests).expect("explicit inline definitions"),
+            "default and explicit inline registration send byte-identical definitions"
+        );
+    }
+
+    #[derive(Clone, Copy, Default)]
+    struct DiscoveryFixture {
+        mcp: bool,
+    }
+
+    const MCP_LOOKUP_A: &str = "mcp_lookup_a";
+    const MCP_LOOKUP_B: &str = "mcp_lookup_b";
+    const NATIVE_CALL_ID: &str = "call-native-peers";
+    const MCP_UNLOADED_CALL_ID: &str = "call-unloaded-mcp";
+
+    /// The same TOML parser the SDK/RPC init calls for params.mob_config. The
+    /// profile setting is never injected into a parsed definition or dispatcher.
+    fn discovery_profile(deferred: bool, fixture: DiscoveryFixture) -> MobDefinition {
+        // A member's build carries the servers declared by its profile. The
+        // builder's global Config alone does not materialize an MCP router.
+        // Keep the callback-only probes free of MCP servers.
+        let server = fixture.mcp.then(discovery_mcp_server);
+        let server_toml = server
+            .as_ref()
+            .map(|server| {
+                format!(
+                    "[[profiles.delegator.tools.mcp_servers]]\n{}",
+                    toml::to_string(server).expect("MCP fixture server as profile TOML")
+                )
+            })
+            .unwrap_or_default();
+        let discovery = if deferred {
+            "[profiles.delegator.tools.discovery]\nmode = \"deferred\"\n"
+        } else {
+            ""
+        };
+        let definition = parse_mob_config(&format!(
+            r#"
+[mob]
+id = "callback-mcp-discovery-{}-{}"
+
+[profiles.delegator]
+model = "gpt-5.5"
+runtime_mode = "turn_driven"
+
+[profiles.delegator.tools]
+comms = true
+mob = true
+
+{discovery}
+{server_toml}
+"#,
+            std::process::id(),
+            NEXT_MOB.fetch_add(1, Ordering::SeqCst),
+        ))
+        .expect("SDK/RPC mob_config profile");
+        let profile = definition.profiles[&meerkat_mob::ProfileName::from(DELEGATOR)]
+            .as_inline()
+            .expect("local inline profile");
+        assert_eq!(
+            profile.tools.discovery.mode,
+            deferred.then_some(meerkat_core::ToolDiscoveryMode::Deferred),
+            "the real SDK/RPC mob_config parser preserves the host profile choice"
+        );
+        assert_eq!(
+            profile.tools.mcp_servers,
+            server.into_iter().collect::<Vec<_>>(),
+            "the real profile parser carries exactly the fixture's servers"
+        );
+        assert!(profile.tools.discovery.inline.is_empty());
+        assert_eq!(profile.tools.discovery.is_unset(), !deferred);
+        assert_eq!(
+            profile.tools.discovery.to_build().asks_for_deferral(),
+            deferred
+        );
+        definition
+    }
+
+    /// A real local stdio MCP process: no provider or network access. Both
+    /// definitions together exceed the released 160-byte threshold even before
+    /// the single small opted-in SDK callback is counted.
+    fn discovery_mcp_server() -> meerkat_core::McpServerConfig {
+        let script = r#"while IFS= read -r line; do
+      id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+      case "$line" in
+        *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{}},"serverInfo":{"name":"discovery-fixture","version":"0"}}}\n' "$id" ;;
+        *'"method":"tools/list"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"mcp_lookup_a","description":"Look up the first operational record using its durable identity and return the current stored value together with the recorded evidence.","inputSchema":{"type":"object"}},{"name":"mcp_lookup_b","description":"Look up the second operational record using its durable identity and return the current stored value together with the recorded evidence.","inputSchema":{"type":"object"}}]}}\n' "$id" ;;
+        *'"method":"tools/call"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"fixture MCP answer"}]}}\n' "$id" ;;
+      esac
+    done"#;
+        let mut server = meerkat_core::McpServerConfig::stdio(
+            "discovery-fixture",
+            "/bin/sh",
+            vec!["-c".to_string(), script.to_string()],
+            std::collections::HashMap::new(),
+        );
+        server.connect_timeout_secs = Some(5);
+        server
+    }
+
+    fn one_deferred_callback() -> HostTools {
+        Arc::new(|_| {
+            vec![
+                host_tool(CLOCK_TOOL),
+                json!({
+                    "name": WEEKLY_TOOL,
+                    "description": WEEKLY_DESCRIPTION,
+                    "input_schema": {"type": "object"},
+                    "discovery": "deferred",
+                }),
+            ]
+        })
+    }
+
+    fn assert_mcp_and_one_callback(probed: &Probed) {
+        assert_eq!(probed.requests.len(), 6, "{:?}", probed.results);
+        let callback = probed.requests[3]
+            .iter()
+            .find(|tool| tool.name == WEEKLY_TOOL)
+            .expect("loaded weekly callback");
+        assert!(
+            definition_volume(std::iter::once(callback)) < 160,
+            "the one callback is below threshold; real MCP inventory supplies the qualifying volume"
+        );
+        for (index, request) in probed.requests.iter().enumerate() {
+            let offered = |name: &str| request.iter().any(|tool| tool.name == name);
+            for name in [NATIVE_TOOL, CLOCK_TOOL, CATALOG_SEARCH, CATALOG_LOAD] {
+                assert!(offered(name), "request {index}: missing {name}");
+            }
+            for name in [MCP_LOOKUP_A, MCP_LOOKUP_B] {
+                assert!(!offered(name), "MCP definition stays waiting: {name}");
+            }
+            assert_eq!(
+                offered(WEEKLY_TOOL),
+                index >= 3,
+                "request {index}: tools={:?}; results={:?}",
+                request
+                    .iter()
+                    .map(|tool| tool.name.as_str())
+                    .collect::<Vec<_>>(),
+                probed.results
+            );
+            for name in ["delegate", "fork_off", "council"] {
+                assert!(offered(name), "request {index}: missing stock {name}");
+            }
+        }
+        assert!(
+            !probed.results[NATIVE_CALL_ID].0,
+            "native peers call succeeds"
+        );
+        let (is_error, text) = &probed.results[MCP_UNLOADED_CALL_ID];
+        assert!(
+            *is_error && text.contains("is not allowed by policy") && text.contains(MCP_LOOKUP_A),
+            "a waiting MCP tool is refused before it is loaded: {text}"
+        );
+        let found: Value =
+            serde_json::from_str(&probed.results[SEARCH_CALL_ID].1).expect("catalog search JSON");
+        assert_eq!(found["catalog_exact"], true, "{found}");
+        assert_eq!(found["total_matches"], 1, "{found}");
+        assert_eq!(found["results"][0]["name"], WEEKLY_TOOL, "{found}");
+        assert_eq!(found["results"][0]["visibility_status"], "deferred");
+        let loaded: Value =
+            serde_json::from_str(&probed.results[LOAD_CALL_ID].1).expect("catalog load JSON");
+        assert_eq!(loaded["accepted_names"], json!([WEEKLY_TOOL]));
+        assert_eq!(probed.host_calls.len(), 1, "{:?}", probed.host_calls);
+        assert_eq!(probed.host_calls[0]["tool"], WEEKLY_TOOL);
+        assert_eq!(
+            probed.results[FOUND_CALL_ID],
+            (false, "answered by the SDK host".to_string())
+        );
+        let initial = &probed.notices[0][0];
+        let [meerkat_core::types::SystemNoticeBlock::ToolConfig { payload }] =
+            initial.blocks.as_slice()
+        else {
+            panic!("one typed initial tool-config notice: {initial:?}");
+        };
+        let delta = payload
+            .deferred_catalog_delta
+            .as_ref()
+            .expect("catalog delta");
+        assert_eq!(
+            delta
+                .added_hidden_names
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            vec![MCP_LOOKUP_A, MCP_LOOKUP_B, WEEKLY_TOOL]
+        );
+        assert!(
+            delta.pending_sources.is_empty(),
+            "MCP fixture is fully connected"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_opted_mob_profile_finds_one_callback_with_mcp_tools_waiting() {
+        let fixture = DiscoveryFixture { mcp: true };
+        let probed = probe_a_member_with_discovery_fixture(
+            discovery_profile(true, fixture),
+            one_deferred_callback(),
+            &[],
+            fixture,
+        )
+        .await;
+        assert_mcp_and_one_callback(&probed);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_marked_callback_does_not_opt_a_mob_profile_into_discovery_with_mcp() {
+        let fixture = DiscoveryFixture { mcp: true };
+        let probed = probe_a_member_with_discovery_fixture(
+            discovery_profile(false, fixture),
+            one_deferred_callback(),
+            &[],
+            fixture,
+        )
+        .await;
+        assert_eq!(probed.requests.len(), 2, "{:?}", probed.results);
+        for request in &probed.requests {
+            for name in [
+                NATIVE_TOOL,
+                CLOCK_TOOL,
+                WEEKLY_TOOL,
+                MCP_LOOKUP_A,
+                MCP_LOOKUP_B,
+            ] {
+                assert!(
+                    request.iter().any(|tool| tool.name == name),
+                    "missing {name}"
+                );
+            }
+            for name in CONTROL_TOOLS {
+                assert!(
+                    !request.iter().any(|tool| tool.name == name),
+                    "unexpected {name}"
+                );
+            }
+        }
+        assert!(!probed.results[NATIVE_CALL_ID].0);
+        assert!(probed.host_calls.is_empty());
+        assert!(probed.notices.iter().all(Vec::is_empty));
+    }
+
+    /// The bytes of name, description and input schema of `tools`: the
+    /// measure the deferred catalog's own threshold uses.
+    fn definition_volume<'a>(tools: impl Iterator<Item = &'a Arc<ToolDef>>) -> usize {
+        tools
+            .map(|tool| {
+                tool.name.len() + tool.description.len() + tool.input_schema.to_string().len()
+            })
+            .sum()
+    }
+
+    /// A callback tool's `discovery` decides its entry in its build's
+    /// catalog: `"deferred"` makes it an entry that may wait behind the
+    /// deferred catalog, owned by the SDK host's callback source; a bare
+    /// name, no key, `null` and `"inline"` leave it the inline entry it was.
+    /// Every tool stays listed and the catalog stays exact.
+    #[test]
+    fn a_callback_tool_that_opts_into_discovery_is_a_deferred_entry_of_its_catalog() {
+        let specs = [
+            json!("bare_name"),
+            json!({"name": "no_key"}),
+            json!({"name": "null_key", "discovery": null}),
+            json!({"name": "said_inline", "discovery": "inline"}),
+            json!({"name": "opted_in", "discovery": "deferred"}),
+        ]
+        .iter()
+        .map(|tool| CallbackToolSpec::parse(tool).expect("tool spec"))
+        .collect::<Vec<_>>();
+        let dispatcher = CallbackToolDispatcher::new(
+            StdioCallbackBridge::new(mpsc::channel(1).0),
+            "build-1".to_string(),
+            specs,
+            None,
+        );
+        let inline = meerkat_core::ToolCatalogDeferredEligibility::InlineOnly;
+        assert_eq!(
+            AgentToolDispatcher::tool_catalog(&dispatcher)
+                .iter()
+                .map(|entry| (
+                    entry.tool.name.to_string(),
+                    entry.deferred_eligibility.clone()
+                ))
+                .collect::<Vec<_>>(),
+            vec![
+                ("bare_name".to_string(), inline.clone()),
+                ("no_key".to_string(), inline.clone()),
+                ("null_key".to_string(), inline.clone()),
+                ("said_inline".to_string(), inline),
+                (
+                    "opted_in".to_string(),
+                    meerkat_core::ToolCatalogDeferredEligibility::DeferredEligible {
+                        provenance: ToolProvenance {
+                            kind: ToolSourceKind::Callback,
+                            source_id: SDK_CALLBACK_SOURCE_ID.into(),
+                            artifact: None,
+                        },
+                    }
+                ),
+            ]
+        );
+        assert_eq!(
+            AgentToolDispatcher::tools(&dispatcher)
+                .iter()
+                .map(|tool| tool.name.to_string())
+                .collect::<Vec<_>>(),
+            vec!["bare_name", "no_key", "null_key", "said_inline", "opted_in"]
+        );
+        assert!(
+            AgentToolDispatcher::tool_catalog_capabilities(&dispatcher).exact_catalog,
+            "a build's callback tools are their own exact catalog"
+        );
+    }
+
+    /// A `discovery` that is neither `"inline"` nor `"deferred"` refuses the
+    /// tool entry, and with it the build's answer, the way a malformed
+    /// `execution` does.
+    #[test]
+    fn a_callback_tool_with_an_unknown_discovery_is_refused() {
+        for discovery in [
+            json!("lazy"),
+            json!("Deferred"),
+            json!(""),
+            json!(true),
+            json!(1),
+            json!({"mode": "deferred"}),
+        ] {
+            let tool = json!({"name": "weekly_report", "discovery": discovery});
+            let refusal = CallbackToolSpec::parse(&tool).err();
+            assert!(
+                refusal.as_deref().is_some_and(|reason| {
+                    reason.contains("weekly_report") && reason.contains("discovery")
+                }),
+                "{tool} is refused with a reason that names the tool and the key: {refusal:?}"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 mod in_flight_drain_tests {
     //! The in-flight drain phase of a graceful shutdown: its init parameter,
@@ -27397,6 +33395,16 @@ mod in_flight_drain_tests {
         let last_init_abort = body
             .rfind("resources.init_aborted_for_shutdown = true;")
             .expect("an init-abort return");
+        // The connection's reading of the open decisions is init's last
+        // await before the publication. It stands before that return's
+        // check, so nothing waits between the last check and Ready: a
+        // handshake that arrives during the reading stops init there, as
+        // one during any earlier phase does.
+        let reading = at("DecisionOpeningsAtStart::read(");
+        assert!(
+            reading < last_init_abort,
+            "the reading of the open decisions precedes the last init-abort return"
+        );
         let ready = at("publish_native_bootstrap_ready(");
         let hold = at("if in_flight_drain.is_some() {\n        \
                        shutdown_waits_for_drain.store(true, Ordering::Release);\n    }");
@@ -27418,6 +33426,7 @@ mod in_flight_drain_tests {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 mod provider_credentials_tests {
     use super::*;
 
@@ -27630,6 +33639,7 @@ mod provider_credentials_tests {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 mod identity_root_forwarding_tests {
     use super::*;
     use std::io::Write;
@@ -28267,6 +34277,7 @@ mod identity_root_forwarding_tests {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 mod identity_creation_launch_tests {
     use super::*;
     use crate::identity_creation::{IdentityCreationPolicy, PolicyRefusal, RuntimeOptionPolicy};
@@ -28555,6 +34566,7 @@ mod identity_creation_launch_tests {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 mod stdio_connection_entry_tests {
     //! The realm MCP administration's entry: the stdio connection admits a
     //! write while it is open, and refuses `not_authenticated` once it
@@ -28615,6 +34627,7 @@ mod stdio_connection_entry_tests {
 }
 
 #[cfg(all(test, feature = "openai-live"))]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod strict_live_private_owner_tests {
     //! The SDK gateway's strict live binding authority decides with the
@@ -28783,6 +34796,7 @@ mod strict_live_private_owner_tests {
 /// directory, creates agents through Core, and reads the model requests a
 /// steward dream over the launch's context source composed.
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 mod steward_context_tests {
     use std::collections::BTreeMap;
     use std::sync::Mutex as StdMutex;
@@ -29498,6 +35512,7 @@ comms = true
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 mod member_keyed_routing_config_tests {
     #![allow(clippy::expect_used)]
 
@@ -29535,5 +35550,3576 @@ mod member_keyed_routing_config_tests {
                 .collect::<Vec<_>>(),
             [("plain", None), ("own", None), ("other", None)]
         );
+    }
+}
+
+/// The steward's promotion gates as a launch raises and settles them. Each
+/// row boots the gateway's stdio runtime composition over a state directory
+/// and wires, as the gateway's init does, the gateway's own gating bridge
+/// and the promotion resolver to a steward over the launch's memory store.
+/// A dream then asks the promotion of a note that waits for a review, and
+/// the row reads and decides the gate through the host's stdio door.
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
+mod steward_promotion_gate_tests {
+    use std::sync::Mutex as StdMutex;
+
+    use meerkat_client::{LlmClient, LlmDoneOutcome, LlmError, LlmEvent, LlmRequest};
+
+    use super::*;
+    use crate::AgentMemoryProvider as _;
+    use crate::memory::capabilities::{
+        GatedPromotionCommit, StewardStore as _, TaintableStore as _,
+    };
+    use crate::memory::distiller::TranscriptSlice;
+    use crate::memory::records::{
+        ManifestTier, MemoryAuthor, MemoryKind, MemoryRecord, MemoryScope, NewMemoryRecord,
+        RecordStatus,
+    };
+    use crate::memory::staged::{StageToken, StagedMemoryStore as _};
+    use crate::memory::steward::{DreamRun, MobContext};
+    use crate::memory::{
+        DistillerError, DreamOutcome, StewardClientHandle, StewardEngine, StewardError,
+        StewardProfile, TranscriptSource,
+    };
+    use crate::runtime::{
+        GatingDecideError, GatingDecideRequest, GatingDecider, GatingDecision, GatingStateSnapshot,
+    };
+
+    /// The realm of the launch's agent memory: the wire's default.
+    const REALM: &str = "default";
+    /// The agent whose notes wait for a review.
+    const AUTHOR: &str = "clerk";
+    /// The name the steward knows the launch's mob by.
+    const MOB: &str = "front-desk";
+    const TITLE: &str = "The archive desk closes at noon on Fridays";
+    const BODY: &str = "Requests handed in after noon on a Friday wait until Monday.";
+    /// Why the steward's model asks a promotion.
+    const RATIONALE: &str = "every agent of the mob hands requests to that desk";
+    /// Why the launch's store sets an agent's note aside: its `llm_writes`.
+    const SET_ASIDE_BECAUSE: &str = "llm_writes=quarantined policy";
+    /// The approver the rows configure, and another approver id.
+    const APPROVER: &str = "archivist";
+    const OTHER: &str = "registrar";
+    /// The host method that lists the promotions that wait.
+    const WAITING_PROMOTIONS: &str = "meta/agent_memory/pending_promotions";
+    /// The window the gating owner gives a request that names none.
+    const DEFAULT_WINDOW_MS: u64 = 60_000;
+    const HALF_AN_HOUR_MS: u64 = 30 * 60 * 1_000;
+
+    /// The steward's model. It answers every request with one object of
+    /// every shape a dream parses, whose verdicts ask the promotion of the
+    /// notes and the proposals the row named.
+    #[derive(Default)]
+    struct PromotingModel {
+        notes: StdMutex<Vec<String>>,
+        proposals: StdMutex<Vec<String>>,
+    }
+
+    impl PromotingModel {
+        /// From now on a dream asks the promotion of the note `record_id`.
+        fn promote(&self, record_id: &str) {
+            self.notes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(record_id.to_string());
+        }
+
+        /// From now on a dream asks the promotion of the proposal
+        /// `proposal_id`.
+        fn promote_proposal(&self, proposal_id: &str) {
+            self.proposals
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(proposal_id.to_string());
+        }
+
+        fn reply(&self) -> String {
+            let asked = |ids: &StdMutex<Vec<String>>, named_by: &str| {
+                ids.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .iter()
+                    .map(|id| {
+                        json!({
+                            named_by: id,
+                            "verdict": "promote_pending_gate",
+                            "rationale": RATIONALE,
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            };
+            json!({
+                "requests": [], "ops": [],
+                "proposal_verdicts": asked(&self.proposals, "proposal_id"),
+                "quarantine_verdicts": asked(&self.notes, "record_id"),
+                "open_loop_escalations": [], "contradictions": [], "working_set": []
+            })
+            .to_string()
+        }
+    }
+
+    #[async_trait]
+    impl LlmClient for PromotingModel {
+        fn project_replay_messages(
+            &self,
+            messages: &[meerkat_core::Message],
+        ) -> Result<Vec<meerkat_core::Message>, LlmError> {
+            Ok(messages.to_vec())
+        }
+
+        fn stream<'a>(&'a self, _request: &'a LlmRequest) -> meerkat_client::types::LlmStream<'a> {
+            Box::pin(futures::stream::iter(vec![
+                Ok(LlmEvent::TextDelta {
+                    delta: self.reply(),
+                    meta: None,
+                }),
+                Ok(LlmEvent::Done {
+                    outcome: LlmDoneOutcome::success(meerkat_core::StopReason::EndTurn),
+                }),
+            ]))
+        }
+
+        fn provider(&self) -> meerkat_core::Provider {
+            meerkat_core::Provider::OpenAI
+        }
+
+        async fn health_check(&self) -> Result<(), LlmError> {
+            Ok(())
+        }
+    }
+
+    /// The steward's model handle: one model, never resolved again.
+    struct OneModel(Arc<PromotingModel>);
+
+    #[async_trait]
+    impl StewardClientHandle for OneModel {
+        async fn client(&self) -> Result<Arc<dyn LlmClient>, StewardError> {
+            Ok(self.0.clone())
+        }
+        fn invalidate(&self) {}
+    }
+
+    struct NoTranscripts;
+
+    #[async_trait]
+    impl TranscriptSource for NoTranscripts {
+        async fn read(
+            &self,
+            _session_key: &str,
+            _from_index: u64,
+        ) -> Result<Option<TranscriptSlice>, DistillerError> {
+            Ok(None)
+        }
+    }
+
+    /// The launch's one mob, which a promotion that names no target goes to.
+    struct OneMob;
+
+    impl crate::MobPurposeSource for OneMob {
+        fn mob_contexts(&self) -> Vec<MobContext> {
+            vec![MobContext {
+                mob: MOB.to_string(),
+                purpose: None,
+                member_labels: Vec::new(),
+            }]
+        }
+    }
+
+    /// What a launch keeps while its gateway is down: the state directory,
+    /// which holds the launch's memory store, and the metadata store the
+    /// gating owner's state is kept in.
+    struct State {
+        dir: tempfile::TempDir,
+        metadata: Arc<dyn PersistentMetadataStore>,
+        /// The database the launch's memory store keeps the realm in, once
+        /// a launch has opened that store.
+        memory_db: Option<std::path::PathBuf>,
+    }
+
+    /// Every row of every table of a database, by table.
+    type EveryRow = std::collections::BTreeMap<String, Vec<String>>;
+
+    /// Every row of every table of the SQLite database at `path`, each row
+    /// as its values in the table's column order: what a launch that may
+    /// write nothing there leaves as it found it.
+    fn every_row_of(path: &std::path::Path) -> EveryRow {
+        use rusqlite::types::ValueRef;
+
+        let database = rusqlite::Connection::open(path).expect("the database");
+        let tables = database
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+            .and_then(|mut tables| {
+                tables
+                    .query_map([], |row| row.get::<_, String>(0))?
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .expect("the tables of the database");
+        tables
+            .into_iter()
+            .map(|table| {
+                let mut rows = database
+                    .prepare(&format!("SELECT * FROM \"{table}\""))
+                    .and_then(|mut rows| {
+                        let columns = rows.column_count();
+                        rows.query_map([], |row| {
+                            let mut values = Vec::with_capacity(columns);
+                            for column in 0..columns {
+                                values.push(match row.get_ref(column)? {
+                                    ValueRef::Null => "NULL".to_string(),
+                                    ValueRef::Integer(value) => value.to_string(),
+                                    ValueRef::Real(value) => value.to_string(),
+                                    ValueRef::Text(text) => {
+                                        String::from_utf8_lossy(text).into_owned()
+                                    }
+                                    ValueRef::Blob(blob) => format!("{blob:02x?}"),
+                                });
+                            }
+                            Ok(values.join(" | "))
+                        })?
+                        .collect::<Result<Vec<_>, _>>()
+                    })
+                    .unwrap_or_else(|error| panic!("the rows of {table}: {error}"));
+                rows.sort_unstable();
+                (table, rows)
+            })
+            .collect()
+    }
+
+    /// The wall clock in milliseconds, as the gating owner stamps its
+    /// entries and judges their deadlines by it.
+    fn now_ms() -> u64 {
+        let wall = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("a clock after the epoch");
+        crate::runtime::entry_time_ms(u64::try_from(wall.as_millis()).expect("a time in u64"))
+    }
+
+    impl State {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().expect("a state directory");
+            let metadata: Arc<dyn PersistentMetadataStore> = Arc::new(
+                SqliteMetadataStore::open(dir.path().join("meta_metadata.sqlite3"))
+                    .expect("a metadata store"),
+            );
+            Self {
+                dir,
+                metadata,
+                memory_db: None,
+            }
+        }
+
+        /// Every row of the memory store the launch that is down kept.
+        fn memory_rows(&self) -> EveryRow {
+            every_row_of(
+                self.memory_db
+                    .as_deref()
+                    .expect("a launch opened the memory store"),
+            )
+        }
+
+        /// The document the gateway that is down left its gating state in.
+        async fn gating_document(&self) -> String {
+            self.metadata
+                .realm_document(crate::gating_persistence::GATING_STATE_DOCUMENT)
+                .await
+                .expect("the metadata store answers")
+                .expect("the gateway stored its gating state")
+        }
+
+        /// The gating state the gateway that is down left stored.
+        async fn gating_state(&self) -> GatingStateSnapshot {
+            serde_json::from_str(&self.gating_document().await).expect("a gating state")
+        }
+
+        /// Replace the stored gating state; `None` removes it.
+        async fn store_gating_state(&self, state: Option<&GatingStateSnapshot>) {
+            let document =
+                state.map(|state| serde_json::to_string(state).expect("a gating state encodes"));
+            self.store_gating_document(document.as_deref()).await;
+        }
+
+        /// Replace the document the gating state is stored in, whatever it
+        /// holds; `None` removes it.
+        async fn store_gating_document(&self, document: Option<&str>) {
+            self.metadata
+                .set_realm_document(crate::gating_persistence::GATING_STATE_DOCUMENT, document)
+                .await
+                .expect("the metadata store takes the gating state");
+        }
+    }
+
+    /// Whether a launch wires its steward to the gating owner. A gateway
+    /// always does; a launch that does not stands for a gateway that ended
+    /// before its steward heard of the end of a gate.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Steward {
+        Listening,
+        NotListening,
+        /// The steward listens in a candidate launch: one that does not
+        /// speak for the mob's composition and stands beside the launch
+        /// that does.
+        ListeningInACandidate,
+        /// The steward listens, and the start replays the ends that came
+        /// before it only once the steward has settled every promotion
+        /// that waited: the order in which the steward, told by the runtime
+        /// of a timeout the restore applied, settles its promotion before
+        /// the start's replay reaches it.
+        ListeningAndSettlingFirst,
+    }
+
+    /// A launch whose steward can ask a promotion and whose host can read
+    /// and decide it.
+    struct Launch {
+        runtime: Arc<UnifiedRuntime>,
+        identity_ctx: crate::rpc::IdentityFirstContext,
+        store: Arc<crate::SqliteAgentMemoryStore>,
+        steward: Arc<StewardEngine>,
+        model: Arc<PromotingModel>,
+        /// How many promotions this start settled.
+        settled_at_start: usize,
+        state: State,
+    }
+
+    /// The description the rows give a note titled `title`.
+    fn description_of(title: &str) -> String {
+        format!("what to know of: {title}")
+    }
+
+    fn note_of(title: &str, body: &str) -> NewMemoryRecord {
+        NewMemoryRecord {
+            kind: MemoryKind::Fact,
+            title: title.to_string(),
+            description: description_of(title),
+            body: body.to_string(),
+            tags: Vec::new(),
+            evidence: Vec::new(),
+            verification: None,
+        }
+    }
+
+    /// The id of a pending request the host read.
+    fn id_of(gate: &Value) -> String {
+        gate["pending_id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("the request's id: {gate}"))
+            .to_string()
+    }
+
+    /// How long a pending request the host read stays open.
+    fn window_of(gate: &Value) -> u64 {
+        let at = |key: &str| {
+            gate[key]
+                .as_u64()
+                .unwrap_or_else(|| panic!("{key}: {gate}"))
+        };
+        at("deadline_at_ms") - at("created_at_ms")
+    }
+
+    impl Launch {
+        /// A first launch that says nothing of its promotion gates.
+        async fn first() -> Self {
+            Self::start(State::new(), json!({}), Steward::Listening).await
+        }
+
+        /// A first launch whose steward options name `gate` as their
+        /// `promotion_gate`.
+        async fn with_gate(gate: Value) -> Self {
+            Self::start(
+                State::new(),
+                json!({ "promotion_gate": gate }),
+                Steward::Listening,
+            )
+            .await
+        }
+
+        /// Start a gateway over `state`: parse the launch's options as the
+        /// gateway's init does, boot its stdio runtime composition (which
+        /// restores the gating owner's stored state), open the launch's
+        /// memory store and wire its steward: the gating bridge bound to the
+        /// runtime, and the steward served the end of each gate. Agents' own
+        /// writes wait for a review in this launch. `steward` names the
+        /// steward options this launch sets beside the ones every launch of
+        /// these rows sets.
+        async fn start(mut state: State, steward: Value, wired: Steward) -> Self {
+            let mut steward_options = json!({
+                "enabled": true, "min_signals": 1, "runs_per_day": 16,
+            });
+            for (option, value) in steward.as_object().expect("steward options") {
+                steward_options[option.as_str()] = value.clone();
+            }
+            let options = parse_gateway_runtime_options(
+                &json!({
+                    "runtime_options": {
+                        "agent_memory": {
+                            "llm_writes": "quarantined",
+                            "steward": steward_options,
+                        }
+                    }
+                }),
+                Some(state.dir.path()),
+            )
+            .unwrap_or_else(|refusal| panic!("the launch takes its steward options: {refusal}"));
+            let memory = options.agent_memory.expect("the launch keeps agent memory");
+            assert_eq!(memory.config.realm, REALM);
+
+            let sessions = state.dir.path().join("sessions");
+            std::fs::create_dir_all(&sessions).expect("a sessions directory");
+            let service: Arc<dyn meerkat_mob::MobSessionService> =
+                Arc::new(meerkat::build_ephemeral_service(
+                    AgentFactory::new(&sessions),
+                    Config::default(),
+                    1,
+                ));
+            // Every boot its own mob id: the comms participant registry is
+            // the process's, and a restart in one process meets the first
+            // boot's entry. The steward knows the mob as `MOB` at every
+            // start.
+            let mob_id = format!("promotion-gate-{}", uuid::Uuid::new_v4().simple());
+            let definition = MobDefinition::from_toml(&format!(
+                "[mob]\nid = \"{mob_id}\"\n\n[profiles.worker]\nmodel = \"gpt-5.5\"\n\n\
+                 [profiles.worker.tools]\ncomms = true\n"
+            ))
+            .expect("a mob definition");
+            let spec = MobBootstrapSpec::new(definition, MobStorage::in_memory(), service)
+                .with_options(MobBootstrapOptions {
+                    allow_ephemeral_sessions: true,
+                    notify_orchestrator_on_resume: true,
+                    default_llm_client: Some(Arc::new(meerkat_client::TestClient::for_provider(
+                        meerkat_core::Provider::OpenAI,
+                    ))),
+                })
+                .with_composition_authority(match wired {
+                    Steward::Listening
+                    | Steward::NotListening
+                    | Steward::ListeningAndSettlingFirst => {
+                        crate::mob_composition_manifest::CompositionAuthority::Authoritative
+                    }
+                    Steward::ListeningInACandidate => {
+                        crate::mob_composition_manifest::CompositionAuthority::NonAuthoritative
+                    }
+                });
+            let plan = crate::gateway_composition::GatewayRuntimeBootstrapPlan::stdio_rpc(
+                spec,
+                MetaConfig {
+                    modules: Vec::new(),
+                    discovery: DiscoverySpec {
+                        namespace: mob_id,
+                        modules: Vec::new(),
+                    },
+                    pre_spawn: Vec::new(),
+                },
+                Vec::new(),
+                Duration::from_secs(10),
+                RuntimeOptions::default(),
+                Arc::clone(&state.metadata),
+            );
+            let runtime = crate::gateway_composition::GatewayComposition::prepare(
+                crate::gateway_composition::GatewayCompatibilityProfile::StdioRpc,
+                plan,
+            )
+            .bootstrap()
+            .await
+            .expect("the gateway's runtime composition")
+            .into_shared_runtime();
+
+            let store =
+                crate::SqliteAgentMemoryStore::open(memory.path.clone()).expect("a memory store");
+            store.set_llm_write_gate(Arc::new(crate::memory::taint::TaintLlmWriteGate::new(
+                None,
+                memory.config.llm_writes,
+            )));
+            let store = Arc::new(store);
+            state.memory_db = Some(store.path_for_realm(REALM));
+            let model = Arc::new(PromotingModel::default());
+            let late = StewardLateRuntime::default();
+            late.bind(Arc::clone(&runtime));
+            let steward = Arc::new(
+                StewardEngine::new(
+                    StewardProfile::embedded_default(),
+                    memory.steward.clone(),
+                    Arc::new(OneModel(Arc::clone(&model))),
+                    Arc::clone(&store) as Arc<dyn crate::StewardStore>,
+                    Arc::new(NoTranscripts),
+                    memory.config.realm.clone(),
+                )
+                .with_write_scopes(memory.steward_write_scopes)
+                .with_gating(Arc::new(GatewayMemoryGatingBridge::of_launch(
+                    late, &memory,
+                )))
+                .with_mob_context(Arc::new(OneMob)),
+            );
+
+            // The identity plane the host's memory calls are served through.
+            let provider: Arc<dyn crate::AgentMemoryProvider> = store.clone();
+            let identities = crate::identity_first::IdentityRuntime::new(
+                crate::identity_first::IdentityRuntimeConfig {
+                    continuity_store: Arc::new(
+                        crate::identity_first::LocalContinuityStore::in_memory()
+                            .expect("a continuity store"),
+                    ),
+                    lease_provider: Arc::new(crate::identity_first::LocalLeaseProvider::new()),
+                    runtime_instance_id: "promotion-gates".to_string(),
+                    has_runtime_store: true,
+                    durability_policy: crate::identity_first::DurabilityPolicy::SyncWriteThrough,
+                    bridge: None,
+                    default_timeout: None,
+                },
+            );
+            identities
+                .set_agent_memory(Some(
+                    crate::identity_first::AgentMemoryRuntimeInjector::new(
+                        Arc::clone(&provider),
+                        memory.config.clone(),
+                    ),
+                ))
+                .await;
+            let identity_ctx = crate::rpc::IdentityFirstContext {
+                runtime: crate::identity_first::PublicIdentityRuntime::new(
+                    Arc::new(identities),
+                    runtime.mob_runtime().clone(),
+                ),
+                roster_provider: Arc::new(crate::identity_first::MutableRosterProvider::new(
+                    Vec::new(),
+                )),
+                topology_provider: None,
+                customizer: None,
+                agent_memory_provider: Some(provider),
+                mob_definition: None,
+                transcript_edit_service: None,
+                compaction_floors: None,
+            };
+
+            let settled_at_start = match wired {
+                Steward::Listening | Steward::ListeningInACandidate => {
+                    serve_steward_promotion_gates(&runtime, &steward).await
+                }
+                Steward::ListeningAndSettlingFirst => {
+                    serve_steward_promotion_gates_then(&runtime, &steward, async {
+                        // The steward settles what the runtime tells it in a
+                        // task of its own. The replay is held until no
+                        // promotion waits any more.
+                        crate::test_wait::poll_until(
+                            "the steward settles every promotion that waited, on hearing of \
+                             the end of its gate from the runtime",
+                            crate::test_wait::STRUCTURAL_BACKSTOP,
+                            async || {
+                                steward
+                                    .waiting_promotions()
+                                    .await
+                                    .is_ok_and(|waiting| waiting.is_empty())
+                            },
+                        )
+                        .await;
+                    })
+                    .await
+                }
+                Steward::NotListening => 0,
+            };
+            Self {
+                runtime,
+                identity_ctx,
+                store,
+                steward,
+                model,
+                settled_at_start,
+                state,
+            }
+        }
+
+        /// Stop the gateway. What it keeps while it is down.
+        async fn shut_down(self) -> State {
+            let _ = self.runtime.shutdown().await;
+            self.state
+        }
+
+        /// Stop the gateway and start it again over what it kept, with no
+        /// promotion gate options.
+        async fn restart(self) -> Self {
+            let state = self.shut_down().await;
+            Self::start(state, json!({}), Steward::Listening).await
+        }
+
+        /// A note of [`AUTHOR`]'s that waits for a review: its id.
+        async fn set_aside(&self, title: &str, body: &str) -> String {
+            let receipt = self
+                .store
+                .remember_authored(
+                    &MemoryScope::Identity {
+                        realm: REALM.to_string(),
+                        identity: AUTHOR.to_string(),
+                    },
+                    note_of(title, body),
+                    MemoryAuthor::Agent {
+                        identity: AUTHOR.to_string(),
+                    },
+                )
+                .await
+                .expect("the agent's note");
+            assert_eq!(
+                receipt.status,
+                RecordStatus::Quarantined {
+                    reason: SET_ASIDE_BECAUSE.to_string()
+                },
+                "the note waits for a review"
+            );
+            receipt.memory_id
+        }
+
+        /// A proposal [`AUTHOR`] files for the mob's shared memory: its id.
+        async fn propose(&self, title: &str, body: &str) -> String {
+            self.store
+                .propose(
+                    &MemoryScope::Mob {
+                        realm: REALM.to_string(),
+                        mob: MOB.to_string(),
+                    },
+                    note_of(title, body),
+                    MemoryAuthor::Agent {
+                        identity: AUTHOR.to_string(),
+                    },
+                )
+                .await
+                .expect("the agent's proposal")
+        }
+
+        /// The ids of the proposals that are open: the ones a dream still
+        /// judges.
+        async fn open_proposals(&self) -> Vec<String> {
+            self.store
+                .pending_proposals(REALM, 32)
+                .await
+                .expect("the proposals")
+                .into_iter()
+                .map(|proposal| proposal.proposal_id)
+                .collect()
+        }
+
+        /// Commit the staged batch of the promotion that waits on
+        /// `pending_id`, as a steward does on an approval, and settle
+        /// nothing: what a gateway leaves that ends between the commit and
+        /// the settlement that follows it.
+        async fn commit_staged_batch_of(&self, pending_id: &str) {
+            let promotion = self
+                .store
+                .pending_promotion_by_id(REALM, pending_id)
+                .await
+                .expect("the promotions that wait")
+                .unwrap_or_else(|| panic!("a promotion waits on {pending_id}"));
+            self.store
+                .commit(StageToken {
+                    realm: REALM.to_string(),
+                    token: promotion.stage_token,
+                })
+                .await
+                .expect("the staged batch commits");
+        }
+
+        /// One dream of the steward.
+        async fn dream(&self) -> DreamRun {
+            self.steward.note_session_completed();
+            match self.steward.dream_now().await {
+                DreamOutcome::Completed(run) => run,
+                skipped => panic!("the dream runs: {skipped:?}"),
+            }
+        }
+
+        /// Set a note aside and let a dream ask its promotion: the note's
+        /// id, and the gate the promotion waits on as the host reads it.
+        async fn raise(&self, title: &str, body: &str) -> (String, Value) {
+            let note = self.set_aside(title, body).await;
+            self.model.promote(&note);
+            let run = self.dream().await;
+            assert_eq!(run.verdicts.quarantine_gated, 1, "{:?}", run.skips);
+            let gate = self.gate_of(&note).await;
+            (note, gate)
+        }
+
+        /// The pending request whose action names the source `source_id`.
+        async fn gate_of(&self, source_id: &str) -> Value {
+            let pending = self.pending().await;
+            pending
+                .iter()
+                .find(|gate| {
+                    gate["action"]
+                        .as_str()
+                        .is_some_and(|action| action.contains(source_id))
+                })
+                .unwrap_or_else(|| panic!("a gate waits for {source_id}: {pending:?}"))
+                .clone()
+        }
+
+        /// A call on the host's stdio door: its answer.
+        async fn stdio(&self, method: &str, params: Value) -> Value {
+            let request = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
+            let answer = crate::rpc::handle_unified_rpc_json(
+                &self.runtime,
+                &request.to_string(),
+                Duration::from_secs(10),
+                None,
+                Some(&self.identity_ctx),
+            )
+            .await;
+            serde_json::from_str(&answer).expect("a JSON-RPC answer")
+        }
+
+        /// The pending approvals the host reads (`meta/gating/pending`).
+        async fn pending(&self) -> Vec<Value> {
+            let answer = self.stdio("meta/gating/pending", json!({})).await;
+            answer["result"]["pending"]
+                .as_array()
+                .unwrap_or_else(|| panic!("the pending approvals: {answer}"))
+                .clone()
+        }
+
+        /// The promotions that wait, as the host reads them
+        /// ([`WAITING_PROMOTIONS`]).
+        async fn waiting_promotions(&self) -> Vec<Value> {
+            let answer = self.stdio(WAITING_PROMOTIONS, json!({})).await;
+            answer["result"]["promotions"]
+                .as_array()
+                .unwrap_or_else(|| panic!("the promotions that wait: {answer}"))
+                .clone()
+        }
+
+        /// A decision of `pending_id` the host makes as `approver_id`
+        /// (`meta/gating/decide`): its answer.
+        async fn decide(&self, pending_id: &str, approver_id: &str, decision: &str) -> Value {
+            self.stdio(
+                "meta/gating/decide",
+                json!({
+                    "pending_id": pending_id,
+                    "approver_id": approver_id,
+                    "decision": decision,
+                }),
+            )
+            .await
+        }
+
+        /// How the steward's store holds the promotion that waits on the
+        /// gate `pending_id`: `pending`, `committed`, `denied` or `expired`,
+        /// and `absent` when no promotion waits or waited on it.
+        fn promotion(&self, pending_id: &str) -> String {
+            let found = rusqlite::Connection::open(self.store.path_for_realm(REALM))
+                .expect("the realm's memory database")
+                .query_row(
+                    "SELECT status FROM pending_promotions WHERE pending_id = ?1",
+                    rusqlite::params![pending_id],
+                    |row| row.get(0),
+                );
+            match found {
+                Ok(status) => status,
+                Err(rusqlite::Error::QueryReturnedNoRows) => "absent".to_string(),
+                Err(error) => panic!("the promotion of {pending_id}: {error}"),
+            }
+        }
+
+        /// The id of the gate the promotion of the source `source_id` waits
+        /// on, as the steward's store holds it.
+        async fn waiting_on(&self, source_id: &str) -> String {
+            let waiting = self
+                .store
+                .pending_promotions(REALM)
+                .await
+                .expect("the promotions that wait");
+            waiting
+                .iter()
+                .find(|promotion| promotion.record_id == source_id)
+                .unwrap_or_else(|| panic!("a promotion of {source_id} waits: {waiting:?}"))
+                .pending_id
+                .clone()
+        }
+
+        /// The row of kind `event_type` the gating audit holds for the
+        /// request `pending_id`.
+        async fn audit_row(&self, event_type: &str, pending_id: &str) -> Value {
+            let answer = self
+                .stdio("meta/gating/audit", json!({ "limit": 500 }))
+                .await;
+            answer["result"]["entries"]
+                .as_array()
+                .unwrap_or_else(|| panic!("the gating audit: {answer}"))
+                .iter()
+                .find(|row| {
+                    row["event_type"] == json!(event_type) && row["pending_id"] == json!(pending_id)
+                })
+                .unwrap_or_else(|| panic!("a {event_type} row of {pending_id}: {answer}"))
+                .clone()
+        }
+
+        /// Wait until the steward has settled the promotion of `pending_id`
+        /// as `status`: the gating owner tells the steward of a gate's end,
+        /// and the steward settles it in a task of its own.
+        async fn settled(&self, pending_id: &str, status: &str) {
+            crate::test_wait::poll_until(
+                &format!("the steward settles the promotion of {pending_id} as {status}"),
+                crate::test_wait::STRUCTURAL_BACKSTOP,
+                async || self.promotion(pending_id) == status,
+            )
+            .await;
+        }
+
+        /// The titles of the mob's shared memory.
+        async fn shared_titles(&self) -> Vec<String> {
+            self.store
+                .manifest(
+                    &[MemoryScope::Mob {
+                        realm: REALM.to_string(),
+                        mob: MOB.to_string(),
+                    }],
+                    ManifestTier::Full,
+                )
+                .await
+                .expect("the mob's shared memory")
+                .into_iter()
+                .map(|meta| meta.title)
+                .collect()
+        }
+
+        /// The record `id`, whatever its status.
+        async fn record(&self, id: &str) -> MemoryRecord {
+            self.store
+                .records_by_ids(REALM, &[id.to_string()])
+                .await
+                .expect("the record")
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| panic!("the store holds {id}"))
+        }
+
+        /// Nothing of the promotion that waits on `pending_id` was applied:
+        /// it still waits, the mob's shared memory holds nothing and the
+        /// note `note` still waits for its review.
+        async fn nothing_applied(&self, pending_id: &str, note: &str) {
+            assert_eq!(self.promotion(pending_id), "pending");
+            assert!(self.shared_titles().await.is_empty());
+            assert!(matches!(
+                self.record(note).await.status,
+                RecordStatus::Quarantined { .. }
+            ));
+        }
+
+        /// Every row of the launch's memory store, read beside the launch.
+        fn memory_rows(&self) -> EveryRow {
+            every_row_of(&self.store.path_for_realm(REALM))
+        }
+
+        /// How the launch's memory store holds the proposal `proposal_id`:
+        /// its status.
+        fn proposal_status(&self, proposal_id: &str) -> String {
+            rusqlite::Connection::open(self.store.path_for_realm(REALM))
+                .expect("the realm's memory database")
+                .query_row(
+                    "SELECT status FROM proposals WHERE proposal_id = ?1",
+                    rusqlite::params![proposal_id],
+                    |row| row.get(0),
+                )
+                .unwrap_or_else(|error| panic!("the proposal {proposal_id}: {error}"))
+        }
+
+        /// Make the promotion that waits on `pending_id` as old as one the
+        /// store's own expiry reaches: it was asked `age` ago.
+        fn asked_long_ago(&self, pending_id: &str, age: Duration) {
+            let database = rusqlite::Connection::open(self.store.path_for_realm(REALM))
+                .expect("the realm's memory database");
+            database
+                .busy_timeout(Duration::from_secs(10))
+                .expect("a wait for the store's own writes");
+            let aged = database
+                .execute(
+                    "UPDATE pending_promotions SET created_at_ms = created_at_ms - ?1 \
+                     WHERE pending_id = ?2 AND status = 'pending'",
+                    rusqlite::params![
+                        i64::try_from(age.as_millis()).expect("an age in milliseconds"),
+                        pending_id
+                    ],
+                )
+                .expect("the promotion's age is written");
+            assert_eq!(aged, 1, "a promotion waits on {pending_id}");
+        }
+
+        /// Wait until the stored gating state holds the request
+        /// `pending_id` as pending: the launch's writer has written it.
+        async fn gate_is_stored(&self, pending_id: &str) {
+            crate::test_wait::poll_until(
+                "the gating state that holds the gate is stored",
+                crate::test_wait::STRUCTURAL_BACKSTOP,
+                async || {
+                    self.state
+                        .gating_state()
+                        .await
+                        .pending
+                        .iter()
+                        .any(|request| request.pending_id == pending_id)
+                },
+            )
+            .await;
+        }
+    }
+
+    /// A launch that says nothing of its promotion gates raises one as every
+    /// release before did: the gate names no approver and no recipient and
+    /// stays open for the gating default, the host reads it among its
+    /// pending approvals, the steward cannot approve its own promotion, and
+    /// an approval the host makes under any other id commits the promotion.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_launch_without_promotion_gate_options_raises_the_gate_as_before() {
+        let launch = Launch::first().await;
+        let (note, gate) = launch.raise(TITLE, BODY).await;
+        assert_eq!(launch.pending().await, vec![gate.clone()], "one gate waits");
+        let steward = format!("memory-steward:{REALM}");
+        assert_eq!(gate["actor_id"], json!(steward), "{gate}");
+        assert_eq!(gate["risk_tier"], json!("r3"), "{gate}");
+        for unnamed in [
+            "requested_approver",
+            "approval_recipient",
+            "approval_channel",
+        ] {
+            assert_eq!(gate[unnamed], Value::Null, "{unnamed}: {gate}");
+        }
+        assert_eq!(window_of(&gate), DEFAULT_WINDOW_MS, "{gate}");
+        let action = gate["action"].as_str().expect("action");
+        assert!(
+            action.starts_with("memory.quarantine_promote: ")
+                && action.contains(TITLE)
+                && action.contains(MOB)
+                && action.contains(&note),
+            "the gate names the note, its target and its source: {action}"
+        );
+        let pending_id = id_of(&gate);
+        launch.nothing_applied(&pending_id, &note).await;
+
+        // The steward is the actor of its gate: it approves none of its own.
+        let own = launch.decide(&pending_id, &steward, "approve").await;
+        assert_eq!(own["error"]["code"], json!(-32602), "{own}");
+        assert_eq!(launch.pending().await, vec![gate], "the gate still waits");
+        launch.nothing_applied(&pending_id, &note).await;
+
+        // Any other id the host names decides a gate that names no approver.
+        let decided = launch.decide(&pending_id, OTHER, "approve").await;
+        assert!(decided["error"].is_null(), "{decided}");
+        assert_eq!(decided["result"]["outcome"], json!("allowed"), "{decided}");
+        launch.settled(&pending_id, "committed").await;
+        assert_eq!(launch.shared_titles().await, vec![TITLE.to_string()]);
+        assert_eq!(launch.record(&note).await.status, RecordStatus::Tombstoned);
+        assert!(launch.pending().await.is_empty());
+        let _ = launch.shut_down().await;
+    }
+
+    /// A launch that configures its promotion gates raises them with what
+    /// it configured: the approver the gate names and the window it stays
+    /// open for, each alone or both, and the gating default for the one it
+    /// leaves out. The launch names no recipient and no channel, and the
+    /// host's read of the promotions that wait names the same approver and
+    /// deadline.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_promotion_gate_names_the_configured_approver_and_window() {
+        for (options, approver, window_ms) in [
+            (
+                json!({ "requested_approver": APPROVER, "approval_timeout_ms": HALF_AN_HOUR_MS }),
+                json!(APPROVER),
+                HALF_AN_HOUR_MS,
+            ),
+            (
+                json!({ "requested_approver": APPROVER }),
+                json!(APPROVER),
+                DEFAULT_WINDOW_MS,
+            ),
+            (
+                json!({ "approval_timeout_ms": HALF_AN_HOUR_MS }),
+                Value::Null,
+                HALF_AN_HOUR_MS,
+            ),
+            (json!({}), Value::Null, DEFAULT_WINDOW_MS),
+        ] {
+            let launch = Launch::with_gate(options.clone()).await;
+            let (_, gate) = launch.raise(TITLE, BODY).await;
+            assert_eq!(gate["requested_approver"], approver, "{options}: {gate}");
+            assert_eq!(window_of(&gate), window_ms, "{options}: {gate}");
+            for unnamed in ["approval_recipient", "approval_channel"] {
+                assert_eq!(gate[unnamed], Value::Null, "{options}, {unnamed}: {gate}");
+            }
+            let waiting = launch.waiting_promotions().await;
+            assert_eq!(waiting.len(), 1, "{options}: {waiting:?}");
+            assert_eq!(
+                waiting[0]["gate"],
+                json!({
+                    "requested_approver": approver,
+                    "deadline_at_ms": gate["deadline_at_ms"],
+                }),
+                "{options}"
+            );
+            let _ = launch.shut_down().await;
+        }
+    }
+
+    /// The approver a promotion gate names is the only one whose decision
+    /// it takes. A decision the host makes as another approver id, and a
+    /// decision of an authenticated person who neither is that approver nor
+    /// holds its id, are refused as an approver mismatch, whatever the
+    /// decision, and leave the gate, the promotion and the note as they
+    /// were. A decision made as the named approver commits the promotion,
+    /// on the host's door and for a person who holds the approver's id.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn only_the_named_approver_decides_a_promotion_gate() {
+        let launch = Launch::with_gate(json!({
+            "requested_approver": APPROVER,
+            "approval_timeout_ms": HALF_AN_HOUR_MS,
+        }))
+        .await;
+        let (note, gate) = launch.raise(TITLE, BODY).await;
+        let pending_id = id_of(&gate);
+
+        for decision in ["approve", "reject", "escalate"] {
+            let refused = launch.decide(&pending_id, OTHER, decision).await;
+            assert_eq!(
+                refused["error"]["code"],
+                json!(-32602),
+                "{decision}: {refused}"
+            );
+            assert_eq!(
+                refused["error"]["data"],
+                json!({ "kind": "approver_mismatch" }),
+                "{decision}: {refused}"
+            );
+        }
+        // A person's decision takes its approver from who the person is and
+        // what the person holds, never from the request: this one names the
+        // gate's approver in its request and is refused all the same.
+        let owner = launch.runtime.module_runtime_handle();
+        let person = |principal: &str, holds: &[&str]| GatingDecider {
+            principal: principal.to_string(),
+            held_approver_ids: holds.iter().map(ToString::to_string).collect(),
+        };
+        let as_the_approver = |pending_id: &str| GatingDecideRequest {
+            pending_id: pending_id.to_string(),
+            approver_id: APPROVER.to_string(),
+            decision: GatingDecision::Approve,
+            reason: None,
+        };
+        assert_eq!(
+            owner.lock().await.decide_gating_action_for(
+                as_the_approver(&pending_id),
+                &person("person-two", &["role:billing"]),
+            ),
+            Err(GatingDecideError::ApproverMismatch {
+                expected: APPROVER.to_string(),
+                provided: "person-two".to_string(),
+            })
+        );
+        assert_eq!(
+            launch.pending().await,
+            vec![gate],
+            "the gate waits as it did"
+        );
+        launch.nothing_applied(&pending_id, &note).await;
+
+        let decided = launch.decide(&pending_id, APPROVER, "approve").await;
+        assert!(decided["error"].is_null(), "{decided}");
+        launch.settled(&pending_id, "committed").await;
+        assert_eq!(launch.shared_titles().await, vec![TITLE.to_string()]);
+        assert_eq!(launch.record(&note).await.status, RecordStatus::Tombstoned);
+
+        // A person who holds the approver's id decides as that approver.
+        let second_title = "Parcels are signed for at the side door";
+        let (second, gate) = launch
+            .raise(second_title, "The front door takes no deliveries.")
+            .await;
+        let pending_id = id_of(&gate);
+        let decided = owner
+            .lock()
+            .await
+            .decide_gating_action_for(
+                as_the_approver(&pending_id),
+                &person("person-one", &[APPROVER]),
+            )
+            .expect("a holder of the approver's id decides");
+        assert_eq!(decided.approver_id, APPROVER);
+        launch.settled(&pending_id, "committed").await;
+        assert_eq!(
+            launch.shared_titles().await.len(),
+            2,
+            "both promotions are in the mob's shared memory"
+        );
+        assert_eq!(
+            launch.record(&second).await.status,
+            RecordStatus::Tombstoned
+        );
+        let _ = launch.shut_down().await;
+    }
+
+    /// A gate nobody decides within its configured window ends as a
+    /// timeout, and a timeout approves nothing: the promotion is expired,
+    /// nothing reaches the mob's shared memory and the note keeps waiting
+    /// for its review. An approval that arrives after the deadline finds no
+    /// gate, also from the approver the gate named. A later dream may ask
+    /// the note's promotion again, under a new gate.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unanswered_promotion_gate_expires_and_commits_nothing() {
+        // The shortest window a launch may configure.
+        let window_ms = 1_000;
+        let launch = Launch::with_gate(json!({
+            "requested_approver": APPROVER,
+            "approval_timeout_ms": window_ms,
+        }))
+        .await;
+        let note = launch.set_aside(TITLE, BODY).await;
+        launch.model.promote(&note);
+        let run = launch.dream().await;
+        assert_eq!(run.verdicts.quarantine_gated, 1, "{:?}", run.skips);
+        // The gate may be over before it could be read: the steward's store
+        // names it, and the gating audit tells how long it was open for.
+        let pending_id = launch.waiting_on(&note).await;
+        let raised = launch.audit_row("pending_created", &pending_id).await;
+        assert_eq!(
+            raised["detail"]["requested_approver"],
+            json!(APPROVER),
+            "{raised}"
+        );
+        let open_for = raised["detail"]["deadline_at_ms"]
+            .as_u64()
+            .zip(raised["timestamp_ms"].as_u64())
+            .map(|(deadline, raised_at)| deadline.saturating_sub(raised_at))
+            .unwrap_or_else(|| panic!("the gate's deadline and the time it was raised: {raised}"));
+        assert!(
+            open_for <= window_ms && open_for > window_ms / 2,
+            "the gate is open for the configured window, not the default: {open_for} ms"
+        );
+
+        // The window has to pass: no clock is moved here.
+        tokio::time::sleep(Duration::from_millis(window_ms + 200)).await;
+        // The gating owner applies a deadline when it is next asked.
+        assert!(launch.pending().await.is_empty(), "the gate ended");
+        launch.settled(&pending_id, "expired").await;
+        let ended = launch.audit_row("timeout_fallback", &pending_id).await;
+        assert_eq!(ended["outcome"], json!("safe_draft"), "{ended}");
+        assert!(launch.shared_titles().await.is_empty());
+        assert!(matches!(
+            launch.record(&note).await.status,
+            RecordStatus::Quarantined { .. }
+        ));
+
+        let late = launch.decide(&pending_id, APPROVER, "approve").await;
+        assert_eq!(late["error"]["code"], json!(-32602), "{late}");
+        assert!(
+            late["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("was not found")),
+            "{late}"
+        );
+        assert_eq!(launch.promotion(&pending_id), "expired");
+        assert!(launch.shared_titles().await.is_empty());
+
+        let run = launch.dream().await;
+        assert_eq!(run.verdicts.quarantine_gated, 1, "{:?}", run.skips);
+        assert_ne!(launch.waiting_on(&note).await, pending_id, "a new gate");
+        let _ = launch.shut_down().await;
+    }
+
+    /// On the host's stdio door, a decision made as another approver than
+    /// the one the request names is refused with its kind in the error's
+    /// data, under the code and the sentence it always had. The request is
+    /// left as it was, and the other refusals of a decision carry no data,
+    /// as before.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_decision_made_as_another_approver_is_refused_with_its_kind_on_the_host_door() {
+        let launch = Launch::first().await;
+        let raised = launch
+            .stdio(
+                "meta/gating/evaluate",
+                json!({
+                    "action": "publish the weekly digest",
+                    "actor_id": "digest-writer",
+                    "risk_tier": "r3",
+                    "requested_approver": APPROVER,
+                }),
+            )
+            .await;
+        let pending_id = id_of(&raised["result"]);
+        let before = launch.pending().await;
+
+        let refused = launch.decide(&pending_id, OTHER, "approve").await;
+        assert_eq!(refused["error"]["code"], json!(-32602), "{refused}");
+        assert_eq!(
+            refused["error"]["message"],
+            json!(format!(
+                "Invalid params: approver_id '{OTHER}' does not match requested_approver \
+                 '{APPROVER}'"
+            )),
+            "{refused}"
+        );
+        assert_eq!(
+            refused["error"]["data"],
+            json!({ "kind": "approver_mismatch" }),
+            "{refused}"
+        );
+        assert_eq!(
+            launch.pending().await,
+            before,
+            "the request waits as it did"
+        );
+
+        for (approver, why) in [
+            (
+                "digest-writer",
+                "the actor approves none of its own requests",
+            ),
+            ("", "a decision names its approver"),
+        ] {
+            let refused = launch.decide(&pending_id, approver, "approve").await;
+            assert_eq!(refused["error"]["code"], json!(-32602), "{why}: {refused}");
+            assert_eq!(refused["error"]["data"], Value::Null, "{why}: {refused}");
+        }
+        let unknown = launch
+            .decide("gate-pending-none", APPROVER, "approve")
+            .await;
+        assert_eq!(unknown["error"]["code"], json!(-32602), "{unknown}");
+        assert_eq!(unknown["error"]["data"], Value::Null, "{unknown}");
+
+        let decided = launch.decide(&pending_id, APPROVER, "approve").await;
+        assert!(decided["error"].is_null(), "{decided}");
+        let _ = launch.shut_down().await;
+    }
+
+    /// A gate whose deadline passed while the gateway was down ends when
+    /// the gateway starts, before its steward listens. The start settles
+    /// the promotion that waited on it as a timeout settles one: expired,
+    /// nothing committed, the note still waiting for its review, so a later
+    /// dream may ask its promotion again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_gate_that_timed_out_while_the_gateway_was_down_is_expired_at_the_next_start() {
+        let launch = Launch::first().await;
+        let (note, gate) = launch.raise(TITLE, BODY).await;
+        let pending_id = id_of(&gate);
+        let state = launch.shut_down().await;
+        // The gateway stays down past the gate's deadline: the deadline of
+        // the stored request is behind the clock at the next start.
+        let mut stored = state.gating_state().await;
+        let request = stored
+            .pending
+            .iter_mut()
+            .find(|entry| entry.pending_id == pending_id)
+            .expect("the stored gating state holds the gate");
+        request.deadline_at_ms = request.created_at_ms;
+        state.store_gating_state(Some(&stored)).await;
+
+        let launch = Launch::start(state, json!({}), Steward::Listening).await;
+        assert_eq!(
+            launch.promotion(&pending_id),
+            "expired",
+            "the start settles the promotion whose gate ended unheard"
+        );
+        assert_eq!(launch.settled_at_start, 1);
+        // The gate ended as a timeout, which the gating audit kept.
+        launch.audit_row("timeout_fallback", &pending_id).await;
+        assert!(launch.pending().await.is_empty());
+        assert!(
+            launch.shared_titles().await.is_empty(),
+            "a timeout approves nothing"
+        );
+        assert!(matches!(
+            launch.record(&note).await.status,
+            RecordStatus::Quarantined { .. }
+        ));
+
+        launch.model.promote(&note);
+        let run = launch.dream().await;
+        assert_eq!(run.verdicts.quarantine_gated, 1, "{:?}", run.skips);
+        assert_ne!(
+            id_of(&launch.gate_of(&note).await),
+            pending_id,
+            "a new gate"
+        );
+        let _ = launch.shut_down().await;
+    }
+
+    /// A start counts a promotion the same whichever of two paths settles
+    /// it first. A gate whose deadline passed while the gateway was down
+    /// ends when the gating state is restored. The runtime tells the
+    /// steward of that end once it listens, by a task of its own, and the
+    /// start replays the same end. Here the replay is held until the
+    /// steward has settled the promotion on hearing of it. The start counts
+    /// it all the same: it read the promotions that wait before the steward
+    /// listened. The promotion is settled once, as a timeout settles one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_start_counts_the_promotion_its_steward_settled_before_the_replay() {
+        let launch = Launch::first().await;
+        let (note, gate) = launch.raise(TITLE, BODY).await;
+        let pending_id = id_of(&gate);
+        let state = launch.shut_down().await;
+        // The gateway stays down past the gate's deadline.
+        let mut stored = state.gating_state().await;
+        let request = stored
+            .pending
+            .iter_mut()
+            .find(|entry| entry.pending_id == pending_id)
+            .expect("the stored gating state holds the gate");
+        request.deadline_at_ms = request.created_at_ms;
+        state.store_gating_state(Some(&stored)).await;
+
+        let launch = Launch::start(state, json!({}), Steward::ListeningAndSettlingFirst).await;
+        assert_eq!(
+            launch.settled_at_start, 1,
+            "the start counts the promotion its steward settled before the replay"
+        );
+        assert_eq!(launch.promotion(&pending_id), "expired");
+        launch.audit_row("timeout_fallback", &pending_id).await;
+        assert!(launch.pending().await.is_empty());
+        assert!(
+            launch.shared_titles().await.is_empty(),
+            "a timeout approves nothing"
+        );
+        assert!(matches!(
+            launch.record(&note).await.status,
+            RecordStatus::Quarantined { .. }
+        ));
+        let _ = launch.shut_down().await;
+    }
+
+    /// A promotion whose gate the gating owner no longer holds, and of whose
+    /// end it keeps no row, can never be decided. The start settles it
+    /// expired, and a later dream may ask the note's promotion again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_promotion_whose_gate_left_no_trace_is_expired_at_the_next_start() {
+        let launch = Launch::first().await;
+        let (note, gate) = launch.raise(TITLE, BODY).await;
+        let pending_id = id_of(&gate);
+        let state = launch.shut_down().await;
+        // The gating owner comes back holding neither the request nor a row
+        // of its end.
+        state.store_gating_state(None).await;
+
+        let launch = Launch::start(state, json!({}), Steward::Listening).await;
+        assert_eq!(
+            launch.promotion(&pending_id),
+            "expired",
+            "the start settles the promotion whose gate is gone"
+        );
+        assert_eq!(launch.settled_at_start, 1);
+        assert!(launch.shared_titles().await.is_empty());
+        assert!(matches!(
+            launch.record(&note).await.status,
+            RecordStatus::Quarantined { .. }
+        ));
+
+        launch.model.promote(&note);
+        let run = launch.dream().await;
+        assert_eq!(run.verdicts.quarantine_gated, 1, "{:?}", run.skips);
+        assert_ne!(
+            id_of(&launch.gate_of(&note).await),
+            pending_id,
+            "a new gate"
+        );
+        let _ = launch.shut_down().await;
+    }
+
+    /// The settlement of a start is made once. A second start finds nothing
+    /// to settle: the promotion the first one expired stays expired, and a
+    /// promotion whose gate still waits is left waiting and is decided as
+    /// before.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_second_start_settles_nothing() {
+        let launch = Launch::first().await;
+        let (_, gate) = launch.raise(TITLE, BODY).await;
+        let ended = id_of(&gate);
+        let state = launch.shut_down().await;
+        let mut stored = state.gating_state().await;
+        for request in &mut stored.pending {
+            request.deadline_at_ms = request.created_at_ms;
+        }
+        state.store_gating_state(Some(&stored)).await;
+
+        let launch = Launch::start(state, json!({}), Steward::Listening).await;
+        assert_eq!(launch.promotion(&ended), "expired");
+        assert_eq!(launch.settled_at_start, 1);
+        let second_title = "Parcels are signed for at the side door";
+        let (second, gate) = launch
+            .raise(second_title, "The front door takes no deliveries.")
+            .await;
+        let waiting = id_of(&gate);
+
+        let launch = launch.restart().await;
+        assert_eq!(
+            launch.settled_at_start, 0,
+            "the second start settles nothing"
+        );
+        assert_eq!(launch.promotion(&ended), "expired");
+        assert_eq!(
+            launch.pending().await,
+            vec![gate],
+            "the gate that waits is restored"
+        );
+        launch.nothing_applied(&waiting, &second).await;
+
+        let decided = launch.decide(&waiting, OTHER, "approve").await;
+        assert!(decided["error"].is_null(), "{decided}");
+        launch.settled(&waiting, "committed").await;
+        assert_eq!(launch.shared_titles().await, vec![second_title.to_string()]);
+        let _ = launch.shut_down().await;
+    }
+
+    /// A gateway that cannot read its stored gating state (a document that
+    /// is no gating state, or one a later release wrote) keeps gating in
+    /// memory for that process, with an owner that holds nothing, and
+    /// leaves the stored state as it is. Its start settles nothing: the
+    /// gates the stored state holds may still be alive, and an owner that
+    /// read nothing cannot tell a gate that ended from one it does not
+    /// know. Once the stored state is read again, the gate waits as before
+    /// and its approval commits the promotion.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_start_that_cannot_read_the_stored_gating_state_settles_nothing() {
+        let launch = Launch::with_gate(json!({ "approval_timeout_ms": HALF_AN_HOUR_MS })).await;
+        let (note, gate) = launch.raise(TITLE, BODY).await;
+        let pending_id = id_of(&gate);
+        let mut state = launch.shut_down().await;
+        let kept = state.gating_document().await;
+        let mut of_a_later_release: Value = serde_json::from_str(&kept).expect("a gating state");
+        of_a_later_release["version"] = json!(4096);
+        for unreadable in [
+            "no gating state".to_string(),
+            of_a_later_release.to_string(),
+        ] {
+            state.store_gating_document(Some(unreadable.as_str())).await;
+            let launch = Launch::start(state, json!({}), Steward::Listening).await;
+            assert_eq!(launch.settled_at_start, 0, "{unreadable}");
+            assert!(
+                launch.pending().await.is_empty(),
+                "the owner of this process holds no request: {unreadable}"
+            );
+            launch.nothing_applied(&pending_id, &note).await;
+            state = launch.shut_down().await;
+            assert_eq!(
+                state.gating_document().await,
+                unreadable,
+                "the stored state is left as it is"
+            );
+        }
+
+        state.store_gating_document(Some(kept.as_str())).await;
+        let launch = Launch::start(state, json!({}), Steward::Listening).await;
+        assert_eq!(launch.settled_at_start, 0);
+        assert_eq!(
+            launch.pending().await,
+            vec![gate],
+            "the gate waits as before"
+        );
+        launch.nothing_applied(&pending_id, &note).await;
+        let decided = launch.decide(&pending_id, OTHER, "approve").await;
+        assert!(decided["error"].is_null(), "{decided}");
+        launch.settled(&pending_id, "committed").await;
+        assert_eq!(launch.shared_titles().await, vec![TITLE.to_string()]);
+        let _ = launch.shut_down().await;
+    }
+
+    /// A promotion under a pre-epoch sequential pending id is left as it is
+    /// at a start, as the notice of a decision under one is: every restart
+    /// of an owner that kept no state issued those ids again, so one does
+    /// not say which decision it was about. The gating owner holds nothing
+    /// under it, and the start expires nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_promotion_under_a_legacy_pending_id_is_left_as_it_is_at_the_next_start() {
+        let launch = Launch::first().await;
+        let (note, gate) = launch.raise(TITLE, BODY).await;
+        let legacy = "gate-pending-000007";
+        assert!(
+            crate::runtime::is_legacy_sequential_pending_id(legacy),
+            "the row's id is one of the pre-epoch form"
+        );
+        let rekeyed = launch
+            .store
+            .rekey_pending_promotion(REALM, &id_of(&gate), legacy)
+            .await
+            .expect("the promotion takes the legacy id");
+        assert!(rekeyed);
+        let state = launch.shut_down().await;
+        state.store_gating_state(None).await;
+
+        let launch = Launch::start(state, json!({}), Steward::Listening).await;
+        assert_eq!(launch.settled_at_start, 0);
+        launch.nothing_applied(legacy, &note).await;
+        let _ = launch.shut_down().await;
+    }
+
+    /// A candidate launch stands beside the launch that speaks for the mob
+    /// and settles nothing at its start, also a promotion whose gate ended
+    /// while no steward listened. The launch that speaks for the mob
+    /// settles it at its own start.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_candidate_launch_settles_nothing_at_its_start() {
+        let launch = Launch::first().await;
+        let (note, gate) = launch.raise(TITLE, BODY).await;
+        let pending_id = id_of(&gate);
+        let state = launch.shut_down().await;
+        let mut stored = state.gating_state().await;
+        for request in &mut stored.pending {
+            request.deadline_at_ms = request.created_at_ms;
+        }
+        state.store_gating_state(Some(&stored)).await;
+
+        let candidate = Launch::start(state, json!({}), Steward::ListeningInACandidate).await;
+        assert!(!candidate.runtime.speaks_for_composition());
+        assert_eq!(candidate.settled_at_start, 0);
+        candidate.nothing_applied(&pending_id, &note).await;
+        let state = candidate.shut_down().await;
+
+        let launch = Launch::start(state, json!({}), Steward::Listening).await;
+        assert_eq!(launch.promotion(&pending_id), "expired");
+        assert_eq!(launch.settled_at_start, 1);
+        let _ = launch.shut_down().await;
+    }
+
+    /// How long a gate is kept open across the start of a candidate, in the
+    /// order the rows try: a candidate that took longer than one to start
+    /// may find its gate ended, and the row then starts over with the next.
+    const OPEN_ACROSS_A_START_MS: [u64; 3] = [3_000, 12_000, 48_000];
+
+    /// How long a row gives a settlement that must not come to show itself:
+    /// a steward that is told of a gate's end settles the promotion in a
+    /// task of its own, within a moment.
+    const A_MOMENT: Duration = Duration::from_millis(500);
+
+    /// A candidate launch that started while the gate of one promotion was
+    /// open, over what the launch that speaks for the mob left.
+    struct CandidateBesideAnOpenGate {
+        candidate: Launch,
+        note: String,
+        pending_id: String,
+        /// When the gate's deadline passes.
+        deadline_at_ms: u64,
+        /// The stored gating state as it was when the candidate started.
+        gating_before: String,
+        /// Every row of the steward's store as it was when the candidate
+        /// started.
+        rows_before: EveryRow,
+    }
+
+    /// A launch that speaks for the mob raises a gate and stops, and a
+    /// candidate launch starts over what it left while the gate is still
+    /// open: the deadline of the stored request is moved to a few seconds
+    /// from then, so it passes while the candidate runs.
+    async fn a_candidate_beside_an_open_gate() -> CandidateBesideAnOpenGate {
+        for open_for_ms in OPEN_ACROSS_A_START_MS {
+            let launch = Launch::first().await;
+            let (note, gate) = launch.raise(TITLE, BODY).await;
+            let pending_id = id_of(&gate);
+            let state = launch.shut_down().await;
+            let mut stored = state.gating_state().await;
+            let deadline_at_ms = now_ms() + open_for_ms;
+            for request in &mut stored.pending {
+                request.deadline_at_ms = deadline_at_ms;
+            }
+            state.store_gating_state(Some(&stored)).await;
+            let gating_before = state.gating_document().await;
+            let rows_before = state.memory_rows();
+
+            let candidate = Launch::start(state, json!({}), Steward::ListeningInACandidate).await;
+            assert!(!candidate.runtime.speaks_for_composition());
+            assert_eq!(candidate.settled_at_start, 0);
+            if candidate.pending().await.len() == 1 {
+                return CandidateBesideAnOpenGate {
+                    candidate,
+                    note,
+                    pending_id,
+                    deadline_at_ms,
+                    gating_before,
+                    rows_before,
+                };
+            }
+            // The candidate took longer than the window to start.
+            let _ = candidate.shut_down().await;
+        }
+        panic!(
+            "no candidate started while its gate was open, in windows of {OPEN_ACROSS_A_START_MS:?} ms"
+        );
+    }
+
+    /// A candidate launch settles no promotion while it runs either. A gate
+    /// is open when the candidate starts, and its deadline passes while the
+    /// candidate runs. The candidate is then asked for its pending
+    /// approvals, its gating audit and the promotions that wait, the reads
+    /// at which a gating owner applies a deadline. Whether the candidate's
+    /// gating owner ends the gate there or leaves it to the launch that
+    /// speaks for the mob, the candidate's steward is told of no end: the
+    /// promotion waits as it did, its staged batch is kept, and every row
+    /// of the steward's store is as the candidate found it. The launch that
+    /// speaks for the mob settles the promotion at its next start, once:
+    /// whether it finds the gating state as the candidate left it, or as it
+    /// was before the candidate started (a candidate that ran over a copy
+    /// of the state, or that wrote nothing) and ends the gate itself.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_gate_whose_deadline_passes_while_a_candidate_runs_is_settled_by_the_launch_that_speaks_for_the_mob()
+     {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum GatingState {
+            AsTheCandidateLeftIt,
+            AsItWasBeforeTheCandidate,
+        }
+        for gating_state in [
+            GatingState::AsTheCandidateLeftIt,
+            GatingState::AsItWasBeforeTheCandidate,
+        ] {
+            let CandidateBesideAnOpenGate {
+                candidate,
+                note,
+                pending_id,
+                deadline_at_ms,
+                gating_before,
+                rows_before,
+            } = a_candidate_beside_an_open_gate().await;
+            // The window has to pass: no clock is moved here.
+            while now_ms() <= deadline_at_ms {
+                let left = deadline_at_ms.saturating_sub(now_ms());
+                tokio::time::sleep(Duration::from_millis(left + 20)).await;
+            }
+            let _ = candidate.pending().await;
+            let _ = candidate
+                .stdio("meta/gating/audit", json!({ "limit": 500 }))
+                .await;
+            let waiting = candidate.waiting_promotions().await;
+            assert_eq!(waiting.len(), 1, "the promotion still waits: {waiting:?}");
+            assert_eq!(waiting[0]["pending_id"], json!(pending_id), "{waiting:?}");
+            tokio::time::sleep(A_MOMENT).await;
+            candidate.nothing_applied(&pending_id, &note).await;
+            assert_eq!(
+                candidate.memory_rows(),
+                rows_before,
+                "the candidate changed no row of the steward's store"
+            );
+            let state = candidate.shut_down().await;
+            assert_eq!(
+                state.memory_rows(),
+                rows_before,
+                "the candidate left the steward's store as it found it"
+            );
+            if gating_state == GatingState::AsItWasBeforeTheCandidate {
+                state
+                    .store_gating_document(Some(gating_before.as_str()))
+                    .await;
+            }
+
+            let launch = Launch::start(state, json!({}), Steward::Listening).await;
+            assert_eq!(
+                launch.promotion(&pending_id),
+                "expired",
+                "the launch that speaks for the mob settles it: {gating_state:?}"
+            );
+            assert_eq!(launch.settled_at_start, 1, "{gating_state:?}");
+            launch.audit_row("timeout_fallback", &pending_id).await;
+            assert!(
+                launch.shared_titles().await.is_empty(),
+                "a timeout approves nothing"
+            );
+            assert!(matches!(
+                launch.record(&note).await.status,
+                RecordStatus::Quarantined { .. }
+            ));
+
+            let launch = launch.restart().await;
+            assert_eq!(
+                launch.settled_at_start, 0,
+                "a second start settles nothing: {gating_state:?}"
+            );
+            assert_eq!(launch.promotion(&pending_id), "expired");
+            let _ = launch.shut_down().await;
+        }
+    }
+
+    /// A candidate launch applies no approval. Over what a gateway left
+    /// that ended between an approval and its settlement, a candidate
+    /// settles nothing at its start, answers the reads of the pending
+    /// approvals and of the promotions that wait, and leaves every row of
+    /// the steward's store as it found it. The launch that speaks for the
+    /// mob applies the approval at its next start, once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_candidate_launch_leaves_an_approval_nobody_applied_to_the_launch_that_speaks_for_the_mob()
+     {
+        let (state, note, pending_id) = ended_after_an_approval(OTHER).await;
+        let rows_before = state.memory_rows();
+
+        let candidate = Launch::start(state, json!({}), Steward::ListeningInACandidate).await;
+        assert!(!candidate.runtime.speaks_for_composition());
+        assert_eq!(candidate.settled_at_start, 0);
+        assert!(
+            candidate.pending().await.is_empty(),
+            "the gate ended as an approval"
+        );
+        let waiting = candidate.waiting_promotions().await;
+        assert_eq!(waiting.len(), 1, "the promotion still waits: {waiting:?}");
+        assert_eq!(waiting[0]["pending_id"], json!(pending_id), "{waiting:?}");
+        tokio::time::sleep(A_MOMENT).await;
+        candidate.nothing_applied(&pending_id, &note).await;
+        let state = candidate.shut_down().await;
+        assert_eq!(
+            state.memory_rows(),
+            rows_before,
+            "the candidate left the steward's store as it found it"
+        );
+
+        let launch = Launch::start(state, json!({}), Steward::Listening).await;
+        assert_eq!(
+            launch.promotion(&pending_id),
+            "committed",
+            "the launch that speaks for the mob applies the approval"
+        );
+        assert_eq!(launch.settled_at_start, 1);
+        assert_eq!(launch.shared_titles().await, vec![TITLE.to_string()]);
+        assert_eq!(launch.record(&note).await.status, RecordStatus::Tombstoned);
+
+        let launch = launch.restart().await;
+        assert_eq!(
+            launch.settled_at_start, 0,
+            "a second start applies nothing more"
+        );
+        assert_eq!(launch.shared_titles().await, vec![TITLE.to_string()]);
+        let _ = launch.shut_down().await;
+    }
+
+    /// A candidate launch counts what it leaves: the promotions that wait,
+    /// and how many of them the next start of the launch that speaks for
+    /// the mob settles. A promotion whose approval nobody applied is one of
+    /// those, and so is one whose gate is past its deadline, whether the
+    /// candidate's gating owner has ended that gate or not; a promotion
+    /// whose gate is open is none, and a candidate that could not read its
+    /// stored gating state cannot tell. Counting settles nothing and
+    /// changes no row of the steward's store.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_candidate_launch_counts_the_promotions_it_leaves_and_settles_none() {
+        let (state, note, pending_id) = ended_after_an_approval(OTHER).await;
+        let rows_before = state.memory_rows();
+        let candidate = Launch::start(state, json!({}), Steward::ListeningInACandidate).await;
+        assert_eq!(
+            promotions_a_candidate_leaves(&candidate.runtime, &candidate.steward).await,
+            Some(PromotionsLeftWaiting {
+                waiting: 1,
+                settled_at_the_next_start: Some(1),
+            }),
+            "an approval nobody applied"
+        );
+        candidate.nothing_applied(&pending_id, &note).await;
+        assert_eq!(
+            candidate.memory_rows(),
+            rows_before,
+            "counting changes no row of the steward's store"
+        );
+        let _ = candidate.shut_down().await;
+
+        let launch = Launch::first().await;
+        let (note, gate) = launch.raise(TITLE, BODY).await;
+        let pending_id = id_of(&gate);
+        let state = launch.shut_down().await;
+        let mut stored = state.gating_state().await;
+        for request in &mut stored.pending {
+            request.deadline_at_ms = request.created_at_ms;
+        }
+        state.store_gating_state(Some(&stored)).await;
+        let candidate = Launch::start(state, json!({}), Steward::ListeningInACandidate).await;
+        assert_eq!(
+            promotions_a_candidate_leaves(&candidate.runtime, &candidate.steward).await,
+            Some(PromotionsLeftWaiting {
+                waiting: 1,
+                settled_at_the_next_start: Some(1),
+            }),
+            "a gate past its deadline"
+        );
+        candidate.nothing_applied(&pending_id, &note).await;
+        let _ = candidate.shut_down().await;
+
+        let launch = Launch::with_gate(json!({ "approval_timeout_ms": HALF_AN_HOUR_MS })).await;
+        let (note, gate) = launch.raise(TITLE, BODY).await;
+        let pending_id = id_of(&gate);
+        let state = launch.shut_down().await;
+        let candidate = Launch::start(state, json!({}), Steward::ListeningInACandidate).await;
+        assert_eq!(
+            promotions_a_candidate_leaves(&candidate.runtime, &candidate.steward).await,
+            Some(PromotionsLeftWaiting {
+                waiting: 1,
+                settled_at_the_next_start: Some(0),
+            }),
+            "a gate that is open"
+        );
+        candidate.nothing_applied(&pending_id, &note).await;
+        let state = candidate.shut_down().await;
+
+        state.store_gating_document(Some("no gating state")).await;
+        let candidate = Launch::start(state, json!({}), Steward::ListeningInACandidate).await;
+        assert_eq!(
+            promotions_a_candidate_leaves(&candidate.runtime, &candidate.steward).await,
+            Some(PromotionsLeftWaiting {
+                waiting: 1,
+                settled_at_the_next_start: None,
+            }),
+            "a candidate that could not read its stored gating state"
+        );
+        candidate.nothing_applied(&pending_id, &note).await;
+        let _ = candidate.shut_down().await;
+    }
+
+    /// A gateway that ended between an approval and its settlement: a
+    /// launch whose steward does not listen raises a gate, the host
+    /// approves it as `approver`, and the gateway stops. What it kept, the
+    /// note and the gate's id.
+    async fn ended_after_an_approval(approver: &str) -> (State, String, String) {
+        ended_after_an_approval_under(json!({}), approver).await
+    }
+
+    /// [`ended_after_an_approval`] of a launch that sets the steward
+    /// options `steward`: its gate names the approver they configure.
+    async fn ended_after_an_approval_under(
+        steward: Value,
+        approver: &str,
+    ) -> (State, String, String) {
+        let launch = Launch::start(State::new(), steward, Steward::NotListening).await;
+        let (note, gate) = launch.raise(TITLE, BODY).await;
+        let pending_id = id_of(&gate);
+        let decided = launch.decide(&pending_id, approver, "approve").await;
+        assert!(decided["error"].is_null(), "{decided}");
+        assert_eq!(decided["result"]["outcome"], json!("allowed"), "{decided}");
+        launch.nothing_applied(&pending_id, &note).await;
+        (launch.shut_down().await, note, pending_id)
+    }
+
+    /// The stored audit row of kind `event_type` of the request
+    /// `pending_id`: its place in `stored`'s audit.
+    fn stored_row(stored: &GatingStateSnapshot, event_type: &str, pending_id: &str) -> usize {
+        stored
+            .audit
+            .iter()
+            .position(|row| {
+                row.event_type == event_type && row.pending_id.as_deref() == Some(pending_id)
+            })
+            .unwrap_or_else(|| panic!("the stored audit holds a {event_type} row of {pending_id}"))
+    }
+
+    /// A gateway that ended between an approval and its settlement left an
+    /// approval nobody applied. The next start applies it: the staged batch
+    /// is committed, as the notice of the approval would have committed it,
+    /// and once. A later start finds the promotion committed and commits
+    /// nothing more.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_approval_no_steward_applied_is_committed_at_the_next_start_once() {
+        let (state, note, pending_id) = ended_after_an_approval(OTHER).await;
+
+        let launch = Launch::start(state, json!({}), Steward::Listening).await;
+        assert_eq!(
+            launch.promotion(&pending_id),
+            "committed",
+            "the start applies the approval"
+        );
+        assert_eq!(launch.settled_at_start, 1);
+        assert_eq!(launch.shared_titles().await, vec![TITLE.to_string()]);
+        assert_eq!(launch.record(&note).await.status, RecordStatus::Tombstoned);
+        assert!(launch.pending().await.is_empty());
+
+        let launch = launch.restart().await;
+        assert_eq!(
+            launch.settled_at_start, 0,
+            "a second start commits nothing more"
+        );
+        assert_eq!(launch.promotion(&pending_id), "committed");
+        assert_eq!(
+            launch.shared_titles().await,
+            vec![TITLE.to_string()],
+            "the note is in the mob's shared memory once"
+        );
+        let _ = launch.shut_down().await;
+    }
+
+    /// An approval is applied under the write limit the steward has when it
+    /// is applied. An approval nobody applied, of a promotion into a scope
+    /// the steward may no longer write, publishes nothing at the next
+    /// start: the promotion is expired, as the notice of an approval
+    /// expires one under that limit.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_approval_whose_write_scope_was_removed_is_expired_at_the_next_start() {
+        let (state, note, pending_id) = ended_after_an_approval(OTHER).await;
+
+        let launch = Launch::start(
+            state,
+            json!({ "write_scopes": "identity" }),
+            Steward::Listening,
+        )
+        .await;
+        assert_eq!(launch.promotion(&pending_id), "expired");
+        assert_eq!(launch.settled_at_start, 1);
+        assert!(
+            launch.shared_titles().await.is_empty(),
+            "nothing is published into a scope the steward may not write"
+        );
+        assert!(matches!(
+            launch.record(&note).await.status,
+            RecordStatus::Quarantined { .. }
+        ));
+        let _ = launch.shut_down().await;
+    }
+
+    /// An approval is applied at a start as the approver its gate named. A
+    /// gate that names its approver, approved as that approver while no
+    /// steward listened, is committed at the next start, once: the gating
+    /// audit the gateway kept shows whom the gate named and who approved
+    /// it, and the next launch need not name that approver again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_approval_made_as_the_approver_its_gate_named_is_applied_at_the_next_start_once() {
+        let (state, note, pending_id) = ended_after_an_approval_under(
+            json!({ "promotion_gate": { "requested_approver": APPROVER } }),
+            APPROVER,
+        )
+        .await;
+        let stored = state.gating_state().await;
+        let created = stored_row(&stored, "pending_created", &pending_id);
+        assert_eq!(
+            stored.audit[created].detail["requested_approver"],
+            json!(APPROVER),
+            "the audit shows whom the gate named"
+        );
+        let approved = stored_row(&stored, "approval_decided", &pending_id);
+        assert_eq!(
+            stored.audit[approved].detail["approver_id"],
+            json!(APPROVER),
+            "the audit shows who approved it"
+        );
+
+        let launch = Launch::start(state, json!({}), Steward::Listening).await;
+        assert_eq!(
+            launch.promotion(&pending_id),
+            "committed",
+            "the start applies the approval"
+        );
+        assert_eq!(launch.settled_at_start, 1);
+        assert_eq!(launch.shared_titles().await, vec![TITLE.to_string()]);
+        assert_eq!(launch.record(&note).await.status, RecordStatus::Tombstoned);
+
+        let launch = launch.restart().await;
+        assert_eq!(
+            launch.settled_at_start, 0,
+            "a second start commits nothing more"
+        );
+        assert_eq!(launch.promotion(&pending_id), "committed");
+        assert_eq!(
+            launch.shared_titles().await,
+            vec![TITLE.to_string()],
+            "the note is in the mob's shared memory once"
+        );
+        let _ = launch.shut_down().await;
+    }
+
+    /// The start applies an approval only where the gating audit shows who
+    /// made it, and that it was made as the approver the gate named. The
+    /// gating owner refuses a decision made as another approver and records
+    /// the approver of each decision, so its audit shows none of these: the
+    /// stored audit is changed by hand here. An approval the audit shows as
+    /// another approver's than the gate named, an approval of a gate whose
+    /// creation row the audit no longer holds, and an approval whose row
+    /// names no approver, also of a gate that named none, commit nothing:
+    /// the promotion is left as it is.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_approval_the_audit_does_not_show_as_the_named_approvers_commits_nothing() {
+        #[derive(Debug, Clone, Copy)]
+        enum Audit {
+            /// The row of the gate's creation names an approver, and the
+            /// row of its approval another.
+            CreationNamesAnotherApprover,
+            /// The row of the approval names another approver than the gate
+            /// named.
+            ApprovalNamesAnotherApprover,
+            HoldsNoCreationRow,
+            /// The row of the approval names no approver; the gate named
+            /// one.
+            ApprovalOfANamedGateNamesNoApprover,
+            /// The row of the approval names no approver; the gate named
+            /// none.
+            ApprovalNamesNoApprover,
+        }
+        for audit in [
+            Audit::CreationNamesAnotherApprover,
+            Audit::ApprovalNamesAnotherApprover,
+            Audit::HoldsNoCreationRow,
+            Audit::ApprovalOfANamedGateNamesNoApprover,
+            Audit::ApprovalNamesNoApprover,
+        ] {
+            let (state, note, pending_id) = match audit {
+                Audit::CreationNamesAnotherApprover
+                | Audit::HoldsNoCreationRow
+                | Audit::ApprovalNamesNoApprover => ended_after_an_approval(OTHER).await,
+                Audit::ApprovalNamesAnotherApprover
+                | Audit::ApprovalOfANamedGateNamesNoApprover => {
+                    ended_after_an_approval_under(
+                        json!({ "promotion_gate": { "requested_approver": APPROVER } }),
+                        APPROVER,
+                    )
+                    .await
+                }
+            };
+            let mut stored = state.gating_state().await;
+            let created = stored_row(&stored, "pending_created", &pending_id);
+            let approved = stored_row(&stored, "approval_decided", &pending_id);
+            match audit {
+                Audit::CreationNamesAnotherApprover => {
+                    stored.audit[created].detail["requested_approver"] = json!(APPROVER);
+                }
+                Audit::ApprovalNamesAnotherApprover => {
+                    stored.audit[approved].detail["approver_id"] = json!(OTHER);
+                }
+                Audit::HoldsNoCreationRow => {
+                    stored.audit.remove(created);
+                }
+                Audit::ApprovalOfANamedGateNamesNoApprover | Audit::ApprovalNamesNoApprover => {
+                    let named = stored.audit[approved]
+                        .detail
+                        .as_object_mut()
+                        .expect("the row of an approval carries its detail")
+                        .remove("approver_id");
+                    assert!(
+                        named.is_some(),
+                        "the owner recorded who approved: {audit:?}"
+                    );
+                }
+            }
+            state.store_gating_state(Some(&stored)).await;
+
+            let launch = Launch::start(state, json!({}), Steward::Listening).await;
+            assert_eq!(launch.settled_at_start, 0, "{audit:?}");
+            assert!(launch.pending().await.is_empty(), "{audit:?}");
+            launch.nothing_applied(&pending_id, &note).await;
+            let _ = launch.shut_down().await;
+        }
+    }
+
+    /// No door takes a decision under an empty approver id: the stdio door
+    /// refuses one, and so does the host's Rust door. The Rust door of an
+    /// earlier release took one and recorded the approval under the empty
+    /// id: the stored audit is changed by hand here to hold such an
+    /// approval. An approver id that is empty says nobody, so where no
+    /// steward applied the approval, the next start applies none, and the
+    /// promotion is left as it is.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_approval_recorded_under_an_empty_approver_id_is_not_applied_at_the_next_start() {
+        let launch = Launch::start(State::new(), json!({}), Steward::NotListening).await;
+        let (note, gate) = launch.raise(TITLE, BODY).await;
+        let pending_id = id_of(&gate);
+        let refused = launch.decide(&pending_id, "", "approve").await;
+        assert_eq!(
+            refused["error"]["code"],
+            json!(-32602),
+            "the stdio door refuses an empty approver id: {refused}"
+        );
+        assert_eq!(
+            launch
+                .runtime
+                .decide_gating_action(GatingDecideRequest {
+                    pending_id: pending_id.clone(),
+                    approver_id: String::new(),
+                    decision: GatingDecision::Approve,
+                    reason: None,
+                })
+                .await,
+            Err(GatingDecideError::EmptyPrincipal),
+            "the Rust door refuses an empty approver id"
+        );
+        assert_eq!(launch.pending().await.len(), 1, "the gate still waits");
+        let decided = launch.decide(&pending_id, OTHER, "approve").await;
+        assert!(decided["error"].is_null(), "{decided}");
+        launch.nothing_applied(&pending_id, &note).await;
+        let state = launch.shut_down().await;
+        let mut stored = state.gating_state().await;
+        let approved = stored_row(&stored, "approval_decided", &pending_id);
+        stored.audit[approved].detail["approver_id"] = json!("");
+        state.store_gating_state(Some(&stored)).await;
+
+        let launch = Launch::start(state, json!({}), Steward::Listening).await;
+        assert_eq!(launch.settled_at_start, 0);
+        assert!(launch.pending().await.is_empty());
+        launch.nothing_applied(&pending_id, &note).await;
+        let _ = launch.shut_down().await;
+    }
+
+    /// A request ends once, and its first end is its end. The gating owner
+    /// refuses a decision of a request that has ended, so its audit shows
+    /// no approval after another end: the stored audit is changed by hand
+    /// here, to hold a timeout of the request before its approval. The
+    /// start applies no such approval: the promotion is expired, as the
+    /// timeout expires it, nothing is committed, and a later start commits
+    /// nothing either.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_approval_the_audit_holds_after_the_end_of_its_gate_is_not_applied() {
+        let (state, note, pending_id) = ended_after_an_approval(OTHER).await;
+        let mut stored = state.gating_state().await;
+        let approved = stored_row(&stored, "approval_decided", &pending_id);
+        let mut timed_out = stored.audit[approved].clone();
+        // An id of the owner that wrote the state, after the ones it issued.
+        let (of_the_owner, _) = timed_out
+            .audit_id
+            .rsplit_once('-')
+            .expect("an audit id ends in its sequence");
+        timed_out.audit_id = format!("{of_the_owner}-{:06}", stored.next_sequence);
+        stored.next_sequence += 1;
+        timed_out.event_type = "timeout_fallback".to_string();
+        timed_out.outcome = crate::runtime::GatingOutcome::SafeDraft;
+        timed_out.detail = json!({
+            "fallback": "safe_draft",
+            "reason": "approval_timeout",
+            "origin": null,
+        });
+        stored.audit.insert(approved, timed_out);
+        state.store_gating_state(Some(&stored)).await;
+
+        let launch = Launch::start(state, json!({}), Steward::Listening).await;
+        assert_eq!(
+            launch.promotion(&pending_id),
+            "expired",
+            "the first end of the gate settles the promotion"
+        );
+        assert_eq!(launch.settled_at_start, 1);
+        assert!(
+            launch.shared_titles().await.is_empty(),
+            "an approval after the end of its gate is not applied"
+        );
+        assert!(matches!(
+            launch.record(&note).await.status,
+            RecordStatus::Quarantined { .. }
+        ));
+
+        let launch = launch.restart().await;
+        assert_eq!(launch.settled_at_start, 0);
+        assert_eq!(launch.promotion(&pending_id), "expired");
+        assert!(launch.shared_titles().await.is_empty());
+        let _ = launch.shut_down().await;
+    }
+
+    /// A commit and the settlement that follows it are two writes. A
+    /// gateway that ended between them left a published batch behind a
+    /// promotion that still waits. The next start replays the approval,
+    /// finds the batch's token burnt and publishes nothing twice. For a
+    /// promotion made from a note the store's records tell that the batch
+    /// was applied (the note is tombstoned, and a record of the mob's
+    /// shared memory names it as its source), so the promotion is settled
+    /// committed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_note_published_before_its_promotion_was_settled_is_settled_committed_at_the_next_start()
+     {
+        let launch = Launch::start(State::new(), json!({}), Steward::NotListening).await;
+        let (note, gate) = launch.raise(TITLE, BODY).await;
+        let pending_id = id_of(&gate);
+        let decided = launch.decide(&pending_id, OTHER, "approve").await;
+        assert!(decided["error"].is_null(), "{decided}");
+        launch.commit_staged_batch_of(&pending_id).await;
+        assert_eq!(launch.promotion(&pending_id), "pending");
+        assert_eq!(launch.shared_titles().await, vec![TITLE.to_string()]);
+
+        let launch = launch.restart().await;
+        assert_eq!(
+            launch.promotion(&pending_id),
+            "committed",
+            "the start settles the promotion as what its batch did"
+        );
+        assert_eq!(launch.settled_at_start, 1);
+        assert_eq!(
+            launch.shared_titles().await,
+            vec![TITLE.to_string()],
+            "nothing is published twice"
+        );
+        assert_eq!(launch.record(&note).await.status, RecordStatus::Tombstoned);
+        let _ = launch.shut_down().await;
+    }
+
+    /// The same window for a promotion made from a proposal, as an earlier
+    /// release could leave it: the batch is published, the proposal is
+    /// still held and the promotion still waits. A proposal left open would
+    /// be asked again by a later dream, and a second approval would publish
+    /// its record twice. The store tells that this batch was applied: its
+    /// stage row is gone and the audit rows it wrote in its own transaction
+    /// carry the promotion's stage token. The next start settles the
+    /// promotion committed and resolves the proposal, and a later dream
+    /// that is asked the proposal's promotion again raises no gate.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_proposal_published_before_its_promotion_was_settled_is_settled_committed_at_the_next_start()
+     {
+        let launch = Launch::start(State::new(), json!({}), Steward::NotListening).await;
+        let proposal = launch.propose(TITLE, BODY).await;
+        launch.model.promote_proposal(&proposal);
+        let run = launch.dream().await;
+        assert_eq!(run.verdicts.proposals_gated, 1, "{:?}", run.skips);
+        let pending_id = id_of(&launch.gate_of(&proposal).await);
+        let decided = launch.decide(&pending_id, OTHER, "approve").await;
+        assert!(decided["error"].is_null(), "{decided}");
+        launch.commit_staged_batch_of(&pending_id).await;
+        assert_eq!(launch.promotion(&pending_id), "pending");
+        assert_eq!(launch.shared_titles().await, vec![TITLE.to_string()]);
+        assert_eq!(
+            launch.open_proposals().await,
+            vec![proposal.clone()],
+            "the proposal is still open"
+        );
+
+        let launch = launch.restart().await;
+        assert_eq!(
+            launch.promotion(&pending_id),
+            "committed",
+            "the start settles the promotion as what its batch did"
+        );
+        assert_eq!(launch.settled_at_start, 1);
+        assert!(
+            launch.open_proposals().await.is_empty(),
+            "the start resolves the proposal its batch published"
+        );
+
+        launch.model.promote_proposal(&proposal);
+        let run = launch.dream().await;
+        assert_eq!(run.verdicts.proposals_gated, 0, "{:?}", run.skips);
+        assert!(launch.pending().await.is_empty(), "no second gate");
+        assert_eq!(
+            launch.shared_titles().await,
+            vec![TITLE.to_string()],
+            "nothing is published twice"
+        );
+        let _ = launch.shut_down().await;
+    }
+
+    /// A promotion whose batch was published is published, whatever becomes
+    /// of its gate afterwards. A gateway of an earlier release that ended
+    /// between the commit of a batch and the settlement that followed left
+    /// a published record behind a promotion that still waits: the batch is
+    /// committed by hand here. Where the gate of such a promotion then ends
+    /// with no approval (it runs into its deadline, it is rejected, the
+    /// gating owner no longer knows it, or the store's own seven-day expiry
+    /// comes), the promotion is settled committed, at a start and where the
+    /// steward hears of the end. The record stays in the mob's shared
+    /// memory once, and its note stays tombstoned.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_published_promotion_is_settled_committed_whatever_end_its_gate_has() {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum End {
+            /// The gate's deadline passes while the gateway is down.
+            TimedOutWhileDown,
+            /// The gate is rejected and no steward hears of it.
+            RejectedUnheard,
+            /// The gating owner comes back holding nothing of the gate.
+            NotKnown,
+            /// The gate is rejected and the steward hears of it.
+            RejectedHeard,
+            /// The promotion outlives the store's own expiry, and a dream
+            /// applies it.
+            ExpiredByADream,
+        }
+        for end in [
+            End::TimedOutWhileDown,
+            End::RejectedUnheard,
+            End::NotKnown,
+            End::RejectedHeard,
+            End::ExpiredByADream,
+        ] {
+            let heard = matches!(end, End::RejectedHeard | End::ExpiredByADream);
+            let launch = Launch::start(
+                State::new(),
+                json!({}),
+                if heard {
+                    Steward::Listening
+                } else {
+                    Steward::NotListening
+                },
+            )
+            .await;
+            let (note, gate) = launch.raise(TITLE, BODY).await;
+            let pending_id = id_of(&gate);
+            launch.commit_staged_batch_of(&pending_id).await;
+            assert_eq!(launch.promotion(&pending_id), "pending", "{end:?}");
+            assert_eq!(
+                launch.shared_titles().await,
+                vec![TITLE.to_string()],
+                "{end:?}"
+            );
+
+            let launch = match end {
+                End::TimedOutWhileDown => {
+                    let state = launch.shut_down().await;
+                    let mut stored = state.gating_state().await;
+                    for request in &mut stored.pending {
+                        request.deadline_at_ms = request.created_at_ms;
+                    }
+                    state.store_gating_state(Some(&stored)).await;
+                    Launch::start(state, json!({}), Steward::Listening).await
+                }
+                End::RejectedUnheard => {
+                    let rejected = launch.decide(&pending_id, OTHER, "reject").await;
+                    assert!(rejected["error"].is_null(), "{rejected}");
+                    assert_eq!(launch.promotion(&pending_id), "pending");
+                    launch.restart().await
+                }
+                End::NotKnown => {
+                    let state = launch.shut_down().await;
+                    state.store_gating_state(None).await;
+                    Launch::start(state, json!({}), Steward::Listening).await
+                }
+                End::RejectedHeard => {
+                    let rejected = launch.decide(&pending_id, OTHER, "reject").await;
+                    assert!(rejected["error"].is_null(), "{rejected}");
+                    launch
+                }
+                End::ExpiredByADream => {
+                    // Eight days: past the store's seven-day expiry.
+                    launch.asked_long_ago(&pending_id, Duration::from_hours(8 * 24));
+                    let _ = launch.dream().await;
+                    launch
+                }
+            };
+            if heard {
+                launch.settled(&pending_id, "committed").await;
+            } else {
+                assert_eq!(launch.settled_at_start, 1, "{end:?}");
+            }
+            assert_eq!(
+                launch.promotion(&pending_id),
+                "committed",
+                "a published promotion is settled as published: {end:?}"
+            );
+            assert_eq!(
+                launch.shared_titles().await,
+                vec![TITLE.to_string()],
+                "the record is in the mob's shared memory once: {end:?}"
+            );
+            assert_eq!(
+                launch.record(&note).await.status,
+                RecordStatus::Tombstoned,
+                "{end:?}"
+            );
+            let _ = launch.shut_down().await;
+        }
+    }
+
+    /// The same for a promotion made from a proposal. A rejection of the
+    /// gate rejects the proposal of a promotion that was not published; the
+    /// proposal of one that was published is accepted, as its batch
+    /// published it, and a later dream that is asked the proposal's
+    /// promotion again raises no gate.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_proposal_of_a_published_promotion_is_accepted_where_its_gate_is_rejected() {
+        let launch = Launch::start(State::new(), json!({}), Steward::NotListening).await;
+        let proposal = launch.propose(TITLE, BODY).await;
+        launch.model.promote_proposal(&proposal);
+        let run = launch.dream().await;
+        assert_eq!(run.verdicts.proposals_gated, 1, "{:?}", run.skips);
+        let pending_id = id_of(&launch.gate_of(&proposal).await);
+        launch.commit_staged_batch_of(&pending_id).await;
+        let rejected = launch.decide(&pending_id, OTHER, "reject").await;
+        assert!(rejected["error"].is_null(), "{rejected}");
+        assert_eq!(launch.promotion(&pending_id), "pending");
+        assert_eq!(launch.shared_titles().await, vec![TITLE.to_string()]);
+
+        let launch = launch.restart().await;
+        assert_eq!(
+            launch.promotion(&pending_id),
+            "committed",
+            "a published promotion is settled as published"
+        );
+        assert_eq!(launch.settled_at_start, 1);
+        assert_eq!(
+            launch.proposal_status(&proposal),
+            "accepted",
+            "the proposal was published, not rejected"
+        );
+
+        launch.model.promote_proposal(&proposal);
+        let run = launch.dream().await;
+        assert_eq!(run.verdicts.proposals_gated, 0, "{:?}", run.skips);
+        assert!(launch.pending().await.is_empty(), "no second gate");
+        assert_eq!(
+            launch.shared_titles().await,
+            vec![TITLE.to_string()],
+            "nothing is published twice"
+        );
+        let _ = launch.shut_down().await;
+    }
+
+    /// The record of an approval is stored before the approval is applied.
+    /// The gating state, which holds the row of the approval, is written by
+    /// a task of its own. While no write of that state can go on, an
+    /// approval that was decided publishes nothing: the stored state still
+    /// holds the gate as pending, and the promotion waits with its staged
+    /// batch. Once the write goes on, the stored state holds the approval
+    /// and the promotion is committed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_approval_is_applied_only_once_the_stored_gating_state_holds_it() {
+        let launch = Launch::first().await;
+        let (note, gate) = launch.raise(TITLE, BODY).await;
+        let pending_id = id_of(&gate);
+        launch.gate_is_stored(&pending_id).await;
+        let writer = launch
+            .runtime
+            .gating_state_writer_for_test()
+            .await
+            .expect("the launch keeps its gating state across restarts");
+        let held = writer.hold_writes_for_test().await;
+        let decided = launch.decide(&pending_id, OTHER, "approve").await;
+        assert!(decided["error"].is_null(), "{decided}");
+        tokio::time::sleep(A_MOMENT).await;
+        launch.nothing_applied(&pending_id, &note).await;
+        assert!(
+            launch
+                .state
+                .gating_state()
+                .await
+                .pending
+                .iter()
+                .any(|request| request.pending_id == pending_id),
+            "the stored gating state does not hold the approval yet"
+        );
+
+        drop(held);
+        launch.settled(&pending_id, "committed").await;
+        let stored = launch.state.gating_state().await;
+        stored_row(&stored, "approval_decided", &pending_id);
+        assert_eq!(launch.shared_titles().await, vec![TITLE.to_string()]);
+        let _ = launch.shut_down().await;
+    }
+
+    /// A gateway that ends between an approval and the write of the gating
+    /// state that records it has published nothing. The launch is left
+    /// behind with its writes held, as a process that ended there leaves
+    /// its work, and the next start reads the gating state that was stored:
+    /// the gate still waits, the promotion waits with its staged batch, and
+    /// the mob's shared memory holds nothing. The gate is decided again and
+    /// the promotion is committed, once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_gateway_that_ends_before_an_approval_is_stored_has_published_nothing() {
+        let launch = Launch::with_gate(json!({ "approval_timeout_ms": HALF_AN_HOUR_MS })).await;
+        let (note, gate) = launch.raise(TITLE, BODY).await;
+        let pending_id = id_of(&gate);
+        launch.gate_is_stored(&pending_id).await;
+        // The writer and the launch are never released: what waits on the
+        // held writes waits for good, as the work of a process that ended.
+        let writer: &'static Arc<crate::gating_persistence::GatingStatePersistence> =
+            Box::leak(Box::new(
+                launch
+                    .runtime
+                    .gating_state_writer_for_test()
+                    .await
+                    .expect("the launch keeps its gating state across restarts"),
+            ));
+        let held = writer.hold_writes_for_test().await;
+        let decided = launch.decide(&pending_id, OTHER, "approve").await;
+        assert!(decided["error"].is_null(), "{decided}");
+        tokio::time::sleep(A_MOMENT).await;
+        std::mem::forget(held);
+        let Launch { runtime, state, .. } = launch;
+        std::mem::forget(runtime);
+
+        let launch = Launch::start(state, json!({}), Steward::Listening).await;
+        assert_eq!(launch.settled_at_start, 0, "the gate still waits");
+        assert_eq!(
+            launch.pending().await,
+            vec![gate],
+            "the gate is restored as it was stored"
+        );
+        launch.nothing_applied(&pending_id, &note).await;
+
+        let decided = launch.decide(&pending_id, OTHER, "approve").await;
+        assert!(decided["error"].is_null(), "{decided}");
+        launch.settled(&pending_id, "committed").await;
+        assert_eq!(launch.shared_titles().await, vec![TITLE.to_string()]);
+        let _ = launch.shut_down().await;
+    }
+
+    /// An approval whose record the store cannot take is not applied until
+    /// the store takes it. While the write of the gating state fails, an
+    /// approval that was decided publishes nothing: the promotion waits
+    /// with its staged batch, and the stored state still holds the gate as
+    /// pending. The runtime tries the write again. Once it goes on, the
+    /// stored state holds the approval and the promotion is committed, in
+    /// the same process and once: the next start settles nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_approval_whose_record_the_store_cannot_take_is_applied_once_the_store_takes_it() {
+        let launch = Launch::first().await;
+        let (note, gate) = launch.raise(TITLE, BODY).await;
+        let pending_id = id_of(&gate);
+        launch.gate_is_stored(&pending_id).await;
+        let writer = launch
+            .runtime
+            .gating_state_writer_for_test()
+            .await
+            .expect("the launch keeps its gating state across restarts");
+        writer.fail_writes_for_test(true);
+        let decided = launch.decide(&pending_id, OTHER, "approve").await;
+        assert!(decided["error"].is_null(), "{decided}");
+        tokio::time::sleep(A_MOMENT).await;
+        launch.nothing_applied(&pending_id, &note).await;
+        assert!(
+            launch
+                .state
+                .gating_state()
+                .await
+                .pending
+                .iter()
+                .any(|request| request.pending_id == pending_id),
+            "the stored gating state does not hold the approval"
+        );
+
+        writer.fail_writes_for_test(false);
+        launch.settled(&pending_id, "committed").await;
+        stored_row(
+            &launch.state.gating_state().await,
+            "approval_decided",
+            &pending_id,
+        );
+        assert_eq!(launch.shared_titles().await, vec![TITLE.to_string()]);
+        let launch = launch.restart().await;
+        assert_eq!(launch.settled_at_start, 0, "the next start settles nothing");
+        assert_eq!(launch.shared_titles().await, vec![TITLE.to_string()]);
+        let _ = launch.shut_down().await;
+    }
+
+    /// A start settles nothing while it cannot store its gating state. The
+    /// gate of a promotion is rejected in a launch whose steward does not
+    /// listen, while the write of the gating state fails: the owner of the
+    /// process holds the rejection, and the stored state still holds the
+    /// gate as pending. The steward starts to listen then, as at a start:
+    /// nothing is settled, and the promotion waits with its staged batch.
+    /// The gateway writes its gating state when it shuts down, and the next
+    /// start settles the promotion by the rejection it finds stored.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_start_that_cannot_store_its_gating_state_settles_nothing() {
+        let launch = Launch::start(State::new(), json!({}), Steward::NotListening).await;
+        let (note, gate) = launch.raise(TITLE, BODY).await;
+        let pending_id = id_of(&gate);
+        launch.gate_is_stored(&pending_id).await;
+        let writer = launch
+            .runtime
+            .gating_state_writer_for_test()
+            .await
+            .expect("the launch keeps its gating state across restarts");
+        writer.fail_writes_for_test(true);
+        let rejected = launch.decide(&pending_id, OTHER, "reject").await;
+        assert!(rejected["error"].is_null(), "{rejected}");
+        assert_eq!(
+            serve_steward_promotion_gates(&launch.runtime, &launch.steward).await,
+            0,
+            "nothing is settled while the rejection is not stored"
+        );
+        launch.nothing_applied(&pending_id, &note).await;
+        assert!(
+            launch
+                .state
+                .gating_state()
+                .await
+                .pending
+                .iter()
+                .any(|request| request.pending_id == pending_id),
+            "the stored gating state does not hold the rejection"
+        );
+
+        writer.fail_writes_for_test(false);
+        let launch = launch.restart().await;
+        assert_eq!(
+            launch.settled_at_start, 1,
+            "the start settles by the rejection"
+        );
+        assert_eq!(launch.promotion(&pending_id), "denied");
+        assert!(launch.shared_titles().await.is_empty());
+        let _ = launch.shut_down().await;
+    }
+
+    /// Every observer of a runtime that keeps its gating state is told of
+    /// the end of a gate once the state that records it is stored, not only
+    /// the steward: a Rust host registers its own. While no write of the
+    /// state can go on, the observer is not told of a rejection that was
+    /// decided; once the write goes on it is told, once. While the write
+    /// fails it is not told of the next end; the runtime tries the write
+    /// again, and once it goes on the observer is told of that end too. An
+    /// observer of a runtime that keeps its gating state in memory only is
+    /// told inside the call that ends the gate.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_observer_is_told_of_the_end_of_a_gate_once_its_record_is_stored() {
+        use crate::runtime::{GatingResolutionNotice, GatingResolutionObserver};
+
+        #[derive(Default)]
+        struct Told(std::sync::Mutex<Vec<String>>);
+        impl GatingResolutionObserver for Told {
+            fn on_gating_resolution(&self, notice: &GatingResolutionNotice) {
+                self.0
+                    .lock()
+                    .expect("the ends told")
+                    .push(notice.pending_id.clone());
+            }
+        }
+        impl Told {
+            fn ends(&self) -> Vec<String> {
+                self.0.lock().expect("the ends told").clone()
+            }
+        }
+        /// A request the host must decide, asked of the launch's gating
+        /// owner: its pending id.
+        async fn ask(launch: &Launch, action: &str) -> String {
+            launch
+                .runtime
+                .evaluate_gating_action(crate::runtime::GatingEvaluateRequest {
+                    action: action.to_string(),
+                    actor_id: "requester".to_string(),
+                    risk_tier: crate::runtime::GatingRiskTier::R3,
+                    rationale: None,
+                    requested_approver: None,
+                    approval_recipient: None,
+                    approval_channel: None,
+                    approval_timeout_ms: Some(HALF_AN_HOUR_MS),
+                    entity: Some("front-desk".to_string()),
+                    topic: Some(action.to_string()),
+                })
+                .await
+                .pending_id
+                .expect("a pending request")
+        }
+
+        let launch = Launch::start(State::new(), json!({}), Steward::NotListening).await;
+        let told = Arc::new(Told::default());
+        launch
+            .runtime
+            .register_gating_resolution_observer(told.clone())
+            .await;
+        let writer = launch
+            .runtime
+            .gating_state_writer_for_test()
+            .await
+            .expect("the launch keeps its gating state across restarts");
+
+        let first = ask(&launch, "a first action").await;
+        launch.gate_is_stored(&first).await;
+        let held = writer.hold_writes_for_test().await;
+        let rejected = launch.decide(&first, OTHER, "reject").await;
+        assert!(rejected["error"].is_null(), "{rejected}");
+        tokio::time::sleep(A_MOMENT).await;
+        assert!(
+            told.ends().is_empty(),
+            "the rejection is not stored yet, and nobody is told of it"
+        );
+        drop(held);
+        crate::test_wait::poll_until(
+            "the observer is told of the rejection once it is stored",
+            crate::test_wait::STRUCTURAL_BACKSTOP,
+            async || told.ends() == vec![first.clone()],
+        )
+        .await;
+        assert!(
+            launch.state.gating_state().await.pending.is_empty(),
+            "the stored gating state holds the rejection"
+        );
+
+        let second = ask(&launch, "a second action").await;
+        launch.gate_is_stored(&second).await;
+        writer.fail_writes_for_test(true);
+        let rejected = launch.decide(&second, OTHER, "reject").await;
+        assert!(rejected["error"].is_null(), "{rejected}");
+        tokio::time::sleep(A_MOMENT).await;
+        assert_eq!(
+            told.ends(),
+            vec![first.clone()],
+            "an end that is not stored is told to nobody"
+        );
+        writer.fail_writes_for_test(false);
+        crate::test_wait::poll_until(
+            "the observer is told of the second rejection once its write goes on",
+            crate::test_wait::STRUCTURAL_BACKSTOP,
+            async || told.ends() == vec![first.clone(), second.clone()],
+        )
+        .await;
+        assert!(
+            launch.state.gating_state().await.pending.is_empty(),
+            "the stored gating state holds the second rejection"
+        );
+        let state = launch.shut_down().await;
+
+        state.store_gating_document(Some("no gating state")).await;
+        let launch = Launch::start(state, json!({}), Steward::NotListening).await;
+        let told = Arc::new(Told::default());
+        launch
+            .runtime
+            .register_gating_resolution_observer(told.clone())
+            .await;
+        let third = ask(&launch, "a third action").await;
+        let rejected = launch.decide(&third, OTHER, "reject").await;
+        assert!(rejected["error"].is_null(), "{rejected}");
+        assert_eq!(
+            told.ends(),
+            vec![third],
+            "a runtime that keeps its gating state in memory only tells inside the call"
+        );
+        let _ = launch.shut_down().await;
+    }
+
+    /// The ends of gates are told in the order they were decided, whatever
+    /// became of the write in between. The gate of a promotion is escalated
+    /// while the write of the gating state fails, so that write is to be
+    /// tried again. Then no write can go on at all, and the successor is
+    /// approved. When the writes go on, a host's own observer is told of the
+    /// escalation first and of the approval second, and the steward follows
+    /// the escalation before it applies the approval: the promotion is
+    /// committed in that process, once. Told the other way round, the
+    /// steward would be told of the approval of a gate its promotion does
+    /// not wait on yet, and the promotion would wait for the next start.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_ends_of_gates_are_told_in_the_order_they_were_decided() {
+        use crate::runtime::{GatingResolutionNotice, GatingResolutionObserver};
+
+        #[derive(Default)]
+        struct Told(std::sync::Mutex<Vec<String>>);
+        impl GatingResolutionObserver for Told {
+            fn on_gating_resolution(&self, notice: &GatingResolutionNotice) {
+                self.0
+                    .lock()
+                    .expect("the ends told")
+                    .push(notice.pending_id.clone());
+            }
+        }
+        impl Told {
+            fn ends(&self) -> Vec<String> {
+                self.0.lock().expect("the ends told").clone()
+            }
+        }
+
+        let launch = Launch::first().await;
+        launch
+            .runtime
+            .set_gating_escalation_routes(crate::runtime::GatingEscalationRoutes {
+                default: Some(APPROVER.to_string()),
+                ..Default::default()
+            })
+            .await;
+        let told = Arc::new(Told::default());
+        launch
+            .runtime
+            .register_gating_resolution_observer(told.clone())
+            .await;
+        let (note, gate) = launch.raise(TITLE, BODY).await;
+        let pending_id = id_of(&gate);
+        launch.gate_is_stored(&pending_id).await;
+        let writer = launch
+            .runtime
+            .gating_state_writer_for_test()
+            .await
+            .expect("the launch keeps its gating state across restarts");
+
+        // The escalation: its write fails once and is to be tried again.
+        writer.fail_writes_for_test(true);
+        let escalated = launch.decide(&pending_id, OTHER, "escalate").await;
+        let successor = escalated["result"]["next_pending_id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("the escalation names its successor: {escalated}"))
+            .to_string();
+        tokio::time::sleep(A_MOMENT).await;
+        writer.fail_writes_for_test(false);
+        // The approval of the successor: no write goes on, so its write
+        // waits, and so does the next try of the escalation's.
+        let held = writer.hold_writes_for_test().await;
+        let approved = launch.decide(&successor, APPROVER, "approve").await;
+        assert!(approved["error"].is_null(), "{approved}");
+        tokio::time::sleep(A_MOMENT * 3).await;
+        assert!(
+            told.ends().is_empty(),
+            "nobody is told of an end that is not stored"
+        );
+        launch.nothing_applied(&pending_id, &note).await;
+
+        drop(held);
+        crate::test_wait::poll_until(
+            "the observer is told of both ends",
+            crate::test_wait::STRUCTURAL_BACKSTOP,
+            async || told.ends().len() == 2,
+        )
+        .await;
+        assert_eq!(
+            told.ends(),
+            vec![pending_id, successor.clone()],
+            "the escalation is told before the approval of its successor"
+        );
+        launch.settled(&successor, "committed").await;
+        assert_eq!(launch.shared_titles().await, vec![TITLE.to_string()]);
+        assert_eq!(launch.record(&note).await.status, RecordStatus::Tombstoned);
+        let launch = launch.restart().await;
+        assert_eq!(launch.settled_at_start, 0, "the next start settles nothing");
+        assert_eq!(launch.shared_titles().await, vec![TITLE.to_string()]);
+        let _ = launch.shut_down().await;
+    }
+
+    /// A host's own observer of the ends of gates that keeps the gates it
+    /// was told of, in the order it was told them.
+    #[derive(Default)]
+    struct EndsTold(std::sync::Mutex<Vec<String>>);
+
+    impl crate::runtime::GatingResolutionObserver for EndsTold {
+        fn on_gating_resolution(&self, notice: &crate::runtime::GatingResolutionNotice) {
+            self.0
+                .lock()
+                .expect("the ends told")
+                .push(notice.pending_id.clone());
+        }
+    }
+
+    impl EndsTold {
+        fn ends(&self) -> Vec<String> {
+            self.0.lock().expect("the ends told").clone()
+        }
+    }
+
+    /// A request the host must decide, asked of the launch's gating owner:
+    /// its pending id.
+    async fn a_request_to_decide(launch: &Launch, action: &str) -> String {
+        launch
+            .runtime
+            .evaluate_gating_action(crate::runtime::GatingEvaluateRequest {
+                action: action.to_string(),
+                actor_id: "requester".to_string(),
+                risk_tier: crate::runtime::GatingRiskTier::R3,
+                rationale: None,
+                requested_approver: None,
+                approval_recipient: None,
+                approval_channel: None,
+                approval_timeout_ms: Some(HALF_AN_HOUR_MS),
+                entity: Some("front-desk".to_string()),
+                topic: Some(action.to_string()),
+            })
+            .await
+            .pending_id
+            .expect("a pending request")
+    }
+
+    /// An observer that fails while it is told of an end costs its own
+    /// telling and no other. Two host observers are registered with a
+    /// launch that keeps its gating state: the first panics whenever it is
+    /// told of an end, the second keeps what it is told. A request is
+    /// rejected, and another after it: the second observer is told of both,
+    /// in the order they were decided.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_observer_that_fails_costs_its_own_telling_and_no_other() {
+        struct Fails;
+        impl crate::runtime::GatingResolutionObserver for Fails {
+            fn on_gating_resolution(&self, notice: &crate::runtime::GatingResolutionNotice) {
+                panic!("an observer that fails on the end of {}", notice.pending_id);
+            }
+        }
+
+        let launch = Launch::start(State::new(), json!({}), Steward::NotListening).await;
+        launch
+            .runtime
+            .register_gating_resolution_observer(Arc::new(Fails))
+            .await;
+        let told = Arc::new(EndsTold::default());
+        launch
+            .runtime
+            .register_gating_resolution_observer(told.clone())
+            .await;
+        let first = a_request_to_decide(&launch, "a first action").await;
+        let second = a_request_to_decide(&launch, "a second action").await;
+        for pending_id in [&first, &second] {
+            let rejected = launch.decide(pending_id, OTHER, "reject").await;
+            assert!(rejected["error"].is_null(), "{rejected}");
+        }
+        crate::test_wait::poll_until(
+            "the observer that does not fail is told of both ends",
+            crate::test_wait::STRUCTURAL_BACKSTOP,
+            async || told.ends().len() == 2,
+        )
+        .await;
+        assert_eq!(told.ends(), vec![first, second]);
+        let _ = launch.shut_down().await;
+    }
+
+    /// The ends of gates are told in the order they were decided at the
+    /// Console's door too. That door decides under an access fence and
+    /// hands the ends over after it has released the gating owner, so the
+    /// ends of two decisions made one right after the other can be handed
+    /// over the wrong way round. The row decides as the Console does, by
+    /// the owner's attested decision, which returns the ends undelivered:
+    /// the gate of a promotion is escalated, its successor is approved,
+    /// and the ends of the approval are handed over before the ends of the
+    /// escalation. A host's own observer is still told of the escalation
+    /// first, and the steward follows the escalation before it applies the
+    /// approval: the promotion is committed in that process.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ends_decided_at_the_console_door_are_told_in_the_order_they_were_decided() {
+        use crate::runtime::{
+            GatingDecideRequest, GatingDecider, GatingDecision, GatingDecisionEvidence,
+            GatingDecisionResult, GatingNoticeBatch, MetaRuntimeHandle,
+        };
+
+        /// A decision of `pending_id` taken as the Console takes one, for
+        /// the signed-in `principal`: what was decided, and the ends to
+        /// hand over once the owner is released.
+        async fn decided_at_the_console_door(
+            owner: &tokio::sync::Mutex<MetaRuntimeHandle>,
+            pending_id: &str,
+            principal: &str,
+            decision: GatingDecision,
+        ) -> (GatingDecisionResult, GatingNoticeBatch) {
+            let evidence = GatingDecisionEvidence {
+                assurance: meerkat_core::ApprovalAssurance::PersonAuthenticated,
+                login_scope_digest: "digest".to_string(),
+            };
+            let mut owner = owner.lock().await;
+            let (decided, ends) = owner.decide_gating_action_attested(
+                GatingDecideRequest {
+                    pending_id: pending_id.to_string(),
+                    approver_id: principal.to_string(),
+                    decision,
+                    reason: None,
+                },
+                &evidence,
+                |_| true,
+                |_| {
+                    Ok::<_, ()>(GatingDecider {
+                        principal: principal.to_string(),
+                        held_approver_ids: [principal.to_string()].into_iter().collect(),
+                    })
+                },
+            );
+            let decided = decided
+                .expect("the decider is authorized")
+                .unwrap_or_else(|refusal| panic!("the decision of {pending_id}: {refusal}"));
+            (decided, ends)
+        }
+
+        let launch = Launch::first().await;
+        launch
+            .runtime
+            .set_gating_escalation_routes(crate::runtime::GatingEscalationRoutes {
+                default: Some(APPROVER.to_string()),
+                ..Default::default()
+            })
+            .await;
+        let told = Arc::new(EndsTold::default());
+        launch
+            .runtime
+            .register_gating_resolution_observer(told.clone())
+            .await;
+        let (note, gate) = launch.raise(TITLE, BODY).await;
+        let pending_id = id_of(&gate);
+        launch.gate_is_stored(&pending_id).await;
+
+        let owner = launch.runtime.module_runtime_handle();
+        let (escalated, ends_of_the_escalation) =
+            decided_at_the_console_door(&owner, &pending_id, OTHER, GatingDecision::Escalate).await;
+        let successor = escalated
+            .next_pending_id
+            .expect("the escalation names its successor");
+        let (_, ends_of_the_approval) =
+            decided_at_the_console_door(&owner, &successor, APPROVER, GatingDecision::Approve)
+                .await;
+        // The owner is released, and the ends are handed over the wrong
+        // way round.
+        ends_of_the_approval.deliver();
+        ends_of_the_escalation.deliver();
+
+        crate::test_wait::poll_until(
+            "the observer is told of both ends",
+            crate::test_wait::STRUCTURAL_BACKSTOP,
+            async || told.ends().len() == 2,
+        )
+        .await;
+        assert_eq!(
+            told.ends(),
+            vec![pending_id, successor.clone()],
+            "the escalation is told before the approval of its successor"
+        );
+        launch.settled(&successor, "committed").await;
+        assert_eq!(launch.shared_titles().await, vec![TITLE.to_string()]);
+        assert_eq!(launch.record(&note).await.status, RecordStatus::Tombstoned);
+        let _ = launch.shut_down().await;
+    }
+
+    /// After a launch has made its last write of the gating state, at its
+    /// shutdown, nothing writes that state again. A rejection is decided
+    /// while the write of the gating state fails, with a host's own
+    /// observer registered, so the write is to be tried again. The launch
+    /// shuts down while the write still fails, and its last write fails
+    /// too. A write would go on now, and none is made: asked to store its
+    /// gating state, the runtime answers that it is not stored, a write
+    /// that was to be tried again is not tried, the stored gating state
+    /// still holds the gate as pending, as before the rejection, and the
+    /// observer is not told.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn nothing_writes_the_gating_state_after_the_last_write_of_a_launch() {
+        use crate::gating_persistence::GatingStateStored;
+        use crate::runtime::{GatingResolutionNotice, GatingResolutionObserver};
+
+        #[derive(Default)]
+        struct Told(std::sync::Mutex<Vec<String>>);
+        impl GatingResolutionObserver for Told {
+            fn on_gating_resolution(&self, notice: &GatingResolutionNotice) {
+                self.0
+                    .lock()
+                    .expect("the ends told")
+                    .push(notice.pending_id.clone());
+            }
+        }
+
+        let launch = Launch::start(State::new(), json!({}), Steward::NotListening).await;
+        let told = Arc::new(Told::default());
+        launch
+            .runtime
+            .register_gating_resolution_observer(told.clone())
+            .await;
+        let (_, gate) = launch.raise(TITLE, BODY).await;
+        let pending_id = id_of(&gate);
+        launch.gate_is_stored(&pending_id).await;
+        let stored_before = launch.state.gating_document().await;
+        let writer = launch
+            .runtime
+            .gating_state_writer_for_test()
+            .await
+            .expect("the launch keeps its gating state across restarts");
+        writer.fail_writes_for_test(true);
+        let rejected = launch.decide(&pending_id, OTHER, "reject").await;
+        assert!(rejected["error"].is_null(), "{rejected}");
+
+        let runtime = Arc::clone(&launch.runtime);
+        let state = launch.shut_down().await;
+        writer.fail_writes_for_test(false);
+        assert_eq!(
+            runtime.store_gating_state().await,
+            GatingStateStored::NotStored,
+            "the runtime writes nothing after its last write"
+        );
+        assert_eq!(
+            state.gating_document().await,
+            stored_before,
+            "the stored gating state is as it was before the rejection"
+        );
+        // Longer than a failed write is left before it is tried again.
+        tokio::time::sleep(A_MOMENT * 5).await;
+        assert_eq!(
+            state.gating_document().await,
+            stored_before,
+            "a write that was to be tried again is not tried after the last write"
+        );
+        assert!(
+            told.0.lock().expect("the ends told").is_empty(),
+            "nobody is told of an end that is not stored"
+        );
+    }
+
+    /// A candidate launch has no gating state of its own to write: the
+    /// stored state is the state of the launch that speaks for the mob. A
+    /// candidate starts over an open gate, and a host's own observer is
+    /// registered with it. The candidate says so in one line of its census,
+    /// a warning as every line of the census is, read here through the
+    /// capture that takes no line below WARN. Asked to store its gating
+    /// state, the candidate answers that it keeps none: the runtime has no
+    /// writer to hand to an observer, so no write is made before an
+    /// observer is told and none is tried again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_candidate_launch_has_no_gating_state_to_write_for_an_observer() {
+        use crate::gating_persistence::GatingStateStored;
+        use crate::runtime::{GatingResolutionNotice, GatingResolutionObserver};
+
+        struct Unheard;
+        impl GatingResolutionObserver for Unheard {
+            fn on_gating_resolution(&self, _notice: &GatingResolutionNotice) {}
+        }
+
+        let launch = Launch::with_gate(json!({ "approval_timeout_ms": HALF_AN_HOUR_MS })).await;
+        let (note, gate) = launch.raise(TITLE, BODY).await;
+        let pending_id = id_of(&gate);
+        let state = launch.shut_down().await;
+
+        let candidate = Launch::start(state, json!({}), Steward::ListeningInACandidate).await;
+        assert!(!candidate.runtime.speaks_for_composition());
+        let ((), log) = crate::test_diagnostics::capture_warnings(
+            candidate
+                .runtime
+                .register_gating_resolution_observer(Arc::new(Unheard)),
+        )
+        .await;
+        let census: Vec<&str> = log
+            .lines()
+            .filter(|line| {
+                line.contains("candidate launch census")
+                    && line.contains("an observer of the ends of gating requests is registered")
+            })
+            .collect();
+        assert_eq!(
+            census.len(),
+            1,
+            "one line of the candidate's census says that the observer is registered: {log}"
+        );
+        assert!(
+            census.iter().all(|line| line.contains("WARN")),
+            "the line is a warning: {log}"
+        );
+        assert_eq!(
+            candidate.runtime.store_gating_state().await,
+            GatingStateStored::NotKept,
+            "a candidate keeps no gating state to write"
+        );
+        candidate.nothing_applied(&pending_id, &note).await;
+        let _ = candidate.shut_down().await;
+    }
+
+    /// A launch that keeps its gating state across restarts writes it on
+    /// request and says that the store holds it, for a caller that acts on
+    /// the end of a gate only once its record is stored. While a write
+    /// fails it says that the state is not stored. A launch that could not
+    /// read its stored state keeps gating in memory: it has no state to
+    /// store, and leaves the stored one as it is.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_gating_state_is_stored_on_request_where_the_launch_keeps_it() {
+        use crate::gating_persistence::GatingStateStored;
+
+        let launch = Launch::start(State::new(), json!({}), Steward::NotListening).await;
+        let (_, gate) = launch.raise(TITLE, BODY).await;
+        let pending_id = id_of(&gate);
+        assert_eq!(
+            launch.runtime.store_gating_state().await,
+            GatingStateStored::Stored
+        );
+        assert!(
+            launch
+                .state
+                .gating_state()
+                .await
+                .pending
+                .iter()
+                .any(|request| request.pending_id == pending_id),
+            "the stored state holds the gate once the call has answered"
+        );
+
+        let writer = launch
+            .runtime
+            .gating_state_writer_for_test()
+            .await
+            .expect("the launch keeps its gating state across restarts");
+        writer.fail_writes_for_test(true);
+        let rejected = launch.decide(&pending_id, OTHER, "reject").await;
+        assert!(rejected["error"].is_null(), "{rejected}");
+        assert_eq!(
+            launch.runtime.store_gating_state().await,
+            GatingStateStored::NotStored,
+            "a write that fails"
+        );
+        writer.fail_writes_for_test(false);
+        assert_eq!(
+            launch.runtime.store_gating_state().await,
+            GatingStateStored::Stored
+        );
+        assert!(
+            launch.state.gating_state().await.pending.is_empty(),
+            "the stored state holds the rejection"
+        );
+        let state = launch.shut_down().await;
+
+        state.store_gating_document(Some("no gating state")).await;
+        let launch = Launch::start(state, json!({}), Steward::NotListening).await;
+        assert_eq!(
+            launch.runtime.store_gating_state().await,
+            GatingStateStored::NotKept
+        );
+        let state = launch.shut_down().await;
+        assert_eq!(
+            state.gating_document().await,
+            "no gating state",
+            "the stored state is left as it is"
+        );
+    }
+
+    /// A gateway whose store failed while it applied an approval: a dream
+    /// asks the promotion of a proposal, the host approves the gate, and
+    /// the store's write of that approval fails after the batch, inside
+    /// its transaction. The launch, the proposal's id and the gate's id.
+    async fn approved_while_the_store_failed() -> (Launch, String, String) {
+        let launch = Launch::first().await;
+        let proposal = launch.propose(TITLE, BODY).await;
+        launch.model.promote_proposal(&proposal);
+        let run = launch.dream().await;
+        assert_eq!(run.verdicts.proposals_gated, 1, "{:?}", run.skips);
+        let pending_id = id_of(&launch.gate_of(&proposal).await);
+        crate::SqliteAgentMemoryStore::fail_gated_commit_after_its_batch_for_test(&pending_id);
+        let decided = launch.decide(&pending_id, OTHER, "approve").await;
+        assert!(decided["error"].is_null(), "{decided}");
+        crate::test_wait::poll_until(
+            "the store's write of the approval takes the failure a test armed for it",
+            crate::test_wait::STRUCTURAL_BACKSTOP,
+            async || {
+                !crate::SqliteAgentMemoryStore::gated_commit_failure_waits_for_test(&pending_id)
+            },
+        )
+        .await;
+        (launch, proposal, pending_id)
+    }
+
+    /// An approval is three writes in the launch's store: the staged batch,
+    /// the resolution of the proposal it was made from, and the settlement
+    /// of the promotion. They are one unit: a failure after the batch,
+    /// inside the store's transaction, leaves none of them. Nothing is
+    /// published, the proposal is still held and the promotion still
+    /// waits. The gating audit kept the approval, and the next start
+    /// applies it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_approval_whose_write_failed_after_the_batch_leaves_nothing_and_is_applied_at_the_next_start()
+     {
+        let (launch, proposal, pending_id) = approved_while_the_store_failed().await;
+        assert_eq!(
+            launch.promotion(&pending_id),
+            "pending",
+            "the promotion is not settled"
+        );
+        assert!(
+            launch.shared_titles().await.is_empty(),
+            "the batch is not applied"
+        );
+        assert_eq!(
+            launch.open_proposals().await,
+            vec![proposal],
+            "the proposal is not resolved"
+        );
+        assert!(launch.pending().await.is_empty(), "the gate was decided");
+
+        let launch = launch.restart().await;
+        assert_eq!(launch.settled_at_start, 1);
+        assert_eq!(launch.promotion(&pending_id), "committed");
+        assert_eq!(launch.shared_titles().await, vec![TITLE.to_string()]);
+        assert!(launch.open_proposals().await.is_empty());
+        let _ = launch.shut_down().await;
+    }
+
+    /// The start that applies such an approval applies it once: a second
+    /// start commits nothing more.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_approval_applied_at_a_start_is_applied_at_no_later_start() {
+        let (launch, _, pending_id) = approved_while_the_store_failed().await;
+        let launch = launch.restart().await;
+        assert_eq!(launch.settled_at_start, 1);
+        assert_eq!(launch.promotion(&pending_id), "committed");
+
+        let launch = launch.restart().await;
+        assert_eq!(
+            launch.settled_at_start, 0,
+            "a second start commits nothing more"
+        );
+        assert_eq!(launch.promotion(&pending_id), "committed");
+        assert_eq!(
+            launch.shared_titles().await,
+            vec![TITLE.to_string()],
+            "the proposal's record is in the mob's shared memory once"
+        );
+        let _ = launch.shut_down().await;
+    }
+
+    /// The start that applies such an approval resolves the proposal with
+    /// it: a later dream that is asked the proposal's promotion again
+    /// raises no gate, and nothing is published twice.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_proposal_whose_approval_was_applied_at_a_start_is_asked_by_no_later_dream() {
+        let (launch, proposal, _) = approved_while_the_store_failed().await;
+        let launch = launch.restart().await;
+        assert_eq!(launch.settled_at_start, 1);
+        assert!(launch.open_proposals().await.is_empty());
+
+        launch.model.promote_proposal(&proposal);
+        let run = launch.dream().await;
+        assert_eq!(run.verdicts.proposals_gated, 0, "{:?}", run.skips);
+        assert!(launch.pending().await.is_empty(), "no second gate");
+        assert_eq!(
+            launch.shared_titles().await,
+            vec![TITLE.to_string()],
+            "nothing is published twice"
+        );
+        let _ = launch.shut_down().await;
+    }
+
+    /// The store's write of an approval applies nothing where no promotion
+    /// waits on the gate: under a gate no promotion was staged for, and
+    /// under the gate of a promotion that is settled already. It answers
+    /// that none waits and writes nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_write_of_an_approval_applies_nothing_where_no_promotion_waits() {
+        let launch = Launch::first().await;
+        let (note, gate) = launch.raise(TITLE, BODY).await;
+        let pending_id = id_of(&gate);
+
+        let of_no_promotion = launch
+            .store
+            .commit_gated_promotion(REALM, "gate-pending-v2-unknown-1")
+            .await
+            .expect("the store answers");
+        assert_eq!(of_no_promotion, GatedPromotionCommit::NotPending);
+        launch.nothing_applied(&pending_id, &note).await;
+
+        let decided = launch.decide(&pending_id, OTHER, "approve").await;
+        assert!(decided["error"].is_null(), "{decided}");
+        launch.settled(&pending_id, "committed").await;
+        let of_a_settled_promotion = launch
+            .store
+            .commit_gated_promotion(REALM, &pending_id)
+            .await
+            .expect("the store answers");
+        assert_eq!(of_a_settled_promotion, GatedPromotionCommit::NotPending);
+        assert_eq!(launch.promotion(&pending_id), "committed");
+        assert_eq!(launch.shared_titles().await, vec![TITLE.to_string()]);
+        let _ = launch.shut_down().await;
+    }
+
+    /// An escalation the steward never heard of moved the gate to a
+    /// successor. The start follows it as a steward that listens does: the
+    /// promotion waits on the successor from then on, and the successor's
+    /// approver commits it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_escalation_the_steward_did_not_hear_is_followed_at_the_next_start() {
+        let launch = Launch::start(State::new(), json!({}), Steward::NotListening).await;
+        launch
+            .runtime
+            .set_gating_escalation_routes(crate::runtime::GatingEscalationRoutes {
+                default: Some(APPROVER.to_string()),
+                ..Default::default()
+            })
+            .await;
+        let (note, gate) = launch.raise(TITLE, BODY).await;
+        let pending_id = id_of(&gate);
+        let escalated = launch.decide(&pending_id, OTHER, "escalate").await;
+        let successor = escalated["result"]["next_pending_id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("the escalation names its successor: {escalated}"))
+            .to_string();
+        launch.nothing_applied(&pending_id, &note).await;
+
+        let launch = launch.restart().await;
+        assert_eq!(
+            launch.promotion(&successor),
+            "pending",
+            "the promotion waits on the successor"
+        );
+        assert_eq!(
+            launch.settled_at_start, 0,
+            "following a gate settles nothing"
+        );
+        let decided = launch.decide(&successor, APPROVER, "approve").await;
+        assert!(decided["error"].is_null(), "{decided}");
+        launch.settled(&successor, "committed").await;
+        assert_eq!(launch.shared_titles().await, vec![TITLE.to_string()]);
+        assert_eq!(launch.record(&note).await.status, RecordStatus::Tombstoned);
+        let _ = launch.shut_down().await;
+    }
+
+    /// The host reads the promotions that wait with what it takes to judge
+    /// each: the gate's id, approver and deadline, where the promotion
+    /// would be published, the steward's rationale, and the source whole:
+    /// a note with its scope, its owner, its text and why it was set aside,
+    /// or the proposal an agent filed. The gateway advertises the read.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_host_reads_the_promotions_that_wait_with_their_notes() {
+        let launch = Launch::first().await;
+        let advertised = launch.stdio("meta/capabilities", json!({})).await;
+        assert!(
+            advertised["result"]["methods"]
+                .as_array()
+                .is_some_and(|methods| methods.contains(&json!(WAITING_PROMOTIONS))),
+            "the gateway advertises the read: {advertised}"
+        );
+        assert!(launch.waiting_promotions().await.is_empty());
+
+        let (note, gate) = launch.raise(TITLE, BODY).await;
+        let proposed_title = "Parcels are signed for at the side door";
+        let proposed_body = "The front door takes no deliveries.";
+        let proposal = launch.propose(proposed_title, proposed_body).await;
+        let taint = launch
+            .store
+            .pending_proposals(REALM, 8)
+            .await
+            .expect("the proposals")
+            .into_iter()
+            .find(|pending| pending.proposal_id == proposal)
+            .expect("the proposal is filed")
+            .taint;
+        launch.model.promote_proposal(&proposal);
+        let run = launch.dream().await;
+        assert_eq!(run.verdicts.proposals_gated, 1, "{:?}", run.skips);
+        let proposal_gate = launch.gate_of(&proposal).await;
+
+        let answer = launch.stdio(WAITING_PROMOTIONS, json!({})).await;
+        assert_eq!(answer["result"]["realm"], json!(REALM), "{answer}");
+        let waiting = launch.waiting_promotions().await;
+        assert_eq!(waiting.len(), 2, "{waiting:?}");
+        assert_eq!(
+            waiting[0],
+            json!({
+                "pending_id": gate["pending_id"],
+                "record_id": note,
+                "scope_kind": "mob",
+                "scope_key": MOB,
+                "rationale": RATIONALE,
+                "created_at_ms": waiting[0]["created_at_ms"],
+                "gate": {
+                    "requested_approver": null,
+                    "deadline_at_ms": gate["deadline_at_ms"],
+                },
+                "source": {
+                    "form": "record",
+                    "scope_kind": "identity",
+                    "scope_key": AUTHOR,
+                    "owner": AUTHOR,
+                    "kind": "fact",
+                    "title": TITLE,
+                    "description": description_of(TITLE),
+                    "body": BODY,
+                    "quarantine_reason": SET_ASIDE_BECAUSE,
+                },
+            })
+        );
+        assert!(
+            waiting[0]["created_at_ms"]
+                .as_u64()
+                .is_some_and(|at| at > 0)
+        );
+        assert_eq!(
+            waiting[1],
+            json!({
+                "pending_id": proposal_gate["pending_id"],
+                "record_id": proposal,
+                "scope_kind": "mob",
+                "scope_key": MOB,
+                "rationale": RATIONALE,
+                "created_at_ms": waiting[1]["created_at_ms"],
+                "gate": {
+                    "requested_approver": null,
+                    "deadline_at_ms": proposal_gate["deadline_at_ms"],
+                },
+                "source": {
+                    "form": "proposal",
+                    "scope_kind": "mob",
+                    "scope_key": MOB,
+                    "owner": AUTHOR,
+                    "kind": "fact",
+                    "title": proposed_title,
+                    "description": description_of(proposed_title),
+                    "body": proposed_body,
+                    "quarantine_reason": taint,
+                },
+            })
+        );
+
+        // A realm that holds no promotion lists none, and params that are
+        // no object are refused.
+        let elsewhere = launch
+            .stdio(WAITING_PROMOTIONS, json!({ "realm": "another-realm" }))
+            .await;
+        assert_eq!(elsewhere["result"]["promotions"], json!([]), "{elsewhere}");
+        let refused = launch.stdio(WAITING_PROMOTIONS, json!("default")).await;
+        assert_eq!(refused["error"]["code"], json!(-32602), "{refused}");
+        let _ = launch.shut_down().await;
+    }
+
+    /// The read lists a promotion only while it waits: one that was
+    /// approved, one that was rejected and one whose gate ended undecided
+    /// each leave it, and it is empty once all three are settled.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_read_lists_no_promotion_that_was_decided_or_expired() {
+        let launch = Launch::first().await;
+        let mut notes = Vec::new();
+        for (title, body) in [
+            (TITLE, BODY),
+            (
+                "Parcels are signed for at the side door",
+                "The front door takes no deliveries.",
+            ),
+            (
+                "The copier on the second floor takes no card",
+                "Ask the front desk for a code before copying.",
+            ),
+        ] {
+            let note = launch.set_aside(title, body).await;
+            launch.model.promote(&note);
+            notes.push(note);
+        }
+        let run = launch.dream().await;
+        assert_eq!(run.verdicts.quarantine_gated, 3, "{:?}", run.skips);
+        let mut pending_ids = Vec::new();
+        for note in &notes {
+            pending_ids.push(id_of(&launch.gate_of(note).await));
+        }
+        // One dream raised the three: the store's order among them is not
+        // told, so each list is compared sorted.
+        let sorted = |mut ids: Vec<String>| {
+            ids.sort_unstable();
+            ids
+        };
+        let listed = async || {
+            sorted(
+                launch
+                    .waiting_promotions()
+                    .await
+                    .iter()
+                    .map(id_of)
+                    .collect(),
+            )
+        };
+        assert_eq!(listed().await, sorted(pending_ids.clone()));
+
+        let approved = launch.decide(&pending_ids[0], OTHER, "approve").await;
+        assert!(approved["error"].is_null(), "{approved}");
+        launch.settled(&pending_ids[0], "committed").await;
+        assert_eq!(listed().await, sorted(pending_ids[1..].to_vec()));
+
+        let rejected = launch.decide(&pending_ids[1], OTHER, "reject").await;
+        assert!(rejected["error"].is_null(), "{rejected}");
+        launch.settled(&pending_ids[1], "denied").await;
+        assert_eq!(listed().await, sorted(pending_ids[2..].to_vec()));
+
+        // The host withdraws the last request: its gate ends undecided, as
+        // one that runs into its deadline does.
+        let withdrawn = launch
+            .stdio(
+                "meta/gating/withdraw",
+                json!({ "pending_id": pending_ids[2] }),
+            )
+            .await;
+        assert!(withdrawn["error"].is_null(), "{withdrawn}");
+        launch.settled(&pending_ids[2], "expired").await;
+        assert!(launch.waiting_promotions().await.is_empty());
+        let _ = launch.shut_down().await;
+    }
+
+    /// The read lists the same promotions after a restart: the gate, its
+    /// deadline and the note are the launch's stored state, not the
+    /// process's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_read_lists_the_same_promotions_after_a_restart() {
+        let launch = Launch::first().await;
+        launch.raise(TITLE, BODY).await;
+        let before = launch.waiting_promotions().await;
+        assert_eq!(before.len(), 1, "{before:?}");
+
+        let launch = launch.restart().await;
+        assert_eq!(launch.settled_at_start, 0);
+        assert_eq!(launch.waiting_promotions().await, before);
+        let _ = launch.shut_down().await;
+    }
+
+    /// A promotion whose gate has ended and that nobody has settled still
+    /// waits: the read lists it with no gate, so the host sees that nothing
+    /// decides it. The next start settles it (here as the rejection it
+    /// missed), and the read lists it no more.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_read_lists_a_promotion_whose_gate_ended_unsettled_with_no_gate() {
+        let launch = Launch::start(State::new(), json!({}), Steward::NotListening).await;
+        let (note, gate) = launch.raise(TITLE, BODY).await;
+        let pending_id = id_of(&gate);
+        let rejected = launch.decide(&pending_id, OTHER, "reject").await;
+        assert!(rejected["error"].is_null(), "{rejected}");
+
+        let waiting = launch.waiting_promotions().await;
+        assert_eq!(waiting.len(), 1, "{waiting:?}");
+        assert_eq!(waiting[0]["pending_id"], json!(pending_id), "{waiting:?}");
+        assert_eq!(
+            waiting[0]["gate"],
+            Value::Null,
+            "no gate is open for it: {waiting:?}"
+        );
+        assert_eq!(waiting[0]["source"]["title"], json!(TITLE), "{waiting:?}");
+
+        let launch = launch.restart().await;
+        assert_eq!(
+            launch.promotion(&pending_id),
+            "denied",
+            "the start settles it as the rejection it missed"
+        );
+        assert_eq!(launch.settled_at_start, 1);
+        assert!(launch.waiting_promotions().await.is_empty());
+        assert!(matches!(
+            launch.record(&note).await.status,
+            RecordStatus::Quarantined { .. }
+        ));
+        let _ = launch.shut_down().await;
     }
 }

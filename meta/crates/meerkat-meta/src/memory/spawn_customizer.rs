@@ -41,6 +41,10 @@ pub struct MemorySpawnCustomizer {
     /// installed this customizer on a mob that keeps that record: it says
     /// who a spawn will be private to before the spawn's labels do.
     private_owners: Option<crate::private_owners::PrivateOwners>,
+    /// Whether the `memory` tool of the members it customizes has the two
+    /// actions over the usage audit's verdicts
+    /// ([`Self::with_verdict_review`]).
+    verdict_review: bool,
 }
 
 impl MemorySpawnCustomizer {
@@ -60,7 +64,20 @@ impl MemorySpawnCustomizer {
         Self {
             coordinator: RecallCoordinator::new(provider, config),
             private_owners: None,
+            verdict_review: false,
         }
+    }
+
+    /// Give the `memory` tool of the members this customizer serves the two
+    /// actions over the usage audit's verdicts (`verdicts` and `keep`), as
+    /// the identity-first customizer does for the agents it builds: where
+    /// the steward of the members' realm is enabled. Without it (the
+    /// default) the tool is the one a spawn without the two actions has. A
+    /// member private to a person keeps that tool either way.
+    #[must_use]
+    pub(crate) fn with_verdict_review(mut self, offered: bool) -> Self {
+        self.verdict_review = offered;
+        self
     }
 
     /// This customizer, reading who a spawn will be private to from
@@ -175,7 +192,7 @@ impl MemorySpawnCustomizer {
             );
             let recorder = match private_owner {
                 Some(owner) => recorder.kept(MemberMemoryKept::UnderItsOwner(owner)),
-                None => recorder,
+                None => recorder.offering_verdict_review(self.verdict_review),
             };
             let inner = spec.external_tools.take();
             spec.external_tools = Some(Arc::new(RecorderToolDispatcher::new(inner, recorder)));
@@ -282,6 +299,7 @@ fn spawn_query_terms(
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
     use super::*;
@@ -477,6 +495,59 @@ mod tests {
             spec.external_tools.is_none(),
             "read-only provider must not register the recorder"
         );
+    }
+
+    /// The `memory` tool of a spawn has the two actions over the usage
+    /// audit's verdicts only where its customizer offers them: one that
+    /// says nothing, and one that declines, give the tool without them. A
+    /// member private to a person is given the tool without them either
+    /// way.
+    #[test]
+    fn a_spawns_memory_tool_has_the_verdict_actions_only_where_its_customizer_offers_them() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = sqlite_store(dir.path());
+        let actions_of = |customizer: &MemorySpawnCustomizer, mut spec: SpawnMemberSpec| {
+            customizer
+                .apply(&MobId::from("test-mob"), None, &mut spec)
+                .expect("apply succeeds");
+            let tools = spec
+                .external_tools
+                .as_ref()
+                .expect("recorder registered")
+                .tools();
+            let memory = tools
+                .iter()
+                .find(|tool| tool.name.as_ref() == crate::identity_first::MEMORY_TOOL_NAME)
+                .expect("the memory tool");
+            memory.input_schema["properties"]["action"]["enum"].clone()
+        };
+        let without =
+            serde_json::json!(["remember", "update", "forget", "recall", "propose_to_mob"]);
+        let with = serde_json::json!([
+            "remember",
+            "update",
+            "forget",
+            "recall",
+            "propose_to_mob",
+            "verdicts",
+            "keep"
+        ]);
+
+        let silent = MemorySpawnCustomizer::new(store.clone(), AgentMemoryConfig::default());
+        assert_eq!(actions_of(&silent, spec_for("agent:mem")), without);
+        let declining = MemorySpawnCustomizer::new(store.clone(), AgentMemoryConfig::default())
+            .with_verdict_review(false);
+        assert_eq!(actions_of(&declining, spec_for("agent:mem")), without);
+
+        let offering = MemorySpawnCustomizer::new(store, AgentMemoryConfig::default())
+            .with_verdict_review(true);
+        assert_eq!(actions_of(&offering, spec_for("agent:mem")), with);
+        let mut private = spec_for("ledger-side");
+        private.labels = Some(std::collections::BTreeMap::from([(
+            crate::access::PRIVATE_TO_LABEL.to_string(),
+            "console-caller:v1:aa".to_string(),
+        )]));
+        assert_eq!(actions_of(&offering, private), without);
     }
 
     #[test]

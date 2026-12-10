@@ -19,7 +19,10 @@ for path in "${required[@]}"; do
   fi
 done
 
-if ! grep -Fq 'oai-rt-rs = { version = "=0.4.1", features = ["experimental-gpt-live"] }' \
+# An exact registry version with the experimental feature, whatever the
+# version: a path or git dependency, or a pin without the feature, fails. The
+# version itself is not named here, so a bump of the pin does not stale this.
+if ! grep -Eq '^oai-rt-rs = \{ version = "=[0-9]+\.[0-9]+\.[0-9]+", features = \["experimental-gpt-live"\] \}$' \
   "${workspace_root}/Cargo.toml"; then
   echo "error: workspace no longer binds the published experimental oai-rt-rs crate" >&2
   exit 1

@@ -532,3 +532,61 @@ async fn singleton_parent_keeps_legacy_decision_bytes_and_approval_identity() {
     unchanged(&setup, &journal, &bytes, &saved).await;
     setup.finish().await.unwrap();
 }
+
+/// A service review carries no setup caller. A single service review's
+/// parent proposal, each member proposal of a reviewed set and the set's
+/// catalog proposal are prepared for the application alone, and the
+/// standing service proposal is a type with no member for a caller: only a
+/// setup request's own review holds one.
+#[tokio::test]
+async fn a_service_review_carries_no_setup_caller() {
+    let (_directory, selection) = crate::installed_host::tests::fixture();
+    let setup = OperatorSetup::open(
+        selection,
+        OperatorOwnerStartup::fresh("batch-review", 1).unwrap(),
+    )
+    .unwrap();
+    let inputs = Inputs::new(&setup);
+    let (decision, selected, request) = inputs.members[0].clone();
+    let single = setup
+        .prepare_service_mcp_parent_review(decision, selected, request)
+        .unwrap();
+    let set = inputs.prepare(&setup).unwrap();
+    assert_eq!(set.members().len(), 2);
+
+    let mut carrying = Vec::new();
+    if single.proposal.setup_caller.is_some() {
+        carrying.push("a single service review".to_owned());
+    }
+    for member in set.members() {
+        if member.proposal.setup_caller.is_some() {
+            carrying.push(format!(
+                "the set's member {}",
+                member.decision().permission.connection
+            ));
+        }
+    }
+    if set.catalog().proposal.setup_caller.is_some() {
+        carrying.push("the set's catalog".to_owned());
+    }
+    // The standing service proposal is no operator parent proposal: what
+    // its type holds is read from its declaration.
+    let declared = include_str!("standing_service.rs")
+        .split_once("pub(crate) struct StandingServiceParentProposal {")
+        .and_then(|(_, rest)| rest.split_once('}'))
+        .map(|(members, _)| members)
+        .expect("the standing service proposal type is declared");
+    assert!(
+        declared.contains("record: StandingServiceDecision"),
+        "the type's members are read: {declared}"
+    );
+    if declared.to_lowercase().contains("caller") {
+        carrying.push("the standing service proposal type".to_owned());
+    }
+    assert_eq!(
+        carrying,
+        Vec::<String>::new(),
+        "no service review's proposal carries a setup caller"
+    );
+    setup.finish().await.unwrap();
+}

@@ -39,6 +39,7 @@ pub(crate) mod console;
 mod executors;
 mod ingress;
 mod owner;
+mod params_fault;
 mod stdio;
 mod wire;
 
@@ -52,7 +53,7 @@ pub use ingress::{
 pub(crate) use owner::DecisionEventBinding;
 pub(crate) use owner::EntryTimeClock;
 pub use owner::RuntimeDecisions;
-pub use stdio::{DecisionNoticeSink, StdioDecisionConnection};
+pub use stdio::{DecisionNoticeSink, DecisionOpeningsAtStart, StdioDecisionConnection};
 pub(crate) use wire::decision_error;
 pub use wire::{
     DECISION_NOTICE_METHOD, DECISIONS_METHOD_PREFIX, DecisionAttestationRequest,
@@ -61,5 +62,6 @@ pub use wire::{
 };
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 mod tests;

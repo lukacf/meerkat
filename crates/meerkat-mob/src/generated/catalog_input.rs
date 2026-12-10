@@ -264,6 +264,17 @@ pub enum MobMachineCatalogInput {
     RecordMemberDispatchAdmissionLineage,
     RecordMemberInstructionLineage,
     AuthorizeExternalPeerReciprocalTrustRemoval,
+    ResolvePeerWakeAdmission,
+    BeginMemberReleaseClose,
+    ResolveMemberReleaseClosed,
+    EndMemberReleaseClose,
+    ClearOwnerArchiveCleanup,
+    MarkMemberOperationOwnerEnded,
+    UnmarkMemberOperationOwnerEnded,
+    ReleaseMemberOperationOwner,
+    RecordExplicitResumeMemberOperationOwnerEndedDormant,
+    BeginPlacedMemberRetirementQuiesce,
+    ResolvePlacedMemberRetirementQuiesce,
 }
 
 impl MobMachineCatalogInput {
@@ -528,6 +539,17 @@ impl MobMachineCatalogInput {
         Self::RecordMemberDispatchAdmissionLineage,
         Self::RecordMemberInstructionLineage,
         Self::AuthorizeExternalPeerReciprocalTrustRemoval,
+        Self::ResolvePeerWakeAdmission,
+        Self::BeginMemberReleaseClose,
+        Self::ResolveMemberReleaseClosed,
+        Self::EndMemberReleaseClose,
+        Self::ClearOwnerArchiveCleanup,
+        Self::MarkMemberOperationOwnerEnded,
+        Self::UnmarkMemberOperationOwnerEnded,
+        Self::ReleaseMemberOperationOwner,
+        Self::RecordExplicitResumeMemberOperationOwnerEndedDormant,
+        Self::BeginPlacedMemberRetirementQuiesce,
+        Self::ResolvePlacedMemberRetirementQuiesce,
     ];
 
     #[must_use]
@@ -795,6 +817,17 @@ impl MobMachineCatalogInput {
             Self::RecordMemberDispatchAdmissionLineage => meerkat_machine_schema::catalog::dsl::mob_machine::MobMachineInputVariant::RecordMemberDispatchAdmissionLineage,
             Self::RecordMemberInstructionLineage => meerkat_machine_schema::catalog::dsl::mob_machine::MobMachineInputVariant::RecordMemberInstructionLineage,
             Self::AuthorizeExternalPeerReciprocalTrustRemoval => meerkat_machine_schema::catalog::dsl::mob_machine::MobMachineInputVariant::AuthorizeExternalPeerReciprocalTrustRemoval,
+            Self::ResolvePeerWakeAdmission => meerkat_machine_schema::catalog::dsl::mob_machine::MobMachineInputVariant::ResolvePeerWakeAdmission,
+            Self::BeginMemberReleaseClose => meerkat_machine_schema::catalog::dsl::mob_machine::MobMachineInputVariant::BeginMemberReleaseClose,
+            Self::ResolveMemberReleaseClosed => meerkat_machine_schema::catalog::dsl::mob_machine::MobMachineInputVariant::ResolveMemberReleaseClosed,
+            Self::EndMemberReleaseClose => meerkat_machine_schema::catalog::dsl::mob_machine::MobMachineInputVariant::EndMemberReleaseClose,
+            Self::ClearOwnerArchiveCleanup => meerkat_machine_schema::catalog::dsl::mob_machine::MobMachineInputVariant::ClearOwnerArchiveCleanup,
+            Self::MarkMemberOperationOwnerEnded => meerkat_machine_schema::catalog::dsl::mob_machine::MobMachineInputVariant::MarkMemberOperationOwnerEnded,
+            Self::UnmarkMemberOperationOwnerEnded => meerkat_machine_schema::catalog::dsl::mob_machine::MobMachineInputVariant::UnmarkMemberOperationOwnerEnded,
+            Self::ReleaseMemberOperationOwner => meerkat_machine_schema::catalog::dsl::mob_machine::MobMachineInputVariant::ReleaseMemberOperationOwner,
+            Self::RecordExplicitResumeMemberOperationOwnerEndedDormant => meerkat_machine_schema::catalog::dsl::mob_machine::MobMachineInputVariant::RecordExplicitResumeMemberOperationOwnerEndedDormant,
+            Self::BeginPlacedMemberRetirementQuiesce => meerkat_machine_schema::catalog::dsl::mob_machine::MobMachineInputVariant::BeginPlacedMemberRetirementQuiesce,
+            Self::ResolvePlacedMemberRetirementQuiesce => meerkat_machine_schema::catalog::dsl::mob_machine::MobMachineInputVariant::ResolvePlacedMemberRetirementQuiesce,
         }
     }
 
@@ -1089,6 +1122,19 @@ impl MobMachineCatalogInput {
             Self::AuthorizeExternalPeerReciprocalTrustRemoval => {
                 "AuthorizeExternalPeerReciprocalTrustRemoval"
             }
+            Self::ResolvePeerWakeAdmission => "ResolvePeerWakeAdmission",
+            Self::BeginMemberReleaseClose => "BeginMemberReleaseClose",
+            Self::ResolveMemberReleaseClosed => "ResolveMemberReleaseClosed",
+            Self::EndMemberReleaseClose => "EndMemberReleaseClose",
+            Self::ClearOwnerArchiveCleanup => "ClearOwnerArchiveCleanup",
+            Self::MarkMemberOperationOwnerEnded => "MarkMemberOperationOwnerEnded",
+            Self::UnmarkMemberOperationOwnerEnded => "UnmarkMemberOperationOwnerEnded",
+            Self::ReleaseMemberOperationOwner => "ReleaseMemberOperationOwner",
+            Self::RecordExplicitResumeMemberOperationOwnerEndedDormant => {
+                "RecordExplicitResumeMemberOperationOwnerEndedDormant"
+            }
+            Self::BeginPlacedMemberRetirementQuiesce => "BeginPlacedMemberRetirementQuiesce",
+            Self::ResolvePlacedMemberRetirementQuiesce => "ResolvePlacedMemberRetirementQuiesce",
         }
     }
 }

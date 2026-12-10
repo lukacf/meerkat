@@ -385,7 +385,7 @@ describe("long-term agents in the console", () => {
     // attribute.
     const courier = await record("courier");
     expect(facts(courier)).toContain("dana");
-    expect(facts(courier)).toContain("Decided by a person");
+    expect(facts(courier)).toContain("Approved by a person");
     expect(courier.textContent || "").not.toContain(key);
     for (const node of [courier, ...Array.from(courier.querySelectorAll("*"))]) {
       for (const attribute of Array.from(node.attributes)) {
@@ -656,7 +656,7 @@ describe("long-term agents in the console", () => {
       expect((within(edit).getByTestId(`identity-profile:${profile}`) as HTMLInputElement).disabled).toBe(false);
     }
     expect(profiles.textContent).not.toContain("Not allowed");
-    expect(profiles.textContent).not.toContain("Needs a decision");
+    expect(profiles.textContent).not.toContain("Needs approval");
     expect(profiles.textContent).not.toContain("A person decides each new reviewer.");
     expect(profiles.textContent).not.toContain("keep operators to its configuration");
     // The profile the agent has asks nothing.
@@ -683,7 +683,7 @@ describe("long-term agents in the console", () => {
     family.setProfileChange("reviewer", "require_approval");
     fireEvent.click(within(edit).getByTestId("identity-profile:reviewer"));
     await waitFor(() => expect(view.getByTestId("identity-profile-plan").getAttribute("data-plan")).toBe("require_approval"), { timeout: 5_000 });
-    expect(view.getByTestId("identity-profile-plan").textContent).toContain("A person must decide this change before it is made");
+    expect(view.getByTestId("identity-profile-plan").textContent).toContain("A person must approve this change before it is made");
 
     // A change the rules deny: the refusal shows at the profile, as a
     // sentence, and the profile stays one the person can pick.
@@ -826,7 +826,7 @@ describe("long-term agents in the console", () => {
     expect(peers.textContent).toContain("Not allowed");
     expect(peers.textContent).toContain("The host's rules keep the helper to its own desk.");
     expect((within(form).getByTestId("identity-peer:courier") as HTMLInputElement).disabled).toBe(false);
-    expect(peers.textContent).toContain("Needs a decision");
+    expect(peers.textContent).toContain("Needs approval");
     expect(peers.textContent).toContain("A person decides each link to the courier.");
     expect((within(form).getByTestId("identity-peer:warden") as HTMLInputElement).disabled).toBe(false);
     expect(peers.textContent).not.toContain("Allowed");
@@ -959,7 +959,7 @@ describe("long-term agents in the console", () => {
       refuse: { kind: "decision_closed", state: "approved", detail: "The decision is closed: it was approved." },
     });
     fireEvent.click(within(card).getByTestId("decision-card-withdraw"));
-    expect((await find(view, "decision-card-withdraw-refused")).textContent).toBe("The decision has ended. Ask again if the change is still wanted.");
+    expect((await find(view, "decision-card-withdraw-refused")).textContent).toBe("The request is no longer waiting for approval. Ask again if the change is still wanted.");
     expect(detailsOf(card)).toBe("The decision is closed: it was approved.");
 
     // The withdrawal names the person's own request, and the card goes.
@@ -1198,7 +1198,7 @@ describe("long-term agents in the console", () => {
     const { view } = await openRoster(family);
     let form = await openNewAgent(view);
     // The directory says a reviewer needs a decision, with the decision's line.
-    expect(within(form).getByTestId("identity-field:profile").textContent).toContain("Needs a decision");
+    expect(within(form).getByTestId("identity-field:profile").textContent).toContain("Needs approval");
     expect(within(form).getByTestId("identity-field:profile").textContent).toContain("A person decides each new reviewer.");
     // A profile the host's rules do not allow is shown with its reason and cannot be picked.
     expect((within(form).getByTestId("identity-profile:operator") as HTMLInputElement).disabled).toBe(true);
@@ -1209,12 +1209,12 @@ describe("long-term agents in the console", () => {
     fireEvent.submit(form);
 
     let notice = await find(view, "identity-notice");
-    expect(notice.querySelector("[data-outcome='pending_decision']")?.textContent).toBe("A person must decide this change");
+    expect(notice.querySelector("[data-outcome='pending_decision']")?.textContent).toBe("This change is waiting for approval");
     expect(noticeWords(notice)).toContain("Nothing has changed yet");
     expect(noticeWords(notice)).toContain("you cannot approve your own request");
     // The deadline is the outcome's own.
     const deadline = within(notice).getByTestId("identity-deadline").textContent || "";
-    expect(deadline).toContain("The decision is open until");
+    expect(deadline).toContain("It is waiting for approval until");
     expect(deadline).toMatch(/2030/);
     expect(family.agents.has("auditor")).toBe(false);
     expect(present(view, "roster-row:auditor")).toBe(false);
@@ -1223,7 +1223,9 @@ describe("long-term agents in the console", () => {
     fireEvent.click(within(notice).getByTestId("identity-withdraw"));
     await waitFor(() => expect(view.getByTestId("identity-notice").textContent).toContain("The request is withdrawn"), { timeout: 5_000 });
     expect(calls(family, "meta/identity/withdraw")).toEqual([{ request_id: calls(family, "meta/identity/create")[0].request_id }]);
-    expect(family.handle("meta/identity/operation", { request_id: calls(family, "meta/identity/create")[0].request_id }).result.outcome).toBe("unknown");
+    // The read of a withdrawn request's operation answers the closed decision, as a gateway's does.
+    expect(family.handle("meta/identity/operation", { request_id: calls(family, "meta/identity/create")[0].request_id })?.result)
+      .toMatchObject({ outcome: "refused", kind: "decision_closed", state: "withdrawn" });
     expect(present(view, "identity-pending")).toBe(false);
     fireEvent.click(view.getByTestId("identity-cancel"));
 
@@ -1238,7 +1240,8 @@ describe("long-term agents in the console", () => {
     fireEvent.click(view.getByTestId("identity-cancel"));
     await gone(view, "identity-new-agent");
     const waiting = await find(view, "identity-pending:The censor");
-    expect(waiting.textContent).toContain("The censor waits for a person's decision");
+    expect(waiting.textContent).toContain("The censor is waiting for a person's approval");
+    expect(view.getByTestId("identity-pending").getAttribute("aria-label")).toBe("Requests waiting for approval");
     expect(waiting.textContent).toMatch(/2030/);
     fireEvent.click(view.getByTestId("identity-pending-withdraw:The censor"));
     await gone(view, "identity-pending:The censor");
@@ -1276,8 +1279,13 @@ describe("long-term agents in the console", () => {
       let form = await ask("censor", "The censor");
       fireEvent.click(await find(view, "identity-pending-withdraw:The censor"));
       let notice = await settled();
-      expect(noticeWords(notice)).toContain("The request is no longer waiting for a decision");
-      expect(noticeWords(notice)).not.toContain("A person must decide");
+      expect(noticeWords(notice)).toContain("The request is no longer waiting for approval");
+      expect(noticeWords(notice)).not.toContain("This change is waiting for approval");
+      // The notice says only what holds wherever it is shown: the wait is over, and the roster is as the team is.
+      // Of how the wait ended it says nothing, neither an outcome nor that the console cannot say it: here the
+      // console itself holds the end (the person withdrew the request on this page).
+      expect(noticeWords(notice)).toContain("The roster shows the team as it is now.");
+      expect(noticeWords(notice)).not.toMatch(/how it ended|approved|declined|withdrawn/);
       expect(within(notice).queryByTestId("identity-withdraw")).toBeNull();
       // Nothing is left to send: the form does not come back.
       expect(within(form).queryByTestId("identity-submit")).toBeNull();
@@ -1293,6 +1301,9 @@ describe("long-term agents in the console", () => {
       });
       await find(view, "roster-row:auditor");
       notice = await settled();
+      // The same notice where the change was approved and made: it does not say that the end is not known.
+      expect(noticeWords(notice)).toContain("The roster shows the team as it is now.");
+      expect(noticeWords(notice)).not.toMatch(/how it ended/);
       expect(within(notice).queryByTestId("identity-withdraw")).toBeNull();
       expect(calls(family, "meta/identity/withdraw")).toHaveLength(1);
       expect(calls(family, "meta/identity/create")).toHaveLength(2);
@@ -2151,7 +2162,7 @@ describe("long-term agents in the console", () => {
     const unread = await find(view, "roster-archived-error");
     expect(unread.textContent).toContain("The archived and waiting agents could not be read.");
     expect(unread.textContent).toContain("The team's open requests could not be read just now, so the console cannot say what waits for its agents. Try again shortly.");
-    expect(unread.textContent).not.toMatch(/person's decision|nobody who can be asked|Nothing was made/);
+    expect(unread.textContent).not.toMatch(/person's (decision|approval)|approve this change|could not be arranged|Nothing was made/);
     expect(detailsOf(unread)).toContain("read again later");
     expect(present(view, "roster-waiting:porter")).toBe(false);
     // Opened again, the list is read again and shows who waits.

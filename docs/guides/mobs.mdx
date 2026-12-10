@@ -90,14 +90,60 @@ that should report back.
 rkat run --tools full "Ask one helper to inspect the test failure, then summarize what it found."
 ```
 
-A delegate helper is ephemeral: it is retired after its one task. If the
-call that started it ends first (the tool call's time limit, ten minutes by
-default, or a hard interrupt of the calling turn), the call does not retire
-the helper: it finishes its turn and then stays seated, until its owner's
-session is archived through a surface (for an owner that is a mob member
-retired by its mob: until the host's next start). On a Meta gateway the idle
-sweep retires it once it has been idle for
-`implicit_delegate_idle_retire_secs` (300 seconds by default).
+A delegate helper is ephemeral: it is retired after its one task. What
+becomes of a helper whose call ends before the helper has answered differs
+by release.
+
+In 0.9.18 the generic `delegate` timeout does not return a helper ID or say
+whether cleanup finished. There may be no helper yet. If the call is dropped
+after its retirement guard is armed, the runtime tries to retire the helper
+in the background; it is not guaranteed either to stay seated or to have
+been retired when the caller sees the timeout.
+
+Starting in 0.9.19, `delegate` owns its wait: what the tool call's time limit allows (ten minutes by
+default), or a shorter `max_run_secs`. While the helper still runs, a call
+can end in two ways (the reference's `reason` row lists the others that end
+a call without the helper's result: a failed or unadmitted turn, a lost
+run). When the wait ends while the caller still waits, the
+call starts the helper's cleanup (a cancel of its run, then its retirement)
+and answers a typed error (`delegate_helper_ended`) that names the helper's
+mob and member id. Read the error's `helper` field for what became of the
+helper: the cleanup can still be under way when the call answers
+(`end_pending`), and it can have failed. When the call is dropped (the
+calling turn is interrupted, so the caller is gone), the cleanup goes ahead
+without it, and no typed error is sent: nobody is left to receive one, and
+the host's log says how the cleanup went. A helper whose turn completed is
+answered as a result whatever its retirement then does: when the retirement
+is still under way at the moment the call has to answer, the result carries
+`helper: "end_pending"` and says how to look at the helper. After an
+`end_pending` answer, a result or an error, the caller gets no later notice
+of the helper's end: the helper only stops being named in its peers listing.
+A tool call the helper makes is
+bounded by what
+the call still waits, less room for the helper to report, so a helper's slow
+tool times out inside the helper and the helper reports it; a `delegate` the
+helper makes itself waits what is left, and is refused before anything is
+started when that is under 30 seconds. A helper's long model call, and a
+helper placed on another host, are not bounded that way, and in the rare
+cases in which the calling host holds no bound for the helper (the
+[reference](/reference/builtin-tools#delegate-its-wait-and-how-it-ends)
+lists them) the helper runs under its own tool deadlines alone. A helper
+can still be a member after a call that ended without its result: the
+reference's
+[table of the error's fields](/reference/builtin-tools#delegate-its-wait-and-how-it-ends)
+says, for each value of `helper`, what became of it (`retirement_failed`
+and `mob_not_running` are two that leave it a member). A helper whose call
+ended with its host stays too: a restarted host restores it seated and
+idle. A helper that stays does so until its owner's session is archived
+(for an owner that is a
+mob member retired by its mob: until the helper's mob is next loaded, at the
+latest the host's next start) or it is
+retired with `mob_retire_member` by a session that manages the mob (the
+error's `session_manages_mob` says whether the caller does), or by the host.
+On a Meta
+gateway the idle sweep retires it once it has been idle for
+`implicit_delegate_idle_retire_secs` (300 seconds by default). See
+[`delegate`: its wait and how it ends](/reference/builtin-tools#delegate-its-wait-and-how-it-ends).
 
 Unless its `tooling` supplies a profile, a helper runs on the model and
 provider (and self-hosted server) the calling session runs on when the call
@@ -125,6 +171,25 @@ route change described above replaces the implicit mob, and a mob the agent
 created ends when it is destroyed by name: a turn that fails, is cancelled
 or is abandoned, a request that is cancelled, and a stop of the host end
 none of them, and the session keeps its mobs for its next turn.
+
+The destroy of a mob through the host's mob set ends the mobs its members
+made in the same step. That destroy archives every member's session, so a
+mob a member created with its own tools is owed its end then: it is
+destroyed once the mob's own destroy has completed and before the host is
+told to release what it keeps for the destroyed mob and before the mob's
+storage is removed, whether the member's mob is loaded or not. A mob made
+by a member that was retired earlier is ended too: it is found by its
+creation record, which names the mob its creator sat in. A mob a member
+made that cannot be ended keeps the destroy incomplete
+(`mob_destroy_incomplete`), with nothing of the destroyed mob released;
+ask the destroy again. Three limits: a mob whose owner record or creation
+record cannot be read at that moment, and a quarantined mob, are not ended
+by the destroy (the host's next restore pass ends them once their record
+reads); a mob its host kept past its owner's archive is not ended by the
+destroy, as it is not ended by that archive; and the retire of a member
+alone ends none of its mobs at once, they end at the next restore pass or
+load. To find those mobs, a destroy of a mob that has members makes one
+read-only open of the store of each mob of the host that is not loaded.
 
 <Warning>
 Known issue, noted 2026-11-13: in releases up to and including 0.9.14 (the first affected release differs by case: see the release page for the range of each), a turn that cannot be started can permanently destroy the mobs its session owns. See
@@ -306,7 +371,7 @@ What the declaration covers, and what it cannot:
 
 | Tool class | Under `read_only` | Why |
 |------------|-------------------|-----|
-| Built-ins that declare read-only (`datetime`, `task_get`, `task_list`, `peers`, `blob_inspect`, skill browsing/reads, `view_image`, `web_search`, shell job status/list) | Permitted | The owning tool declares `ReadOnly` |
+| Built-ins that declare read-only (`datetime`, `no_action`, `task_get`, `task_list`, `peers`, `blob_inspect`, skill browsing/reads, `view_image`, `web_search`, shell job status/list) | Permitted | The owning tool declares `ReadOnly` |
 | Built-ins that mutate (`apply_patch`, `shell`, `blob_save_file`, `generate_image`, `task_create`/`task_update`, `send_message`, `monitor_start`) | Denied | Declared `Mutating` |
 | `shell` specifically | Denied, always | Nothing classifies a command line, so there is no read-only shell. File reads in-tree go through `shell`, so a read-only member cannot read files unless the host supplies a dispatcher that declares its own read tools |
 | MCP tools | Denied | `readOnlyHint` is a hint from the server being gated, not a proof. Audit the tool and use an explicit allow-list policy instead |
@@ -329,13 +394,21 @@ mob = true
 deny = ["mob_wire", "mob_unwire", "mob_spawn_member"]
 ```
 
+One entry form is no tool name: `council outside <mob> ...` keeps the profile's
+members to councils over the named source mobs. See
+[Restricting the sources of a convener](/guides/temporary-councils#restricting-the-sources-of-a-convener),
+which also says how a release that does not know the form treats it.
+
 Unlike `read_only`, a deny list works by name, so denied tools are hidden from
 the member's tool catalog (the tool list sent to the model) on every build, a
 resume included. A call to a denied name is still refused with an ordinary
 `access_denied` tool error, and a spawn cannot widen the list. An unknown name,
-such as a typo, fails the member's build with `DeclaredToolUnknown`, unless the
-profile declares an MCP server that maps no `tool_names` or opts into a bundle
-the build withholds; then the name is checked only at call time.
+such as a typo, fails the member's build with `DeclaredToolUnknown`, unless one
+of three things holds: the profile declares an MCP server that maps no
+`tool_names`; the member's grant gate (`tools.grant_gated`, in the next
+section) names an MCP server the build does not configure, or sets
+`unconfigured_mcp_servers = true`; or the profile opts into a bundle the build
+withholds. Then every unknown name is checked only at call time.
 
 `shell = true` turns on the whole shell family, the script monitor
 `monitor_start` included. A profile that wants `shell` and its three job tools
@@ -358,6 +431,178 @@ The host's
 own monitor route is not bound by the deny; the `monitor_start` entry of the
 built-in tools reference says what it does. A deny that names `shell` closes
 `monitor_start` with it.
+
+### Tool discovery per profile
+
+Some tool sources let their tools wait behind the
+[deferred tool catalog](/reference/builtin-tools#deferred-tool-catalog-control-plane): an
+MCP server's tools, and a host's own tools that it declares as deferrable. A
+member with enough of them is sent the tools that never wait and the two
+catalog tools, `tool_catalog_search` and `tool_catalog_load`; its model finds
+and loads the rest when it needs them. The `tools.discovery` sub-table of a
+profile is the profile's word on that, for every member of that profile:
+
+```toml
+[profiles.worker.tools]
+comms = true
+mcp = ["orders"]
+
+[profiles.worker.tools.discovery]
+mode = "deferred"
+inline = ["orders_lookup"]
+```
+
+A `worker` is sent `orders_lookup` with every request, and the other tools of
+the `orders` server wait behind the catalog.
+
+| Key | Value | What it says |
+|-----|-------|--------------|
+| `mode` | absent | Nothing: the member's tools are offered as they were before the key existed. |
+| `mode` | `"inline"` | Nothing waits. Every tool the member may use is sent with every request and no catalog tool is mounted, whatever the member's tool sources are. |
+| `mode` | `"deferred"` | The profile asks for the deferred catalog. The next paragraph says what that changes. |
+| `inline` | tool names | The named tools are sent with every request, by the name the model is offered them under. The rest of the tools that may wait are left to the catalog. |
+
+For locally hosted mob members, `mode = "deferred"` lets eligible MCP and
+host tools wait behind the catalog when every composed source reports an
+exact catalog; permitted mob and comms tools stay inline. Without that mode,
+members that mount mob tools keep their previous offering. Meta announcement
+and remote/upcall tool compositions remain unsupported for deferred discovery.
+
+When WorkGraph is enabled and its governance tools are permitted and unpinned, `mode = "deferred"` with an exact composed catalog also defers `workgraph_attention_reassign` and `workgraph_policy_escalate` and mounts `tool_catalog_search` and `tool_catalog_load` even without MCP or host tools; calls to those governance tools are refused until they are loaded, while the other permitted mob and comms tools remain inline. For one tool call and preparation of the next request, excluding construction and first-request listing, the stock-factory control measured 60 source reads by default and 66 with deferred discovery when WorkGraph was enabled (+6, 10% higher); with WorkGraph disabled both modes used 54 reads at composition depth zero, and deferred depths 0-6 used `[54, 60, 66, 72, 78, 84, 90]`, with one dispatch in every case, so opting in does not promise a read-cost improvement.
+
+The local operator receives the role-resolved typed choice when its member's
+tools are composed; a custom host hook that rewrites the choice afterward
+does not recompose it. The final factory still honors `mode = "inline"` and
+sends every permitted tool with every request.
+
+- **Pinned names.** A name that no tool of the member carries pins nothing
+  and is not an error, because an MCP server's tools are known only once the
+  server has connected. A tool that never waits is inline already, so a pin
+  of it changes nothing. Under `mode = "inline"` the pinned names add
+  nothing.
+- **What is left behind the catalog.** The tools a profile does not pin
+  wait by the catalog's own rule: it defers when two or more tools could
+  wait, or when what could wait amounts to 160 bytes or more of name,
+  description and schema. A profile that pins all but one very small tool
+  therefore has that tool sent with every request as well. When a profile
+  pins every tool that could wait, nothing waits. A member whose tools are
+  all known at its build is then sent no catalog tool; a member with an MCP
+  server keeps the two catalog tools, because the server can still bring a
+  tool the profile does not name.
+- **No access is granted.** The sub-table decides how a tool is offered and
+  nothing about who may use it. `deny`, a tool grant gate and a spawn's tool
+  policy apply exactly as without it: a tool they keep from the member is in
+  no request under any mode, a search does not answer it and a load of it is
+  refused. `read_only` applies as without it too: the member's tools stay
+  listed, and a call of a tool that is not read-only is refused.
+- **A held approval.** In a member whose build has a tool policy (a deny
+  list, `read_only`, a spawn's tool policy or an application's tool policy),
+  a dispatch admission or a tool grant gate, how a tool is offered is part
+  of what the tool declares. Pinning a tool, or setting `mode = "inline"`,
+  changes that tool's declaration digest there, and an approval that is
+  held for a call of it while the member is built again under the changed
+  sub-table is withdrawn and asked again. In a build without those, the
+  tool declares what it declared.
+- **A server that is still connecting.** Under `mode = "inline"` the member
+  is told that a server is connecting by the notices a member without the
+  sub-table is given, in the same words, no catalog tool is mounted
+  meanwhile, and the server's tools are in the request that follows its
+  connection. A pinned tool of such a server is sent from the request that
+  follows the connection too; until then the member has the two catalog
+  tools and no tool of the server.
+- **A wrong value.** A `mode` other than the two words refuses the
+  definition. An unknown key of the sub-table is reported as an ignored key
+  when the definition is TOML, like an unknown key of `tools`; a definition
+  or a profile given as JSON ignores it without a report.
+- **Whose it is, and when it is read.** The choice is the profile's as the
+  mob definition holds it. Every build of a member, a resume included, reads
+  the sub-table of the member's profile in the definition as it stands then,
+  whatever profile the member itself was built from: a member spawned with a
+  profile of its own, a member whose build recorded a profile for it, and
+  the member of an adopted identity all follow the table of the profile they
+  were spawned under, as they follow its deny list. A change of that table
+  reaches a member at its next build. Only a member whose profile is no
+  longer in the definition (or names a realm profile that is gone, or that
+  no store is there to read) keeps what the profile it was built from says.
+  A profile without the sub-table is stored as it was, without the key.
+- **Forked tool selections.** Children made by `fork_off`, `fork_member`, or a
+  local council do not inherit the source's loaded deferred tools; a child must
+  call `tool_catalog_load` before using them.
+- **Turning it on for a stored mob.** The sub-table is part of the mob
+  definition, so adding or changing it is a definition change like any
+  other. A Meta gateway refuses a launch whose declared definition differs
+  from the stored one until the host declares the update
+  (`declare_spec_update`), as it does for a changed deny list. A member
+  whose process starts again is built under the new sub-table and keeps a
+  tool it had loaded from the catalog. One limit of 0.9.22, lifted in the
+  release after it: a member that had loaded a tool and is built again in
+  the same process, on a runtime registration that outlived its session's
+  task, under `mode = "inline"` or a pin of that tool is refused that
+  build, with the catalog's refusal, until the process is restarted; a cold
+  start builds it. Only recovery paths leave such a registration (a session
+  task that ended by a fault, a failed hot-swap rollback, a restore over a
+  registration without an owner). From the release after 0.9.22 that build
+  is not refused, and the member keeps the tool it had loaded. One limit
+  and three refusals stay after it. A tool a member loaded stays bound to
+  the source it was loaded from for the session's life: a same-name tool of
+  another source that waits behind the catalog is not offered to that
+  member, and a `tool_catalog_load` of it is refused with
+  `held_by_another_source` (on 0.9.22 that load failed the member's run).
+  At a cold start such a member is not built at all, as before: a member
+  whose loaded tool is now carried by another source that waits cannot be
+  built at a cold start until the first source carries the name again or
+  that tool is inline, pinned or gone. A registration kept after its
+  session's task ended by a fault inside a turn that carried an allow list
+  of tools still holds that list: a build whose tools lack one of its names
+  is refused until the process is restarted or a build mounts every tool of
+  the list. And a member whose session holds an applied deny list that
+  names a tool of one source is refused at a build in which another source
+  carries that name, on a kept registration and at a cold start, as before.
+- **Who carries the key.** It is a host's declaration. These carry it:
+  - a mob definition written as TOML and handed to a Meta gateway at its
+    start;
+  - a mobpack's `definition.json` (the CLI deploys mobpacks): it carries
+    what its author wrote, and whoever installs the pack reads it;
+  - a profile stored with `mob/profile/create` or `mob/profile/update`, and
+    a tooling source that names a realm profile carries what the host
+    stored;
+  - a definition a Rust host builds, and the definition JSON handed to the
+    browser runtime's `mob_create` (a host's call, not a model's).
+- **Who cannot write it.** No agent can. The profile an agent hands to the
+  mob tools refuses the key as an unknown field, and so do the MCP mob
+  tools, a definition sent as an object to `mob/create` and a profile handed
+  to `mob/spawn`. An adaptive layer decision whose inline profile carries
+  the sub-table is refused with the key named, while a profile template of
+  the host keeps its sub-table.
+- **Where it is lost.** The wire view of a profile does not show the
+  sub-table (a limit of this release), so a client that reads a realm
+  profile with `mob/profile/get` and writes back what it read stores the
+  profile without the choice. An agent's `mob_profile_update` replaces the
+  stored profile with the one the agent wrote, so it removes a choice the
+  host stored, as it removes the host's servers and bundles. The Console's
+  pack editor shows no control for the sub-table and carries it unshown, so
+  a pack that states it keeps it through an export or a deploy; a draft the
+  Console makes from a running mob's flow or profile does not carry it. In
+  0.9.22 a member placed on another host is built without the choice,
+  because that host's definition is made from the portable form of the
+  profile, which does not carry the key.
+- **Realtime sessions.** A realtime session is offered the tools the member's
+  text turns have made visible. A tool that waits is not among them, and
+  asking for it from the realtime session does not make it callable there:
+  the load waits for the member's next text turn. A profile whose members
+  hold realtime sessions can set `mode = "inline"`, or pin the tools those
+  sessions must call. A tool that is kept in the request this way counts
+  for a live bridge's admission like any other tool the member is offered:
+  where the member's catalog is exact, the bridge admits the member only
+  when each of them has a Fast-only execution contract, under
+  `mode = "inline"` as under a pin of the tool.
+- **An earlier release.** A release that does not know the key reports
+  `tools.discovery` as an unknown key when it parses a TOML definition and
+  offers the member its tools as a member of a profile without the sub-table.
+  Nothing is opened or closed by that. A `mode` word that a later release
+  adds is another matter: 0.9.22 refuses a definition that uses it, so a
+  definition stored with such a word cannot be read by 0.9.22 until the
+  word is taken out.
 
 ### Granting tools to a member at run time
 
@@ -451,6 +696,121 @@ reaches every inline child profile without an opt-in.
   }
 }
 ```
+
+### Web search
+
+`tools.web_search` states a profile's web search choice. It is optional, and a
+profile that omits it behaves exactly as before the key existed:
+
+```toml
+[profiles.researcher.tools]
+comms = true
+web_search = true
+```
+
+| `web_search` | What the member gets |
+|--------------|----------------------|
+| omitted | Nothing changes. The provider's own web search rides the member's requests where its model has one and the provider's switch is on (`provider_tools.anthropic.web_search`, `provider_tools.openai.web_search`, `provider_tools.gemini.google_search`, each on by default). A member whose tools are governed (below) has no web search: governance turns the provider's own tools off. |
+| `true` | The build's explicit enable. Where the provider's own search serves the member, it stays the provider's own and no second tool is added. Where it does not (a model without one, or a governed member), the member gets the ordinary `web_search` tool, served by a helper that runs the provider's default model through the realm's default binding for that provider. Where that helper is needed and cannot be provided, the member's build fails (`CapabilityUnavailable`, capability `web_search`). One case gives nothing without an error: a model with its own search while the provider's switch is off (see the table below). |
+| `false` | The build's explicit disable: no search of either kind. One exception: the profile's own tool grant gate that covers `web_search` mounts the tool closed whatever the switch says, and a grant then opens it. |
+
+A spawn's own web search override (`tool_category_overrides.web_search`) wins
+over the profile in both directions, and keeps winning when the member is
+revived. For a member placed on another host the spawn's choice travels in
+the overlay of the member's spec, as before, and the spec's profile states
+only what the profile states: the member host applies the choice at every
+build from that spec, and a respawn of the placed member, which compiles a
+new spec, does not carry it, a disabling choice included: after a respawn
+the member gets what its profile and the host's configuration give.
+
+Three conditions come with `true`:
+
+1. The helper is provided when the member's provider is Anthropic, OpenAI or
+   Gemini with its switch on, that provider's default model has web search,
+   and the member's realm resolves a default binding for that provider. It
+   does not use the member's own binding. Any miss fails the member's build
+   (`CapabilityUnavailable`).
+2. Under an application tool policy or a dispatch admission the `web_search`
+   tool is listed, and each call needs the host's grant or admission, like
+   any other tool.
+3. A Meerkat Meta gateway launched with `runtime_options.member_auth_binding`
+   builds every member on that one binding, and refuses at its build
+   (`member_auth_binding_uncarried`) a member whose enable would be served by
+   the helper, because the helper does not use that binding. The provider's
+   own search passes.
+
+The helper has not been verified over a GitHub Copilot binding: the build
+succeeds wherever the helper's connection resolves, and whether a search then
+works is decided at call time by what that route serves.
+
+The ordinary `web_search` tool is gated like any other tool. With
+`web_search = true`:
+
+| The member's tools are governed by | What `true` gives |
+|------------------------------------|-------------------|
+| nothing | The provider's own search where the model has one; otherwise the `web_search` tool, or a failed build where the helper cannot be provided. |
+| nothing, and the provider's web search switch is off | On a model that has its own search: no search and no error. The helper is not tried there, so the enable gives nothing; turn the provider's switch on. On a model without its own search the build fails. |
+| a read-only profile | The `web_search` tool. It declares itself read-only, so the read-only gate admits it. |
+| a deny list that does not name it | The `web_search` tool. |
+| a deny list that names `web_search` | The deny list wins: every call is refused. |
+| a restricted per-spawn tool access policy | The `web_search` tool, where that policy admits it. |
+| a dispatch admission | The `web_search` tool; the host's admission decides each call. |
+| an application tool policy | The `web_search` tool; the host's policy decides each call, so it must grant `web_search` to the member. |
+| a tool grant gate that covers `web_search` | The tool is mounted closed until a grant opens it. The profile's own gate does so whatever the switch says. |
+| a tool grant gate that does not cover it | As an ungoverned member. |
+| a GitHub Copilot binding | The `web_search` tool where the helper's connection resolves; not verified over such a binding (above). |
+
+A member's session records the choice it was built with, and removing the key
+states no choice, so the session's record then decides, in both directions. A
+member built while its profile said `true` keeps web search after the key is
+removed: set `web_search = false` to take it away. A member built while its
+profile said `false` keeps no web search after the key is removed: set
+`web_search = true` to give it back. Only a new session of the member returns
+to the unset behaviour.
+
+Before setting the key, note its limits with the released versions, each by
+the evidence it rests on:
+
+- No new key is written when neither the profile sets the key nor a spawn's
+  own web search override is kept for the member (a test asserts it for a
+  profile that does not set the key). A kept override is stored in a local
+  member's stored profile, which the mob profile struct named next reads; a
+  placed member's portable spec keeps the profile's own value.
+- By source, for 0.9.15, 0.9.16, 0.9.17 and 0.9.18, whose three deciding
+  source files are byte-identical: the mob profile struct (`ToolConfig`)
+  tolerates unknown keys and does not know this one, so a set key is ignored
+  there and is not preserved when the profile is read into that struct and
+  written again: `web_search = false` is not enforced by that field. So, by
+  source and not as an observed result of running those four releases: do not
+  rely on `web_search=false` in a JSON mob profile to keep search disabled
+  after a downgrade to 0.9.15, 0.9.16, 0.9.17 or 0.9.18. The strict forms
+  reject the unknown key: the portable stored spec of a placed member
+  (`PortableToolConfig`) and the two wire profile structs
+  (`WireMobToolConfig`, `MobToolConfigInput`).
+- Observed on 0.9.16 only, with a debug build made from the 0.9.16 tag (not
+  the published binary):
+  - a hand-written JSON mob profile that names the key is accepted without a
+    warning;
+  - over state written by an older state of this feature, with a placed
+    member of a profile that named the key (its spec is stored on both
+    hosts, in the controlling host's placed spawn record and in the member
+    host's binding record): on the controlling host the Meerkat CLI starts
+    and holds the mob as quarantined: every command on it answers
+    `mob '<id>' is quarantined (store_unreadable)`, naming the unknown field
+    `web_search` (see
+    [Quarantined mobs and degraded members](#quarantined-mobs-and-degraded-members));
+    on the member host `rkat mob host` does not start: it exits with
+    `host binding record serde failed`, naming the same field. A placed
+    member of a profile without the key is not affected. After a completed
+    retire of the member that build starts on both hosts;
+  - for an identity adopted through the member identity declaration API
+    (`mob/adopt_member_identity_declaration`) while its profile named the
+    key, no recovery on 0.9.16 was demonstrated.
+
+  What another release does after such a rejection is not shown by these
+  observations.
+- Not verified: state written with the key by this version, read by a
+  released 0.9.18 runtime.
 
 ### Profile model and provider fields
 
@@ -959,7 +1319,13 @@ Since 0.9.4 a hook that refuses a restored member's registration
 (`select_destination`, `select_agent_mandate`, `prepare_member_surface` or
 `verify_member_surface`) gets the same cleanup as a refusal for a new member:
 the restore removes that registration exactly (recorded in the session's
-history; inputs it still held end `Stopped`) and releases its owner context.
+history) and releases its owner context. Since 0.9.5 that removal keeps the
+inputs the registration recovered from the store as the store holds them,
+for the next start: the refusal ends nothing a later start would run.
+What still ends `Stopped`: an input admitted while the registration stood;
+the inputs bound to a run the registration marked resumable whose stop was
+asked; and, once the registration had served live work (an admission, a
+deduplicated resubmission or a recycle), every input it still held.
 The member stays Broken with `MobError::MemberRegistrationRefused`, shown as
 `registration_refusal` in its status, until an explicit repair, and
 `ensure_member_live` returns that refusal without asking the hook again. The
@@ -1017,11 +1383,25 @@ that identity's next spawn goes above the recovered high-water.
 When a session's mobs end depends on what archives the session. A member
 its mob retires has its session archived by the mob, and the mobs that
 session owns (the mobs its agent created with `mob_create`, and the session's
-implicit mob with its delegates and forks) end with it at the next start of
-the host: the mob's retire archives the session and leaves its mobs to that
-start. The archive of a store-owned identity is such a retirement: each of
-the mobs its agent created is removed with its store at the host's next
-start, and unarchiving the identity does not bring them back. A session
+implicit mob with its delegates and forks) end with it, each at its own next
+load and at the latest at the next start of the host: the mob's retire
+archives the session and leaves its mobs as they are, and a mob that is
+loaded again finds its owner archived and is torn down. So such a mob lives
+while it stays loaded. A host that restores every mob at its start (the
+eager policy) loads it there. Under `OnDemand` the first lookup of the mob
+after the idle unload made it dormant loads it, and so does the host's next
+start: with the mobs whose members hold work, or in the sweep over the
+dormant stores that follows (see
+[Restoring mobs on demand](#restoring-mobs-on-demand)). Under either policy
+any other load of the mob's store by its host ends it the same way: the
+host owner's redefinition of a stopped mob (`MobMcpState::mob_redefine`)
+loads it again. A mob it created with `mob_create` stands instead when the
+host released one of that mob's members after the retire (see
+[Releasing a member](#releasing-a-member)); the implicit mob never does.
+The archive of a
+store-owned identity is such a retirement: each of the mobs its agent
+created is removed with its store in the same way, and unarchiving the
+identity does not bring them back. A session
 archived through a surface's own archive call (JSON-RPC
 `session/archive`, the REST and MCP archive) has its mobs destroyed at that
 call. A
@@ -1040,6 +1420,336 @@ host seats through an identity entry (a declared or store-owned identity, the
 way a host keeps a durable roster) is an entry's member; a member spawned
 directly (a host's spawn call, an agent's `mob_spawn_member`, a helper) is a
 worker.
+
+### Releasing a member
+
+A host can release a member: the member's live session in the host process
+is closed while the member is idle, and the member stays seated at the same
+session, generation and fence. Every surface keeps showing it, and its next
+delivery, from the host or from a peer, wakes it on that session with its
+history.
+
+| Surface | Call |
+|---------|------|
+| JSON-RPC | `mob/release_member` (`mob_id`, `agent_identity`, optional `expected_session_id`) |
+| REST | `POST /mob/{id}/members/{agent_identity}/release` (optional JSON body `{"expected_session_id": ...}`, sent with `Content-Type: application/json`; a body without that header is refused with `415`, not ignored; an empty body, with or without the header, is the ordinary release) |
+| MCP (host tools) | `meerkat_mob_release_member` (optional `expected_session_id`) |
+| CLI | `rkat mob release <MOB_ID> <AGENT_IDENTITY> [--expected-session <SESSION_ID>]` |
+| Python | `Mob.release_member(agent_identity, expected_session_id=None)`, `MeerkatClient.release_mob_member` |
+| TypeScript | `Mob.releaseMember(agentIdentity, expectedSessionId?)`, `MeerkatClient.releaseMobMember` |
+| Web (`@rkat/web`) | `Mob.releaseMember(agentIdentity)` (raw export `mob_release_member`); releases nothing in the browser, see below |
+| Rust | `MobMcpState::mob_release_member`, `MobMcpState::mob_release_member_expecting`, `MobHandle::release_member` |
+
+The release asks the `retire` control scope. It is a host act: the agent mob
+tools do not carry it. A refusal is an error, with nothing released and
+nothing recorded.
+
+The answer names the member (`mob_id`, `agent_identity`) and says what the
+call did to it, in `release`, one of three words:
+
+| `release` | What the call did |
+|-----------|-------------------|
+| `released` | The member's live session in the host process was closed, or the release set out to close it and found it already gone or being closed by another call. |
+| `nothing_to_release` | The call released nothing: the member held nothing live to release, or the host closes no member (a host that keeps no durable sessions). |
+| `stale` | The call released nobody and did nothing else: the session the caller expected is not the seat's current one. |
+
+`session_id` is the session of that member. It is answered for `released`
+and `nothing_to_release`, to a caller that also holds the `list` control
+scope on the mob, the scope a member's session is read under; a caller with
+the `retire` scope alone is told no session. A release without an
+expectation answers it only when the host read the same session for the
+seat before and after the release: a member that has no session (a
+peer-only member) has none to answer.
+
+A release can be conditioned on the member's session
+(`expected_session_id`). The host then releases the member only while the
+seat's occupant is on exactly that session, checked in the step of the mob
+that releases. When it is not (the member was respawned, or retired and
+seated anew, or the seat is empty), the call releases nobody and does
+nothing else: `release` is `stale`. `stale` is answered only for a seat the
+host read and found on another session or empty. A member that holds the
+seat and has no session (a peer-only member, or a member whose retire is
+under way) has none to compare: a conditioned release of it is refused with
+the capability-unavailable error (`CAPABILITY_UNAVAILABLE`), with nothing
+released. The host reads the seat a second time before it answers so. A
+caller that is refused reads the seat again; a release without the
+expectation would release whoever holds the seat by then. A read of the seat
+that fails is answered as an error, never as `stale`. A match is no evidence
+of an earlier release: nothing records who released a member before, and a
+matching call is a release in its own right, of the member that holds the
+seat now. A release without the expectation is the ordinary release of the
+seat's current occupant.
+
+The answer also carries `reporting_members`: the members, as `mob_id` and
+`agent_identity`, whose dispatched work reported to the released member's
+session when the call was made (members it seated with its member tools, in
+its own mob or in a mob it created). Their dispatches are refused from then
+on, until the host releases each of them. The answer of a retire
+(`mob/retire`, `meerkat_mob_retire`, and in the SDKs
+`retire_mob_member_with_result` and `retireMobMemberWithResult`) carries the
+same list for the retired member, without the members that were retired with
+it. The
+list is information for the host: the call released and re-owned none of the
+members it names. It is scoped: a mob contributes names only when the caller
+holds the `list` control scope on it, and the members of any other mob are
+left out and not counted. The Rust read of the same list,
+`MobMcpState::mob_members_reporting_to`, asks the `list` scope on the mob
+the member is named in and refuses a caller that does not hold it: such a
+caller is not answered an empty list, and it is told no names from the
+other mobs it may list. It answers also for a mob whose actor has stopped.
+A member that is not live in the host process is
+not named: its next wake reads its owner again. On the command line,
+`rkat mob release` prints one line per member after `ok`
+(`refused until released: <mob_id> <agent_identity>`).
+
+The answer also carries `mob_kept`. A mob a member created with `mob_create`
+belongs to that member's session, and ends at the host's next start once
+that session is archived, which a retire of the member does (see
+[Identity And Respawn](#identity-and-respawn)). When the released member
+sits in such a mob and the session of the member that created the mob is
+archived, the release also records, in the mob's journal, that the host
+keeps the mob, and answers `mob_kept: true`. From then on the mob stands
+across starts of the host as a mob the host created does. It is still a mob
+a member created for what its members are built with (the host's tool policy
+and tool bundles for such mobs still apply), and its retired creator is not
+replaced: the host manages it. `mob_kept` is `false` in every other answer:
+there was nothing to record (the host created the mob, the member that
+created it is not retired, or an earlier release recorded it), the call did
+not go on to the keep, or the call did not record it. A creator's session
+that is absent or cannot be observed is answered as nothing to record, with
+`mob_kept: false` and no `keep_not_recorded`: only a confirmed archive would
+end the mob.
+
+The keep is recorded after the release, and the answer keeps the two facts
+apart. Which calls go on to the keep: the ordinary release whenever it
+answers, also when the member held nothing live; the conditioned release
+only when it released the member. When a call went on to the keep, the mob
+owed it and the call did not record it, the call still answers the release,
+with `mob_kept: false` and `keep_not_recorded`, whose `reason` is one of a
+closed set:
+
+| `reason` | Why this call did not record the keep |
+|----------|----------------------------------------|
+| `record_failed` | The write of the record failed and the mob's journal, read back at that moment, does not hold it. The mob serves on. |
+| `record_outcome_unknown` | This call does not know whether the record is there: the write failed and the journal could not be read back, or the keep failed in another way after the release. |
+| `lifecycle_quiesce_open` | A lifecycle change of the mob (a stop, a reset, a completion, a retire of every member, a destroy) is in progress, during which a mob takes no keep. |
+| `mob_not_running` | The mob is not running. |
+
+`keep_not_recorded` says what this call did not record, and why. It says
+nothing of what a later start of the host does with the mob: with
+`record_outcome_unknown` the record may be there. When the journal could not
+be read back, the mob's actor has also stopped for recovery, as for any
+write whose outcome it cannot know; the mob's status read reports that
+(`mob_durability_fail_stop`), and the next start of the host replays the
+journal.
+
+A keep that was not recorded is not recorded later by itself, and not
+because the seat is dormant. On a mob that is running the ordinary release
+made again records it, an explicit act under the `retire` scope: it acts on
+the seat's current occupant and goes on to the keep also when that member
+holds nothing live. After `record_outcome_unknown` with the journal
+unreadable the mob's actor has stopped: a release made again is refused in
+that process (the mob's actor has ended; the mob's status read answers
+`mob_durability_fail_stop`) until the host's next start, and that start
+decides from the journal alone: with the record the mob stands, without it
+the mob ends and no later release can record it. A conditioned release
+records a keep only when it releases the member, that is when the member
+has worked again and is live; on a member it finds dormant it releases
+nothing and writes no keep, and on a mismatch it does nothing. Such an answer
+(`nothing_to_release` or `stale`, with `mob_kept: false` and no
+`keep_not_recorded`) does not say whether the mob still owes a keep: a call
+that does not go on to the keep reads nothing of it. `keep_not_recorded` is
+answered only by a call that went on to the keep. With the first answer's
+`session_id` as the expectation, a repeat cannot touch a member seated
+since.
+
+A limit: a host that stops between the release and the record of the keep.
+What holds: the member was released, with everything that release changed
+for the members it seated. What is lost: the keep is not recorded, and
+nothing records that it was owed. At that host's next start the mob then
+ends, because its creator's session is archived and its journal holds no
+keep.
+
+Only this release records the keep. A retire, a retire of every member
+(`MobHandle::retire_all`), a start of the host, an upgrade and the agent
+tools record nothing, and neither does `MobHandle::release_member` on its
+own, which a host's resting and declared releases call. A Rust host uses
+`MobMcpState::mob_release_member_reporting`, which answers what the call
+did; `MobMcpState::mob_release_member` is the same act and drops the answer,
+so its `Ok(())` does not tell of a keep that was not recorded. On the
+command line `rkat mob release` prints, after `ok`, `release: <word>`,
+`session: <session_id>` when it is answered, `mob kept: <mob_id>` when the
+keep was recorded and `keep not recorded: <reason>` when it was not; a stale
+expectation prints `not released: the member is not on the expected session`
+instead of `ok`.
+
+What a release does not do:
+
+- **It does not interrupt or settle work.** The member must be idle. A member
+  with work in flight, one that is being woken, and one whose runtime binding
+  has not landed yet (right after its spawn) are refused with the retryable
+  refusal `mob_lifecycle_operation_pending`, and nothing is closed. Call it
+  again when the member is idle. The same retryable refusal answers while
+  another call is closing the member's registration and that close does not
+  end within the bound of a member's retire, and while an unregister of its
+  registration is in progress; the call may take up to that bound.
+- **It does not move a member.** A placed member, and a member wired to a
+  placed member, are refused (`UnsupportedForMode`).
+- **It frees nothing on a host that keeps no durable sessions.** There a
+  member's session exists only while the member is live, so the member stays
+  live and the call answers without releasing anything. The browser runtime
+  (`@rkat/web`) is such a host.
+- **A one-shot `rkat mob release` has nothing to release, and keeps no
+  mob.** A command line process holds no member live; the verb is for a
+  long-running host. Before it releases, the command runs its own start of
+  a host over the realm's stores, and that start decides as any start does.
+  For a mob whose creator was retired and that no release kept: when the
+  start reads the creator's session as archived it ends the mob, and the
+  command answers that the mob is not found; when it cannot resolve the
+  creator's session the mob is held, and the command answers that refusal.
+  Either way the command records no keep: the keep is for a long-running
+  host's release. (Read from the source; not run as a process.)
+- **It is not free for the members the released member seated.** Resting or
+  releasing a member ends the operations its reporters run under it: each
+  reporter is refused until the host releases it by name; waking the member
+  again does not rebind them. A member
+  that another member seated with its member tools reports its work to that
+  member's session. Releasing the seating member closes that session's
+  registration, as retiring it does, so turns dispatched to the members it
+  seated are then refused (`operation owner is retired`), also after the
+  released member is woken again, until each of them is released in turn.
+  The release's answer names them (`reporting_members`). Release them after
+  the member that seated them: a seated member that is released first and
+  woken while the member that seated it is still live reports to that member
+  again.
+
+#### When the seating member's registration is rebuilt
+
+Reloading a detached registration, or resuming a stopped mob that must replace
+that registration, does not retire the seating member. Work sent to a member
+that reports to it can be refused as pending while the registration is being
+replaced. After the rebuild, the member's next dispatch reports to the seating
+member's new registration. A stop and resume that keeps the registration does
+not interrupt that binding.
+
+Installing a replacement registry is not enough: its attachment must be able
+to serve. If that commit fails, reporter dispatch stays pending and starts no
+work until the owner publishes a serving replacement or the reporter is released
+and woken.
+This does not cover a durability reload that seals the owner's registry: its
+reporters receive the same refusals as before. Releasing or retiring the owner,
+including a runtime close without a rebuild, still refuses a reporter as having
+an ended owner, not a pending rebuild.
+
+#### A member whose seating member was retired
+
+A member that another member seated with its member tools (`spawn_member`,
+`spawn_many_members`, `mob_spawn_member`) reports its work to the session
+that seated it. When that member is retired, the seated member keeps its
+seat, but an unkeyed send to it, and any other turn dispatched to it through
+the mob, is refused (`operation owner is retired`, with the data kind
+`member_operation_owner_ended`). Work the member was given before the
+retire runs to its end and answers its caller while the member is held; only
+work dispatched after it is refused. A message from a peer
+and a turn a person starts are still taken, and a keyed send and a scheduled
+send each have their own outcome (below).
+
+The retire's answer names the members it leaves in this state
+(`reporting_members`, see [Releasing a member](#releasing-a-member)).
+Release such a member, then send it its work again:
+
+1. `mob/release_member` for the member, while it is idle (a turn a peer or a
+   person started may still be running; the release is then refused
+   retryably).
+2. The next delivery wakes it on the same session, at the same generation,
+   and from then on it reports its work to its own session. The work it did
+   before is in its history.
+
+The release replays nothing. Three kinds of send have three outcomes while
+the member is in this state:
+
+- **An unkeyed send is refused.** It was never taken, so its caller sends it
+  again after the release.
+- **A keyed send is taken.** `mob/member_send` with an `idempotency_key` asks
+  the same caller and recipient checks as the unkeyed send, is committed
+  under its key and is delivered into the member's own session, also before
+  any release. A replay of the key answers that one input, before and after
+  a release.
+- **A scheduled send is deferred.** The send itself is refused like an
+  unkeyed one, but the schedule keeps the occurrence and tries it again each
+  time the claim of an attempt lapses. If the host releases the member
+  meanwhile, the next attempt delivers it, without anyone sending it again.
+  The attempts are bounded by count, not by a clock: inside the schedule's
+  misfire window they are not limited, and once the window has passed the
+  occurrence gets five attempts in all. With the stock host settings (a
+  30 second window, a 60 second claim) the last attempt is about four to six
+  minutes after the due time on a host that keeps running. The occurrence
+  then ends `delivery_failed` with the failure `lease_lost`; nothing is
+  delivered, and a later release does not revive it. A host that was stopped
+  in between goes on counting when it starts, so no latest time can be
+  given. (Run with the schedule driver over an in-memory schedule store and
+  a one second claim: delivered after the release, delivered after a host
+  restart, and ended `lease_lost` when the attempts ran out. The stock
+  timings are read from the source.)
+
+Nothing is re-owned when the seating member is retired, and the refusal is
+a hold the mob keeps. The mob records it in its journal for each member that
+reports to the session that ended: at a retire, a respawn or a release of
+the seating member; when the runtime itself closes the seating member's
+registration without a rebuild; and, for a member whose work reports to a
+session outside the mob, at the first dispatch that is refused. The hold survives a restart of
+the host, a wake after the member's idle runtime was torn down and a resume
+of the mob: a held member is not built or woken, and its dispatches stay
+refused. Only the release by name lifts it (step 1 above). The member's next
+delivery then wakes it, and it owns its own work.
+
+A mob's own shutdown holds nobody: its members are served as before at the
+next load. The limits of the hold:
+
+- It names the members that are live in the host process when the seating
+  member's registration ends. A member that is dormant then is not held:
+  what it reports to is decided again at its next wake.
+- A member whose work reports to a session outside the mob is held from its
+  first refused dispatch, while the mob's admission is open. If it is loaded
+  again before a dispatch met the refusal (after its own unload in the same
+  process, or in a new process), it is not held and is served.
+- In a mob whose admission is closed and which stays loaded, an end of an
+  owner's registration that no verb of the mob marked is not recorded; the
+  reporter is served at the next load. An idle close, a stand-down and the
+  last owner's release leave a mob loaded: it serves teardown verbs,
+  retirement, cancellation and completions, and takes no new dispatch.
+- Replacing the registration of a member that stays seated is not an owner
+  end. Its published reporters wait for the [rebuilt registration](#when-the-seating-member%E2%80%99s-registration-is-rebuilt)
+  to serve; they do not need a release by name.
+- If a member is marked while waking beside a placed peer and its wake ends
+  back in Dormant with no wake owed, releasing it by name does not schedule
+  another wake. It stays dormant until a delivery or wiring wakes it.
+- If the record cannot be stored when a release ends the seating member's
+  registration, the release answers the store's error, and the members are
+  refused only until their sessions are next built, not across a restart.
+
+A member of a mob that the retired member itself created with `mob_create`
+needs the release for a second reason: that mob ends at the next start of
+the host (see [Identity And Respawn](#identity-and-respawn)) unless the host
+released one of its members after the retire. That release records that the
+host keeps the mob (`mob_kept` in its answer), and the mob then stands
+across starts, with the released member on its session and generation.
+Nothing keeps such a mob by itself, not the retire and not a start of the
+host. A mob no release kept is gone after that start, and a call that names
+it answers the plain missing-target refusal (`mob not found`, with no data
+kind).
+
+A host that is stepped back to 0.9.19 does not read the record of the keep.
+It quarantines that one mob (`store_unreadable`), deletes nothing of it and
+serves its other mobs, and the mob is served again once the host runs this
+release or a later one (read from the 0.9.19 source; not run on that
+release). Without the release the same mob would have been destroyed at
+that start.
+
+`mob/respawn` also lifts the refusal, by replacing the member: a worker's
+successor starts on a new session, without the earlier work in its context
+(run on a host that keeps durable sessions; for a host that keeps none it is
+read from the source).
 
 ### Dormant seats and comms keys (Rust hosts)
 
@@ -1061,6 +1771,126 @@ in-process keys only. A host whose members run on TCP or UDS declares
 `MobBuilder::with_network_member_comms`; without it the seat records an
 in-process endpoint, the member's first wake refuses it as an endpoint
 mismatch, and the member needs a rotation (`MobHandle::rotate_member`).
+
+### A dormant member and a peer in another process (Rust hosts)
+
+A member on TCP comms listens at its own address only while it is built. A
+peer in another process that the mob wired to the member with an external
+edge (`PeerTarget::External`) used to find nothing listening at a dormant
+member's address: its send failed as unreachable and the member stayed
+dormant.
+
+`MobHandle::member_peer_endpoint` gives the mob's wake contact beside the
+member's endpoint (`MobMemberPeerEndpoint::wake_contact`): the mob's own
+identity at an address another process can dial, which is served for as long
+as the mob runs. A host that passes the endpoint to a peer passes the contact
+with it, and reads both again whenever it reads the endpoint again. The peer
+records the contact next to the member's trust row
+(`meerkat_comms::Router::set_peer_wake_contact`, or
+`CommsRuntime::set_peer_wake_contact` on the runtime's trait, which a
+runtime without socket comms refuses as not supported). A message or a
+request of that peer whose connection to the member is refused then asks the
+contact, once per send, to make the member ready, and hands the same envelope
+under the same id to the member's own address until the member listens. The
+member admits it once. A peer that holds no contact reads the answer it read
+before.
+
+When the sending peer is itself a member of a mob, its host gives the contact
+to that mob: `MobHandle::record_external_peer_wake_contact(local,
+external_peer_name, contact)`, for a peer `local` is wired to
+(`PeerTarget::External`); `None` clears it, and a peer the member is not
+wired to is refused as a wiring error. The call needs the scope that wiring
+needs. The contact gets no trust row: a message the contact signs gains no
+admission at the member. What the mob holds is a cache the host supplies, not
+a fact of the mob:
+
+- The host holds the link and the contact that came with it, and gives the
+  contact again whenever it may have been lost.
+- The mob keeps it in its process for an edge it holds. It sets it on the
+  member's comms runtime at once when the member is built, and again whenever
+  the peer's trust row is installed again: at a wire of the member, when it
+  is woken or respawned, and when a resume of its mob builds it again. A set
+  the member's runtime refuses is the call's answer and leaves no record.
+- It ends with the edge: once the member is unwired from the peer, is
+  retired, or its mob is destroyed, the mob drops the contact and clears it
+  on the member's runtime. The same peer wired again has no contact until
+  the host gives one, and so has a new member of a retired member's name
+  wired to a peer of the same name. The mob judges this by the edges it
+  holds, not by a call's answer: an unwire that fails and leaves the edge
+  leaves the contact with it, and one that fails after the edge was gone
+  ends the contact.
+- It does not outlive the mob's process. A mob that starts again over the
+  same stores still holds the edge and holds no contact: until the host gives
+  it again, a send asks nobody and reads the answer of a peer without a
+  contact.
+
+The mob wakes the member only for a peer that one of that member's external
+peer edges names. It judges the key that signed the ask, never anything the
+ask says. Every other ask is handled exactly as a request the mob cannot
+read, so a sender no edge names learns nothing from the contact: for a
+dormant member, a retired one, a member wired to somebody else and a key
+nobody holds it reads one answer, the one it read before the contact
+existed. A lifecycle notice wakes nobody, and neither does a connection that
+carries no signed envelope, nor an ask under a signature the named sender's
+key did not make. The contact serves nothing else to such a peer: a
+supervisor bridge command from it is refused as before. An ask is served
+once: the same signed ask handed to the contact again, by its sender or by
+anyone who saw it on the way, wakes nobody. The mob's identity keeps the
+served ask's id for the life of its process: three small records for each
+served ask, added only for a sender an edge names. The records are held in
+memory, so the same ask can wake the member once after each restart of the
+mob's process; such a wake delivers nothing: the member is built and has no
+input.
+
+What is equal for a sender no edge names is the bytes of the answer, not the
+mob's time: before it rejects such an ask the mob takes one more step of its
+own actor for a key a member holds than for a key nobody holds. No store is
+read and nobody is woken in either case.
+
+Limits:
+
+- The sender reads no reply to an ask. The mob sends none for an ask it
+  serves; an ask it does not serve is rejected like any bridge request it
+  cannot decode, and the send does not wait for that rejection. A send that
+  wakes nobody (no edge names the sender, or the member cannot be made ready)
+  therefore reads its earlier answer only after it has tried the member's
+  address for the send's whole wait (`ack_timeout_secs`). The wait is the
+  same for a dormant member and for an address where nobody is.
+- One wait. The send's wait is taken when the member's address refused the
+  connection, and the ask (connect, write, acknowledgement) and every
+  hand-over after it run inside it. A contact that answers late, answers
+  nothing or takes no connection leaves the send its failure within that
+  wait; a contact that does not acknowledge the ask leaves the send the
+  refusal it read from the member's address. The sender sends the contact
+  that one ask and nothing else.
+- A hand-over that ends with no answer at all is made again. A member that
+  was just built can take a connection before its mob has installed the
+  sender's trust row: the frame is dropped and the connection ends with
+  nothing written. The send that asked the contact hands the same envelope,
+  under the same id, over again until the member acknowledges it or the wait
+  is used up; a wait that ends after such a hand-over reads as a delivery
+  whose acknowledgement was not observed. Any frame that is not the
+  acknowledgement is final, and a refused connection keeps its meaning (the
+  member does not listen yet). Only the send that asked a contact does this:
+  every other send is handed over once, as before, and the order in which a
+  member's listener and its trust rows come up is not changed here.
+- TCP only. The contact is given only when the mob's identity has a TCP
+  address, and the ask is made only when a connection to the member's address
+  is refused. A member on a Unix socket whose file is gone is answered as
+  before, without an ask.
+- The contact is the mob's supervisor listener, which takes a new port at
+  every start unless the mob's definition fixes it
+  (`backend.external.supervisor_bridge.bind_address`, with
+  `advertised_address` where the peer dials another name). A contact stored
+  before a restart of a mob that fixes neither answers nothing: the send
+  reads the answer of a peer without a contact. An operator who wants a
+  contact that survives restarts fixes that address.
+- The member must come back at the address the peer holds. A member whose
+  sessions listen on an ephemeral port gets a new address at each build.
+- A mob that runs an earlier release does not know the ask and refuses it as
+  an unsupported request; the sender reads its earlier answer. For a member
+  placed on a host daemon the contact is the controlling mob's; such a
+  member is never dormant, so an ask for it wakes nothing.
 
 ### Durable role migration
 
@@ -1407,6 +2237,12 @@ Nested output lookups also depend on the producer step's `output_format`:
 | Format omitted, `expected_schema_ref` present | `json` |
 | Both omitted | `text` |
 
+A `json` output in which an object uses a key that begins with
+`$serde_json::private::`, a namespace the JSON layer keeps for itself, or
+whose arrays and objects nest more than 96 deep, is the step's
+malformed-output fault, as output that is no JSON is: the step fails closed
+and the run record keeps nothing of that output as a value.
+
 An explicit format always wins over the schema-aware default. A profile's
 `output_schema` constrains the member's structured response; it does not
 override a flow step's `text` mode. Asking a text-mode producer to return JSON
@@ -1654,8 +2490,9 @@ longer counted (read from the 0.9.14 source, not run on that release).
 | Task | Methods |
 |------|---------|
 | List and inspect mobs | `mob/list`, `mob/status`, `mob/snapshot` |
+| Read where a mob stands (busy, idle, finished, closed, stopped or unknown) | `mob/standing` (see [Shutdown, destroy and admission](#shutdown-destroy-and-admission-rust-hosts)) |
 | Retry a quarantined mob's restore | `mob/restore_retry` (see [Quarantined mobs and degraded members](#quarantined-mobs-and-degraded-members)) |
-| Inspect roster | `mob/members`, `mob/member_status`, `mob/list_members_matching` |
+| Inspect roster | `mob/members`, `mob/member_status`, `mob/member_inbox`, `mob/list_members_matching` |
 | Watch events | `mob/events`, SDK event subscriptions |
 | Manage lifecycle | `mob/lifecycle`, `mob/retire`, `mob/respawn`, `mob/destroy` |
 | Manage flows | `mob/flows`, `mob/flow_run`, `mob/flow_status`, `mob/flow_cancel` |
@@ -1665,6 +2502,49 @@ longer counted (read from the 0.9.14 source, not run on that release).
 
 The event log is append-only. For UI and service loops, prefer event cursors or
 SDK subscriptions over repeated full snapshots.
+
+Embedded Rust can read what a member was sent without reading
+its conversation: which items its comms queue holds, which admitted inputs
+wait for a run and which a run has taken, each with its sender and clocks and
+none with content. `MobHandle::member_inbox(caller, member, ended_tail)`
+reads it for a calling member, whose sight is the host's member tool audience
+(`MobBuilder::with_member_tool_audience`). A host that knows who is looking,
+and that the viewer is no member of the mob (a person in a console, for one),
+states that viewer's sight itself: it implements `MemberInboxSight` and calls
+`MobHandle::member_inbox_seen_by(sight, member, ended_tail)`. In both reads a
+member the sight hides is answered exactly as a member the mob does not hold
+(`MobError::MemberNotFound`), and a viewer who is not shown every member reads
+what is queued, waiting and running now of the senders it is shown, with
+`MemberInboxCompleteness::MayBeIncomplete` on every answer: the queue's
+hand-off history and the ended inputs read `Observed::Hidden`, and nothing in
+the answer says whether anything was left out. An agent reads the same for its
+own sight with the `mob_member_inbox` tool; see
+[What a member was sent](/reference/builtin-tools#what-a-member-was-sent) for
+its answer.
+
+For one input of a member, `MobHandle::member_input_cause(caller, member,
+input_id)` (and `member_input_cause_seen_by` for a viewer whose sight the host
+states) reads the delivery its message says it answers, the inputs that ended
+superseded by it and the input that took its own place, by ids, with the same
+sight and over the rows the inbox read shows that viewer: an input the viewer
+is not shown reads exactly as an id the member does not hold, and what an
+input replaced is hidden from a viewer who is not shown every member. An
+agent reads it with the `mob_member_input_cause` tool; see
+[What an input answers and what it replaced](/reference/builtin-tools#what-an-input-answers-and-what-it-replaced).
+
+How loaded a member is can be read without entering the mob's work loop:
+`MobHandle::member_recorded_progress` (the member's work in flight and its
+health class, as the mob recorded them at the last status read that
+observed the member; a status read that meets the member in a turn can be
+answered without observing it, and then records nothing),
+`MobHandle::member_admission_backlog` (the deliveries parked behind each
+member's admission) and `MobHandle::member_admission_limits` (the bound on
+one member's parked deliveries). They are a host's reads: the host decides
+whom it shows them to. An agent reads the same facts for a member it owns
+or manages
+with the `mob_member_load` tool, which answers a member the host's member
+tool audience hides from it as a member the mob does not hold; see
+[How loaded a member is](/reference/builtin-tools#how-loaded-a-member-is).
 
 Retiring a member also retires every member it spawned with `fork_off`,
 transitively and deepest first: `mob/retire` over JSON-RPC, `meerkat_mob_retire`
@@ -1676,7 +2556,7 @@ members are not retired by this cascade. Keeping a seat does not guarantee
 that a new turn or scheduled delivery will be accepted, or that an earlier
 operation can return its result to its original recipient.
 The mobs the retired member created itself and its delegates end with its
-session, at the next start of the host.
+session: each at its next load, at the latest the next start of the host.
 
 Retiring a declared identity that its host's roster still lists does not
 remove it: the identity entry outlives the retirement, and the host's next
@@ -1851,6 +2731,36 @@ whose idle unload is admitted and not answered yet is answered from its
 record as well: its store is not opened and the read does not wait for the
 unload.
 
+**If a hosted mob create fails.** In 0.9.22, check the error
+before retrying. In 0.9.21, a hosted create could leave a mob in storage
+if it failed after writing the creation record.
+
+- **Name occupied:** `MobError::ParticipantNameOccupied` means the supervisor
+  name is already held. The refused create writes nothing. Retry the create
+  after the holder ends.
+- **Creation written, cleanup succeeded:** If a later step fails (for example,
+  the activation hook refuses), the hosted mob set destroys the new mob and
+  removes its store file. The caller gets the original create error. Retry
+  with create, not restore. On a failed create, the set also removes an empty
+  store file at that id, even if the file predates the attempt.
+- **Cleanup failed:** `MobError::MobQuarantined` with class `resume_refused`
+  reports the cleanup failure. Look up the mob id in the builder and hosted
+  mob set logs for the original create error. The store remains and the id is
+  not free. In this process an explicit `mob/restore_retry`
+  (`MobMcpState::mob_restore_retry` in Rust) can restore the mob; destroy it
+  after restore if it is not wanted. **Quarantine does not survive a host
+  restart.** The configured restore policy then applies: under the default
+  policy the retained mob can start without an explicit retry.
+
+If the process ended before answering, do not assume cleanup ran: restart
+can restore the mob, and a new create can return `MobAlreadyExists`. A mob
+created for an owner session is restored with its owner: the creation and
+the owner binding are written in one step.
+For a Rust host that calls `MobBuilder` directly, `create` still leaves a
+written creation in storage after a later failure; retry with `resume`.
+`create_or_destroy` instead attempts cleanup and reports a cleanup failure
+in `MobCreateFailure::creation_kept`.
+
 A mob an operator stopped stays stopped while it is not loaded.
 `MobInventory::dormant_stopped` names the dormant mobs that are stopped
 (each is also in `dormant`): the idle unload keeps the mob's own word when
@@ -1902,6 +2812,19 @@ included, for the moment its actor takes to answer, once every ten minutes.
   a mob's or a member's events is not work the idle unload sees: the mob
   can be unloaded under it, which ends the stream. Hold an owner lease
   (`MobHandle::acquire_owner`) for as long as a stream must stay attached.
+- **Work that has left its caller keeps its mob loaded.** The idle
+  question counts the mob's open work guards as busy: an admitted peer
+  wake ask whose wake is not in the actor's queue yet, a fork child under
+  its supervisor, a lifecycle signal waiting for room in the actor's
+  queue. A mob that runs the remote turn reconciler holds one where its
+  start recovered remote turn rows from its stores (a mob loaded again
+  with a remote turn still owed): from that start until the reconciler's
+  first scan that finds nothing owed, 100 ms after the start at the
+  earliest. It holds one again whenever a scan finds work or cannot read
+  its store. So a mob with an unread store, a live remote turn intent or a
+  recovered run that has not converged stays loaded. A mob that was just
+  created, and a mob loaded again whose stores hold no remote turn row,
+  hold none and close at once. The next pass asks again.
 - **Some reads see served mobs only.** A mob that is not served is served
   again by a request that names its mob id, by a destroy, by a delivery to
   one of its members, by a completion owed to one of its members, by a
@@ -2128,9 +3051,19 @@ owns the default mob like every mob it hosts:
   until a later serve or a stand-down. A serve refused on its arguments (another
   mob's definition, a declaration the store does not admit) releases
   nobody. What is refused under the default mob's id (a create, a handle, a
-  destroy) is refused at once. A default mob in memory is held the same
-  way: a lookup of it waits for the launch's first serve, which creates
-  it.
+  destroy) is refused at once. An operation that holds only the id of a
+  session (a turn on it, a cold attach, a delivery addressed to it) does
+  not wait either: on a host that states that its set answers the wake of
+  a member's session (`answer_wakes_of_unserved_member_sessions`), such an
+  operation on a session whose stored member binding names the default mob
+  is refused as busy, retryably, for as long as this wait is on (a serve
+  refused on its arguments does not end it). Once the wait has ended the
+  set answers as for every other mob: a loaded mob answers for the session
+  itself, and a store the serve left quarantined refuses the operation as
+  any quarantined mob's does. A set that has stood down hosts no mob and
+  answers for no session. A default mob in memory
+  is held the same way: a lookup of it waits for the launch's first serve,
+  which creates it.
 - A store that cannot be opened or read, that holds another mob, or whose
   build the composition refuses, is quarantined under the default mob's id,
   and the serve answers the typed quarantine; the file is kept as found.
@@ -2378,7 +3311,11 @@ before the run that woke the member starts, and that run carries the entry
 once. A write that fails or is not answered in time leaves the member owed:
 the mob tries again at once when the member is Live again and then on its
 own retry, at most 30 seconds after its previous attempt ended, and the
-entry reaches the first run that starts after a write succeeded. A write an
+entry reaches the first run that starts after a write succeeded. One case
+is on no clock: a member that is not loaded and whose session answers that
+it is not there (a conversation that stays archived until the member's
+wake, for one) is asked once, and again when the member is Live, is bound
+to another session or is owed a later generation. A write an
 owner refuses, or a session service that keeps no durable session document,
 blocks the member: the record is not tried again until a write selects the
 member again, the member is seated again, or the mob restarts. A lift, a
@@ -2623,6 +3560,374 @@ An earlier close (`IdleClose`, `LastOwnerReleased`, `StandDown` or one of the
 above) keeps its reason. After any of them `acquire_owner()` is refused and
 `admission_closed()` reports the reason; 0.9.3 and earlier could still hand out
 an owner lease on a shut-down, destroyed or lost actor.
+
+From 0.9.18, a Rust host can inspect the mob's own admission state with
+`MobHandle::observe_idle()`. The call needs `ControlScope::List`. An actor
+that is still serving commands can answer even after admission closes.
+The observation then reports the close reason in `admission_closed`, and
+`is_idle()` is false even if nothing is in flight. A terminal Shutdown
+that is already draining refuses the read with `MobError::ShutdownInProgress`.
+Once the actor exits, it can no longer answer the read.
+
+Observing neither closes admission nor reserves the mob for a later action.
+The observation does not cover due schedules, deliveries held by another
+owner, or mobs that members created. The counts and `is_idle()` do not
+follow a peer message between the actor handing it off and the member
+accepting it as input; `standing()`, below, accounts for an item the mob
+hands to a member it hosts. From 0.9.20 (not in 0.9.19) one read of
+the observation may wait, under a fixed bound: it asks a store about a
+member whose session the runtime does not hold, for two seconds at most in
+one observation.
+
+`standing()` on the observation says where the mob stands as one
+value, so that a finished mob, an idle mob and a mob the observation could
+not read to the end are told apart:
+
+| `MobStanding` | Meaning |
+|---------------|---------|
+| `Busy` | Work is in flight or owed: one of the idle close's four counts, or a fact the mob's machine holds (`machine_held`: a member retiring, a flow run open, boot work owed and others), or work the observation accounted for itself (`accounted`: work the actor handed to a task and has not taken back, a delegation that is seating and wiring its helper, a member's unfinished run or non-empty inbox, a removed session actor still exiting, durable work of a member whose session is not registered here, commands queued behind the observation), or the mob is still being created |
+| `Idle` | A running mob with admission open in which nothing is in flight, and every piece of evidence the observation reads was read complete, found nothing, and held still while it was read |
+| `Finished(Completed)` / `Finished(Destroyed)` | The mob has finished and takes no more work |
+| `Closed(reason)` | Admission is closed and this actor takes no more work. Closed is not finished |
+| `Stopped` | The mob is stopped: paused until it is resumed |
+| `Unknown(unread)` | Nothing was counted in flight, but some evidence could not be read, could not be validated, or was lost: the observation cannot say that the mob is idle |
+
+`Idle` is said only on evidence. The actor reads its own accounting, then
+every member twice, then its accounting again, and answers idle only if
+nothing moved between the two passes; a scan that only finds the evidence
+moving is repeated, up to three times in one observation. Idle speaks for
+the mob's own admission and nothing outside it, and the mob may be busy
+again when the caller next acts. `is_idle()` is unchanged: it is true
+wherever the standing is idle, and also for a stopped mob and for a
+completed mob with nothing in flight; use `standing()` to tell them apart.
+
+For `Unknown`, `unread.causes()` names each piece of evidence that stands
+between the observation and idle. There is always at least one, and
+`unread.is_none()` says that everything was read:
+
+| Cause | The observation could not say idle because |
+|-------|--------------------------------------------|
+| `no_runtime_adapter` | The mob has no runtime adapter, so no member's work was read |
+| `members_placed` | A member runs on another host, and its work is not read from here |
+| `sessions_not_readable` | A member's session is not registered with the runtime of this process, and the store did not say within the observation's bound whether it holds durable work |
+| `member_inbox_unread` | A member's inbox could not be read |
+| `peer_delivery_unconfirmed` | The mob handed an item to a member's inbox (a peer message, a lifecycle notice, an injected event) and what became of it can no longer be read |
+| `unstable` | The evidence moved while it was read, on every attempt |
+| `member_work_unvalidated` | A member's runtime work could not be read without waiting, or the read was not complete |
+| `detached_work_lost` | A task the mob owned ended without settling its work (it panicked or was aborted) |
+| `aborted_task_left_work` | The actor aborted a task it had spawned, and what that task had started in a member's runtime is held by nothing the observation reads |
+| `session_exit_unread` | The session service could not say which removed session actors are still exiting, or one is still exiting under a session this mob never bound |
+| `live_channel_unread` | The replay of the rows a member's last live channel left when it closed did not end cleanly, so a row of that channel may be missing from the transcript, or that replay is still outstanding for a member that has gone dormant. A live channel that closed cleanly leaves no cause |
+| `remote_turn_intents_unread` | The last scan of the remote turn intents could not read its store |
+| `previous_attachment_cleanup` | A member's previous attachment was still stopping when this actor took the member over |
+| `inputs_owed_to_no_registration` | A member's resume failed after its inputs were requeued, and its run state has not been read again since |
+| `scan_not_run` | The observation did not make its full read, because the mob was not quiet when the observation began: no member was asked |
+| `owned_mob_members_unread` | A session of this mob holds a seated member of another mob (one that a member of this mob created or owns), whose work this observation does not read. On `mob/standing` and in a tool's `standing` it is also the host's word for a mob one of this mob's members created that it could not read together with this mob (see the composed answer below) |
+| `member_operation_missing` | The mob holds a member as seated, and the session that owns the member's operation does not hold that operation as running or in flight |
+
+`Idle`, `accounted`, the causes after the first three and the fields of
+`machine_held` whose documentation says so are provisional: they serve
+observation only and may change in a later release.
+
+Some causes do not pass by themselves: they stand for good, or for as long
+as what they name stays.
+
+- `live_channel_unread` passes by itself in the ordinary case: once a
+  member's live channel has closed and the rows its close left have been
+  written, the mob can stand idle again. It stays when that replay did
+  not end cleanly (the session refused a row, or the replay's task went
+  away before it reported an end). It then stands until another live
+  channel is opened on that session or the session is registered anew:
+  the cause follows the channel opened last, so from then on that
+  channel's own close decides. While a channel is open, or its replay is
+  running under a member hosted here, the mob reads busy. A member that
+  went dormant while such a replay was still outstanding keeps the cause
+  until the replay ends.
+- `session_exit_unread` stands on every observation of a mob whose session
+  service cannot say which of its removed session actors are still exiting.
+  The session services shipped with Meerkat answer that read. A host's own
+  wrapper of `MobSessionService` has to forward `removed_actor_exits_read`
+  to the service it wraps, as it forwards `await_removed_actor_exit`: the
+  method's default answers that it cannot say. The browser runtime (wasm32)
+  cannot answer it either, so a mob there never stands idle. One removed
+  session actor that never exits keeps every mob over that service at
+  `unknown` for the life of the process.
+- `detached_work_lost` stands for the rest of the life of the mob's actor
+  once one task the mob owned ended without settling its work: nothing the
+  observation reads later can show that what that task had started is
+  done. A mob that is loaded anew starts without the cause.
+- `owned_mob_members_unread` stands in the mob's own observation for as
+  long as a session of this mob holds a seated member of another mob:
+  from that member's seating by a member of this mob until the member
+  ends or until the session that seated it is registered anew (the mob
+  unloaded and loaded again, a restart), whichever comes first. By its
+  own observation, a mob whose members create or own members in other
+  mobs does not stand idle while one of its sessions holds one of those;
+  after such a new registration it can stand idle while the member is
+  still seated in its own mob. That is the mob's own observation
+  (`MobHandle::observe_idle()`). `mob/standing` and the `standing` of
+  `mob_list_members` read the mobs the mob's members own or created as
+  well, before and after such a new registration: they can answer `idle`
+  or `busy` over all of them, and they answer `unknown` with this cause
+  where one of those mobs could not be read. See the composed answer
+  below.
+- `aborted_task_left_work` stands until the session the aborted task
+  concerned is no longer registered with the runtime: for a member that
+  stays, as long as it stays registered.
+- A mark for a session that no member read of the observation covers (its
+  member has left the roster, or is not read from here) ends only on the
+  runtime's own answer about that session, and the runtime is asked
+  through a member hosted in this process. While the mob hosts no member
+  here, such a mark stands: `aborted_task_left_work`,
+  `previous_attachment_cleanup`, `inputs_owed_to_no_registration`, and
+  `peer_delivery_unconfirmed` once the marked inbox is gone. One case
+  needs no such answer: the marks of a member this mob retired end when
+  that retirement has archived the member's session, so a mob whose last
+  member was retired (a delegation's mob after its helper, for one) does
+  not keep them. A retirement that only released the member's runtime,
+  and one that has not ended, end no mark.
+
+The same answer is on the wire as `mob/standing` (`mob_standing` in the Python
+SDK, `mobStanding` in the TypeScript SDK), which needs the console owner and
+reads without loading the mob: a mob that is not served answers why
+(`dormant`, `loading`, `unloading`, `held`, `quarantined`, `changed`,
+`set_incomplete` or `absent`). Two of a served mob's answers are also given,
+without counts, from the host's own record of a mob that has no actor to ask:
+`stopped` for a mob that is not loaded and that the record says is stopped,
+and `finished` with `destroyed` for a mob this host process destroyed. The
+record reaches no further, which is a limit of this read: a mob that
+completed and was then unloaded reads `dormant`; finished is told only while
+it is loaded or, for a destroy, until this process restarts (after a restart
+a destroyed mob reads `absent`). A stopped mob reads `dormant` until the host
+has read its store's stop; an id that two stores name reads `stopped` when
+either store's record says so, as the inventory lists it. The observation is
+one command on the mob's
+actor loop: if the actor does not answer within five seconds the answer is
+`unknown` with the cause `observation_timed_out`, a typed answer and not an
+error. An actor that refuses the read or cannot be asked reads `unknown`
+with the cause `observation_failed`, on `mob/standing` and in the `standing`
+of `mob_list_members` alike. `mob/standing` answers an error only for the
+read's own refusals: a caller without the list scope, or a host that is
+standing down. A host surface that tells its callers apart answers
+`unknown` with the one cause `members_not_visible`, and no counts, to a
+caller who is not entitled to every member the answer would be read from
+(the mob's own, or those of a mob its members own): where the whole mob
+stands would tell them about members they are not entitled to. Such a
+surface may give that answer to a whole class of callers, whatever the
+mob holds (Meta's Console gives it to every caller who is no
+administrator of its access configuration, for a loaded mob).
+Core's own surfaces never answer it. The three vocabularies of the answer (`standing`, `reason`, `causes`)
+may grow: keep a word you do not know and treat it as unknown, never as
+idle. An agent with manage scope over a mob reads where the mob stands as
+`standing` in the result of `mob_list_members` when it passes
+`include_standing: true`, over the mobs that agent may view (the tool's
+rule is below); the list does not observe the mob otherwise.
+
+One answer of `mob/standing` is not the mob's own observation. While a
+member of a mob owns a mob with members of its own (a planner that created
+a helper mob and seated members in it), the mob's actor answers `unknown`
+with `owned_mob_members_unread`: it does not read another mob's work. A
+host that serves the mob reads it together with the mobs below it and,
+when it could read them all (see below), answers over all of them:
+
+- `idle` when every one of those mobs is quiet and nothing moved while
+  they were read. A mob below is quiet when it stands idle by itself, or
+  when it is such a mob in turn (its own answer is `unknown` with that one
+  cause) and the mobs below it are quiet;
+- `busy` when one of them is busy.
+
+Three facts say which mobs are below a mob. A loaded mob records its owner:
+it is below the mob when that owner is the session of one of the mob's
+members. Every mob records, once, at its creation, the session that
+created it: a mob that is not loaded (or is being loaded, or is held) is
+below the mob when that session is the session of one of the mob's
+members. And a mob a member created (with its own tool, or through a host
+that created it for the member, as a session's implicit delegation mob
+is) also records that member: the mob the member sat in, that mob's
+incarnation and the member's identity. A member's session is replaced
+when the member is respawned, a retired member has none, and neither the
+owner nor the creation record is written again. So where the record
+names this mob as it is now, the created mob stays below it for as long
+as it exists: found by the session that a member of that identity has
+now, at any generation, and found all the same when no such member is
+seated. A record that names an earlier incarnation of the mob's id is not
+this mob's. (A mob a respawned or retired member created lives while it
+stays loaded: it ends with the member's old session at its next load, at
+the latest the next start of the host.) The creation record is durable
+and is read without loading the mob.
+A mob below that has finished (completed or destroyed) is left out: it
+takes no more work and holds none.
+
+So the ordinary life of a worker does not leave its mob `unknown`. A
+worker that delegated once and was retired leaves the mob its delegation
+created behind; that mob is still below the worker's mob and is read
+with it: quiet, the answer is `idle` with `composed`; working, `busy`
+with `composed`. Where such a mob is not loaded it is not read, and the
+answer is `unknown` with `owned_mob_members_unread`, as for any mob below
+that was not read.
+
+The read starts from the mob's own answer, which is one of two: `unknown`
+with that one cause, or `idle`. The second matters after the mob was
+unloaded and loaded again, or the host restarted. Its sessions then no
+longer hold the members they seated in other mobs, and the mob's own
+observation can read `idle` while those members are still seated. The
+host finds the mobs the mob's members created all the same, from their
+creation records, and reads them. A mob that reads `idle` with no mob
+found below it answers for itself: `idle`, without `composed`.
+
+A composed answer carries `composed`, which holds what the mob's own
+observation said (`own_standing`, which is `unknown` or `idle`, and
+`own_causes`), and its `counts` are still
+the mob's own. A composed `busy` has them at zero: a mob with a count above
+zero reads busy by itself, so the work of a composed `busy` is in a mob
+below. `composed` is
+optional: a client that does not know it reads the answer as before. Read
+the causes of an answer from its own `causes`: a composed answer has none,
+and `composed.own_causes` are what the mob said by itself, not a reason why
+the answer is unknown.
+
+The answer is composed only when the host read every mob below, and in
+turn the mobs below those, each of them stands idle, busy or `unknown`
+with that one cause, and their members account for exactly the operations
+the mob did not match. Otherwise nothing is composed, and the answer is
+`unknown` with `owned_mob_members_unread`, without `composed` and with the
+mob's own counts, in each of these cases: a mob below that is stopped,
+closed or `unknown` for another reason; a mob below that is not loaded
+(the read loads nothing, and a mob that is not loaded is not called
+quiet); an operation that no mob below accounts for, which is how a
+member of a mob that another host serves is read, and a member of a
+finished mob that still stands under one of this mob's sessions; a change
+while the mobs were read. That `unknown` has two sources and one form: it
+is the mob's own observation where its actor named the cause, and the
+host's own word where the actor read `idle` and a mob was found below it.
+Nothing in the answer tells the two apart, and nothing needs to: the same
+mobs in the same state answer the same before and after the mob was
+loaded again. A mob whose own
+answer names a second cause beside this one is not composed either, and
+its answer carries both causes. The five seconds cover every read of one
+answer: a composed answer that is late is `unknown` with
+`observation_timed_out` and no counts, like any other.
+
+Plan for one consequence on a host that unloads its idle mobs: a mob
+reads `unknown` with this cause for as long as a mob one of its members
+created exists and is not loaded, however quiet that mob was when it was
+unloaded. Nothing kept after an unload says that a mob stood idle. For a
+mob that is not loaded to read idle, three things would have to exist,
+and none does: an idle close that decides on the standing (it decides on
+its four counts and the mob's open work guards); a stored fact "closed
+idle at unload" that every load
+of the mob and every wake of one of its member sessions clears; and every
+host answering the wake of a member session through its mob. The answer
+changes when that mob is loaded again and can be read, or is destroyed.
+
+What is found below a mob has four limits. A mob this host holds no
+record of (another host serves it, or this host has not read its stores
+yet) is not found. A mob whose creation record names no session (a host's
+own create, a create whose creator was ambiguous, a store written before
+the record existed) or cannot be read is below no mob and changes no
+other mob's answer. A mob that a host built for a member's session, with
+no creation record that names the member, has only its owner to say whose
+it is: after that member was respawned nothing recorded says it, and the
+mob is below no mob. And a member that a session seated
+in a mob it neither owns nor created is tied to that session only by the
+operation standing under it: after the session was registered anew (the
+mob loaded again, a restart), that mob is not found from it.
+
+`MobHandle::observe_idle()` and the observation's `standing()` are
+unchanged: they give the mob's own answer.
+
+`mob_list_members` gives the standing as far as its caller's own view
+goes. The caller may view a mob that it manages and whose host keeps none
+of its members from the caller's member tools. A mob below that the
+caller may not view, or that is not loaded, is left out as if it were
+absent: it is not observed, nothing is looked for below it, and the
+members seated in it are left out when the mob above it is read. So a
+caller that may view every mob below, all of them loaded, reads the
+answer of `mob/standing`; a caller that may view some reads the
+composition over those, the same bytes with and without the others; and a
+caller that may view none reads the mob's own word, the same with no mob
+below, with one and with several. Every `standing` the tool carries says
+what it covers in the member `covers`, always in the same words, whatever
+was read: "this mob and the mobs below it that you may view and that are
+loaded; it says nothing of any other mob below, not even whether one
+exists". An `idle` from the tool is never a statement about a mob below
+that the caller may not view or that is not loaded. A mob whose creator
+is seated no longer is left out in the same way where the caller may not
+view it.
+
+The tool's answer has limits that follow from that rule:
+
+- The caller cannot tell "a mob below is not loaded" from "there is no
+  mob below", also when it would be entitled to that mob: an `unknown`
+  for a mob that is not loaded would tell a caller that may not view it
+  that it exists. `mob/standing`, for the console owner, keeps `unknown`
+  with the cause there.
+- A member of the asked mob itself that its host keeps from the caller
+  still moves that mob's word: it is the mob the caller manages. Such a
+  caller is given the mob's own admission with every seated member left
+  out, and nothing is looked for below. That answer is never `idle`: an
+  `idle` of the tool is said of the mobs below its caller may view, and
+  none was read. Where the mob itself is quiet the answer is `unknown`
+  with `owned_mob_members_unread`, the same whatever is below; busy and
+  the other causes show as they are. A surface that refuses the reads
+  below a mob (its console principal is not the owner, or it is standing
+  down) answers the same way.
+- Three things of a left-out mob can still show. `unstable`: an
+  observation answers it when what it read moved in every one of its
+  attempts; it names nothing, and any member's activity can cause it. A
+  seating in flight: the runtime counts the members a session is seating
+  or retiring and does not say for which mob, so under a mob that has a
+  left-out mob below, a seating into a mob the caller may view is left
+  out too until that member is seated. And an operation that nothing
+  accounts for is left out beside a left-out mob, where without that mob
+  it would keep the answer `unknown`.
+
+A host that shows a caller only some members of a mob cannot give that
+caller the mob's word at all: it would tell of members and mobs the
+caller is not shown. `MobMcpState::members_standing(mob_id, members)` is
+the read for such a host. It is given the members the caller may see and
+answers from those members' own work and nothing else: `busy` when one
+of them has work of its own (one undivided fact, with no cause or
+count), `idle` when each of them was read quiet in turn (one after
+another, not at one instant), `unknown` with `sessions_not_readable` or
+`member_work_unvalidated` when one could not be read (with no cause when
+no named member was read at all), and `members_read`, the number of
+named members that were read. A name that is no member is skipped and
+not counted. A member that a named session seated, is seating or is
+retiring is no work of that session. A member whose kickoff the mob
+still owes it is `busy`, and its session is not asked: the mob's journal
+holds that work, no session does (in a loaded mob this is for a member
+this process holds; a member another host serves reads
+`sessions_not_readable` here). A member whose session the runtime
+does not hold (nothing woke it since its mob was loaded) is read as the
+mob's own observation reads such a member, from what the store holds for
+that one session and without waking it: nothing durable is quiet,
+durable work is `busy`, and a store that does not say is
+`sessions_not_readable`. Right after one of a named member's operations
+ends, the session's record of its operations is being written to the
+store and cannot be read for that time. The read waits such a write out,
+for up to 50 ms at each of its three asks; where a write takes longer,
+the member's standing reads
+`unknown` with `member_work_unvalidated`: that answer is "could not be
+read", not a state of the member, and the next read answers.
+
+The answer is the same whether the mob is loaded or not. A mob the host
+holds not loaded is read from its store, without loading it and without
+waking anyone: its stored roster (`MobMcpState::stored_members`, the
+rows `MobStorage::stored_roster` projects from the mob's journal), and
+for each named row the read a loaded mob gives a member it has not
+woken. So a quiet member reads the same while its mob is loaded, after
+the mob was unloaded and after it was loaded again. Where the store
+cannot say what a loaded mob knows, the answer is `unknown`, never
+`idle`: a named row whose retirement started and has not ended, or one
+with no session, counts as a member that could not be read; a mob that
+is unloading, held, quarantined or loading, or whose stored roster
+cannot be read, answers `unknown` with `sessions_not_readable` and no
+member read. An id the host holds no mob of, and a destroyed mob, answer
+the word the host holds for them. The mob's actor is not asked, and no
+other member, no mob below and none of the mob's own work is read. A
+member whose restore would fail is known only by loading the mob. The
+read needs the console owner and shares the five-second bound.
 
 When a mob start's durable recovery fails before the actor admits a command
 (`DurabilityFailStop`), `MobHandle::status` and `MobHandle::resume` return the
@@ -2915,6 +4220,79 @@ rkat --realm team-alpha mob bind-host release-triage \
   --descriptor ./worker-west.host.json
 rkat --realm team-alpha mob hosts release-triage --json
 ```
+
+The address of a starting member host refuses connections until the host is ready; its descriptor is written before that, so an immediate bind can return `HostUnreachable` (`host_unavailable`): nothing was sent, and the bind can be retried once the host listens.
+
+If `bind-host` cannot connect to the descriptor's address (nothing listens
+there, the host does not answer within the send's wait, or the address has no
+port), nothing was sent to the host. The command fails with `host_unavailable`,
+naming the host and the address, the mob keeps running, and `mob hosts` lists
+the host as `requested`. The send's wait is 30 seconds: a mob's bridge to its
+hosts always uses the default `ack_timeout_secs`. Repeat the bind once the host
+answers, or clear the entry with `rkat mob revoke-host`. A host that has no
+member of this mob placed on it can also be bound straight away with a
+descriptor that carries its right address. A host that was revoked while
+members were still placed on it is different: the bind after the revoke keeps
+its address until it commits or `revoke-host` is run for the host, so repeat
+the bind at that address, or run `revoke-host` before binding at another. The
+`requested` entry of a refused bind is not kept across a restart of the
+controlling process.
+
+`revoke-host` of a bound host that is down fails the same way: nothing was
+sent, the host stays bound and the mob keeps running. The revoke is not undone,
+though. It stays started, and until it has gone through the mob treats the host
+as being revoked: `bind-host` for that host is refused, a supervisor rotation
+and a destroy, reset or complete of the mob are refused as unfinished, and
+live-channel operations for the members placed on that host are refused. Run
+`revoke-host` again once the host answers at its address. If the controlling
+process restarts first, it takes the revoke up again by itself and retries it
+until it goes through, pausing longer between tries (up to one minute) while
+the host stays unreachable. No command gives a started revoke up.
+
+That retry waits only for a host whose address takes no connection. A host
+that takes the connection and does not answer leaves the revoke's outcome
+unknown, and the mob's actor stops, at a start as for a caller: about 30
+seconds after each start of the controlling process, for as long as the host
+hangs. The way out is one act: end the hung host process. Its address then
+refuses connections, so the next start of the controlling process runs the mob
+with the host still bound and takes the revoke up again. That start finishes
+the revoke by itself once a host process answers at the address again.
+
+A revoke does not unseat the members placed on the host. Its report lists them
+under `released_members`, and each keeps its seat and reads active until it is
+retired, whether the mob keeps running, is stopped and resumed, or its
+controlling process restarts. Work sent to such a member is refused at once,
+and a retire of it (`mob/retire`) goes through without its host.
+
+A mob that is stopped or completed keeps its bound hosts. `revoke-host` works
+on a stopped mob as on a running one: the host is revoked and the mob stays
+stopped. A controlling process that restarts with a revoke still started
+finishes it while the mob is stopped, before anyone resumes the mob. A
+completed mob takes no `revoke-host`: the command is refused (`invalid state
+transition: Completed -> Running`) before anything is recorded or sent, and the
+host stays bound. Free its host by destroying the mob, or by resetting the mob
+and running `revoke-host` then. A destroy of a stopped or of a completed mob
+revokes its bound hosts first.
+
+The same holds for every command a mob sends to a member host or to an
+external member: one whose send made no connection is reported as not sent. A
+spawn of an external member at such an address fails with the transport error
+and can be made again, and a destroy of a mob with a bound host that is down
+answers incomplete, naming the host's refused revoke, and goes through once the
+host answers.
+
+A first bind that the host refuses changes nothing either: the descriptor's
+token is not the host's current one, or the host is already bound for this
+mob's id by another supervisor. The command fails with the host's rejection,
+the mob keeps running and the host stays `requested`. Clear the entry with
+`rkat mob revoke-host` and bind again once the cause is gone.
+
+A bind or a revoke that the host's address took and that got no usable answer
+is different: the host may have applied it, so its outcome is uncertain. The
+mob's actor then stops and the mob's commands are refused until the process is
+restarted and the same command is sent again; the host answers it from what it
+recorded, and that settles it. The error's data says so: `kind` is
+`mob_host_command_outcome_uncertain` and `actor_stopped` is `true`.
 
 Mixed local/placed edges also need a reverse lane on the controlling process,
 so member hosts can deliver to members that remain local. Configure this in

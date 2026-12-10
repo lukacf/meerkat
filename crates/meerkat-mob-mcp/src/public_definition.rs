@@ -121,7 +121,10 @@ fn decode_resume_override_field(
 /// stay empty. A standalone profile (a realm profile write, a spawn-time
 /// profile) cannot opt into tool bundles: the opt-in belongs to an inline
 /// profile of a child mob's own definition, so a `tools.bundles` entry is
-/// refused.
+/// refused. Nor can it hold a council source restriction (`council outside
+/// <mob> ...` in `tools.deny`): the council tool reads one from an inline
+/// profile of a mob definition only, so a standalone profile that holds it
+/// is refused instead of being kept where nothing reads it.
 pub fn decode_public_profile(input: MobProfileInput) -> Result<Profile, String> {
     if let Some(bundle) = input.tools.bundles.first() {
         return Err(format!(
@@ -129,7 +132,11 @@ pub fn decode_public_profile(input: MobProfileInput) -> Result<Profile, String> 
              own definition may opt into tool bundles"
         ));
     }
-    decode_profile(input)
+    let profile = decode_profile(input)?;
+    if let Some(refusal) = profile.council_source_restriction_refusal("a standalone profile") {
+        return Err(refusal);
+    }
+    Ok(profile)
 }
 
 /// The `tools.bundles` opt-in, refused when a name is empty or repeated.
@@ -175,8 +182,12 @@ fn decode_profile(input: MobProfileInput) -> Result<Profile, String> {
             mob: input.tools.mob,
             schedule: input.tools.schedule,
             image_generation: input.tools.image_generation,
+            web_search: input.tools.web_search,
             read_only: input.tools.read_only,
             deny: input.tools.deny,
+            // The public profile input states no discovery choice: that is
+            // a host's declaration, and nothing an agent writes sets it.
+            discovery: Default::default(),
             mcp: input.tools.mcp,
             mcp_servers: vec![],
             rust_bundles: Vec::new(),
@@ -621,6 +632,30 @@ mod tests {
         .expect("profile input")
     }
 
+    /// The public profile input carries no tool discovery choice: that is a
+    /// host's declaration. A `discovery` key under its tools is refused as
+    /// an unknown field, and a decoded profile states no choice.
+    #[test]
+    fn the_public_profile_input_refuses_a_tool_discovery_choice() {
+        for discovery in [
+            serde_json::json!({ "mode": "deferred" }),
+            serde_json::json!({ "inline": ["orders_lookup"] }),
+        ] {
+            let error = serde_json::from_value::<MobProfileInput>(serde_json::json!({
+                "model": "claude-sonnet-4-6",
+                "tools": { "comms": true, "discovery": discovery }
+            }))
+            .expect_err("a discovery key is no field of the public input");
+            assert!(
+                error.to_string().contains("unknown field `discovery`"),
+                "{error}"
+            );
+        }
+        let decoded = decode_public_profile(profile_input(serde_json::json!({ "comms": true })))
+            .expect("decodes");
+        assert!(decoded.tools.discovery.is_unset());
+    }
+
     /// A child mob's inline profile carries its opt-in into the definition,
     /// where it persists.
     #[test]
@@ -695,5 +730,24 @@ mod tests {
         assert!(decode_public_profile(durable).expect("decodes").durable);
         let ordinary = profile_input(serde_json::json!({ "comms": true }));
         assert!(!decode_public_profile(ordinary).expect("decodes").durable);
+    }
+
+    /// A public profile input may state `tools.web_search`, and the decoded
+    /// profile keeps the enable it states.
+    #[test]
+    fn decode_public_profile_keeps_an_enabled_web_search() {
+        let input: MobProfileInput = serde_json::from_value(serde_json::json!({
+            "model": "claude-sonnet-4-6",
+            "tools": { "comms": true, "web_search": true }
+        }))
+        .expect("a profile input stating web_search is accepted");
+        let profile = decode_public_profile(input).expect("decodes");
+        let stored = serde_json::to_value(&profile).expect("the profile serializes");
+        assert_eq!(
+            stored["tools"]["web_search"],
+            serde_json::json!(true),
+            "the decoded profile states the enable: {}",
+            stored["tools"]
+        );
     }
 }

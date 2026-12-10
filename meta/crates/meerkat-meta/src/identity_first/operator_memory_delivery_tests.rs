@@ -191,6 +191,8 @@ async fn bridged_deliveries_carry_no_operator_memory() -> Result<(), Box<dyn Err
             &crate::console_aggregator::ConsoleHumanAttribution {
                 requester: Some(alice.clone()),
                 sender_label: None,
+                operator_notice: None,
+                waiter: crate::console_aggregator::ConsoleSendWaiter::APerson,
             },
             None,
         )

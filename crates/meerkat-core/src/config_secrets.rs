@@ -416,6 +416,8 @@ impl<'c> SecretSections<'c> {
             repositories,
             health_thresholds: _,
             identity: _,
+            // Skill keys and the paths of documents: no secret value.
+            resources: _,
         } = skills;
         Self {
             realms: realm,

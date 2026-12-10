@@ -64,6 +64,7 @@ cat file.txt | rkat run "Analyze this"   # stdin piped as context
 rkat run --resume[=<SESSION-ID>] <PROMPT> # full UUID, short prefix, last, ~N
 rkat session list [--limit N] [--offset N] [--label KEY=VALUE]
 rkat session show <ID>
+rkat session no-action-record <ID> [--run-id <RUN-ID>]   # JSON record of a run that declared no action, or the word none
 rkat session delete <ID>
 rkat session interrupt <ID>
 rkat session export-atif <ID> [--output <FILE>]   # ATIF trajectory; default realm trajectory dir
@@ -163,13 +164,16 @@ rkat workgraph show <ID> [--namespace <NS>] [--json]
 rkat workgraph ready [--namespace <NS>] [--label <LABEL>] [--limit <N>] [--cursor <CURSOR>] [--json]
 rkat workgraph snapshot [--namespace <NS>] [--all-namespaces] [--status <STATUS>] [--label <LABEL>] [--include-terminal] [--limit <N>] [--cursor <CURSOR>] [--json]
 rkat workgraph events [--namespace <NS>] [--all-namespaces] [--after-seq <N>] [--limit <N>] [--json]
-rkat workgraph goal-create <SESSION_ID> <TITLE> [--namespace <NS>] [--description <TEXT>] [--mode pursue|coordinate|review|falsify|judge|observe] [--completion-policy self-attest|host-confirmed] [--json]
+rkat workgraph goal-create <SESSION_ID> <TITLE> [--namespace <NS>] [--description <TEXT>] [--finish-by <RFC3339>] [--mode pursue|coordinate|review|falsify|judge|observe] [--completion-policy self-attest|host-confirmed] [--json]
 rkat workgraph goal-status <BINDING_ID> [--namespace <NS>] [--json]
 rkat workgraph goal-confirm <BINDING_ID> --expected-revision <N> --kind <KIND> --id <ID> [--namespace <NS>] [--label <TEXT>] [--summary <TEXT>] [--json]
 rkat workgraph goal-close <BINDING_ID> --expected-revision <N> [--namespace <NS>] [--status completed|cancelled|failed] [--json]
 rkat workgraph attention-list [--namespace <NS>] [--status active|paused|stopped|superseded] [--json]
 rkat workgraph attention-pause <BINDING_ID> --expected-revision <N> [--namespace <NS>] [--json]
 rkat workgraph attention-resume <BINDING_ID> --expected-revision <N> [--namespace <NS>] [--json]
+rkat workgraph attention-declare-restore --witness-dir <DIR> [--apply] [--json]
+rkat workgraph attention-reconcile --witness-dir <DIR> --binding <BINDING_ID> [--mob <MOB_ID>] [--namespace <NS>] [--starts <N> --binding-revision <N> --item-revision <N> --principal <WHO> --reason <WHY> --apply] [--json]
+rkat workgraph attention-reconcile --witness-dir <DIR> --all-awaiting [--mob <MOB_ID>] [--namespace <NS>] [--principal <WHO> --reason <WHY> --apply] [--json]
 ```
 
 These namespace flags are syntactically valid, but the current CLI composes a
@@ -580,7 +584,19 @@ owner through `SessionRuntime::decision_service`, a Rust embedding through
 Lifecycle and identity:
 
 - `mob/create`, `mob/list`, `mob/status`, `mob/lifecycle`, `mob/destroy`, `mob/snapshot`,
-  `mob/restore_retry` (`mob/list` names quarantined mobs under `quarantined`)
+  `mob/restore_retry` (`mob/list` names quarantined mobs under `quarantined`),
+  `mob/standing` (where a mob stands: `busy`, `idle`, `finished`, `closed`, `stopped`
+  or `unknown` with `causes`, or why it is not served; `idle` only when every piece of
+  evidence was read; console owner). For a mob whose members own or created mobs on
+  the same host, the host reads those mobs too (also after the mob was loaded again)
+  and, when it read every one of them and their members
+  account for exactly what the mob did not match, answers `idle` (all quiet, and nothing
+  moved while they were read) or `busy`
+  (one of them working) in place of the mob's own `unknown` with
+  `owned_mob_members_unread` or `idle`; that answer carries `composed` (the mob's own
+  `own_standing` and `own_causes`), still the mob's own `counts`, and no `causes` of its
+  own. Otherwise, and without `composed`, the answer is the mob's own, or `unknown` with
+  `owned_mob_members_unread` where a mob below could not be read (not loaded, for one)
 - `mob/members`, `mob/list_members_matching`, `mob/member_status`
 - `mob/spawn`, `mob/spawn_many`, `mob/spawn_helper`, `mob/fork_helper`
 - `mob/ensure_member`, `mob/reconcile`
@@ -700,6 +716,7 @@ Core tools:
 - `meerkat_help` — ask Meerkat usage help with the embedded platform skill
 - `meerkat_read` — get session details
 - `meerkat_history` — get committed transcript history
+- `meerkat_no_action_record` - read a session's no-action record (`session_id`, optional `run_id`): the id and the reason of a run that ended by declaring no action, `record: null` when nothing is on record
 - `meerkat_sessions` — list sessions
 - `meerkat_blob_get` — fetch raw blob bytes and metadata by blob id
 - `meerkat_interrupt` — cancel in-flight turn
@@ -716,7 +733,7 @@ Core tools:
 Mob tools (feature-gated, public MCP names — distinct from the agent-internal `mob_*` tool surface):
 
 - Lifecycle: `meerkat_mob_create`, `meerkat_mob_list`, `meerkat_mob_status`, `meerkat_mob_lifecycle`
-- Membership: `meerkat_mob_spawn`, `meerkat_mob_spawn_many`, `meerkat_mob_retire`, `meerkat_mob_respawn`, `meerkat_mob_force_cancel`, `meerkat_mob_wait_kickoff`, `meerkat_mob_wait_ready`
+- Membership: `meerkat_mob_spawn`, `meerkat_mob_spawn_many`, `meerkat_mob_retire`, `meerkat_mob_release_member`, `meerkat_mob_respawn`, `meerkat_mob_force_cancel`, `meerkat_mob_wait_kickoff`, `meerkat_mob_wait_ready`
 - Wiring: `meerkat_mob_wire`, `meerkat_mob_wire_members_batch`, `meerkat_mob_unwire`
 - Member interaction: `meerkat_mob_member_send`, `meerkat_mob_append_system_context`
 - Runs and flows: `meerkat_mob_events`, `meerkat_mob_flows`, `meerkat_mob_run`, `meerkat_mob_flow_run`, `meerkat_mob_flow_status`, `meerkat_mob_run_result`, `meerkat_mob_flow_cancel`
@@ -736,7 +753,32 @@ WorkGraph tools (no `meerkat_` prefix): `workgraph_create`, `workgraph_get`,
 `workgraph_claim`, `workgraph_release`, `workgraph_update`, `workgraph_block`,
 `workgraph_close`, `workgraph_link`, `workgraph_add_evidence`. The
 attention-scoped `workgraph_attention_reassign` and `workgraph_policy_escalate`
-are not on this unscoped surface.
+are not on this unscoped surface. Neither is `workgraph_wait`: it is a tool of
+an agent's own surface, listed only while a schedule host serves the waits of
+the agent's WorkGraph store. It records that the caller (the calling session or
+mob member, never an argument) wants to be told when a work item closes, or
+when `deadline_at` passes first; it answers at once with a receipt and never
+blocks the turn. A caller of this server that names it is answered as an
+unknown tool. An agent's `workgraph_wait_status` reads how the caller's own
+waits and their wakes stand: for each wait its item, what it waits for, its
+deadline, whether it is waiting, satisfied or timed out, and for each of its
+two wakes (the waiter's, and after a timeout the item owner's) whether it is
+not owed, owed, delivered, undeliverable or owner-not-found. With no arguments
+it lists the waits that still wait and the waits that owe a wake, newest first;
+a wait that ended and owes nothing is read by its `wait_id`. Arguments:
+`wait_id`, `id` (the item), `owed_only`, `limit`. An agent is offered it
+wherever its WorkGraph store keeps waits a host can serve, with or without a
+timer; it reads only the calling session's waits (a mob member's: its own),
+takes no waiter, and another caller's wait reads exactly as a wait that does
+not exist. It opens nothing and fires nothing.
+
+`finish_by` is an optional item time beside the existing `due_at`. `due_at` is
+"Available from": before it an item is not ready and takes no claim. `finish_by`
+is "Finish by", the target time; nothing is held back when it passes. An update
+keeps it when the field is absent or null, sets it with
+`{"op":"set","value":<RFC3339>}` and clears it with `{"op":"clear"}`. A keyed
+create's identity covers it: a changed value is refused without a write.
+Setting or clearing it makes an older projection stale.
 
 Comms tools (feature-gated):
 
@@ -791,6 +833,7 @@ Client methods:
 - `create_mob(*, definition)` → `Mob` — call `await client.create_mob(definition=definition)`
 - `list_mobs()` → `list[dict[str, Any]]`
 - `list_quarantined_mobs()` → `list[dict[str, Any]]` / `mob_restore_retry(mob_id)`; `mob_quarantined(error)` reads the refusal
+- `mob_standing(mob_id)` → `MobStandingResult` (`standing`, and where they apply `reason`, `causes`, `counts`, and `composed` on an answer the host composed over the mobs the mob's members own); a word this SDK does not know is kept as sent
 - `get_config()` / `set_config(...)` / `patch_config(...)`
 - `mcp_add(session_id, server_config, *, persisted=False)`
 - `mcp_remove(session_id, server_name, *, persisted=False)`
@@ -867,7 +910,7 @@ Session methods:
 Mob methods:
 
 - `Mob.id` (attribute) / `Mob.status()` / `Mob.lifecycle(action)`
-- `Mob.spawn(...)` / `Mob.spawn_many(specs)` / `Mob.retire(agent_identity)` / `Mob.respawn(agent_identity)` / `Mob.force_cancel(agent_identity)` / `Mob.stop_member_run(agent_identity, run_id, *, reason)`
+- `Mob.spawn(...)` / `Mob.spawn_many(specs)` / `Mob.retire(agent_identity)` / `Mob.release_member(agent_identity)` / `Mob.respawn(agent_identity)` / `Mob.force_cancel(agent_identity)` / `Mob.stop_member_run(agent_identity, run_id, *, reason)`
 - `Mob.wire(a, b)` / `Mob.wire_members_batch(edges)` / `Mob.unwire(a, b)`
 - `Mob.members()` / `Mob.member_status(agent_identity)` / `Mob.member(agent_identity).send(content, handling_mode=...)` / `Mob.append_system_context(agent_identity, text, ...)`
 - `Mob.spawn_helper(prompt, *, result_label, max_text_bytes, ...)` / `Mob.fork_helper(source_member_id, prompt, *, result_label, max_text_bytes, ...)` → `MobHelperResult`
@@ -935,6 +978,7 @@ Client methods:
 - `createMob({ definition })` → `Mob` — call `await client.createMob({ definition })`; neither mob creation nor a mob role `Profile` declares an initial auth binding. Configure host/realm credentials, or select a preconfigured realm binding through supported per-member spawn/helper auth options.
 - `listMobs()` → `MobSummary[]`
 - `listQuarantinedMobs()` → `QuarantinedMobSummary[]` / `mobRestoreRetry(mobId)`; `mobQuarantined(err)` reads the refusal
+- `mobStanding(mobId)` → `MobStandingResult` (`standing`, and where they apply `reason`, `causes`, `counts`, and `composed` on an answer the host composed over the mobs the mob's members own); a word this SDK does not know is kept as sent
 - `getConfig()` / `setConfig(...)` / `patchConfig(...)`
 - `mcpAdd(params)` / `mcpRemove(params)` / `mcpReload(params)`
 - `listSkills()`
@@ -1000,7 +1044,7 @@ Session methods:
 Mob methods:
 
 - `Mob.status()` / `Mob.lifecycle(action)`
-- `Mob.spawn(spec)` / `Mob.spawnMany(specs)` / `Mob.retire(agentIdentity)` / `Mob.respawn(agentIdentity)` / `Mob.forceCancel(agentIdentity)` / `Mob.stopMemberRun(agentIdentity, runId, reason)`
+- `Mob.spawn(spec)` / `Mob.spawnMany(specs)` / `Mob.retire(agentIdentity)` / `Mob.releaseMember(agentIdentity)` / `Mob.respawn(agentIdentity)` / `Mob.forceCancel(agentIdentity)` / `Mob.stopMemberRun(agentIdentity, runId, reason)`
 - `Mob.wire(a, b)` / `Mob.unwire(a, b)` — identity-keyed
 - `Mob.listMembers()` / `Mob.member(agentIdentity)` → `Member`
 - `Member.send(content, options?)` — call `mob.member(agentIdentity).send(content, options?)`
@@ -1239,7 +1283,7 @@ request `{"all_pass": boolean}` output; see the complete
 
 ### Agent-facing delegation tools
 
-With generated authority, `AgentMobToolSurface` exposes thirteen base
+With generated authority, `AgentMobToolSurface` exposes sixteen base
 agent-internal tool definitions; visibility does not bypass per-call scope or
 objective/durable-fork prerequisites:
 
@@ -1253,8 +1297,11 @@ objective/durable-fork prerequisites:
 | `fork_off` | Take `member_id` + `task`, fork an exact committed transcript prefix through the durable resume path into a child the caller owns, and run the task; returns `status: "running"` + `job_id`; the outcome is recorded once in the forker's transcript as a durable `BackgroundJob` system notice (`persisted: true`) that joins a running forker's turn at its next model call or wakes an idle forker (blocks on one-shot hosts such as `rkat run` without `--keep-alive`); optional `expected_output` is guidance, not a schema; optional `max_run_secs` is an opt-in autokill; unknown arguments are rejected |
 | `council` | Take a `topic` and existing `{mob_id, member_id, role}` participants; fork them into a bounded temporary discussion mob and clean up; the sealed outcome is recorded once in the convener's transcript as a durable `BackgroundJob` system notice (blocks on one-shot hosts) |
 | `mob_retire_member` | Archive a member and its session; manage scope, or the caller owns the member (retiring a fork child also retires its own forks) |
-| `mob_check_member` | Check a member's execution status and output; manage scope, or the caller owns the member |
-| `mob_list_members` | List members of a mob; without manage scope, only the caller's own descendants |
+| `mob_check_member` | Check a member's execution status and output; `standing` says where the member stands in one word (`finished`, `running`, `retiring`, `broken`, `no_run_open`, `run_state_unread`, `unknown`), never idle; manage scope, or the caller owns the member |
+| `mob_member_inbox` | Read what a member was sent that is queued, waiting for a run or taken by one, with each row's sender and clocks and the counts per sender; no row holds content. A caller the host does not entitle to see every member is answered `may_be_incomplete` and is not shown the hand-off history or the ended inputs; manage scope, or the caller owns the member |
+| `mob_member_input_cause` | Read, for one input of a member (the `input_id` of a `mob_member_inbox` row), the delivery its message says it answers, the inputs that ended superseded by it and the input that took its place, by ids; no content is read. An input the caller is not shown answers `not_shown`, as an id the member does not hold does; a caller the host does not entitle to see every member is not told what an input replaced; manage scope, or the caller owns the member |
+| `mob_member_load` | Read how loaded a member is: its work in flight, the deliveries parked behind its admission and its health class, each as an observed value or as not observed (never a zero for a fact that was not read), beside the limit that bounds the parked deliveries; manage scope, or the caller owns the member |
+| `mob_list_members` | List members of a mob; without manage scope, only the caller's own descendants. With manage scope and `include_standing: true` the result also carries the mob's `standing` (`busy`, `idle`, `finished`, `closed`, `stopped`, or `unknown` with `causes`); for a mob whose members own mobs it is the composed answer of `mob/standing`, with `composed`, as far as the caller's own view goes (it manages every mob that would be read and no host hides a member of those mobs from it) and when the host could read them all; the mob's own otherwise |
 | `mob_list` | List all mobs |
 | `mob_wire` | Wire a local mob member to a local or typed external peer |
 | `mob_unwire` | Remove a mob wiring relationship |

@@ -161,6 +161,78 @@ describe("WorkGraphCard", () => {
     expect(screen.queryByTestId("workgraph-attention:attention-1:resume")).toBeNull();
   });
 
+  // A row whose text was not read at its revision (a short row or a receipt
+  // moved it) shows none, and its whole item is read when its detail opens.
+  function owedEntry(revision: number): ConversationWorkGraphEntry {
+    const entry = entryFixture();
+    return {
+      ...entry,
+      items: [
+        ...entry.items,
+        { itemId: "child-9", title: "Moved by a list", status: "open", revision, depth: 1, parentId: "goal-1", detailOwed: true },
+      ],
+    };
+  }
+
+  test("a row that owes a whole read asks for it when its detail opens, once while it stays open", () => {
+    const onReadItem = vi.fn();
+    const { rerender } = render(<WorkGraphCard entry={owedEntry(4)} actions={{ onReadItem }} />);
+    expect(onReadItem).not.toHaveBeenCalled();
+
+    // The row has no text to show and can still be opened.
+    fireEvent.click(screen.getByTestId("workgraph-item:child-9"));
+    expect(onReadItem).toHaveBeenCalledTimes(1);
+    expect(onReadItem).toHaveBeenCalledWith({ itemId: "child-9", revision: 4 });
+    expect(screen.getByTestId("workgraph-item:child-9:detail-owed")).toBeInTheDocument();
+
+    // Drawn again while open, at the same revision: nothing more is asked.
+    rerender(<WorkGraphCard entry={owedEntry(4)} actions={{ onReadItem }} />);
+    expect(onReadItem).toHaveBeenCalledTimes(1);
+
+    // The read never came. A person closes the row and opens it again: asked once more.
+    fireEvent.click(screen.getByTestId("workgraph-item:child-9"));
+    fireEvent.click(screen.getByTestId("workgraph-item:child-9"));
+    expect(onReadItem).toHaveBeenCalledTimes(2);
+
+    // The open row is moved on again without its text: it is read again.
+    rerender(<WorkGraphCard entry={owedEntry(6)} actions={{ onReadItem }} />);
+    expect(onReadItem).toHaveBeenCalledTimes(3);
+    expect(onReadItem).toHaveBeenLastCalledWith({ itemId: "child-9", revision: 6 });
+
+    // The read came: the row shows its text and says nothing of a read owed.
+    const read = owedEntry(6);
+    read.items = read.items.map((row) => (
+      row.itemId === "child-9" ? { ...row, detailOwed: undefined, description: "Read whole." } : row
+    ));
+    rerender(<WorkGraphCard entry={read} actions={{ onReadItem }} />);
+    expect(screen.getByText("Read whole.")).toBeInTheDocument();
+    expect(screen.queryByTestId("workgraph-item:child-9:detail-owed")).toBeNull();
+    expect(onReadItem).toHaveBeenCalledTimes(3);
+  });
+
+  test("a row's read is asked through each card's own handler", () => {
+    const first = vi.fn();
+    const second = vi.fn();
+    const { rerender } = render(<WorkGraphCard entry={owedEntry(4)} actions={{ onReadItem: first }} />);
+    fireEvent.click(screen.getByTestId("workgraph-item:child-9"));
+    expect(first).toHaveBeenCalledTimes(1);
+    // Two work graphs can hold an item of the same id, each read through its
+    // own handler: what one handler was asked says nothing of the other.
+    rerender(<WorkGraphCard entry={owedEntry(4)} actions={{ onReadItem: second }} />);
+    expect(second).toHaveBeenCalledTimes(1);
+    expect(second).toHaveBeenCalledWith({ itemId: "child-9", revision: 4 });
+    expect(first).toHaveBeenCalledTimes(1);
+  });
+
+  test("a row that owes no read asks for none, and a reader's card offers no button", () => {
+    const onReadItem = vi.fn();
+    render(<WorkGraphCard entry={owedEntry(4)} actions={{ onReadItem }} />);
+    fireEvent.click(screen.getByTestId("workgraph-item:goal-1"));
+    expect(onReadItem).not.toHaveBeenCalled();
+    expect(screen.queryByTestId("workgraph-action:child-2:claim")).toBeNull();
+    expect(screen.queryByTestId("workgraph-action:goal-1:close")).toBeNull();
+  });
+
   test("goal actions on an unfolded bound item carry no revision — never another item's CAS token", () => {
     const onGoalConfirm = vi.fn();
     render(

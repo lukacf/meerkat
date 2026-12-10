@@ -310,6 +310,16 @@ impl Input {
             _ => ContinuationKind::Ordinary,
         }
     }
+
+    /// Whether this input is the continuation a job's end gives the agent
+    /// that started the job, read from its typed turn append
+    /// ([`ContinuationInput::starter_job_end_appends`]).
+    pub(crate) fn is_starter_job_end(&self) -> bool {
+        match self {
+            Input::Continuation(continuation) => continuation.is_starter_job_end(),
+            _ => false,
+        }
+    }
 }
 
 /// Fail closed on the retired external-event shape that smuggled multimodal
@@ -421,6 +431,24 @@ pub struct PromptInput {
     pub turn_metadata: Option<RuntimeTurnMetadata>,
 }
 
+/// A host operator's mark on a prompt it sends to a member.
+///
+/// A small closed vocabulary, so a send cannot invent urgency words. It is
+/// an argument of the host's notice entries
+/// ([`crate::MeerkatMachine::accept_operator_notice_with_completion`] and
+/// its siblings), never a member of an input: only a host-bound send path
+/// can make a prompt a notice, from a typed field of the send.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum OperatorNoticeMark {
+    /// An urgent notice: the member's next turn takes it before every other
+    /// queued input, the turn names the notice by its input id, and the
+    /// operator can read whether the member was told of it and whether the
+    /// member acknowledged it.
+    Urgent,
+}
+
 impl PromptInput {
     /// Create a new operator prompt with default header.
     pub fn new(text: impl Into<String>, turn_metadata: Option<RuntimeTurnMetadata>) -> Self {
@@ -509,6 +537,33 @@ impl PromptInput {
         // The same turn metadata a continuation under that handling carries.
         prompt.turn_metadata = Some(crate::runtime_loop::for_continuation(handling_mode));
         prompt
+    }
+
+    /// Tell the sender of a plain peer message that its addressee accepted
+    /// the message and that it then ended there as `outcome`, before a run
+    /// finished with it.
+    ///
+    /// The receiver's runtime answers such a message once, and the sender's
+    /// machine admits the answer only from the peer the message was sent to
+    /// (`PeerMessageEndAnswerArrived`). This is the sender's own runtime
+    /// telling its model, in the words of that outcome
+    /// ([`meerkat_core::PeerInputEndOutcome::message_sender_notice`]): a
+    /// durable system notice that names the addressee and no interaction
+    /// id, delivered like a detached job's completion record (an idle
+    /// sender runs one turn that sees it; a running one takes it as a
+    /// steer). `idempotency_key` names the answered send.
+    pub(crate) fn peer_message_ended(
+        idempotency_key: impl Into<String>,
+        addressee: &str,
+        outcome: meerkat_core::PeerInputEndOutcome,
+    ) -> Self {
+        Self::detached_job_completed(
+            idempotency_key,
+            meerkat_core::types::SystemNoticeMessage::new(
+                meerkat_core::types::SystemNoticeKind::Generic,
+                outcome.message_sender_notice(addressee),
+            ),
+        )
     }
 
     /// An original-task continuation admitted to its owner: a durable,
@@ -849,6 +904,73 @@ pub(crate) fn validate_directed_flow_step_correlation(input: &Input) -> Result<(
     }
 }
 
+/// Refuse an input that holds a key that begins with
+/// `$serde_json::private::` anywhere in what a store writes of it (in a
+/// free value it carries, or as a key of one of its typed maps), or whose
+/// arrays and objects, as the input is written, nest deeper than
+/// [`meerkat_core::MAX_JSON_NESTING`]. The JSON layer keeps that namespace
+/// for itself: a value with such a key is not read back as it was written,
+/// so the row a store writes for the input could not be read again. And the
+/// layer reads a document only to a fixed depth, while the row a store
+/// writes nests the input deeper: an input nested near that depth is
+/// written into a row that cannot be read again, and a runtime with such a
+/// row does not recover its inputs after a restart. The input is walked as
+/// it would be written, which covers every member of every input kind
+/// without a list of them, and the depth is that of the whole written
+/// input.
+///
+/// A surface refuses such a request where it enters; this is the guard for
+/// an input that reaches the runtime another way, from a host in process.
+/// It runs once for an admission, in the resolution: the accept and its
+/// preview take the resolution as their proof, as they take its input id.
+///
+/// An input that cannot be written as JSON at all is refused here too: a
+/// content block of structured data whose canonical form the JSON layer
+/// refuses is one, and no store could keep the input or the turn it starts.
+pub(crate) fn refuse_reserved_json_key(input: &Input) -> Result<(), crate::RuntimeDriverError> {
+    #[cfg(any(test, feature = "test-support"))]
+    reserved_json_key_walks::count(input.id());
+    let Ok(written) = serde_json::to_vec(input) else {
+        return Err(crate::RuntimeDriverError::ValidationFailed {
+            reason: "the input cannot be written as JSON; it was not admitted".to_string(),
+        });
+    };
+    match meerkat_core::JsonEntryFault::in_request_bytes(&written) {
+        Some(found) => Err(crate::RuntimeDriverError::ValidationFailed {
+            reason: format!("the input holds {found}; it was not admitted"),
+        }),
+        None => Ok(()),
+    }
+}
+
+/// How often each input was walked by [`refuse_reserved_json_key`], for the
+/// rows that pin how many times an admission walks its input. Test support
+/// only: no shipped build counts.
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) mod reserved_json_key_walks {
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+
+    use meerkat_core::lifecycle::InputId;
+
+    static WALKS: Mutex<BTreeMap<String, usize>> = Mutex::new(BTreeMap::new());
+
+    pub(super) fn count(input: &InputId) {
+        if let Ok(mut walks) = WALKS.lock() {
+            *walks.entry(input.to_string()).or_default() += 1;
+        }
+    }
+
+    /// The walks counted for the input `input` so far.
+    pub(crate) fn of(input: &InputId) -> usize {
+        WALKS
+            .lock()
+            .ok()
+            .and_then(|walks| walks.get(&input.to_string()).copied())
+            .unwrap_or_default()
+    }
+}
+
 /// Validate and return the runtime-tracked interaction identity carried by an
 /// input. Both tracked flow steps and placed supervisor-bridge peer deliveries
 /// use the same terminal-publication machinery; every other input returns
@@ -930,6 +1052,11 @@ pub struct ExternalEventInput {
 /// `MeerkatMachine::ResolveAdmissionPlan`, which owns the lane and run-apply
 /// semantics derived from it. No downstream consumer re-classifies continuation
 /// routing from continuation reason strings or overlay dispatch-context keys.
+///
+/// One continuation is told from the others by its typed content and has no
+/// kind of its own: the continuation a job's end gives the agent that started
+/// the job is an ordinary continuation whose runtime-owned turn append is the
+/// jobs' durable completion records ([`ContinuationInput::starter_job_ended`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ContinuationKind {
@@ -999,6 +1126,201 @@ impl ContinuationInput {
             turn_tool_overlay: None,
             turn_append: None,
         }
+    }
+
+    /// The continuation that gives a session a turn of its own under a
+    /// WorkGraph attention projection.
+    ///
+    /// `idempotency_key` names the projection: the same projection handed
+    /// over twice is one input. `supersession_key` names the binding the
+    /// projection is of: a later continuation of the same binding
+    /// supersedes an earlier one that still waits, and is admitted beside
+    /// one that was already staged or runs. `turn_tool_overlay` carries the
+    /// projection and the turn's tools, and `turn_append` is the notice the
+    /// turn starts from.
+    ///
+    /// Properties: `System` origin, the attention kind (admitted as a queued
+    /// content turn at a run's start), `Queue` handling mode, `Durable`,
+    /// invisible to transcript and operator.
+    ///
+    /// It is `Durable` where [`Self::detached_background_op_completed`] is
+    /// `Derived`, on purpose: nothing makes this continuation again once it
+    /// is handed over, so it is not derived from anything the runtime keeps.
+    /// The class does not decide what a restart keeps: a runtime that stores
+    /// its inputs recovers a queued continuation of either class after a
+    /// crash, and an orderly stop that keeps queued inputs for the next
+    /// start keeps prompts only, so it ends a queued continuation.
+    pub fn workgraph_attention(
+        idempotency_key: IdempotencyKey,
+        supersession_key: SupersessionKey,
+        turn_tool_overlay: TurnToolOverlay,
+        turn_append: ConversationAppend,
+    ) -> Self {
+        Self {
+            header: InputHeader {
+                ingress_context: None,
+                retained_resume: None,
+                authority_association: None,
+                id: meerkat_core::lifecycle::InputId::new(),
+                timestamp: chrono::Utc::now(),
+                source: InputOrigin::System,
+                durability: InputDurability::Durable,
+                visibility: InputVisibility {
+                    transcript_eligible: false,
+                    operator_eligible: false,
+                },
+                idempotency_key: Some(idempotency_key),
+                supersession_key: Some(supersession_key),
+                correlation_id: None,
+                requester: None,
+            },
+            reason: "workgraph_attention".to_string(),
+            continuation_kind: ContinuationKind::WorkgraphAttention,
+            handling_mode: HandlingMode::Queue,
+            request_id: None,
+            turn_tool_overlay: Some(turn_tool_overlay),
+            turn_append: Some(turn_append),
+        }
+    }
+
+    /// Build the continuation that gives an idle session a turn for the
+    /// background jobs its own agent started.
+    ///
+    /// `record` and `further_records` are the jobs' durable completion
+    /// records, one per ended job (each a `BackgroundJob` notice whose block
+    /// is `persisted`, as `SystemNoticeMessage::persisted_background_job`
+    /// builds it). They ride the one turn append: a `BackgroundJob` notice
+    /// that holds one persisted block per ended job, in order. That typed
+    /// append is what makes this the job-end continuation: its kind is
+    /// [`ContinuationKind::Ordinary`], and the runtime reads the append, never
+    /// the reason text. When the turn is applied each block becomes a
+    /// transcript record of its own, so the model's next request holds each
+    /// job's id, terminal status and result, and each job has its own record.
+    ///
+    /// It is built on the ordinary detached wake
+    /// ([`Self::detached_background_op_completed`]) with two more
+    /// differences. It asks for the queue lane: admission makes it a queued
+    /// content turn of its own, and past the chain bound admits it with the
+    /// policy and semantics of that ordinary wake. And it is `Ephemeral`,
+    /// not `Derived`: a restart discards it. Recovery keeps a derived input
+    /// and replays its admission stamp, and refuses a continuation stamped
+    /// as a content turn, so a derived job-end continuation left unfinished
+    /// by a stop would keep its session from loading again, on this release
+    /// and on an earlier one. Discarded, it costs only the wake: the job's
+    /// end is told after the restart by the shell's own notice.
+    ///
+    /// Stored, it is an ordinary continuation with a turn append and holds
+    /// no member an earlier release does not know.
+    pub fn starter_job_ended(
+        record: meerkat_core::types::SystemNoticeMessage,
+        further_records: Vec<meerkat_core::types::SystemNoticeMessage>,
+    ) -> Self {
+        let several = !further_records.is_empty();
+        let mut blocks = record.blocks;
+        for further in further_records {
+            blocks.extend(further.blocks);
+        }
+        let mut continuation = Self::detached_background_op_completed();
+        continuation.reason = "starter_job_ended".to_string();
+        continuation.header.durability = InputDurability::Ephemeral;
+        continuation.handling_mode = HandlingMode::Queue;
+        continuation.turn_append = Some(ConversationAppend {
+            runtime_source: None,
+            role: ConversationAppendRole::SystemNotice,
+            content: CoreRenderable::SystemNotice {
+                kind: record.kind,
+                // One job: the append is that job's record as it stands.
+                // Several: each block becomes its own record when the turn
+                // is applied, with the body its record had.
+                body: if several { None } else { record.body },
+                blocks,
+            },
+            identity: None,
+        });
+        continuation
+    }
+
+    /// The transcript appends a job-end continuation carries, one durable
+    /// completion record per ended job, in order; `None` for every other
+    /// continuation.
+    ///
+    /// This is the one place that tells the job-end continuation from the
+    /// others, by typed structure only: an ordinary continuation whose turn
+    /// append is a `BackgroundJob` notice made of persisted job blocks and
+    /// nothing else. A single block is the append as it stands; several are
+    /// one record each, built as the released record constructor builds it.
+    pub(crate) fn starter_job_end_appends(&self) -> Option<Vec<ConversationAppend>> {
+        use meerkat_core::types::{SystemNoticeBlock, SystemNoticeKind, SystemNoticeMessage};
+        if self.continuation_kind != ContinuationKind::Ordinary {
+            return None;
+        }
+        let append = self.turn_append.as_ref()?;
+        if append.role != ConversationAppendRole::SystemNotice {
+            return None;
+        }
+        let CoreRenderable::SystemNotice { kind, blocks, .. } = &append.content else {
+            return None;
+        };
+        if *kind != SystemNoticeKind::BackgroundJob || blocks.is_empty() {
+            return None;
+        }
+        let every_block_is_a_job_record = blocks.iter().all(|block| {
+            matches!(
+                block,
+                SystemNoticeBlock::BackgroundJob {
+                    persisted: true,
+                    ..
+                }
+            )
+        });
+        if !every_block_is_a_job_record {
+            return None;
+        }
+        if blocks.len() == 1 {
+            return Some(vec![append.clone()]);
+        }
+        Some(
+            blocks
+                .iter()
+                .map(|block| {
+                    let record = match block {
+                        SystemNoticeBlock::BackgroundJob {
+                            job_id,
+                            display_name: Some(display_name),
+                            status,
+                            detail: Some(detail),
+                            persisted: true,
+                        } => SystemNoticeMessage::persisted_background_job(
+                            display_name,
+                            job_id,
+                            *status,
+                            detail.clone(),
+                        ),
+                        other => SystemNoticeMessage::with_blocks(
+                            SystemNoticeKind::BackgroundJob,
+                            None,
+                            vec![other.clone()],
+                        ),
+                    };
+                    ConversationAppend {
+                        runtime_source: None,
+                        role: ConversationAppendRole::SystemNotice,
+                        content: CoreRenderable::SystemNotice {
+                            kind: record.kind,
+                            body: record.body,
+                            blocks: record.blocks,
+                        },
+                        identity: None,
+                    }
+                })
+                .collect(),
+        )
+    }
+
+    /// Whether this is the continuation a job's end gives the agent that
+    /// started the job ([`Self::starter_job_end_appends`]).
+    pub(crate) fn is_starter_job_end(&self) -> bool {
+        self.starter_job_end_appends().is_some()
     }
 }
 
@@ -1252,6 +1574,34 @@ fn external_event_projection_text(event: &ExternalEventInput) -> String {
     meerkat_core::interaction::format_external_event_projection(source_name, body)
 }
 
+/// The id a peer message's notice shows on its `Delivery ID` line, when it
+/// shows one: the sender's envelope id, which the comms bridge stamps as the
+/// input's correlation id. It is exactly the `in_reply_to` of the reply
+/// capability the same input mints ([`peer_reply_capability`]).
+///
+/// Only a message (the message convention, or none) from a canonical peer
+/// shows one. A request, a response and a lifecycle notice show none, and so
+/// does a message whose sender is no canonical peer id.
+///
+/// The notice renderer and the reading of an acknowledgement's id both ask
+/// here, so the id a member is shown and the id it can acknowledge cannot
+/// come apart.
+pub(crate) fn peer_message_delivery_id(
+    peer: &PeerInput,
+) -> Option<meerkat_core::interaction::InteractionId> {
+    if !matches!(&peer.convention, Some(PeerConvention::Message) | None) {
+        return None;
+    }
+    let InputOrigin::Peer { peer_id, .. } = &peer.header.source else {
+        return None;
+    };
+    meerkat_core::comms::PeerId::parse(peer_id).ok()?;
+    peer.header
+        .correlation_id
+        .as_ref()
+        .map(|correlation| meerkat_core::InteractionId(correlation.0))
+}
+
 fn peer_notice_renderable(peer: &PeerInput) -> Option<CoreRenderable> {
     let (peer_id, display_name) = match &peer.header.source {
         InputOrigin::Peer {
@@ -1318,19 +1668,10 @@ fn peer_notice_renderable(peer: &PeerInput) -> Option<CoreRenderable> {
     let notice_peer = meerkat_core::comms::PeerId::parse(&peer_id)
         .ok()
         .map(|id| SystemNoticePeer { id, display_name });
-    // A peer message from a canonical peer names its delivery: the sender's
-    // envelope id, which the comms bridge stamps as the correlation id. It is
-    // exactly the `in_reply_to` of the reply capability the same input mints
-    // ([`peer_reply_capability`]), so the id the model reads is the one
-    // `reply_to_peer` accepts.
-    let delivery_id = if matches!(kind, CommsNoticeKind::Message) && notice_peer.is_some() {
-        peer.header
-            .correlation_id
-            .as_ref()
-            .map(|correlation| meerkat_core::InteractionId(correlation.0))
-    } else {
-        None
-    };
+    // A peer message from a canonical peer names its delivery
+    // ([`peer_message_delivery_id`]): the id the model reads is the one
+    // `reply_to_peer` accepts and the one an acknowledgement names.
+    let delivery_id = peer_message_delivery_id(peer);
     // The delivery the sender says this message answers (its signed
     // `in_reply_to`): shown on message notices only.
     let in_reply_to = if matches!(kind, CommsNoticeKind::Message) {
@@ -1435,7 +1776,14 @@ fn input_to_append(input: &Input) -> Option<ConversationAppend> {
             ConversationAppendRole::SystemNotice,
             external_event_notice_renderable(e),
         ),
-        Input::Continuation(continuation) => return continuation.turn_append.clone(),
+        // A job-end continuation: its first job's record. The further
+        // records are the projection's additional appends.
+        Input::Continuation(continuation) => {
+            return match continuation.starter_job_end_appends() {
+                Some(records) => records.into_iter().next(),
+                None => continuation.turn_append.clone(),
+            };
+        }
         Input::Operation(_) => return None,
     };
 
@@ -1567,6 +1915,12 @@ pub(crate) fn runtime_input_projection(
         append: input_to_append(input),
         additional_appends: match input {
             Input::Prompt(prompt) => prompt.typed_turn_appends.clone(),
+            // A job-end continuation of several ended jobs: one record per
+            // further job, after the first job's record (`append`).
+            Input::Continuation(continuation) => continuation
+                .starter_job_end_appends()
+                .map(|records| records.into_iter().skip(1).collect())
+                .unwrap_or_default(),
             _ => Vec::new(),
         },
     }
@@ -3512,6 +3866,229 @@ mod tests {
         json["input_type"] = serde_json::Value::String("system_generated".into());
         serde_json::from_value::<Input>(json)
             .expect_err("legacy system_generated input_type tag must be rejected");
+    }
+
+    /// The kind of a stored continuation as the previous release declares
+    /// it: two values and no fallback, so any other string fails the parse.
+    #[derive(Debug, Default, PartialEq, Eq, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum ReleasedContinuationKind {
+        #[default]
+        Ordinary,
+        WorkgraphAttention,
+    }
+
+    /// Every member of a stored continuation the previous release declares,
+    /// with its kind (two values there). That release ignores a member it
+    /// does not declare; this stand-in REFUSES one, so the row below fails
+    /// if the stored form ever holds a member that release does not know.
+    /// The header, the tool overlay and the append are taken as they come:
+    /// their types are unchanged since that release.
+    #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct ReleasedContinuation {
+        input_type: String,
+        header: serde_json::Value,
+        reason: String,
+        #[serde(default)]
+        continuation_kind: ReleasedContinuationKind,
+        #[serde(default)]
+        handling_mode: HandlingMode,
+        #[serde(default)]
+        request_id: Option<String>,
+        #[serde(default)]
+        turn_tool_overlay: Option<serde_json::Value>,
+        #[serde(default)]
+        turn_append: Option<ConversationAppend>,
+    }
+
+    fn job_end_record(job_id: &str) -> meerkat_core::types::SystemNoticeMessage {
+        meerkat_core::types::SystemNoticeMessage::persisted_background_job(
+            "shell",
+            job_id,
+            meerkat_core::event::BackgroundJobTerminalStatus::Completed,
+            format!("exit code 0 of {job_id}"),
+        )
+    }
+
+    fn record_append(record: meerkat_core::types::SystemNoticeMessage) -> ConversationAppend {
+        ConversationAppend {
+            runtime_source: None,
+            role: ConversationAppendRole::SystemNotice,
+            content: CoreRenderable::SystemNotice {
+                kind: record.kind,
+                body: record.body,
+                blocks: record.blocks,
+            },
+            identity: None,
+        }
+    }
+
+    /// The runtime stores every admitted input until its turn ends, so the
+    /// stored form of a job-end continuation is read by whichever release
+    /// opens the state next. It is an ordinary continuation in the previous
+    /// release's own shape: that release's kind, its queue lane, the
+    /// ephemeral class its recovery discards, the jobs' records in the one
+    /// turn append, and no member that release does not declare, for one
+    /// ended job and for several.
+    #[test]
+    fn a_stored_job_end_continuation_holds_only_what_the_previous_release_declares() {
+        for further in [Vec::new(), vec![job_end_record("job-2")]] {
+            let jobs = 1 + further.len();
+            let input = Input::Continuation(ContinuationInput::starter_job_ended(
+                job_end_record("job-1"),
+                further,
+            ));
+            let stored = serde_json::to_vec(&input).unwrap();
+            let released: ReleasedContinuation = serde_json::from_slice(&stored).expect(
+                "the previous release's members are all the stored job-end continuation holds",
+            );
+            assert_eq!(released.input_type, "continuation");
+            assert_eq!(
+                released.continuation_kind,
+                ReleasedContinuationKind::Ordinary
+            );
+            assert_eq!(released.reason, "starter_job_ended");
+            assert_eq!(released.handling_mode, HandlingMode::Queue);
+            assert_eq!(released.request_id, None);
+            assert_eq!(released.turn_tool_overlay, None);
+            // The class the previous release's recovery discards: it keeps a
+            // durable and a derived input and replays their admission stamps.
+            assert_eq!(released.header["durability"], "ephemeral");
+            let Some(ConversationAppend {
+                content: CoreRenderable::SystemNotice { blocks, .. },
+                ..
+            }) = released.turn_append
+            else {
+                panic!("the jobs' records are carried in the turn append");
+            };
+            assert_eq!(blocks.len(), jobs, "one persisted block per ended job");
+        }
+    }
+
+    /// The job-end continuation has no kind of its own: it is told from the
+    /// others by its typed turn append alone, in memory and read back from
+    /// its stored form.
+    #[test]
+    fn a_job_end_continuation_is_told_by_its_typed_turn_append() {
+        let job_end = ContinuationInput::starter_job_ended(job_end_record("job-1"), Vec::new());
+        assert_eq!(job_end.continuation_kind, ContinuationKind::Ordinary);
+        assert!(job_end.is_starter_job_end());
+        let input = Input::Continuation(job_end.clone());
+        assert!(input.is_starter_job_end());
+        let stored = serde_json::to_value(&input).unwrap();
+        assert_eq!(stored["continuation_kind"], "ordinary");
+        let read = serde_json::from_value::<Input>(stored).unwrap();
+        assert!(
+            read.is_starter_job_end(),
+            "read back from its stored form it is still the job-end continuation"
+        );
+
+        // The ordinary wake carries no append.
+        let wake = ContinuationInput::detached_background_op_completed();
+        assert!(!wake.is_starter_job_end());
+
+        // Another kind with the same append is that kind.
+        let mut attention = job_end.clone();
+        attention.continuation_kind = ContinuationKind::WorkgraphAttention;
+        assert!(!attention.is_starter_job_end());
+
+        // An append that is not made of persisted job blocks is not a job's
+        // durable record: a notice of another kind, a job block that is not
+        // persisted, a job block beside a block of another type.
+        let with_append = |content: CoreRenderable| {
+            let mut continuation = job_end.clone();
+            continuation.turn_append = Some(ConversationAppend {
+                runtime_source: None,
+                role: ConversationAppendRole::SystemNotice,
+                content,
+                identity: None,
+            });
+            continuation
+        };
+        let persisted_block = |persisted: bool| SystemNoticeBlock::BackgroundJob {
+            job_id: "job-1".to_string(),
+            display_name: Some("shell".to_string()),
+            status: meerkat_core::event::BackgroundJobTerminalStatus::Completed,
+            detail: Some("exit code 0".to_string()),
+            persisted,
+        };
+        assert!(
+            !with_append(CoreRenderable::SystemNotice {
+                kind: SystemNoticeKind::Generic,
+                body: None,
+                blocks: vec![persisted_block(true)],
+            })
+            .is_starter_job_end()
+        );
+        assert!(
+            !with_append(CoreRenderable::SystemNotice {
+                kind: SystemNoticeKind::BackgroundJob,
+                body: None,
+                blocks: vec![persisted_block(false)],
+            })
+            .is_starter_job_end()
+        );
+        assert!(
+            !with_append(CoreRenderable::SystemNotice {
+                kind: SystemNoticeKind::BackgroundJob,
+                body: None,
+                blocks: vec![
+                    persisted_block(true),
+                    SystemNoticeBlock::RuntimeNotice {
+                        category: "other".to_string(),
+                        detail: None,
+                        payload: None,
+                        content: Vec::new(),
+                    },
+                ],
+            })
+            .is_starter_job_end()
+        );
+        assert!(
+            !with_append(CoreRenderable::SystemNotice {
+                kind: SystemNoticeKind::BackgroundJob,
+                body: None,
+                blocks: Vec::new(),
+            })
+            .is_starter_job_end()
+        );
+    }
+
+    /// A continuation of several ended jobs carries one persisted block per
+    /// job in its one turn append, and the turn it is applied in gets one
+    /// record per job: each equal to the record its producer built for that
+    /// job, the first as the projection's own append and the rest after it,
+    /// in order. One ended job's append is its record as it stands.
+    #[test]
+    fn a_job_end_continuation_gives_each_ended_job_its_own_record() {
+        let one = Input::Continuation(ContinuationInput::starter_job_ended(
+            job_end_record("job-1"),
+            Vec::new(),
+        ));
+        let projection = runtime_input_projection_for_machine_batch(&one);
+        assert_eq!(
+            projection.append,
+            Some(record_append(job_end_record("job-1")))
+        );
+        assert!(projection.additional_appends.is_empty());
+
+        let three = Input::Continuation(ContinuationInput::starter_job_ended(
+            job_end_record("job-1"),
+            vec![job_end_record("job-2"), job_end_record("job-3")],
+        ));
+        let projection = runtime_input_projection_for_machine_batch(&three);
+        assert_eq!(
+            projection.append,
+            Some(record_append(job_end_record("job-1")))
+        );
+        assert_eq!(
+            projection.additional_appends,
+            vec![
+                record_append(job_end_record("job-2")),
+                record_append(job_end_record("job-3")),
+            ]
+        );
     }
 
     #[test]

@@ -123,6 +123,7 @@ mod activation_retirement;
 mod assistant_message_identity_tests;
 pub mod context_control;
 mod digest_accumulator;
+mod guidance;
 mod head_metadata;
 mod import_0810;
 #[cfg(test)]
@@ -149,6 +150,11 @@ mod transcript_history;
 pub(crate) use activation_retirement::{ActivationRetirement, with_retired_activation_bodies};
 pub use digest_accumulator::TranscriptDigestMidstate;
 pub(crate) use digest_accumulator::TranscriptMessages;
+pub use guidance::{
+    GuidanceBuildRoad, GuidanceDeferReason, GuidanceRoad, GuidanceRunStartOutcome,
+    GuidanceStateError, GuidanceUnavailableReason, ProductGuidance, SessionGuidance,
+    SessionGuidanceState, SessionGuidanceStatus,
+};
 pub use head_metadata::{
     SessionHeadMetadataCell, SessionHeadMetadataCellIdentity, SessionHeadMetadataCellMutation,
     SessionHeadMetadataDigest, SessionHeadMetadataIdentity, SessionHeadMetadataProjection,
@@ -935,7 +941,8 @@ fn sha256_json_digest<T: Serialize + ?Sized>(value: &T) -> Result<String, serde_
 /// A conversation session with full history
 ///
 /// Uses Arc<Vec<Message>> internally for efficient forking (copy-on-write).
-/// Process-local derived caches for the transcript-history graph.
+/// Process-local session state. The history fields can be reconstructed;
+/// the single-use fresh allocation cannot and is never loaded from storage.
 ///
 /// Grouped behind ONE pointer deliberately. `Session` is embedded throughout
 /// the agent's nested async state machine, whose futures compose sizes
@@ -944,10 +951,12 @@ fn sha256_json_digest<T: Serialize + ?Sized>(value: &T) -> Result<String, serde_
 /// budget, pinned by
 /// `tools_full_with_explicit_auth_binding_can_spawn_within_production_stack_budget`.
 /// Holding these caches inline grew `Session` from 136 to 528 bytes and
-/// overflowed that stack. None is persisted or part of a session's identity;
-/// all are rebuildable from durable session fields.
+/// overflowed that stack. None of these fields is serialized.
 #[derive(Debug, Default, Clone)]
-pub(crate) struct SessionHistoryCaches {
+pub(crate) struct SessionLocalState {
+    /// Present only on the original seed and its in-process clones. The
+    /// clones share one claim, bound to the ID this allocation generated.
+    fresh_allocation: Option<Arc<FreshSessionAllocation>>,
     /// Shared parsed form of the current history graph.
     shared_state: SharedTranscriptHistoryState,
     /// Actor-local authenticated-map baseline and coalesced dirty-key set for
@@ -965,6 +974,27 @@ pub(crate) struct SessionHistoryCaches {
     /// Retirement never passes it, because the next checkpoint proves the
     /// pending rewrite suffix from that head.
     durable_rewrite_count: Option<usize>,
+}
+
+/// Process-local evidence that an ID was allocated, not supplied. Only the
+/// allocating constructor issues it; holding it is not proof of membership
+/// or standing. The actor registry consumes it on successful insertion.
+#[doc(hidden)]
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct FreshSessionAllocation {
+    id: SessionId,
+    available: std::sync::atomic::AtomicBool,
+}
+
+impl FreshSessionAllocation {
+    /// Claim this allocation once, for its own ID only.
+    pub fn claim_for(&self, id: &SessionId) -> bool {
+        &self.id == id
+            && self
+                .available
+                .swap(false, std::sync::atomic::Ordering::AcqRel)
+    }
 }
 
 fn head_canonical_metadata_cell_carries_key(key: &str) -> bool {
@@ -1039,13 +1069,13 @@ pub struct Session {
     /// binds the compact event-prefix authority and persists only new typed
     /// records.
     realtime_transcript: Box<SessionRealtimeTranscriptProjection>,
-    /// Derived actor-local indexes and structural continuation state.
+    /// Process-local allocation receipt, indexes and structural continuation state.
     ///
-    /// The transcript and authenticated store projections remain authority.
+    /// The transcript and authenticated store projections remain content authority.
     /// These caches accelerate terminal-notice membership, share the already
     /// validated compact graph, and retain the sparse HeadCanonical metadata
     /// baseline.
-    history_caches: Box<SessionHistoryCaches>,
+    local_state: Box<SessionLocalState>,
     /// Whether transcript-history metadata has already crossed a validating,
     /// compacting authority boundary in this in-memory session.
     ///
@@ -1209,13 +1239,13 @@ impl Serialize for Session {
             && (self
                 .metadata
                 .contains_key(SESSION_TRANSCRIPT_HISTORY_STATE_KEY)
-                || self.history_caches.shared_state.get().is_some())
+                || self.local_state.shared_state.get().is_some())
         {
             return Err(<S::Error as serde::ser::Error>::custom(
                 "transcript-history graph lacks verified materialization or construction authority",
             ));
         }
-        let history = self.history_caches.shared_state.get();
+        let history = self.local_state.shared_state.get();
         let serde_repr = SessionWholeBlobSerdeRef {
             version: self.persisted_envelope_version(),
             id: &self.id,
@@ -1552,7 +1582,7 @@ impl<'de> Deserialize<'de> for Session {
                 "released 0.8.10 transcript history requires the explicit one-time importer",
             ));
         }
-        let history_caches = Box::<SessionHistoryCaches>::default();
+        let local_state = Box::<SessionLocalState>::default();
         let model_routing_control = Box::new(
             model_routing_control::SessionModelRoutingControlHistory::from_records(
                 serde_repr.model_routing_control,
@@ -1567,7 +1597,7 @@ impl<'de> Deserialize<'de> for Session {
             updated_at: serde_repr.updated_at,
             metadata,
             realtime_transcript: Box::new(realtime_transcript),
-            history_caches,
+            local_state,
             transcript_history_metadata_validation: if history_wire_kind.is_some() {
                 TranscriptHistoryMetadataValidation::RequiresValidation
             } else {
@@ -1612,7 +1642,7 @@ impl<'de> Deserialize<'de> for Session {
             session.transcript_history_metadata_validation =
                 TranscriptHistoryMetadataValidation::Validated;
             session
-                .history_caches
+                .local_state
                 .shared_state
                 .set(std::sync::Arc::clone(&state));
         }
@@ -1641,9 +1671,9 @@ struct SessionMetadataDocumentSerde {
 ///
 /// Produced by [`session_metadata_document_from_slice`] without materializing
 /// the transcript. Exposes ONLY the typed session-authority facts the
-/// metadata read seam is allowed to observe ([`SESSION_METADATA_KEY`],
-/// [`SESSION_LIFECYCLE_TERMINAL_KEY`] and the build state under
-/// [`SESSION_BUILD_STATE_KEY`]) - deliberately no raw metadata-map
+/// metadata read seam is allowed to observe: [`SESSION_METADATA_KEY`],
+/// [`SESSION_LIFECYCLE_TERMINAL_KEY`], build state under [`SESSION_BUILD_STATE_KEY`],
+/// and inherited visibility under [`SESSION_TOOL_VISIBILITY_STATE_KEY`]. There is no raw metadata-map
 /// accessor, so the partial decode can never grow into an untyped side
 /// channel around [`Session`]'s authority-gated reads.
 #[derive(Debug, Clone)]
@@ -1675,6 +1705,14 @@ impl SessionMetadataDocument {
     /// closed on a corrupt value. `None` when the document records none.
     pub fn try_build_state(&self) -> Result<Option<SessionBuildState>, serde_json::Error> {
         try_session_build_state_from_map(&self.metadata)
+    }
+
+    /// Decode the inherited tool ceiling from this document's visibility
+    /// record. Neither a missing record nor a missing witness is unrestricted.
+    pub fn inherited_visibility(
+        &self,
+    ) -> Result<InheritedVisibilityEvidence, PredecessorRestrictionsError> {
+        InheritedVisibilityEvidence::from_metadata_map(&self.metadata)
     }
 
     /// Decode the typed metadata view through the canonical map-level
@@ -1950,7 +1988,7 @@ impl Session {
         }
         self.transcript_history_metadata_validation =
             TranscriptHistoryMetadataValidation::Validated;
-        self.history_caches
+        self.local_state
             .shared_state
             .set(std::sync::Arc::clone(&state));
         Ok(())
@@ -1997,7 +2035,7 @@ impl Session {
             );
         }
         let realtime_transcript = Box::new(SessionRealtimeTranscriptProjection::empty(&id));
-        let history_caches = Box::<SessionHistoryCaches>::default();
+        let local_state = Box::<SessionLocalState>::default();
         let mut session = Self {
             version,
             id,
@@ -2013,7 +2051,7 @@ impl Session {
             },
             metadata,
             realtime_transcript,
-            history_caches,
+            local_state,
             usage,
             model_routing_control: Box::new(model_routing_control),
         };
@@ -2194,6 +2232,15 @@ pub const SESSION_DEFERRED_TURN_STATE_KEY: &str = "session_deferred_turn_state";
 /// written at envelope 5.
 pub const SESSION_INSTRUCTION_STATE_KEY: &str = "session_instruction_state_v1";
 
+/// Metadata key holding the session's product-guidance state: per guidance
+/// (a compiled-in skill a build matched to the session by its composed
+/// tools), the version and digest of the text the status speaks of and
+/// whether the session was given it, is owed it or cannot be given it. The
+/// session-document authority decides every change of it; a caller cannot
+/// write it. A release that does not know the key keeps it and reads past
+/// it.
+pub const SESSION_GUIDANCE_STATE_KEY: &str = "session_guidance_state_v1";
+
 /// Metadata key holding the open run cursor of a durable session.
 ///
 /// Every round commit writes it with the round's transcript; the run's final
@@ -2205,6 +2252,59 @@ pub const SESSION_RUN_CURSOR_KEY: &str = "session_run_cursor_v1";
 /// sibling outcomes must remain hidden until the external callback result can
 /// complete the provider-adjacent `ToolResults` set.
 pub(crate) const SESSION_PENDING_CALLBACK_BATCH_KEY: &str = "session_pending_callback_batch_v1";
+
+/// Metadata key holding the record of a run that ended by declaring no
+/// action. Written with the run's final save, read through
+/// [`Session::no_action_record`].
+pub(crate) const SESSION_NO_ACTION_RECORD_KEY: &str = "session_no_action_record_v1";
+
+/// The stored form of [`crate::no_action::NoActionRecord`]. A member another
+/// build adds is ignored.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredNoActionRecord {
+    /// The run that ended by declaring.
+    run_id: crate::lifecycle::RunId,
+    /// The reason word, as declared.
+    reason: crate::no_action::NoActionReason,
+    /// How many messages the transcript held when the run ended. The record
+    /// is answered only while the transcript still holds exactly that many:
+    /// whatever a later run saved follows them.
+    transcript_len: usize,
+    /// What ties the three members above to this session
+    /// ([`no_action_record_binding`]).
+    binding: String,
+}
+
+/// The binding of a no-action record: a SHA-256 over the session, the run,
+/// the reason word and the transcript's length at the run's end.
+///
+/// It shows that a stored record is CONSISTENT: the same reason, for the
+/// same run of the same session, at the same place in the transcript as
+/// when it was written. It does not show WHO wrote it. It is unkeyed, like
+/// the stored digests it stands beside: whoever can write the stored
+/// document can write a consistent record. In this build one function
+/// writes the member ([`Session::record_declared_no_action`], called by the
+/// declared end of a run) and no raw metadata call sets, backfills or
+/// removes it; a document written outside this API is outside that claim.
+fn no_action_record_binding(
+    session_id: &SessionId,
+    run_id: &crate::lifecycle::RunId,
+    reason: &str,
+    transcript_len: usize,
+) -> String {
+    let mut hasher = Sha256::new();
+    for part in [
+        "meerkat.no_action_record.v1",
+        session_id.to_string().as_str(),
+        run_id.to_string().as_str(),
+        reason,
+        transcript_len.to_string().as_str(),
+    ] {
+        hasher.update(part.as_bytes());
+        hasher.update([0_u8]);
+    }
+    format!("sha256:{:x}", hasher.finalize())
+}
 
 /// Metadata key used to store recoverable build-only session state.
 pub const SESSION_BUILD_STATE_KEY: &str = "session_build_state";
@@ -2240,6 +2340,9 @@ fn is_session_authority_metadata_key(key: &str) -> bool {
     // share this raw-mutation guard but never supply execution authority.
     key == SESSION_TRANSCRIPT_REWRITE_PREFIX_AUTHORITY_KEY
         || key == SESSION_AUTHORED_CACHE_BREAKPOINTS_KEY
+        // The record of a declared run's end is the session's own: no raw
+        // write sets it, and a fork, another session, does not carry it.
+        || key == SESSION_NO_ACTION_RECORD_KEY
         || key.starts_with(context_control::CONTEXT_CONTROL_AUDIT_PREFIX)
         || crate::surface_metadata::ReservedMetadataKey::is_session_authority(key)
 }
@@ -3984,6 +4087,16 @@ pub struct RunLoopCarryOver {
     /// (`HookModelOperation`): a resumed run continues the numbering.
     #[serde(default)]
     pub model_operation_sequence: u64,
+    /// The declaration of no action the committed round's tools recorded on
+    /// the turn, written by the round's commit after its tools. A resumed
+    /// run that reads a word it knows ends as declared, at its boundary,
+    /// without asking the model again. The reason is the carried vocabulary:
+    /// a word this build does not know is kept, and the resumed run then
+    /// continues as a run without the member does, with its next model
+    /// request. A build that does not know the member ignores it and does
+    /// the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_action: Option<crate::no_action::NoActionDeclaration>,
 }
 
 /// The usage account of an open run: the session total it started from and
@@ -4424,55 +4537,64 @@ impl InheritedToolVisibilityAuthority {
         &self.witnesses
     }
 
-    pub(crate) fn into_initial_visibility_state(self) -> SessionToolVisibilityState {
-        SessionToolVisibilityState {
-            inherited_base_filter: self.filter,
-            filter_witnesses: self.witnesses,
-            ..Default::default()
-        }
+    /// Narrow this recorded ceiling with a new handoff. A conflicting source
+    /// is dropped from an incoming allow-list; a conflicting deny-list is
+    /// refused, not repaired by removing a denial.
+    pub fn narrowed_with(&self, other: &Self) -> Result<Self, InheritedVisibilityConflict> {
+        let mut result = self.clone();
+        other
+            .clone()
+            .apply_to_retained(&mut result.filter, &mut result.witnesses)?;
+        Ok(result.into_filter_handoff())
     }
 
-    /// The ceiling admitting only what both ceilings admit.
-    ///
-    /// Identity is preserved, never reinterpreted: a name both sides witness
-    /// under different identities is not admitted by an allow-ceiling, and
-    /// such a conflict in any other ceiling cannot be fitted that way and is
-    /// refused.
-    pub fn narrowed_with(&self, other: &Self) -> Result<Self, InheritedVisibilityConflict> {
-        let conflicting: BTreeSet<ToolName> = other
-            .witnesses
-            .iter()
-            .filter(|(name, witness)| {
+    /// Unlike the session's durable map, a handoff witnesses only the names
+    /// of this filter. It conveys no identity for a tool it does not name.
+    fn into_filter_handoff(mut self) -> Self {
+        match &self.filter {
+            ToolFilter::All => self.witnesses.clear(),
+            ToolFilter::Allow(names) | ToolFilter::Deny(names) => {
                 self.witnesses
-                    .get(*name)
-                    .is_some_and(|retained| retained != *witness)
-            })
-            .map(|(name, _)| name.clone())
-            .collect();
-        let mut filter = self.filter.narrowed_by(&other.filter);
-        if !conflicting.is_empty() {
-            let ToolFilter::Allow(names) = &filter else {
-                return Err(InheritedVisibilityConflict {
-                    names: conflicting.into_iter().collect(),
-                });
-            };
-            filter = ToolFilter::Allow(
-                names
-                    .iter()
-                    .filter(|name| !conflicting.contains(name.as_str()))
-                    .cloned()
-                    .collect(),
-            );
-        }
-        let mut witnesses = self.witnesses.clone();
-        for (name, witness) in &other.witnesses {
-            if !conflicting.contains(name) {
-                witnesses
-                    .entry(name.clone())
-                    .or_insert_with(|| witness.clone());
+                    .retain(|name, _| names.contains(name.as_str()));
             }
         }
-        Ok(Self { filter, witnesses })
+        self
+    }
+
+    /// Apply a handoff to the recorded filter and its witness map. The agent
+    /// builder passes the full map, including witnesses used by other layers:
+    /// their identities must not be overwritten. A refusal changes neither.
+    pub(crate) fn apply_to_retained(
+        self,
+        retained_filter: &mut ToolFilter,
+        retained_witnesses: &mut BTreeMap<ToolName, ToolVisibilityWitness>,
+    ) -> Result<(), InheritedVisibilityConflict> {
+        let Self {
+            mut filter,
+            mut witnesses,
+        } = self;
+        let conflicts: Vec<_> = witnesses
+            .iter()
+            .filter_map(|(name, witness)| {
+                let retained = retained_witnesses.get(name)?;
+                (!crate::tool_scope::filter_witness_matches_catalog(witness, retained))
+                    .then(|| name.clone())
+            })
+            .collect();
+        if !conflicts.is_empty() {
+            let ToolFilter::Allow(names) = &mut filter else {
+                return Err(InheritedVisibilityConflict { names: conflicts });
+            };
+            for name in conflicts {
+                names.remove(name.as_str());
+                witnesses.remove(&name);
+            }
+        }
+        *retained_filter = retained_filter.narrowed_by(&filter);
+        for (name, witness) in witnesses {
+            retained_witnesses.entry(name).or_insert(witness);
+        }
+        Ok(())
     }
 }
 
@@ -4491,6 +4613,108 @@ pub enum InheritedVisibilityEvidence {
     Unrestricted,
     /// The session's inherited ceiling.
     Ceiling(InheritedToolVisibilityAuthority),
+}
+
+impl InheritedVisibilityEvidence {
+    /// Read the inherited filter of a committed session without depending on
+    /// its launch policy or credentials. A missing record is not unrestricted.
+    pub fn from_committed_session(session: &Session) -> Result<Self, PredecessorRestrictionsError> {
+        Self::from_metadata_map(session.metadata())
+    }
+
+    /// The metadata-only version of [`Self::from_committed_session`]. The
+    /// caller is responsible for obtaining the exact session's committed map.
+    pub fn from_metadata_map(
+        metadata: &serde_json::Map<String, serde_json::Value>,
+    ) -> Result<Self, PredecessorRestrictionsError> {
+        let retained = Self::read_retained_filter(metadata)?;
+        if matches!(retained.filter, ToolFilter::All) {
+            Ok(Self::Unrestricted)
+        } else {
+            Ok(Self::Ceiling(retained.into_filter_handoff()))
+        }
+    }
+
+    /// Compose a new handoff on the exact document being resumed. If a caller
+    /// already chose build categories from `prepared`, that evidence must still
+    /// agree. Check the original request against *all* retained witnesses before
+    /// exporting only those named by the resulting filter. The document is not
+    /// mutated. An explicit `All` remains distinguishable from no handoff.
+    pub fn same_session_handoff(
+        session: &Session,
+        prepared: Option<&Self>,
+        requested: Option<&InheritedToolVisibilityAuthority>,
+    ) -> Result<Option<InheritedToolVisibilityAuthority>, SameSessionVisibilityError> {
+        let mut retained = Self::read_retained_filter(session.metadata())?;
+        if let Some(prepared) = prepared {
+            let agrees = match prepared {
+                Self::Unrestricted => matches!(retained.filter, ToolFilter::All),
+                Self::Ceiling(prior) => {
+                    prior.filter == retained.filter
+                        && prior
+                            .witnesses
+                            .iter()
+                            .all(|(name, witness)| retained.witnesses.get(name) == Some(witness))
+                }
+            };
+            if !agrees {
+                return Err(SameSessionVisibilityError::Changed);
+            }
+        }
+        if let Some(requested) = requested {
+            requested
+                .clone()
+                .apply_to_retained(&mut retained.filter, &mut retained.witnesses)?;
+        } else if matches!(retained.filter, ToolFilter::All) {
+            return Ok(None);
+        }
+        Ok(Some(retained.into_filter_handoff()))
+    }
+
+    // Keep the complete witness map private until the requested handoff has
+    // been checked. The recorded inherited filter must prove its own names.
+    fn read_retained_filter(
+        metadata: &serde_json::Map<String, serde_json::Value>,
+    ) -> Result<InheritedToolVisibilityAuthority, PredecessorRestrictionsError> {
+        let state = try_tool_visibility_state_from_map(metadata)
+            .map_err(|error| PredecessorRestrictionsError::Malformed(error.to_string()))?
+            .ok_or(PredecessorRestrictionsError::MissingVisibilityRecord)?;
+        let filter = state.inherited_base_filter;
+        if let ToolFilter::Allow(names) | ToolFilter::Deny(names) = &filter {
+            let mut missing: Vec<_> = names
+                .iter()
+                .filter(|name| {
+                    !state
+                        .filter_witnesses
+                        .get(name.as_str())
+                        .is_some_and(ToolVisibilityWitness::has_identity_witness)
+                })
+                .cloned()
+                .collect();
+            if !missing.is_empty() {
+                missing.sort_unstable();
+                return Err(PredecessorRestrictionsError::MissingInheritedWitnesses {
+                    names: missing,
+                });
+            }
+        }
+        Ok(InheritedToolVisibilityAuthority {
+            filter,
+            witnesses: state.filter_witnesses,
+        })
+    }
+}
+
+/// A same-session rebuild cannot hand the selected tool visibility to its provisioner.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum SameSessionVisibilityError {
+    #[error(transparent)]
+    Record(#[from] PredecessorRestrictionsError),
+    #[error("the inherited tool visibility changed after build categories were selected")]
+    Changed,
+    #[error(transparent)]
+    Conflict(#[from] InheritedVisibilityConflict),
 }
 
 /// The restrictions a session inherited from its spawner, as its owner
@@ -4638,51 +4862,7 @@ impl PredecessorToolRestrictions {
         let launch = metadata
             .and_then(|metadata| metadata.tooling.spawn_tool_access_policy)
             .ok_or(PredecessorRestrictionsError::MissingLaunchPolicy)?;
-        let state = try_tool_visibility_state_from_map(session_metadata)
-            .map_err(|error| PredecessorRestrictionsError::Malformed(error.to_string()))?
-            .ok_or(PredecessorRestrictionsError::MissingVisibilityRecord)?;
-        let witnessed = |name: &str| {
-            state
-                .filter_witnesses
-                .get(name)
-                .is_some_and(ToolVisibilityWitness::has_identity_witness)
-        };
-        // A recorded ceiling name whose identity witness is gone cannot be
-        // handed on as the same tool, and dropping it would change the
-        // ceiling, so the evidence is unusable.
-        let filter = state.inherited_base_filter.clone();
-        if let ToolFilter::Allow(names) | ToolFilter::Deny(names) = &filter {
-            let mut missing: Vec<ToolName> = names
-                .iter()
-                .filter(|name| !witnessed(name.as_str()))
-                .cloned()
-                .collect();
-            if !missing.is_empty() {
-                missing.sort_unstable();
-                return Err(PredecessorRestrictionsError::MissingInheritedWitnesses {
-                    names: missing,
-                });
-            }
-        }
-        let visibility = if filter == ToolFilter::All {
-            InheritedVisibilityEvidence::Unrestricted
-        } else {
-            let witnesses = state
-                .filter_witnesses
-                .into_iter()
-                .filter(|(name, _)| match &filter {
-                    ToolFilter::Allow(names) | ToolFilter::Deny(names) => {
-                        names.contains(name.as_str())
-                    }
-                    ToolFilter::All => false,
-                })
-                .collect();
-            InheritedVisibilityEvidence::Ceiling(
-                InheritedToolVisibilityAuthority::from_generated_composition_authority(
-                    filter, witnesses,
-                ),
-            )
-        };
+        let visibility = InheritedVisibilityEvidence::from_metadata_map(session_metadata)?;
         Ok(Self {
             launch,
             visibility,
@@ -5615,11 +5795,22 @@ impl SessionDeferredTurnState {
     }
 
     /// Stage one callback tool-results message for the next turn.
+    ///
+    /// A callback's result is a tool result entering the session. One the
+    /// session cannot keep (structured data or host data that uses a
+    /// reserved JSON key, nests deeper than a value is kept, or cannot be
+    /// written) is replaced, before anything of it is staged, by the tool
+    /// error that answers its call, as in a round: the staged document
+    /// never holds it.
     pub fn try_stage_tool_results(
         &mut self,
         results: Vec<ToolResult>,
         accepted_at: SystemTime,
     ) -> Result<usize, DeferredToolResultsIngressError> {
+        let results: Vec<ToolResult> = results
+            .into_iter()
+            .map(crate::reserved_json_key::UnkeptToolResult::kept_or_tool_error)
+            .collect();
         let mut incoming_by_id = BTreeMap::new();
         for result in &results {
             if incoming_by_id
@@ -5914,10 +6105,20 @@ impl Session {
         }
     }
 
-    /// Create a new empty session
+    /// Create an empty session under a newly allocated ID.
     pub fn new() -> Self {
+        let mut session = Self::with_id(SessionId::new());
+        session.local_state.fresh_allocation = Some(Arc::new(FreshSessionAllocation {
+            id: session.id.clone(),
+            available: std::sync::atomic::AtomicBool::new(true),
+        }));
+        session
+    }
+
+    /// Create an empty session for a supplied ID. This is a locator, not
+    /// evidence that this process allocated the ID.
+    pub fn with_id(id: SessionId) -> Self {
         let now = SystemTime::now();
-        let id = SessionId::new();
         Self {
             version: session_version(),
             realtime_transcript: Box::new(SessionRealtimeTranscriptProjection::empty(&id)),
@@ -5926,7 +6127,7 @@ impl Session {
             created_at: now,
             updated_at: now,
             metadata: serde_json::Map::new(),
-            history_caches: Box::default(),
+            local_state: Box::default(),
             transcript_history_metadata_validation: TranscriptHistoryMetadataValidation::Validated,
             usage: Usage::default(),
             model_routing_control: Box::new(
@@ -5935,12 +6136,15 @@ impl Session {
         }
     }
 
-    /// Create a session with a specific ID (for loading)
-    pub fn with_id(id: SessionId) -> Self {
-        let mut session = Self::new();
-        session.realtime_transcript = Box::new(SessionRealtimeTranscriptProjection::empty(&id));
-        session.id = id;
-        session
+    /// Retain the single-use allocation for actor registration without
+    /// spending it. A supplied ID, fork or restored document has no receipt.
+    #[doc(hidden)]
+    pub fn fresh_allocation(&self) -> Option<Arc<FreshSessionAllocation>> {
+        self.local_state
+            .fresh_allocation
+            .as_ref()
+            .filter(|allocation| allocation.id == self.id)
+            .cloned()
     }
 
     /// Get the session ID
@@ -6233,6 +6437,71 @@ impl Session {
                 .map_err(|error| error.to_string())?;
         }
         Ok(staged)
+    }
+
+    /// The background jobs whose synthetic end notice sits inside this
+    /// transcript's store-witnessed committed row boundary. Such a notice is
+    /// durable: [`Self::replace_synthetic_notices`] retains it in place, so
+    /// every later request holds it. A refresh that pushed a notice for the
+    /// same job again would put that end in one request twice.
+    #[must_use]
+    pub(crate) fn retained_background_job_notice_ids(&self) -> std::collections::HashSet<String> {
+        let committed_boundary_len = self
+            .messages
+            .committed_row_prefix_count()
+            .map(|count| usize::try_from(count).unwrap_or(usize::MAX))
+            .unwrap_or(0)
+            .min(self.messages.len());
+        self.messages[..committed_boundary_len]
+            .iter()
+            .filter_map(|message| match message {
+                Message::SystemNotice(notice)
+                    if notice.kind == crate::types::SystemNoticeKind::BackgroundJob
+                        && notice.is_synthetic_refresh_projection() =>
+                {
+                    Some(notice)
+                }
+                _ => None,
+            })
+            .flat_map(|notice| notice.blocks.iter())
+            .filter_map(|block| match block {
+                crate::types::SystemNoticeBlock::BackgroundJob {
+                    job_id,
+                    persisted: false,
+                    ..
+                } => Some(job_id.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The jobs that this transcript's recovery notices name as killed by
+    /// the host's process-custody recovery: a `ToolProcessInterrupted` block
+    /// whose spawner is a background job or a monitor and whose cessation is
+    /// `KilledByRecovery`. Such a notice tells the model that the job or the
+    /// monitor was still running when the host stopped and that recovery
+    /// terminated it. The id is the job's durable id, the one its record is
+    /// stored under; a monitor is a job of the same store.
+    #[must_use]
+    pub(crate) fn recovery_killed_job_ids(&self) -> std::collections::HashSet<String> {
+        self.messages()
+            .iter()
+            .filter_map(|message| match message {
+                Message::SystemNotice(notice) => Some(notice),
+                _ => None,
+            })
+            .flat_map(|notice| notice.blocks.iter())
+            .filter_map(|block| match block {
+                crate::types::SystemNoticeBlock::ToolProcessInterrupted {
+                    spawner:
+                        crate::tool_process::ToolProcessSpawner::BackgroundJob { job_id }
+                        | crate::tool_process::ToolProcessSpawner::Monitor { job_id },
+                    cessation: crate::tool_process::ToolProcessCessation::KilledByRecovery { .. },
+                    ..
+                } => Some(job_id.clone()),
+                _ => None,
+            })
+            .collect()
     }
 
     /// Atomically refresh the synthetic runtime notices of one kind.
@@ -6541,6 +6810,21 @@ impl Session {
         // not yet durable and must recompute its exact normalized prefix.
         self.messages.finish_in_place_scan(Some(0));
         result
+    }
+
+    /// Give the store `to` every image this not-yet-persisted durable fork
+    /// refers to that it does not hold, read from the store `from`.
+    ///
+    /// For a fork child whose session reads another blob store than its
+    /// source's: call it after [`Self::preflight_durable_fork_blobs`] on the
+    /// source's store and before committing the child session boundary. It
+    /// rewrites no message and takes nothing out of `from`.
+    pub async fn copy_durable_fork_blobs(
+        &self,
+        from: &dyn crate::BlobStore,
+        to: &dyn crate::BlobStore,
+    ) -> Result<(), crate::ImageBlobIntegrityError> {
+        crate::image_content::copy_messages_blobs_for_durable_fork(from, to, self.messages()).await
     }
 
     /// Hydrate user-message images in-place for a realtime provider replay,
@@ -7720,6 +8004,28 @@ impl Session {
         })
     }
 
+    /// The text of the latest assistant message that carries tool calls,
+    /// empty when it carries no text, paired with that message's occurrence
+    /// id: the message of the latest tool round.
+    ///
+    /// A turn that ended by declaring no action reports what its own
+    /// declaring message said. Unlike
+    /// [`Self::last_assistant_text_occurrence`] it never reaches back to an
+    /// earlier answer that has text, and it passes over the assistant
+    /// messages a tool of the round appended after the round's results
+    /// (they carry no tool call), so a sibling tool's output is not reported
+    /// as what the agent said.
+    pub(crate) fn latest_tool_round_assistant_text(
+        &self,
+    ) -> Option<(String, Option<crate::types::AssistantMessageId>)> {
+        self.messages.iter().rev().find_map(|m| match m {
+            Message::BlockAssistant(a) if a.has_tool_calls() => {
+                Some((assistant_message_text(a), a.assistant_message_id))
+            }
+            _ => None,
+        })
+    }
+
     /// Get the last assistant message text content.
     ///
     /// Concatenates both `Text` (display) and `Transcript` (spoken) blocks
@@ -7857,7 +8163,7 @@ impl Session {
     pub(crate) fn head_canonical_metadata_projection(
         &self,
     ) -> Result<Arc<SessionHeadMetadataProjection>, serde_json::Error> {
-        self.history_caches
+        self.local_state
             .head_canonical_metadata
             .projection(&self.metadata)
             .map_err(<serde_json::Error as serde::ser::Error>::custom)
@@ -7867,7 +8173,7 @@ impl Session {
         &mut self,
         projection: &Arc<SessionHeadMetadataProjection>,
     ) -> Result<(), String> {
-        self.history_caches
+        self.local_state
             .head_canonical_metadata
             .install_snapshot(projection)
     }
@@ -7876,7 +8182,7 @@ impl Session {
         &mut self,
         projection: &Arc<SessionHeadMetadataProjection>,
     ) -> Result<(), String> {
-        self.history_caches
+        self.local_state
             .head_canonical_metadata
             .acknowledge(projection, &self.metadata)
     }
@@ -7895,7 +8201,7 @@ impl Session {
         &mut self,
         committed: &SessionHeadMetadataIdentity,
     ) -> Result<(), String> {
-        self.history_caches
+        self.local_state
             .head_canonical_metadata
             .rebase_control_commit_baseline(
                 &[SESSION_METADATA_KEY, SESSION_TOOL_VISIBILITY_STATE_KEY],
@@ -7919,7 +8225,7 @@ impl Session {
         &mut self,
         committed: &SessionHeadMetadataIdentity,
     ) -> Result<(), String> {
-        self.history_caches
+        self.local_state
             .head_canonical_metadata
             .rebase_control_commit_baseline(
                 &[crate::memory::SESSION_COMPACTION_PROJECTION_INTENTS_KEY],
@@ -7932,21 +8238,21 @@ impl Session {
         &self,
         projection: &Arc<SessionHeadMetadataProjection>,
     ) -> Result<(), String> {
-        self.history_caches
+        self.local_state
             .head_canonical_metadata
             .validate_acknowledgement(projection, &self.metadata)
     }
 
     fn mark_head_canonical_metadata_key_mutated(&mut self, key: &str) {
-        self.history_caches
+        self.local_state
             .head_canonical_metadata
             .mark_key_mutated(key);
     }
 
     fn adopt_head_canonical_metadata_baseline_from(&mut self, source: &Session) {
-        self.history_caches.head_canonical_metadata =
-            source.history_caches.head_canonical_metadata.clone();
-        self.history_caches.durable_rewrite_count = source.history_caches.durable_rewrite_count;
+        self.local_state.head_canonical_metadata =
+            source.local_state.head_canonical_metadata.clone();
+        self.local_state.durable_rewrite_count = source.local_state.durable_rewrite_count;
     }
 
     /// Record that a durable HeadCanonical head of this session covers
@@ -7956,7 +8262,7 @@ impl Session {
     /// head by proving the graph suffix from it, which needs their bodies, so
     /// [`Self::retire_transcript_history`] never retires past this count.
     pub(crate) fn note_durable_transcript_rewrites(&mut self, rewrite_count: u64) {
-        self.history_caches.durable_rewrite_count =
+        self.local_state.durable_rewrite_count =
             Some(usize::try_from(rewrite_count).unwrap_or(usize::MAX));
     }
 
@@ -7966,7 +8272,7 @@ impl Session {
     /// WholeBlob session) is recovered only from a strict continuation of its
     /// committed transcript.
     pub(crate) fn has_durable_head_canonical_head(&self) -> bool {
-        self.history_caches.durable_rewrite_count.is_some()
+        self.local_state.durable_rewrite_count.is_some()
     }
 
     /// The graph this session holds validated in this process, when its
@@ -7974,13 +8280,13 @@ impl Session {
     /// head (a WholeBlob session retires after each compaction instead) or
     /// when the graph is not held, so nothing parses or validates it here.
     fn durable_head_held_graph(&self) -> Option<std::sync::Arc<TranscriptHistoryState>> {
-        if self.history_caches.durable_rewrite_count.is_none()
+        if self.local_state.durable_rewrite_count.is_none()
             || self.transcript_history_metadata_validation
                 != TranscriptHistoryMetadataValidation::Validated
         {
             return None;
         }
-        self.history_caches.shared_state.get()
+        self.local_state.shared_state.get()
     }
 
     /// Retire the live graph to `retention` after a checkpoint moved this
@@ -8005,7 +8311,7 @@ impl Session {
 
     #[cfg(test)]
     pub(crate) fn durable_transcript_rewrite_count_for_test(&self) -> Option<usize> {
-        self.history_caches.durable_rewrite_count
+        self.local_state.durable_rewrite_count
     }
 
     fn set_metadata_unchecked(&mut self, key: &str, value: serde_json::Value) {
@@ -8023,7 +8329,7 @@ impl Session {
         if key == SESSION_TRANSCRIPT_HISTORY_STATE_KEY {
             self.metadata
                 .remove(SESSION_TRANSCRIPT_REWRITE_PREFIX_AUTHORITY_KEY);
-            self.history_caches.shared_state.clear();
+            self.local_state.shared_state.clear();
             self.transcript_history_metadata_validation =
                 TranscriptHistoryMetadataValidation::RequiresValidation;
         }
@@ -8041,25 +8347,21 @@ impl Session {
         state: TranscriptHistoryState,
     ) -> Result<(), serde_json::Error> {
         let state = std::sync::Arc::new(state);
-        let unchanged = self
-            .history_caches
-            .shared_state
-            .get()
-            .is_some_and(|current| {
-                current.graph_prefix() == state.graph_prefix()
-                    && current.rewrite_prefix() == state.rewrite_prefix()
-                    && current.head() == state.head()
-            });
+        let unchanged = self.local_state.shared_state.get().is_some_and(|current| {
+            current.graph_prefix() == state.graph_prefix()
+                && current.rewrite_prefix() == state.rewrite_prefix()
+                && current.head() == state.head()
+        });
         self.metadata.remove(SESSION_TRANSCRIPT_HISTORY_STATE_KEY);
         self.metadata
             .remove(SESSION_TRANSCRIPT_REWRITE_PREFIX_AUTHORITY_KEY);
         if unchanged {
-            self.history_caches.shared_state.set(state);
+            self.local_state.shared_state.set(state);
             self.transcript_history_metadata_validation =
                 TranscriptHistoryMetadataValidation::Validated;
             return Ok(());
         }
-        self.history_caches.shared_state.set(state);
+        self.local_state.shared_state.set(state);
         self.transcript_history_metadata_validation =
             TranscriptHistoryMetadataValidation::Validated;
         Ok(())
@@ -8091,7 +8393,7 @@ impl Session {
             return Ok(0);
         }
         let mut state = history.state().clone();
-        let retired = match self.history_caches.durable_rewrite_count {
+        let retired = match self.local_state.durable_rewrite_count {
             Some(durable) => state.retire_occurrences_through(
                 state
                     .commit_count()
@@ -8112,7 +8414,7 @@ impl Session {
     pub fn transcript_rewrite_prefix_authority(
         &self,
     ) -> Option<TranscriptRewritePrefixAccumulator> {
-        if let Some(state) = self.history_caches.shared_state.get() {
+        if let Some(state) = self.local_state.shared_state.get() {
             return Some(state.rewrite_prefix().clone());
         }
         serde_json::from_value(
@@ -8162,12 +8464,12 @@ impl Session {
         let removed = self.metadata.remove(key).is_some();
         let mut changed = removed;
         if key == SESSION_TRANSCRIPT_HISTORY_STATE_KEY {
-            changed |= self.history_caches.shared_state.get().is_some();
+            changed |= self.local_state.shared_state.get().is_some();
             changed |= self
                 .metadata
                 .remove(SESSION_TRANSCRIPT_REWRITE_PREFIX_AUTHORITY_KEY)
                 .is_some();
-            self.history_caches.shared_state.clear();
+            self.local_state.shared_state.clear();
             self.transcript_history_metadata_validation =
                 TranscriptHistoryMetadataValidation::Validated;
         }
@@ -8313,6 +8615,121 @@ impl Session {
         self.remove_metadata_unchecked(SESSION_RUN_CURSOR_KEY);
     }
 
+    /// Record that run `run_id` ended by declaring no action.
+    ///
+    /// This is the one persisted record of a declared run's end and this is
+    /// its one writer. The loop calls it from the turn machine's fact at the
+    /// completed terminal, right before the save that removes the run
+    /// cursor, so a stored document never holds the record beside an open
+    /// cursor of its run, and the record becomes durable with the run's
+    /// terminal. That save is best effort like any run's closing save: where
+    /// it lands nothing, the store still holds the round's commit with the
+    /// declaration in its cursor, and the record is written when the run is
+    /// resumed from it or by the next save that lands.
+    pub(crate) fn record_declared_no_action(
+        &mut self,
+        run_id: &crate::lifecycle::RunId,
+        declaration: &crate::no_action::NoActionDeclaration,
+    ) -> Result<(), serde_json::Error> {
+        let transcript_len = self.messages.len();
+        let stored = StoredNoActionRecord {
+            run_id: run_id.clone(),
+            reason: declaration.reason.clone(),
+            transcript_len,
+            binding: no_action_record_binding(
+                &self.id,
+                run_id,
+                declaration.reason.as_str(),
+                transcript_len,
+            ),
+        };
+        let value = serde_json::to_value(stored)?;
+        self.set_metadata_unchecked(SESSION_NO_ACTION_RECORD_KEY, value);
+        Ok(())
+    }
+
+    /// Remove the record of a declared run's end from the live session when
+    /// a run starts. The removal is durable with that run's first save; the
+    /// read does not rest on it ([`Self::no_action_record`]).
+    pub(crate) fn clear_no_action_record(&mut self) {
+        self.remove_metadata_unchecked(SESSION_NO_ACTION_RECORD_KEY);
+    }
+
+    /// This document's no-action record: the id and the declared reason of
+    /// the run that ended by declaring no action, answered while that run
+    /// is the last thing this document's transcript holds
+    /// ([`crate::no_action::NoActionRecord`]).
+    ///
+    /// `None` when nothing is on record that this document is consistent
+    /// with. The stored member is answered only when
+    ///
+    /// - it decodes and its binding verifies for this session, its run, its
+    ///   reason and its place in the transcript (a copy in another session
+    ///   and an edited reason, run or place are not answered);
+    /// - the transcript holds exactly as many messages as when the run
+    ///   ended: whatever a later run saved, a prompt alone included,
+    ///   follows them, so the record is not answered after it; and
+    /// - the latest assistant message that names a run names the record's.
+    ///
+    /// A build that does not know the record keeps the member through its
+    /// own later runs and never removes it; the last two checks are what
+    /// keep the earlier run's reason from being answered for them. This
+    /// build also removes the member when a run starts.
+    ///
+    /// What the answer is not: it is not a statement about a run that left
+    /// nothing in this document. A run that started after the record's and
+    /// has saved nothing (it is still before its first save, it failed
+    /// before it, or its process ended first) is not in the document, and
+    /// the answer still names the earlier run. A session service that reads
+    /// stored documents adds what it knows beside the document
+    /// ([`crate::service::SessionService::read_no_action_record`]). The
+    /// record always names its run: compare
+    /// [`crate::no_action::NoActionRecord::run_id`] with the run you ask
+    /// about. Nor does a consistent record show who wrote it: the binding is
+    /// an unkeyed SHA-256 over the session, the run, the reason word and the
+    /// transcript's length, so whoever can write the stored document can
+    /// write a consistent record. Through this build's API only the
+    /// declared end of a run writes the member.
+    pub fn no_action_record(&self) -> Option<crate::no_action::NoActionRecord> {
+        let stored: StoredNoActionRecord =
+            serde_json::from_value(self.metadata.get(SESSION_NO_ACTION_RECORD_KEY)?.clone())
+                .ok()?;
+        if stored.binding
+            != no_action_record_binding(
+                &self.id,
+                &stored.run_id,
+                stored.reason.as_str(),
+                stored.transcript_len,
+            )
+        {
+            return None;
+        }
+        if self.messages.len() != stored.transcript_len {
+            return None;
+        }
+        let latest_run = self.messages.iter().rev().find_map(|m| match m {
+            Message::BlockAssistant(a) => a.identity.run_id.as_ref(),
+            _ => None,
+        })?;
+        if *latest_run != stored.run_id {
+            return None;
+        }
+        Some(crate::no_action::NoActionRecord::new(
+            stored.run_id,
+            crate::no_action::NoActionDeclaration::new(stored.reason),
+        ))
+    }
+
+    /// The record of `run_id`, when that run ended by declaring no action
+    /// and its record is answered ([`Self::no_action_record`]). A record of
+    /// another run, an earlier one included, is not an answer for `run_id`.
+    pub fn no_action_record_for_run(
+        &self,
+        run_id: &crate::lifecycle::RunId,
+    ) -> Option<crate::no_action::NoActionRecord> {
+        self.no_action_record()?.for_run(run_id)
+    }
+
     /// Whether this session is a deferred template: it carries no messages
     /// and no deferred-turn state. A deferred create that resumes a template
     /// marks its first turn pending, as it does for a new session.
@@ -8361,6 +8778,22 @@ impl Session {
                     .map_err(|error| PendingCallbackBatchError::Malformed(error.to_string()))
             })
             .transpose()
+    }
+
+    /// Does this tool-result tail contain the callback results in the applied
+    /// receipt? Completed siblings may be interleaved with those results.
+    /// This is an accounting observation, not callback admission.
+    pub(crate) fn tail_contains_applied_callback(
+        &self,
+        tail: &[ToolResult],
+    ) -> Result<bool, PendingCallbackBatchError> {
+        let Some(CallbackToolBatchState::Applied { results, .. }) =
+            self.callback_tool_batch_state()?
+        else {
+            return Ok(false);
+        };
+        let mut tail = tail.iter();
+        Ok(!results.is_empty() && results.iter().all(|applied| tail.any(|row| row == applied)))
     }
 
     /// Restore the typed callback batch. A corrupt durable record is a typed
@@ -8751,7 +9184,7 @@ impl Session {
     pub fn transcript_history_state(
         &self,
     ) -> Result<Option<TranscriptHistoryState>, serde_json::Error> {
-        if let Some(state) = self.history_caches.shared_state.get() {
+        if let Some(state) = self.local_state.shared_state.get() {
             return Ok(Some(state.as_ref().clone()));
         }
         self.metadata
@@ -8771,14 +9204,14 @@ impl Session {
     pub fn transcript_history_state_shared(
         &self,
     ) -> Result<Option<std::sync::Arc<TranscriptHistoryState>>, serde_json::Error> {
-        if let Some(state) = self.history_caches.shared_state.get() {
+        if let Some(state) = self.local_state.shared_state.get() {
             return Ok(Some(state));
         }
         let Some(state) = self.transcript_history_state()? else {
             return Ok(None);
         };
         let state = std::sync::Arc::new(state);
-        self.history_caches
+        self.local_state
             .shared_state
             .set(std::sync::Arc::clone(&state));
         Ok(Some(state))
@@ -9021,7 +9454,7 @@ impl Session {
         {
             return Ok(());
         }
-        if self.history_caches.shared_state.get().is_some()
+        if self.local_state.shared_state.get().is_some()
             || self
                 .metadata
                 .contains_key(SESSION_TRANSCRIPT_HISTORY_STATE_KEY)
@@ -9374,7 +9807,7 @@ impl Session {
             updated_at: self.updated_at,
             metadata,
             realtime_transcript: self.realtime_transcript.clone(),
-            history_caches: Box::default(),
+            local_state: Box::default(),
             transcript_history_metadata_validation: TranscriptHistoryMetadataValidation::Validated,
             usage: self.usage.clone(),
             model_routing_control: self.model_routing_control.clone(),
@@ -10218,7 +10651,7 @@ impl Session {
             created_at: now,
             updated_at: now,
             metadata,
-            history_caches: Box::default(),
+            local_state: Box::default(),
             transcript_history_metadata_validation: TranscriptHistoryMetadataValidation::Validated,
             // Usage is this session's own spend. A fork's prefix was paid for
             // by the source; copying the source's lifetime counters made the
@@ -10234,6 +10667,10 @@ impl Session {
             ),
         };
         forked.record_instruction_state_of_copied_rows(self.carries_operator_instruction_facts());
+        // The guidance state travels with the rows the fork copied: a text
+        // the prefix holds is not given to the fork again, a text whose
+        // rows the prefix leaves out is owed once.
+        forked.carry_guidance_state_of_copied_rows(self);
         forked
     }
 
@@ -10421,7 +10858,7 @@ impl Session {
             created_at: now,
             updated_at: now,
             metadata: self.fork_metadata_projection(),
-            history_caches: Box::default(),
+            local_state: Box::default(),
             transcript_history_metadata_validation: TranscriptHistoryMetadataValidation::Validated,
             usage: Usage::default(), // see fork_at: a fork owns only its own spend
             // See `fork_at`: a new identity inherits no handoff log at all,
@@ -10433,6 +10870,9 @@ impl Session {
         // A source without the instruction state holds no entry row, so a
         // fork of one stays O(1).
         forked.record_instruction_state_of_copied_rows(self.carries_operator_instruction_facts());
+        // A whole fork holds every row its source holds, and its guidance
+        // state with them; a source without one keeps the fork O(1).
+        forked.carry_guidance_state_of_copied_rows(self);
         forked
     }
 }
@@ -14134,7 +14574,7 @@ mod tests {
 
         let decoded: Session = serde_json::from_value(document).unwrap();
         let seeded = decoded
-            .history_caches
+            .local_state
             .shared_state
             .get()
             .expect("decode must seed the shared graph parse");
@@ -14162,7 +14602,7 @@ mod tests {
         // A graph-free document must not seed anything.
         let bare: Session =
             serde_json::from_value(serde_json::to_value(Session::new()).unwrap()).unwrap();
-        assert!(bare.history_caches.shared_state.get().is_none());
+        assert!(bare.local_state.shared_state.get().is_none());
     }
 
     /// A `ValidatedTranscriptHistory` is the evidence its consumers stopped
@@ -16720,6 +17160,32 @@ mod tests {
         assert_eq!(session.version(), SESSION_VERSION);
         assert!(session.messages().is_empty());
         assert!(session.created_at() <= session.updated_at());
+    }
+
+    #[test]
+    fn only_the_original_allocation_or_one_of_its_clones_can_claim_the_id() {
+        let session = Session::new();
+        let alias = session.clone();
+        let id = session.id().clone();
+        let wire = serde_json::to_vec(&session).expect("encode the unclaimed seed");
+        let restored: Session = serde_json::from_slice(&wire).expect("read the seed");
+        assert!(restored.fresh_allocation().is_none());
+        assert!(Session::with_id(id.clone()).fresh_allocation().is_none());
+        assert!(session.fork().fresh_allocation().is_none());
+        assert!(session.fork_at(0).fresh_allocation().is_none());
+        let original = session.fresh_allocation().expect("original allocation");
+        assert!(!original.claim_for(&SessionId::new()));
+        assert!(
+            alias
+                .fresh_allocation()
+                .expect("same allocation")
+                .claim_for(&id)
+        );
+        assert!(!original.claim_for(&id));
+        assert_eq!(
+            serde_json::to_vec(&session).expect("encode after claim"),
+            wire
+        );
     }
 
     #[test]
@@ -19863,6 +20329,103 @@ mod tests {
         );
     }
 
+    /// A callback's result that the session cannot keep is staged as the
+    /// tool error that answers its call: the staged document never holds
+    /// the result, it is written and reads back, and the same result handed
+    /// again is the no-op a redelivery is.
+    #[test]
+    fn a_callback_result_the_session_cannot_keep_is_staged_as_a_tool_error() {
+        let nested = |depth: usize| {
+            format!(
+                "{{\"rows\":{}1{}}}",
+                "[".repeat(depth - 1),
+                "]".repeat(depth - 1)
+            )
+        };
+        let structured = |json: String| {
+            ToolResult::with_blocks(
+                "callback-a".to_string(),
+                vec![crate::types::ContentBlock::Structured {
+                    data: serde_json::value::RawValue::from_string(json)
+                        .expect("the text is taken as raw JSON"),
+                }],
+                false,
+            )
+        };
+        let mut with_host_data =
+            ToolResult::new("callback-a".to_string(), "answered".to_string(), false);
+        with_host_data.host_metadata.insert(
+            "example.protocol".to_string(),
+            serde_json::json!({ "$serde_json::private::RawValue": 1, "zz": "private-notes" }),
+        );
+
+        for (case, handed) in [
+            (
+                "structured data with a reserved key behind another key",
+                structured(
+                    r#"{"path":"private-notes","$serde_json::private::RawValue":1}"#.to_string(),
+                ),
+            ),
+            (
+                "structured data nested one level past the bound",
+                structured(nested(crate::MAX_JSON_NESTING + 1)),
+            ),
+            ("structured data nested 200 deep", structured(nested(200))),
+            ("host data with a reserved key", with_host_data),
+        ] {
+            let mut state = SessionDeferredTurnState::default();
+            assert_eq!(
+                state
+                    .try_stage_tool_results(vec![handed.clone()], SystemTime::UNIX_EPOCH)
+                    .expect("the result is staged"),
+                1,
+                "{case}"
+            );
+            let written = serde_json::to_string(&state)
+                .unwrap_or_else(|error| panic!("{case}: the staged state is written: {error}"));
+            // The tool error names the namespace, as every refusal of such a
+            // key does; nothing of the result itself is held: neither the
+            // key's own name nor the data.
+            assert!(
+                !written.contains("RawValue")
+                    && !written.contains("private-notes")
+                    && !written.contains("[[["),
+                "{case}: the staged state holds nothing of the result: {written}"
+            );
+            assert!(
+                written.contains("was not kept"),
+                "{case}: the staged result is the tool error: {written}"
+            );
+            let read_back: SessionDeferredTurnState = serde_json::from_str(&written)
+                .unwrap_or_else(|error| panic!("{case}: the staged state reads back: {error}"));
+            assert_eq!(
+                serde_json::to_string(&read_back).expect("the state is written again"),
+                written,
+                "{case}"
+            );
+            assert_eq!(
+                state
+                    .try_stage_tool_results(vec![handed], SystemTime::UNIX_EPOCH)
+                    .expect("a redelivery is taken"),
+                0,
+                "{case}: the same result handed again stages nothing"
+            );
+        }
+
+        // A result the session keeps is staged as it was handed.
+        let kept = structured(nested(crate::MAX_JSON_NESTING));
+        let mut state = SessionDeferredTurnState::default();
+        assert_eq!(
+            state
+                .try_stage_tool_results(vec![kept], SystemTime::UNIX_EPOCH)
+                .expect("the result is staged"),
+            1
+        );
+        let written = serde_json::to_string(&state).expect("the staged state is written");
+        assert!(written.contains("[[["), "the kept result is staged whole");
+        assert!(!written.contains("was not kept"));
+    }
+
     #[test]
     fn persisted_round_trip_preserves_multiple_systems_anywhere_exactly() {
         let mut session = Session::new();
@@ -21192,6 +21755,49 @@ mod tests {
             .narrowed_with(&broader)
             .expect("no identity conflict");
         assert_eq!(kept.filter(), &state.inherited_base_filter);
+        assert_eq!(kept.witnesses(), &state.filter_witnesses);
+    }
+
+    #[test]
+    fn mixed_inherited_filters_resolve_conflicts_by_the_incoming_filter() {
+        let names = crate::types::ToolNameSet::from_iter(["kept".to_owned()]);
+        let handoff = |filter, provenance| {
+            InheritedToolVisibilityAuthority::from_generated_composition_authority(
+                filter,
+                BTreeMap::from([(
+                    ToolName::from("kept"),
+                    ToolVisibilityWitness {
+                        last_seen_provenance: Some(provenance),
+                    },
+                )]),
+            )
+        };
+        let old =
+            crate::types::ToolProvenance::new(crate::types::ToolSourceKind::Callback, "first");
+        let other =
+            crate::types::ToolProvenance::new(crate::types::ToolSourceKind::Callback, "second");
+        let allow = handoff(ToolFilter::Allow(names.clone()), old.clone());
+        let deny = handoff(ToolFilter::Deny(names.clone()), other);
+        assert_eq!(
+            allow.narrowed_with(&deny),
+            Err(InheritedVisibilityConflict {
+                names: vec![ToolName::from("kept")],
+            })
+        );
+        let result = deny
+            .narrowed_with(&allow)
+            .expect("an incoming allow-list can drop the name");
+        assert_eq!(result.filter(), &ToolFilter::Allow(Default::default()));
+        assert!(result.witnesses().is_empty());
+
+        let attributed =
+            old.with_artifact(crate::types::ToolArtifactRef::new("package", "v2").unwrap());
+        let reattributed = handoff(ToolFilter::Allow(names), attributed);
+        assert_eq!(
+            allow.narrowed_with(&reattributed).unwrap(),
+            allow,
+            "attribution changes neither the tool's source nor its retained witness"
+        );
     }
 
     /// The metadata-only read states exactly what the committed body states:
@@ -21256,6 +21862,48 @@ mod tests {
             );
         }
         assert_eq!(stated, 2, "two sessions state their restrictions");
+    }
+
+    #[test]
+    fn a_same_session_rebuild_needs_its_visibility_record_but_not_its_launch_policy() {
+        let recorded = kept_ceiling_state();
+        let session = session_with_recorded_restrictions(None, Some(recorded.clone()));
+        let from_body = InheritedVisibilityEvidence::from_committed_session(&session).unwrap();
+        let encoded = serde_json::to_vec(&session).unwrap();
+        let document = session_metadata_document_from_slice(&encoded).unwrap();
+        assert_eq!(document.inherited_visibility().unwrap(), from_body);
+        let InheritedVisibilityEvidence::Ceiling(ceiling) = from_body else {
+            panic!("the recorded allow-list is not unrestricted")
+        };
+        assert_eq!(ceiling.filter(), &recorded.inherited_base_filter);
+        assert_eq!(ceiling.witnesses(), &recorded.filter_witnesses);
+        assert_eq!(
+            PredecessorToolRestrictions::from_committed_session(&session),
+            Err(PredecessorRestrictionsError::MissingLaunchPolicy),
+        );
+
+        let mut damaged = recorded;
+        damaged.filter_witnesses.clear();
+        let session = session_with_recorded_restrictions(None, Some(damaged));
+        assert_eq!(
+            InheritedVisibilityEvidence::from_committed_session(&session),
+            Err(PredecessorRestrictionsError::MissingInheritedWitnesses {
+                names: vec![ToolName::from("kept")]
+            }),
+        );
+        assert_eq!(
+            InheritedVisibilityEvidence::from_committed_session(&Session::new()),
+            Err(PredecessorRestrictionsError::MissingVisibilityRecord),
+        );
+        assert_eq!(
+            InheritedVisibilityEvidence::from_committed_session(
+                &session_with_recorded_restrictions(
+                    None,
+                    Some(SessionToolVisibilityState::default()),
+                )
+            ),
+            Ok(InheritedVisibilityEvidence::Unrestricted),
+        );
     }
 
     /// Missing evidence is never read as unrestricted.

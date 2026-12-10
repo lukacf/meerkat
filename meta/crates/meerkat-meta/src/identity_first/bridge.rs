@@ -2645,6 +2645,42 @@ struct InternalBridgeWork<'a> {
     /// The sender label of the explicit human lane's message, which the
     /// member's model reads right before it. Absent on every other lane.
     sender_label: Option<&'a meerkat_mob::SenderLabel>,
+    /// The operator's urgent notice mark of the explicit human lane's
+    /// message, carried to the member's admission. Absent on every other
+    /// lane.
+    operator_notice: Option<meerkat_runtime::OperatorNoticeMark>,
+    /// The request-only context of a scheduled wake's turn, composed by the
+    /// schedule host. Present only on the admission-only lane of a delivery
+    /// that holds a delivery identity.
+    wake_context: Option<&'a meerkat_core::lifecycle::TurnRequestContext>,
+    /// Who waits on the explicit human lane's turn. A person on every
+    /// other lane's delivery too: only a console schedule's fire, which
+    /// rides the explicit human lane, is waited on by no one.
+    waiter: HostHumanWaiter,
+}
+
+/// Who waits on the turn a delivery on the local host-human lane starts: a
+/// person, or no one for a console schedule's fire, which is sent through
+/// that lane as its sender.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HostHumanWaiter {
+    APerson,
+    NoOne,
+}
+
+/// The operation name of [`SessionBridge::deliver_admitted_with_wake_context`]
+/// in its default refusal, which a caller answers by the released delivery.
+pub(crate) const WAKE_CONTEXT_DELIVERY: &str = "deliver_admitted_with_wake_context";
+
+pub(crate) const RECIPIENT_RECEIPT_DELIVERY: &str = "deliver_admitted_with_recipient";
+
+/// The host's one line for a scheduled wake that reached an autonomous
+/// member as the released delivery.
+fn log_wake_context_not_carried(member_id: &MobAgentIdentity) {
+    tracing::info!(
+        member = %member_id,
+        "a scheduled wake reaches an autonomous member without its request-only context: the member's inbox delivery carries none"
+    );
 }
 
 /// Which lane a submission runs in.
@@ -2738,10 +2774,31 @@ async fn project_turn_output(
     }
 }
 
+/// The native result of the one submit that was accepted. In either mode the
+/// receiving generation comes from its receipt, not from resolving the name.
+enum SubmittedBridgeWork {
+    Admitted(meerkat_mob::WorkDeliveryReceipt),
+    Started(meerkat_mob::WorkTurnHandle),
+}
+
+impl SubmittedBridgeWork {
+    fn into_parts(
+        self,
+    ) -> (
+        meerkat_mob::WorkDeliveryReceipt,
+        Option<meerkat_mob::WorkTurnHandle>,
+    ) {
+        match self {
+            Self::Admitted(receipt) => (receipt, None),
+            Self::Started(turn) => (turn.receipt().clone(), Some(turn)),
+        }
+    }
+}
+
 /// Admit one internal bridge delivery.
 ///
-/// [`BridgeSubmitMode::AdmissionOnly`] is the ingress-only path and is
-/// unchanged: it returns as soon as the work is admitted, yielding `None`.
+/// [`BridgeSubmitMode::AdmissionOnly`] returns the native work receipt as
+/// soon as the work is admitted.
 ///
 /// [`BridgeSubmitMode::CompletionBearing`] admits through meerkat's
 /// `start_work_with_mode*` and returns the resulting [`WorkTurnHandle`]
@@ -2764,7 +2821,7 @@ async fn submit_internal_bridge_work(
     handling_mode: HandlingMode,
     deadline: &ActorAdmissionDeadline,
     mode: BridgeSubmitMode,
-) -> Result<Option<meerkat_mob::WorkTurnHandle>, BridgeError> {
+) -> Result<SubmittedBridgeWork, BridgeError> {
     let entry = deadline
         .bound(
             "deliver.get_member",
@@ -2801,11 +2858,35 @@ async fn submit_internal_bridge_work(
     if let Some(label) = work.sender_label {
         spec = spec.with_sender_label(label.clone());
     }
+    // So does the operator's urgent notice mark.
+    if let Some(mark) = work.operator_notice {
+        spec = spec.with_operator_notice(mark);
+    }
+    // A console schedule's fire says that no person waits on it: the
+    // member's turn then keeps the declaration that it takes no action. It
+    // is said of host human input alone: other work keeps the declaration
+    // without it.
+    if work.waiter == HostHumanWaiter::NoOne {
+        spec = spec.as_scheduled_send();
+    }
     // So does its request-only context: the member's runtime input carries
     // it into every model request of the turn and never stores it.
     if let Some(context) = work.request_only_context {
         spec = spec.with_request_only_context(context.clone());
     }
+    // A scheduled wake's context rides the turn where the member's lane
+    // carries one. An autonomous member's inbox carries none and the mob
+    // actor refuses such a submit when it validates it, before anything is
+    // admitted: the work without the context and the context are kept apart
+    // for the wake submit, which makes the released delivery under the same
+    // delivery identity when the actor tells it that refusal.
+    let (spec, wake) = match work.wake_context {
+        Some(context) => (
+            spec.clone().with_transient_turn_context(context.clone()),
+            Some((spec, context)),
+        ),
+        None => (spec, None),
+    };
     if let Some(expected_session) = work.host_human_session {
         if entry.bridge_session_id() != Some(expected_session) {
             return Err(BridgeError::HostHumanInput(
@@ -2842,7 +2923,7 @@ async fn submit_internal_bridge_work(
                     ),
                 )
                 .await?
-                .map(|_| None),
+                .map(SubmittedBridgeWork::Admitted),
             BridgeSubmitMode::CompletionBearing => deadline
                 .bound(
                     "deliver.start_host_human_input",
@@ -2858,7 +2939,7 @@ async fn submit_internal_bridge_work(
                     ),
                 )
                 .await?
-                .map(Some),
+                .map(SubmittedBridgeWork::Started),
         };
         return result.map_err(|error| match error {
             error @ (meerkat_mob::MobError::MemberReloadRequired { .. }
@@ -2939,7 +3020,7 @@ async fn submit_internal_bridge_work(
         // admission-retry decision is settled, so a turn that ran and then
         // failed can never be mistaken for a delivery that never landed and
         // resubmitted - which would run the member's turn twice.
-        return Ok(Some(turn));
+        return Ok(SubmittedBridgeWork::Started(turn));
     }
     // The upstream deadline can skip still-queued work, but cannot retract
     // admission already in progress. Neither deadline proves nonexecution.
@@ -2956,36 +3037,90 @@ async fn submit_internal_bridge_work(
         // dropping it on timeout drops the reply receiver, and the actor
         // skips a SubmitWork whose caller left before dispatch.
         Some(delivery_identity) => match handle.capture_member_delivery_scope(member_id).await {
-            Ok(scope) => deadline
-                .bound(
-                    "deliver.submit_work",
-                    member_id,
-                    handle.submit_work_with_mode_and_delivery_identity_bounded(
-                        &scope,
-                        spec,
-                        handling_mode,
-                        delivery_identity.clone(),
-                        actor_deadline,
-                    ),
-                )
-                .await?
-                .map(|_| None)
-                .map_err(|err| classify_submit_mob_error(member_id, err, deadline)),
-            Err(meerkat_mob::MobError::DeliveryScopeUnavailable { .. }) => deadline
-                .bound(
-                    "deliver.submit_work",
-                    member_id,
-                    handle.submit_work_with_mode_and_delivery_identity(
-                        entry.agent_runtime_id.clone(),
-                        entry.fence_token,
-                        spec,
-                        handling_mode,
-                        delivery_identity.clone(),
-                    ),
-                )
-                .await?
-                .map(|_| None)
-                .map_err(|err| classify_submit_mob_error(member_id, err, deadline)),
+            Ok(scope) => {
+                let submitted = match wake {
+                    Some((released, context)) => deadline
+                        .bound(
+                            "deliver.submit_work",
+                            member_id,
+                            handle.submit_scheduled_wake_bounded(
+                                &scope,
+                                released,
+                                context.clone(),
+                                handling_mode,
+                                delivery_identity.clone(),
+                                actor_deadline,
+                            ),
+                        )
+                        .await?
+                        .map(|(receipt, carried)| {
+                            if carried == meerkat_mob::ScheduledWakeContext::NotCarried {
+                                log_wake_context_not_carried(member_id);
+                            }
+                            receipt
+                        }),
+                    None => {
+                        deadline
+                            .bound(
+                                "deliver.submit_work",
+                                member_id,
+                                handle.submit_work_with_mode_and_delivery_identity_bounded(
+                                    &scope,
+                                    spec,
+                                    handling_mode,
+                                    delivery_identity.clone(),
+                                    actor_deadline,
+                                ),
+                            )
+                            .await?
+                    }
+                };
+                submitted
+                    .map(SubmittedBridgeWork::Admitted)
+                    .map_err(|err| classify_submit_mob_error(member_id, err, deadline))
+            }
+            Err(meerkat_mob::MobError::DeliveryScopeUnavailable { .. }) => {
+                let submitted = match wake {
+                    Some((released, context)) => deadline
+                        .bound(
+                            "deliver.submit_work",
+                            member_id,
+                            handle.submit_scheduled_wake(
+                                entry.agent_runtime_id.clone(),
+                                entry.fence_token,
+                                released,
+                                context.clone(),
+                                handling_mode,
+                                delivery_identity.clone(),
+                            ),
+                        )
+                        .await?
+                        .map(|(receipt, carried)| {
+                            if carried == meerkat_mob::ScheduledWakeContext::NotCarried {
+                                log_wake_context_not_carried(member_id);
+                            }
+                            receipt
+                        }),
+                    None => {
+                        deadline
+                            .bound(
+                                "deliver.submit_work",
+                                member_id,
+                                handle.submit_work_with_mode_and_delivery_identity(
+                                    entry.agent_runtime_id.clone(),
+                                    entry.fence_token,
+                                    spec,
+                                    handling_mode,
+                                    delivery_identity.clone(),
+                                ),
+                            )
+                            .await?
+                    }
+                };
+                submitted
+                    .map(SubmittedBridgeWork::Admitted)
+                    .map_err(|err| classify_submit_mob_error(member_id, err, deadline))
+            }
             Err(err) => Err(classify_submit_mob_error(member_id, err, deadline)),
         },
         None => deadline
@@ -3002,7 +3137,7 @@ async fn submit_internal_bridge_work(
                 ),
             )
             .await?
-            .map(|_| None)
+            .map(SubmittedBridgeWork::Admitted)
             .map_err(|err| classify_submit_mob_error(member_id, err, deadline)),
     }
 }
@@ -3668,6 +3803,13 @@ pub trait GovernedInputBinder: Send + Sync {
 
     /// How long this door waits, in total, for its binds' "not now" answers:
     /// Core's owner-change bound unless the door says otherwise.
+    ///
+    /// Read once per send, when its first bind answered "not now" and the
+    /// wait is about to begin; a send whose first bind binds or refuses
+    /// never reads it. A door that answers what is left of a deadline of its
+    /// own is therefore asked at the wait's start: the wait is armed, in the
+    /// same step, for what is left then, not for what was left when the send
+    /// began.
     fn wait_budget(&self) -> GovernedWaitBudget {
         GovernedWaitBudget::Bounded(meerkat_core::authorization::OWNER_CHANGE_WAIT_BOUND)
     }
@@ -4661,6 +4803,105 @@ impl DeclaredRosterAnswer {
     }
 }
 
+/// Core's preview of one declared identity
+/// ([`SessionBridge::preview_declared_roster`],
+/// `meerkat_mob::DeclaredEntryPreview` in the bridge's vocabulary): what a
+/// declared apply of the same roster would decide for it. Nothing was
+/// decided for the mob by it.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum DeclaredIdentityPreview {
+    /// The verdict Core's MobMachine gives the declaration, as the apply of
+    /// an authoritative composition gets it.
+    Verdict(meerkat_mob::DeclaredEntryVerdict),
+    /// The apply would refuse the identity for a cause no verdict names.
+    Refused(meerkat_mob::DeclaredEntryRefusal),
+    /// The apply would leave the identity as it is, for a typed note.
+    Noted(meerkat_mob::DeclaredEntryNote),
+    /// Core could not decide the declaration: an observation its verdict is
+    /// decided by could not be read, its role does not resolve in the mob's
+    /// definition, or this build does not know Core's answer.
+    Undecided { error: BridgeError },
+}
+
+/// Core's preview of a declared roster
+/// ([`SessionBridge::preview_declared_roster`]).
+#[derive(Debug, Default)]
+#[non_exhaustive]
+pub struct DeclaredRosterPreviewAnswer {
+    /// Each declared identity's preview.
+    pub identities: BTreeMap<AgentIdentity, DeclaredIdentityPreview>,
+    /// The session each declared identity no member holds would be seated on
+    /// by resuming it, as Core's preview observed it: the session an owed
+    /// seat resumes, and the one a held role move is held on. An identity
+    /// with none is seated on a fresh session when its seat is owed.
+    pub resumes: BTreeMap<AgentIdentity, DeclaredIdentityResume>,
+    /// Whether Core's mob read stopped: the previews are then what the
+    /// roster's apply would decide once the mob is resumed, and the mob
+    /// stayed stopped.
+    pub decided_as_resumed: bool,
+}
+
+/// The session Core's preview observed a declared identity no member holds
+/// would be seated on by resuming it
+/// ([`DeclaredRosterPreviewAnswer::resumes`], `meerkat_mob::DeclaredResume`
+/// in the bridge's vocabulary): the observation Core decided the identity's
+/// verdict over.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DeclaredIdentityResume {
+    /// The session: the identity's first-boot `Resume` request's, or the
+    /// archived session Core's MobMachine records for it.
+    pub session_id: meerkat_core::types::SessionId,
+    /// The role the session was last built under, as its owner records it.
+    /// `None` for a session no build created, and for one that records no
+    /// role.
+    pub last_built_under: Option<meerkat_mob::ProfileName>,
+}
+
+impl DeclaredIdentityResume {
+    /// The identity would resume `session_id`, last built under
+    /// `last_built_under`.
+    pub fn new(
+        session_id: meerkat_core::types::SessionId,
+        last_built_under: Option<meerkat_mob::ProfileName>,
+    ) -> Self {
+        Self {
+            session_id,
+            last_built_under,
+        }
+    }
+}
+
+/// Where a session Core's mob records for a member stands at rest
+/// ([`SessionBridge::stored_session_standing`]): whether a start of the mob
+/// would find it to resume.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum StoredSessionStanding {
+    /// No build created the session yet: a seat named it, and the member's
+    /// first wake creates it. No store holds it and none lost it.
+    Unborn,
+    /// Core holds a durable copy of the session.
+    Held,
+    /// A build created the session and Core holds no durable copy of it.
+    Absent,
+}
+
+/// A declared roster as Core takes it (`MobSessionBridge`'s lowering of a
+/// [`DeclaredRosterRequest`]), with what the bridge needs to read Core's
+/// answer by identity.
+struct LoweredDeclaredRoster {
+    /// Core's roster: each identity's declaration, this activation's role
+    /// migrations and the first-boot requests, by member id.
+    core_roster: meerkat_mob::DeclaredRoster,
+    /// The member ids the roster names, with the identity each stands for.
+    named: BTreeMap<MobAgentIdentity, AgentIdentity>,
+    /// The composed builds that did not lower, by member id: each answers
+    /// its identity when Core needs the build.
+    lowering_failures: BTreeMap<MobAgentIdentity, BridgeError>,
+}
+
 /// Where Core's member lifecycle journal of the bridge's mob stands
 /// ([`SessionBridge::member_lifecycle_journal_head`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -5280,8 +5521,13 @@ impl MemberLifecycleFactRecord {
 pub struct MemberLifecycleJournalPage {
     /// The page's facts, in journal order.
     pub records: Vec<MemberLifecycleFactRecord>,
-    /// The cursor of the last journal event the page read, a lifecycle fact
-    /// or not; the cursor it was asked for when it read nothing.
+    /// The cursor to read the next page after: the last journal event the
+    /// page read, a lifecycle fact or not, when the page filled its limit;
+    /// when the page read to the journal's end, the larger of the page's
+    /// own next (its last event, or the cursor it was asked for when it
+    /// read none) and the journal's latest cursor as it was read before the
+    /// page's events (a host's record's, when records are the journal's
+    /// last rows); the cursor it was asked for when nothing lies after it.
     pub next: u64,
 }
 
@@ -5725,6 +5971,55 @@ pub trait SessionBridge: Send + Sync {
         );
         Err(BridgeError::Unsupported {
             operation: "apply_declared_roster",
+        })
+    }
+
+    /// What [`Self::apply_declared_roster`] would decide for each identity
+    /// of `roster`, read without applying it
+    /// (`MobHandle::preview_declared_roster`): Core's MobMachine decides
+    /// each declaration on a copy of its state, with this activation's role
+    /// migrations declared as an apply declares them, and nothing is
+    /// declared, seated, moved, unlisted, journaled or woken. A mob that
+    /// reads stopped is previewed as after its resume and stays stopped
+    /// ([`DeclaredRosterPreviewAnswer::decided_as_resumed`]). The roster's
+    /// `complete` is not read: what a complete roster would unlist is not
+    /// answered. No build is lowered: a preview builds nothing.
+    ///
+    /// Each identity's preview is its own. `Err` only when Core answered no
+    /// identity: a mob that is completed or destroyed, a resume Core does
+    /// not admit now, or a store that cannot be read.
+    ///
+    /// A preview is no decision: no caller may act on it as on an apply's
+    /// answer, and it guarantees nothing of a later apply or start.
+    ///
+    /// The default answers [`BridgeError::Unsupported`]: a bridge that
+    /// cannot reach Core's preview previews nothing. A bridge that wraps
+    /// another forwards it.
+    async fn preview_declared_roster(
+        &self,
+        roster: DeclaredRosterRequest,
+    ) -> Result<DeclaredRosterPreviewAnswer, BridgeError> {
+        let _ = roster;
+        Err(BridgeError::Unsupported {
+            operation: "preview_declared_roster",
+        })
+    }
+
+    /// Where `session_id`, a session Core's mob records for a member, stands
+    /// at rest ([`StoredSessionStanding`]): unborn by Core's own record of
+    /// the seat that named it, held when Core holds a durable copy of it
+    /// (archived sessions included), absent otherwise. Read without the
+    /// session's actor: no member is woken and nothing is written.
+    ///
+    /// The default answers [`BridgeError::Unsupported`]. A bridge that wraps
+    /// another forwards it.
+    async fn stored_session_standing(
+        &self,
+        session_id: &meerkat_core::types::SessionId,
+    ) -> Result<StoredSessionStanding, BridgeError> {
+        let _ = session_id;
+        Err(BridgeError::Unsupported {
+            operation: "stored_session_standing",
         })
     }
 
@@ -6357,6 +6652,45 @@ pub trait SessionBridge: Send + Sync {
         delivery: BridgeDelivery,
     ) -> Result<meerkat_core::types::SessionId, BridgeError>;
 
+    /// Admit once as in [`Self::deliver_admitted`], returning the native
+    /// recipient of that admission and its admission-only session result.
+    /// A bridge that cannot supply the native receipt refuses before delivery.
+    /// Neither the requested runtime alias nor a later lookup is a receipt.
+    async fn deliver_admitted_with_recipient(
+        &self,
+        _runtime_id: &AgentRuntimeId,
+        _delivery: &BridgeDelivery,
+    ) -> Result<(meerkat_mob::WorkDeliveryReceipt, BridgeTurnReceipt), BridgeError> {
+        Err(BridgeError::Unsupported {
+            operation: RECIPIENT_RECEIPT_DELIVERY,
+        })
+    }
+
+    /// [`Self::deliver_admitted`] for a scheduled wake: the same admitted
+    /// delivery, with the request-only context the schedule host composed
+    /// for the turn the wake starts. The context reaches that turn's model
+    /// requests and is never stored in the transcript. A member whose lane
+    /// carries no turn context (an autonomous member's inbox) gets the
+    /// released delivery, under the same delivery identity.
+    ///
+    /// The default refuses typed ([`BridgeError::Unsupported`]) before
+    /// anything is delivered: a bridge that does not carry such a context
+    /// delivers nothing here, and its caller then makes the released
+    /// delivery ([`Self::deliver_admitted`]) under the same delivery
+    /// identity, so a bridge that does not know this method loses nothing.
+    /// A bridge that wraps another forwards it.
+    async fn deliver_admitted_with_wake_context(
+        &self,
+        runtime_id: &AgentRuntimeId,
+        delivery: BridgeDelivery,
+        wake_context: meerkat_core::lifecycle::TurnRequestContext,
+    ) -> Result<meerkat_core::types::SessionId, BridgeError> {
+        let _ = (runtime_id, delivery, wake_context);
+        Err(BridgeError::Unsupported {
+            operation: WAKE_CONTEXT_DELIVERY,
+        })
+    }
+
     /// Explicit local human admission. Custom/remote bridges must opt in;
     /// defaulting to generic work would silently erase conversational intent.
     async fn deliver_host_human_input(
@@ -6370,6 +6704,41 @@ pub trait SessionBridge: Send + Sync {
                 "this session bridge has no local host-human input seam".to_string(),
             ),
         ))
+    }
+
+    /// [`Self::deliver_host_human_input`] for the operator's urgent notice
+    /// ([`meerkat_runtime::OperatorNoticeMark`]): the member's admission
+    /// takes `delivery` as a notice carrying `mark`. A bridge must opt in:
+    /// the default refuses, so a bridge that cannot carry the mark to the
+    /// member's admission never delivers the content as ordinary work.
+    async fn deliver_host_human_operator_notice(
+        &self,
+        _runtime_id: &AgentRuntimeId,
+        _expected_session: &meerkat_core::SessionId,
+        _delivery: BridgeDelivery,
+        _mark: meerkat_runtime::OperatorNoticeMark,
+    ) -> Result<meerkat_core::SessionId, BridgeError> {
+        Err(BridgeError::HostHumanInput(
+            HostHumanInputError::Unsupported(
+                "this session bridge carries no urgent notice to a member".to_string(),
+            ),
+        ))
+    }
+
+    /// [`Self::deliver_host_human_input`] for a console schedule's fire: a
+    /// send through the host-human seam that no person waits on, so the
+    /// member's turn may end by declaring that it takes no action. The
+    /// default delivers `delivery` as [`Self::deliver_host_human_input`]
+    /// does: a bridge that cannot say so to the member's admission still
+    /// delivers the fire, as a send a person waits on, and never loses it.
+    async fn deliver_host_human_scheduled_send(
+        &self,
+        runtime_id: &AgentRuntimeId,
+        expected_session: &meerkat_core::SessionId,
+        delivery: BridgeDelivery,
+    ) -> Result<meerkat_core::SessionId, BridgeError> {
+        self.deliver_host_human_input(runtime_id, expected_session, delivery)
+            .await
     }
 
     /// Capture the native delivery scope of the member bound to
@@ -8771,6 +9140,61 @@ impl MobSessionBridge {
         }
     }
 
+    /// `roster` as Core's declared apply and its preview take it: each
+    /// identity's declaration ([`Self::declared_entry`]), this activation's
+    /// role migrations for the identities the roster lists, and the
+    /// roster's first-boot requests, by member id. The apply and the preview
+    /// lower a roster here, so a preview asks Core what the apply would ask.
+    fn lowered_declared_roster(&self, roster: DeclaredRosterRequest) -> LoweredDeclaredRoster {
+        let DeclaredRosterRequest {
+            identities,
+            complete,
+            first_boot_requests,
+        } = roster;
+        // The member ids the roster names, with the identity each stands
+        // for: Core answers by member id.
+        let mut named = BTreeMap::new();
+        // A composed build that does not lower declares the identity's
+        // lifecycle facts only, so a complete roster still lists it; its
+        // lowering failure answers the identity when Core needs the build.
+        let mut lowering_failures = BTreeMap::new();
+        let mut entries = Vec::with_capacity(identities.len());
+        let mut migrations = Vec::new();
+        for declared in &identities {
+            let identity = declared.spec.identity.clone();
+            let member = member_id_for_identity(&identity);
+            let (entry, lowering_failure) = self.declared_entry(declared);
+            if let Some(error) = lowering_failure {
+                lowering_failures.insert(member.clone(), error);
+            }
+            if let Some(from) =
+                declared_role_migration_in(&self.role_migration_declarations, &identity)
+            {
+                migrations.push((member.clone(), from));
+            }
+            named.insert(member, identity);
+            entries.push(entry);
+        }
+        let mut core_roster = if complete {
+            meerkat_mob::DeclaredRoster::complete(entries)
+        } else {
+            meerkat_mob::DeclaredRoster::partial(entries)
+        };
+        for (member, from) in migrations {
+            core_roster = core_roster.with_role_migration(member, from);
+        }
+        for (identity, request) in first_boot_requests {
+            let member = member_id_for_identity(&identity);
+            named.entry(member.clone()).or_insert(identity);
+            core_roster = core_roster.with_first_boot_request(member, request);
+        }
+        LoweredDeclaredRoster {
+            core_roster,
+            named,
+            lowering_failures,
+        }
+    }
+
     /// The custody a seat of `member`'s name holds, as Core's API asks for
     /// it: `(entry custody, created custody)`. A seat takes an identity
     /// entry's name only with the custody of that entry
@@ -9898,48 +10322,11 @@ impl SessionBridge for MobSessionBridge {
         &self,
         roster: DeclaredRosterRequest,
     ) -> Result<DeclaredRosterAnswer, BridgeError> {
-        let DeclaredRosterRequest {
-            identities,
-            complete,
-            first_boot_requests,
-        } = roster;
-        // The member ids the roster names, with the identity each stands
-        // for: Core answers by member id.
-        let mut named = BTreeMap::new();
-        // A composed build that does not lower declares the identity's
-        // lifecycle facts only, so a complete roster still lists it; its
-        // lowering failure answers the identity when Core needs the build.
-        let mut lowering_failures = BTreeMap::new();
-        let mut entries = Vec::with_capacity(identities.len());
-        let mut migrations = Vec::new();
-        for declared in &identities {
-            let identity = declared.spec.identity.clone();
-            let member = member_id_for_identity(&identity);
-            let (entry, lowering_failure) = self.declared_entry(declared);
-            if let Some(error) = lowering_failure {
-                lowering_failures.insert(member.clone(), error);
-            }
-            if let Some(from) =
-                declared_role_migration_in(&self.role_migration_declarations, &identity)
-            {
-                migrations.push((member.clone(), from));
-            }
-            named.insert(member, identity);
-            entries.push(entry);
-        }
-        let mut core_roster = if complete {
-            meerkat_mob::DeclaredRoster::complete(entries)
-        } else {
-            meerkat_mob::DeclaredRoster::partial(entries)
-        };
-        for (member, from) in migrations {
-            core_roster = core_roster.with_role_migration(member, from);
-        }
-        for (identity, request) in first_boot_requests {
-            let member = member_id_for_identity(&identity);
-            named.entry(member.clone()).or_insert(identity);
-            core_roster = core_roster.with_first_boot_request(member, request);
-        }
+        let LoweredDeclaredRoster {
+            core_roster,
+            named,
+            mut lowering_failures,
+        } = self.lowered_declared_roster(roster);
         let outcome = Box::pin(self.handle.apply_declared_roster(core_roster))
             .await
             .map_err(|error| match error {
@@ -10012,6 +10399,90 @@ impl SessionBridge for MobSessionBridge {
             })
             .collect();
         Ok(answer)
+    }
+
+    async fn preview_declared_roster(
+        &self,
+        roster: DeclaredRosterRequest,
+    ) -> Result<DeclaredRosterPreviewAnswer, BridgeError> {
+        // A build that does not lower is no concern of a preview: no member
+        // is built from it.
+        let LoweredDeclaredRoster {
+            core_roster, named, ..
+        } = self.lowered_declared_roster(roster);
+        let preview = Box::pin(self.handle.preview_declared_roster(core_roster))
+            .await
+            .map_err(|error| spawn_bridge_error("preview_declared_roster", &error))?;
+        let mut answer = DeclaredRosterPreviewAnswer {
+            identities: BTreeMap::new(),
+            resumes: BTreeMap::new(),
+            decided_as_resumed: preview.decided_as_resumed,
+        };
+        let identity_named = |member: &MobAgentIdentity| {
+            named
+                .get(member)
+                .cloned()
+                .or_else(|| identity_of_member(member))
+        };
+        for (member, resume) in preview.resumes {
+            if let Some(identity) = identity_named(&member) {
+                answer.resumes.insert(
+                    identity,
+                    DeclaredIdentityResume::new(resume.session_id, resume.last_built_under),
+                );
+            }
+        }
+        for (member, entry) in preview.entries {
+            let Some(identity) = identity_named(&member) else {
+                tracing::warn!(
+                    %member,
+                    "Core previewed a declaration for a member id that names no identity; the \
+                     preview is dropped"
+                );
+                continue;
+            };
+            let previewed = match entry {
+                meerkat_mob::DeclaredEntryPreview::Verdict(verdict) => {
+                    DeclaredIdentityPreview::Verdict(verdict)
+                }
+                meerkat_mob::DeclaredEntryPreview::Refused(refusal) => {
+                    DeclaredIdentityPreview::Refused(refusal)
+                }
+                meerkat_mob::DeclaredEntryPreview::Noted(note) => {
+                    DeclaredIdentityPreview::Noted(note)
+                }
+                meerkat_mob::DeclaredEntryPreview::Undecided(error) => {
+                    DeclaredIdentityPreview::Undecided {
+                        error: spawn_bridge_error("preview_declared_roster", &error),
+                    }
+                }
+                // An answer a later Core gives: this build does not read it.
+                _ => DeclaredIdentityPreview::Undecided {
+                    error: BridgeError::Mob(format!(
+                        "Core previewed the declaration of {identity} with an answer this build \
+                         does not know"
+                    )),
+                },
+            };
+            answer.identities.insert(identity, previewed);
+        }
+        Ok(answer)
+    }
+
+    async fn stored_session_standing(
+        &self,
+        session_id: &meerkat_core::types::SessionId,
+    ) -> Result<StoredSessionStanding, BridgeError> {
+        // Core's own record of the seat first: a session no build created is
+        // never read as lost from its absence.
+        if self.handle.session_unborn(session_id) {
+            return Ok(StoredSessionStanding::Unborn);
+        }
+        Ok(if self.durable_session_held(session_id).await? {
+            StoredSessionStanding::Held
+        } else {
+            StoredSessionStanding::Absent
+        })
     }
 
     async fn rotate_member(
@@ -11342,16 +11813,70 @@ impl SessionBridge for MobSessionBridge {
         runtime_id: &AgentRuntimeId,
         delivery: BridgeDelivery,
     ) -> Result<meerkat_core::types::SessionId, BridgeError> {
-        // Admission-only: no turn is in flight, so the receipt's completion is
-        // an immediate Ok and propagating the resolution result here drops
-        // nothing. Identical to the pre-receipt behaviour.
-        let receipt = self
+        // The released method returns only the session. If a receiving
+        // host called it through an older forwarding bridge, preserve the
+        // actual admission before resolving that result.
+        let forwarded = crate::cross_mob_source::ForwardedPlainReceipt::for_call(
+            &self.handle,
+            runtime_id,
+            &delivery,
+        );
+        let (admitted, receipt) = self
             .deliver_admitted_inner(
                 runtime_id,
                 delivery,
                 BridgeSubmitMode::AdmissionOnly,
                 None,
                 ReceiptOutput::Terminal,
+                None,
+                None,
+                HostHumanWaiter::APerson,
+            )
+            .await
+            .map_err(BridgeError::from)?;
+        if let Some(forwarded) = forwarded {
+            forwarded.record(&admitted);
+        }
+        receipt.wait().await.map_err(BridgeError::from)
+    }
+
+    async fn deliver_admitted_with_recipient(
+        &self,
+        runtime_id: &AgentRuntimeId,
+        delivery: &BridgeDelivery,
+    ) -> Result<(meerkat_mob::WorkDeliveryReceipt, BridgeTurnReceipt), BridgeError> {
+        self.deliver_admitted_inner(
+            runtime_id,
+            delivery.clone(),
+            BridgeSubmitMode::AdmissionOnly,
+            None,
+            ReceiptOutput::Terminal,
+            None,
+            None,
+            HostHumanWaiter::APerson,
+        )
+        .await
+        .map_err(BridgeError::from)
+    }
+
+    async fn deliver_admitted_with_wake_context(
+        &self,
+        runtime_id: &AgentRuntimeId,
+        delivery: BridgeDelivery,
+        wake_context: meerkat_core::lifecycle::TurnRequestContext,
+    ) -> Result<meerkat_core::types::SessionId, BridgeError> {
+        // The admission-only delivery of `deliver_admitted`, with the wake's
+        // context on the work the member's turn is started from.
+        let (_, receipt) = self
+            .deliver_admitted_inner(
+                runtime_id,
+                delivery,
+                BridgeSubmitMode::AdmissionOnly,
+                None,
+                ReceiptOutput::Terminal,
+                None,
+                Some(&wake_context),
+                HostHumanWaiter::APerson,
             )
             .await
             .map_err(BridgeError::from)?;
@@ -11480,13 +12005,61 @@ impl SessionBridge for MobSessionBridge {
         expected_session: &meerkat_core::SessionId,
         delivery: BridgeDelivery,
     ) -> Result<meerkat_core::SessionId, BridgeError> {
-        let receipt = self
+        let (_, receipt) = self
             .deliver_admitted_inner(
                 runtime_id,
                 delivery,
                 BridgeSubmitMode::AdmissionOnly,
                 Some(expected_session),
                 ReceiptOutput::Terminal,
+                None,
+                None,
+                HostHumanWaiter::APerson,
+            )
+            .await
+            .map_err(BridgeError::from)?;
+        receipt.wait().await.map_err(BridgeError::from)
+    }
+
+    async fn deliver_host_human_scheduled_send(
+        &self,
+        runtime_id: &AgentRuntimeId,
+        expected_session: &meerkat_core::SessionId,
+        delivery: BridgeDelivery,
+    ) -> Result<meerkat_core::SessionId, BridgeError> {
+        let (_, receipt) = self
+            .deliver_admitted_inner(
+                runtime_id,
+                delivery,
+                BridgeSubmitMode::AdmissionOnly,
+                Some(expected_session),
+                ReceiptOutput::Terminal,
+                None,
+                None,
+                HostHumanWaiter::NoOne,
+            )
+            .await
+            .map_err(BridgeError::from)?;
+        receipt.wait().await.map_err(BridgeError::from)
+    }
+
+    async fn deliver_host_human_operator_notice(
+        &self,
+        runtime_id: &AgentRuntimeId,
+        expected_session: &meerkat_core::SessionId,
+        delivery: BridgeDelivery,
+        mark: meerkat_runtime::OperatorNoticeMark,
+    ) -> Result<meerkat_core::SessionId, BridgeError> {
+        let (_, receipt) = self
+            .deliver_admitted_inner(
+                runtime_id,
+                delivery,
+                BridgeSubmitMode::AdmissionOnly,
+                Some(expected_session),
+                ReceiptOutput::Terminal,
+                Some(mark),
+                None,
+                HostHumanWaiter::APerson,
             )
             .await
             .map_err(BridgeError::from)?;
@@ -11517,8 +12090,12 @@ impl SessionBridge for MobSessionBridge {
             BridgeSubmitMode::CompletionBearing,
             None,
             ReceiptOutput::Terminal,
+            None,
+            None,
+            HostHumanWaiter::APerson,
         )
         .await
+        .map(|(_, receipt)| receipt)
     }
 
     fn tracks_turn_output(&self) -> bool {
@@ -11653,8 +12230,12 @@ impl SessionBridge for MobSessionBridge {
             BridgeSubmitMode::CompletionBearing,
             None,
             ReceiptOutput::TurnOutput,
+            None,
+            None,
+            HostHumanWaiter::APerson,
         )
         .await
+        .map(|(_, receipt)| receipt)
     }
 
     async fn checkpoint_session(
@@ -11995,6 +12576,7 @@ impl MobSessionBridge {
     /// verb is used; every other step - budget, stale-state repair and retry,
     /// session resolution - is common by construction so the two lanes cannot
     /// drift.
+    #[allow(clippy::too_many_arguments)]
     async fn deliver_admitted_inner(
         &self,
         runtime_id: &AgentRuntimeId,
@@ -12002,7 +12584,31 @@ impl MobSessionBridge {
         mode: BridgeSubmitMode,
         host_human_session: Option<&meerkat_core::SessionId>,
         output: ReceiptOutput,
-    ) -> Result<BridgeTurnReceipt, BridgeAdmissionError> {
+        operator_notice: Option<meerkat_runtime::OperatorNoticeMark>,
+        wake_context: Option<&meerkat_core::lifecycle::TurnRequestContext>,
+        waiter: HostHumanWaiter,
+    ) -> Result<(meerkat_mob::WorkDeliveryReceipt, BridgeTurnReceipt), BridgeAdmissionError> {
+        // A send no one waits on is a console schedule's fire, which rides
+        // the local host-human lane alone. On any other work the statement
+        // changes nothing, so a delivery that makes it there is refused
+        // here, before anything is submitted.
+        if waiter == HostHumanWaiter::NoOne && host_human_session.is_none() {
+            return Err(BridgeAdmissionError::InvalidInput(
+                "a scheduled send is carried only on the local host-human lane".to_string(),
+            ));
+        }
+        // The operator's urgent notice rides the local host-human lane
+        // alone, and never steers.
+        if operator_notice.is_some() && host_human_session.is_none() {
+            return Err(BridgeAdmissionError::InvalidInput(
+                "an urgent notice is carried only on the local host-human lane".to_string(),
+            ));
+        }
+        if operator_notice.is_some() && delivery.handling_mode == HandlingMode::Steer {
+            return Err(BridgeAdmissionError::InvalidInput(
+                crate::operator_notice::STEER_REFUSAL.to_string(),
+            ));
+        }
         // Validated before anything is submitted, so an invalid projection can
         // never cost an admitted turn.
         let output_spec = match output {
@@ -12045,6 +12651,17 @@ impl MobSessionBridge {
                 "a sender label is carried only on the local host-human lane".to_string(),
             ));
         }
+        if wake_context.is_some()
+            && (host_human_session.is_some()
+                || mode != BridgeSubmitMode::AdmissionOnly
+                || delivery_identity.is_none())
+        {
+            return Err(BridgeAdmissionError::InvalidInput(
+                "a wake's context is carried only by an admission-only delivery that holds a \
+                 delivery identity"
+                    .to_string(),
+            ));
+        }
         let mid = self.member_id_for_runtime_id(runtime_id).await?;
         // One admission budget for the whole attempt, shared by every actor
         // round trip below: the serialized hops must not each cost a budget.
@@ -12083,7 +12700,7 @@ impl MobSessionBridge {
         // Bound BY the match, not pre-initialised: every arm either yields the
         // handle or returns, so there is no state in which a turn was admitted
         // and `pending_turn` does not hold its handle.
-        let pending_turn: Option<meerkat_mob::WorkTurnHandle> = match submit_internal_bridge_work(
+        let (admitted, pending_turn) = match submit_internal_bridge_work(
             &self.handle,
             &mid,
             InternalBridgeWork {
@@ -12097,6 +12714,9 @@ impl MobSessionBridge {
                 requester,
                 request_only_context,
                 sender_label,
+                operator_notice,
+                wake_context,
+                waiter,
             },
             handling_mode,
             &deadline,
@@ -12104,7 +12724,7 @@ impl MobSessionBridge {
         )
         .await
         {
-            Ok(turn) => turn,
+            Ok(submitted) => submitted.into_parts(),
             // A blocked actor is not stale runtime state: keep the typed
             // timeout instead of routing it into member repair (which cannot
             // unblock an actor) or laundering it into `Mob(String)` below.
@@ -12174,14 +12794,13 @@ impl MobSessionBridge {
             )
             .await;
 
-        match (pending_turn, output_spec) {
+        let receipt = match (pending_turn, output_spec) {
             // The LLM turn and its own output. Awaited by the CALLER, after it
             // has released whatever lock it holds.
-            (Some(turn), Some(spec)) => Ok(BridgeTurnReceipt::with_output(
-                session_result,
-                project_turn_output(turn, spec),
-            )),
-            (pending_turn, _) => Ok(BridgeTurnReceipt::new(session_result, async move {
+            (Some(turn), Some(spec)) => {
+                BridgeTurnReceipt::with_output(session_result, project_turn_output(turn, spec))
+            }
+            (pending_turn, _) => BridgeTurnReceipt::new(session_result, async move {
                 match pending_turn {
                     // The LLM turn. Awaited by the CALLER, after it has
                     // released whatever lock it holds - never here, never
@@ -12190,8 +12809,9 @@ impl MobSessionBridge {
                     // Admission-only: nothing to wait for.
                     None => Ok::<(), String>(()),
                 }
-            })),
-        }
+            }),
+        };
+        Ok((admitted, receipt))
     }
 }
 
@@ -12305,6 +12925,20 @@ impl SessionBridge for super::PublicSessionBridge {
         roster: DeclaredRosterRequest,
     ) -> Result<DeclaredRosterAnswer, BridgeError> {
         self.bridge.apply_declared_roster(roster).await
+    }
+
+    async fn preview_declared_roster(
+        &self,
+        roster: DeclaredRosterRequest,
+    ) -> Result<DeclaredRosterPreviewAnswer, BridgeError> {
+        self.bridge.preview_declared_roster(roster).await
+    }
+
+    async fn stored_session_standing(
+        &self,
+        session_id: &meerkat_core::types::SessionId,
+    ) -> Result<StoredSessionStanding, BridgeError> {
+        self.bridge.stored_session_standing(session_id).await
     }
 
     async fn rotate_member(
@@ -12572,6 +13206,27 @@ impl SessionBridge for super::PublicSessionBridge {
         self.bridge.deliver_admitted(runtime_id, delivery).await
     }
 
+    async fn deliver_admitted_with_recipient(
+        &self,
+        runtime_id: &AgentRuntimeId,
+        delivery: &BridgeDelivery,
+    ) -> Result<(meerkat_mob::WorkDeliveryReceipt, BridgeTurnReceipt), BridgeError> {
+        self.bridge
+            .deliver_admitted_with_recipient(runtime_id, delivery)
+            .await
+    }
+
+    async fn deliver_admitted_with_wake_context(
+        &self,
+        runtime_id: &AgentRuntimeId,
+        delivery: BridgeDelivery,
+        wake_context: meerkat_core::lifecycle::TurnRequestContext,
+    ) -> Result<meerkat_core::types::SessionId, BridgeError> {
+        self.bridge
+            .deliver_admitted_with_wake_context(runtime_id, delivery, wake_context)
+            .await
+    }
+
     async fn deliver_host_human_input(
         &self,
         runtime_id: &AgentRuntimeId,
@@ -12580,6 +13235,29 @@ impl SessionBridge for super::PublicSessionBridge {
     ) -> Result<meerkat_core::SessionId, BridgeError> {
         self.bridge
             .deliver_host_human_input(runtime_id, expected_session, delivery)
+            .await
+    }
+
+    async fn deliver_host_human_operator_notice(
+        &self,
+        runtime_id: &AgentRuntimeId,
+        expected_session: &meerkat_core::SessionId,
+        delivery: BridgeDelivery,
+        mark: meerkat_runtime::OperatorNoticeMark,
+    ) -> Result<meerkat_core::SessionId, BridgeError> {
+        self.bridge
+            .deliver_host_human_operator_notice(runtime_id, expected_session, delivery, mark)
+            .await
+    }
+
+    async fn deliver_host_human_scheduled_send(
+        &self,
+        runtime_id: &AgentRuntimeId,
+        expected_session: &meerkat_core::SessionId,
+        delivery: BridgeDelivery,
+    ) -> Result<meerkat_core::SessionId, BridgeError> {
+        self.bridge
+            .deliver_host_human_scheduled_send(runtime_id, expected_session, delivery)
             .await
     }
 
@@ -12891,6 +13569,7 @@ impl SessionBridge for super::PublicSessionBridge {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[allow(clippy::expect_used, clippy::panic)]
 mod tests {
     use std::sync::Arc;
@@ -16509,7 +17188,11 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    /// The clock is paused: it moves only while the first hop waits its
+    /// budget out, so the two further hops take no time however late the
+    /// row's thread runs, and a hop that armed the deadline again would
+    /// move the clock by a whole budget.
+    #[tokio::test(start_paused = true)]
     async fn serialized_round_trips_share_one_budget() {
         // The delivery path makes three or four serialized round trips; a
         // per-call timeout would cost a full budget each and make the
@@ -17027,6 +17710,7 @@ mod tests {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 mod scoped_classification_tests {
     use super::{
         ScopeMismatch, ScopedDeliveryError, ScopedRetireError, classify_scoped_retire_mob_error,
@@ -17160,5 +17844,62 @@ mod scoped_classification_tests {
             );
             assert!(!refusal.admission_possible(), "{refusal:?}");
         }
+    }
+}
+
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
+#[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+mod tool_overrides_registered_digest_tests {
+    //! Two digests name a store-owned agent, and a change of its tool
+    //! overrides alone moves one of them.
+    //!
+    //! The digest every surface names for an agent is Core's digest of its
+    //! row's spec, and the row holds the agent's tool overrides: a change
+    //! of them alone moves it. The row an identity runtime REGISTERS for
+    //! the agent is a `DurableAgentSpec`, which has no member for them, so
+    //! [`registered_spec_digest`] of the registered row stays as it was
+    //! and the send-time spec check does not see such a change. That is
+    //! the accepted cost of leaving `DurableAgentSpec` as it is: this row
+    //! pins it, so it is visible and cannot change unnoticed.
+
+    use super::super::types::registered_spec_digest;
+    use super::{AgentIdentity, durable_spec_of_created};
+    use crate::identity_creation::{Requester, ToolOverridesRequest};
+
+    #[test]
+    fn a_tools_only_change_moves_the_row_digest_and_not_the_registered_spec_digest() {
+        let identity = AgentIdentity::parse("desk").expect("an identity");
+        let before = meerkat_mob::CreatedIdentitySpec::new("desk", "worker")
+            .with_display_name("Desk")
+            .with_additional_instructions(vec!["Be brief.".to_owned()]);
+        let memory_on = ToolOverridesRequest::of([("memory", "enable")])
+            .normalized(
+                &Requester::Host {
+                    surface: "rpc".to_owned(),
+                },
+                "set.tool_overrides",
+            )
+            .expect("a storable override");
+        // The row as the family's write leaves it: Core's value of the
+        // same overrides in the row's member.
+        let mut after = before.clone();
+        after.tool_overrides = memory_on.to_core();
+        assert!(!after.tool_overrides.is_inherit(), "the row holds them");
+
+        assert_ne!(
+            after.spec_digest().expect("a digest"),
+            before.spec_digest().expect("a digest"),
+            "the digest every surface names moves with the overrides"
+        );
+        let registered = |row: meerkat_mob::CreatedIdentitySpec| {
+            let spec = durable_spec_of_created(identity.clone(), row);
+            registered_spec_digest(&spec).expect("a digest")
+        };
+        assert_eq!(
+            registered(after),
+            registered(before),
+            "the registered row has no member for the overrides"
+        );
     }
 }

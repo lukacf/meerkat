@@ -1,4 +1,5 @@
 import { cleanup, fireEvent, render, within } from "@testing-library/react";
+import type { ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AgentDirectoryProvider } from "../panel-kit";
 import { ConversationPresentationProvider, ConversationRowStateScope } from "./presentation-policy";
@@ -15,7 +16,7 @@ import {
 import { normalizePendingApproval, type PendingApprovalSnapshot } from "../../../console-core/src/pending-approvals";
 import { ApprovalAttention } from "./approval-card";
 import { ConversationApprovals } from "./conversation-approvals";
-import { ConversationQuestionSets, QuestionSetCard, QuestionSetList, QuestionSetsProvider, type QuestionSetCardProps } from "./question-set-card";
+import { ConversationQuestionSets, QuestionSetCard, QuestionSetList, QuestionSetsProvider, questionReceiptPlacement, type QuestionSetCardProps } from "./question-set-card";
 
 afterEach(cleanup);
 
@@ -105,9 +106,9 @@ describe("QuestionSetCard", () => {
   it("offers free text only where the agent allowed it, behind a last choice that reveals the field", () => {
     const { view } = show();
     const [region, start] = groups(view);
-    expect(within(region).queryByRole("radio", { name: "Something else" })).toBeNull();
+    expect(within(region).queryByRole("radio", { name: "Write my own reply" })).toBeNull();
     const radios = within(start).getAllByRole("radio");
-    expect(radios[radios.length - 1]).toBe(within(start).getByRole("radio", { name: "Something else" }));
+    expect(radios[radios.length - 1]).toBe(within(start).getByRole("radio", { name: "Write my own reply" }));
     expect(view.queryByRole("textbox")).toBeNull();
     fireEvent.click(radios[radios.length - 1]);
     expect(view.getByRole("textbox", { name: "Your answer to: When should it start?" })).toBeTruthy();
@@ -115,12 +116,34 @@ describe("QuestionSetCard", () => {
     expect(view.queryByRole("textbox")).toBeNull();
   });
 
+  it("sends the written reply without selecting a preset and keeps the actual text in the request", () => {
+    const set = questions();
+    const { view, onAnswer } = show({ set });
+    fireEvent.click(radio(view, "Write my own reply"));
+    const text = "  Wednesday, after review.\nKeep the café open.  ";
+    fireEvent.change(view.getByRole("textbox"), { target: { value: text } });
+    expect(send(view).disabled).toBe(false);
+    expect(radio(view, /^Europe/).checked).toBe(false);
+    expect(radio(view, "Now").checked).toBe(false);
+    expect(radio(view, "Tonight").checked).toBe(false);
+    fireEvent.click(send(view));
+    expect(onAnswer).toHaveBeenCalledExactlyOnceWith(PENDING_ID, {
+      "q-start": { kind: "free_text", text },
+    });
+    expect(questionSetAnswerParams(set, onAnswer.mock.calls[0][1])).toEqual({
+      pending_id: PENDING_ID,
+      decision: "approve",
+      presented_digest: DIGEST,
+      answers: [{ question_id: "q-start", answer: { kind: "free_text", text: text.trim() } }],
+    });
+  });
+
   it("sends once a question has an answer, and not while a selected free text is empty or too long", () => {
     const { view, onAnswer } = show();
     expect(send(view).disabled).toBe(true);
     fireEvent.click(radio(view, /^Europe/));
     expect(send(view).disabled).toBe(false);
-    fireEvent.click(radio(view, "Something else"));
+    fireEvent.click(radio(view, "Write my own reply"));
     expect(send(view).disabled).toBe(true);
     const field = view.getByRole("textbox") as HTMLTextAreaElement;
     fireEvent.change(field, { target: { value: "   " } });
@@ -271,6 +294,7 @@ describe("QuestionSetCard", () => {
   it.each([
     ["not_accepted", true],
     ["not_taken", true],
+    ["field_invalid", true],
     ["subject_changed", false],
     ["not_eligible", false],
     ["approver_unauthenticated", false],
@@ -334,6 +358,164 @@ describe("QuestionSetCard", () => {
     expect(send(view).disabled).toBe(true);
     expect(dismiss(view).disabled).toBe(true);
     expect((view.getAllByRole("radio") as HTMLInputElement[]).every((input) => input.disabled)).toBe(true);
+  });
+
+  /** The gateway's refusal of a reply at fault in one field, as the
+   * resource reads it. */
+  const fieldRefusal = (field: Record<string, unknown>, reason: string, message = "the gateway's own sentence") => questionSetRefusal(
+    Object.assign(new Error(message), { rpcError: { code: -32602, message, data: { kind: "decision_field_invalid", field, reason } } }),
+  )!;
+  /** The card of a reply as the resource holds it: sending, then refused. */
+  function refuse(shown: ReturnType<typeof show>, set: QuestionSet, refusal: ReturnType<typeof fieldRefusal>) {
+    const answers = shown.onAnswer.mock.calls[shown.onAnswer.mock.calls.length - 1][1];
+    for (const decision of [
+      { phase: "submitting", action: "answer", answers },
+      { phase: "refused", action: "answer", answers, refusal, error: refusal.words },
+    ] satisfies QuestionSetDecisionState[]) {
+      shown.view.rerender(
+        <AgentDirectoryProvider directory={directory}>
+          <QuestionSetCard set={set} resourceStatus="ready" decision={decision} onAnswer={shown.onAnswer} onDismiss={shown.onDismiss} />
+        </AgentDirectoryProvider>,
+      );
+    }
+  }
+
+  it("marks the question whose written reply the gateway named, keeps the draft, and sends the corrected reply from the same card", () => {
+    const set = questions();
+    const shown = show({ set });
+    const { view, card, onAnswer } = shown;
+    fireEvent.click(radio(view, /^Europe/));
+    fireEvent.click(radio(view, "Write my own reply"));
+    fireEvent.change(view.getByRole("textbox"), { target: { value: "After the freeze" } });
+    fireEvent.click(send(view));
+    refuse(shown, set, fieldRefusal({ name: "answer", question_id: "q-start" }, "free_text_too_long"));
+    expect(card.dataset.state).toBe("refused");
+    expect(view.getByRole("status").textContent).toBe("Not accepted");
+    expect(view.getByTestId(`question-set-sentence:${PENDING_ID}`).textContent)
+      .toBe("Part of this reply was not accepted, so nothing was sent. Correct it, then send again.");
+    // Only the named question is marked: what to correct stands under its
+    // prompt and describes the group and the written reply.
+    const [region, start] = groups(view);
+    expect(region.dataset.refused).toBeUndefined();
+    expect(region.hasAttribute("aria-describedby")).toBe(false);
+    expect(start.dataset.refused).toBe("true");
+    const words = view.getByTestId(`question-refused:${PENDING_ID}:q-start`);
+    expect(words.textContent).toBe("The written reply is too long: it may hold at most 280 bytes. Shorten it, then send again.");
+    expect(start.contains(words)).toBe(true);
+    expect(start.getAttribute("aria-describedby")).toBe(words.id);
+    const field = view.getByRole("textbox") as HTMLTextAreaElement;
+    expect(field.getAttribute("aria-invalid")).toBe("true");
+    expect(field.getAttribute("aria-describedby")).toBe(words.id);
+    // What the person picked and wrote is kept, and the focus is on the
+    // reply to correct.
+    expect(field.value).toBe("After the freeze");
+    expect(radio(view, /^Europe/).checked).toBe(true);
+    expect(document.activeElement === field).toBe(true);
+    // Changing the answer is the correction: the mark goes.
+    fireEvent.change(field, { target: { value: "At 16:00" } });
+    expect(view.queryByTestId(`question-refused:${PENDING_ID}:q-start`)).toBeNull();
+    expect(start.dataset.refused).toBeUndefined();
+    expect(field.hasAttribute("aria-invalid")).toBe(false);
+    // The answer that was refused, typed again, is still that answer.
+    fireEvent.change(field, { target: { value: " After the freeze " } });
+    expect(view.getByTestId(`question-refused:${PENDING_ID}:q-start`).textContent).toContain("too long");
+    fireEvent.change(field, { target: { value: "At 16:00" } });
+    // The same card sends the corrected reply, with the answer that stood.
+    expect(send(view).disabled).toBe(false);
+    fireEvent.click(send(view));
+    expect(onAnswer).toHaveBeenCalledTimes(2);
+    expect(onAnswer.mock.calls[1]).toEqual([PENDING_ID, {
+      "q-region": { kind: "choice", choiceId: "c-eu" },
+      "q-start": { kind: "free_text", text: "At 16:00" },
+    }]);
+    expect(questionSetAnswerParams(set, onAnswer.mock.calls[1][1])).toMatchObject({ pending_id: PENDING_ID, presented_digest: DIGEST });
+  });
+
+  it("puts the focus on the choice a refused reply picked, and a card that did not send that reply marks and moves nothing", () => {
+    const set = questions();
+    const shown = show({ set });
+    fireEvent.click(radio(shown.view, /^Europe/));
+    fireEvent.click(send(shown.view));
+    const refusal = fieldRefusal({ name: "answer", question_id: "q-region" }, "unknown_choice");
+    refuse(shown, set, refusal);
+    const [region] = groups(shown.view);
+    expect(region.dataset.refused).toBe("true");
+    expect(shown.view.getByTestId(`question-refused:${PENDING_ID}:q-region`).textContent)
+      .toBe("This choice is not one of the question's choices. Pick one of them, then send again.");
+    expect(document.activeElement === radio(shown.view, /^Europe/)).toBe(true);
+    // Picking another choice is the correction.
+    fireEvent.click(radio(shown.view, "United States"));
+    expect(shown.view.queryByTestId(`question-refused:${PENDING_ID}:q-region`)).toBeNull();
+    cleanup();
+    // The same refused reply on a card of another pane, which holds no
+    // draft of it: nothing is marked there and the focus stays where it was.
+    const sent = { "q-region": { kind: "choice", choiceId: "c-eu" } } as const;
+    const other = show({ set, decision: { phase: "refused", action: "answer", answers: sent, refusal, error: refusal.words } });
+    expect(other.card.dataset.state).toBe("refused");
+    expect(other.view.getByTestId(`question-set-sentence:${PENDING_ID}`).textContent).toBe(refusal.words);
+    expect(groups(other.view).every((group) => group.dataset.refused === undefined)).toBe(true);
+    expect(other.card.contains(document.activeElement)).toBe(false);
+    // Once that card holds the refused answer too, it is marked, and the
+    // focus is still the person's own.
+    fireEvent.click(radio(other.view, /^Europe/));
+    expect(groups(other.view)[0].dataset.refused).toBe("true");
+    expect(other.card.contains(document.activeElement)).toBe(false);
+  });
+
+  it("marks no question for a field that is no answer it shows", () => {
+    const set = questions();
+    for (const refusal of [
+      fieldRefusal({ name: "answers" }, "no_answers"),
+      fieldRefusal({ name: "presented_digest" }, "malformed"),
+      fieldRefusal({ name: "answer", question_id: "q-gone" }, "unknown_question"),
+    ]) {
+      const shown = show({ set });
+      fireEvent.click(radio(shown.view, /^Europe/));
+      fireEvent.click(send(shown.view));
+      refuse(shown, set, refusal);
+      expect(shown.card.dataset.state).toBe("refused");
+      expect(shown.view.getByTestId(`question-set-sentence:${PENDING_ID}`).textContent)
+        .toBe("Part of this reply was not accepted, so nothing was sent. Correct it, then send again.");
+      expect(groups(shown.view).every((group) => group.dataset.refused === undefined)).toBe(true);
+      expect(shown.card.querySelector(".cc-question__refused")).toBeNull();
+      // The gateway's own sentence is under Details; the person may send again.
+      expect(shown.view.getByTestId(`question-set-refusal:${PENDING_ID}`).textContent).toContain("the gateway's own sentence");
+      expect(send(shown.view).disabled).toBe(false);
+      cleanup();
+    }
+    // An answer refused by a rule that has no words of its own: the question is marked, in plain words.
+    const shown = show({ set });
+    fireEvent.click(radio(shown.view, /^Europe/));
+    fireEvent.click(send(shown.view));
+    refuse(shown, set, fieldRefusal({ name: "answer", question_id: "q-region" }, "malformed"));
+    expect(shown.view.getByTestId(`question-refused:${PENDING_ID}:q-region`).textContent)
+      .toBe("This answer was not accepted. Change it, then send again.");
+  });
+
+  it("shows a refusal a later gateway writes with a rule or a field it does not know as the plain one: no question is marked or given the focus", () => {
+    const set = questions();
+    for (const refusal of [
+      fieldRefusal({ name: "answer", question_id: "q-region" }, "too_many_words"),
+      fieldRefusal({ name: "attachment" }, "unknown_choice"),
+    ]) {
+      expect(refusal.kind).toBe("not_accepted");
+      const shown = show({ set });
+      fireEvent.click(radio(shown.view, /^Europe/));
+      fireEvent.click(send(shown.view));
+      refuse(shown, set, refusal);
+      expect(shown.card.dataset.state).toBe("refused");
+      expect(shown.view.getByRole("status").textContent).toBe("Not accepted");
+      expect(shown.view.getByTestId(`question-set-sentence:${PENDING_ID}`).textContent)
+        .toBe("The gateway did not accept this reply, so nothing was sent. Check it, then send again.");
+      expect(groups(shown.view).every((group) => group.dataset.refused === undefined)).toBe(true);
+      expect(shown.card.querySelector(".cc-question__refused")).toBeNull();
+      expect(groups(shown.view).some((group) => group.contains(document.activeElement))).toBe(false);
+      // What the gateway said is under Details, the draft is kept, and the person may send again.
+      expect(shown.view.getByTestId(`question-set-refusal:${PENDING_ID}`).textContent).toContain("the gateway's own sentence");
+      expect(radio(shown.view, /^Europe/).checked).toBe(true);
+      expect(send(shown.view).disabled).toBe(false);
+      cleanup();
+    }
   });
 
   it("sends what it shows as chosen for any question id the gateway admits, also the names every object has", () => {
@@ -419,6 +601,31 @@ describe("QuestionSetCard", () => {
       .toBe("The Console could not confirm that your answer arrived. This set of questions is larger than the Console shows, so it cannot be answered here. Reply to Release Planner in its chat instead.");
     expect(sentence(cut.view)).not.toContain("send your answer again");
     expect(send(cut.view).disabled).toBe(true);
+  });
+
+  it("offers no button in Not confirmed while the list is out of date: nothing is sent on such a list", () => {
+    const decision = { phase: "failed", action: "answer", error: "network" } as const;
+    // The list was read: the card takes a changed answer and offers both buttons.
+    const ready = show({ decision });
+    expect(ready.card.dataset.state).toBe("failed");
+    fireEvent.click(radio(ready.view, /^Europe/));
+    expect(send(ready.view).disabled).toBe(false);
+    expect(dismiss(ready.view).disabled).toBe(false);
+    cleanup();
+    // The read after the lost answer failed too, or no list was read for a
+    // while: the card still says that the reply is not confirmed, and it
+    // offers nothing whose press would do nothing.
+    for (const readFailed of [true, false]) {
+      const stale = show({ decision, resourceStatus: "stale", readFailed });
+      expect(stale.card.dataset.state).toBe("failed");
+      expect(stale.view.getByRole("status").textContent).toBe("Not confirmed");
+      expect(stale.view.getByTestId(`question-set-sentence:${PENDING_ID}`).textContent)
+        .toBe("The Console could not confirm that your answer arrived. If this question is still listed after the next refresh, send your answer again.");
+      expect(send(stale.view).disabled).toBe(true);
+      expect(dismiss(stale.view).disabled).toBe(true);
+      expect((stale.view.getAllByRole("radio") as HTMLInputElement[]).every((input) => input.disabled)).toBe(true);
+      cleanup();
+    }
   });
 
   it("says why the list may be out of date: a read that failed, or a list not read for a while, and what a person who can answer may do", () => {
@@ -989,5 +1196,304 @@ describe("ConversationQuestionSets", () => {
     );
     expect(unsupported.container.textContent).toBe("");
     expect(unsupported.queryByRole("alert")).toBeNull();
+  });
+
+  // The conversation's active area holds what still needs the person; what
+  // this console answered or dismissed is drawn as a receipt, where the
+  // conversation places it.
+  const answered = (): QuestionSetSnapshot => snapshot({
+    sets: [billing()],
+    slots: { [PENDING_ID]: 1, [BILLING_ID]: 2 },
+    closed: [{ set: questions(), outcome: "answered", closedAtMs: Date.now() }],
+    decisions: { [PENDING_ID]: { phase: "answered", action: "answer", answers: { "q-region": { kind: "choice", choiceId: "c-eu" } } } },
+  });
+  const inConversation = (value: QuestionSetSnapshot, children: ReactNode) => render(
+    <AgentDirectoryProvider directory={directory}>
+      <QuestionSetsProvider value={{ snapshot: value, onAnswer: vi.fn(), onDismiss: vi.fn() }}>{children}</QuestionSetsProvider>
+    </AgentDirectoryProvider>,
+  );
+
+  it("keeps an open set answerable in the conversation's active area", () => {
+    const onAnswer = vi.fn();
+    const view = render(
+      <AgentDirectoryProvider directory={directory}>
+        <QuestionSetsProvider value={{ snapshot: snapshot(), onAnswer, onDismiss: vi.fn() }}>
+          <ConversationApprovals approvalIdentity={IDENTITY} />
+        </QuestionSetsProvider>
+      </AgentDirectoryProvider>,
+    );
+    const card = view.getByTestId(`question-set:${PENDING_ID}`);
+    expect(card.dataset.state).toBe("pending");
+    fireEvent.click(within(card).getByRole("radio", { name: /Europe/ }));
+    fireEvent.click(within(card).getByRole("button", { name: "Send answers" }));
+    expect(onAnswer).toHaveBeenCalledTimes(1);
+    expect(onAnswer.mock.calls[0][0]).toBe(PENDING_ID);
+  });
+
+  it("takes a set out of the active area once it is answered", () => {
+    const view = inConversation(answered(), <ConversationApprovals approvalIdentity={IDENTITY} />);
+    expect(view.queryByTestId(`question-set:${PENDING_ID}`)).toBeNull();
+    expect(view.queryByRole("button", { name: "Send answers" })).toBeNull();
+    expect(view.container.textContent).not.toContain("Which region goes first?");
+    cleanup();
+    // A set dismissed here leaves it the same way.
+    const dismissed = inConversation(
+      snapshot({
+        sets: [billing()], slots: { [PENDING_ID]: 1, [BILLING_ID]: 2 },
+        closed: [{ set: questions(), outcome: "dismissed", closedAtMs: Date.now() }],
+        decisions: { [PENDING_ID]: { phase: "dismissed", action: "dismiss" } },
+      }),
+      <ConversationApprovals approvalIdentity={IDENTITY} />,
+    );
+    expect(dismissed.queryByTestId(`question-set:${PENDING_ID}`)).toBeNull();
+  });
+
+  it("keeps an answered set as a folded receipt that opens to its questions and the answers given", () => {
+    // The conversation names the sets it places after a turn.
+    const view = inConversation(
+      answered(),
+      <ConversationApprovals approvalIdentity={IDENTITY} interactionIds={[]} questionReceiptIds={[PENDING_ID]} />,
+    );
+    expect(view.queryByTestId(`question-set:${PENDING_ID}`)).toBeNull();
+    const receipt = view.getByTestId(`question-set-receipt:${PENDING_ID}`) as HTMLDetailsElement;
+    expect(receipt.tagName).toBe("DETAILS");
+    expect(receipt.open).toBe(false);
+    const line = receipt.querySelector("summary")?.textContent ?? "";
+    expect(line).toContain("Answered");
+    expect(line).toContain("Release plan");
+    // Opened, it reads as the questions with the answers given: the one
+    // answered, and the other as not answered.
+    expect(receipt.textContent).toContain("Which region goes first?");
+    expect(receipt.textContent).toContain("Europe");
+    expect(receipt.textContent).toContain("When should it start?");
+    expect(receipt.textContent).toContain("Not answered");
+    expect(receipt.textContent).not.toContain("United States");
+    // Nothing of it can be answered again, and no id of it is shown.
+    expect(within(receipt).queryByRole("radio")).toBeNull();
+    expect(within(receipt).queryByRole("button")).toBeNull();
+    expect(receipt.textContent).not.toContain(PENDING_ID);
+    cleanup();
+    // A turn the conversation places nothing after shows none.
+    const other = inConversation(answered(), <ConversationApprovals approvalIdentity={IDENTITY} interactionIds={[]} questionReceiptIds={[]} />);
+    expect(other.queryByTestId(`question-set-receipt:${PENDING_ID}`)).toBeNull();
+  });
+
+  it("opens the answered row to each question with its answer, as a term and its definition, with nothing to act on", () => {
+    const view = inConversation(
+      answered(),
+      <ConversationApprovals approvalIdentity={IDENTITY} interactionIds={[]} questionReceiptIds={[PENDING_ID]} />,
+    );
+    const receipt = view.getByTestId(`question-set-receipt:${PENDING_ID}`) as HTMLDetailsElement;
+    // A native disclosure: its line comes first, takes the keyboard's
+    // focus as any summary does, and says what the row is.
+    const line = receipt.firstElementChild as HTMLElement;
+    expect(line.tagName).toBe("SUMMARY");
+    expect(line.getAttribute("tabindex")).toBeNull();
+    expect(line.getAttribute("role")).toBeNull();
+    expect([...line.children].map((part) => part.textContent)).toEqual(["Answered", "Release plan", "2 questions"]);
+    // It arrives folded: one line. The line opens it.
+    expect(receipt.open).toBe(false);
+    fireEvent.click(line);
+    expect(receipt.open).toBe(true);
+    // A description list: each question is a term and its answer the
+    // definition that follows it, which is how a screen reader says them.
+    const list = receipt.querySelector("dl") as HTMLElement;
+    expect([...list.children].map((part) => `${part.tagName}:${part.textContent}`)).toEqual([
+      "DT:Which region goes first?", "DD:Europe",
+      "DT:When should it start?", "DD:Not answered",
+    ]);
+    expect(within(receipt).getAllByRole("term").map((term) => term.textContent)).toEqual(["Which region goes first?", "When should it start?"]);
+    expect(within(receipt).getAllByRole("definition").map((answer) => answer.textContent)).toEqual(["Europe", "Not answered"]);
+    // Nothing in the row is kept from assistive technology.
+    expect(receipt.querySelector("[aria-hidden='true'], [hidden], [inert]")).toBeNull();
+    // Read-only: no field, no button, no link, nothing to edit.
+    expect(receipt.querySelector("input, textarea, select, button, a[href], [contenteditable], [role='button'], [role='radio'], [role='textbox']")).toBeNull();
+    // The line folds the row again and opens it again; folded, the row is still there.
+    fireEvent.click(line);
+    expect(receipt.open).toBe(false);
+    expect(view.queryAllByTestId(`question-set-receipt:${PENDING_ID}`).length).toBe(1);
+    fireEvent.click(line);
+    expect(receipt.open).toBe(true);
+  });
+
+  // Sets that still need the person stay in the active area whatever
+  // happens to another set beside them.
+  const SECOND_ID = `decision:${"e".repeat(64)}`;
+  /** A second set of the same agent. */
+  const second = () => questions({
+    pending_id: SECOND_ID, title: "Rollout order", subject_digest: `sha256:${"f".repeat(64)}`,
+    questions: [{ id: "r-order", prompt: "Which service goes first?", choices: [{ id: "r-api", label: "The API" }, { id: "r-web", label: "The site" }] }],
+  });
+  const active = (value: QuestionSetSnapshot) => (
+    <AgentDirectoryProvider directory={directory}>
+      <QuestionSetsProvider value={{ snapshot: value, onAnswer: vi.fn(), onDismiss: vi.fn() }}>
+        <ConversationApprovals approvalIdentity={IDENTITY} />
+      </QuestionSetsProvider>
+    </AgentDirectoryProvider>
+  );
+
+  it("keeps a second open set of the same agent with its card, its draft and its Send when the first is answered", () => {
+    const slots = { [PENDING_ID]: 1, [SECOND_ID]: 2 };
+    const view = render(active(snapshot({ sets: [questions(), second()], slots })));
+    const card = () => view.getByTestId(`question-set:${SECOND_ID}`);
+    fireEvent.click(within(card()).getByRole("radio", { name: "The site" }));
+    const before = card();
+    // The first set is answered here: it leaves the active area.
+    view.rerender(active(snapshot({
+      sets: [second()], slots,
+      closed: [{ set: questions(), outcome: "answered", closedAtMs: Date.now() }],
+      decisions: { [PENDING_ID]: { phase: "answered", action: "answer", answers: { "q-region": { kind: "choice", choiceId: "c-eu" } } } },
+    })));
+    expect(view.queryByTestId(`question-set:${PENDING_ID}`)).toBeNull();
+    // The second is the same card, with what the person had chosen.
+    expect(card()).toBe(before);
+    expect(card().dataset.state).toBe("pending");
+    expect((within(card()).getByRole("radio", { name: "The site" }) as HTMLInputElement).checked).toBe(true);
+    expect((within(card()).getByRole("button", { name: "Send answers" }) as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it("keeps a set whose reply is on its way, and one whose reply could not be confirmed, in the active area", () => {
+    const answers = { "q-region": { kind: "choice" as const, choiceId: "c-eu" } };
+    const sending = render(active(snapshot({ decisions: { [PENDING_ID]: { phase: "submitting", action: "answer", answers } } })));
+    expect(sending.getByTestId(`question-set:${PENDING_ID}`).dataset.state).toBe("submitting");
+    expect(sending.queryByTestId(`question-set-receipt:${PENDING_ID}`)).toBeNull();
+    cleanup();
+    const unconfirmed = render(active(snapshot({ decisions: { [PENDING_ID]: { phase: "failed", action: "answer", answers, error: "network" } } })));
+    expect(unconfirmed.getByTestId(`question-set:${PENDING_ID}`).dataset.state).toBe("failed");
+    expect(unconfirmed.queryByTestId(`question-set-receipt:${PENDING_ID}`)).toBeNull();
+  });
+
+  it("still shows, in the active area, the line of a set that left without a reply from here", () => {
+    const view = render(active(snapshot()));
+    expect(view.getByTestId(`question-set:${PENDING_ID}`)).toBeTruthy();
+    view.rerender(active(snapshot({ sets: [billing()], slots: { [BILLING_ID]: 2 }, notices: [{ slot: 1, kind: "gone", atMs: 5 }] })));
+    expect(view.queryByTestId(`question-set:${PENDING_ID}`)).toBeNull();
+    expect(view.getByTestId("question-set-notice").textContent).toBe("This question is no longer listed here.");
+    // It is not a set this console closed: no receipt stands for it.
+    expect(view.queryByTestId(`question-set-receipt:${PENDING_ID}`)).toBeNull();
+  });
+
+  it("reads a dismissed set's receipt as dismissed, with every question not answered", () => {
+    const view = inConversation(
+      snapshot({
+        sets: [billing()], slots: { [PENDING_ID]: 1, [BILLING_ID]: 2 },
+        closed: [{ set: questions(), outcome: "dismissed", closedAtMs: Date.now() }],
+        decisions: { [PENDING_ID]: { phase: "dismissed", action: "dismiss" } },
+      }),
+      <ConversationApprovals approvalIdentity={IDENTITY} interactionIds={[]} questionReceiptIds={[PENDING_ID]} />,
+    );
+    const receipt = view.getByTestId(`question-set-receipt:${PENDING_ID}`);
+    const line = receipt.querySelector("summary")?.textContent ?? "";
+    expect(line).toContain("Dismissed");
+    expect(line).not.toContain("Answered");
+    expect(receipt.textContent).toContain("Which region goes first?");
+    expect(receipt.textContent).toContain("When should it start?");
+    expect(receipt.textContent?.split("Not answered").length).toBe(3);
+    expect(receipt.textContent).not.toContain("Europe");
+    expect(within(receipt).queryByRole("button")).toBeNull();
+  });
+
+  // Where the focus goes when the card that held it is answered here.
+  const focusedLine = () => (document.activeElement?.tagName === "SUMMARY" ? document.activeElement.parentElement?.getAttribute("data-testid") ?? null : null);
+  const answeredHere = (extra: Partial<QuestionSetSnapshot> = {}): QuestionSetSnapshot => snapshot({
+    sets: [], slots: { [PENDING_ID]: 1, [SECOND_ID]: 2 },
+    closed: [{ set: questions(), outcome: "answered", closedAtMs: Date.now() }],
+    decisions: { [PENDING_ID]: { phase: "answered", action: "answer", answers: { "q-region": { kind: "choice", choiceId: "c-eu" } } } },
+    ...extra,
+  });
+  const place = (value: QuestionSetSnapshot, receiptIds: readonly string[]) => (
+    <AgentDirectoryProvider directory={directory}>
+      <QuestionSetsProvider value={{ snapshot: value, onAnswer: vi.fn(), onDismiss: vi.fn() }}>
+        <ConversationApprovals approvalIdentity={IDENTITY} questionReceiptIds={receiptIds} />
+      </QuestionSetsProvider>
+    </AgentDirectoryProvider>
+  );
+
+  it("moves the focus from the answered card to the line that stands for it, and to nothing where no line is drawn", () => {
+    const open = snapshot({ sets: [questions()], slots: { [PENDING_ID]: 1 } });
+    const view = render(place(open, []));
+    view.getByTestId(`question-set-sentence:${PENDING_ID}`).focus();
+    view.rerender(place(answeredHere(), [PENDING_ID]));
+    expect(focusedLine()).toBe(`question-set-receipt:${PENDING_ID}`);
+    cleanup();
+    // The conversation draws the line with a turn that is not on screen:
+    // nothing takes the focus, which is then the page's.
+    const far = render(place(open, []));
+    far.getByTestId(`question-set-sentence:${PENDING_ID}`).focus();
+    far.rerender(place(answeredHere(), []));
+    expect(far.queryByTestId(`question-set-receipt:${PENDING_ID}`)).toBeNull();
+    expect(document.activeElement === null || document.activeElement.tagName === "BODY").toBe(true);
+  });
+
+  it("keeps the focus on the answered set's own line when the line of another set that left is shown too", () => {
+    const view = render(place(snapshot({ sets: [questions(), second()], slots: { [PENDING_ID]: 1, [SECOND_ID]: 2 } }), []));
+    view.getByTestId(`question-set-sentence:${PENDING_ID}`).focus();
+    // In one read: the first set is answered here, the second left.
+    view.rerender(place(answeredHere({ notices: [{ slot: 2, kind: "gone", atMs: 5 }] }), [PENDING_ID]));
+    expect(view.getByTestId("question-set-notice").textContent).toBe("This question is no longer listed here.");
+    expect(focusedLine()).toBe(`question-set-receipt:${PENDING_ID}`);
+    cleanup();
+    // The card that left held the focus and no line of an answered set
+    // took it: it goes to the left set's line, as before.
+    const other = render(place(snapshot({ sets: [questions(), second()], slots: { [PENDING_ID]: 1, [SECOND_ID]: 2 } }), []));
+    other.getByTestId(`question-set-sentence:${SECOND_ID}`).focus();
+    other.rerender(place(snapshot({ sets: [questions()], slots: { [PENDING_ID]: 1 }, notices: [{ slot: 2, kind: "gone", atMs: 5 }] }), []));
+    expect(document.activeElement?.getAttribute("data-testid")).toBe("question-set-line");
+  });
+});
+
+describe("questionReceiptPlacement", () => {
+  const closed = (pendingId: string, closedAtMs: number) => ({ pendingId, closedAtMs });
+
+  it("puts a set after the newest turn that had begun when it was closed", () => {
+    const placed = questionReceiptPlacement([closed("a", 150), closed("b", 250), closed("c", 300)], [100, 200, 300]);
+    expect(placed.byTurn).toEqual([["a"], ["b"], ["c"]]);
+    expect(placed.unplaced).toEqual([]);
+    // A turn that began after the set was closed comes below its receipt.
+    expect(questionReceiptPlacement([closed("a", 150)], [100, 200, 300]).byTurn).toEqual([["a"], [], []]);
+  });
+
+  it("keeps the sets of one turn in the order they were closed, whatever order they are given in", () => {
+    expect(questionReceiptPlacement([closed("late", 190), closed("early", 110), closed("middle", 150)], [100, 200]).byTurn)
+      .toEqual([["early", "middle", "late"], []]);
+  });
+
+  it("puts a set closed before every turn after the first one", () => {
+    expect(questionReceiptPlacement([closed("a", 50)], [100, 200]).byTurn).toEqual([["a"], []]);
+  });
+
+  it("counts a turn whose start is not known as begun with the turn before it", () => {
+    // The middle turn has no time: a set closed after the first turn's start
+    // goes after the middle one, the newest that had begun.
+    expect(questionReceiptPlacement([closed("a", 150)], [100, null, 200]).byTurn).toEqual([[], ["a"], []]);
+    // No turn has a known start: every set goes after the last.
+    expect(questionReceiptPlacement([closed("a", 150)], [undefined, Number.NaN]).byTurn).toEqual([[], ["a"]]);
+  });
+
+  it("leaves the sets of a conversation with no turn unplaced, in the order they were closed", () => {
+    const placed = questionReceiptPlacement([closed("b", 20), closed("a", 10)], []);
+    expect(placed.byTurn).toEqual([]);
+    expect(placed.unplaced).toEqual(["a", "b"]);
+  });
+
+  // The gateway's reply to the decide carries the time it decided, on the
+  // clock the turns' starts are on. This page's own closing time is on
+  // another clock.
+  const decided = (pendingId: string, closedAtMs: number, decidedAtMs: number) => ({ pendingId, closedAtMs, decidedAtMs });
+
+  it("places a set by the gateway's decision time when the reply carried one, not by this page's clock", () => {
+    // This page's clock is ahead of the gateway's: the turn the answers
+    // start (200) began after the gateway decided (150).
+    expect(questionReceiptPlacement([decided("a", 5_000, 150)], [100, 200]).byTurn).toEqual([["a"], []]);
+    // This page's clock is behind: the second turn had begun when the
+    // gateway decided, the third had not.
+    expect(questionReceiptPlacement([decided("a", 120, 250)], [100, 200, 300]).byTurn).toEqual([[], ["a"], []]);
+  });
+
+  it("counts a turn that starts at the instant of the decision as later: the answers start it", () => {
+    expect(questionReceiptPlacement([decided("a", 260, 200)], [100, 200]).byTurn).toEqual([["a"], []]);
+    // Without a decision time the page's own closing time decides, and a
+    // turn that starts at that instant had begun.
+    expect(questionReceiptPlacement([closed("a", 200)], [100, 200]).byTurn).toEqual([[], ["a"]]);
   });
 });

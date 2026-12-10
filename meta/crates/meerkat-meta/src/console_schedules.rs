@@ -474,18 +474,14 @@ pub(crate) fn refuse_reserved_runnable_name(name: &HostRunnableName) -> Result<(
 pub(crate) struct AttachedConsoleSchedules {
     pub(crate) service: ScheduleService,
     pub(crate) firing: ScheduleFiringHostBinding,
-    /// Test hook: while set, the next console schedule create, update or pause waits
-    /// here after its reads and before it writes.
+    /// Test hook: while set, the next console schedule create, update, pause or
+    /// resume waits here after its reads and before it writes.
     #[cfg(test)]
     pub(crate) write_hold: Arc<std::sync::Mutex<Option<ScheduleWriteHold>>>,
-    /// Test hook: while set, a console schedule resume waits here after it
-    /// recorded its sender and before Core resumes the schedule.
-    #[cfg(test)]
-    pub(crate) resume_hold: Arc<std::sync::Mutex<Option<ScheduleWriteHold>>>,
 }
 
-/// Test hook: holds a console schedule create, update or pause between its reads and
-/// its write until the test releases it.
+/// Test hook: holds a console schedule create, update, pause or resume between
+/// its reads and its write until the test releases it.
 #[cfg(test)]
 #[derive(Clone)]
 pub(crate) struct ScheduleWriteHold {
@@ -520,7 +516,7 @@ impl ScheduleWriteHold {
 
 #[cfg(test)]
 impl AttachedConsoleSchedules {
-    /// Hold the next create, update or pause with `hold`.
+    /// Hold the next create, update, pause or resume with `hold`.
     pub(crate) fn hold_writes(&self, hold: ScheduleWriteHold) {
         *self
             .write_hold
@@ -528,23 +524,10 @@ impl AttachedConsoleSchedules {
             .unwrap_or_else(PoisonError::into_inner) = Some(hold);
     }
 
-    /// Hold the next resume with `hold`, between its write and the resume.
-    pub(crate) fn hold_resumes(&self, hold: ScheduleWriteHold) {
-        *self
-            .resume_hold
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(hold);
-    }
-
-    /// Wait at the hold, when one is set: the first create, update or pause to reach
-    /// it takes it, so a change made meanwhile passes.
+    /// Wait at the hold, when one is set: the first create, update, pause or
+    /// resume to reach it takes it, so a change made meanwhile passes.
     pub(crate) async fn wait_at_write_hold(&self) {
         Self::wait_at(&self.write_hold).await;
-    }
-
-    /// Wait at the resume hold, when one is set; the first resume takes it.
-    pub(crate) async fn wait_at_resume_hold(&self) {
-        Self::wait_at(&self.resume_hold).await;
     }
 
     async fn wait_at(slot: &std::sync::Mutex<Option<ScheduleWriteHold>>) {
@@ -576,8 +559,6 @@ impl ConsoleSchedules {
             firing,
             #[cfg(test)]
             write_hold: Arc::default(),
-            #[cfg(test)]
-            resume_hold: Arc::default(),
         });
     }
 
@@ -597,12 +578,27 @@ pub(crate) trait ConsoleScheduleDoor: Send + Sync {
     /// Send `send` as its sender, deduplicated under `delivery_key` (the
     /// occurrence's delivery idempotency key) in the sender's scope. `Err`
     /// carries why the Console refused it; nothing was sent then.
-    async fn send(&self, send: &ConsoleScheduledSend, delivery_key: &str) -> Result<(), String>;
+    ///
+    /// With `fire`, the send path has the send's fire read against the
+    /// member it finds for the send, before it reserves or records anything
+    /// for it ([`crate::schedule_wiring::ConsoleFire`]): a fire that read
+    /// does not let through is not sent, and `Err` carries why.
+    async fn send(
+        &self,
+        send: &ConsoleScheduledSend,
+        delivery_key: &str,
+        fire: Option<crate::schedule_wiring::ConsoleFireOf>,
+    ) -> Result<(), String>;
 
     /// Whether a person can decide on this Console: it can identify a
     /// person and it takes changes. On one that cannot, nobody answers what
     /// an agent asks.
     fn takes_a_persons_decision(&self) -> bool;
+
+    /// Whether this Console refuses every caller as it is configured: it
+    /// requires sign-in and trusts no signing key. No person reaches such a
+    /// Console, whatever [`Self::takes_a_persons_decision`] says of it.
+    fn refuses_every_caller(&self) -> bool;
 }
 
 type DoorSender = watch::Sender<Option<Arc<dyn ConsoleScheduleDoor>>>;
@@ -665,6 +661,18 @@ impl ConsoleServed {
                 .is_some_and(|door| door.takes_a_persons_decision())
         })
     }
+
+    /// Whether the runtime serves a Console now that refuses every caller
+    /// ([`ConsoleScheduleDoor::refuses_every_caller`]); false when it serves
+    /// none.
+    pub(crate) fn refuses_every_caller(&self) -> bool {
+        self.0.upgrade().is_some_and(|doors| {
+            doors
+                .borrow()
+                .as_ref()
+                .is_some_and(|door| door.refuses_every_caller())
+        })
+    }
 }
 
 /// The host runnable of every console schedule: a fire sends the
@@ -675,6 +683,10 @@ struct ConsoleScheduleRunnable {
     /// build: [`CONSOLE_DOOR_WAIT`] after the runnable was composed, as the
     /// gateway's schedule host started.
     wait_until: std::time::Instant,
+    /// What the Console's send path has a fire read by against the member
+    /// it sends to ([`crate::schedule_wiring::LaneFires`]); `None` on a
+    /// host composed without the guard of the fires addressed to a name.
+    fires: Option<crate::schedule_wiring::LaneFires>,
 }
 
 impl ConsoleScheduleRunnable {
@@ -712,8 +724,12 @@ impl HostRunnable for ConsoleScheduleRunnable {
             .as_deref()
             .and_then(|params| ConsoleScheduledSend::from_params(params.get()))
             .ok_or_else(|| failed("the console schedule's send cannot be read".to_string()))?;
+        // Before the send path finds the member it sends to.
+        let fire = self.fires.as_ref().map(|read| {
+            read.console_fire(&invocation.schedule_id, &invocation.occurrence_id, &send)
+        });
         let door = self.door().await.map_err(failed)?;
-        door.send(&send, &invocation.delivery_idempotency_key)
+        door.send(&send, &invocation.delivery_idempotency_key, fire)
             .await
             .map_err(failed)?;
         Ok(HostRunnableOutcome::completed())
@@ -757,12 +773,15 @@ impl ScheduleRunnableHost for WithConsoleScheduleRunnable {
 /// `runnable_host` with the console schedules' runnable composed in front,
 /// sending through the Console send path `doors` holds. Composed as the
 /// gateway's schedule host starts: a fire claimed before the console router
-/// is built waits for it until [`CONSOLE_DOOR_WAIT`] after now.
+/// is built waits for it until [`CONSOLE_DOOR_WAIT`] after now. With
+/// `fires`, the send path has each fire read against the member it sends
+/// to ([`crate::schedule_wiring::ConsoleFire`]).
 pub(crate) fn with_console_schedule_runnable(
     runnable_host: Option<Arc<dyn ScheduleRunnableHost>>,
     doors: &ConsoleScheduleDoorSlot,
+    fires: Option<crate::schedule_wiring::LaneFires>,
 ) -> Arc<dyn ScheduleRunnableHost> {
-    console_schedule_runnable_waiting(runnable_host, doors, CONSOLE_DOOR_WAIT)
+    console_schedule_runnable_waiting(runnable_host, doors, CONSOLE_DOOR_WAIT, fires)
 }
 
 /// [`with_console_schedule_runnable`] whose fires wait for a console router
@@ -771,11 +790,13 @@ fn console_schedule_runnable_waiting(
     runnable_host: Option<Arc<dyn ScheduleRunnableHost>>,
     doors: &ConsoleScheduleDoorSlot,
     wait: Duration,
+    fires: Option<crate::schedule_wiring::LaneFires>,
 ) -> Arc<dyn ScheduleRunnableHost> {
     Arc::new(WithConsoleScheduleRunnable {
         console: ConsoleScheduleRunnable {
             doors: doors.downgrade(),
             wait_until: std::time::Instant::now() + wait,
+            fires,
         },
         inner: runnable_host,
     })
@@ -794,6 +815,20 @@ const SCHEDULE_TOOLS_BY_ID: &[&str] = &[
 /// The agent schedule tools that write a target.
 const SCHEDULE_TOOLS_WITH_TARGET: &[&str] = &["meerkat_schedule_create", "meerkat_schedule_update"];
 
+/// The agent schedule tools that write a schedule and answer a receipt of
+/// the write, or the whole schedule when the call asks for it.
+const SCHEDULE_TOOLS_THAT_WRITE: &[&str] = &[
+    "meerkat_schedule_create",
+    "meerkat_schedule_update",
+    "meerkat_schedule_pause",
+    "meerkat_schedule_resume",
+    "meerkat_schedule_delete",
+];
+
+/// How many times this gate asks the tools for a schedule whose answer and
+/// its own read of the schedule do not agree, before it answers no schedule.
+const READS_OF_ONE_SCHEDULE: usize = 3;
+
 /// Which schedules beside console schedules the agent calling the schedule
 /// tools may not know of, decided per call from the turn's dispatch context
 /// (the schedules aimed at a member private to a person the agent does not
@@ -804,6 +839,18 @@ pub(crate) trait AgentScheduleAudience: Send + Sync {
     /// `context`.
     async fn hides(&self, schedule: &Schedule, context: &meerkat_core::ToolDispatchContext)
     -> bool;
+
+    /// Whether the target of `schedule` names the agent whose turn
+    /// dispatches with `context`: the member that agent is, by a member
+    /// target, an identity target or a session target. An audience that
+    /// does not know which member makes a turn answers no.
+    async fn targets_the_caller(
+        &self,
+        _schedule: &Schedule,
+        _context: &meerkat_core::ToolDispatchContext,
+    ) -> bool {
+        false
+    }
 }
 
 /// What [`ConsoleScheduleToolGate`] does with one call.
@@ -837,7 +884,28 @@ enum GateVerdict {
 /// agent are on no surface of its tools either: its list leaves them out,
 /// and every verb that names one by its id is answered exactly as the same
 /// call about an id no schedule holds is, and touches nothing. Every other
-/// call reaches the tools unchanged.
+/// call reaches the tools unchanged, but for the whole schedule in an
+/// answer. A whole schedule is passed on to the calling agent only as a
+/// read this gate judged ([`Self::judged_read`]): the answer of a
+/// `meerkat_schedule_get`, and the answer of a write (create, update,
+/// pause, resume, delete) that asks for the whole schedule, which is asked
+/// of the tools for its receipt and answered as the calling agent's own
+/// read of that schedule answers right after the write; where that read is
+/// not answered, with the receipt without the target.
+///
+/// A schedule can name another schedule as its successor. The gate answers
+/// that name by the same rule as the schedule itself: a whole schedule, a
+/// row of the list and a schedule's end are passed on without a successor
+/// the gate does not answer to the calling agent
+/// ([`Self::leaves_out_a_successor_it_does_not_answer`]), and a create or an
+/// update that names one is answered as the tools answer a successor that
+/// names no schedule
+/// ([`Self::stands_in_for_a_successor_it_does_not_answer`]).
+///
+/// What a schedule's wakes read (`read_at_wake`) is part of a whole
+/// schedule only for an agent the schedule's own target names
+/// ([`Self::targets_the_caller`]); every other agent reads the schedule
+/// without it.
 pub(crate) struct ConsoleScheduleToolGate {
     inner: Arc<dyn meerkat_core::AgentToolDispatcher>,
     service: ScheduleService,
@@ -1003,12 +1071,15 @@ impl ConsoleScheduleToolGate {
         context: &meerkat_core::ToolDispatchContext,
     ) -> Result<meerkat_core::ToolDispatchOutcome, meerkat_core::ToolError> {
         if self.audience.is_none() {
-            return meerkat::dispatch_schedule_list_where(&self.service, call, &|schedule| {
+            let listed = meerkat::dispatch_schedule_list_where(&self.service, call, &|schedule| {
                 !is_console_schedule(schedule)
                     && !is_steward_schedule(schedule)
                     && !is_source_runner_schedule(schedule)
             })
-            .await;
+            .await?;
+            return self
+                .rows_naming_only_schedules_it_answers(listed, context)
+                .await;
         }
         let schedules = self.service.list().await.map_err(|error| {
             meerkat_core::ToolError::execution_failed(format!(
@@ -1025,10 +1096,12 @@ impl ConsoleScheduleToolGate {
                 visible.insert(schedule.schedule_id, schedule.revision);
             }
         }
-        meerkat::dispatch_schedule_list_where(&self.service, call, &|schedule| {
+        let listed = meerkat::dispatch_schedule_list_where(&self.service, call, &|schedule| {
             visible.get(&schedule.schedule_id) == Some(&schedule.revision)
         })
-        .await
+        .await?;
+        self.rows_naming_only_schedules_it_answers(listed, context)
+            .await
     }
 }
 
@@ -1110,18 +1183,2516 @@ impl meerkat_core::AgentToolDispatcher for ConsoleScheduleToolGate {
             return self.list_visible_schedules(call, context).await;
         }
         // Arguments that do not parse reach the tools, which refuse them.
-        if let Ok(args) = serde_json::from_str::<Value>(call.args.get()) {
+        if let Ok(mut args) = serde_json::from_str::<Value>(call.args.get()) {
+            // A create or an update that names a successor the calling agent
+            // is not answered about is asked of the tools about a fresh id,
+            // through this same gate, and answered in the call's own words.
+            if SCHEDULE_TOOLS_WITH_TARGET.contains(&call.name)
+                && let Some(stand_in) = self
+                    .stands_in_for_a_successor_it_does_not_answer(call.name, &mut args, context)
+                    .await?
+            {
+                let asked = serde_json::value::RawValue::from_string(args.to_string()).map_err(
+                    |error| {
+                        meerkat_core::ToolError::invalid_arguments(
+                            call.name,
+                            format!("failed to encode schedule arguments: {error}"),
+                        )
+                    },
+                )?;
+                let answer = self
+                    .dispatch_with_context(
+                        meerkat_core::types::ToolCallView {
+                            id: call.id,
+                            name: call.name,
+                            args: &asked,
+                        },
+                        context,
+                    )
+                    .await;
+                return stand_in.as_the_tools_answer_the_named_id(answer);
+            }
             match self.verdict(call.name, &args, context).await {
                 GateVerdict::Refuse(refusal) => return Err(refusal),
                 GateVerdict::Absent => return self.dispatch_as_absent(call, args, context).await,
                 GateVerdict::Pass => {}
             }
+            if SCHEDULE_TOOLS_THAT_WRITE.contains(&call.name) && asks_the_whole_schedule(&args) {
+                return self
+                    .whole_answer_as_the_callers_read(call, args, context)
+                    .await;
+            }
+            if call.name == "meerkat_schedule_get" {
+                return self.get_as_judged(call, args, context).await;
+            }
         }
-        self.inner.dispatch_with_context(call, context).await
+        let outcome = self.inner.dispatch_with_context(call, context).await?;
+        if SCHEDULE_TOOLS_THAT_WRITE.contains(&call.name) {
+            return self
+                .receipt_as_the_callers_read(outcome, call.name, call.id, context)
+                .await;
+        }
+        Ok(outcome)
+    }
+}
+
+/// The refusal of a call whose successful answer is no JSON object: this
+/// gate can read neither a receipt nor a schedule out of such an answer, so
+/// it passes nothing of it on.
+fn answer_not_read(name: &str) -> meerkat_core::ToolError {
+    if name == "meerkat_schedule_get" {
+        return meerkat_core::ToolError::execution_failed(format!(
+            "{name}: the answer could not be read and is not passed on; read the schedule again"
+        ));
+    }
+    meerkat_core::ToolError::execution_failed(format!(
+        "{name}: the answer of the write could not be read and is not passed on; the write may \
+         have been made, so read the schedules before writing again"
+    ))
+}
+
+/// The refusal of a `meerkat_schedule_get` whose schedule was written again
+/// each time this gate read it: the gate answers no schedule it did not
+/// judge, and the refusal holds nothing of the schedule.
+fn schedule_kept_changing(name: &str) -> meerkat_core::ToolError {
+    meerkat_core::ToolError::execution_failed(format!(
+        "{name}: the schedule was written while it was read; read it again"
+    ))
+}
+
+/// The `answer` argument of a schedule tool that writes, as the tools read
+/// it: one of two words, given as a string or as the one name of an object.
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum AskedAnswer {
+    Receipt,
+    Full,
+}
+
+/// Whether a write's arguments ask for the whole schedule in its answer.
+fn asks_the_whole_schedule(args: &Value) -> bool {
+    args.get("answer").is_some_and(|answer| {
+        serde_json::from_value::<AskedAnswer>(answer.clone())
+            .is_ok_and(|asked| asked == AskedAnswer::Full)
+    })
+}
+
+/// The members a write's receipt and the schedule both carry, under the
+/// same names and with the same values.
+const MEMBERS_A_RECEIPT_SHARES_WITH_THE_SCHEDULE: &[&str] = &[
+    "schedule_id",
+    "phase",
+    "revision",
+    "next_occurrence_ordinal",
+];
+
+impl ConsoleScheduleToolGate {
+    /// A write (create, update, pause, resume, delete) that asks for the
+    /// whole schedule in its answer, answered as the calling agent's own
+    /// `meerkat_schedule_get` of that schedule answers right after the
+    /// write.
+    ///
+    /// The tools are asked for the write's receipt, once. The gate then
+    /// makes the read the agent itself would make
+    /// ([`Self::read_as_the_caller`]) and answers what that read answers.
+    /// Where the read is not answered, whatever kept it back, the answer is
+    /// the write's receipt without the target. The write is made and its
+    /// success reported either way; a write the tools refuse is answered as
+    /// they refuse it, and a successful answer that is no JSON object is
+    /// refused ([`answer_not_read`]).
+    ///
+    /// Pause, resume and delete are answered the same way as create and
+    /// update: their whole answer is the calling agent's own read after the
+    /// write, and so is a deleted schedule's, which that read still answers.
+    ///
+    /// The whole answer is the agent's read after the write, so it can show
+    /// the revision of a later write; and a read that fails for a passing
+    /// reason answers the receipt without the target, which the agent cannot
+    /// tell from a read that is withheld.
+    async fn whole_answer_as_the_callers_read(
+        &self,
+        call: meerkat_core::types::ToolCallView<'_>,
+        mut args: Value,
+        context: &meerkat_core::ToolDispatchContext,
+    ) -> Result<meerkat_core::ToolDispatchOutcome, meerkat_core::ToolError> {
+        if let Some(object) = args.as_object_mut() {
+            object.insert("answer".to_string(), Value::String("receipt".to_string()));
+        }
+        let asked =
+            serde_json::value::RawValue::from_string(args.to_string()).map_err(|error| {
+                meerkat_core::ToolError::invalid_arguments(
+                    call.name,
+                    format!("failed to encode schedule arguments: {error}"),
+                )
+            })?;
+        let outcome = self
+            .inner
+            .dispatch_with_context(
+                meerkat_core::types::ToolCallView {
+                    id: call.id,
+                    name: call.name,
+                    args: &asked,
+                },
+                context,
+            )
+            .await?;
+        if outcome.result.is_error {
+            return Ok(outcome);
+        }
+        let Ok(Value::Object(answer)) =
+            serde_json::from_str::<Value>(&outcome.result.text_content())
+        else {
+            return Err(answer_not_read(call.name));
+        };
+        Ok(self
+            .as_the_callers_read_of(outcome, answer, call.id, context)
+            .await)
+    }
+
+    /// `outcome`, a write's successful answer `answer`, with what the
+    /// calling agent's own read of the schedule it names answers in its
+    /// place; and where that read is not answered, with what of `answer`
+    /// the agent holds anyway: a receipt without its target, and of any
+    /// other answer only the members a receipt shares with the schedule.
+    async fn as_the_callers_read_of(
+        &self,
+        mut outcome: meerkat_core::ToolDispatchOutcome,
+        mut answer: serde_json::Map<String, Value>,
+        call_id: &str,
+        context: &meerkat_core::ToolDispatchContext,
+    ) -> meerkat_core::ToolDispatchOutcome {
+        let read = match answer.get("schedule_id").and_then(Value::as_str) {
+            Some(schedule_id) => self.read_as_the_caller(call_id, schedule_id, context).await,
+            None => None,
+        };
+        outcome.result.content = match read {
+            Some(read) => read.result.content,
+            None => {
+                if answer.contains_key("changed") {
+                    answer.remove("target");
+                } else {
+                    answer.retain(|name, _| {
+                        MEMBERS_A_RECEIPT_SHARES_WITH_THE_SCHEDULE.contains(&name.as_str())
+                    });
+                }
+                meerkat_core::types::ContentBlock::text_vec(Value::Object(answer).to_string())
+            }
+        };
+        outcome
+    }
+
+    /// The calling agent's own `meerkat_schedule_get` of `schedule_id`, as
+    /// this gate answers that call: `None` unless the gate lets the read
+    /// through and the tools answer the schedule as a read this gate judged
+    /// ([`Self::judged_read`]).
+    async fn read_as_the_caller(
+        &self,
+        call_id: &str,
+        schedule_id: &str,
+        context: &meerkat_core::ToolDispatchContext,
+    ) -> Option<meerkat_core::ToolDispatchOutcome> {
+        let args = serde_json::json!({ "schedule_id": schedule_id });
+        if !matches!(
+            self.verdict("meerkat_schedule_get", &args, context).await,
+            GateVerdict::Pass
+        ) {
+            return None;
+        }
+        let asked = serde_json::value::RawValue::from_string(args.to_string()).ok()?;
+        match self.judged_read(call_id, &asked, context).await {
+            Ok(JudgedRead::Shown(read)) => Some(read),
+            Ok(JudgedRead::ToolsError(_) | JudgedRead::Withheld | JudgedRead::KeptChanging)
+            | Err(_) => None,
+        }
+    }
+
+    /// A `meerkat_schedule_get` this gate's verdict let through, answered
+    /// only as a read this gate judged ([`Self::judged_read`]). An error of
+    /// the tools is the answer as it is. A schedule the gate does not answer
+    /// to the calling agent by the time it is read is answered exactly as an
+    /// id no schedule holds is ([`Self::dispatch_as_absent`]). A schedule
+    /// that was written again at each of the gate's reads is refused
+    /// ([`schedule_kept_changing`]), and so is a successful answer that is
+    /// no JSON object ([`answer_not_read`]).
+    async fn get_as_judged(
+        &self,
+        call: meerkat_core::types::ToolCallView<'_>,
+        args: Value,
+        context: &meerkat_core::ToolDispatchContext,
+    ) -> Result<meerkat_core::ToolDispatchOutcome, meerkat_core::ToolError> {
+        match self.judged_read(call.id, call.args, context).await? {
+            JudgedRead::Shown(read) | JudgedRead::ToolsError(read) => Ok(read),
+            JudgedRead::Withheld => self.dispatch_as_absent(call, args, context).await,
+            JudgedRead::KeptChanging => Err(schedule_kept_changing(call.name)),
+        }
+    }
+
+    /// One `meerkat_schedule_get` of the tools, passed on only as a read
+    /// this gate judged.
+    ///
+    /// The tools read the schedule themselves, so what they answer is not
+    /// by itself the schedule a verdict of this gate judged. The gate
+    /// therefore reads the schedule once more, by the id the answer names,
+    /// and passes the answer on only when that read holds the schedule at
+    /// the answer's own revision with the answer's own target (a target can
+    /// change at an unchanged revision, so the revision alone does not say
+    /// so) and is a schedule this gate answers to the agent calling with
+    /// `context` ([`JudgedRead::Shown`]). A schedule it does not answer to
+    /// that agent, or cannot read, is [`JudgedRead::Withheld`]. Where the
+    /// gate's read holds another revision or another target than the answer
+    /// (the schedule was redefined between the two reads), the tools are
+    /// asked again, [`READS_OF_ONE_SCHEDULE`] times in all, and then the
+    /// read is [`JudgedRead::KeptChanging`]. A write that is no new revision
+    /// and sets no target is not told apart: a pause, a resume, and an update
+    /// of only the name, the description, the labels, the planning horizon,
+    /// `read_at_wake`, `condition` or `successor`. The answer then is the
+    /// schedule as the tools read it, of the revision and target this gate
+    /// judged.
+    ///
+    /// # Errors
+    /// The tools' own refusal of the call, and [`answer_not_read`] for a
+    /// successful answer that is no JSON object.
+    async fn judged_read(
+        &self,
+        call_id: &str,
+        args: &serde_json::value::RawValue,
+        context: &meerkat_core::ToolDispatchContext,
+    ) -> Result<JudgedRead, meerkat_core::ToolError> {
+        for _ in 0..READS_OF_ONE_SCHEDULE {
+            let read = self
+                .inner
+                .dispatch_with_context(
+                    meerkat_core::types::ToolCallView {
+                        id: call_id,
+                        name: "meerkat_schedule_get",
+                        args,
+                    },
+                    context,
+                )
+                .await?;
+            if read.result.is_error {
+                return Ok(JudgedRead::ToolsError(read));
+            }
+            let Ok(Value::Object(answer)) =
+                serde_json::from_str::<Value>(&read.result.text_content())
+            else {
+                return Err(answer_not_read("meerkat_schedule_get"));
+            };
+            match self.judges_the_answered_schedule(&answer, context).await {
+                AnsweredSchedule::Judged(schedule) => {
+                    return Ok(JudgedRead::Shown(
+                        self.as_the_caller_is_shown_it(read, answer, &schedule, context)
+                            .await,
+                    ));
+                }
+                AnsweredSchedule::NotAnswered => return Ok(JudgedRead::Withheld),
+                AnsweredSchedule::WrittenSince => {}
+            }
+        }
+        Ok(JudgedRead::KeptChanging)
+    }
+
+    /// Whether the whole schedule `answer`, which the tools read
+    /// themselves, is the schedule as one read of this gate holds it, and
+    /// one this gate answers to the agent calling with `context`.
+    async fn judges_the_answered_schedule(
+        &self,
+        answer: &serde_json::Map<String, Value>,
+        context: &meerkat_core::ToolDispatchContext,
+    ) -> AnsweredSchedule {
+        let Some(schedule_id) = answer
+            .get("schedule_id")
+            .and_then(Value::as_str)
+            .and_then(|raw| ScheduleId::parse(raw).ok())
+        else {
+            return AnsweredSchedule::NotAnswered;
+        };
+        let Ok(schedule) = self.service.get(&schedule_id).await else {
+            return AnsweredSchedule::NotAnswered;
+        };
+        if is_console_schedule(&schedule)
+            || is_steward_schedule(&schedule)
+            || is_source_runner_schedule(&schedule)
+            || self.hides(&schedule, context).await
+        {
+            return AnsweredSchedule::NotAnswered;
+        }
+        let at_the_answers_revision = serde_json::to_value(schedule.revision)
+            .ok()
+            .is_some_and(|revision| answer.get("revision") == Some(&revision));
+        if at_the_answers_revision && names_the_stored_target(answer.get("target"), &schedule) {
+            AnsweredSchedule::Judged(Box::new(schedule))
+        } else {
+            AnsweredSchedule::WrittenSince
+        }
+    }
+}
+
+/// The member of a whole schedule, of a row of the list and of a schedule's
+/// end that names another schedule by its id: the schedule that takes its
+/// place once it has expired.
+const SUCCESSOR_MEMBER: &str = "successor";
+
+/// The member of a whole schedule and of a row of the list that holds the
+/// schedule's end, which names the successor again.
+const ENDED_MEMBER: &str = "ended";
+
+/// The member of a whole schedule that holds what the schedule's wakes read
+/// for the turn they wake: work item ids and file paths, as their writer
+/// gave them.
+const READ_AT_WAKE_MEMBER: &str = "read_at_wake";
+
+/// A successor a create or an update names that this gate does not answer
+/// to the calling agent, and the fresh id no schedule holds that the tools
+/// are asked about in its place.
+struct SuccessorStandIn {
+    /// The id the call named, as the tools print an id.
+    named: String,
+    /// The id the tools are asked about.
+    stand_in: String,
+}
+
+impl SuccessorStandIn {
+    /// `text`, which the tools wrote about the stand-in, about the id the
+    /// call named.
+    fn about_the_named_id(&self, text: &str) -> String {
+        text.replace(&self.stand_in, &self.named)
+    }
+
+    /// The tools' answer about the stand-in, as they answer the id the call
+    /// named where that id names no schedule: the same refusal, with the
+    /// call's own id in it.
+    fn as_the_tools_answer_the_named_id(
+        &self,
+        answer: Result<meerkat_core::ToolDispatchOutcome, meerkat_core::ToolError>,
+    ) -> Result<meerkat_core::ToolDispatchOutcome, meerkat_core::ToolError> {
+        match answer {
+            Ok(mut refused) if refused.result.is_error => {
+                let text = refused.result.text_content();
+                if text.contains(&self.stand_in) {
+                    refused.result.content =
+                        meerkat_core::types::ContentBlock::text_vec(self.about_the_named_id(&text));
+                }
+                Ok(refused)
+            }
+            Ok(taken) => Ok(taken),
+            Err(meerkat_core::ToolError::InvalidArguments { name, reason }) => {
+                Err(meerkat_core::ToolError::InvalidArguments {
+                    name,
+                    reason: self.about_the_named_id(&reason),
+                })
+            }
+            Err(meerkat_core::ToolError::ExecutionFailed { message }) => {
+                Err(meerkat_core::ToolError::ExecutionFailed {
+                    message: self.about_the_named_id(&message),
+                })
+            }
+            Err(meerkat_core::ToolError::ExecutionFailedWithData { message, data }) => {
+                let about_the_named_id =
+                    serde_json::from_str(&self.about_the_named_id(&data.to_string()));
+                Err(meerkat_core::ToolError::ExecutionFailedWithData {
+                    message: self.about_the_named_id(&message),
+                    data: about_the_named_id.unwrap_or(data),
+                })
+            }
+            Err(other) => Err(other),
+        }
+    }
+}
+
+impl ConsoleScheduleToolGate {
+    /// Whether `schedule` is one this gate keeps from the agent calling with
+    /// `context`: a console schedule, the host's steward schedule, a source
+    /// runner schedule, or a schedule its audience hides from that agent.
+    async fn keeps_from_the_caller(
+        &self,
+        schedule: &Schedule,
+        context: &meerkat_core::ToolDispatchContext,
+    ) -> bool {
+        is_console_schedule(schedule)
+            || is_steward_schedule(schedule)
+            || is_source_runner_schedule(schedule)
+            || self.hides(schedule, context).await
+    }
+
+    /// Whether `named`, the id of a schedule as an answer names it, is a
+    /// schedule this gate answers to the agent calling with `context`: one
+    /// its own read holds and does not keep from that agent. An id that
+    /// does not parse, names no schedule or cannot be read now is not
+    /// answered.
+    async fn answers_the_named_schedule(
+        &self,
+        named: &Value,
+        context: &meerkat_core::ToolDispatchContext,
+    ) -> bool {
+        let Some(schedule_id) = named.as_str().and_then(|raw| ScheduleId::parse(raw).ok()) else {
+            return false;
+        };
+        match self.service.get(&schedule_id).await {
+            Ok(schedule) => !self.keeps_from_the_caller(&schedule, context).await,
+            Err(_) => false,
+        }
+    }
+
+    /// Leave the successor out of `schedule` (a whole schedule or a row of
+    /// the list) where it names a schedule this gate does not answer to the
+    /// agent calling with `context`, in the schedule itself and in its end;
+    /// whether anything was left out. The calling agent then reads the
+    /// schedule as one that names no successor: an id it is not answered
+    /// about is on no surface of its tools.
+    async fn leaves_out_a_successor_it_does_not_answer(
+        &self,
+        schedule: &mut serde_json::Map<String, Value>,
+        context: &meerkat_core::ToolDispatchContext,
+    ) -> bool {
+        let mut left_out = false;
+        if let Some(named) = schedule.get(SUCCESSOR_MEMBER).cloned()
+            && !self.answers_the_named_schedule(&named, context).await
+        {
+            schedule.remove(SUCCESSOR_MEMBER);
+            left_out = true;
+        }
+        let named_in_the_end = schedule
+            .get(ENDED_MEMBER)
+            .and_then(|ended| ended.get(SUCCESSOR_MEMBER))
+            .cloned();
+        if let Some(named) = named_in_the_end
+            && !self.answers_the_named_schedule(&named, context).await
+            && let Some(Value::Object(ended)) = schedule.get_mut(ENDED_MEMBER)
+        {
+            ended.remove(SUCCESSOR_MEMBER);
+            left_out = true;
+        }
+        left_out
+    }
+
+    /// Whether the target of `schedule` names the agent calling with
+    /// `context`: a session target that names the session whose turn makes
+    /// the call, or a target the audience answers for
+    /// ([`AgentScheduleAudience::targets_the_caller`]). A call no session's
+    /// turn makes is named by no target.
+    async fn targets_the_caller(
+        &self,
+        schedule: &Schedule,
+        context: &meerkat_core::ToolDispatchContext,
+    ) -> bool {
+        let Some(caller) = context.origin_session_id() else {
+            return false;
+        };
+        if let TargetBinding::Session(session) = &schedule.target
+            && crate::schedule_wiring::session_target_session(session)
+                .is_some_and(|named| named == caller.to_string())
+        {
+            return true;
+        }
+        match &self.audience {
+            Some(audience) => audience.targets_the_caller(schedule, context).await,
+            None => false,
+        }
+    }
+
+    /// `read`, the tools' answer `answer` of the whole schedule `schedule`
+    /// this gate judged, as the agent calling with `context` is shown it.
+    ///
+    /// A successor is named only where this gate answers that schedule to
+    /// the agent ([`Self::leaves_out_a_successor_it_does_not_answer`]). What
+    /// the schedule's wakes read ([`READ_AT_WAKE_MEMBER`]) is shown only to
+    /// an agent the schedule's own target names
+    /// ([`Self::targets_the_caller`]), the whole list or none of it: the
+    /// list is for the turn the schedule wakes, and the ids and paths in it
+    /// are as their writer gave them. An agent that wrote the list for
+    /// another target does not read it back. A member that is left out is
+    /// absent from the answer, as it is for a schedule that has none.
+    async fn as_the_caller_is_shown_it(
+        &self,
+        mut read: meerkat_core::ToolDispatchOutcome,
+        mut answer: serde_json::Map<String, Value>,
+        schedule: &Schedule,
+        context: &meerkat_core::ToolDispatchContext,
+    ) -> meerkat_core::ToolDispatchOutcome {
+        let mut left_out = self
+            .leaves_out_a_successor_it_does_not_answer(&mut answer, context)
+            .await;
+        if answer.contains_key(READ_AT_WAKE_MEMBER)
+            && !self.targets_the_caller(schedule, context).await
+        {
+            answer.remove(READ_AT_WAKE_MEMBER);
+            left_out = true;
+        }
+        if left_out {
+            read.result.content =
+                meerkat_core::types::ContentBlock::text_vec(Value::Object(answer).to_string());
+        }
+        read
+    }
+
+    /// `listed`, a page of `meerkat_schedule_list`, with each row naming
+    /// only a successor this gate answers to the agent calling with
+    /// `context`. A page that is no JSON object is refused: the gate passes
+    /// on no row it could not read.
+    async fn rows_naming_only_schedules_it_answers(
+        &self,
+        mut listed: meerkat_core::ToolDispatchOutcome,
+        context: &meerkat_core::ToolDispatchContext,
+    ) -> Result<meerkat_core::ToolDispatchOutcome, meerkat_core::ToolError> {
+        if listed.result.is_error {
+            return Ok(listed);
+        }
+        let Ok(Value::Object(mut page)) =
+            serde_json::from_str::<Value>(&listed.result.text_content())
+        else {
+            return Err(meerkat_core::ToolError::execution_failed(
+                "meerkat_schedule_list: the answer could not be read and is not passed on; list \
+                 the schedules again"
+                    .to_string(),
+            ));
+        };
+        let mut left_out = false;
+        if let Some(Value::Array(rows)) = page.get_mut("schedules") {
+            for row in rows {
+                if let Value::Object(row) = row
+                    && self
+                        .leaves_out_a_successor_it_does_not_answer(row, context)
+                        .await
+                {
+                    left_out = true;
+                }
+            }
+        }
+        if left_out {
+            listed.result.content =
+                meerkat_core::types::ContentBlock::text_vec(Value::Object(page).to_string());
+        }
+        Ok(listed)
+    }
+
+    /// Where a create or an update names a successor this gate keeps from
+    /// the agent calling with `context`, put a fresh id no schedule holds in
+    /// its place in `args` and answer the pair. The tools then answer the
+    /// call as they answer a successor that names no schedule, and the
+    /// calling agent cannot tell a schedule it is not answered about from an
+    /// id that names nothing.
+    ///
+    /// Where the call's own `schedule_id` is the id it names as successor
+    /// and the audience hides that schedule, the same fresh id stands in at
+    /// both places: the tools then compare the two ids as the call wrote
+    /// them, and answer as they answer a call that names one absent id
+    /// twice. A console, steward or source runner schedule named as the
+    /// call's own schedule is left to the verdict, which refuses it by name
+    /// whatever successor the call names.
+    ///
+    /// An id that does not parse or names no schedule is the tools' own to
+    /// answer, and so is one the gate answers to the agent.
+    ///
+    /// # Errors
+    /// A successor this gate cannot read now is refused, as the verdict
+    /// refuses a schedule it cannot read: it may be one the agent is not
+    /// answered about, and letting the call through could say so.
+    async fn stands_in_for_a_successor_it_does_not_answer(
+        &self,
+        name: &str,
+        args: &mut Value,
+        context: &meerkat_core::ToolDispatchContext,
+    ) -> Result<Option<SuccessorStandIn>, meerkat_core::ToolError> {
+        let Some(named) = args
+            .get(SUCCESSOR_MEMBER)
+            .and_then(Value::as_str)
+            .and_then(|raw| ScheduleId::parse(raw).ok())
+        else {
+            return Ok(None);
+        };
+        let schedule = match self.service.get(&named).await {
+            Ok(schedule) => schedule,
+            // No schedule has the id: the tools refuse it themselves.
+            Err(ScheduleDomainError::Store(ScheduleStoreError::ScheduleNotFound { .. })) => {
+                return Ok(None);
+            }
+            Err(error) => {
+                return Err(meerkat_core::ToolError::execution_failed(format!(
+                    "{name} refused: the successor {named} cannot be read now ({error}); try \
+                     again"
+                )));
+            }
+        };
+        let kept_by_its_kind = is_console_schedule(&schedule)
+            || is_steward_schedule(&schedule)
+            || is_source_runner_schedule(&schedule);
+        if !kept_by_its_kind && !self.hides(&schedule, context).await {
+            return Ok(None);
+        }
+        let stand_in = ScheduleId::new().to_string();
+        let Some(written) = args.as_object_mut() else {
+            return Ok(None);
+        };
+        let names_itself = written
+            .get("schedule_id")
+            .and_then(Value::as_str)
+            .and_then(|raw| ScheduleId::parse(raw).ok())
+            .is_some_and(|own| own == named);
+        if names_itself && !kept_by_its_kind {
+            written.insert("schedule_id".to_string(), Value::String(stand_in.clone()));
+        }
+        written.insert(
+            SUCCESSOR_MEMBER.to_string(),
+            Value::String(stand_in.clone()),
+        );
+        Ok(Some(SuccessorStandIn {
+            named: named.to_string(),
+            stand_in,
+        }))
+    }
+}
+
+/// What [`ConsoleScheduleToolGate::judged_read`] made of one
+/// `meerkat_schedule_get`.
+enum JudgedRead {
+    /// The tools' answer, a whole schedule this gate judged and answers to
+    /// the calling agent.
+    Shown(meerkat_core::ToolDispatchOutcome),
+    /// The tools answered an error: no schedule is in it.
+    ToolsError(meerkat_core::ToolDispatchOutcome),
+    /// The schedule is one this gate does not answer to the calling agent,
+    /// or one it cannot read.
+    Withheld,
+    /// The schedule was written again at each of the gate's reads.
+    KeptChanging,
+}
+
+/// What one read of this gate says of a whole schedule the tools answered.
+enum AnsweredSchedule {
+    /// The read holds the answered schedule, and the gate answers it to the
+    /// calling agent: the schedule as that read holds it.
+    Judged(Box<Schedule>),
+    /// The gate does not answer the schedule to the calling agent, or
+    /// cannot read it.
+    NotAnswered,
+    /// The read holds another revision or another target than the answer.
+    WrittenSince,
+}
+
+impl ConsoleScheduleToolGate {
+    /// The receipt of a write, as the calling agent's own
+    /// `meerkat_schedule_get` of that schedule reads it. Only a create and
+    /// an update that sets the target answer a receipt with a target; the
+    /// receipt of a pause, a resume or a delete names none and is passed on
+    /// as it is.
+    ///
+    /// A receipt of a write that stated a target carries the target the
+    /// schedule holds after it. The gate reads the schedule once, by the id
+    /// the receipt names, and keeps the target only when that read holds the
+    /// schedule at the receipt's own revision, every member the receipt's
+    /// target names is the stored target's (a target can change at an
+    /// unchanged revision, so the revision alone does not say so), and the
+    /// schedule is one this gate answers to the agent: not one it hides from
+    /// the agent, and not one of the schedules only the host or the Console
+    /// reads. In every other case the receipt is answered without the
+    /// target: the id does not parse, the schedule cannot be read, another
+    /// write has moved it past the receipt's revision or changed its target
+    /// (the target the receipt carries is then not the one this read
+    /// judged), or the agent's own read would not be answered. So a write's
+    /// answer shows no target the agent's read withholds. Everything else
+    /// the receipt says stays, since the agent wrote the schedule and holds
+    /// its id.
+    ///
+    /// An error is left as it is. So is a receipt that names no target. A
+    /// successful answer that is no receipt (the tools answered the whole
+    /// schedule although this gate asked them for none) is judged as a
+    /// whole answer is ([`Self::as_the_callers_read_of`]), and one that is
+    /// no JSON object is refused ([`answer_not_read`]).
+    async fn receipt_as_the_callers_read(
+        &self,
+        mut outcome: meerkat_core::ToolDispatchOutcome,
+        name: &str,
+        call_id: &str,
+        context: &meerkat_core::ToolDispatchContext,
+    ) -> Result<meerkat_core::ToolDispatchOutcome, meerkat_core::ToolError> {
+        if outcome.result.is_error {
+            return Ok(outcome);
+        }
+        let Ok(Value::Object(mut receipt)) =
+            serde_json::from_str::<Value>(&outcome.result.text_content())
+        else {
+            return Err(answer_not_read(name));
+        };
+        if !receipt.contains_key("changed") {
+            return Ok(self
+                .as_the_callers_read_of(outcome, receipt, call_id, context)
+                .await);
+        }
+        if !receipt.contains_key("target") {
+            return Ok(outcome);
+        }
+        if self.answers_the_written_schedule(&receipt, context).await {
+            return Ok(outcome);
+        }
+        receipt.remove("target");
+        outcome.result.content =
+            meerkat_core::types::ContentBlock::text_vec(Value::Object(receipt).to_string());
+        Ok(outcome)
+    }
+
+    /// Whether the schedule `receipt` names, read now, is the schedule as
+    /// the receipt's write left it and one this gate answers to the agent
+    /// calling with `context`.
+    async fn answers_the_written_schedule(
+        &self,
+        receipt: &serde_json::Map<String, Value>,
+        context: &meerkat_core::ToolDispatchContext,
+    ) -> bool {
+        let Some(schedule_id) = receipt
+            .get("schedule_id")
+            .and_then(Value::as_str)
+            .and_then(|raw| ScheduleId::parse(raw).ok())
+        else {
+            return false;
+        };
+        let Ok(schedule) = self.service.get(&schedule_id).await else {
+            return false;
+        };
+        let at_the_receipts_revision = serde_json::to_value(schedule.revision)
+            .ok()
+            .is_some_and(|revision| receipt.get("revision") == Some(&revision));
+        // A target can change at an unchanged revision (the first session a
+        // schedule creates is bound into its target without a new revision),
+        // so the revision alone does not say that the receipt's target is
+        // the one this read holds: every member the receipt names must be
+        // the stored target's.
+        at_the_receipts_revision
+            && names_the_stored_target(receipt.get("target"), &schedule)
+            && !is_console_schedule(&schedule)
+            && !is_steward_schedule(&schedule)
+            && !is_source_runner_schedule(&schedule)
+            && !self.hides(&schedule, context).await
+    }
+}
+
+/// Whether `told`, the target an answer of the schedule tools names, is the
+/// target `schedule` holds: every member it names is the stored target's.
+fn names_the_stored_target(told: Option<&Value>, schedule: &Schedule) -> bool {
+    match (told, serde_json::to_value(&schedule.target)) {
+        (Some(Value::Object(told)), Ok(Value::Object(stored))) => {
+            told.iter().all(|(name, told)| {
+                stored
+                    .get(name)
+                    .is_some_and(|stored| is_the_stored_member(stored, told))
+            })
+        }
+        _ => false,
+    }
+}
+
+/// Whether `told`, a member of a receipt's target, is the member `stored`
+/// of the stored target: the same value, or a head of the stored string
+/// followed by `...`, which is the form in which the schedule tools cut a
+/// long id. The head's length is not asked: whatever it is, it names
+/// nothing the stored member does not hold.
+fn is_the_stored_member(stored: &Value, told: &Value) -> bool {
+    if stored == told {
+        return true;
+    }
+    match (
+        stored.as_str(),
+        told.as_str().and_then(|told| told.strip_suffix("...")),
+    ) {
+        (Some(stored), Some(head)) => stored.len() > head.len() && stored.starts_with(head),
+        _ => false,
     }
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod whole_answer_rows {
+    //! Rows of [`ConsoleScheduleToolGate`] for a create or an update that asks
+    //! for the whole schedule in its answer (`answer: "full"`).
+    //!
+    //! Every schedule, runnable name and id here is made up; the tools under
+    //! the gate run over an in-memory store.
+
+    use super::*;
+    use meerkat::{
+        DisabledScheduleStore, IntervalTriggerSpec, MemoryScheduleStore, ScheduleToolDispatcher,
+        TriggerSpec,
+    };
+    use meerkat_core::AgentToolDispatcher;
+    use meerkat_core::types::ToolCallView;
+    use serde_json::json;
+    use serde_json::value::RawValue;
+    use std::collections::BTreeSet;
+    use std::sync::Mutex;
+
+    /// The runnable name the audience of these rows hides.
+    pub(super) const WITHHELD: &str = "made-up-withheld-runnable";
+    /// A runnable name it does not hide.
+    pub(super) const SHOWN: &str = "made-up-shown-runnable";
+
+    /// An audience that hides the schedules aimed at [`WITHHELD`] from every
+    /// caller.
+    pub(super) struct HidesWithheld;
+
+    #[async_trait]
+    impl AgentScheduleAudience for HidesWithheld {
+        async fn hides(
+            &self,
+            schedule: &Schedule,
+            _context: &meerkat_core::ToolDispatchContext,
+        ) -> bool {
+            serde_json::to_value(&schedule.target)
+                .ok()
+                .is_some_and(|target| target["runnable"] == WITHHELD)
+        }
+    }
+
+    /// The schedule tools over `service`, noting the name and arguments of
+    /// every call they are asked. With `reads_fail`, every
+    /// `meerkat_schedule_get` they are asked is answered as an error. With
+    /// `answers_writes_whole`, a create or an update answers the whole
+    /// schedule whatever answer the call asks for.
+    struct NotingTools {
+        tools: ScheduleToolDispatcher,
+        asked: Mutex<Vec<(String, Value)>>,
+        reads_fail: bool,
+        answers_writes_whole: bool,
+    }
+
+    impl NotingTools {
+        fn over(service: &ScheduleService) -> Arc<Self> {
+            Arc::new(Self {
+                tools: ScheduleToolDispatcher::new(service.clone()),
+                asked: Mutex::new(Vec::new()),
+                reads_fail: false,
+                answers_writes_whole: false,
+            })
+        }
+
+        fn whose_reads_fail(service: &ScheduleService) -> Arc<Self> {
+            Arc::new(Self {
+                tools: ScheduleToolDispatcher::new(service.clone()),
+                asked: Mutex::new(Vec::new()),
+                reads_fail: true,
+                answers_writes_whole: false,
+            })
+        }
+
+        fn that_answer_writes_whole(service: &ScheduleService) -> Arc<Self> {
+            Arc::new(Self {
+                tools: ScheduleToolDispatcher::new(service.clone()),
+                asked: Mutex::new(Vec::new()),
+                reads_fail: false,
+                answers_writes_whole: true,
+            })
+        }
+
+        fn asked(&self) -> Vec<(String, Value)> {
+            self.asked.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl AgentToolDispatcher for NotingTools {
+        fn tools(&self) -> Arc<[Arc<meerkat_core::types::ToolDef>]> {
+            self.tools.tools()
+        }
+
+        async fn dispatch(
+            &self,
+            call: ToolCallView<'_>,
+        ) -> Result<meerkat_core::ToolDispatchOutcome, meerkat_core::ToolError> {
+            let mut args = serde_json::from_str::<Value>(call.args.get()).unwrap_or(Value::Null);
+            self.asked
+                .lock()
+                .unwrap()
+                .push((call.name.to_string(), args.clone()));
+            if self.reads_fail && call.name == "meerkat_schedule_get" {
+                return Ok(meerkat_core::types::ToolResult::new(
+                    call.id.to_string(),
+                    "the read failed".to_string(),
+                    true,
+                )
+                .into());
+            }
+            if self.answers_writes_whole
+                && ["meerkat_schedule_create", "meerkat_schedule_update"].contains(&call.name)
+            {
+                args["answer"] = json!("full");
+                let whole = raw(&args);
+                return self
+                    .tools
+                    .dispatch(ToolCallView {
+                        id: call.id,
+                        name: call.name,
+                        args: &whole,
+                    })
+                    .await;
+            }
+            self.tools.dispatch(call).await
+        }
+    }
+
+    pub(super) fn call<'a>(name: &'a str, args: &'a RawValue) -> ToolCallView<'a> {
+        ToolCallView {
+            id: "call-1",
+            name,
+            args,
+        }
+    }
+
+    pub(super) fn raw(value: &Value) -> Box<RawValue> {
+        RawValue::from_string(value.to_string()).unwrap()
+    }
+
+    pub(super) fn every_hour() -> Value {
+        serde_json::to_value(TriggerSpec::Interval(IntervalTriggerSpec {
+            start_at_utc: chrono::Utc::now() + chrono::Duration::hours(1),
+            every_seconds: 3600,
+            end_at_utc: None,
+        }))
+        .unwrap()
+    }
+
+    pub(super) fn aimed_at(runnable: &str) -> Value {
+        json!({ "target_kind": "host_runnable", "runnable": runnable })
+    }
+
+    /// The text a call through `gate` answers; the call is taken and is no
+    /// error.
+    pub(super) async fn answered(
+        gate: &ConsoleScheduleToolGate,
+        name: &str,
+        args: Value,
+    ) -> String {
+        let outcome = gate
+            .dispatch(call(name, &raw(&args)))
+            .await
+            .unwrap_or_else(|error| panic!("{name} is taken: {error}"));
+        assert!(
+            !outcome.result.is_error,
+            "{name}: {}",
+            outcome.result.text_content()
+        );
+        outcome.result.text_content()
+    }
+
+    pub(super) fn object(text: &str) -> serde_json::Map<String, Value> {
+        match serde_json::from_str::<Value>(text) {
+            Ok(Value::Object(object)) => object,
+            other => panic!("an object is answered: {other:?} from {text}"),
+        }
+    }
+
+    pub(super) fn names(object: &serde_json::Map<String, Value>) -> BTreeSet<String> {
+        object.keys().cloned().collect()
+    }
+
+    /// Whether the calling agent's own `meerkat_schedule_get` of `schedule_id`
+    /// through `gate` answers the schedule.
+    pub(super) async fn the_writer_reads(
+        gate: &ConsoleScheduleToolGate,
+        schedule_id: &Value,
+    ) -> Option<String> {
+        let args = raw(&json!({ "schedule_id": schedule_id }));
+        match gate.dispatch(call("meerkat_schedule_get", &args)).await {
+            Ok(outcome) if !outcome.result.is_error => Some(outcome.result.text_content()),
+            _ => None,
+        }
+    }
+
+    /// A WRITE ASKED WHOLE ANSWERS THE WRITER'S OWN READ OF THE SCHEDULE. For
+    /// an agent whose `meerkat_schedule_get` of the schedule is answered, a
+    /// create and an update that pass `answer: "full"` answer exactly what
+    /// that read answers right after the write.
+    #[tokio::test]
+    async fn a_write_asked_whole_answers_the_writers_own_read_of_the_schedule() {
+        let service = ScheduleService::new(Arc::new(MemoryScheduleStore::default()));
+        let gate = ConsoleScheduleToolGate::new(NotingTools::over(&service), service.clone())
+            .with_audience(Arc::new(HidesWithheld));
+
+        let created = answered(
+            &gate,
+            "meerkat_schedule_create",
+            json!({ "trigger": every_hour(), "target": aimed_at(SHOWN), "answer": "full" }),
+        )
+        .await;
+        let schedule = object(&created);
+        assert!(
+            schedule.contains_key("trigger"),
+            "the whole schedule: {created}"
+        );
+        let schedule_id = schedule["schedule_id"].clone();
+        assert_eq!(
+            the_writer_reads(&gate, &schedule_id).await.as_deref(),
+            Some(created.as_str()),
+            "the create's whole answer is the writer's read right after it"
+        );
+
+        let updated = answered(
+            &gate,
+            "meerkat_schedule_update",
+            json!({ "schedule_id": schedule_id, "name": "renamed", "answer": "full" }),
+        )
+        .await;
+        assert_eq!(object(&updated)["name"], "renamed", "{updated}");
+        assert_eq!(
+            the_writer_reads(&gate, &schedule_id).await.as_deref(),
+            Some(updated.as_str()),
+            "the update's whole answer is the writer's read right after it"
+        );
+    }
+
+    /// WHERE THE WRITER'S READ IS NOT ANSWERED, A WRITE ASKED WHOLE ANSWERS ITS
+    /// RECEIPT WITHOUT THE TARGET. The write is made and its success is
+    /// reported; the answer holds what the receipt of the same write holds
+    /// without `answer: "full"` and nothing more, and the tools are never
+    /// asked to read the schedule out.
+    #[tokio::test]
+    async fn a_write_asked_whole_answers_its_receipt_without_the_target_where_the_read_is_withheld()
+    {
+        let service = ScheduleService::new(Arc::new(MemoryScheduleStore::default()));
+        let tools = NotingTools::over(&service);
+        let gate = ConsoleScheduleToolGate::new(tools.clone(), service.clone())
+            .with_audience(Arc::new(HidesWithheld));
+
+        // What a create onto the withheld target answers as a receipt.
+        let receipt = object(
+            &answered(
+                &gate,
+                "meerkat_schedule_create",
+                json!({ "trigger": every_hour(), "target": aimed_at(WITHHELD) }),
+            )
+            .await,
+        );
+        assert_eq!(receipt["changed"]["kind"], "created", "{receipt:?}");
+        assert!(!receipt.contains_key("target"), "{receipt:?}");
+
+        // The same create asked whole.
+        let whole = answered(
+            &gate,
+            "meerkat_schedule_create",
+            json!({ "trigger": every_hour(), "target": aimed_at(WITHHELD), "answer": "full" }),
+        )
+        .await;
+        let answer = object(&whole);
+        let schedule_id = answer["schedule_id"].clone();
+        assert!(
+            the_writer_reads(&gate, &schedule_id).await.is_none(),
+            "the writer's own read of the schedule it wrote is not answered"
+        );
+        assert_eq!(
+            names(&answer),
+            names(&receipt),
+            "the receipt's members without the target, and no other: {whole}"
+        );
+        assert_eq!(answer["changed"], receipt["changed"], "{whole}");
+        assert!(!whole.contains(WITHHELD), "{whole}");
+        assert_eq!(
+            service.list().await.unwrap().len(),
+            2,
+            "both creates are made"
+        );
+        let stored = service
+            .get(&ScheduleId::parse(schedule_id.as_str().unwrap()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(&stored.target).unwrap()["runnable"],
+            WITHHELD,
+            "the schedule is stored as it was written"
+        );
+
+        // An update that moves a schedule the writer reads onto the withheld
+        // target: read before the write it passes, and its whole answer is
+        // judged by the writer's read after it.
+        let shown = object(
+            &answered(
+                &gate,
+                "meerkat_schedule_create",
+                json!({ "trigger": every_hour(), "target": aimed_at(SHOWN) }),
+            )
+            .await,
+        );
+        let moved = answered(
+            &gate,
+            "meerkat_schedule_update",
+            json!({
+                "schedule_id": shown["schedule_id"],
+                "target": aimed_at(WITHHELD),
+                "answer": "full",
+            }),
+        )
+        .await;
+        let answer = object(&moved);
+        assert_eq!(answer["changed"]["fields"], json!(["target"]), "{moved}");
+        assert!(!answer.contains_key("target"), "{moved}");
+        assert!(!answer.contains_key("trigger"), "{moved}");
+        assert!(!moved.contains(WITHHELD), "{moved}");
+        assert!(
+            the_writer_reads(&gate, &shown["schedule_id"])
+                .await
+                .is_none(),
+            "after the update the writer's read is not answered"
+        );
+
+        // The tools were asked for no whole answer of a write, and for no read
+        // of a schedule the gate withholds.
+        let asked = tools.asked();
+        assert!(
+            asked
+                .iter()
+                .filter(|(name, _)| name != "meerkat_schedule_get")
+                .all(|(_, args)| args.get("answer") != Some(&json!("full"))),
+            "{asked:?}"
+        );
+        for withheld in [&schedule_id, &shown["schedule_id"]] {
+            assert!(
+                !asked.iter().any(|(name, args)| {
+                    name == "meerkat_schedule_get" && args.get("schedule_id") == Some(withheld)
+                }),
+                "the tools are not asked to read {withheld} out: {asked:?}"
+            );
+        }
+    }
+
+    /// A WHOLE ANSWER THAT IS NOT SERVED HAS ONE FORM, WHATEVER KEPT THE READ
+    /// FROM BEING ANSWERED: the audience hides the schedule, the gate cannot
+    /// read the schedule, or the tools' read fails. Each is answered the
+    /// receipt without the target, and the answers differ in the schedule's id
+    /// alone.
+    #[tokio::test]
+    async fn a_whole_answer_that_is_not_served_has_one_form_whatever_kept_the_read_back() {
+        let asked_whole =
+            json!({ "trigger": every_hour(), "target": aimed_at(WITHHELD), "answer": "full" });
+        let without_its_id = |text: String| {
+            let mut answer = object(&text);
+            assert!(answer.remove("schedule_id").is_some(), "{text}");
+            assert!(!answer.contains_key("target"), "{text}");
+            assert!(!answer.contains_key("trigger"), "{text}");
+            assert!(!text.contains(WITHHELD), "{text}");
+            Value::Object(answer)
+        };
+
+        // The audience hides the schedule from its writer.
+        let service = ScheduleService::new(Arc::new(MemoryScheduleStore::default()));
+        let hidden = ConsoleScheduleToolGate::new(NotingTools::over(&service), service.clone())
+            .with_audience(Arc::new(HidesWithheld));
+        let hidden =
+            without_its_id(answered(&hidden, "meerkat_schedule_create", asked_whole.clone()).await);
+
+        // The gate cannot read the schedule the tools wrote.
+        let service = ScheduleService::new(Arc::new(MemoryScheduleStore::default()));
+        let unreadable = ConsoleScheduleToolGate::new(
+            NotingTools::over(&service),
+            ScheduleService::new(Arc::new(DisabledScheduleStore)),
+        );
+        let unreadable = without_its_id(
+            answered(&unreadable, "meerkat_schedule_create", asked_whole.clone()).await,
+        );
+
+        // The tools' read of the schedule fails.
+        let service = ScheduleService::new(Arc::new(MemoryScheduleStore::default()));
+        let failing =
+            ConsoleScheduleToolGate::new(NotingTools::whose_reads_fail(&service), service.clone());
+        let failing =
+            without_its_id(answered(&failing, "meerkat_schedule_create", asked_whole).await);
+
+        assert_eq!(hidden, unreadable, "one form, whatever withholds the read");
+        assert_eq!(hidden, failing, "one form, whatever withholds the read");
+        assert_eq!(hidden["changed"]["kind"], "created", "{hidden}");
+    }
+
+    /// THE OTHER SPELLING THE TOOLS TAKE FOR THE WHOLE ANSWER IS JUDGED THE
+    /// SAME. The tools read `answer` as a two-word vocabulary and so also take
+    /// the word as the one name of an object (`{"full": null}`). A write that
+    /// asks so is answered as one that passes `answer: "full"` is: the
+    /// writer's own read where it is answered, the receipt without the target
+    /// where it is not.
+    #[tokio::test]
+    async fn a_whole_answer_asked_in_the_tools_other_spelling_is_judged_the_same() {
+        let service = ScheduleService::new(Arc::new(MemoryScheduleStore::default()));
+        let gate = ConsoleScheduleToolGate::new(NotingTools::over(&service), service.clone())
+            .with_audience(Arc::new(HidesWithheld));
+        let asked_whole = json!({ "full": null });
+
+        let created = answered(
+            &gate,
+            "meerkat_schedule_create",
+            json!({ "trigger": every_hour(), "target": aimed_at(SHOWN), "answer": asked_whole }),
+        )
+        .await;
+        let schedule = object(&created);
+        assert!(
+            schedule.contains_key("trigger"),
+            "the tools take this spelling as a whole answer: {created}"
+        );
+        assert_eq!(
+            the_writer_reads(&gate, &schedule["schedule_id"])
+                .await
+                .as_deref(),
+            Some(created.as_str()),
+            "the whole answer is the writer's read right after the create"
+        );
+
+        let receipt = object(
+            &answered(
+                &gate,
+                "meerkat_schedule_create",
+                json!({ "trigger": every_hour(), "target": aimed_at(WITHHELD) }),
+            )
+            .await,
+        );
+        let whole = answered(
+            &gate,
+            "meerkat_schedule_create",
+            json!({ "trigger": every_hour(), "target": aimed_at(WITHHELD), "answer": asked_whole }),
+        )
+        .await;
+        assert_eq!(
+            names(&object(&whole)),
+            names(&receipt),
+            "the receipt's members without the target, and no other: {whole}"
+        );
+        assert!(!whole.contains(WITHHELD), "{whole}");
+    }
+
+    /// A WHOLE SCHEDULE THE TOOLS ANSWER UNASKED IS JUDGED THE SAME. Under a
+    /// gate whose tools answer a create with the whole schedule although the
+    /// call asked for none, the writer whose read is answered gets what that
+    /// read answers, and the writer whose read is not answered gets only the
+    /// members a receipt shares with the schedule: no target and nothing else
+    /// of the schedule.
+    #[tokio::test]
+    async fn a_whole_schedule_the_tools_answer_unasked_is_judged_the_same() {
+        // The members a receipt shares with the schedule: a receipt's members
+        // without what it says of the change and without the target.
+        let plain = ScheduleService::new(Arc::new(MemoryScheduleStore::default()));
+        let plain_gate = ConsoleScheduleToolGate::new(NotingTools::over(&plain), plain.clone())
+            .with_audience(Arc::new(HidesWithheld));
+        let mut shared = names(&object(
+            &answered(
+                &plain_gate,
+                "meerkat_schedule_create",
+                json!({ "trigger": every_hour(), "target": aimed_at(WITHHELD) }),
+            )
+            .await,
+        ));
+        assert!(shared.remove("changed"), "{shared:?}");
+        assert!(!shared.contains("target"), "{shared:?}");
+
+        let service = ScheduleService::new(Arc::new(MemoryScheduleStore::default()));
+        let gate = ConsoleScheduleToolGate::new(
+            NotingTools::that_answer_writes_whole(&service),
+            service.clone(),
+        )
+        .with_audience(Arc::new(HidesWithheld));
+
+        let created = answered(
+            &gate,
+            "meerkat_schedule_create",
+            json!({ "trigger": every_hour(), "target": aimed_at(SHOWN) }),
+        )
+        .await;
+        let schedule = object(&created);
+        assert!(
+            schedule.contains_key("trigger"),
+            "these tools answer the whole schedule unasked: {created}"
+        );
+        assert_eq!(
+            the_writer_reads(&gate, &schedule["schedule_id"])
+                .await
+                .as_deref(),
+            Some(created.as_str()),
+            "the whole answer is the writer's read right after the create"
+        );
+
+        let cut = answered(
+            &gate,
+            "meerkat_schedule_create",
+            json!({ "trigger": every_hour(), "target": aimed_at(WITHHELD) }),
+        )
+        .await;
+        let answer = object(&cut);
+        assert!(
+            the_writer_reads(&gate, &answer["schedule_id"])
+                .await
+                .is_none(),
+            "the writer's own read of the schedule it wrote is not answered"
+        );
+        assert_eq!(
+            names(&answer),
+            shared,
+            "only the members a receipt shares with the schedule: {cut}"
+        );
+        assert!(!cut.contains(WITHHELD), "{cut}");
+        assert_eq!(
+            service.list().await.unwrap().len(),
+            2,
+            "both creates are made"
+        );
+    }
+
+    /// Tools that answer every call as a success with one text.
+    pub(super) struct AnswersText(pub(super) &'static str);
+
+    #[async_trait]
+    impl AgentToolDispatcher for AnswersText {
+        fn tools(&self) -> Arc<[Arc<meerkat_core::types::ToolDef>]> {
+            Vec::new().into()
+        }
+
+        async fn dispatch(
+            &self,
+            call: ToolCallView<'_>,
+        ) -> Result<meerkat_core::ToolDispatchOutcome, meerkat_core::ToolError> {
+            Ok(
+                meerkat_core::types::ToolResult::new(
+                    call.id.to_string(),
+                    self.0.to_string(),
+                    false,
+                )
+                .into(),
+            )
+        }
+    }
+
+    /// A SUCCESSFUL ANSWER OF A WRITE THAT IS NO JSON OBJECT IS NEVER PASSED ON
+    /// AS IT CAME. The gate can read neither a receipt nor a schedule out of
+    /// it, so it cannot tell what it holds: a create or an update answered so,
+    /// asked whole or not, is refused, and the refusal carries nothing of the
+    /// answer's text.
+    #[tokio::test]
+    async fn a_successful_answer_of_a_write_that_is_no_object_is_refused() {
+        let service = ScheduleService::new(Arc::new(MemoryScheduleStore::default()));
+        for text in [
+            "made-up text that names made-up-withheld-runnable",
+            r#"["made-up-withheld-runnable"]"#,
+            r#""made-up-withheld-runnable""#,
+        ] {
+            let gate = ConsoleScheduleToolGate::new(Arc::new(AnswersText(text)), service.clone());
+            for asked in [
+                json!({ "trigger": every_hour(), "target": aimed_at(SHOWN) }),
+                json!({ "trigger": every_hour(), "target": aimed_at(SHOWN), "answer": "full" }),
+                json!({ "trigger": every_hour(), "target": aimed_at(SHOWN), "answer": "receipt" }),
+            ] {
+                let answer = match gate
+                    .dispatch(call("meerkat_schedule_create", &raw(&asked)))
+                    .await
+                {
+                    Ok(outcome) => {
+                        assert!(
+                            outcome.result.is_error,
+                            "an answer that is no object is not passed on as a success: {}",
+                            outcome.result.text_content()
+                        );
+                        outcome.result.text_content()
+                    }
+                    Err(refusal) => refusal.to_string(),
+                };
+                assert!(
+                    !answer.contains(WITHHELD),
+                    "the refusal carries nothing of the answer's text: {answer}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod judged_read_rows {
+    //! Rows of [`ConsoleScheduleToolGate`] for the whole schedule in an answer:
+    //! a `meerkat_schedule_get`, and a pause, a resume or a delete that asks for
+    //! the whole schedule (`answer: "full"`). The gate passes a whole schedule
+    //! on only as a read it judged.
+    //!
+    //! Every schedule, runnable name and id here is made up; the tools under
+    //! the gate run over an in-memory store. Where a row needs a write to fall
+    //! between two steps of one call, the stand-in tools make it themselves at
+    //! that step, or wait for a signal: no row waits on a clock.
+
+    use super::whole_answer_rows::{
+        AnswersText, HidesWithheld, SHOWN, WITHHELD, aimed_at, answered, call, every_hour, names,
+        object, raw, the_writer_reads,
+    };
+    use super::*;
+    use meerkat::{MemoryScheduleStore, ScheduleToolDispatcher};
+    use meerkat_core::AgentToolDispatcher;
+    use meerkat_core::types::ToolCallView;
+    use serde_json::json;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    /// The tools that read or write one schedule by its id and are not an
+    /// update.
+    const STAGED_CALLS: &[&str] = &[
+        "meerkat_schedule_get",
+        "meerkat_schedule_pause",
+        "meerkat_schedule_resume",
+        "meerkat_schedule_delete",
+    ];
+
+    /// A second runnable name the audience of these rows does not hide.
+    const OTHER_SHOWN: &str = "made-up-other-shown-runnable";
+
+    /// The schedule tools over a service, with one staged step, and noting the
+    /// name and arguments of every call they are asked.
+    struct StagedTools {
+        tools: ScheduleToolDispatcher,
+        asked: Mutex<Vec<(String, Value)>>,
+        /// Before the first staged call acts, its schedule is moved onto the
+        /// withheld target.
+        moves_the_schedule_first: AtomicBool,
+        /// After each of this many reads is answered, the schedule it read is
+        /// written: aimed at another shown target, then at the first, in turn.
+        writes_after_reads: AtomicUsize,
+        aimed_it_elsewhere: AtomicBool,
+        /// The first staged call waits here until an update has been written.
+        waits_for_an_update: AtomicBool,
+        an_update_is_written: tokio::sync::Notify,
+        /// Every pause, resume and delete answers the whole schedule whatever
+        /// answer the call asks for.
+        answers_writes_whole: bool,
+    }
+
+    impl StagedTools {
+        fn new(service: &ScheduleService) -> Self {
+            Self {
+                tools: ScheduleToolDispatcher::new(service.clone()),
+                asked: Mutex::new(Vec::new()),
+                moves_the_schedule_first: AtomicBool::new(false),
+                writes_after_reads: AtomicUsize::new(0),
+                aimed_it_elsewhere: AtomicBool::new(false),
+                waits_for_an_update: AtomicBool::new(false),
+                an_update_is_written: tokio::sync::Notify::new(),
+                answers_writes_whole: false,
+            }
+        }
+
+        fn over(service: &ScheduleService) -> Arc<Self> {
+            Arc::new(Self::new(service))
+        }
+
+        fn that_move_the_schedule_before_they_act(service: &ScheduleService) -> Arc<Self> {
+            let tools = Self::new(service);
+            tools.moves_the_schedule_first.store(true, Ordering::SeqCst);
+            Arc::new(tools)
+        }
+
+        fn that_write_the_schedule_after(reads: usize, service: &ScheduleService) -> Arc<Self> {
+            let tools = Self::new(service);
+            tools.writes_after_reads.store(reads, Ordering::SeqCst);
+            Arc::new(tools)
+        }
+
+        fn that_wait_for_an_update(service: &ScheduleService) -> Arc<Self> {
+            let tools = Self::new(service);
+            tools.waits_for_an_update.store(true, Ordering::SeqCst);
+            Arc::new(tools)
+        }
+
+        fn that_answer_writes_whole(service: &ScheduleService) -> Arc<Self> {
+            let mut tools = Self::new(service);
+            tools.answers_writes_whole = true;
+            Arc::new(tools)
+        }
+
+        /// The staged step is set again for the next call.
+        fn move_the_schedule_before_the_next_call(&self) {
+            self.moves_the_schedule_first.store(true, Ordering::SeqCst);
+        }
+
+        fn wait_for_an_update_at_the_next_call(&self) {
+            self.waits_for_an_update.store(true, Ordering::SeqCst);
+        }
+
+        fn asked(&self) -> Vec<(String, Value)> {
+            self.asked.lock().unwrap().clone()
+        }
+
+        fn forget_what_was_asked(&self) {
+            self.asked.lock().unwrap().clear();
+        }
+
+        /// One update of the tools themselves, outside the gate.
+        async fn update(&self, id: &str, schedule_id: &Value, change: (&str, Value)) {
+            let args = raw(&json!({ "schedule_id": schedule_id, change.0: change.1 }));
+            let outcome = self
+                .tools
+                .dispatch(ToolCallView {
+                    id,
+                    name: "meerkat_schedule_update",
+                    args: &args,
+                })
+                .await
+                .unwrap();
+            assert!(
+                !outcome.result.is_error,
+                "{}",
+                outcome.result.text_content()
+            );
+        }
+    }
+
+    #[async_trait]
+    impl AgentToolDispatcher for StagedTools {
+        fn tools(&self) -> Arc<[Arc<meerkat_core::types::ToolDef>]> {
+            self.tools.tools()
+        }
+
+        async fn dispatch(
+            &self,
+            call: ToolCallView<'_>,
+        ) -> Result<meerkat_core::ToolDispatchOutcome, meerkat_core::ToolError> {
+            let mut args = serde_json::from_str::<Value>(call.args.get()).unwrap_or(Value::Null);
+            self.asked
+                .lock()
+                .unwrap()
+                .push((call.name.to_string(), args.clone()));
+            let staged = STAGED_CALLS.contains(&call.name);
+            if staged && self.waits_for_an_update.swap(false, Ordering::SeqCst) {
+                self.an_update_is_written.notified().await;
+            }
+            if staged && self.moves_the_schedule_first.swap(false, Ordering::SeqCst) {
+                self.update(
+                    call.id,
+                    &args["schedule_id"],
+                    ("target", aimed_at(WITHHELD)),
+                )
+                .await;
+            }
+            if self.answers_writes_whole && staged && call.name != "meerkat_schedule_get" {
+                args["answer"] = json!("full");
+            }
+            let asked = raw(&args);
+            let outcome = self
+                .tools
+                .dispatch(ToolCallView {
+                    id: call.id,
+                    name: call.name,
+                    args: &asked,
+                })
+                .await;
+            if call.name == "meerkat_schedule_update" {
+                self.an_update_is_written.notify_one();
+            }
+            if call.name == "meerkat_schedule_get"
+                && self
+                    .writes_after_reads
+                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                        left.checked_sub(1)
+                    })
+                    .is_ok()
+            {
+                // The schedule is aimed at the other shown target, then at the
+                // first again, and so on: each is a new revision with a new
+                // target. (A pause or a rename is no new revision.)
+                let target = if self.aimed_it_elsewhere.fetch_xor(true, Ordering::SeqCst) {
+                    SHOWN
+                } else {
+                    OTHER_SHOWN
+                };
+                self.update(call.id, &args["schedule_id"], ("target", aimed_at(target)))
+                    .await;
+            }
+            outcome
+        }
+    }
+
+    /// A gate over `tools` whose audience hides the schedules aimed at the
+    /// withheld target.
+    fn gate_over(tools: Arc<StagedTools>, service: &ScheduleService) -> ConsoleScheduleToolGate {
+        ConsoleScheduleToolGate::new(tools, service.clone()).with_audience(Arc::new(HidesWithheld))
+    }
+
+    /// A schedule aimed at the shown target, created through `gate`; its id.
+    async fn a_shown_schedule(gate: &ConsoleScheduleToolGate) -> Value {
+        object(
+            &answered(
+                gate,
+                "meerkat_schedule_create",
+                json!({ "trigger": every_hour(), "target": aimed_at(SHOWN) }),
+            )
+            .await,
+        )["schedule_id"]
+            .clone()
+    }
+
+    /// What `gate` answers a `meerkat_schedule_get` of `schedule_id`: whether
+    /// it is an error, and its text.
+    async fn read(gate: &ConsoleScheduleToolGate, schedule_id: &Value) -> (bool, String) {
+        let args = raw(&json!({ "schedule_id": schedule_id }));
+        match gate.dispatch(call("meerkat_schedule_get", &args)).await {
+            Ok(outcome) => (outcome.result.is_error, outcome.result.text_content()),
+            Err(error) => (true, error.to_string()),
+        }
+    }
+
+    /// What `gate` answers a `meerkat_schedule_get` of an id no schedule holds.
+    async fn read_of_an_absent_id(gate: &ConsoleScheduleToolGate) -> (bool, String) {
+        read(gate, &json!(ScheduleId::new().to_string())).await
+    }
+
+    /// Whether the tools were asked a write with `answer: "full"`.
+    fn asked_a_write_whole(asked: &[(String, Value)]) -> bool {
+        asked.iter().any(|(name, args)| {
+            name != "meerkat_schedule_get" && args.get("answer") == Some(&json!("full"))
+        })
+    }
+
+    /// A PAUSE, A RESUME AND A DELETE ASKED WHOLE ANSWER THE WRITER'S OWN READ
+    /// OF THE SCHEDULE. Each answers exactly what the writer's
+    /// `meerkat_schedule_get` answers right after the write, a deleted schedule
+    /// included; the tools are asked for the receipt of each write, not for the
+    /// whole schedule.
+    #[tokio::test]
+    async fn a_pause_a_resume_and_a_delete_asked_whole_answer_the_writers_own_read() {
+        let service = ScheduleService::new(Arc::new(MemoryScheduleStore::default()));
+        let tools = StagedTools::over(&service);
+        let gate = gate_over(tools.clone(), &service);
+        let schedule_id = a_shown_schedule(&gate).await;
+
+        for (name, phase) in [
+            ("meerkat_schedule_pause", "paused"),
+            ("meerkat_schedule_resume", "active"),
+            ("meerkat_schedule_delete", "deleted"),
+        ] {
+            let whole = answered(
+                &gate,
+                name,
+                json!({ "schedule_id": schedule_id, "answer": "full" }),
+            )
+            .await;
+            let schedule = object(&whole);
+            assert!(
+                schedule.contains_key("trigger"),
+                "{name}: the whole schedule: {whole}"
+            );
+            assert_eq!(schedule["phase"], phase, "{name}: {whole}");
+            assert_eq!(
+                the_writer_reads(&gate, &schedule_id).await.as_deref(),
+                Some(whole.as_str()),
+                "{name}: the whole answer is the writer's read right after the write"
+            );
+        }
+        assert!(
+            !asked_a_write_whole(&tools.asked()),
+            "the tools are asked for no whole answer of a write: {:?}",
+            tools.asked()
+        );
+    }
+
+    /// A PAUSE, A RESUME AND A DELETE ASKED WHOLE OF A SCHEDULE THAT IS MOVED
+    /// OUT OF THE WRITER'S SIGHT BEFORE THE TOOLS ACT ANSWER THE RECEIPT. The
+    /// gate lets the call through for the schedule it read; the stand-in tools
+    /// then move the schedule onto the withheld target and act. The answer is
+    /// what the same write answers without `answer: "full"`: no target, and
+    /// nothing else of the schedule.
+    #[tokio::test]
+    async fn a_write_asked_whole_of_a_schedule_moved_before_the_act_answers_its_receipt() {
+        for (name, kind) in [
+            ("meerkat_schedule_pause", "paused"),
+            ("meerkat_schedule_resume", "resumed"),
+            ("meerkat_schedule_delete", "deleted"),
+        ] {
+            let service = ScheduleService::new(Arc::new(MemoryScheduleStore::default()));
+            let tools = StagedTools::over(&service);
+            let gate = gate_over(tools.clone(), &service);
+            let schedule_id = a_shown_schedule(&gate).await;
+            if name == "meerkat_schedule_resume" {
+                answered(
+                    &gate,
+                    "meerkat_schedule_pause",
+                    json!({ "schedule_id": schedule_id }),
+                )
+                .await;
+            }
+            tools.forget_what_was_asked();
+            tools.move_the_schedule_before_the_next_call();
+
+            let whole = answered(
+                &gate,
+                name,
+                json!({ "schedule_id": schedule_id, "answer": "full" }),
+            )
+            .await;
+            let answer = object(&whole);
+            assert_eq!(answer["changed"]["kind"], kind, "{name}: {whole}");
+            assert_eq!(answer["schedule_id"], schedule_id, "{name}: {whole}");
+            assert!(!answer.contains_key("target"), "{name}: {whole}");
+            assert!(!answer.contains_key("trigger"), "{name}: {whole}");
+            assert!(!whole.contains(WITHHELD), "{name}: {whole}");
+            // What the tools were asked for this one call: the write's receipt,
+            // and no read of the schedule.
+            let asked = tools.asked();
+            assert!(!asked_a_write_whole(&asked), "{name}: {asked:?}");
+            assert!(
+                !asked
+                    .iter()
+                    .any(|(asked, _)| asked == "meerkat_schedule_get"),
+                "{name}: the tools are not asked to read the schedule out: {asked:?}"
+            );
+            assert!(
+                the_writer_reads(&gate, &schedule_id).await.is_none(),
+                "{name}: after the move the writer's read is not answered"
+            );
+        }
+    }
+
+    /// A GET OF A SCHEDULE THAT IS MOVED OUT OF THE READER'S SIGHT BEFORE THE
+    /// TOOLS READ IT IS ANSWERED AS AN ID NO SCHEDULE HOLDS. The gate lets the
+    /// read through for the schedule it read; the stand-in tools then move the
+    /// schedule onto the withheld target and answer it. The reader gets the
+    /// very answer of an absent id, and nothing of the schedule.
+    #[tokio::test]
+    async fn a_get_of_a_schedule_moved_before_the_tools_read_it_is_answered_as_an_absent_id() {
+        let service = ScheduleService::new(Arc::new(MemoryScheduleStore::default()));
+        let tools = StagedTools::that_move_the_schedule_before_they_act(&service);
+        let gate = gate_over(tools.clone(), &service);
+        let created = object(
+            &answered(
+                &gate,
+                "meerkat_schedule_create",
+                json!({ "trigger": every_hour(), "target": aimed_at(SHOWN) }),
+            )
+            .await,
+        );
+        let schedule_id = created["schedule_id"].clone();
+
+        let answer = read(&gate, &schedule_id).await;
+        assert_eq!(
+            answer,
+            read_of_an_absent_id(&gate).await,
+            "the read is answered as a read of an id no schedule holds"
+        );
+        assert!(!answer.1.contains(WITHHELD), "{answer:?}");
+        assert!(
+            !answer.1.contains(schedule_id.as_str().unwrap()),
+            "{answer:?}"
+        );
+    }
+
+    /// ONE RESPONSE'S CALLS, DISPATCHED TOGETHER: an update that moves a
+    /// schedule onto the withheld target, and a pause asked whole or a get of
+    /// the same id. The gate lets the second call through before the update is
+    /// written (the stand-in tools hold it until then), and it acts after. The
+    /// pause answers its receipt and the get the answer of an absent id:
+    /// neither shows the target the update set.
+    #[tokio::test]
+    async fn an_update_and_a_whole_answer_of_the_same_schedule_dispatched_together() {
+        let service = ScheduleService::new(Arc::new(MemoryScheduleStore::default()));
+        let tools = StagedTools::that_wait_for_an_update(&service);
+        let gate = gate_over(tools.clone(), &service);
+
+        // An update and a pause asked whole.
+        let schedule_id = a_shown_schedule(&gate).await;
+        let moves = raw(&json!({ "schedule_id": schedule_id, "target": aimed_at(WITHHELD) }));
+        let pauses = raw(&json!({ "schedule_id": schedule_id, "answer": "full" }));
+        let (paused, moved) = tokio::join!(
+            gate.dispatch(call("meerkat_schedule_pause", &pauses)),
+            gate.dispatch(call("meerkat_schedule_update", &moves)),
+        );
+        let moved = moved.unwrap().result.text_content();
+        assert!(!object(&moved).contains_key("target"), "{moved}");
+        let paused = paused.unwrap();
+        assert!(!paused.result.is_error, "{}", paused.result.text_content());
+        let paused = paused.result.text_content();
+        let answer = object(&paused);
+        assert_eq!(answer["changed"]["kind"], "paused", "{paused}");
+        assert!(!answer.contains_key("target"), "{paused}");
+        assert!(!answer.contains_key("trigger"), "{paused}");
+        assert!(!paused.contains(WITHHELD), "{paused}");
+
+        // An update and a get.
+        let schedule_id = a_shown_schedule(&gate).await;
+        tools.wait_for_an_update_at_the_next_call();
+        let moves = raw(&json!({ "schedule_id": schedule_id, "target": aimed_at(WITHHELD) }));
+        let reads = raw(&json!({ "schedule_id": schedule_id }));
+        let (read_together, moved) = tokio::join!(
+            gate.dispatch(call("meerkat_schedule_get", &reads)),
+            gate.dispatch(call("meerkat_schedule_update", &moves)),
+        );
+        assert!(!moved.unwrap().result.is_error);
+        let read_together = match read_together {
+            Ok(outcome) => (outcome.result.is_error, outcome.result.text_content()),
+            Err(error) => (true, error.to_string()),
+        };
+        assert_eq!(
+            read_together,
+            read_of_an_absent_id(&gate).await,
+            "the read is answered as a read of an id no schedule holds"
+        );
+        assert!(!read_together.1.contains(WITHHELD), "{read_together:?}");
+    }
+
+    /// A GET OF A SCHEDULE THAT IS WRITTEN WHILE IT IS READ ANSWERS A WRITE THE
+    /// GATE JUDGED, OR NOTHING OF THE SCHEDULE. Written once after the tools'
+    /// first read, the schedule is read again and the answer is the schedule as
+    /// the write left it. Written after every read, the get is refused, and the
+    /// refusal holds nothing of the schedule.
+    #[tokio::test]
+    async fn a_get_of_a_schedule_written_while_it_is_read_answers_a_judged_write_or_nothing() {
+        let service = ScheduleService::new(Arc::new(MemoryScheduleStore::default()));
+        let tools = StagedTools::that_write_the_schedule_after(1, &service);
+        let gate = gate_over(tools.clone(), &service);
+        let schedule_id = a_shown_schedule(&gate).await;
+        tools.forget_what_was_asked();
+
+        let (is_error, text) = read(&gate, &schedule_id).await;
+        assert!(!is_error, "{text}");
+        let stored = service
+            .get(&ScheduleId::parse(schedule_id.as_str().unwrap()).unwrap())
+            .await
+            .unwrap();
+        let answer = object(&text);
+        assert_eq!(
+            answer["revision"],
+            serde_json::to_value(stored.revision).unwrap(),
+            "the answer is the schedule as the write left it: {text}"
+        );
+        assert_eq!(answer["target"]["runnable"], OTHER_SHOWN, "{text}");
+        assert_eq!(
+            tools
+                .asked()
+                .iter()
+                .filter(|(name, _)| name == "meerkat_schedule_get")
+                .count(),
+            2,
+            "the tools were asked to read twice: {:?}",
+            tools.asked()
+        );
+
+        let service = ScheduleService::new(Arc::new(MemoryScheduleStore::default()));
+        let tools = StagedTools::that_write_the_schedule_after(usize::MAX, &service);
+        let gate = gate_over(tools.clone(), &service);
+        let schedule_id = a_shown_schedule(&gate).await;
+        tools.forget_what_was_asked();
+
+        let (is_error, text) = read(&gate, &schedule_id).await;
+        assert!(is_error, "{text}");
+        assert!(
+            text.contains("was written while it was read"),
+            "the refusal: {text}"
+        );
+        assert!(!text.contains("trigger"), "{text}");
+        assert!(!text.contains(SHOWN), "{text}");
+        assert!(!text.contains(schedule_id.as_str().unwrap()), "{text}");
+        assert_eq!(
+            tools
+                .asked()
+                .iter()
+                .filter(|(name, _)| name == "meerkat_schedule_get")
+                .count(),
+            3,
+            "the tools were asked to read three times and no more: {:?}",
+            tools.asked()
+        );
+    }
+
+    /// A WHOLE SCHEDULE THE TOOLS ANSWER A PAUSE, A RESUME OR A DELETE UNASKED
+    /// IS JUDGED THE SAME, AND AN ANSWER THAT IS NO JSON OBJECT IS REFUSED.
+    /// Under tools that answer the whole schedule although the call asked for
+    /// none, the writer whose read is answered gets what that read answers, and
+    /// the writer whose schedule was moved out of its sight before the act gets
+    /// only the members a receipt shares with the schedule.
+    #[tokio::test]
+    async fn a_whole_schedule_answered_unasked_to_a_pause_a_resume_or_a_delete_is_judged() {
+        let service = ScheduleService::new(Arc::new(MemoryScheduleStore::default()));
+        let tools = StagedTools::that_answer_writes_whole(&service);
+        let gate = gate_over(tools.clone(), &service);
+
+        let schedule_id = a_shown_schedule(&gate).await;
+        let paused = answered(
+            &gate,
+            "meerkat_schedule_pause",
+            json!({ "schedule_id": schedule_id }),
+        )
+        .await;
+        assert_eq!(
+            the_writer_reads(&gate, &schedule_id).await.as_deref(),
+            Some(paused.as_str()),
+            "a whole schedule answered unasked is the writer's read"
+        );
+
+        tools.move_the_schedule_before_the_next_call();
+        let deleted = answered(
+            &gate,
+            "meerkat_schedule_delete",
+            json!({ "schedule_id": schedule_id }),
+        )
+        .await;
+        let answer = object(&deleted);
+        assert_eq!(
+            names(&answer),
+            [
+                "schedule_id",
+                "phase",
+                "revision",
+                "next_occurrence_ordinal"
+            ]
+            .into_iter()
+            .map(str::to_string)
+            .collect(),
+            "only the members a receipt shares with the schedule: {deleted}"
+        );
+        assert!(!deleted.contains(WITHHELD), "{deleted}");
+
+        // A successful answer that is no JSON object, to a pause, a resume, a
+        // delete (asked whole or not) and a get: refused, with nothing of the
+        // answer's text.
+        let text = r#"["made-up-withheld-runnable"]"#;
+        let gate = ConsoleScheduleToolGate::new(Arc::new(AnswersText(text)), service.clone());
+        let absent = json!(ScheduleId::new().to_string());
+        for (name, asked) in [
+            ("meerkat_schedule_pause", json!({ "schedule_id": absent })),
+            (
+                "meerkat_schedule_resume",
+                json!({ "schedule_id": absent, "answer": "full" }),
+            ),
+            (
+                "meerkat_schedule_delete",
+                json!({ "schedule_id": absent, "answer": "receipt" }),
+            ),
+            ("meerkat_schedule_get", json!({ "schedule_id": absent })),
+        ] {
+            let answer = match gate.dispatch(call(name, &raw(&asked))).await {
+                Ok(outcome) => {
+                    assert!(
+                        outcome.result.is_error,
+                        "{name}: an answer that is no object is not passed on as a success: {}",
+                        outcome.result.text_content()
+                    );
+                    outcome.result.text_content()
+                }
+                Err(refusal) => refusal.to_string(),
+            };
+            assert!(
+                !answer.contains(WITHHELD),
+                "{name}: the refusal carries nothing of the answer's text: {answer}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod named_schedule_rows {
+    //! Rows of [`ConsoleScheduleToolGate`] for the schedule another schedule
+    //! names as its successor, and for what a schedule's wakes read. An
+    //! answer names only a successor the gate answers to the calling agent,
+    //! and a create or an update that names one it does not is answered as
+    //! the tools answer a successor that names no schedule. What a
+    //! schedule's wakes read is shown only to an agent the schedule's own
+    //! target names.
+    //!
+    //! Every schedule, runnable name and id here is made up; the tools under
+    //! the gate run over an in-memory store.
+
+    use super::whole_answer_rows::{
+        HidesWithheld, SHOWN, WITHHELD, aimed_at, answered, call, every_hour, object, raw,
+    };
+    use super::*;
+    use meerkat::{MemoryScheduleStore, ScheduleToolDispatcher};
+    use meerkat_core::AgentToolDispatcher;
+    use meerkat_core::types::ToolCallView;
+    use serde_json::json;
+
+    /// The gate over the schedule tools of `service`, with the audience that
+    /// hides the schedules aimed at [`WITHHELD`].
+    fn gate_over(service: &ScheduleService) -> ConsoleScheduleToolGate {
+        ConsoleScheduleToolGate::new(
+            Arc::new(ScheduleToolDispatcher::new(service.clone())),
+            service.clone(),
+        )
+        .with_audience(Arc::new(HidesWithheld))
+    }
+
+    /// The answer of a call another writer makes: asked of the schedule
+    /// tools themselves, with no gate in front of them.
+    async fn by_another_writer(
+        service: &ScheduleService,
+        name: &str,
+        args: Value,
+    ) -> serde_json::Map<String, Value> {
+        let outcome = ScheduleToolDispatcher::new(service.clone())
+            .dispatch(call(name, &raw(&args)))
+            .await
+            .unwrap_or_else(|error| panic!("{name} is taken: {error}"));
+        assert!(
+            !outcome.result.is_error,
+            "{name}: {}",
+            outcome.result.text_content()
+        );
+        object(&outcome.result.text_content())
+    }
+
+    /// The id of a schedule aimed at `runnable`, created by another writer.
+    async fn a_schedule_aimed_at(service: &ScheduleService, runnable: &str) -> String {
+        by_another_writer(
+            service,
+            "meerkat_schedule_create",
+            json!({ "trigger": every_hour(), "target": aimed_at(runnable) }),
+        )
+        .await["schedule_id"]
+            .as_str()
+            .expect("the id of the created schedule")
+            .to_string()
+    }
+
+    /// What a call through `gate` is refused with: the error, or the text of
+    /// an answer that is an error.
+    async fn refused(gate: &ConsoleScheduleToolGate, name: &str, args: Value) -> String {
+        match gate.dispatch(call(name, &raw(&args))).await {
+            Ok(outcome) => {
+                assert!(
+                    outcome.result.is_error,
+                    "{name} is refused: {}",
+                    outcome.result.text_content()
+                );
+                format!("an error answer: {}", outcome.result.text_content())
+            }
+            Err(refusal) => format!("{refusal:?}"),
+        }
+    }
+
+    /// The row of the schedule `schedule_id` in a page of the list.
+    fn row_of(page: &serde_json::Map<String, Value>, schedule_id: &str) -> Value {
+        page["schedules"]
+            .as_array()
+            .expect("the rows of the page")
+            .iter()
+            .find(|row| row["schedule_id"] == schedule_id)
+            .unwrap_or_else(|| panic!("the page lists {schedule_id}: {page:?}"))
+            .clone()
+    }
+
+    /// Schedule tools that answer every call with one text, as a success.
+    struct Answers(String);
+
+    #[async_trait]
+    impl AgentToolDispatcher for Answers {
+        fn tools(&self) -> Arc<[Arc<meerkat_core::types::ToolDef>]> {
+            Vec::new().into()
+        }
+
+        async fn dispatch(
+            &self,
+            call: ToolCallView<'_>,
+        ) -> Result<meerkat_core::ToolDispatchOutcome, meerkat_core::ToolError> {
+            Ok(
+                meerkat_core::types::ToolResult::new(call.id.to_string(), self.0.clone(), false)
+                    .into(),
+            )
+        }
+    }
+
+    /// AN ANSWER NAMES ONLY A SUCCESSOR THE GATE ANSWERS TO THE CALLING AGENT.
+    /// A schedule the agent is answered about, whose successor is a schedule
+    /// it is not, reads through the gate as a schedule that names no
+    /// successor: in a `meerkat_schedule_get`, in the whole answer of a write
+    /// and in its row of the list. Nothing else of the answer changes, the
+    /// stored schedule keeps its successor, and a successor the agent is
+    /// answered about is named as it is stored.
+    #[tokio::test]
+    async fn an_answer_names_only_a_successor_the_gate_answers_to_the_caller() {
+        let service = ScheduleService::new(Arc::new(MemoryScheduleStore::default()));
+        let gate = gate_over(&service);
+        let shown = a_schedule_aimed_at(&service, SHOWN).await;
+        let withheld = a_schedule_aimed_at(&service, WITHHELD).await;
+        let names_withheld = a_schedule_aimed_at(&service, SHOWN).await;
+        let names_shown = a_schedule_aimed_at(&service, SHOWN).await;
+        by_another_writer(
+            &service,
+            "meerkat_schedule_update",
+            json!({ "schedule_id": names_withheld, "successor": withheld }),
+        )
+        .await;
+        by_another_writer(
+            &service,
+            "meerkat_schedule_update",
+            json!({ "schedule_id": names_shown, "successor": shown }),
+        )
+        .await;
+        let stored = by_another_writer(
+            &service,
+            "meerkat_schedule_get",
+            json!({ "schedule_id": names_withheld }),
+        )
+        .await;
+        assert_eq!(
+            stored["successor"], withheld,
+            "the stored schedule names its successor: {stored:?}"
+        );
+
+        // A read.
+        let read = answered(
+            &gate,
+            "meerkat_schedule_get",
+            json!({ "schedule_id": names_withheld }),
+        )
+        .await;
+        assert!(
+            !read.contains(&withheld),
+            "the read names no schedule the agent is not answered about: {read}"
+        );
+        let mut without_the_successor = stored;
+        without_the_successor.remove("successor");
+        assert_eq!(
+            object(&read),
+            without_the_successor,
+            "the read is the stored schedule without its successor"
+        );
+        let read = answered(
+            &gate,
+            "meerkat_schedule_get",
+            json!({ "schedule_id": names_shown }),
+        )
+        .await;
+        assert_eq!(
+            object(&read)["successor"],
+            shown,
+            "a successor the agent is answered about is named: {read}"
+        );
+
+        // The whole answer of a write.
+        for (name, args) in [
+            (
+                "meerkat_schedule_update",
+                json!({ "schedule_id": names_withheld, "name": "renamed", "answer": "full" }),
+            ),
+            (
+                "meerkat_schedule_pause",
+                json!({ "schedule_id": names_withheld, "answer": "full" }),
+            ),
+        ] {
+            let whole = answered(&gate, name, args).await;
+            assert!(
+                object(&whole).contains_key("trigger"),
+                "{name} answers the whole schedule: {whole}"
+            );
+            assert!(
+                !whole.contains(&withheld),
+                "{name}: the whole answer names no schedule the agent is not answered about: \
+                 {whole}"
+            );
+        }
+
+        // The list.
+        let listed = answered(&gate, "meerkat_schedule_list", json!({})).await;
+        assert!(
+            !listed.contains(&withheld),
+            "the list names no schedule the agent is not answered about: {listed}"
+        );
+        let page = object(&listed);
+        assert!(
+            row_of(&page, &names_withheld).get("successor").is_none(),
+            "the row names no successor: {listed}"
+        );
+        assert_eq!(
+            row_of(&page, &names_shown)["successor"],
+            shown,
+            "a row names a successor the agent is answered about: {listed}"
+        );
+
+        // The gate left the stored schedule's successor as it was.
+        let still_stored = by_another_writer(
+            &service,
+            "meerkat_schedule_get",
+            json!({ "schedule_id": names_withheld }),
+        )
+        .await;
+        assert_eq!(
+            still_stored["successor"], withheld,
+            "the stored schedule keeps its successor: {still_stored:?}"
+        );
+    }
+
+    /// THE END OF A SCHEDULE NAMES ONLY A SUCCESSOR THE GATE ANSWERS TO THE
+    /// CALLING AGENT. An ended schedule names its successor a second time, in
+    /// its end. The tools here answer a whole schedule that has ended and
+    /// names, in both places, a schedule the agent is not answered about:
+    /// the gate passes the schedule on without either, and with its end
+    /// otherwise as it came.
+    #[tokio::test]
+    async fn the_end_of_a_schedule_names_only_a_successor_the_gate_answers_to_the_caller() {
+        let service = ScheduleService::new(Arc::new(MemoryScheduleStore::default()));
+        let withheld = a_schedule_aimed_at(&service, WITHHELD).await;
+        let ended = a_schedule_aimed_at(&service, SHOWN).await;
+        let stored = by_another_writer(
+            &service,
+            "meerkat_schedule_get",
+            json!({ "schedule_id": ended }),
+        )
+        .await;
+        let end = json!({ "reason": "expired", "at_utc": "2026-01-01T00:00:00Z" });
+        let mut answer = stored.clone();
+        answer.insert("successor".to_string(), json!(withheld));
+        let mut names_it_again = end.clone();
+        names_it_again["successor"] = json!(withheld);
+        answer.insert("ended".to_string(), names_it_again);
+
+        let gate = ConsoleScheduleToolGate::new(
+            Arc::new(Answers(Value::Object(answer).to_string())),
+            service.clone(),
+        )
+        .with_audience(Arc::new(HidesWithheld));
+        let read = answered(
+            &gate,
+            "meerkat_schedule_get",
+            json!({ "schedule_id": ended }),
+        )
+        .await;
+        assert!(
+            !read.contains(&withheld),
+            "the read names no schedule the agent is not answered about: {read}"
+        );
+        let mut expected = stored;
+        expected.insert("ended".to_string(), end);
+        assert_eq!(
+            object(&read),
+            expected,
+            "the schedule and its end are passed on without the successor"
+        );
+    }
+
+    /// A WRITE THAT NAMES A SUCCESSOR THE CALLING AGENT IS NOT ANSWERED ABOUT
+    /// IS ANSWERED AS A WRITE THAT NAMES AN ID NO SCHEDULE HOLDS. A create and
+    /// an update that name such a schedule as successor are refused in the
+    /// words the tools use for an id that names nothing, with the call's own
+    /// id in them, and write nothing; so is an update of a schedule the agent
+    /// is not answered about. A successor the agent is answered about is
+    /// taken.
+    #[tokio::test]
+    async fn a_write_naming_a_successor_the_caller_is_not_answered_about_is_answered_as_an_absent_id()
+     {
+        let service = ScheduleService::new(Arc::new(MemoryScheduleStore::default()));
+        let gate = gate_over(&service);
+        let withheld = a_schedule_aimed_at(&service, WITHHELD).await;
+        let other_withheld = a_schedule_aimed_at(&service, WITHHELD).await;
+        let shown = a_schedule_aimed_at(&service, SHOWN).await;
+        let own = a_schedule_aimed_at(&service, SHOWN).await;
+        let absent = ScheduleId::new().to_string();
+        let absent_schedule = ScheduleId::new().to_string();
+        let stored_before = service.list().await.expect("the stored schedules").len();
+
+        // A create.
+        let create = |successor: &str| json!({ "trigger": every_hour(), "target": aimed_at(SHOWN), "successor": successor });
+        let of_withheld = refused(&gate, "meerkat_schedule_create", create(&withheld)).await;
+        let of_absent = refused(&gate, "meerkat_schedule_create", create(&absent)).await;
+        assert!(
+            of_absent.contains(&absent),
+            "the tools' refusal of an id that names nothing names the id: {of_absent}"
+        );
+        assert_eq!(
+            of_withheld,
+            of_absent.replace(&absent, &withheld),
+            "a create naming a schedule the agent is not answered about is refused as one naming \
+             an id no schedule holds"
+        );
+        assert_eq!(
+            service.list().await.expect("the stored schedules").len(),
+            stored_before,
+            "neither create wrote a schedule"
+        );
+
+        // An update of a schedule the agent is answered about.
+        let update = |schedule_id: &str, successor: &str| json!({ "schedule_id": schedule_id, "successor": successor });
+        let of_withheld = refused(&gate, "meerkat_schedule_update", update(&own, &withheld)).await;
+        let of_absent = refused(&gate, "meerkat_schedule_update", update(&own, &absent)).await;
+        assert_eq!(
+            of_withheld,
+            of_absent.replace(&absent, &withheld),
+            "an update naming a schedule the agent is not answered about is refused as one \
+             naming an id no schedule holds"
+        );
+        let stored = by_another_writer(
+            &service,
+            "meerkat_schedule_get",
+            json!({ "schedule_id": own }),
+        )
+        .await;
+        assert!(
+            !stored.contains_key("successor"),
+            "the refused updates named no successor on the schedule: {stored:?}"
+        );
+
+        // An update of a schedule the agent is not answered about.
+        let of_withheld = refused(
+            &gate,
+            "meerkat_schedule_update",
+            update(&other_withheld, &withheld),
+        )
+        .await;
+        let of_absent = refused(
+            &gate,
+            "meerkat_schedule_update",
+            update(&absent_schedule, &absent),
+        )
+        .await;
+        assert_eq!(
+            of_withheld,
+            of_absent
+                .replace(&absent, &withheld)
+                .replace(&absent_schedule, &other_withheld),
+            "an update of a schedule the agent is not answered about, naming another such, is \
+             refused as an update of an id no schedule holds naming an id no schedule holds"
+        );
+
+        // An update that names its own schedule as its successor: the tools
+        // compare the two ids before they read either.
+        let of_withheld = refused(
+            &gate,
+            "meerkat_schedule_update",
+            update(&withheld, &withheld),
+        )
+        .await;
+        let of_absent = refused(&gate, "meerkat_schedule_update", update(&absent, &absent)).await;
+        assert_eq!(
+            of_withheld,
+            of_absent.replace(&absent, &withheld),
+            "an update of a schedule the agent is not answered about that names itself is \
+             refused as an update of an id no schedule holds that names itself"
+        );
+
+        // A successor the agent is answered about is taken.
+        let taken = answered(
+            &gate,
+            "meerkat_schedule_update",
+            json!({ "schedule_id": own, "successor": shown, "answer": "full" }),
+        )
+        .await;
+        assert_eq!(
+            object(&taken)["successor"],
+            shown,
+            "a successor the agent is answered about is named: {taken}"
+        );
+    }
+
+    /// A WRITE THAT NAMES A SUCCESSOR THE GATE CANNOT READ NOW IS REFUSED AND
+    /// NEVER REACHES THE TOOLS. Over a store whose reads fail, a create and an
+    /// update that name a successor are refused by the gate, as it refuses a
+    /// schedule it cannot read; the tools under the gate here would answer
+    /// every call as a success, and are not asked.
+    #[tokio::test]
+    async fn a_write_naming_a_successor_the_gate_cannot_read_now_is_refused() {
+        let service = ScheduleService::new(Arc::new(meerkat::DisabledScheduleStore));
+        let gate =
+            ConsoleScheduleToolGate::new(Arc::new(Answers("{}".to_string())), service.clone())
+                .with_audience(Arc::new(HidesWithheld));
+        let successor = ScheduleId::new().to_string();
+        for (name, args) in [
+            (
+                "meerkat_schedule_create",
+                json!({
+                    "trigger": every_hour(),
+                    "target": aimed_at(SHOWN),
+                    "successor": successor
+                }),
+            ),
+            (
+                "meerkat_schedule_update",
+                json!({ "schedule_id": ScheduleId::new().to_string(), "successor": successor }),
+            ),
+        ] {
+            let refusal = refused(&gate, name, args).await;
+            assert!(
+                refusal.contains("cannot be read now"),
+                "{name}: a successor that cannot be read now is refused: {refusal}"
+            );
+        }
+    }
+
+    /// The text of a `meerkat_schedule_get` of `schedule_id` through `gate`,
+    /// made by the turn of the session `caller`, or by no session's turn.
+    async fn read_by(
+        gate: &ConsoleScheduleToolGate,
+        schedule_id: &Value,
+        caller: Option<&meerkat_core::types::SessionId>,
+    ) -> String {
+        let context = match caller {
+            Some(caller) => meerkat_core::ToolDispatchContext::default()
+                .with_runtime_identity(caller.clone(), None),
+            None => meerkat_core::ToolDispatchContext::default(),
+        };
+        let args = raw(&json!({ "schedule_id": schedule_id }));
+        let outcome = gate
+            .dispatch_with_context(call("meerkat_schedule_get", &args), &context)
+            .await
+            .unwrap_or_else(|error| panic!("the read is taken: {error}"));
+        assert!(
+            !outcome.result.is_error,
+            "the read is answered: {}",
+            outcome.result.text_content()
+        );
+        outcome.result.text_content()
+    }
+
+    /// WHAT A SCHEDULE'S WAKES READ IS SHOWN ONLY TO AN AGENT THE SCHEDULE'S
+    /// OWN TARGET NAMES. A schedule aimed at a session holds a list of what
+    /// its wakes read. A read made by the turn of that session answers the
+    /// list. A read made by the turn of another session, and a read no
+    /// session's turn makes, answer the schedule without the list and with
+    /// nothing of it, and otherwise as the named session reads it.
+    #[tokio::test]
+    async fn the_wake_reads_of_a_schedule_are_shown_only_to_an_agent_its_target_names() {
+        let service = ScheduleService::new(Arc::new(MemoryScheduleStore::default()));
+        let gate = gate_over(&service);
+        let woken = meerkat_core::types::SessionId::new();
+        let other = meerkat_core::types::SessionId::new();
+        let wake_reads = json!([
+            { "kind": "work_item", "id": "made-up-item" },
+            { "kind": "file", "path": "made-up/notes.md" }
+        ]);
+        let stored = meerkat::handle_schedule_tools_call(
+            &service,
+            "meerkat_schedule_create",
+            &json!({
+                "trigger": every_hour(),
+                "target": {
+                    "target_kind": "session",
+                    "type": "resumable_session",
+                    "session_id": woken.to_string(),
+                    "action": { "type": "prompt", "prompt": "a made-up prompt" }
+                },
+                "read_at_wake": wake_reads,
+            }),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("the host's create is taken: {error:?}"));
+        assert_eq!(
+            stored["read_at_wake"], wake_reads,
+            "the stored schedule holds the list: {stored}"
+        );
+        let schedule_id = stored["schedule_id"].clone();
+
+        let by_the_woken = read_by(&gate, &schedule_id, Some(&woken)).await;
+        assert_eq!(
+            object(&by_the_woken)["read_at_wake"],
+            wake_reads,
+            "the session the schedule wakes reads the list: {by_the_woken}"
+        );
+
+        let mut without_the_list = object(&by_the_woken);
+        without_the_list.remove("read_at_wake");
+        for (who, caller) in [
+            ("the turn of another session", Some(&other)),
+            ("no session's turn", None),
+        ] {
+            let read = read_by(&gate, &schedule_id, caller).await;
+            assert!(
+                !read.contains("made-up-item") && !read.contains("made-up/notes.md"),
+                "{who} reads nothing of the list: {read}"
+            );
+            assert_eq!(
+                object(&read),
+                without_the_list,
+                "{who} reads the schedule without the list and otherwise as it is"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
@@ -1467,10 +4038,15 @@ mod tests {
             true
         }
 
+        fn refuses_every_caller(&self) -> bool {
+            false
+        }
+
         async fn send(
             &self,
             send: &ConsoleScheduledSend,
             delivery_key: &str,
+            _fire: Option<crate::schedule_wiring::ConsoleFireOf>,
         ) -> Result<(), String> {
             self.0
                 .lock()
@@ -1497,7 +4073,7 @@ mod tests {
     #[tokio::test]
     async fn the_console_runnable_sends_through_the_installed_door() {
         let doors = ConsoleScheduleDoorSlot::default();
-        let host = with_console_schedule_runnable(None, &doors);
+        let host = with_console_schedule_runnable(None, &doors, None);
         assert_eq!(
             host.probe_runnable(&HostRunnableName::parse(CONSOLE_SCHEDULE_RUNNABLE).unwrap()),
             RunnableProbe::Registered
@@ -1541,7 +4117,7 @@ mod tests {
     #[tokio::test]
     async fn a_fire_after_the_runtime_stopped_is_refused() {
         let doors = ConsoleScheduleDoorSlot::default();
-        let host = with_console_schedule_runnable(None, &doors);
+        let host = with_console_schedule_runnable(None, &doors, None);
         drop(doors);
         let detail = match host
             .run_occurrence(invocation(
@@ -1564,7 +4140,7 @@ mod tests {
     #[tokio::test]
     async fn a_fire_claimed_before_the_console_router_waits_for_it() {
         let doors = ConsoleScheduleDoorSlot::default();
-        let host = with_console_schedule_runnable(None, &doors);
+        let host = with_console_schedule_runnable(None, &doors, None);
         let pending = tokio::spawn({
             let host = Arc::clone(&host);
             async move {
@@ -1596,7 +4172,7 @@ mod tests {
     #[tokio::test]
     async fn a_fire_without_a_console_send_path_fails_at_once() {
         let doors = ConsoleScheduleDoorSlot::default();
-        let host = console_schedule_runnable_waiting(None, &doors, Duration::ZERO);
+        let host = console_schedule_runnable_waiting(None, &doors, Duration::ZERO, None);
         let fire = || {
             host.run_occurrence(invocation(
                 CONSOLE_SCHEDULE_RUNNABLE,
@@ -1779,6 +4355,434 @@ mod tests {
         assert_eq!(
             service.get(&own.schedule_id).await.unwrap().phase,
             meerkat::SchedulePhase::Paused
+        );
+    }
+
+    /// An audience that hides the schedules aimed at one host runnable from
+    /// every caller.
+    struct HidesRunnable(&'static str);
+
+    #[async_trait]
+    impl AgentScheduleAudience for HidesRunnable {
+        async fn hides(
+            &self,
+            schedule: &Schedule,
+            _context: &meerkat_core::ToolDispatchContext,
+        ) -> bool {
+            serde_json::to_value(&schedule.target)
+                .ok()
+                .is_some_and(|target| target["runnable"] == self.0)
+        }
+    }
+
+    /// A RECEIPT SHOWS NO TARGET THE WRITER'S OWN READ WITHHOLDS. A create
+    /// and an update that sets the target answer a receipt that names where
+    /// the schedule is aimed as it is stored. Through the gate, an agent
+    /// whose own `meerkat_schedule_get` of the schedule answers it is told
+    /// that target; an agent from which the gate hides the schedule it just
+    /// wrote (its read answers as for an id no schedule holds) gets the same
+    /// receipt without the target. The schedule is written either way.
+    #[tokio::test]
+    async fn a_receipt_names_the_target_only_where_the_writers_own_read_answers_it() {
+        let service = ScheduleService::new(Arc::new(MemoryScheduleStore::default()));
+        let gate = ConsoleScheduleToolGate::new(
+            Arc::new(ScheduleToolDispatcher::new(service.clone())),
+            service.clone(),
+        )
+        .with_audience(Arc::new(HidesRunnable("hidden-report")));
+        let target =
+            |runnable: &str| json!({ "target_kind": "host_runnable", "runnable": runnable });
+        let receipt_of = |outcome: meerkat_core::ToolDispatchOutcome| -> Value {
+            assert!(
+                !outcome.result.is_error,
+                "{}",
+                outcome.result.text_content()
+            );
+            serde_json::from_str(&outcome.result.text_content()).unwrap()
+        };
+        let read_answers = |read: &Result<
+            meerkat_core::ToolDispatchOutcome,
+            meerkat_core::ToolError,
+        >| { matches!(read, Ok(outcome) if !outcome.result.is_error) };
+
+        // A schedule the writer's own read answers: the receipt names it.
+        let create = raw(&json!({
+            "trigger": serde_json::to_value(every_hour()).unwrap(),
+            "target": target("nightly-report"),
+        }));
+        let shown = receipt_of(
+            gate.dispatch(call("meerkat_schedule_create", &create))
+                .await
+                .expect("the create is taken"),
+        );
+        assert_eq!(shown["changed"]["kind"], "created", "{shown}");
+        let shown_id = raw(&json!({ "schedule_id": shown["schedule_id"] }));
+        assert!(
+            read_answers(&gate.dispatch(call("meerkat_schedule_get", &shown_id)).await),
+            "the writer reads the schedule it wrote"
+        );
+        assert_eq!(
+            shown["target"],
+            target("nightly-report"),
+            "the receipt names the stored target by its kind and ids: {shown}"
+        );
+
+        // A schedule the gate hides from its own writer: the same receipt,
+        // without the target.
+        let create = raw(&json!({
+            "trigger": serde_json::to_value(every_hour()).unwrap(),
+            "target": target("hidden-report"),
+        }));
+        let hidden = receipt_of(
+            gate.dispatch(call("meerkat_schedule_create", &create))
+                .await
+                .expect("the create is taken"),
+        );
+        assert_eq!(hidden["changed"]["kind"], "created", "{hidden}");
+        let hidden_id = raw(&json!({ "schedule_id": hidden["schedule_id"] }));
+        assert!(
+            !read_answers(
+                &gate
+                    .dispatch(call("meerkat_schedule_get", &hidden_id))
+                    .await
+            ),
+            "the writer's own read of the hidden schedule answers no schedule"
+        );
+        assert!(
+            hidden.get("target").is_none(),
+            "a receipt shows no target the writer's read withholds: {hidden}"
+        );
+        assert_eq!(service.list().await.unwrap().len(), 2, "both are written");
+
+        // An update that moves a schedule the writer reads onto a target the
+        // gate hides: read before the write it passes, and the receipt of the
+        // write is judged by the writer's read after it.
+        let retarget = raw(&json!({
+            "schedule_id": shown["schedule_id"],
+            "target": target("hidden-report"),
+        }));
+        let moved = receipt_of(
+            gate.dispatch(call("meerkat_schedule_update", &retarget))
+                .await
+                .expect("the update of a schedule the writer reads is taken"),
+        );
+        assert_eq!(moved["changed"]["fields"], json!(["target"]), "{moved}");
+        assert!(
+            !read_answers(&gate.dispatch(call("meerkat_schedule_get", &shown_id)).await),
+            "after the update the writer's read answers no schedule"
+        );
+        assert!(
+            moved.get("target").is_none(),
+            "the update's receipt shows no target the writer's read withholds: {moved}"
+        );
+    }
+
+    /// A tool dispatcher that answers every call with one canned result.
+    struct Answers(Value);
+
+    #[async_trait]
+    impl meerkat_core::AgentToolDispatcher for Answers {
+        fn tools(&self) -> Arc<[Arc<meerkat_core::types::ToolDef>]> {
+            Vec::new().into()
+        }
+
+        async fn dispatch(
+            &self,
+            call: ToolCallView<'_>,
+        ) -> Result<meerkat_core::ToolDispatchOutcome, meerkat_core::ToolError> {
+            Ok(
+                meerkat_core::types::ToolResult::new(
+                    call.id.to_string(),
+                    self.0.to_string(),
+                    false,
+                )
+                .into(),
+            )
+        }
+    }
+
+    /// What an update of `schedule_id` answers through a gate over `service`
+    /// when the tools under the gate answer `receipt`.
+    async fn answered_through_the_gate(
+        service: &ScheduleService,
+        schedule_id: &ScheduleId,
+        receipt: Value,
+    ) -> Value {
+        let gate = ConsoleScheduleToolGate::new(Arc::new(Answers(receipt)), service.clone());
+        let args = raw(&json!({ "schedule_id": schedule_id.to_string(), "name": "renamed" }));
+        let outcome = gate
+            .dispatch(call("meerkat_schedule_update", &args))
+            .await
+            .expect("the update reaches the tools");
+        serde_json::from_str(&outcome.result.text_content()).unwrap()
+    }
+
+    /// A RECEIPT KEEPS ITS TARGET ONLY FOR THE SCHEDULE AS ITS WRITE LEFT
+    /// IT. The gate reads the schedule once, by the id the receipt names:
+    /// the target stays when that read holds the receipt's own revision. A
+    /// receipt of an earlier revision than the schedule now holds (another
+    /// write came between the write and the gate's read) is answered
+    /// without the target, and so is a receipt whose id does not parse, one
+    /// whose id no schedule holds, and one whose schedule the gate cannot
+    /// read: none is a schedule the gate judged for this caller.
+    #[tokio::test]
+    async fn a_receipt_keeps_its_target_only_for_the_schedule_as_its_write_left_it() {
+        let service = ScheduleService::new(Arc::new(MemoryScheduleStore::default()));
+        let target = json!({ "target_kind": "host_runnable", "runnable": "nightly-report" });
+        let stored = service
+            .create(create_request(
+                serde_json::from_value(target.clone()).unwrap(),
+            ))
+            .await
+            .unwrap();
+        let receipt = |schedule_id: Value, revision: Value| {
+            json!({
+                "schedule_id": schedule_id,
+                "phase": "active",
+                "revision": revision,
+                "changed": { "kind": "updated", "fields": ["target"] },
+                "next_occurrence_ordinal": 1,
+                "target": target,
+            })
+        };
+        let written_at = serde_json::to_value(stored.revision).unwrap();
+
+        // The schedule holds the receipt's revision: the target stays.
+        let current = answered_through_the_gate(
+            &service,
+            &stored.schedule_id,
+            receipt(json!(stored.schedule_id.to_string()), written_at.clone()),
+        )
+        .await;
+        assert_eq!(
+            current["target"], target,
+            "a receipt of the schedule's own revision keeps its target: {current}"
+        );
+
+        // A receipt whose id does not parse: nothing was judged for it.
+        let unnamed = answered_through_the_gate(
+            &service,
+            &stored.schedule_id,
+            receipt(json!("not a schedule id"), written_at.clone()),
+        )
+        .await;
+        assert!(
+            unnamed.get("target").is_none(),
+            "a receipt whose id does not parse is answered without its target: {unnamed}"
+        );
+        assert_eq!(unnamed["changed"]["kind"], "updated", "{unnamed}");
+
+        // A receipt whose id parses and that no schedule holds: the read
+        // fails, so nothing was judged for it either.
+        let absent = answered_through_the_gate(
+            &service,
+            &stored.schedule_id,
+            receipt(json!(ScheduleId::new().to_string()), written_at.clone()),
+        )
+        .await;
+        assert!(
+            absent.get("target").is_none(),
+            "a receipt that names an id no schedule holds is answered without its target: \
+             {absent}"
+        );
+
+        // A store the gate cannot read: whether the caller's read answers
+        // the schedule cannot be established, so the target is cut. A create
+        // names no schedule before it is made, so it reaches the tools.
+        let unreadable = ConsoleScheduleToolGate::new(
+            Arc::new(Answers(receipt(
+                json!(stored.schedule_id.to_string()),
+                written_at.clone(),
+            ))),
+            ScheduleService::new(Arc::new(DisabledScheduleStore)),
+        );
+        let create = raw(&json!({
+            "trigger": serde_json::to_value(every_hour()).unwrap(),
+            "target": target,
+        }));
+        let unjudged = unreadable
+            .dispatch(call("meerkat_schedule_create", &create))
+            .await
+            .expect("the create reaches the tools");
+        let unjudged: Value = serde_json::from_str(&unjudged.result.text_content()).unwrap();
+        assert!(
+            unjudged.get("target").is_none(),
+            "a receipt whose schedule cannot be read is answered without its target: {unjudged}"
+        );
+
+        // Another write moves the schedule past the receipt's revision.
+        let moved = service
+            .update(
+                &stored.schedule_id,
+                meerkat::UpdateScheduleRequest {
+                    target: Some(
+                        serde_json::from_value(
+                            json!({ "target_kind": "host_runnable", "runnable": "weekly-report" }),
+                        )
+                        .unwrap(),
+                    ),
+                    ..meerkat::UpdateScheduleRequest::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(moved.revision > stored.revision, "the schedule moved on");
+        let stale = answered_through_the_gate(
+            &service,
+            &stored.schedule_id,
+            receipt(json!(stored.schedule_id.to_string()), written_at),
+        )
+        .await;
+        assert!(
+            stale.get("target").is_none(),
+            "a receipt of an earlier revision than the schedule holds is answered without \
+             its target: {stale}"
+        );
+        assert_eq!(stale["schedule_id"], json!(stored.schedule_id.to_string()));
+    }
+
+    /// A RECEIPT KEEPS ITS TARGET ONLY WHERE IT IS THE TARGET THE SCHEDULE
+    /// HOLDS. A schedule's target can change at an unchanged revision (the
+    /// first session a schedule creates is bound into its target that way),
+    /// so the revision alone does not say that the target a receipt carries
+    /// is the one the gate judged. The gate compares them: a receipt at the
+    /// schedule's own revision whose target names what the stored target
+    /// does not is answered without it, and one whose target is the stored
+    /// target's kind and ids keeps it.
+    #[tokio::test]
+    async fn a_receipt_keeps_its_target_only_where_it_is_the_target_the_schedule_holds() {
+        let service = ScheduleService::new(Arc::new(MemoryScheduleStore::default()));
+        let stored_target = json!({ "target_kind": "host_runnable", "runnable": "nightly-report" });
+        let stored = service
+            .create(create_request(
+                serde_json::from_value(stored_target.clone()).unwrap(),
+            ))
+            .await
+            .unwrap();
+        let receipt = |target: Value| {
+            json!({
+                "schedule_id": stored.schedule_id.to_string(),
+                "phase": "active",
+                "revision": serde_json::to_value(stored.revision).unwrap(),
+                "changed": { "kind": "updated", "fields": ["target"] },
+                "next_occurrence_ordinal": 1,
+                "target": target,
+            })
+        };
+
+        // The stored target's own kind and ids: kept.
+        let same = answered_through_the_gate(
+            &service,
+            &stored.schedule_id,
+            receipt(stored_target.clone()),
+        )
+        .await;
+        assert_eq!(
+            same["target"], stored_target,
+            "a receipt that names the stored target keeps it: {same}"
+        );
+
+        // Another id under the same revision: not what the gate judged.
+        let other = answered_through_the_gate(
+            &service,
+            &stored.schedule_id,
+            receipt(json!({ "target_kind": "host_runnable", "runnable": "weekly-report" })),
+        )
+        .await;
+        assert!(
+            other.get("target").is_none(),
+            "a receipt whose target names another id than the stored target is answered \
+             without it: {other}"
+        );
+
+        // A member the stored target does not hold at all.
+        let more = answered_through_the_gate(
+            &service,
+            &stored.schedule_id,
+            receipt(json!({
+                "target_kind": "host_runnable",
+                "runnable": "nightly-report",
+                "session_id": "a session the stored target does not name",
+            })),
+        )
+        .await;
+        assert!(
+            more.get("target").is_none(),
+            "a receipt whose target names a member the stored target does not hold is \
+             answered without it: {more}"
+        );
+
+        // Three dots after text the stored id does not start with: that is
+        // no head of the stored id.
+        let other_head = answered_through_the_gate(
+            &service,
+            &stored.schedule_id,
+            receipt(json!({ "target_kind": "host_runnable", "runnable": "weekly..." })),
+        )
+        .await;
+        assert!(
+            other_head.get("target").is_none(),
+            "a receipt whose target names the head of another id is answered without it: \
+             {other_head}"
+        );
+
+        // A target that is no object names nothing the gate can compare.
+        let shapeless = answered_through_the_gate(
+            &service,
+            &stored.schedule_id,
+            receipt(json!("nightly-report")),
+        )
+        .await;
+        assert!(
+            shapeless.get("target").is_none(),
+            "a receipt whose target is no object is answered without it: {shapeless}"
+        );
+    }
+
+    /// A LONG ID'S CUT HEAD IS STILL THE STORED TARGET'S. The schedule tools
+    /// cut an id in a receipt's target to its first characters followed by
+    /// three dots. Through the gate over the real tools, a schedule whose
+    /// target names an id longer than the cut keeps its target in the
+    /// receipt: the gate takes the cut head as the stored id's. If the tools
+    /// ever cut an id in another form, this fails, where the gate would
+    /// otherwise only stop naming such targets.
+    #[tokio::test]
+    async fn a_receipt_keeps_a_target_whose_long_id_the_tools_cut() {
+        let service = ScheduleService::new(Arc::new(MemoryScheduleStore::default()));
+        let gate = ConsoleScheduleToolGate::new(
+            Arc::new(ScheduleToolDispatcher::new(service.clone())),
+            service.clone(),
+        );
+        let long = "r".repeat(240);
+        let create = raw(&json!({
+            "trigger": serde_json::to_value(every_hour()).unwrap(),
+            "target": { "target_kind": "host_runnable", "runnable": long },
+        }));
+        let outcome = gate
+            .dispatch(call("meerkat_schedule_create", &create))
+            .await
+            .expect("the create is taken");
+        assert!(
+            !outcome.result.is_error,
+            "{}",
+            outcome.result.text_content()
+        );
+        let receipt: Value = serde_json::from_str(&outcome.result.text_content()).unwrap();
+        let told = receipt["target"]["runnable"]
+            .as_str()
+            .expect("the receipt names the runnable its target holds");
+        let head = told
+            .strip_suffix("...")
+            .expect("the tools cut a long id to a head followed by three dots");
+        assert!(
+            head.len() < long.len() && long.starts_with(head),
+            "the receipt names a head of the stored id: {told}"
+        );
+        let stored = service.list().await.unwrap();
+        assert_eq!(
+            serde_json::to_value(&stored[0].target).unwrap()["runnable"],
+            json!(long),
+            "the schedule holds the whole id"
         );
     }
 

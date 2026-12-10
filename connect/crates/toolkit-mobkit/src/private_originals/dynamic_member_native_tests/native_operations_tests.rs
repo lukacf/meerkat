@@ -320,6 +320,387 @@ async fn run(
     input_id
 }
 
+/// The tools of one source kind among `surface`, by name, sorted.
+fn names_of_kind(
+    surface: &[meerkat_core::ToolIdentity],
+    kind: &meerkat_core::ToolSourceKind,
+) -> Vec<String> {
+    let mut names: Vec<String> = surface
+        .iter()
+        .filter(|tool| {
+            tool.provenance
+                .as_ref()
+                .is_some_and(|provenance| &provenance.kind == kind)
+        })
+        .map(|tool| tool.name.to_string())
+        .collect();
+    names.sort_unstable();
+    names
+}
+
+/// Admit a member on `fixture` and close that host. Returns the native
+/// surface its admission recorded and the identities of the tools the
+/// member shows.
+async fn tools_of_a_member_admitted_on(
+    fixture: Fixture,
+) -> (
+    Vec<meerkat_core::ToolIdentity>,
+    Vec<meerkat_core::ToolIdentity>,
+) {
+    let admitted = std::panic::AssertUnwindSafe(tokio::time::timeout(
+        WAIT * 6,
+        Box::pin(async {
+            let f = &fixture;
+            let session = add(f, ADDED).await;
+            ready(f, &session).await;
+            let admission = f
+                .policy
+                .member_class_admission(&instance(ADDED).member.member)
+                .unwrap()
+                .unwrap();
+            (admission, f.service.live_visible_tool_defs(&session).await)
+        }),
+    ))
+    .catch_unwind()
+    .await;
+    fixture.close().await;
+    match admitted {
+        Ok(Ok((admission, visible))) => (
+            admission
+                .native_surface
+                .expect("the admission recorded the surface it was built with"),
+            visible
+                .expect("the admitted member's session is live")
+                .iter()
+                .map(meerkat_core::ToolDef::identity)
+                .collect(),
+        ),
+        Err(panic) => std::panic::resume_unwind(panic),
+        Ok(Err(_)) => panic!("the admission did not settle"),
+    }
+}
+
+/// Admit a member on `fixture`, close that host, and wake the member on the
+/// host that opens the same store next. Returns the native surface the
+/// admission recorded, the identities of the tools the woken member shows,
+/// and whether the admission the later host reads is the one the first host
+/// wrote.
+async fn tools_of_a_member_woken_on_the_next_host(
+    fixture: Fixture,
+) -> (
+    Vec<meerkat_core::ToolIdentity>,
+    Vec<meerkat_core::ToolIdentity>,
+    bool,
+) {
+    let admitted = std::panic::AssertUnwindSafe(tokio::time::timeout(
+        WAIT * 6,
+        Box::pin(async {
+            let f = &fixture;
+            let session = add(f, ADDED).await;
+            ready(f, &session).await;
+            let admission = f
+                .policy
+                .member_class_admission(&instance(ADDED).member.member)
+                .unwrap()
+                .unwrap();
+            (session, admission)
+        }),
+    ))
+    .catch_unwind()
+    .await;
+    let (session, admission) = match admitted {
+        Ok(Ok(admitted)) => admitted,
+        failed => {
+            fixture.close().await;
+            match failed {
+                Err(panic) => std::panic::resume_unwind(panic),
+                _ => panic!("the admission on the first host did not settle"),
+            }
+        }
+    };
+    let fixture = fixture.reopen_with_recorder().await;
+    let woken = std::panic::AssertUnwindSafe(tokio::time::timeout(
+        WAIT * 6,
+        Box::pin(async {
+            let f = &fixture;
+            ready(f, &session).await;
+            let visible = f.service.live_visible_tool_defs(&session).await;
+            let after = f
+                .policy
+                .member_class_admission(&admission.instance.member.member)
+                .unwrap();
+            (visible, after)
+        }),
+    ))
+    .catch_unwind()
+    .await;
+    fixture.close().await;
+    let (visible, after) = match woken {
+        Ok(Ok(woken)) => woken,
+        Err(panic) => std::panic::resume_unwind(panic),
+        Ok(Err(_)) => panic!("the member did not wake on the later host"),
+    };
+    let recorded = admission
+        .native_surface
+        .clone()
+        .expect("the admission recorded the surface it was built with");
+    let held = visible
+        .expect("the woken member's session is live")
+        .iter()
+        .map(meerkat_core::ToolDef::identity)
+        .collect();
+    (recorded, held, after == Some(admission))
+}
+
+/// A member admitted by a host whose runtime did not mount one native tool
+/// of `kind` is woken by a host whose runtime mounts it. The first host is a
+/// stand-in: it builds the member with every native tool a host of this
+/// runtime records for it but one (`preferred` where the member has it). The
+/// admission recorded the surface the member was built with; the later host
+/// builds it with exactly that surface, and the admission is unchanged.
+async fn a_member_admitted_without_one_tool_of(
+    kind: meerkat_core::ToolSourceKind,
+    preferred: &str,
+    mob_tools: bool,
+) -> String {
+    let open = |keeps: Option<meerkat_core::ToolNameSet>| async move {
+        let start = CLASS_PROFILE_MOUNTS_MOB_TOOLS.scope(
+            mob_tools,
+            Box::pin(Fixture::start_durable_with_recorder(native_class())),
+        );
+        match keeps {
+            Some(keeps) => OLDER_RUNTIME_KEEPS.scope(keeps, start).await,
+            None => start.await,
+        }
+    };
+
+    // What a host of this runtime records for the member, and what the
+    // member shows there.
+    let (every, shown) = tools_of_a_member_admitted_on(open(None).await).await;
+    let family = names_of_kind(&every, &kind);
+    let left_out = if family.iter().any(|name| name == preferred) {
+        preferred.to_string()
+    } else {
+        family
+            .first()
+            .cloned()
+            .unwrap_or_else(|| panic!("this runtime mounts no {kind:?} tool here: {every:?}"))
+    };
+    let keeps: meerkat_core::ToolNameSet = every
+        .iter()
+        .map(|tool| tool.name.as_str())
+        .filter(|name| *name != left_out)
+        .collect();
+
+    let (recorded, held, unchanged) =
+        tools_of_a_member_woken_on_the_next_host(open(Some(keeps)).await).await;
+    let without = |names: Vec<String>| -> Vec<String> {
+        names.into_iter().filter(|name| *name != left_out).collect()
+    };
+    assert_eq!(
+        names_of_kind(&recorded, &kind),
+        without(family),
+        "the first host recorded the member without {left_out}"
+    );
+    assert_eq!(
+        names_of_kind(&held, &kind),
+        without(names_of_kind(&shown, &kind)),
+        "the later host built the member with exactly the recorded tools"
+    );
+    assert!(
+        !held.iter().any(|tool| tool.name.as_str() == left_out),
+        "{left_out} is not shown: {held:?}"
+    );
+    assert!(unchanged, "the later host reads the admission as written");
+    left_out
+}
+
+/// A comms tool: the family every member of an installed host mounts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_admitted_without_one_comms_tool_wakes_without_it_on_a_runtime_that_mounts_it() {
+    a_member_admitted_without_one_tool_of(meerkat_core::ToolSourceKind::Comms, "peers", false)
+        .await;
+}
+
+/// A memory tool: a family no profile switch of an installed host's stock
+/// profiles governs alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_admitted_without_one_memory_tool_wakes_without_it_on_a_runtime_that_mounts_it() {
+    a_member_admitted_without_one_tool_of(
+        meerkat_core::ToolSourceKind::Memory,
+        "memory_search",
+        false,
+    )
+    .await;
+}
+
+/// A mob tool, for a member whose profile mounts the mob tools.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_admitted_without_one_mob_tool_wakes_without_it_on_a_runtime_that_mounts_it() {
+    a_member_admitted_without_one_tool_of(
+        meerkat_core::ToolSourceKind::Mob,
+        "mob_check_member",
+        true,
+    )
+    .await;
+}
+
+/// The member inbox tool by its own name: a member whose record does not
+/// name `mob_member_inbox` is built without it on a runtime that mounts it.
+/// The shared body leaves out another tool of the family when the runtime
+/// does not mount the preferred one, so this row also checks that the tool
+/// left out was this one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_admitted_without_the_member_inbox_tool_wakes_without_it_on_a_runtime_that_mounts_it()
+ {
+    let left_out = a_member_admitted_without_one_tool_of(
+        meerkat_core::ToolSourceKind::Mob,
+        "mob_member_inbox",
+        true,
+    )
+    .await;
+    assert_eq!(
+        left_out, "mob_member_inbox",
+        "this runtime mounts the member inbox tool for a member whose profile mounts the mob tools"
+    );
+}
+
+/// The member input cause tool by its own name: a member whose record does
+/// not name `mob_member_input_cause` is built without it on a runtime that
+/// mounts it. As for the member inbox tool, the row also checks that the
+/// tool left out was this one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_admitted_without_the_member_input_cause_tool_wakes_without_it_on_a_runtime_that_mounts_it()
+ {
+    let left_out = a_member_admitted_without_one_tool_of(
+        meerkat_core::ToolSourceKind::Mob,
+        "mob_member_input_cause",
+        true,
+    )
+    .await;
+    assert_eq!(
+        left_out, "mob_member_input_cause",
+        "this runtime mounts the member input cause tool for a member whose profile mounts the mob tools"
+    );
+}
+
+/// The member load tool by its own name: a member whose record does not
+/// name `mob_member_load` is built without it on a runtime that mounts it.
+/// As for the member inbox tool, the row also checks that the tool left out
+/// was this one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_admitted_without_the_member_load_tool_wakes_without_it_on_a_runtime_that_mounts_it()
+ {
+    let left_out = a_member_admitted_without_one_tool_of(
+        meerkat_core::ToolSourceKind::Mob,
+        "mob_member_load",
+        true,
+    )
+    .await;
+    assert_eq!(
+        left_out, "mob_member_load",
+        "this runtime mounts the member load tool for a member whose profile mounts the mob tools"
+    );
+}
+
+/// A comms tool this runtime gained after the 0.9.19 release, by its own
+/// name: `send_status`. A member admitted by a host whose runtime mounted the
+/// five comms tools of that release recorded those five. A host of this
+/// runtime, which mounts `send_status` too, wakes the member with exactly the
+/// recorded five: it is not refused, `send_status` is not shown, and the
+/// admission is the one the first host wrote. The first host is a stand-in
+/// for that release in its comms tools only: its record holds every other
+/// native tool this runtime mounts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_admitted_with_the_five_released_comms_tools_wakes_without_send_status() {
+    const RELEASED_COMMS_TOOLS: [&str; 5] = [
+        "peers",
+        "reply_to_peer",
+        "send_message",
+        "send_request",
+        "send_response",
+    ];
+    const LATER_TOOL: &str = "send_status";
+    let comms = meerkat_core::ToolSourceKind::Comms;
+
+    // What a host of this runtime records for the member: among its comms
+    // tools, the released five and the later one.
+    let (every, _shown) = tools_of_a_member_admitted_on(
+        Box::pin(Fixture::start_durable_with_recorder(native_class())).await,
+    )
+    .await;
+    let this_runtime = names_of_kind(&every, &comms);
+    for name in RELEASED_COMMS_TOOLS.into_iter().chain([LATER_TOOL]) {
+        assert!(
+            this_runtime.iter().any(|mounted| mounted == name),
+            "this runtime mounts {name}: {this_runtime:?}"
+        );
+    }
+
+    // The host of the earlier release: every native tool this runtime
+    // records, without the comms tools that release did not have.
+    let keeps: meerkat_core::ToolNameSet = every
+        .iter()
+        .filter(|tool| {
+            let is_comms = tool
+                .provenance
+                .as_ref()
+                .is_some_and(|provenance| provenance.kind == comms);
+            !is_comms || RELEASED_COMMS_TOOLS.contains(&tool.name.as_str())
+        })
+        .map(|tool| tool.name.as_str())
+        .collect();
+    let earlier = OLDER_RUNTIME_KEEPS
+        .scope(
+            keeps,
+            Box::pin(Fixture::start_durable_with_recorder(native_class())),
+        )
+        .await;
+    let (recorded, held, unchanged) = tools_of_a_member_woken_on_the_next_host(earlier).await;
+    assert_eq!(
+        names_of_kind(&recorded, &comms),
+        RELEASED_COMMS_TOOLS,
+        "the earlier host recorded the five released comms tools"
+    );
+    assert_eq!(
+        names_of_kind(&held, &comms),
+        RELEASED_COMMS_TOOLS,
+        "this runtime's host built the member with exactly the recorded comms tools"
+    );
+    assert!(
+        !held.iter().any(|tool| tool.name.as_str() == LATER_TOOL),
+        "{LATER_TOOL} is not shown: {held:?}"
+    );
+    assert!(unchanged, "the later host reads the admission as written");
+}
+
+/// A member admitted by a host of this runtime recorded every native tool
+/// this runtime mounts for it, and shows every one of them again when a
+/// later host wakes it: nothing is left out of a member whose own record
+/// names it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_admitted_on_this_runtime_wakes_with_every_native_tool_it_recorded() {
+    let fixture = Box::pin(Fixture::start_durable_with_recorder(native_class())).await;
+    let (recorded, held, unchanged) = tools_of_a_member_woken_on_the_next_host(fixture).await;
+    let comms = names_of_kind(&recorded, &meerkat_core::ToolSourceKind::Comms);
+    assert!(
+        comms.iter().any(|name| name == "peers"),
+        "the member's record names the comms tools: {recorded:?}"
+    );
+    assert_eq!(
+        names_of_kind(&held, &meerkat_core::ToolSourceKind::Comms),
+        comms,
+        "every recorded comms tool is shown again"
+    );
+    for shown in &held {
+        assert!(
+            recorded.contains(shown),
+            "{shown:?} is shown and is in the member's record"
+        );
+    }
+    assert!(unchanged, "the later host reads the admission as written");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn native_target_preparation_restores_exact_grants_before_first_input() {
     let fixture = Box::pin(Fixture::start_durable_with_recorder(native_class())).await;

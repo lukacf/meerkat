@@ -4,7 +4,8 @@ const fs = require("node:fs/promises");
 const path = require("node:path");
 const crypto = require("node:crypto");
 const { build } = require("esbuild");
-const { EMBEDDED_SHARED_FILES, EMBEDDED_SOURCE_FILES } = require("./generated-assets.cjs");
+const { COMPACT_CSS, EMBEDDED_SHARED_FILES, EMBEDDED_SOURCE_FILES } = require("./generated-assets.cjs");
+const { embeddedStylesheet } = require("./embedded-stylesheet.cjs");
 
 const outDir = path.join(__dirname, "dist");
 const embeddedOutDir = path.join(__dirname, "../crates/meerkat-meta/console-dist");
@@ -135,6 +136,8 @@ async function main() {
       fs.copyFile(path.join(outDir, file), path.join(embeddedOutDir, file))
     )),
   );
+
+  await fs.writeFile(path.join(embeddedOutDir, COMPACT_CSS), embeddedStylesheet(cssBundle.toString("utf8")));
 
   // The MCP Apps sandbox proxy ships inside the gateway binaries, which write
   // it back out with --write-mcp-apps-sandbox <dir>.

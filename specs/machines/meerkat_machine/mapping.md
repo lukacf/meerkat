@@ -8,8 +8,13 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `MeerkatMachine`
 
 ### Code Anchors
+- `meerkat_machine_peer_send_record` (machine `MeerkatMachine`): `crates/meerkat-runtime/src/handles/peer_interaction.rs` — the session's record of its own peer sends: record_peer_send fires PeerSendRecorded when a send returns and observe_peer_send_state fires PeerSendStateObserved for a state its addressee reported, through the generated authority, in every phase and in both generations of the record
 - `meerkat_machine` (machine `MeerkatMachine`): `crates/meerkat-runtime/src/meerkat_machine/mod.rs` — authoritative MeerkatMachine command dispatch and state ownership for initialize, recover initializing, register, unregister, deferred session stage, deferred session keep-alive update, deferred session promotion, deferred session archive, deferred session drop, mob operator access resolution/restoration/profile mutation/create scope/manage scope/spawn-profile scope, reconfigure, stage filters and tools, prepare bindings, drain, interrupt, cancel boundary, cancellation, abort, wait, ingest, publish event, accept input, recover input lifecycle, classify input terminality, classify envelope, append/context starts, run preparation, primitive applied conversation/immediate, enter extraction, extraction validation passed/failed retry/exhausted, recoverable/fatal failure, retry requested, budget exhausted, steer accepted, increment attempt count, rollback staged, consume on accept, commit, fail, pending/call/finalize tool surface, retire/retired, runtime Reset, stop/stopped executor, destroy/destroyed, ensure executor, runtime notice, silent intents, recycle, MCP server lifecycle, peer ready operation, peer request, peer response, peer ingress, peer endpoint projection, session context advancement, interaction stream, product turn, ingress, supervisor trust-edge publication/revocation, trust reconcile, ops barrier, local endpoint, admission, completion, completion consumer cursors, compaction, submit op event, progress reported op, terminate op, resolve op lifecycle transition rejected feedback, notify op watcher, recover op record, classify operation terminality, classify recovered operation record, recover ops completion cursor, recover/advance completion consumer cursors, evict completed op, collect completed op, collect/enqueue, terminal records, model routing status, set model routing baseline, finite switch turn, until changed switch turn, assistant turn admission, image operation begin activate complete restore, routing approval, routing denial, scoped override, sync visibility revisions, and persistent reconfigure
 - `meerkat_public_surface` (machine `MeerkatMachine`): `crates/meerkat/src/meerkat_machine.rs` — MeerkatMachine snapshot/diagnostic facade
+- `meerkat_untold_end_snapshot_retention` (machine `MeerkatMachine`): `crates/meerkat-runtime/src/meerkat_machine/session_management.rs` — the unregister's durability verdict asks the session's operations registry whether an end is untold (RuntimeOpsLifecycleRegistry::completion_notice_owed applies ClassifyCompletionNoticeOwed to the registry's own instance) and stages ResolveRuntimeOpsLifecycleDurabilityForUntoldEnd in place of ResolveRuntimeOpsLifecycleDurability when one is, so the operations snapshot is kept for the next registration
+- `recovery_discarded_cursor_record` (machine `MeerkatMachine`): `crates/meerkat-runtime/src/driver/ephemeral.rs` — the registration's record of the stored run cursor's inputs that its input recovery discarded, taken only for the run the machine has marked resumable and never for an input it tracks (record_recovery_discarded_cursor_input)
+- `meerkat_recovered_operation_a_job_record_tells` (machine `MeerkatMachine`): `crates/meerkat-runtime/src/ops_lifecycle.rs` — the recovery of a stored operations snapshot asks ClassifyRecoveredOperationRecord with each record's typed source (RuntimeOpsLifecycleRegistry::from_recovered) and restores neither the record nor the feed row of an ended background tool operation whose source is a detached job: that job's own record tells its end to the session built again
+- `meerkat_live_context_append_ambiguous_after_close` (machine `MeerkatMachine`): `crates/meerkat-runtime/src/meerkat_machine/runtime_control.rs` — the resolution of a context append whose delivery was ambiguous on a Live channel whose close custody is already revoked: resolve_live_context_append fires ResolveLiveContextAppend with the Ambiguous observation through the generated authority, and the machine spends the append without advancing the cursor, retrying it or authorizing a replacement channel
 
 ### Scenarios
 - `bind-run-boundary-terminal` — runtime binds, runs work, applies a boundary, and reports a terminal outcome
@@ -400,6 +405,21 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - scenarios: (unclaimed)
 - `ResolveRuntimeOpsLifecycleDurabilityStopped`
   - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveRuntimeOpsLifecycleDurabilityForUntoldEndIdle`
+  - anchors: `meerkat_untold_end_snapshot_retention`
+  - scenarios: (unclaimed)
+- `ResolveRuntimeOpsLifecycleDurabilityForUntoldEndAttached`
+  - anchors: `meerkat_untold_end_snapshot_retention`
+  - scenarios: (unclaimed)
+- `ResolveRuntimeOpsLifecycleDurabilityForUntoldEndRunning`
+  - anchors: `meerkat_untold_end_snapshot_retention`
+  - scenarios: (unclaimed)
+- `ResolveRuntimeOpsLifecycleDurabilityForUntoldEndRetired`
+  - anchors: `meerkat_untold_end_snapshot_retention`
+  - scenarios: (unclaimed)
+- `ResolveRuntimeOpsLifecycleDurabilityForUntoldEndStopped`
+  - anchors: `meerkat_untold_end_snapshot_retention`
   - scenarios: (unclaimed)
 - `HydrateSessionLlmStateIdle`
   - anchors: (unclaimed)
@@ -939,6 +959,36 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `ResolveEmptyResumeRetirementKeepServingStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `KeepEmptyResumeForStarterJobIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `KeepEmptyResumeForStarterJobAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `KeepEmptyResumeForStarterJobRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `KeepEmptyResumeForStarterJobRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `KeepEmptyResumeForStarterJobStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `KeepEmptyResumeForCarriedJobEndIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `KeepEmptyResumeForCarriedJobEndAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `KeepEmptyResumeForCarriedJobEndRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `KeepEmptyResumeForCarriedJobEndRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `KeepEmptyResumeForCarriedJobEndStopped`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `ClaimCompositionResidencyIdle`
@@ -1925,6 +1975,9 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `Destroy`
   - anchors: `meerkat_machine`
   - scenarios: `retire-reset-destroy`, `session_registration_and_binding`
+- `DestroyUnbound`
+  - anchors: `meerkat_machine`
+  - scenarios: `retire-reset-destroy`, `session_registration_and_binding`
 - `RecoverInitializing`
   - anchors: `meerkat_machine`
   - scenarios: `session_registration_and_binding`
@@ -2870,6 +2923,21 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `ResolveAdmissionPlanWorkgraphAttentionContinuationRunning`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
+- `ResolveAdmissionPlanStarterJobEndedContinuationIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveAdmissionPlanStarterJobEndedContinuationAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveAdmissionPlanStarterJobEndedContinuationWithheldIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveAdmissionPlanStarterJobEndedContinuationWithheldAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveAdmissionPlanStarterJobEndedContinuationWithheldRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
 - `ResolveAdmissionPlanOperationIdle`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
@@ -3677,6 +3745,21 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `DeferInputBehindBacklogEndedWithRefusedRunStopped`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
+- `DeferInputBehindBacklogEndedByStagedRollbackIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `DeferInputBehindBacklogEndedByStagedRollbackAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `DeferInputBehindBacklogEndedByStagedRollbackRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `DeferInputBehindBacklogEndedByStagedRollbackRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `DeferInputBehindBacklogEndedByStagedRollbackStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
 - `StageForRunIdle`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
@@ -4304,6 +4387,261 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `ClassifyOperationCompletionWakeIgnoreIdle`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
+- `ClassifyOperationStarterContinuationContinuesIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyOperationStarterContinuationContinuesAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyOperationStarterContinuationContinuesRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyOperationStarterContinuationContinuesRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyOperationStarterContinuationContinuesStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyOperationStarterContinuationDeclinesIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyOperationStarterContinuationDeclinesAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyOperationStarterContinuationDeclinesRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyOperationStarterContinuationDeclinesRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyOperationStarterContinuationDeclinesStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyOperationStarterOutstandingOwedIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyOperationStarterOutstandingOwedAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyOperationStarterOutstandingOwedRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyOperationStarterOutstandingOwedRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyOperationStarterOutstandingOwedStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyOperationStarterOutstandingSettledIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyOperationStarterOutstandingSettledAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyOperationStarterOutstandingSettledRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyOperationStarterOutstandingSettledRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyOperationStarterOutstandingSettledStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyCompletionNoticeOwedOwedIdle`
+  - anchors: `meerkat_untold_end_snapshot_retention`
+  - scenarios: (unclaimed)
+- `ClassifyCompletionNoticeOwedOwedAttached`
+  - anchors: `meerkat_untold_end_snapshot_retention`
+  - scenarios: (unclaimed)
+- `ClassifyCompletionNoticeOwedOwedRunning`
+  - anchors: `meerkat_untold_end_snapshot_retention`
+  - scenarios: (unclaimed)
+- `ClassifyCompletionNoticeOwedOwedRetired`
+  - anchors: `meerkat_untold_end_snapshot_retention`
+  - scenarios: (unclaimed)
+- `ClassifyCompletionNoticeOwedOwedStopped`
+  - anchors: `meerkat_untold_end_snapshot_retention`
+  - scenarios: (unclaimed)
+- `ClassifyCompletionNoticeOwedToldIdle`
+  - anchors: `meerkat_untold_end_snapshot_retention`
+  - scenarios: (unclaimed)
+- `ClassifyCompletionNoticeOwedToldAttached`
+  - anchors: `meerkat_untold_end_snapshot_retention`
+  - scenarios: (unclaimed)
+- `ClassifyCompletionNoticeOwedToldRunning`
+  - anchors: `meerkat_untold_end_snapshot_retention`
+  - scenarios: (unclaimed)
+- `ClassifyCompletionNoticeOwedToldRetired`
+  - anchors: `meerkat_untold_end_snapshot_retention`
+  - scenarios: (unclaimed)
+- `ClassifyCompletionNoticeOwedToldStopped`
+  - anchors: `meerkat_untold_end_snapshot_retention`
+  - scenarios: (unclaimed)
+- `DeclareOperationStarterJobIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `DeclareOperationStarterJobAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `DeclareOperationStarterJobRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `DeclareOperationStarterJobRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `DeclareOperationStarterJobStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyOperationStarterResumeAdmissibleIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyOperationStarterResumeAdmissibleAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyOperationStarterResumeAdmissibleRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyOperationStarterResumeAdmissibleRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyOperationStarterResumeAdmissibleStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyOperationStarterResumeRefusedIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyOperationStarterResumeRefusedAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyOperationStarterResumeRefusedRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyOperationStarterResumeRefusedRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyOperationStarterResumeRefusedStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `SettleOperationStarterJobKeepsIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `SettleOperationStarterJobKeepsAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `SettleOperationStarterJobKeepsRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `SettleOperationStarterJobKeepsRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `SettleOperationStarterJobKeepsStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `SettleOperationStarterJobWithdrawsIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `SettleOperationStarterJobWithdrawsAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `SettleOperationStarterJobWithdrawsRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `SettleOperationStarterJobWithdrawsRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `SettleOperationStarterJobWithdrawsStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `SettleOperationStarterJobAfterEndIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `SettleOperationStarterJobAfterEndAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `SettleOperationStarterJobAfterEndRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `SettleOperationStarterJobAfterEndRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `SettleOperationStarterJobAfterEndStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResetStarterContinuationChainIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResetStarterContinuationChainAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResetStarterContinuationChainRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResetStarterContinuationChainHoldingReservationIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResetStarterContinuationChainHoldingReservationAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResetStarterContinuationChainHoldingReservationRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResetStarterContinuationChainKeptIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResetStarterContinuationChainKeptAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResetStarterContinuationChainKeptRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ReserveStarterJobEndedTurnReservedIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ReserveStarterJobEndedTurnReservedAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ReserveStarterJobEndedTurnWithheldIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ReserveStarterJobEndedTurnWithheldAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ReserveStarterJobEndedTurnWithheldRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `SettleStarterJobEndedTurnReservationKeptIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `SettleStarterJobEndedTurnReservationKeptAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `SettleStarterJobEndedTurnReservationKeptRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `SettleStarterJobEndedTurnReservationReleasedIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `SettleStarterJobEndedTurnReservationReleasedAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `SettleStarterJobEndedTurnReservationReleasedRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ReleaseOperationStarterDeliveryIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ReleaseOperationStarterDeliveryAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ReleaseOperationStarterDeliveryRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ReleaseOperationStarterDeliveryRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ReleaseOperationStarterDeliveryStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
 - `ClassifyOperationDurabilityDiscardIdle`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
@@ -4318,6 +4656,9 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - scenarios: (unclaimed)
 - `ClassifyRecoveredOperationRecordDiscardIdle`
   - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyRecoveredOperationRecordToldFromRecordDiscardIdle`
+  - anchors: `meerkat_recovered_operation_a_job_record_tells`
   - scenarios: (unclaimed)
 - `RecoverCompletionFeedEntryIdle`
   - anchors: (unclaimed)
@@ -4379,6 +4720,126 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `AdvanceAgentCompletionCursorStopped`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
+- `ClassifyAgentCompletionToldThroughCarriedByThisRunIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyAgentCompletionToldThroughCarriedByThisRunAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyAgentCompletionToldThroughCarriedByThisRunRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyAgentCompletionToldThroughCarriedByThisRunRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyAgentCompletionToldThroughCarriedByThisRunStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyAgentCompletionToldThroughNotCarriedByThisRunIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyAgentCompletionToldThroughNotCarriedByThisRunAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyAgentCompletionToldThroughNotCarriedByThisRunRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyAgentCompletionToldThroughNotCarriedByThisRunRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyAgentCompletionToldThroughNotCarriedByThisRunStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `CarryAgentCompletionCursorSameRunIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `CarryAgentCompletionCursorSameRunAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `CarryAgentCompletionCursorSameRunRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `CarryAgentCompletionCursorSameRunRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `CarryAgentCompletionCursorSameRunStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `CarryAgentCompletionCursorNewRunIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `CarryAgentCompletionCursorNewRunAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `CarryAgentCompletionCursorNewRunRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `CarryAgentCompletionCursorNewRunRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `CarryAgentCompletionCursorNewRunStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `CommitAgentCarriedCompletionsCarriedIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `CommitAgentCarriedCompletionsCarriedAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `CommitAgentCarriedCompletionsCarriedRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `CommitAgentCarriedCompletionsCarriedRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `CommitAgentCarriedCompletionsCarriedStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `CommitAgentCarriedCompletionsNothingCarriedIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `CommitAgentCarriedCompletionsNothingCarriedAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `CommitAgentCarriedCompletionsNothingCarriedRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `CommitAgentCarriedCompletionsNothingCarriedRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `CommitAgentCarriedCompletionsNothingCarriedStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyAgentCompletionCarryOutstandingOwedIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyAgentCompletionCarryOutstandingOwedAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyAgentCompletionCarryOutstandingOwedRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyAgentCompletionCarryOutstandingOwedRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyAgentCompletionCarryOutstandingOwedStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyAgentCompletionCarryOutstandingSettledIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyAgentCompletionCarryOutstandingSettledAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyAgentCompletionCarryOutstandingSettledRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyAgentCompletionCarryOutstandingSettledRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyAgentCompletionCarryOutstandingSettledStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
 - `AdvanceRuntimeObservedCompletionCursorIdle`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
@@ -4424,6 +4885,21 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `EvictCompletedOpStopped`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
+- `EvictCompletedOpHeldIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `EvictCompletedOpHeldAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `EvictCompletedOpHeldRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `EvictCompletedOpHeldRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `EvictCompletedOpHeldStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
 - `CollectCompletedOpIdle`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
@@ -4437,6 +4913,21 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `CollectCompletedOpStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `CollectCompletedOpHeldIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `CollectCompletedOpHeldAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `CollectCompletedOpHeldRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `CollectCompletedOpHeldRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `CollectCompletedOpHeldStopped`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `AdmitSurfaceRequestAcceptedInitializing`
@@ -5648,6 +6139,15 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `ResolveLiveContextAppendAmbiguousRunning`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
+- `ResolveLiveContextAppendAmbiguousRevokedIdle`
+  - anchors: `meerkat_live_context_append_ambiguous_after_close`
+  - scenarios: (unclaimed)
+- `ResolveLiveContextAppendAmbiguousRevokedAttached`
+  - anchors: `meerkat_live_context_append_ambiguous_after_close`
+  - scenarios: (unclaimed)
+- `ResolveLiveContextAppendAmbiguousRevokedRunning`
+  - anchors: `meerkat_live_context_append_ambiguous_after_close`
+  - scenarios: (unclaimed)
 - `CancelLiveContextRecoveryObligationIdle`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
@@ -5763,6 +6263,51 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `ResolveLiveCloseSettlementStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `BeginLiveCloseReplayIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `BeginLiveCloseReplayAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `BeginLiveCloseReplayRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `BeginLiveCloseReplayRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `BeginLiveCloseReplayStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `EndLiveCloseReplayChannelGoneIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `EndLiveCloseReplayChannelGoneAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `EndLiveCloseReplayChannelGoneRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `EndLiveCloseReplayChannelGoneRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `EndLiveCloseReplayChannelGoneStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `EndLiveCloseReplayChannelStillBoundIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `EndLiveCloseReplayChannelStillBoundAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `EndLiveCloseReplayChannelStillBoundRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `EndLiveCloseReplayChannelStillBoundRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `EndLiveCloseReplayChannelStillBoundStopped`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `RecordLiveCommandAcceptedIdle`
@@ -8690,6 +9235,612 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `AbandonQueuedInputUntrackedDestroyed`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
+- `PeerMessageSentRecordingAIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMessageSentRecordingAAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMessageSentRecordingARunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMessageSentRecordingARetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMessageSentRecordingAStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMessageSentRecordingBIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMessageSentRecordingBAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMessageSentRecordingBRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMessageSentRecordingBRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMessageSentRecordingBStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMessageEndAnswerArrivedRecordedAIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMessageEndAnswerArrivedRecordedAAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMessageEndAnswerArrivedRecordedARunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMessageEndAnswerArrivedRecordedARetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMessageEndAnswerArrivedRecordedAStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMessageEndAnswerArrivedRecordedBIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMessageEndAnswerArrivedRecordedBAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMessageEndAnswerArrivedRecordedBRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMessageEndAnswerArrivedRecordedBRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMessageEndAnswerArrivedRecordedBStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMessageReceivedIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMessageReceivedAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMessageReceivedRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMessageReceivedRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMessageReceivedStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedUnrunRequestIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedUnrunRequestAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedUnrunRequestRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedUnrunRequestRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedUnrunRequestStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedUnfinishedRequestIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedUnfinishedRequestAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedUnfinishedRequestRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedUnfinishedRequestRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedUnfinishedRequestStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedUnrunMessageIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedUnrunMessageAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedUnrunMessageRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedUnrunMessageRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedUnrunMessageStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedUnfinishedMessageIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedUnfinishedMessageAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedUnfinishedMessageRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedUnfinishedMessageRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedUnfinishedMessageStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerEndAnswerClaimedIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerEndAnswerClaimedAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerEndAnswerClaimedRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerEndAnswerClaimedRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerEndAnswerClaimedStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerEndAnswerClaimedDestroyed`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMessageInputSettledIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMessageInputSettledAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMessageInputSettledRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMessageInputSettledRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMessageInputSettledStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMessageInputSettledDestroyed`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedInHistoryRequestIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedInHistoryRequestAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedInHistoryRequestRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedInHistoryRequestRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedInHistoryRequestStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedInHistoryMessageIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedInHistoryMessageAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedInHistoryMessageRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedInHistoryMessageRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedInHistoryMessageStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMarkedInputSessionEndedRequestIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMarkedInputSessionEndedRequestAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMarkedInputSessionEndedRequestRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMarkedInputSessionEndedRequestRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMarkedInputSessionEndedRequestStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMarkedInputSessionEndedMessageIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMarkedInputSessionEndedMessageAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMarkedInputSessionEndedMessageRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMarkedInputSessionEndedMessageRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMarkedInputSessionEndedMessageStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimRequestBySenderInitializing`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimRequestBySenderIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimRequestBySenderAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimRequestBySenderRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimRequestBySenderRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimRequestBySenderStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimRequestBySenderDestroyed`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimRequestByAnotherInitializing`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimRequestByAnotherIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimRequestByAnotherAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimRequestByAnotherRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimRequestByAnotherRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimRequestByAnotherStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimRequestByAnotherDestroyed`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimMessageBySenderInitializing`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimMessageBySenderIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimMessageBySenderAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimMessageBySenderRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimMessageBySenderRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimMessageBySenderStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimMessageBySenderDestroyed`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimMessageByAnotherInitializing`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimMessageByAnotherIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimMessageByAnotherAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimMessageByAnotherRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimMessageByAnotherRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimMessageByAnotherStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimMessageByAnotherDestroyed`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimOwedBySenderInitializing`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimOwedBySenderIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimOwedBySenderAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimOwedBySenderRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimOwedBySenderRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimOwedBySenderStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimOwedBySenderDestroyed`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimOwedByAnotherInitializing`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimOwedByAnotherIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimOwedByAnotherAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimOwedByAnotherRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimOwedByAnotherRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimOwedByAnotherStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimOwedByAnotherDestroyed`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimUnclaimedInitializing`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimUnclaimedIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimUnclaimedAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimUnclaimedRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimUnclaimedRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimUnclaimedStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimUnclaimedDestroyed`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedSettledMessageIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedSettledMessageAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedSettledMessageRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedSettledMessageRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedSettledMessageStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ForgoLiveContextBootstrapIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ForgoLiveContextBootstrapAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ForgoLiveContextBootstrapRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `DeclareNoActionRecorded`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResumeDeclaredNoActionToBoundary`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `AdmitUrgentOperatorNoticeIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `AdmitUrgentOperatorNoticeAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `AdmitUrgentOperatorNoticeRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `AdmitUrgentOperatorNoticeRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `AdmitUrgentOperatorNoticeStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `RecoverOperatorNoticeIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `RecoverOperatorNoticeAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `RecoverOperatorNoticeRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `RecoverOperatorNoticeRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `RecoverOperatorNoticeStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `RecoverInputAcknowledgementIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `RecoverInputAcknowledgementAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `RecoverInputAcknowledgementRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `RecoverInputAcknowledgementRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `RecoverInputAcknowledgementStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `AcknowledgeInputIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `AcknowledgeInputAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `AcknowledgeInputRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `AcknowledgeInputRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `AcknowledgeInputStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `AcknowledgeInputAlreadyAcknowledgedInitializing`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `AcknowledgeInputAlreadyAcknowledgedIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `AcknowledgeInputAlreadyAcknowledgedAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `AcknowledgeInputAlreadyAcknowledgedRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `AcknowledgeInputAlreadyAcknowledgedRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `AcknowledgeInputAlreadyAcknowledgedStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `AcknowledgeInputAlreadyAcknowledgedDestroyed`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `AcknowledgeInputNotToldInitializing`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `AcknowledgeInputNotToldIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `AcknowledgeInputNotToldAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `AcknowledgeInputNotToldRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `AcknowledgeInputNotToldRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `AcknowledgeInputNotToldStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `AcknowledgeInputNotToldDestroyed`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `AcknowledgeInputUntrackedInitializing`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `AcknowledgeInputUntrackedIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `AcknowledgeInputUntrackedAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `AcknowledgeInputUntrackedRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `AcknowledgeInputUntrackedRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `AcknowledgeInputUntrackedStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `AcknowledgeInputUntrackedDestroyed`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `AcknowledgeInputClosedInitializing`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `AcknowledgeInputClosedDestroyed`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerSendRecordedRecordingAIdle`
+  - anchors: `meerkat_machine_peer_send_record`
+  - scenarios: (unclaimed)
+- `PeerSendRecordedRecordingAAttached`
+  - anchors: `meerkat_machine_peer_send_record`
+  - scenarios: (unclaimed)
+- `PeerSendRecordedRecordingARunning`
+  - anchors: `meerkat_machine_peer_send_record`
+  - scenarios: (unclaimed)
+- `PeerSendRecordedRecordingARetired`
+  - anchors: `meerkat_machine_peer_send_record`
+  - scenarios: (unclaimed)
+- `PeerSendRecordedRecordingAStopped`
+  - anchors: `meerkat_machine_peer_send_record`
+  - scenarios: (unclaimed)
+- `PeerSendRecordedRecordingBIdle`
+  - anchors: `meerkat_machine_peer_send_record`
+  - scenarios: (unclaimed)
+- `PeerSendRecordedRecordingBAttached`
+  - anchors: `meerkat_machine_peer_send_record`
+  - scenarios: (unclaimed)
+- `PeerSendRecordedRecordingBRunning`
+  - anchors: `meerkat_machine_peer_send_record`
+  - scenarios: (unclaimed)
+- `PeerSendRecordedRecordingBRetired`
+  - anchors: `meerkat_machine_peer_send_record`
+  - scenarios: (unclaimed)
+- `PeerSendRecordedRecordingBStopped`
+  - anchors: `meerkat_machine_peer_send_record`
+  - scenarios: (unclaimed)
+- `PeerSendStateObservedInAIdle`
+  - anchors: `meerkat_machine_peer_send_record`
+  - scenarios: (unclaimed)
+- `PeerSendStateObservedInAAttached`
+  - anchors: `meerkat_machine_peer_send_record`
+  - scenarios: (unclaimed)
+- `PeerSendStateObservedInARunning`
+  - anchors: `meerkat_machine_peer_send_record`
+  - scenarios: (unclaimed)
+- `PeerSendStateObservedInARetired`
+  - anchors: `meerkat_machine_peer_send_record`
+  - scenarios: (unclaimed)
+- `PeerSendStateObservedInAStopped`
+  - anchors: `meerkat_machine_peer_send_record`
+  - scenarios: (unclaimed)
+- `PeerSendStateObservedInBIdle`
+  - anchors: `meerkat_machine_peer_send_record`
+  - scenarios: (unclaimed)
+- `PeerSendStateObservedInBAttached`
+  - anchors: `meerkat_machine_peer_send_record`
+  - scenarios: (unclaimed)
+- `PeerSendStateObservedInBRunning`
+  - anchors: `meerkat_machine_peer_send_record`
+  - scenarios: (unclaimed)
+- `PeerSendStateObservedInBRetired`
+  - anchors: `meerkat_machine_peer_send_record`
+  - scenarios: (unclaimed)
+- `PeerSendStateObservedInBStopped`
+  - anchors: `meerkat_machine_peer_send_record`
+  - scenarios: (unclaimed)
+- `RecordRecoveryDiscardedCursorInputInitializing`
+  - anchors: `recovery_discarded_cursor_record`
+  - scenarios: (unclaimed)
+- `RecordRecoveryDiscardedCursorInputIdle`
+  - anchors: `recovery_discarded_cursor_record`
+  - scenarios: (unclaimed)
+- `RecordRecoveryDiscardedCursorInputAttached`
+  - anchors: `recovery_discarded_cursor_record`
+  - scenarios: (unclaimed)
 
 ### Effects
 - `RuntimeBound`
@@ -9493,6 +10644,45 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `QueuedInputAbandonResolved`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
+- `InboundPeerIdClaimResolved`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `LiveCloseReplayBegun`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `LiveCloseReplayEnded`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `OperationStarterContinuationClassified`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `OperationStarterOutstandingClassified`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `OperationStarterResumeClassified`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `StarterJobEndedTurnReservation`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `CompletedOpEvictionHeld`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `AgentCompletionToldThrough`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `AgentCompletionCursorCarried`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `AgentCompletionCarryOutstandingClassified`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `InputAcknowledgeResolved`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `CompletionNoticeOwedClassified`
+  - anchors: `meerkat_untold_end_snapshot_retention`
+  - scenarios: (unclaimed)
 
 ### Invariants
 - `live_delegation_steer_records_are_authorized_and_single`
@@ -9555,6 +10745,9 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `live_provider_turn_occupancy_has_exact_interaction`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
+- `live_provider_turn_requires_started_conversation`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
 - `live_assistant_turn_has_frozen_typed_attribution`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
@@ -9564,7 +10757,16 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `live_channel_state_requires_registered_session`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
+- `live_closed_channels_are_revoked_and_unbound`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
 - `live_close_settlement_deferral_is_for_closed_channels`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `live_close_replay_running_channel_is_bound_or_revoked`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `live_close_replay_outcome_is_of_a_gone_channel_whose_replay_ended`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `live_delegation_operation_has_exact_join_identity`
@@ -9625,6 +10827,9 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `runtime_binding_identity_is_typed`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `finite_pending_switch_excludes_active_turn`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `running_has_current_run`
@@ -9723,6 +10928,9 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `supervisor_rotation_terminal_receipts_closed_shape`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
+- `supervisor_rotation_pending_excludes_terminal_receipt`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
 - `supervisor_rotation_phase_shape`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
@@ -9733,6 +10941,15 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `tool_grant_ungated_servers_are_not_gated`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `no_action_reason_stands_only_at_a_round_end`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `starter_continuation_chain_is_within_its_bound`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `open_starter_turn_reservation_holds_a_place`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 

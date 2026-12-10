@@ -75,6 +75,7 @@ pub use llm_client::{
     ControllerCredentialRequirement, ControllerFactsUnavailable, ControllerModelClient,
     ControllerModelFacts, ControllerModelSelection, ControllerRouteKey, LlmRequestAuthorization,
 };
+pub mod alert_user;
 pub mod approval;
 pub mod artifact;
 pub mod ask_user;
@@ -131,13 +132,16 @@ pub mod model_defaults;
 pub mod model_fallback;
 pub mod model_profile;
 pub mod model_registry;
+pub mod no_action;
 pub mod oauth_identity;
+pub mod observed;
 pub mod operation_account;
 pub mod ops;
 pub mod ops_lifecycle;
 pub mod panic_payload;
 pub mod peer_correlation;
 pub mod peer_meta;
+pub mod peer_send_read;
 pub mod persistence_contract;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[allow(clippy::panic)] // test helper: a child that cannot start fails the test
@@ -165,6 +169,7 @@ pub mod realtime_transcript_revision;
 pub mod realtime_transcript_sidecar;
 pub mod reasoning_effort;
 pub mod redact;
+mod reserved_json_key;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub mod resume_identity_cases;
@@ -190,14 +195,18 @@ pub mod state;
 pub mod storage_diagnostics;
 pub mod storage_durability;
 pub mod storage_layout;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod store_work;
 pub mod streaming_tool;
 pub mod structured_output;
 pub mod surface_metadata;
 pub mod time_compat;
 pub mod tool_application;
+mod tool_arguments_refusal;
 pub mod tool_bundle;
 pub mod tool_catalog;
 pub mod tool_consequence_policy;
+pub mod tool_discovery;
 pub mod tool_execution;
 pub mod tool_execution_policy;
 pub mod tool_grant;
@@ -211,6 +220,13 @@ pub mod types;
 #[cfg(target_arch = "wasm32")]
 mod wasm_task;
 pub mod web_search;
+mod workgraph_attention_host_keys;
+
+mod model_request_count;
+pub use model_request_count::{
+    CountedRunFailure, CountedRunResult, ModelRequestCounter, ModelRequestDispatch,
+    ModelRequestDispatchId, ModelRequestTokenUsage, ObservedModelRequest,
+};
 
 // Re-export main types at crate root
 pub use agent::compact::CompactionSummarySource;
@@ -265,9 +281,9 @@ pub use authorization::{
 };
 pub use blob::{
     BlobAddressAttestation, BlobId, BlobPayload, BlobRef, BlobStore, BlobStoreError,
-    ImageBlobIntegrityError, StoredImageBlobVerification, VerifiedImageBlob, content_blob_id,
-    ensure_stored_image_blob, validate_image_blob_payload, verify_stored_image_blob,
-    verify_stored_image_blob_accepting_store_address,
+    ImageBlobIntegrityError, StoredImageBlobVerification, VerifiedImageBlob, blob_store_of_member,
+    content_blob_id, ensure_stored_image_blob, validate_image_blob_payload,
+    verify_stored_image_blob, verify_stored_image_blob_accepting_store_address,
 };
 pub use budget::{
     Budget, BudgetDimension, BudgetExceeded, BudgetLimits, BudgetObservation, BudgetPool,
@@ -280,12 +296,15 @@ pub use comms::{
     SessionEventSubscription, StreamError, StreamScope, encoded_envelope_len,
 };
 pub use compact::{
-    AnsweredRequestInput, COMPACTION_SUMMARY_PREFIX, CompactionConfig, CompactionContext,
-    CompactionCurator, CompactionCuratorError, CompactionDiscard, CompactionResult,
+    AnsweredRequestInput, COMPACTION_HANDOVER_TOOL_NAME, COMPACTION_NEAR_NOTICE_CATEGORY,
+    COMPACTION_SUMMARY_PREFIX, CompactionConfig, CompactionContext, CompactionCurator,
+    CompactionCuratorError, CompactionDiscard, CompactionHandover, CompactionHandoverEdit,
+    CompactionHandoverEditError, CompactionHandoverReceipt, CompactionNearNotice, CompactionResult,
     CompactionRetained, CompactionSummary, CompactionWindow, Compactor, CuratedCompactionSummary,
-    InputTokenProjection, ProviderRequestPressure, SESSION_COMPACTION_CADENCE_KEY,
-    SessionCompactionCadence, SummarizationSource, SummarizationSourceBound,
-    SummarizationSourceBudget, SummarizationTrimStage,
+    HandoverId, InputTokenProjection, MAX_HANDOVER_FIELD_BYTES, MAX_HANDOVER_FIELD_ENTRIES,
+    ProviderRequestPressure, SESSION_COMPACTION_CADENCE_KEY, SessionCompactionCadence,
+    SummarizationSource, SummarizationSourceBound, SummarizationSourceBudget,
+    SummarizationTrimStage,
 };
 pub use completion_feed::{
     CompletionBatch, CompletionEnrichmentData, CompletionEnrichmentProvider, CompletionEntry,
@@ -414,6 +433,12 @@ pub use interaction::{
     format_peer_request_projection, format_peer_response_projection,
     render_peer_ingress_admitted_text,
 };
+pub use interaction::{
+    PEER_INGRESS_RECENT_DELIVERED_CAPACITY, PEER_INGRESS_RECENT_DELIVERED_PER_SENDER,
+    PEER_INGRESS_SENDERS_WITH_RECENT_DELIVERED, PeerIngressDeliveredOutcome,
+    PeerIngressDeliveredSnapshot, PeerIngressInboxSnapshot, PeerIngressQueuedAt,
+    PeerIngressSenderDelivered,
+};
 pub use lifecycle::run_primitive::{
     ProviderParamsCarrier, ProviderParamsMergeError, ProviderParamsOverride, ProviderTag,
     ToolChoice,
@@ -482,7 +507,12 @@ pub use model_registry::{
     ModelCapability, ModelProfileWitness, ModelRegistry, ModelRegistryEntry, SelfHostedServerRef,
     UnsupportedModelCapabilityEvidence, UnsupportedModelCapabilityReason,
 };
+pub use no_action::{
+    KnownNoActionReason, NO_ACTION_TOOL_NAME, NoActionDeclaration, NoActionReason, NoActionRecord,
+    NoActionRefusal,
+};
 pub use oauth_identity::OAuthProviderIdentity;
+pub use observed::Observed;
 pub use operation_account::{
     InvalidQualifiedAccount, MAX_QUALIFIED_ACCOUNT_PART_BYTES, OperationAccount, QualifiedAccount,
 };
@@ -502,10 +532,14 @@ pub use ops_lifecycle::{
 };
 pub use peer_correlation::{
     InboundIdClaim, InboundPeerRequestState, InteractionStreamAbandonReason,
-    InteractionStreamState, OutboundPeerRequestState, PeerCorrelationId,
-    PeerResponseAddresseeVerdict, PeerResponseSenderVerdict,
+    InteractionStreamState, OutboundPeerRequestState, OwedPeerEndAnswer, PeerCorrelationId,
+    PeerInputEndOutcome, PeerResponseAddresseeVerdict, PeerResponseSenderVerdict,
 };
 pub use peer_meta::PeerMeta;
+pub use peer_send_read::{
+    PeerSendAnswer, PeerSendRead, PeerSendReading, PeerSendRecord, PeerSendState,
+    PeerSendUnanswered, ReceivedPeerInputStatus, ReceivedPeerInputStatusSource,
+};
 pub use persistence_contract::{
     HeadCanonicalProvisionalTailAuthority, ProvisionalTailAuthorityError, RunCheckpointAuthority,
     RunCheckpointReceipt, SessionCheckpointer, SessionControlCommitReceipt,
@@ -548,11 +582,17 @@ pub use realtime_transcript_sidecar::{
     RealtimeTranscriptSnapshotReasonV1,
 };
 pub use reasoning_effort::{
-    AccountLevelStatement, ModelApi, ReasoningBackend, ReasoningEffortDecidedBy,
-    ReasoningEffortRefusal, ReasoningEffortRefusalReason, ReasoningEffortReport,
-    ReasoningEffortResolution, ReasoningEffortSent, ReasoningFactsSource, ReasoningLevelFacts,
+    AccountLevelStatement, ModelApi, REASONING_CAUSE_NEW_SIGN_IN_REQUIRED,
+    REASONING_CAUSE_TOKEN_EXCHANGE_REFUSED, REASONING_CAUSE_TOKEN_EXCHANGE_UNAVAILABLE,
+    ReasoningBackend, ReasoningEffortCause, ReasoningEffortDecidedBy, ReasoningEffortRefusal,
+    ReasoningEffortRefusalReason, ReasoningEffortReport, ReasoningEffortResolution,
+    ReasoningEffortSent, ReasoningEffortUnavailable, ReasoningFactsSource, ReasoningLevelFacts,
     ReasoningResolveInput, ReasoningResolveMode, ReasoningRoute, ReasoningRouteObservation,
-    direct_route_observation, resolve_reasoning_effort, supported_reasoning_levels,
+    UnknownReasoningEffortCause, direct_route_observation, resolve_reasoning_effort,
+    supported_reasoning_levels,
+};
+pub use reserved_json_key::{
+    JsonEntryFault, JsonEntryWalk, MAX_JSON_NESTING, RESERVED_JSON_KEY_NAMESPACE,
 };
 pub use retry::{
     DEFAULT_STREAM_INACTIVITY_TIMEOUT, LlmRetryFailure, LlmRetryFailureKind, LlmRetryPlan,
@@ -660,6 +700,13 @@ pub use session::{
     SystemRowPruneCommit, SystemRowPruneRefusal, SystemRowRef, effective_operator_instructions,
     materialize_operator_instruction_messages, validate_operator_instruction_messages,
 };
+// Product guidance: a compiled-in skill a build matches to its session,
+// and where the session stands with it.
+pub use session::{
+    GuidanceBuildRoad, GuidanceDeferReason, GuidanceRoad, GuidanceRunStartOutcome,
+    GuidanceStateError, GuidanceUnavailableReason, ProductGuidance, SESSION_GUIDANCE_STATE_KEY,
+    SessionGuidance, SessionGuidanceState, SessionGuidanceStatus,
+};
 pub use session_component_sidecar::{
     ComponentEventDigest, ComponentEventPrefixAuthority, ComponentEventPrefixDigest,
     PreparedComponentEventSuffix, SerializedComponentEvent, SessionComponentKind,
@@ -706,6 +753,7 @@ pub use tool_application::{
     ToolApplicationIngress, ToolApplicationObservation, ToolApplicationObservationReader,
     ToolApplicationOperation, ToolApplicationRequest, ToolApplicationSettlement,
 };
+pub use tool_arguments_refusal::{RefusedToolArguments, ToolArgumentsRefusal};
 pub use tool_bundle::RegisteredToolBundleDispatcher;
 pub use tool_catalog::{
     ToolCallability, ToolCatalogCapabilities, ToolCatalogDeferredEligibility, ToolCatalogEntry,
@@ -726,16 +774,18 @@ pub use tool_consequence_policy::{
     ToolConsequenceObservationOutcome, ToolConsequenceObserver, ToolConsequencePolicyRegistry,
     ToolConsequencePolicySnapshot, ToolConsequenceRequest, ToolConsequenceVerdict,
 };
+pub use tool_discovery::{ToolDiscovery, ToolDiscoveryMode};
 pub use tool_execution::{
     BuiltinToolOperation, CatalogOperation, CoreDispatchDeadline, DeadlineChainError,
     DeadlineChainExtensionError, DetachedToolExecutionPolicy, EphemeralToolBindingFingerprint,
     IdempotencyScope, MemoryOperation, PeerSendKind, ResolvedExecutionKind,
     ResolvedToolExecutionPlan, RestartClass, RunnerIdentity, StreamingToolExecutionPolicy,
-    ToolBindingDigest, ToolBindingDigestParseError, ToolCredentialContextRef, ToolDeadlineChain,
-    ToolDeadlineContributor, ToolDeadlineOwner, ToolDeadlineSource, ToolExecutionApplicability,
-    ToolExecutionContract, ToolExecutionContractError, ToolExecutionDeclarationError,
-    ToolExecutionMode, ToolExecutionOwnerWitness, ToolExecutionResolutionContext,
-    ToolExecutionResolutionError, ToolOperationTarget, ToolOutputPolicy, ToolProgressPolicy,
+    ToolBindingDigest, ToolBindingDigestParseError, ToolCallOuterBound, ToolCallOuterBoundSlot,
+    ToolCredentialContextRef, ToolDeadlineChain, ToolDeadlineContributor, ToolDeadlineOwner,
+    ToolDeadlineSource, ToolExecutionApplicability, ToolExecutionContract,
+    ToolExecutionContractError, ToolExecutionDeclarationError, ToolExecutionMode,
+    ToolExecutionOwnerWitness, ToolExecutionResolutionContext, ToolExecutionResolutionError,
+    ToolOperationTarget, ToolOutputPolicy, ToolProgressPolicy,
     ephemeral_tool_catalog_binding_fingerprint, mcp_request_digest,
 };
 pub use tool_execution_policy::{
@@ -774,6 +824,7 @@ pub use turn_execution_authority::{
     ContentShape, TurnExecutionEffect, TurnExecutionInput, TurnExecutionTransition, TurnPhase,
     TurnPrimitiveKind, TurnTerminalCauseKind, TurnTerminalOutcome,
 };
+pub use workgraph_attention_host_keys::WorkGraphAttentionHostKeys;
 // NOTE: `turn_terminal::TurnTerminalOutcome` (the classifier payload) is
 // deliberately NOT re-exported at the root — `turn_execution_authority::
 // TurnTerminalOutcome` already owns that root name; classifier consumers
@@ -806,8 +857,9 @@ pub use web_search::*;
 
 // === Provider auth v2 (landed ahead of wiring) ===
 pub use auth::{
-    AnthropicAuthMetadata, AnthropicRouteHints, AuthConstraints, AuthError, AuthErrorKind,
-    AuthErrorSummary, AuthLease, AuthMetadata, AuthMetadataDefaults, AuthRefreshReason,
+    AUTH_DETAIL_TOKEN_EXCHANGE_REFUSED, AnthropicAuthMetadata, AnthropicRouteHints,
+    AuthConstraints, AuthError, AuthErrorKind, AuthErrorSummary, AuthFailureDetail,
+    AuthFailureDetailSlot, AuthLease, AuthMetadata, AuthMetadataDefaults, AuthRefreshReason,
     AuthRouteHints, AuthStatus, AuthStatusPhase, CredentialObservation, GoogleAuthMetadata,
     GoogleRouteHints, HttpAuthorizationContent, HttpAuthorizationReceipt, HttpAuthorizationRequest,
     HttpAuthorizationResponse, HttpAuthorizationResponseAction, HttpAuthorizer,
@@ -838,6 +890,7 @@ pub use auth::{
     rehydrate_marked_tokens_for_status_for_identity,
     rehydrate_marked_tokens_for_status_for_identity_with_guard,
     rehydrate_marked_tokens_for_status_with_guard, retain_auth_login_lifecycle_exclusion,
+    take_marked_tokens_over_refused_credential_for_identity,
     try_acquire_auth_login_lifecycle_guard,
 };
 #[cfg(not(target_arch = "wasm32"))]
@@ -852,9 +905,10 @@ pub use connection::{
     CredentialSourceSpec, ExternalResolverId, IdentityError, MemberCommsName, MemberCommsNameError,
     MobMemberBinding, PeerRole, ProfileId, ProviderBinding, ProviderBindingConfig,
     ProviderBindingError, RealmConfigSection, RealmConnectionSet, RealmId,
-    ResolvedConnectionTarget, mob_realm_id, resolve_auth_binding_candidates_for_provider,
-    resolve_auth_binding_or_default_for_provider, resolve_credential_account_binding_for_provider,
-    resolve_explicit_auth_binding_target, resolve_realm_binding_target_for_provider,
+    ResolvedConnectionTarget, mob_id_of_realm, mob_realm_id,
+    resolve_auth_binding_candidates_for_provider, resolve_auth_binding_or_default_for_provider,
+    resolve_credential_account_binding_for_provider, resolve_explicit_auth_binding_target,
+    resolve_realm_binding_target_for_provider,
 };
 pub use self_hosted_binding::{
     SelfHostedBindingCandidate, SelfHostedBindingServer, SelfHostedConnectionError,

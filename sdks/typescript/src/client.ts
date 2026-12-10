@@ -75,6 +75,9 @@ import {
   type StopRunResult,
   type CompactSessionResult,
   type MobCompactMemberResult,
+  type MobReportingMember,
+  type MobRetireMemberResult,
+  type MobReleaseMemberResult,
   type WireCompactionRequestOutcome,
   type RecallInputResult,
   type WireQueuedInputRecall,
@@ -85,6 +88,7 @@ import {
   type JobsCancelResult,
   type JobsGetParams,
   type JobsGetResult,
+  type MobMemberJobResult,
   type JobsHealthResult,
   type JobsListParams,
   type JobsListResult,
@@ -148,6 +152,7 @@ import {
   type MonitorsStartResult,
   type MobWireMembersBatchEdge as WireMobWireMembersBatchEdge,
   type MobRestoreRetryResult,
+  type MobStandingResult,
   type MobRotateSupervisorResult,
   type MobClaimCallbackRouteResult,
   type MobConcludeObjectiveParams,
@@ -234,6 +239,9 @@ import type {
   ListSessionTranscriptRevisionsParams as RpcListSessionTranscriptRevisionsParams,
   SessionInputStateParams as RpcSessionInputStateParams,
   SessionInputStateResult as RpcSessionInputStateResult,
+  MobMemberInboxParams as RpcMobMemberInboxParams,
+  MobMemberInboxResult,
+  SessionNoActionRecordParams as RpcSessionNoActionRecordParams,
   ListSessionsParams as RpcListSessionsParams,
   ListSessionsResult as RpcListSessionsResult,
   ListToolGrantsParams as RpcListToolGrantsParams,
@@ -262,6 +270,7 @@ import type {
   MobIdParams as RpcMobIdParams,
   MobMemberHistoryParams as RpcMobMemberHistoryParams,
   MobMemberHistoryResult as RpcMobMemberHistoryResult,
+  MobMemberJobParams as RpcMobMemberJobParams,
   MobMemberLiveChannelParams as RpcMobMemberLiveChannelParams,
   MobMemberLiveControlParams as RpcMobMemberLiveControlParams,
   MobMemberLiveOpenParams as RpcMobMemberLiveOpenParams,
@@ -304,6 +313,7 @@ import type {
   SetSessionInstructionParams as RpcSetSessionInstructionParams,
   RevokeSessionInstructionParams as RpcRevokeSessionInstructionParams,
   SessionInstructionStatusParams as RpcSessionInstructionStatusParams,
+  SessionGuidanceStatusParams as RpcSessionGuidanceStatusParams,
   MobSetInstructionParams as RpcMobSetInstructionParams,
   MobRevokeInstructionParams as RpcMobRevokeInstructionParams,
   MobInstructionStatusParams as RpcMobInstructionStatusParams,
@@ -450,6 +460,7 @@ import {
 import { parseAgentEventEnvelope } from "./event-envelope.js";
 import { isCommsSendErrorCode } from "./comms-errors.js";
 import { parseMobDestroyReport } from "./mob-destroy-report.js";
+import { parseSessionGuidanceStatus, type SessionGuidanceStatus } from "./guidance.js";
 import {
   parseMobInstructionStatus,
   parseMobInstructionWriteResult,
@@ -466,6 +477,8 @@ import {
 import { EventStream, AsyncQueue } from "./streaming.js";
 import { parseUsage } from "./events.js";
 import { parseReasoningEffortReport } from "./reasoning-effort.js";
+import { parseMemberInbox } from "./member-inbox.js";
+import { parseNoActionRecord } from "./no-action.js";
 import type { RealtimeMessageOrigin } from "./events.js";
 import { EventSubscription, type SubscriptionEvent, type SubscriptionItem } from "./subscription.js";
 import type {
@@ -569,24 +582,38 @@ import type {
   ToolCallRequester,
   Usage,
   ReadyWorkFilter,
+  WireNoActionRecord,
   WorkGraphEventFilter,
   WorkGraphIdParams,
   WorkGraphItemLookupOptions,
   WorkGraphSnapshotFilter,
   WorkItemFilter,
+  WorkOrderFilter,
+  WorkOrderIdParams,
+  WorkOrderRead,
+  WorkOrdersResult,
+  WorkRegisterReadParams,
+  WorkRegisterReadback,
 } from "./types.js";
+import { parseWorkOrder, parseWorkOrdersResult } from "./work-orders.js";
+import { parseWorkRegisterReadback } from "./work-register.js";
 import {
   parseAttentionListResult,
   parseGoalStatusResult,
   parseWorkGraphEvent,
+  parseWorkGraphFeedPage,
   parseWorkGraphSnapshot,
   parseWorkItem,
+  parseWorkWaitStatusPage,
+  type WorkGraphFeedPage,
   type AttentionListRequest,
   type AttentionListResult,
   type GoalStatusRequest,
   type GoalStatusResult,
   type WorkGraphSnapshot,
   type WorkItem,
+  type WorkWaitStatusPage,
+  type WorkWaitStatusRequest,
 } from "./generated/types.js";
 
 // Runtime domains mirror the generated unions, which are erased by TypeScript.
@@ -1629,7 +1656,7 @@ export class MeerkatClient {
    * @example
    * ```ts
    * const session = await client.createSession("Summarise this project", {
-   *   model: "claude-sonnet-4-5",
+   *   model: "claude-sonnet-5-5",
    * });
    * console.log(session.text);
    * ```
@@ -1946,6 +1973,44 @@ export class MeerkatClient {
     return (result.state as Record<string, unknown> | undefined) ?? null;
   }
 
+  /**
+   * Read the session's record of a run that ended by declaring no action.
+   *
+   * The answer is the record, with the id of its run (`run_id`) beside the
+   * declared `reason`, or `null`. With `runId` given, the record is answered
+   * only if it is that run's; another run's record is never answered in its
+   * place. Without it, the answer is the one record the session's stored
+   * document holds, and its `run_id` says which run that is: compare it
+   * with the run you mean. A later run that has stored nothing and that
+   * the answering server does not host is not known to the read, so the
+   * record can name an earlier run than the session's newest.
+   *
+   * `null` means that nothing is on record for the question asked: the run
+   * did not declare, or the session holds no record for that run. The
+   * answer does not tell the two apart. A session whose first turn has not
+   * run answers `null`; an unknown session is refused as any other read of
+   * it.
+   *
+   * `reason` is the word the server sent, unchanged. The words this SDK
+   * knows are `NO_ACTION_REASONS` (`isKnownNoActionReason` narrows to
+   * them); a word outside them is a reason a later server added, not an
+   * error. The record shows the session's stored document; it does not say
+   * who wrote it.
+   */
+  async noActionRecord(
+    sessionId: string,
+    options?: { runId?: string },
+  ): Promise<WireNoActionRecord | null> {
+    const params: RpcSessionNoActionRecordParams = { session_id: sessionId };
+    // A run id that is `undefined` or `null` names no run.
+    const runId = options?.runId;
+    if (runId !== undefined && runId !== null) {
+      params.run_id = runId;
+    }
+    const result = await this.request("session/no_action_record", params);
+    return parseNoActionRecord(result.record, "Invalid session/no_action_record response");
+  }
+
   async readSessionHistory(
     sessionId: string,
     options?: { offset?: number; limit?: number },
@@ -2203,6 +2268,16 @@ export class MeerkatClient {
     const params: RpcSessionInstructionStatusParams = { session_id: sessionId };
     const raw = await this.request("session/instruction_status", params);
     return parseSessionInstructionStatus(raw, "Invalid session/instruction_status response");
+  }
+
+  /**
+   * Read where a session stands with each guidance the product gives it,
+   * from its committed document, without materializing the session.
+   */
+  async sessionGuidanceStatus(sessionId: string): Promise<SessionGuidanceStatus> {
+    const params: RpcSessionGuidanceStatusParams = { session_id: sessionId };
+    const raw = await this.request("session/guidance_status", params);
+    return parseSessionGuidanceStatus(raw, "Invalid session/guidance_status response");
   }
 
   /**
@@ -3016,6 +3091,21 @@ export class MeerkatClient {
     return { events };
   }
 
+  /**
+   * Read WorkGraph events with what the store recorded beside each.
+   *
+   * The same `workgraph/events` method that {@link listWorkGraphEvents}
+   * reads, answered as a page of `WorkGraphEventRecord`: an event's own
+   * members with its `actor` (the host's key of the caller whose call wrote
+   * it) and, for an update that changed the item's labels, its
+   * `previous_labels`. Both are absent where nothing was recorded, and on
+   * every event of a server that predates them.
+   */
+  async listWorkGraphEventRecords(filter: WorkGraphEventFilter = {}): Promise<WorkGraphFeedPage> {
+    const result = await this.request("workgraph/events", filter);
+    return parseWorkGraphFeedPage(result);
+  }
+
   async getWorkGraphGoalStatus(params: GoalStatusRequest): Promise<GoalStatusResult> {
     const result = await this.request("workgraph/goal/status", params);
     return parseGoalStatusResult(result);
@@ -3026,6 +3116,110 @@ export class MeerkatClient {
   ): Promise<AttentionListResult> {
     const result = await this.request("workgraph/attention/list", params);
     return parseAttentionListResult(result);
+  }
+
+  /**
+   * Read how WorkGraph waits and their wakes stand.
+   *
+   * With no params the answer lists, newest first, the waits that are still
+   * waiting and the waits that owe a wake. `waiter` keeps the waits of one
+   * waiter, `item_id` the waits on one item and `owed_only` the waits that
+   * owe a wake. A wait that ended and owes nothing is read by its `wait_id`.
+   * A row holds the wait's own facts: what it waits for, its deadline, how
+   * it stands, and how each of its two wakes stands.
+   */
+  async listWorkGraphWaits(
+    params: WorkWaitStatusRequest = {},
+  ): Promise<WorkWaitStatusPage> {
+    const result = await this.request("workgraph/waits", params);
+    return parseWorkWaitStatusPage(result);
+  }
+
+  /**
+   * Read one work order, as the party the host bound may have it.
+   *
+   * The RPC serves order reads only, each made for the party the HOST bound
+   * on the server's WorkGraph service; no request names the party. It is
+   * served where a host binds one (a gateway's own authenticated door, a mob
+   * host for its members): a plain `rkat-rpc` binds none and refuses
+   * `actor_required`. An order the party is no party of is refused
+   * `order_not_found`, exactly as one that does not exist (an operator the
+   * host marked reads any one order by its id).
+   * {@link workOrderRefusal} reads the typed refusal from the thrown
+   * `MeerkatError`.
+   *
+   * The order's `state` and `kind` and each party's `kind` are closed: a
+   * value this SDK does not know fails the read (`INVALID_RESPONSE`). A
+   * decision carries the key and digest of its input only where the reader
+   * made that input.
+   */
+  async getWorkGraphOrder(orderId: string): Promise<WorkOrderRead> {
+    const params: WorkOrderIdParams = { order_id: orderId };
+    const result = await this.request("workgraph/orders/get", params);
+    return parseWorkOrder(result);
+  }
+
+  /**
+   * List one page of the bound party's work orders that the filter selects,
+   * newest first.
+   *
+   * Only orders the party the host bound is a party of are ever listed,
+   * whatever the filter names; `mine` narrows them to the part it plays
+   * (`acceptor`, `offerer` or `holder`). `next_cursor` is set while orders
+   * remain after the page: pass it back as the filter's `cursor`. Served
+   * where a host binds a party, as {@link MeerkatClient.getWorkGraphOrder}:
+   * a plain `rkat-rpc` refuses `actor_required`. Each order is read as that
+   * method reads it.
+   */
+  async listWorkGraphOrders(filter: WorkOrderFilter = {}): Promise<WorkOrdersResult> {
+    const result = await this.request("workgraph/orders/list", filter);
+    return parseWorkOrdersResult(result);
+  }
+
+  /**
+   * Read one responsibility of the responsibility register, as the party the
+   * host bound takes part in it.
+   *
+   * Name the responsibility by its id (`{ responsibilityId }`) or by the
+   * work item it stands for (`{ workId }`): exactly one of the two, and a
+   * target that names both or neither throws `INVALID_ARGS` before anything
+   * is sent. The readback is the whole of what stands: the responsibility
+   * with its parties, the role the reader has (`reader_role`), what was
+   * delegated, every operative ruling with its exceptions, every superseded
+   * ruling with the one that replaced it, and the proposals.
+   *
+   * The RPC serves this one register method, made for the party the HOST
+   * bound on the server; no request names the party. It is served where a
+   * host binds one: a plain `rkat-rpc` binds none and refuses
+   * `actor_required`. A responsibility the party takes no part in is refused
+   * `responsibility_not_found`, exactly as one that does not exist.
+   * {@link workRegisterRefusal} reads the typed refusal from the thrown
+   * `MeerkatError`. The register is unstable: its names and shapes may
+   * change in any release.
+   *
+   * The roles, the states, a ruling's verdict and each party's `kind` are
+   * closed: a value this SDK does not know fails the read
+   * (`INVALID_RESPONSE`). The source of a decision grant is kept as the
+   * server sent it.
+   */
+  async readWorkGraphRegister(
+    target: { responsibilityId: string } | { workId: string },
+  ): Promise<WorkRegisterReadback> {
+    const named = (target ?? {}) as { responsibilityId?: string | null; workId?: string | null };
+    const responsibilityId = named.responsibilityId ?? undefined;
+    const workId = named.workId ?? undefined;
+    if ((responsibilityId === undefined) === (workId === undefined)) {
+      throw new MeerkatError(
+        "INVALID_ARGS",
+        "readWorkGraphRegister needs exactly one of target.responsibilityId and target.workId",
+      );
+    }
+    const params: WorkRegisterReadParams =
+      responsibilityId !== undefined
+        ? { responsibility_id: responsibilityId }
+        : { work_id: workId as string };
+    const result = await this.request("workgraph/register/read", params);
+    return parseWorkRegisterReadback(result);
   }
 
   async subscribeSessionEvents(sessionId: string): Promise<EventSubscription<AgentEventEnvelope>> {
@@ -3161,6 +3355,47 @@ export class MeerkatClient {
   async mobRestoreRetry(mobId: string): Promise<MobRestoreRetryResult> {
     const result = await this.request("mob/restore_retry", { mob_id: mobId });
     return result as unknown as MobRestoreRetryResult;
+  }
+
+  /**
+   * Where a mob stands. Wraps the `mob/standing` RPC: answers
+   * `{mob_id, standing, reason?, causes?, counts?, composed?}`. For a served mob
+   * `standing` is `"busy"`, `"idle"`, `"finished"` (`reason` `"completed"`
+   * or `"destroyed"`), `"closed"` (`reason` says why admission closed;
+   * closed is not finished), `"stopped"` or `"unknown"`. `"idle"` is said
+   * only on evidence: nothing is in flight and every piece of evidence the
+   * observation reads was read, found nothing and held still. A quiet
+   * running mob whose evidence was not all read answers `"unknown"`, and
+   * `causes` names each piece that could not be read, could not be
+   * validated or was lost. `counts` are the idle close's four counts, as
+   * diagnostics: all four at zero is not by itself idle. A mob that is not
+   * served answers why (`"dormant"`, `"loading"`, `"unloading"`, `"held"`,
+   * `"quarantined"`, `"changed"`, `"set_incomplete"`, `"absent"`) without
+   * counts; the read loads nothing. A mob whose actor does not answer within
+   * the server's bound answers `"unknown"` with the cause
+   * `"observation_timed_out"`. While a member of the mob owns a mob with
+   * members of its own, the mob by itself answers `"unknown"` with the cause
+   * `"owned_mob_members_unread"`; the host reads the mob together with the
+   * mobs its members own or created and, when it could read them all,
+   * answers `"idle"` when they are all quiet and nothing moved while they
+   * were read, or `"busy"` when one of them is working. Such an
+   * answer carries `composed`, with what the mob said by itself
+   * (`own_standing`, `own_causes`), and its `counts` are still the mob's
+   * own. An answer without `composed` is the mob's own, with one
+   * exception: `"unknown"` with `"owned_mob_members_unread"` is also the
+   * host's word when the mob by itself reads idle and a mob one of its
+   * members created could not be read with it (it is not loaded, for
+   * one). Read the causes of
+   * an answer from its own `causes`: a composed answer has none, and
+   * `composed.own_causes` are what the mob said by itself, not a reason why
+   * the answer is unknown. The three vocabularies may grow: a word this SDK
+   * does not know is returned as sent; treat it as unknown, never as idle,
+   * with or without `composed`. Needs the console owner, as `mob/list`
+   * does.
+   */
+  async mobStanding(mobId: string): Promise<MobStandingResult> {
+    const result = await this.request("mob/standing", { mob_id: mobId });
+    return result as unknown as MobStandingResult;
   }
 
   async mobStatus(mobId: string): Promise<{ mobId: string; status: string }> {
@@ -3513,6 +3748,153 @@ export class MeerkatClient {
   }
 
   /**
+   * Retire a mob member (`mob/retire`) and resolve the answer.
+   * `retireMobMember` makes the same call and resolves nothing.
+   * `reporting_members` of the answer names the members whose dispatched
+   * work reported to the retired member's session (members it seated with
+   * its member tools). Their dispatches are refused until the host releases
+   * each (`releaseMobMember`); the retire released none of them. Only
+   * members of mobs the caller may list are named.
+   */
+  async retireMobMemberWithResult(
+    mobId: string,
+    agentIdentity: string,
+  ): Promise<MobRetireMemberResult> {
+    const result = await this.request("mob/retire", {
+      mob_id: mobId,
+      agent_identity: agentIdentity,
+    });
+    const context = "Invalid mob/retire response";
+    if (typeof result.retired !== "boolean") {
+      throw new MeerkatError("INVALID_RESPONSE", `${context}: missing retired`);
+    }
+    return {
+      retired: result.retired,
+      reporting_members: MeerkatClient.parseMobReportingMembers(
+        result.reporting_members,
+        context,
+      ),
+    };
+  }
+
+  /**
+   * Release an idle member's live session in the host process
+   * (`mob/release_member`). The member stays seated on its session,
+   * generation and fence, and its next delivery wakes it on that session, as
+   * its own operation owner. The member must be idle: one with work in
+   * flight is refused with a retryable error and nothing is interrupted.
+   *
+   * `reporting_members` of the answer names the members whose dispatched
+   * work reported to the released member's session. Their dispatches are
+   * refused until the host releases each of them too, after this member;
+   * this release released none of them. Only members of mobs the caller may
+   * list are named.
+   *
+   * Without `expectedSessionId` the call is the ordinary release of the
+   * member that holds the seat. With it the member is released only while it
+   * is on that session; otherwise the call releases nobody and does nothing
+   * else (`release` is `"stale"`).
+   *
+   * `release` of the answer says what the call did to the member:
+   * `"released"` (its live session was closed, or the release set out to
+   * close it and found it already gone or being closed by another call),
+   * `"nothing_to_release"` (it held nothing live, or the host closes no
+   * member) or `"stale"`.
+   * `session_id` is that member's session, absent for `"stale"` and for a
+   * caller that may not list the mob.
+   *
+   * `mob_kept` is true when this release recorded that the member's mob
+   * stands although the session of the member that created it is archived;
+   * such a mob is otherwise destroyed at the host's next start.
+   * `keep_not_recorded` is present when the call went on to that record and
+   * did not make it, with why (`reason`). It says what this call did not
+   * record, nothing of what a later start does. On a mob that is running
+   * the ordinary release made again records it.
+   *
+   * The words are read as the host sent them: a word this SDK does not know
+   * is passed on, never read as released or as kept.
+   */
+  async releaseMobMember(
+    mobId: string,
+    agentIdentity: string,
+    expectedSessionId?: string,
+  ): Promise<MobReleaseMemberResult> {
+    const result = await this.request("mob/release_member", {
+      mob_id: mobId,
+      agent_identity: agentIdentity,
+      ...(expectedSessionId !== undefined ? { expected_session_id: expectedSessionId } : {}),
+    });
+    const context = "Invalid mob/release_member response";
+    if (typeof result.mob_id !== "string" || typeof result.agent_identity !== "string") {
+      throw new MeerkatError("INVALID_RESPONSE", `${context}: missing mob_id or agent_identity`);
+    }
+    if (typeof result.release !== "string") {
+      throw new MeerkatError("INVALID_RESPONSE", `${context}: missing release`);
+    }
+    if (result.mob_kept !== undefined && typeof result.mob_kept !== "boolean") {
+      throw new MeerkatError("INVALID_RESPONSE", `${context}: mob_kept is not a boolean`);
+    }
+    if (
+      result.session_id !== undefined &&
+      result.session_id !== null &&
+      typeof result.session_id !== "string"
+    ) {
+      throw new MeerkatError("INVALID_RESPONSE", `${context}: session_id is not a string`);
+    }
+    const released: MobReleaseMemberResult = {
+      mob_id: result.mob_id,
+      agent_identity: result.agent_identity,
+      release: result.release as MobReleaseMemberResult["release"],
+      reporting_members: MeerkatClient.parseMobReportingMembers(
+        result.reporting_members,
+        context,
+      ),
+      mob_kept: result.mob_kept === true,
+    };
+    if (typeof result.session_id === "string") {
+      released.session_id = result.session_id;
+    }
+    const keep = result.keep_not_recorded as { reason?: unknown } | null | undefined;
+    if (keep !== undefined && keep !== null) {
+      if (typeof keep !== "object" || typeof keep.reason !== "string") {
+        throw new MeerkatError(
+          "INVALID_RESPONSE",
+          `${context}: keep_not_recorded carries no reason`,
+        );
+      }
+      released.keep_not_recorded = {
+        reason: keep.reason as NonNullable<
+          MobReleaseMemberResult["keep_not_recorded"]
+        >["reason"],
+      };
+    }
+    return released;
+  }
+
+  /**
+   * The `reporting_members` rows of a retire or a release answer. A host
+   * that does not send the field answers no rows.
+   */
+  private static parseMobReportingMembers(raw: unknown, context: string): MobReportingMember[] {
+    if (raw === undefined) {
+      return [];
+    }
+    if (!Array.isArray(raw)) {
+      throw new MeerkatError("INVALID_RESPONSE", `${context}: reporting_members is not an array`);
+    }
+    return raw.map((row, index) => {
+      const entry = MeerkatClient.requireRecord(row, `reporting_members[${index}]`, context);
+      if (typeof entry.mob_id !== "string" || typeof entry.agent_identity !== "string") {
+        throw new MeerkatError(
+          "INVALID_RESPONSE",
+          `${context}: reporting_members[${index}] is missing mob_id or agent_identity`,
+        );
+      }
+      return { mob_id: entry.mob_id, agent_identity: entry.agent_identity };
+    });
+  }
+
+  /**
    * Record (full-replace) a principal's control-scope grant
    * (`mob/grant_scopes`).
    */
@@ -3783,6 +4165,36 @@ export class MeerkatClient {
       );
     }
     return result as unknown as RpcMobMemberHistoryResult;
+  }
+
+  /**
+   * Read one durable job of a mob member by member (`mob/member_job`).
+   *
+   * `memberRef` is the opaque handle returned by spawn and member-list
+   * responses. A mob member's background shell jobs are recorded under its
+   * mob's realm tag, which {@link jobsGet} does not read; this call reads
+   * one such job, also after the member is retired. It answers only a job
+   * whose origin session the mob's own records hold for that member. Every
+   * other case (an unknown job, a job of another member or another mob, a
+   * member or a mob that does not exist, a caller the mob does not let read
+   * the member's history) rejects with the same `MeerkatError` that
+   * {@link jobsGet} rejects with for an unknown job id. The caller's
+   * principal must hold the mob's `ReadHistory` and `SubscribeEvents`
+   * scopes. The answer holds `job`, as {@link jobsGet} answers it, and
+   * `cancel_cause`: why the job's cancel was requested, where the request
+   * named a cause (`"origin_session_archived"` where the archive of the
+   * session that started the job was the first to ask it to end, from that
+   * request on, before the job has ended as well as after). The vocabulary
+   * may grow; a word this
+   * SDK does not know is kept as it came. A server of an
+   * earlier release answers it as an unknown method.
+   */
+  async mobMemberJob(memberRef: MobMemberRef, jobId: string): Promise<MobMemberJobResult> {
+    const params: RpcMobMemberJobParams = {
+      member_ref: memberRef,
+      job_id: jobId,
+    };
+    return this.request("mob/member_job", params) as Promise<MobMemberJobResult>;
   }
 
   /** List tracked member hosts with bind phase and declared capabilities. */
@@ -4111,6 +4523,28 @@ export class MeerkatClient {
       payload.session_events = false;
     }
     return await this.request("mob/turn_start", payload);
+  }
+
+  /**
+   * Read what a mob member was sent (`mob/member_inbox`). See
+   * `Mob.memberInbox`.
+   */
+  async mobMemberInbox(
+    mobId: string,
+    agentIdentity: string,
+    options?: { endedTail?: number },
+  ): Promise<MobMemberInboxResult> {
+    const params: RpcMobMemberInboxParams = {
+      mob_id: mobId,
+      agent_identity: agentIdentity,
+    };
+    // An ended tail that is `undefined` or `null` is left to the server.
+    const endedTail = options?.endedTail;
+    if (endedTail !== undefined && endedTail !== null) {
+      params.ended_tail = endedTail;
+    }
+    const result = await this.request("mob/member_inbox", params);
+    return parseMemberInbox(result, "Invalid mob/member_inbox response");
   }
 
   async mobMemberStatus(
@@ -5782,20 +6216,16 @@ export class MeerkatClient {
    * config fields. History seeding is owned by `live/open`; refresh is
    * config-only by design.
    *
-   * **Identity/history changes require close + reopen.** Refresh validates
-   * that `model_id`, `provider_id`, the canonical transcript rewrite
-   * generation, and the user-content identity/tombstone registry still match
-   * the open channel. Identity swaps and history rewrites reject with typed
-   * adapter-level errors instead of mutating provider history in place.
+   * Close and reopen to change model or provider identity or replay rewritten
+   * history. Refresh does not make those changes in place.
    *
-   * R4-5 (P3): the result is a typed `LiveRefreshResult` carrying the
-   * generated-authority `status` discriminator (today: `"queued"`). This SDK
-   * build accepts the generated status set it was built with and rejects
-   * missing or unknown status values until regenerated for a newer contract.
-   * The host queue acceptance happens before this result is projected; the
-   * adapter pump applies the `session.update` asynchronously, and the
-   * realtime stream is the source of truth for the actual outcome (failures
-   * surface as `WireLiveAdapterObservation::Error`).
+   * A `status` of `"queued"` means the host accepted the command. This SDK
+   * rejects a missing or unknown status.
+   * Queue acceptance does not confirm that the provider applied the update.
+   * Neither the WebSocket nor the WebRTC data channel sends a refresh success
+   * receipt. A scoped `command_rejected` can arrive without closing the channel.
+   * A terminal adapter error closes the channel without forwarding that error
+   * observation. A disconnect alone does not identify the cause.
    */
   async liveRefresh(params: LiveChannelParams): Promise<LiveRefreshResult> {
     const result = await this.request(
@@ -8624,7 +9054,143 @@ export class MeerkatClient {
         data.superseded_ack_ids,
         `${context}: superseded_ack_ids`,
       ),
+      expiresAtUtc: MeerkatClient.optionalStringField(data, "expires_at_utc", context),
+      ended: MeerkatClient.parseScheduleEnded(data, context),
+      overdue: MeerkatClient.parseScheduleOverdue(data, context),
+      readAtWake: MeerkatClient.parseScheduleWakeReferences(data, context),
+      condition: MeerkatClient.optionalStringField(data, "condition", context),
+      successor: MeerkatClient.optionalStringField(data, "successor", context),
     };
+  }
+
+  /**
+   * Open on a read: each reference is an object with a string kind, and a
+   * kind a later release added is kept as it came.
+   */
+  private static parseScheduleWakeReferences(
+    data: Record<string, unknown>,
+    context: string,
+  ): Schedule["readAtWake"] {
+    const references = data.read_at_wake;
+    if (references === undefined || references === null) {
+      return undefined;
+    }
+    if (!Array.isArray(references)) {
+      throw new MeerkatError("INVALID_RESPONSE", `${context}: read_at_wake must be an array`);
+    }
+    for (const reference of references) {
+      if (
+        typeof reference !== "object" ||
+        reference === null ||
+        Array.isArray(reference) ||
+        typeof (reference as Record<string, unknown>).kind !== "string"
+      ) {
+        throw new MeerkatError(
+          "INVALID_RESPONSE",
+          `${context}: a read_at_wake reference must be an object with a string kind`,
+        );
+      }
+    }
+    return references as NonNullable<Schedule["readAtWake"]>;
+  }
+
+  /** Closed on a write: a reference of a kind this SDK does not know is never sent. */
+  private static scheduleWakeReferencesToSend(
+    references: unknown,
+    method: string,
+  ): Record<string, string>[] | null | undefined {
+    if (references === undefined || references === null) {
+      return references;
+    }
+    const refusal = new MeerkatError(
+      "INVALID_ARGS",
+      `${method}: readAtWake is a list of { kind: "work_item", id } or { kind: "file", path }`,
+    );
+    if (!Array.isArray(references)) {
+      throw refusal;
+    }
+    return references.map((reference) => {
+      if (typeof reference !== "object" || reference === null || Array.isArray(reference)) {
+        throw refusal;
+      }
+      const record = reference as Record<string, unknown>;
+      const member = record.kind === "work_item" ? "id" : record.kind === "file" ? "path" : undefined;
+      if (
+        member === undefined ||
+        typeof record[member] !== "string" ||
+        Object.keys(record).length !== 2
+      ) {
+        throw refusal;
+      }
+      return { kind: record.kind as string, [member]: record[member] as string };
+    });
+  }
+
+  /** A string sets the member, null removes it on an update, left out keeps it. */
+  private static scheduleNameToSend(
+    value: unknown,
+    member: string,
+    method: string,
+  ): string | null | undefined {
+    if (value === undefined || value === null || typeof value === "string") {
+      return value;
+    }
+    throw new MeerkatError("INVALID_ARGS", `${method}: ${member} must be a string`);
+  }
+
+  /** The end of a schedule, where the answer carries one. The reason is an open vocabulary. */
+  private static parseScheduleEnded(
+    data: Record<string, unknown>,
+    context: string,
+  ): Schedule["ended"] {
+    const ended = data.ended;
+    if (ended === undefined || ended === null) {
+      return undefined;
+    }
+    if (typeof ended !== "object" || Array.isArray(ended)) {
+      throw new MeerkatError("INVALID_RESPONSE", `${context}: ended must be an object`);
+    }
+    const record = ended as Record<string, unknown>;
+    return {
+      reason: MeerkatClient.requireStringField(record, "reason", context),
+      atUtc: MeerkatClient.requireStringField(record, "at_utc", context),
+      successor: MeerkatClient.optionalStringField(record, "successor", context),
+    };
+  }
+
+  /**
+   * Open on a read: a choice a later release added is kept as it came, and
+   * the rest of the schedule reads.
+   */
+  private static parseScheduleOverdue(
+    data: Record<string, unknown>,
+    context: string,
+  ): string | undefined {
+    const overdue = data.overdue;
+    if (overdue === undefined || overdue === null) {
+      return undefined;
+    }
+    if (typeof overdue !== "string") {
+      throw new MeerkatError("INVALID_RESPONSE", `${context}: overdue must be a string`);
+    }
+    return overdue;
+  }
+
+  /** Closed on a write: a choice this SDK does not know is never sent. */
+  private static scheduleOverdueToSend(
+    overdue: unknown,
+    method: string,
+  ): "each" | "latest_only" | undefined {
+    if (overdue === undefined || overdue === null) {
+      return undefined;
+    }
+    if (overdue !== "each" && overdue !== "latest_only") {
+      throw new MeerkatError(
+        "INVALID_ARGS",
+        `${method}: overdue must be "each" or "latest_only"`,
+      );
+    }
+    return overdue;
   }
 
   static parseScheduleOccurrence(raw: unknown): ScheduleOccurrencesResult["occurrences"][number] {
@@ -8731,7 +9297,36 @@ export class MeerkatClient {
         "superseded_by_revision",
         context,
       ),
+      supersededByOccurrence: MeerkatClient.optionalStringField(
+        data,
+        "superseded_by_occurrence",
+        context,
+      ),
+      missedDueTimes: MeerkatClient.optionalScheduleIntegerField(
+        data,
+        "missed_due_times",
+        context,
+      ),
+      conditionNotMet: MeerkatClient.parseOccurrenceConditionNotMet(data, context),
     };
+  }
+
+  /** Present, and true, for an occurrence its schedule's condition skipped. */
+  private static parseOccurrenceConditionNotMet(
+    data: Record<string, unknown>,
+    context: string,
+  ): boolean | undefined {
+    const conditionNotMet = data.condition_not_met;
+    if (conditionNotMet === undefined || conditionNotMet === null) {
+      return undefined;
+    }
+    if (typeof conditionNotMet !== "boolean") {
+      throw new MeerkatError(
+        "INVALID_RESPONSE",
+        `${context}: condition_not_met must be a boolean`,
+      );
+    }
+    return conditionNotMet;
   }
 
   private static parseStringArray(value: unknown, context: string): string[] {
@@ -8851,6 +9446,17 @@ export class MeerkatClient {
       labels: request.labels,
       planning_horizon_days: request.planningHorizonDays,
       planning_horizon_occurrences: request.planningHorizonOccurrences,
+      expires_at_utc: request.expiresAtUtc,
+      overdue: MeerkatClient.scheduleOverdueToSend(request.overdue, "schedule/create"),
+      read_at_wake:
+        MeerkatClient.scheduleWakeReferencesToSend(request.readAtWake, "schedule/create") ??
+        undefined,
+      condition:
+        MeerkatClient.scheduleNameToSend(request.condition, "condition", "schedule/create") ??
+        undefined,
+      successor:
+        MeerkatClient.scheduleNameToSend(request.successor, "successor", "schedule/create") ??
+        undefined,
     };
   }
 
@@ -8869,6 +9475,14 @@ export class MeerkatClient {
       planning_horizon_days: update.planningHorizonDays,
       planning_horizon_occurrences: update.planningHorizonOccurrences,
       labels: update.labels,
+      expires_at_utc: update.expiresAtUtc,
+      overdue: MeerkatClient.scheduleOverdueToSend(update.overdue, "schedule/update"),
+      read_at_wake: MeerkatClient.scheduleWakeReferencesToSend(
+        update.readAtWake,
+        "schedule/update",
+      ),
+      condition: MeerkatClient.scheduleNameToSend(update.condition, "condition", "schedule/update"),
+      successor: MeerkatClient.scheduleNameToSend(update.successor, "successor", "schedule/update"),
     };
   }
 

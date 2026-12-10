@@ -73,8 +73,10 @@ pub(crate) struct SeatBuildInputs {
     pub(crate) application_tool_policy: Option<meerkat_core::ApplicationToolPolicyBinding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) auth_binding: Option<meerkat_core::AuthBindingRef>,
-    /// The spec's web search override (`ToolCategoryOverrides::web_search`):
-    /// the one tool category the seat's profile override does not hold.
+    /// The spec's web search override (`ToolCategoryOverrides::web_search`).
+    /// A seat written before a profile could state web search holds it only
+    /// here; since then the seat's profile override holds it too, and the
+    /// first build applies the same choice from either.
     #[serde(default, skip_serializing_if = "web_search_inherits")]
     pub(crate) web_search: ToolCategoryOverride,
 }
@@ -663,6 +665,26 @@ pub(in crate::runtime) async fn prepare_dormant_seat(
     };
     let endpoint_source =
         endpoint_source.map_err(|unavailable| refused(unavailable.refusal(&agent_identity)))?;
+    // A seat with no runtime attachment cannot take over a live standalone
+    // actor. In particular a fresh or unborn seat will skip the store-only
+    // binding step. Refuse before minting an endpoint or writing a binding.
+    if let Some(actor) = session_service
+        .standalone_tool_caller_actor(&session_id)
+        .await
+    {
+        if actor.session_id() != &session_id {
+            return Err(refused(MobError::ProvenanceUnavailable {
+                mob_id: Some(mob_id.clone()),
+            }));
+        }
+        if actor.is_current_standalone_mint() {
+            return Err(refused(MobError::from(
+                meerkat_core::service::SessionError::Busy {
+                    id: session_id.clone(),
+                },
+            )));
+        }
+    }
     // The session owner's resume observation: authority, catalog lifecycle
     // and runtime lifecycle in one snapshot. No session is built. On a host
     // store the runtime store answers it by loading the stored session's

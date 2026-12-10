@@ -166,6 +166,49 @@ updated = await client.patch_config(
 )
 ```
 
+### Skill resources
+
+A realm's `skills.resources` configuration states which filesystem skills
+serve resources to its sessions (`skill_list_resources`,
+`skill_read_resource`): a skill's own `references/*.md`, and one shared
+Markdown document of a plugin for the skills an entry names. Write it with
+`patch_config` as a plain mapping; a skill is named by its key, in the form
+`list_skills()` returns it:
+
+```python
+import dataclasses
+
+keys = {
+    entry.key.skill_name: dataclasses.asdict(entry.key)
+    for entry in await client.list_skills()
+}
+await client.patch_config(
+    {
+        "skills": {
+            "resources": {
+                "skills": [keys["release-notes"]],
+                "shared_documents": [
+                    {
+                        "plugin_root": "/opt/plugins/team",
+                        "document": "docs/conventions.md",
+                        "skills": [keys["release-notes"], keys["changelog"]],
+                    }
+                ],
+            }
+        }
+    }
+)
+```
+
+Each named skill then lists the document as `shared/docs/conventions.md`
+under its own key; a skill the entry does not name is refused. The
+declaration is in force for the next session, with no restart. The two tools
+are builtin tools, which `rkat-rpc` offers a session unless it is created
+with `enable_builtins=False`. A declaration that cannot be
+served is refused at the write: `MeerkatError` with code `"-32602"`, whose
+`details` name the refused entry (`key`) and the `reason`. See the
+[Python SDK reference](https://docs.rkat.ai/sdks/python/reference#skill-resources).
+
 ## Additional surfaces
 
 ### Models catalog
@@ -185,6 +228,16 @@ updated = await client.patch_config(
 - `await client.list_schedule_tools()`
 - `await client.call_schedule_tool({"name": "...", "arguments": {...}})`
 
+`call_schedule_tool` answers a write tool (`meerkat_schedule_create`, `_update`,
+`_pause`, `_resume`, `_delete`) with the whole schedule, as before. Pass
+`"answer": "receipt"` in `arguments` for a short receipt of the write instead:
+`schedule_id`, `phase`, `revision`, `next_occurrence_ordinal` and `changed`,
+and on a create or an update that sets the target also `target` (the kind and
+ids of the stored target, without its action).
+An agent's own call of these tools, and of the WorkGraph tools that write, is
+answered the receipt by default: a program that reads an agent's tool result
+events finds the receipt there, not the whole schedule or `item`.
+
 ### WorkGraph
 
 WorkGraph is exposed as read-only observability from the SDK. Agents mutate
@@ -197,6 +250,25 @@ work through their WorkGraph tools; SDK callers inspect the current graph.
 - `await client.list_workgraph_events(filter=None)`
 - `await client.get_workgraph_goal_status(GoalStatusRequest(...))`
 - `await client.list_workgraph_attention(AttentionListRequest(...))`
+- `await client.get_workgraph_order(order_id)`
+- `await client.list_workgraph_orders(filter=None)`
+- `await client.read_workgraph_register(responsibility_id=None, work_id=None)`
+
+The two work order methods read the orders of the party the host bound on the
+server's WorkGraph service (`WorkOrderRead`); a plain `rkat-rpc` binds none
+and refuses `actor_required`, and no order input is an RPC method. An order's
+`state` and `kind`, a party's `kind` and a refusal's `code` are closed
+(`work_order_refusal(error)` reads the typed refusal); the kind of an order
+ledger entry is tolerant (`parse_work_order_event_kind`), and so is an
+order's `carried` (a value the SDK does not know reads as `not_known`).
+
+`read_workgraph_register` reads one responsibility of the responsibility
+register (`WorkRegisterReadback`), named by exactly one of its id and its
+work item, for the party the host bound; a plain `rkat-rpc` binds none and
+refuses `actor_required`, and no register input is an RPC method. The roles,
+the states, a ruling's `verdict`, a party's `kind` and a refusal's `code` are
+closed (`work_register_refusal(error)` reads the typed refusal); the source
+of a decision grant is kept as sent. The register is unstable.
 
 ### Jobs, approvals, artifacts, and projected event replay
 

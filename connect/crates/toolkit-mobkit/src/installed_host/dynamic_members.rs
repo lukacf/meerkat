@@ -345,11 +345,12 @@ impl AdmittedMemberClass {
         {
             return Err(HostLifetimeError::Denied);
         }
-        if current.native_surface.as_ref()
-            != Some(&native_surface_identities(
-                &held.finished_surface.compiled_against,
-            )?)
-        {
+        // The runtime's two catalog controls are its own: the recorded
+        // surface and the finished one are compared without them.
+        let finished = native_surface_identities(&held.finished_surface.compiled_against)?;
+        if current.native_surface.as_ref().is_none_or(|recorded| {
+            !super::tool_policy::same_apart_from_catalog_controls(recorded, &finished)
+        }) {
             return Err(HostLifetimeError::InvalidSelection);
         }
         self.owner

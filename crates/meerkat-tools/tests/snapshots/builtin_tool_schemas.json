@@ -20,6 +20,29 @@
     "title": "EmptyObject",
     "type": "object"
   },
+  "no_action": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "description": "Input arguments for the no_action tool: one reason, and nothing else.",
+    "properties": {
+      "reason": {
+        "description": "Why you take no action.",
+        "enum": [
+          "nothing_to_do",
+          "already_done",
+          "not_addressed_to_me",
+          "waiting_on_another",
+          "superseded"
+        ],
+        "type": "string"
+      }
+    },
+    "required": [
+      "reason"
+    ],
+    "title": "NoActionArgs",
+    "type": "object"
+  },
   "shell": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "description": "Input arguments for the shell tool",
@@ -27,6 +50,13 @@
       "command": {
         "description": "The command to execute (POSIX-style parsing for policy checks)",
         "type": "string"
+      },
+      "stdin": {
+        "description": "Text written to the command's standard input, which is then closed: a script for `sh -s` or `python3 -`, or data for a filter. Without it the command reads end of input at once. At most 1 MiB. Under Nushell the text is also the command's `$in`.",
+        "type": [
+          "string",
+          "null"
+        ]
       },
       "timeout_secs": {
         "description": "Timeout in seconds, at least 1 (uses config default if not specified)",
@@ -38,7 +68,7 @@
         ]
       },
       "working_dir": {
-        "description": "Working directory (relative to project root)",
+        "description": "Working directory, relative to the project root. A relative path in the command is resolved from it. Without it the command runs in the project root, where a relative path names the same file as for the file tools.",
         "type": [
           "string",
           "null"

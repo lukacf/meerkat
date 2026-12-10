@@ -2,6 +2,7 @@
 //!
 //! This module provides utility tools that are useful across many agent workflows:
 //! - [`DateTimeTool`] - Get the current date and time
+//! - [`NoActionTool`] - End the turn with a typed declaration of no action
 //! - [`ApplyPatchTool`] - Apply structured file edits inside the project root
 //! - Blob file tools - Move files to and from the session blob store
 //!
@@ -12,6 +13,7 @@ mod apply_patch;
 #[cfg(not(target_arch = "wasm32"))]
 mod blob_file;
 mod datetime;
+mod no_action;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod protected_paths;
 mod tool_set;
@@ -23,6 +25,7 @@ pub use apply_patch::ApplyPatchTool;
 #[cfg(not(target_arch = "wasm32"))]
 pub use blob_file::{BlobInspectTool, BlobLoadFileTool, BlobSaveFileTool};
 pub use datetime::DateTimeTool;
+pub use no_action::NoActionTool;
 pub use tool_set::UtilityToolSet;
 #[cfg(not(target_arch = "wasm32"))]
 pub use view_image::ViewImageTool;

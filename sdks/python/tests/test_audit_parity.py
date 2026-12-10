@@ -57,6 +57,7 @@ RPC_PUBLIC_WRAPPERS: dict[str, tuple[type, str]] = {
     "session/set_instruction": (Session, "set_instruction"),
     "session/revoke_instruction": (Session, "revoke_instruction"),
     "session/instruction_status": (Session, "instruction_status"),
+    "session/guidance_status": (Session, "guidance_status"),
     "session/transcript_revision": (MeerkatClient, "read_session_transcript_revision"),
     "session/transcript_revisions": (
         MeerkatClient,
@@ -74,6 +75,7 @@ RPC_PUBLIC_WRAPPERS: dict[str, tuple[type, str]] = {
     "session/inject_context": (MeerkatClient, "inject_context"),
     "session/input_status": (MeerkatClient, "input_state"),
     "session/recall_input": (Session, "recall_input"),
+    "session/no_action_record": (MeerkatClient, "no_action_record"),
     "session/compact": (Session, "compact"),
     "turn/start": (Session, "turn"),
     "turn/interrupt": (Session, "interrupt"),
@@ -157,6 +159,7 @@ RPC_PUBLIC_WRAPPERS: dict[str, tuple[type, str]] = {
     "mob/spawn": (Mob, "spawn"),
     "mob/spawn_many": (Mob, "spawn_many"),
     "mob/retire": (Mob, "retire"),
+    "mob/release_member": (Mob, "release_member"),
     "mob/respawn": (Mob, "respawn"),
     "mob/wire": (Mob, "wire"),
     "mob/wire_members_batch": (Mob, "wire_members_batch"),
@@ -182,10 +185,12 @@ RPC_PUBLIC_WRAPPERS: dict[str, tuple[type, str]] = {
     "mob/fork_member": (Mob, "fork_member"),
     "mob/force_cancel": (Mob, "force_cancel"),
     "mob/member_status": (Mob, "member_status"),
+    "mob/member_inbox": (Mob, "member_inbox"),
     "mob/grant_scopes": (Mob, "grant_scopes"),
     "mob/revoke_scopes": (Mob, "revoke_scopes"),
     "mob/grants": (Mob, "grants"),
     "mob/member_history": (Mob, "member_history"),
+    "mob/member_job": (Mob, "member_job"),
     "mob/hosts": (Mob, "hosts"),
     "mob/route_installs": (Mob, "route_installs"),
     "mob/bind_host": (Mob, "bind_host"),
@@ -207,6 +212,7 @@ RPC_PUBLIC_WRAPPERS: dict[str, tuple[type, str]] = {
     "mob/destroy": (MeerkatClient, "mob_destroy"),
     "mob/rotate_supervisor": (MeerkatClient, "mob_rotate_supervisor"),
     "mob/restore_retry": (MeerkatClient, "mob_restore_retry"),
+    "mob/standing": (MeerkatClient, "mob_standing"),
     "mob/claim_callback_route": (MeerkatClient, "mob_claim_callback_route"),
     "mob/submit_work": (MeerkatClient, "mob_submit_work"),
     "mob/conclude_objective": (MeerkatClient, "mob_conclude_objective"),
@@ -235,6 +241,10 @@ RPC_PUBLIC_WRAPPERS: dict[str, tuple[type, str]] = {
     "workgraph/events": (MeerkatClient, "list_workgraph_events"),
     "workgraph/goal/status": (MeerkatClient, "get_workgraph_goal_status"),
     "workgraph/attention/list": (MeerkatClient, "list_workgraph_attention"),
+    "workgraph/waits": (MeerkatClient, "list_workgraph_waits"),
+    "workgraph/orders/get": (MeerkatClient, "get_workgraph_order"),
+    "workgraph/orders/list": (MeerkatClient, "list_workgraph_orders"),
+    "workgraph/register/read": (MeerkatClient, "read_workgraph_register"),
     "tools/register": (MeerkatClient, "tool"),
 }
 
@@ -343,6 +353,8 @@ def test_rpc_wrapper_route_check_is_method_specific():
     )
     assert _wrapper_routes_rpc(Mob, "member_history", "mob/member_history")
     assert not _wrapper_routes_rpc(Mob, "member_history", "mob/hosts")
+    assert _wrapper_routes_rpc(Mob, "member_job", "mob/member_job")
+    assert not _wrapper_routes_rpc(Mob, "member_job", "jobs/get")
 
 
 def test_rpc_inventory_is_loaded_from_authoritative_artifact():

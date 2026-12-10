@@ -4,7 +4,7 @@ description: "HTTP endpoints for console access, experience metadata, module ins
 icon: "globe"
 ---
 
-*Mirrored from Meerkat Meta main at [319bdb60a60d](https://github.com/lukacf/meerkat/commit/319bdb60a60d6027d6324879c7de1df920257070) on 2026-11-24; Meta version 0.9.18 at that commit.*
+*Mirrored from Meerkat Meta main at [2626efda51ba](https://github.com/lukacf/meerkat/commit/2626efda51ba7188621d8d6440d51aaedc1bf970) on 2026-12-10; Meta version 0.9.22 at that commit.*
 
 Meta serves a REST API over HTTP using Axum. The API provides console access, runtime inspection, timeline replay, JSON-RPC ingress, legacy console send compatibility, multipart upload/send, and blob retrieval.
 
@@ -86,9 +86,9 @@ The announcement methods that carry a `mob_id` of their own
 `sources/*` methods) name the mob they act on with it. That id is judged
 with the caller in the same way: a mob other than the launch mob that the
 caller may not address is answered the refusal above. So is the `mob_id`
-of the four methods over the mobs of a host that act on one mob
-(`meta/mobs/get`, `meta/mobs/lifecycle`, `meta/mobs/redefine` and
-`meta/mobs/destroy`).
+of the five methods over the mobs of a host that act on one mob
+(`meta/mobs/get`, `meta/mobs/standing`, `meta/mobs/lifecycle`,
+`meta/mobs/redefine` and `meta/mobs/destroy`).
 
 Of the twelve routes of the last two rows, the two send routes
 (`POST /console/send`, `POST /console/send/recover`) serve the mob a
@@ -104,10 +104,11 @@ two `meta/mob_events/*` methods (`query`, `subscribe`; the address
 `meta/topology/*` methods (`query`, `plan`, `apply`, `operation/get`,
 `audit/query`), thirteen `meta/identity/*` methods (`adopt`, `archive`,
 `changes_hold`, `create`, `directory`, `get`, `list`, `operation`, `plan`,
-`remove`, `unarchive`, `update`, `withdraw`) and twenty-five
+`remove`, `unarchive`, `update`, `withdraw`) and twenty-six
 `meta/workgraph/*` methods (`attention/break_glass_reassign`,
 `attention/list`, `attention/pause`, `attention/prune`,
-`attention/reassign`, `attention/resume`, `block`, `claim`, `close`,
+`attention/reassign`, `attention/reconcile`, `attention/resume`, `block`,
+`claim`, `close`,
 `create`, `events`, `evidence/add`, `facts`, `get`, `goal/confirm`,
 `goal/create`, `goal/request_close`, `goal/status`, `link`, `list`,
 `policy/escalate`, `ready`, `release`, `snapshot`, `update`). A request on one of
@@ -390,7 +391,8 @@ release. Read another mob's member from the one stream with `mobs=*` and
 from `meta/console/query_timeline` naming `mob_id` and `identity`.
 
 The lists of the host that name members (`meta/gating/pending`,
-`meta/gating/audit`, `meta/gating/questions`, `meta/console/attention`, and
+`meta/gating/audit`, `meta/gating/questions`, `meta/gating/alerts`,
+`meta/console/attention`, and
 the console audit read `meta/console/audit`) take `"mobs": "*"` too.
 Without it a list answers, of the entries members made, those of the launch
 mob's members alone, as before; with it the entries of every mob the caller
@@ -729,6 +731,20 @@ API errors return standard HTTP status codes with a JSON body:
 | `500` | Internal server error |
 | `503` | Console-send actor probe unhealthy, reload refused, or a governed send held |
 | `504` | Console-send admission or reload timed out, or a governed send's admission unresolved |
+
+A JSON request body is checked before any route reads it. A body in which an
+object uses a key that begins with `$serde_json::private::`, a namespace the
+JSON layer keeps for itself, or whose arrays and objects nest more than 96
+deep, counted from the body's own root, is refused with `400`: a JSON-RPC
+request as a JSON-RPC error `-32600` under its own `id`, any other body as
+`{"error": "reserved_json_key", "message": ...}` or
+`{"error": "json_nested_too_deep", "message": ...}`. Nothing of the body
+reaches a handler or is stored. The check stands in front of every route and
+of a route's own checks, and it reads a body under every content type the
+routes take as JSON (`application/json`, a `+json` suffix,
+`application/json+...`). The JSON part of `POST /console/rpc/multipart` is
+checked the same way before it is parsed. A body longer than its route
+takes is answered by the route as too large, as before.
 
 Structured `/console/send` admission failures carry `{error, message, data}`:
 `429` uses `admission_backlog_full`, `503` uses `actor_probe_unhealthy`,

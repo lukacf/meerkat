@@ -28,7 +28,8 @@ use meerkat_mob::runtime::{
 };
 use support::{
     HostFixtureOptions, REAL_COMMS_TEST_LOCK, create_controlling_mob,
-    create_controlling_mob_with_customizer, spawn_host_daemon_fixture,
+    create_controlling_mob_with_customizer, create_controlling_mob_with_definition,
+    placed_spawn_spec, spawn_host_daemon_fixture,
 };
 
 // ===========================================================================
@@ -140,6 +141,195 @@ async fn respawn_verb_rematerializes_placed_member_at_replacement_tuple() {
         .send("post-respawn turn", HandlingMode::Queue)
         .await
         .expect("the replacement serves through its host");
+
+    fixture.shutdown().await;
+}
+
+// ===========================================================================
+// A placed spawn's own web search choice: carried by the spec's overlay,
+// never written into the spec's profile
+// ===========================================================================
+
+/// The spec the controlling host stored for the placed member `member`.
+async fn stored_spec(
+    controlling: &support::ControllingMob,
+    member: &str,
+) -> meerkat_contracts::wire::PortableMemberSpec {
+    controlling
+        .storage_metadata
+        .load_placed_spawn(&controlling.mob_id, member)
+        .await
+        .expect("placed spawn record read")
+        .expect("placed spawn record present")
+        .spec
+}
+
+/// A placed spawn's own web search choice travels in the spec's overlay
+/// only. The spec's profile states what the member's profile states (for a
+/// profile without the key: nothing, so the profile's stored form names no
+/// such key), the member host builds the member with the spawn's choice,
+/// and the spec of a respawn states none either.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_placed_spawns_web_search_choice_travels_in_the_overlay_only() {
+    use meerkat_core::ToolCategoryOverride;
+
+    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
+    let mut options = HostFixtureOptions::named("placed-search-host").with_member_build();
+    options.record_member_creates = true;
+    let fixture = spawn_host_daemon_fixture(options)
+        .await
+        .expect("member-build fixture");
+    let controlling = create_controlling_mob("placed-search").await;
+    let report = controlling.bind_fixture(&fixture).await;
+
+    let mut spec = placed_spawn_spec("worker", "b2", &report.host_id);
+    spec.tool_category_overrides.web_search = ToolCategoryOverride::Disable;
+    controlling
+        .handle
+        .spawn_spec(spec)
+        .await
+        .expect("the placed spawn commits");
+
+    let stored = stored_spec(&controlling, "b2").await;
+    assert_eq!(
+        stored.overlay.tool_category_overrides.web_search,
+        ToolCategoryOverride::Disable,
+        "the overlay carries the spawn's choice"
+    );
+    assert_eq!(
+        stored.profile.tools.web_search, None,
+        "the spec's profile states no web search choice of its own"
+    );
+    assert!(
+        serde_json::to_value(&stored.profile)
+            .expect("the stored profile encodes")
+            .get("tools")
+            .is_some_and(|tools| tools.get("web_search").is_none()),
+        "the profile's stored form names no `web_search` key"
+    );
+    let creates = fixture
+        .failing_create
+        .as_ref()
+        .expect("the fixture records member creates")
+        .recorded_creates();
+    let create = creates
+        .iter()
+        .rev()
+        .find(|create| {
+            create
+                .mob_member_binding
+                .as_ref()
+                .is_some_and(|binding| binding.member == "b2")
+        })
+        .unwrap_or_else(|| panic!("the member host's create of b2: {creates:#?}"));
+    assert_eq!(
+        create.override_web_search,
+        Some(ToolCategoryOverride::Disable),
+        "the member host builds the member with the spawn's choice"
+    );
+
+    controlling
+        .handle
+        .respawn(AgentIdentity::from("b2"), None)
+        .await
+        .expect("the placed member respawns");
+    let respawned = stored_spec(&controlling, "b2").await;
+    assert_eq!(
+        respawned.profile.tools.web_search, None,
+        "the respawn's spec states no web search choice in its profile either"
+    );
+    assert_eq!(
+        respawned.overlay.tool_category_overrides.web_search,
+        ToolCategoryOverride::Inherit,
+        "a respawn compiles a new spec, which does not carry the first spawn's choice"
+    );
+
+    fixture.shutdown().await;
+}
+
+/// A placed member of a profile that states the web search key is stored
+/// with the key in two places: the controlling host's placed spawn record
+/// and the member host's binding record. Retiring the member removes both,
+/// so neither host then stores a spec that names the key.
+#[tokio::test(flavor = "multi_thread")]
+async fn retiring_a_placed_member_removes_both_stored_specs_that_state_web_search() {
+    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
+    let fixture = spawn_host_daemon_fixture(
+        HostFixtureOptions::named("placed-search-retire-host").with_member_build(),
+    )
+    .await
+    .expect("member-build fixture");
+    let controlling = create_controlling_mob_with_definition(
+        "placed-search-retire",
+        |definition| match definition
+            .profiles
+            .get_mut(&meerkat_mob::ProfileName::from("worker"))
+        {
+            Some(meerkat_mob::ProfileBinding::Inline(profile)) => {
+                profile.tools.web_search = Some(false);
+            }
+            _ => panic!("the fixture's worker profile is inline"),
+        },
+    )
+    .await;
+    let report = controlling.bind_fixture(&fixture).await;
+    controlling
+        .spawn_placed("worker", "b2", &report.host_id)
+        .await
+        .expect("the placed spawn commits");
+
+    assert_eq!(
+        stored_spec(&controlling, "b2")
+            .await
+            .profile
+            .tools
+            .web_search,
+        Some(false),
+        "the controlling host's placed spawn record states the profile's choice"
+    );
+    let on_host = fixture
+        .host_binding_record(controlling.mob_id.as_ref())
+        .await;
+    assert_eq!(
+        on_host
+            .materialized
+            .get("b2")
+            .expect("the member host's materialized row")
+            .spec
+            .profile
+            .tools
+            .web_search,
+        Some(false),
+        "the member host's binding record states the profile's choice"
+    );
+
+    controlling
+        .handle
+        .retire(AgentIdentity::from("b2"))
+        .await
+        .expect("the placed member retires");
+
+    assert!(
+        controlling
+            .storage_metadata
+            .load_placed_spawn(&controlling.mob_id, "b2")
+            .await
+            .expect("placed spawn record read")
+            .is_none(),
+        "the retire deletes the controlling host's placed spawn record"
+    );
+    let on_host = fixture
+        .host_binding_record(controlling.mob_id.as_ref())
+        .await;
+    assert!(
+        !on_host.materialized.contains_key("b2"),
+        "the retire removes the member host's materialized row"
+    );
+    let stored = serde_json::to_string(&on_host).expect("the binding record encodes");
+    assert!(
+        !stored.contains("web_search"),
+        "the member host's binding record names web search nowhere after the retire: {stored}"
+    );
 
     fixture.shutdown().await;
 }
@@ -505,5 +695,76 @@ async fn a_placed_respawn_checks_its_successor_again_in_the_lane() {
         "no successor runs on the host"
     );
 
+    fixture.shutdown().await;
+}
+
+// ===========================================================================
+// The listed entry of a placed member: what a reader of the roster has of it
+// ===========================================================================
+
+/// A PLACED MEMBER'S LISTED ENTRY CARRIES ITS HOST'S SESSION, AND NOTHING
+/// HERE HOLDS THAT SESSION. The controlling mob lists a member another host
+/// serves with a session: the one its host materialized for it. The mob does
+/// not hold that member seated and waiting for a wake, and the controlling
+/// host's session service has no comms runtime for that session. A reader
+/// of the roster that takes a listed session for one this process holds is
+/// wrong about such a member; these three facts tell it apart.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_placed_members_listed_entry_carries_a_session_nothing_here_holds() {
+    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
+    let fixture = spawn_host_daemon_fixture(
+        HostFixtureOptions::named("placed-entry-host").with_member_build(),
+    )
+    .await
+    .expect("member-build fixture");
+    let controlling = create_controlling_mob("placed-entry").await;
+    let report = controlling.bind_fixture(&fixture).await;
+    controlling
+        .spawn_placed("worker", "b2", &report.host_id)
+        .await
+        .expect("placed spawn commits");
+    let member = AgentIdentity::from("b2");
+    let host_row = fixture
+        .host_binding_record(controlling.mob_id.as_ref())
+        .await
+        .materialized
+        .get("b2")
+        .cloned()
+        .expect("b2 is materialized on its host");
+    let host_session =
+        meerkat_core::SessionId::parse(&host_row.session_id).expect("the host's session id");
+
+    let roster = controlling.handle.list_all_members().await;
+    let entry = roster
+        .iter()
+        .find(|entry| entry.agent_identity == member)
+        .expect("the placed member is listed");
+    let listed = entry.bridge_session_id().cloned();
+    let seated_waiting = controlling.handle.member_unmaterialized(&member);
+    let runtime_here = match &listed {
+        Some(session_id) => controlling
+            .service
+            .comms_runtime(session_id)
+            .await
+            .is_some(),
+        None => false,
+    };
+    println!(
+        "ROW a placed member's listed entry: session {listed:?}, its host's session \
+         {host_session}, seated waiting {seated_waiting}, a runtime here {runtime_here}"
+    );
+    assert_eq!(
+        listed.as_ref(),
+        Some(&host_session),
+        "the listed entry carries the session the member's host materialized"
+    );
+    assert!(
+        !seated_waiting,
+        "the mob does not hold a placed member seated and waiting for a wake"
+    );
+    assert!(
+        !runtime_here,
+        "no runtime of the controlling host holds the placed member's session"
+    );
     fixture.shutdown().await;
 }

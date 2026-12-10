@@ -321,3 +321,130 @@ async fn the_hosts_keyed_send_reaches_its_identity_entry_as_internal_work() {
         "nothing is committed for the refused send"
     );
 }
+
+/// The host's urgent operator notice is the host's keyed send with the
+/// operator's mark. It passes the host door exactly as the plain host send
+/// does: it commits for a worker and for the host's identity entry, and a
+/// console principal without `AdminHost` is refused `identity_member` for
+/// the entry with nothing committed. The mark is part of what the key is
+/// bound to: a replay of the notice answers the first receipt, the same key
+/// and content without the mark is a conflict, and so is the mark over a
+/// plain first commit.
+#[tokio::test]
+async fn the_hosts_keyed_operator_notice_passes_the_host_door_and_binds_its_mark() {
+    let mob = EntryMob::new("host-keyed-notice").await;
+    let worker = AgentIdentity::from("worker-1");
+    let entry = AgentIdentity::from("entry-1");
+    let urgent = meerkat_runtime::OperatorNoticeMark::Urgent;
+    let conflict = |result: &Result<meerkat_contracts::WireContinuationReceipt, MobError>| {
+        matches!(
+            result,
+            Err(MobError::MemberSendIdempotency {
+                refusal: meerkat_mob::MemberSendIdempotencyRefusal::Conflict { .. },
+                ..
+            })
+        )
+    };
+
+    let notice = mob
+        .state
+        .mob_member_send_keyed_notice_as_host(
+            &mob.mob_id,
+            worker.clone(),
+            ContentInput::from("stop the rollout"),
+            urgent,
+            "notice-key",
+        )
+        .await
+        .expect("the host's notice to its worker commits");
+    assert_eq!(
+        notice.status,
+        meerkat_contracts::WireContinuationStatus::Pending,
+        "nothing drains it here"
+    );
+    let replay = mob
+        .state
+        .mob_member_send_keyed_notice_as_host(
+            &mob.mob_id,
+            worker.clone(),
+            ContentInput::from("stop the rollout"),
+            urgent,
+            "notice-key",
+        )
+        .await
+        .expect("a replay of the notice answers the first receipt");
+    assert_eq!(replay.delivery_id, notice.delivery_id);
+
+    let without_the_mark = mob
+        .state
+        .mob_member_send_keyed_as_host(
+            &mob.mob_id,
+            worker.clone(),
+            ContentInput::from("stop the rollout"),
+            HandlingMode::Queue,
+            "notice-key",
+        )
+        .await;
+    assert!(
+        conflict(&without_the_mark),
+        "the notice's key and content without the mark is a conflict: {without_the_mark:?}"
+    );
+
+    mob.state
+        .mob_member_send_keyed_as_host(
+            &mob.mob_id,
+            worker.clone(),
+            ContentInput::from("ordinary work"),
+            HandlingMode::Queue,
+            "plain-key",
+        )
+        .await
+        .expect("the host's plain send commits");
+    let with_the_mark = mob
+        .state
+        .mob_member_send_keyed_notice_as_host(
+            &mob.mob_id,
+            worker.clone(),
+            ContentInput::from("ordinary work"),
+            urgent,
+            "plain-key",
+        )
+        .await;
+    assert!(
+        conflict(&with_the_mark),
+        "a plain send's key and content with the mark is a conflict: {with_the_mark:?}"
+    );
+
+    mob.state
+        .mob_member_send_keyed_notice_as_host(
+            &mob.mob_id,
+            entry.clone(),
+            ContentInput::from("stop the rollout"),
+            urgent,
+            "entry-notice-key",
+        )
+        .await
+        .expect("the owner's notice to its identity entry commits");
+    let scoped = mob
+        .scoped("notice-operator", &[ControlScope::SendCommand])
+        .await;
+    let refused = scoped
+        .mob_member_send_keyed_notice_as_host(
+            &mob.mob_id,
+            entry.clone(),
+            ContentInput::from("scoped"),
+            urgent,
+            "scoped-notice-key",
+        )
+        .await
+        .expect_err("a principal without AdminHost is refused at the host door");
+    assert!(
+        matches!(&refused, MobError::IdentityMember { member_id } if member_id == &entry),
+        "{refused:?}"
+    );
+    assert_eq!(
+        mob.keyed_status("entry-1", "scoped-notice-key").await,
+        meerkat::ContinuationStatus::NotCommitted,
+        "nothing is committed for the refused notice"
+    );
+}

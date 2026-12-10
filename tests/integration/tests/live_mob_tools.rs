@@ -58,7 +58,7 @@ fn anthropic_api_key() -> Option<String> {
 }
 
 fn smoke_model() -> String {
-    std::env::var("SMOKE_MODEL").unwrap_or_else(|_| "claude-sonnet-4-5".to_string())
+    std::env::var("SMOKE_MODEL").unwrap_or_else(|_| "claude-sonnet-4-6".to_string())
 }
 
 fn has_key_for_smoke_model(model: &str) -> bool {
@@ -905,6 +905,7 @@ async fn e2e_resume_model_override_recreates_implicit_mob() {
             comms_name: None,
             comms_runtime: None,
             snapshot_context: meerkat_core::service::MobToolSnapshotContext::Standalone,
+            tool_discovery: meerkat_core::ToolDiscovery::default(),
         })
         .await
         .expect("build_mob_tools with model B");

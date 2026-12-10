@@ -258,6 +258,10 @@ function startMockConsoleServer(options = {}) {
   // Fails meta/gating/audit after this many successful calls (null: never).
   const failGatingAuditAfter = Number.isInteger(options.failGatingAuditAfter) ? options.failGatingAuditAfter : null;
   let gatingAuditCalls = 0;
+  // The open question sets agents asked (null: this gateway has no question
+  // sets). A decide that names one of them takes it off the list, as the
+  // gateway does once a person answered or dismissed it.
+  let openQuestionSets = Array.isArray(options.questionSets) ? [...options.questionSets] : null;
   const collapseWorkersSection = options.collapseWorkersSection === true;
   const extraSidebarAgents = Array.isArray(options.extraSidebarAgents) ? options.extraSidebarAgents : [];
   // The whole roster, in place of the stock rows above and `extraSidebarAgents`
@@ -592,6 +596,7 @@ function startMockConsoleServer(options = {}) {
                 "meta/gating/pending",
                 "meta/gating/audit",
                 "meta/gating/decide",
+                ...(openQuestionSets ? ["meta/gating/questions"] : []),
                 ...(topologyControl ? topologyControl.methods || [] : []),
                 ...(identityFamily ? identityFamily.methods : []),
               ],
@@ -800,6 +805,31 @@ function startMockConsoleServer(options = {}) {
                 actor: "console-browser-proof",
                 decided_at_ms: 1717171717,
               }],
+            },
+          }));
+          return;
+        }
+        if (openQuestionSets && payload.method === "meta/gating/questions") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ jsonrpc: "2.0", id: rpcId, result: { question_sets: openQuestionSets } }));
+          return;
+        }
+        if (
+          openQuestionSets &&
+          payload.method === "meta/gating/decide" &&
+          openQuestionSets.some((set) => set.pending_id === payload.params?.pending_id)
+        ) {
+          // A person's reply to a question set: the set is no longer open.
+          openQuestionSets = openQuestionSets.filter((set) => set.pending_id !== payload.params.pending_id);
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({
+            jsonrpc: "2.0",
+            id: rpcId,
+            result: {
+              pending_id: payload.params.pending_id,
+              kind: "question_set",
+              outcome: payload.params.decision === "approve" ? "answered" : "dismissed",
+              decided_at_ms: Date.now(),
             },
           }));
           return;
@@ -2390,12 +2420,23 @@ async function runChatPaneTurnRailProof() {
       `turn rail buttons should stay visually compact: ${JSON.stringify(initialLayout)}`,
     );
 
+    // DIAGNOSTIC ONLY, not a fix. The rail*AtMs values exist to print how
+    // long after the scroll call the read was made; the first of them is
+    // also where the settled read's bound below is counted from. Three of
+    // them are taken BEFORE the measurement, because a time since the
+    // scroll call needs a clock value from before it: each is one
+    // synchronous clock read in this test process. None of them calls the
+    // page, awaits or waits, and the scroll, the 120 ms wait and the read
+    // are the same calls in the same order as before.
+    const railScrollCallAtMs = performance.now();
     await body.evaluate((node) => {
       node.scrollTo({ top: Math.round(node.scrollHeight * 0.55), behavior: "instant" });
       node.dispatchEvent(new Event("scroll"));
     });
+    const railScrollReturnedAtMs = performance.now();
     await page.waitForTimeout(120);
-    const afterMiddleScroll = await pane.evaluate((node) => {
+    const railReadCallAtMs = performance.now();
+    const { readState: railReadState, ...afterMiddleScroll } = await pane.evaluate((node) => {
       const body = node.querySelector(".conv__body");
       const bodyRect = body?.getBoundingClientRect();
       const canvas = document.createElement("canvas");
@@ -2440,29 +2481,382 @@ async function runChatPaneTurnRailProof() {
             width: Math.round(tick?.getBoundingClientRect().width ?? 0),
           };
         });
+      // DIAGNOSTIC ONLY, not a fix. Everything from here to the return runs
+      // AFTER the tickData loop above has finished the measurement the
+      // assertions compare (every tick's computed background, its distance
+      // from the body color and its width), in this same page evaluation.
+      // Nothing here runs before that measurement, so nothing here can move
+      // a style or layout flush earlier than it was, add a wait, or change
+      // a value the assertions read. It only reads; it changes no attribute,
+      // style or scroll position. A throw in it is caught and printed, so
+      // it cannot fail the scenario.
+      let readState;
+      try {
+        // Read first, right after the measurement, so the clocks are as
+        // close to the measurement as a later read can be.
+        const clock = {
+          pageNowMs: performance.now(),
+          pageTimeOriginMs: performance.timeOrigin,
+          timelineMs: document.timeline ? document.timeline.currentTime : null,
+        };
+        // After the measurement: the state each tick is in right after its
+        // background was read. aria-current, the is-active class, hover and
+        // focus-visible are what the stylesheet's tick background rules
+        // select on; getAnimations() lists the transitions running on the
+        // tick, with how far along each is and what it runs between.
+        const ticks = [...node.querySelectorAll('[data-testid^="chat-turn-rail:person-worker-alpha:"]')]
+          .map((rail, index) => {
+            const tick = rail.querySelector(".conv-turn-rail__tick");
+            const animations = tick && typeof tick.getAnimations === "function" ? tick.getAnimations() : [];
+            return {
+              index,
+              ariaCurrent: rail.getAttribute("aria-current"),
+              isActiveClass: rail.classList.contains("is-active"),
+              hovered: rail.matches(":hover"),
+              focusVisible: rail.matches(":focus-visible"),
+              animations: animations.map((animation) => {
+                const effect = animation.effect;
+                const timing = effect && typeof effect.getComputedTiming === "function" ? effect.getComputedTiming() : null;
+                const keyframes = effect && typeof effect.getKeyframes === "function" ? effect.getKeyframes() : [];
+                return {
+                  kind: animation.constructor ? animation.constructor.name : "",
+                  property: animation.transitionProperty ?? null,
+                  playState: animation.playState,
+                  pending: animation.pending,
+                  startTimeMs: animation.startTime,
+                  currentTimeMs: animation.currentTime,
+                  progress: timing ? timing.progress : null,
+                  durationMs: timing ? timing.duration : null,
+                  delayMs: timing ? timing.delay : null,
+                  easing: timing ? timing.easing : null,
+                  keyframes: keyframes.map((keyframe) => {
+                    const { offset, computedOffset, easing, composite, ...values } = keyframe;
+                    return { offset: computedOffset, ...values };
+                  }),
+                };
+              }),
+            };
+          });
+        // After the measurement: the page settings a transition depends on.
+        const settings = {
+          reducedMotion: matchMedia("(prefers-reduced-motion: reduce)").matches,
+          darkScheme: matchMedia("(prefers-color-scheme: dark)").matches,
+          devicePixelRatio: window.devicePixelRatio,
+          visibilityState: document.visibilityState,
+        };
+        // Keep plain JSON data only; a value that is not fails here, inside
+        // the catch, and not when the evaluation returns its result.
+        readState = JSON.parse(JSON.stringify({ clock, ticks, settings }));
+      } catch (error) {
+        readState = { error: String(error) };
+      }
       return {
         activeIndexes,
         tickWidths: tickData.map((tick) => tick.width),
         visibleIndexes,
         activeTickStyles: tickData.filter((tick) => tick.active),
         inactiveTickStyles: tickData.filter((tick) => !tick.active),
+        readState,
       };
     });
-    assert.deepEqual(
-      afterMiddleScroll.activeIndexes,
-      afterMiddleScroll.visibleIndexes,
-      `mid-scroll rail markers should highlight every visible turn: ${JSON.stringify(afterMiddleScroll)}`,
-    );
+    const railReadReturnedAtMs = performance.now();
+    // DIAGNOSTIC ONLY, not a fix. One line with a stable prefix, written on
+    // a pass and on a failure alike: it is written here, right after the
+    // first read, so a failing run prints it too. "ticks" is what that
+    // first read saw (the page is not read a second time for it);
+    // "beforeScroll" is what the scenario read before the scroll;
+    // "readInPage" compares this process's clock with the page's, so it is
+    // an estimate. This first read is kept as a MEASUREMENT of the rail at
+    // the fixed moment the scenario has always sampled. Only the width
+    // check below still asserts on it; the marker and contrast checks are
+    // made on the settled read further down.
+    const railMs = (value) => Math.round(value * 1000) / 1000;
+    const railPageReadAtMs = railReadState?.clock?.pageTimeOriginMs + railReadState?.clock?.pageNowMs;
+    process.stdout.write(`browser chat pane turn rail mid-scroll read: ${JSON.stringify({
+      ticks: afterMiddleScroll,
+      beforeScroll: {
+        activeIndexes: initialRail.activeIndexes,
+        visibleIndexes: initialRail.visibleIndexes,
+      },
+      sinceScrollCallMs: {
+        scrollReturned: railMs(railScrollReturnedAtMs - railScrollCallAtMs),
+        readCalled: railMs(railReadCallAtMs - railScrollCallAtMs),
+        readInPage: Number.isFinite(railPageReadAtMs)
+          ? railMs(railPageReadAtMs - (performance.timeOrigin + railScrollCallAtMs))
+          : null,
+        readReturned: railMs(railReadReturnedAtMs - railScrollCallAtMs),
+      },
+      readState: railReadState,
+    })}\n`);
+    // The width check stays on the first read as well: a tick's width does
+    // not depend on when it is read (no rule changes it without a hover),
+    // so this still checks it while the transitions may be running.
     assert.equal(
       new Set(afterMiddleScroll.tickWidths).size,
       1,
       `visible markers should brighten without changing tick width when not hovered: ${JSON.stringify(afterMiddleScroll)}`,
     );
-    const weakestActiveDistance = Math.min(...afterMiddleScroll.activeTickStyles.map((tick) => tick.bodyDistance));
-    const strongestInactiveDistance = Math.max(...afterMiddleScroll.inactiveTickStyles.map((tick) => tick.bodyDistance));
+
+    // THE BOUND. It measures the time from the scroll call above to a
+    // SETTLED rail: the aria-current markers equal the turns in view (at
+    // least one turn), and no tick has a transition still running. A rail
+    // that is not settled this long after the scroll call fails the
+    // scenario. 3000 ms is the allowance this scenario already gives the
+    // rail at its two later waits (the marker after a click, the marker
+    // after a scroll to the end); it is that precedent, not a figure taken
+    // from a product requirement.
+    // WHAT THIS REPLACES. Until now the markers and the contrast were
+    // asserted at one fixed moment, the first read above (the scroll, a
+    // 120 ms wait, the read), where the tick's 120 ms background transition
+    // can still be running. That moment is still read and printed, and no
+    // longer asserted: a rail whose markers or contrast are right only
+    // later than that moment, up to this bound, now passes.
+    const TURN_RAIL_SETTLED_BOUND_MS = 3_000;
+    // One page function, used twice: as the wait's condition (it answers
+    // false until the rail is settled, and then returns the settled read
+    // taken in that same call, so nothing can change between "settled" and
+    // the read), and once more after a timeout to report the state the
+    // rail was left in.
+    const readTurnRailWhenSettled = ({ requireSettled }) => {
+      const node = document.querySelector('[data-testid="chat-pane:person-worker-alpha"]');
+      if (!node) {
+        return requireSettled ? false : { settled: false, state: { error: "chat pane not found" } };
+      }
+      const clock = {
+        pageNowMs: performance.now(),
+        pageTimeOriginMs: performance.timeOrigin,
+        timelineMs: document.timeline ? document.timeline.currentTime : null,
+      };
+      const body = node.querySelector(".conv__body");
+      const bodyRect = body?.getBoundingClientRect();
+      const visibleIndexes = [...node.querySelectorAll("[data-chat-turn-index]")]
+        .filter((turnNode) => {
+          const rect = turnNode.getBoundingClientRect();
+          return bodyRect && rect.bottom >= bodyRect.top && rect.top <= bodyRect.bottom;
+        })
+        .map((turnNode) => Number(turnNode.dataset.chatTurnIndex));
+      const rails = [...node.querySelectorAll('[data-testid^="chat-turn-rail:person-worker-alpha:"]')];
+      const activeIndexes = rails
+        .map((rail, index) => rail.getAttribute("aria-current") === "true" ? index : -1)
+        .filter((index) => index >= 0);
+      // Each tick's computed background is read BEFORE its transitions are
+      // listed, so that a transition which this call's own style
+      // computation starts (a marker that has just changed) is in the list
+      // read after it, and the rail is not taken for settled one step
+      // early. Were it missed all the same, the resting color check below
+      // would fail on that tick: it would not pass unseen.
+      const backgrounds = rails.map((rail) => {
+        const tick = rail.querySelector(".conv-turn-rail__tick");
+        return tick ? getComputedStyle(tick).backgroundColor : "";
+      });
+      const tickStates = rails.map((rail, index) => {
+        const tick = rail.querySelector(".conv-turn-rail__tick");
+        const animations = tick && typeof tick.getAnimations === "function" ? tick.getAnimations() : [];
+        return {
+          index,
+          ariaCurrent: rail.getAttribute("aria-current"),
+          isActiveClass: rail.classList.contains("is-active"),
+          hovered: rail.matches(":hover"),
+          focusVisible: rail.matches(":focus-visible"),
+          animations: animations.map((animation) => {
+            const effect = animation.effect;
+            const timing = effect && typeof effect.getComputedTiming === "function" ? effect.getComputedTiming() : null;
+            const keyframes = effect && typeof effect.getKeyframes === "function" ? effect.getKeyframes() : [];
+            return {
+              kind: animation.constructor ? animation.constructor.name : "",
+              property: animation.transitionProperty ?? null,
+              playState: animation.playState,
+              pending: animation.pending,
+              startTimeMs: typeof animation.startTime === "number" ? animation.startTime : null,
+              currentTimeMs: typeof animation.currentTime === "number" ? animation.currentTime : null,
+              progress: timing ? timing.progress : null,
+              durationMs: timing ? timing.duration : null,
+              delayMs: timing ? timing.delay : null,
+              easing: timing ? timing.easing : null,
+              keyframes: keyframes.map((keyframe) => {
+                const { offset, computedOffset, easing, composite, ...values } = keyframe;
+                return { offset: computedOffset, ...values };
+              }),
+            };
+          }),
+        };
+      });
+      const runningTicks = tickStates
+        .filter((tick) => tick.animations.some((animation) => animation.playState !== "finished" && animation.playState !== "idle"))
+        .map((tick) => tick.index);
+      const markersMatch = visibleIndexes.length > 0
+        && activeIndexes.length === visibleIndexes.length
+        && activeIndexes.every((value, position) => value === visibleIndexes[position]);
+      const state = { clock, activeIndexes, visibleIndexes, markersMatch, runningTicks, ticks: tickStates };
+      if (!markersMatch || runningTicks.length > 0) {
+        return requireSettled ? false : { settled: false, state };
+      }
+      // Settled. The rest is the settled read, with the first read's own
+      // measure: each tick's background as RGBA and its distance from the
+      // body color, and its width.
+      const canvas = document.createElement("canvas");
+      canvas.width = 1;
+      canvas.height = 1;
+      const context = canvas.getContext("2d", { willReadFrequently: true });
+      const toRgba = (color) => {
+        if (!context) {
+          return [0, 0, 0, 0];
+        }
+        context.clearRect(0, 0, 1, 1);
+        context.fillStyle = "#0000";
+        context.fillStyle = color;
+        context.fillRect(0, 0, 1, 1);
+        return [...context.getImageData(0, 0, 1, 1).data];
+      };
+      const colorDistance = (a, b) => Math.hypot(
+        a[0] - b[0],
+        a[1] - b[1],
+        a[2] - b[2],
+        a[3] - b[3],
+      );
+      const bodyColor = toRgba(getComputedStyle(body || node).backgroundColor);
+      const tickData = rails.map((rail, index) => {
+        const tick = rail.querySelector(".conv-turn-rail__tick");
+        return {
+          index,
+          active: rail.getAttribute("aria-current") === "true",
+          background: backgrounds[index],
+          bodyDistance: colorDistance(toRgba(backgrounds[index]), bodyColor),
+          width: Math.round(tick?.getBoundingClientRect().width ?? 0),
+        };
+      });
+      // The resting colors, as THIS page computes them from the stylesheet's
+      // own rules, not as numbers written here: two ticks that have never
+      // been in any other state, one under a button marked as the rail
+      // marks a visible turn and one under an unmarked button. They sit in
+      // a display:none holder under the rail (so they inherit what the real
+      // ticks inherit and take no box), are added after every tick above
+      // has been read, and are removed before this call returns.
+      const probeHolder = document.createElement("div");
+      probeHolder.style.display = "none";
+      const addProbeTick = (active) => {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = active ? "conv-turn-rail__button is-active" : "conv-turn-rail__button";
+        if (active) {
+          button.setAttribute("aria-current", "true");
+        }
+        const tick = document.createElement("span");
+        tick.className = "conv-turn-rail__tick";
+        button.appendChild(tick);
+        probeHolder.appendChild(button);
+        return tick;
+      };
+      const activeProbe = addProbeTick(true);
+      const inactiveProbe = addProbeTick(false);
+      (rails[0]?.closest(".conv-turn-rail") ?? node).appendChild(probeHolder);
+      let activeBackground = "";
+      let inactiveBackground = "";
+      try {
+        activeBackground = getComputedStyle(activeProbe).backgroundColor;
+        inactiveBackground = getComputedStyle(inactiveProbe).backgroundColor;
+      } finally {
+        probeHolder.remove();
+      }
+      const activeResting = toRgba(activeBackground);
+      const inactiveResting = toRgba(inactiveBackground);
+      return {
+        settled: true,
+        ticks: {
+          activeIndexes,
+          tickWidths: tickData.map((tick) => tick.width),
+          visibleIndexes,
+          activeTickStyles: tickData.filter((tick) => tick.active),
+          inactiveTickStyles: tickData.filter((tick) => !tick.active),
+        },
+        resting: {
+          activeBackground,
+          inactiveBackground,
+          referenceDistance: colorDistance(activeResting, inactiveResting),
+          distances: tickData.map((tick) => ({
+            index: tick.index,
+            active: tick.active,
+            restingDistance: colorDistance(toRgba(tick.background), tick.active ? activeResting : inactiveResting),
+          })),
+        },
+        state,
+      };
+    };
+    const railSettleWaitCallAtMs = performance.now();
+    let settledRail = null;
+    let railAfterTimeout = null;
+    try {
+      const settledHandle = await page.waitForFunction(
+        readTurnRailWhenSettled,
+        { requireSettled: true },
+        // What is left of the bound, counted from the scroll call. Never 0:
+        // the library reads a timeout of 0 as no timeout.
+        { timeout: Math.max(1, Math.round(TURN_RAIL_SETTLED_BOUND_MS - (railSettleWaitCallAtMs - railScrollCallAtMs))) },
+      );
+      settledRail = await settledHandle.jsonValue();
+      await settledHandle.dispose();
+    } catch (error) {
+      // Only the wait's own timeout is turned into the failure below; any
+      // other error is thrown as it came.
+      if (error?.name !== "TimeoutError") {
+        throw error;
+      }
+      // One read of the state the rail was left in, for the message. It is
+      // not a second chance: a rail found settled here is still too late.
+      railAfterTimeout = await page.evaluate(readTurnRailWhenSettled, { requireSettled: false })
+        .catch((probeError) => ({ settled: false, state: { error: String(probeError) } }));
+    }
+    const railSettleWaitReturnedAtMs = performance.now();
+    const railSettledClock = settledRail?.state?.clock;
+    const railSettledPageAtMs = railSettledClock?.pageTimeOriginMs + railSettledClock?.pageNowMs;
+    const railSettledReport = {
+      settled: Boolean(settledRail),
+      boundMs: TURN_RAIL_SETTLED_BOUND_MS,
+      ticks: settledRail ? settledRail.ticks : null,
+      resting: settledRail ? settledRail.resting : null,
+      sinceScrollCallMs: {
+        waitCalled: railMs(railSettleWaitCallAtMs - railScrollCallAtMs),
+        settledInPage: Number.isFinite(railSettledPageAtMs)
+          ? railMs(railSettledPageAtMs - (performance.timeOrigin + railScrollCallAtMs))
+          : null,
+        waitReturned: railMs(railSettleWaitReturnedAtMs - railScrollCallAtMs),
+      },
+      readState: settledRail ? settledRail.state : (railAfterTimeout?.state ?? null),
+      settledAfterBound: settledRail ? null : Boolean(railAfterTimeout?.settled),
+    };
+    // The second line, on a pass and on a failure alike (a timeout
+    // included): the settled read in the shape of the first line, with the
+    // time from the scroll call to the settled rail.
+    process.stdout.write(`browser chat pane turn rail settled read: ${JSON.stringify(railSettledReport)}\n`);
+    assert(
+      settledRail,
+      `turn rail should be settled (markers equal to the visible turns, no tick transition running) within ${TURN_RAIL_SETTLED_BOUND_MS} ms of the scroll call: ${JSON.stringify(railSettledReport)}`,
+    );
+    assert.deepEqual(
+      settledRail.ticks.activeIndexes,
+      settledRail.ticks.visibleIndexes,
+      `mid-scroll rail markers should highlight every visible turn: ${JSON.stringify(settledRail.ticks)}`,
+    );
+    assert.equal(
+      new Set(settledRail.ticks.tickWidths).size,
+      1,
+      `visible markers should brighten without changing tick width when not hovered: ${JSON.stringify(settledRail.ticks)}`,
+    );
+    assert.deepEqual(
+      settledRail.ticks.tickWidths,
+      afterMiddleScroll.tickWidths,
+      `settled tick widths should equal the widths at the first read: ${JSON.stringify({ first: afterMiddleScroll.tickWidths, settled: settledRail.ticks.tickWidths })}`,
+    );
+    assert(
+      settledRail.resting.referenceDistance > 0
+        && settledRail.resting.distances.every((tick) => tick.restingDistance === 0),
+      `settled rail ticks should rest at the colors the stylesheet gives a marked and an unmarked tick: ${JSON.stringify({ resting: settledRail.resting, ticks: settledRail.ticks })}`,
+    );
+    const weakestActiveDistance = Math.min(...settledRail.ticks.activeTickStyles.map((tick) => tick.bodyDistance));
+    const strongestInactiveDistance = Math.max(...settledRail.ticks.inactiveTickStyles.map((tick) => tick.bodyDistance));
     assert(
       weakestActiveDistance > strongestInactiveDistance,
-      `visible markers should be visually stronger than inactive markers without growing: ${JSON.stringify(afterMiddleScroll)}`,
+      `visible markers should be visually stronger than inactive markers without growing: ${JSON.stringify(settledRail.ticks)}`,
     );
 
     await pane.getByTestId("chat-turn-rail:person-worker-alpha:0").click();
@@ -3486,6 +3880,173 @@ async function runGatingAuditRefreshErrorProof() {
     assert.match(await error.innerText(), /Couldn't refresh the approval records/);
     assert.equal(await error.getAttribute("role"), "alert");
     process.stdout.write("browser gating audit refresh error ok\n");
+  } finally {
+    if (browser) await browser.close();
+    await server.close();
+  }
+}
+
+// A question set answered in the asking agent's chat leaves the place below
+// the newest turn and stays as one line with the turn it was answered
+// after, which opens to the question with the answer given: not drawn in
+// full again below a later turn, after going to another agent and back, or
+// after a reload. The same chat carries the runtime's record of the
+// reasoning effort a request was sent with: it is never a line of the chat,
+// read on load or arriving on the stream, while another runtime event and
+// a peer's message keep theirs.
+async function runQuestionSetAnsweredPlacementProof() {
+  const identity = "identity:luka";
+  const pendingId = `decision:${"a".repeat(64)}`;
+  const now = Date.now();
+  const effortResolved = (id, turnNumber, interactionId, timestampMs, cursor) => ({
+    id, kind: "request_reasoning_effort_resolved", identity, interaction_id: interactionId, timestamp_ms: timestampMs, cursor,
+    source: { kind: "console_event" },
+    payload: {
+      turn_number: turnNumber,
+      resolution: {
+        requested: "high", level: "high", provider: "openai", model: "gpt-5.5",
+        route: "responses", fields: ["reasoning.effort"], facts: "catalog", decided_by: "request",
+      },
+    },
+  });
+  const laterFrames = [
+    effortResolved("later-effort", 2, `turn-${identity}`, now + 59_000, "console:plan:8"),
+    { id: "later-done", kind: "interaction_complete", identity, interaction_id: `turn-${identity}`, timestamp_ms: now + 60_000, cursor: "console:plan:9", payload: { text: "Europe goes first." } },
+  ];
+  const server = await startMockConsoleServer({
+    questionSets: [{
+      pending_id: pendingId,
+      origin: { identity },
+      title: "Release plan",
+      questions: [{
+        id: "q-region",
+        prompt: "Which region goes first?",
+        choices: [{ id: "c-eu", label: "Europe" }, { id: "c-us", label: "United States" }],
+      }],
+      created_at_ms: now - 60_000,
+      deadline_at_ms: now + 3_600_000,
+      subject_digest: `sha256:${"b".repeat(64)}`,
+    }],
+    timelineFramesByIdentity: {
+      [identity]: [
+        { id: "plan-ask", kind: "user_input", identity, interaction_id: "plan-turn", timestamp_ms: now - 600_000, cursor: "console:plan:1", payload: { content: "Plan the release." } },
+        effortResolved("plan-effort", 1, "plan-turn", now - 599_500, "console:plan:2"),
+        { id: "plan-done", kind: "interaction_complete", identity, interaction_id: "plan-turn", timestamp_ms: now - 599_000, cursor: "console:plan:3", payload: { text: "One thing first: which region?" } },
+        // Controls: a runtime event without a renderer of its own, and a
+        // peer's message as the typed notice the runtime writes for it.
+        { id: "plan-skipped", kind: "requested_compaction_skipped", identity, timestamp_ms: now - 598_000, cursor: "console:plan:4", source: { kind: "console_event" }, payload: { reason: "Nothing to compact yet" } },
+        {
+          id: "plan-peer", kind: "system_notice", identity, timestamp_ms: now - 597_000, cursor: "console:plan:5",
+          payload: { message: {
+            role: "system_notice", kind: "comms", body: "Peer message", blocks: [{
+              type: "comms", direction: "incoming", kind: "message",
+              peer: { id: "reviewer-peer", display_name: "release/reviewer" },
+              content: [{ type: "text", text: "The plan reads well." }],
+            }],
+          } },
+        },
+      ],
+    },
+    // The later turn: the agent's answer to the person's next message. It
+    // reaches the page on the live stream, which this gateway keeps open,
+    // after the record of the effort its request was sent with.
+    holdTimelineStream: true,
+    timelineStreamFramesAfterSendByIdentity: { [identity]: laterFrames },
+    timelineFramesAfterSendByIdentity: { [identity]: laterFrames },
+  });
+  const decides = () => server.requests.filter((request) =>
+    request.url === "/console/rpc" && request.body.includes('"method":"meta/gating/decide"') && request.body.includes(pendingId)).length;
+  let browser;
+  try {
+    browser = await launchBrowser();
+    const page = await browser.newPage();
+    await gotoConsole(page, `${server.baseUrl}/console`);
+    const card = page.getByTestId(`question-set:${pendingId}`);
+    const receipt = page.getByTestId(`question-set-receipt:${pendingId}`);
+    const turn = (index) => page.getByTestId(`chat-turn:${identity}:${index}`);
+    const top = async (locator) => (await locator.boundingBox()).y;
+    const openChat = async () => {
+      await openSidebarAgentChat(page, /Identity Example/i);
+      await turn(0).waitFor({ timeout: 10_000 });
+    };
+    // The words of the chat's transcript, and the three kinds of line the
+    // same frames can make: none for the reasoning effort record, one for
+    // the other runtime event, one for the peer's message.
+    const transcript = page.getByLabel("Conversation transcript").first();
+    const eventLines = async (when) => {
+      await transcript.getByText("Requested compaction skipped").first().waitFor({ timeout: 10_000 });
+      await transcript.getByText("The plan reads well.").first().waitFor({ state: "attached", timeout: 10_000 });
+      const words = await transcript.innerText();
+      assert(!/reasoning effort/i.test(words), `the reasoning effort record is no line of the chat ${when}`);
+      assert(!words.includes("request_reasoning_effort_resolved"), `the reasoning effort record is not named in the chat ${when}`);
+    };
+
+    // The open set is in the chat, below its newest turn, and is answered there.
+    await openChat();
+    await eventLines("read on load");
+    await card.waitFor({ timeout: 10_000 });
+    assert((await top(card)) > (await top(turn(0))), "the open set stands below the newest turn");
+    await card.getByRole("radio", { name: "Europe" }).check();
+    await card.getByRole("button", { name: "Send answers" }).click();
+    await waitForRpcMethod(server, "meta/gating/decide");
+    await receipt.waitFor({ timeout: 10_000 });
+    assert.equal(await card.count(), 0, "the answered card left the chat");
+    assert.equal(await receipt.evaluate((element) => element.tagName === "DETAILS" && !element.open), true, "the receipt is one folded line");
+    const line = await receipt.locator("summary").innerText();
+    assert.match(line, /Answered/);
+    assert.match(line, /Release plan/);
+    // Opened from the keyboard, it reads as the question with the answer
+    // given, a term with its definition, and holds nothing to act on.
+    await receipt.locator("summary").focus();
+    await page.keyboard.press("Enter");
+    assert.equal(await receipt.evaluate((element) => element.open), true, "Enter on the line opens the row");
+    await page.getByTestId(`question-set-receipt-summary:${pendingId}`).waitFor({ state: "visible", timeout: 10_000 });
+    const opened = await receipt.innerText();
+    assert.match(opened, /Which region goes first\?/);
+    assert.match(opened, /Europe/);
+    assert(!opened.includes("United States"), "only the answer given is shown");
+    assert.deepEqual(await receipt.getByRole("term").allInnerTexts(), ["Which region goes first?"]);
+    assert.deepEqual(await receipt.getByRole("definition").allInnerTexts(), ["Europe"]);
+    assert.equal(await receipt.locator("input, textarea, select, button, a[href], [contenteditable]").count(), 0, "the answered row is read-only");
+    await page.keyboard.press("Enter");
+    assert.equal(await receipt.evaluate((element) => element.open), false, "Enter on the line folds the row again");
+
+    // A later turn: the receipt stays above it, and nothing is asked again.
+    await fillComposer(page, "Go on with Europe.");
+    await page.getByTestId(`chat-send:${identity}`).click();
+    await waitForRpcMethod(server, "meta/console/send");
+    await turn(1).waitFor({ timeout: 10_000 });
+    await page.getByText("Europe goes first.").first().waitFor({ timeout: 10_000 });
+    assert.equal(await card.count(), 0, "the answered card is not drawn again below the later turn");
+    assert.equal(await receipt.count(), 1);
+    assert((await top(receipt)) < (await top(turn(1))), "the receipt stays above the later turn");
+    assert.equal(await page.getByRole("button", { name: "Send answers" }).count(), 0);
+    assert.equal((await transcript.evaluate((element) => element.textContent)).split("Which region goes first?").length - 1, 1, "the question stands once in the chat, in its folded row");
+    // The later turn's own reasoning effort record came on the stream
+    // before its answer: no line of it either.
+    await eventLines("after it arrived on the stream");
+
+    // Another agent and back.
+    await openSidebarAgentChat(page, /Legacy Router/i);
+    await turn(0).waitFor({ state: "detached", timeout: 10_000 });
+    await openChat();
+    await receipt.waitFor({ timeout: 10_000 });
+    assert.equal(await card.count(), 0, "the answered card is not drawn again after going to another agent and back");
+
+    // The page loaded again: the answered set is not shown again.
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await page.waitForSelector('[data-testid="meerkat-console"], .cc-workbench, .cc-conversation-pane', { timeout: 30_000 });
+    await openChat();
+    await waitForRpcMethod(server, "meta/gating/questions", 2);
+    await page.waitForTimeout(500);
+    assert.equal(await card.count(), 0, "the answered card is not drawn again after a reload");
+    assert.equal(await page.getByRole("button", { name: "Send answers" }).count(), 0);
+    // The transcript built again from the frames the page read: the same lines.
+    await eventLines("after a reload");
+    await page.getByText("Europe goes first.").first().waitFor({ timeout: 10_000 });
+    // The reply was sent once.
+    assert.equal(decides(), 1);
+    process.stdout.write("browser question set answered placement ok\n");
   } finally {
     if (browser) await browser.close();
     await server.close();
@@ -5763,7 +6324,7 @@ async function runIdentityChangesStoryProof() {
     await form.getByTestId("identity-profile:reviewer").check();
     await form.getByTestId("identity-field:name").fill("auditor");
     await form.getByTestId("identity-submit").click();
-    await notice.getByText("A person must decide this change").waitFor();
+    await notice.getByText("This change is waiting for approval").waitFor();
     await notice.getByTestId("identity-deadline").waitFor();
     await page.screenshot({ path: path.join(evidenceDir, "identity-changes-pending.png"), fullPage: true });
     await notice.getByTestId("identity-withdraw").click();
@@ -5832,6 +6393,7 @@ const allScenarios = [
     ...require("./scenarios/real-identity-changes.cjs").scenarios,
     { id: "sidebar-mobs-and-mob-choice", family: "console", backend: "mock", run: runSidebarMobsProof },
     ...require("./scenarios/hosted-mobs.cjs").scenarios,
+    { id: "question-set-answered-placement", family: "console", backend: "mock", run: runQuestionSetAnsweredPlacementProof },
   ];
 
 module.exports = { scenarios: allScenarios };

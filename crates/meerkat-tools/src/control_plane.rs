@@ -49,6 +49,10 @@ pub struct CatalogControlVisibilityProvider {
     scope: RwLock<Option<ToolScope>>,
     #[cfg(test)]
     visibility_state_override: RwLock<Option<SessionToolVisibilityState>>,
+    /// Test-only: how many more filter reads answer before the read starts
+    /// failing as an unreadable scope does. `None` never fails.
+    #[cfg(test)]
+    filter_reads_before_failure: RwLock<Option<usize>>,
 }
 
 impl CatalogControlVisibilityProvider {
@@ -73,12 +77,15 @@ impl CatalogControlVisibilityProvider {
         *guard = Some(visibility_state);
     }
 
-    fn visible_tool_names(&self) -> Option<BTreeSet<meerkat_core::ToolName>> {
-        self.scope
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
-            .and_then(|scope| scope.visible_tool_names().ok())
+    /// Test-only: let `successful_reads` filter reads answer, then fail every
+    /// later one as an unreadable scope does.
+    #[cfg(test)]
+    fn fail_filter_reads_after_for_test(&self, successful_reads: usize) {
+        let mut guard = self
+            .filter_reads_before_failure
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some(successful_reads);
     }
 
     /// Resolve the visibility facts the deferred-load path needs from a *bound*
@@ -117,14 +124,28 @@ impl CatalogControlVisibilityProvider {
         })
     }
 
-    /// Ask the bound scope authority whether staged session filters allow a
-    /// name. Fail-closed: an absent scope or a scope projection failure yields
-    /// [`NoToolScope`] so callers refuse instead of composing a local fallback
-    /// filter — the control plane is never a fallback visibility authority.
+    /// The bound scope's staged session filters, composed once for a caller
+    /// that asks about several names. Fail-closed: an absent scope or a
+    /// scope projection failure yields [`NoToolScope`], so the caller
+    /// refuses instead of composing a local fallback filter. The control
+    /// plane is never a fallback visibility authority.
     ///
     /// In tests, an injected `visibility_state_override` stands in for a bound
     /// scope, so the filter is composed from that injected state.
-    fn staged_session_filters_allow_name(&self, name: &str) -> Result<bool, NoToolScope> {
+    fn staged_session_filters(&self) -> Result<meerkat_core::ComposedToolFilter, NoToolScope> {
+        #[cfg(test)]
+        {
+            let mut remaining = self
+                .filter_reads_before_failure
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(left) = remaining.as_mut() {
+                if *left == 0 {
+                    return Err(NoToolScope);
+                }
+                *left -= 1;
+            }
+        }
         #[cfg(test)]
         if let Some(visibility_state) = self
             .visibility_state_override
@@ -135,17 +156,14 @@ impl CatalogControlVisibilityProvider {
             return Ok(ToolScope::compose(&[
                 visibility_state.inherited_base_filter,
                 visibility_state.staged_filter,
-            ])
-            .allows(name));
+            ]));
         }
         let guard = self
             .scope
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let scope = guard.as_ref().ok_or(NoToolScope)?;
-        scope
-            .staged_session_filters_allow_name(name)
-            .map_err(|_| NoToolScope)
+        scope.staged_session_filters().map_err(|_| NoToolScope)
     }
 }
 
@@ -277,6 +295,29 @@ impl CatalogControlDispatcher {
         })
     }
 
+    /// Whether the session holds a load of `name`, applied at a boundary or
+    /// still staged, that was witnessed with another source than
+    /// `provenance` names. The comparison is the one tool visibility makes:
+    /// the source's kind and id, not the artifact. A load whose witness
+    /// names no source binds the name to none.
+    fn held_by_another_source(
+        visibility_state: &SessionToolVisibilityState,
+        name: &str,
+        provenance: &ToolProvenance,
+    ) -> bool {
+        let held = visibility_state
+            .active_requested_deferred_names
+            .contains(name)
+            || visibility_state
+                .staged_requested_deferred_names
+                .contains(name);
+        held && visibility_state
+            .requested_witnesses
+            .get(name)
+            .and_then(|witness| witness.last_seen_provenance.as_ref())
+            .is_some_and(|held_from| !held_from.same_source(provenance))
+    }
+
     fn search_results(&self, args: SearchArgs) -> SearchResponse {
         let Some(catalog) = self.exact_session_catalog() else {
             return SearchResponse {
@@ -289,11 +330,33 @@ impl CatalogControlDispatcher {
         };
 
         let limit = args.limit.unwrap_or(10).clamp(1, 50);
-        let query = args.query.unwrap_or_default().to_lowercase();
+        let words = SearchWords::of(args.query.as_deref().unwrap_or_default());
         let pending_sources = self.session_dispatcher.pending_catalog_sources();
-        let visible_tool_names = self.visibility_provider.visible_tool_names();
 
-        let results = catalog
+        // Fail closed: without a readable scope there is no telling which
+        // entries the session's filters allow, so the answer names none of
+        // them. Both reads below are made before the query is held against
+        // any entry, so the answer says so at the result level, the same
+        // for every query.
+        let scope_unreadable = || SearchResponse {
+            catalog_exact: true,
+            total_matches: 0,
+            results: Vec::new(),
+            pending_sources: pending_sources.iter().cloned().collect(),
+            empty_result_status: Some(SearchVisibilityStatus::TemporarilyUnavailable),
+        };
+        let Ok(ResolvedLoadVisibility {
+            visible_tool_names, ..
+        }) = self.visibility_provider.resolve_load_visibility()
+        else {
+            return scope_unreadable();
+        };
+        // The session's filters, composed once for the whole search.
+        let Ok(session_filters) = self.visibility_provider.staged_session_filters() else {
+            return scope_unreadable();
+        };
+
+        let mut results = catalog
             .iter()
             .filter(|entry| entry.plane == ToolPlaneClass::Session)
             .filter(|entry| {
@@ -302,38 +365,38 @@ impl CatalogControlDispatcher {
                     ToolCatalogDeferredEligibility::DeferredEligible { .. }
                 )
             })
-            .filter(|entry| matches_query(entry, &query))
-            .map(|entry| {
-                let currently_loaded = visible_tool_names
-                    .as_ref()
-                    .is_some_and(|names| names.contains(entry.tool.name.as_str()));
+            .filter_map(|entry| words.rank(entry).map(|rank| (rank, entry)))
+            .filter_map(|(rank, entry)| {
+                let currently_loaded = visible_tool_names.contains(entry.tool.name.as_str());
                 let visibility_status = if currently_loaded {
                     SearchVisibilityStatus::Loaded
+                } else if !session_filters.allows(&entry.tool.name) {
+                    // The session's filters do not allow the tool: the model
+                    // is not shown its name or its description. No row, and
+                    // so no total and no limit slot that counts it. Its load
+                    // and its call stay refused as they were.
+                    return None;
+                } else if entry.currently_callable() {
+                    SearchVisibilityStatus::Deferred
                 } else {
-                    match self
-                        .visibility_provider
-                        .staged_session_filters_allow_name(&entry.tool.name)
-                    {
-                        // No bound scope authority: fail closed. Without
-                        // visibility truth the entry cannot honestly be
-                        // advertised as loadable or as filter-blocked.
-                        Err(NoToolScope) => SearchVisibilityStatus::TemporarilyUnavailable,
-                        Ok(false) => SearchVisibilityStatus::BlockedByFilter,
-                        Ok(true) if !entry.currently_callable() => {
-                            SearchVisibilityStatus::TemporarilyUnavailable
-                        }
-                        Ok(true) => SearchVisibilityStatus::Deferred,
-                    }
+                    SearchVisibilityStatus::TemporarilyUnavailable
                 };
 
-                SearchResultItem {
-                    name: entry.tool.name.clone().into(),
-                    description: entry.tool.description.clone(),
-                    currently_callable: currently_loaded,
-                    visibility_status,
-                }
+                Some((
+                    rank,
+                    SearchResultItem {
+                        name: entry.tool.name.clone().into(),
+                        description: entry.tool.description.clone(),
+                        currently_callable: currently_loaded,
+                        visibility_status,
+                    },
+                ))
             })
             .collect::<Vec<_>>();
+        // The fullest matches first. The sort is stable, so rows that hold
+        // the query alike keep catalog order, and a query of one word (every
+        // row holds it alike) is answered in catalog order.
+        results.sort_by(|(left, _), (right, _)| right.cmp(left));
 
         let empty_result_status = if results.is_empty() && !pending_sources.is_empty() {
             Some(SearchVisibilityStatus::PendingSource)
@@ -344,7 +407,11 @@ impl CatalogControlDispatcher {
         SearchResponse {
             catalog_exact: true,
             total_matches: results.len(),
-            results: results.into_iter().take(limit).collect(),
+            results: results
+                .into_iter()
+                .take(limit)
+                .map(|(_, item)| item)
+                .collect(),
             pending_sources: pending_sources.iter().cloned().collect(),
             empty_result_status,
         }
@@ -405,6 +472,13 @@ impl CatalogControlDispatcher {
         let mut accepted_authorities = BTreeMap::new();
         let mut noop_names = BTreeSet::new();
         let mut resolutions = Vec::new();
+        // The session's filters, composed at most once for the whole load:
+        // when the first name needs them, and not at all when no name does
+        // (a load of names that are unknown, inline or already asked for
+        // reads nothing). What that one read answered, an unreadable scope
+        // included, is what every name of this load is held against.
+        let mut session_filters: Option<Result<meerkat_core::ComposedToolFilter, NoToolScope>> =
+            None;
 
         for name in args.names {
             let Some(entry) = catalog
@@ -468,10 +542,11 @@ impl CatalogControlDispatcher {
                         });
                         continue;
                     }
-                    match self
-                        .visibility_provider
-                        .staged_session_filters_allow_name(&name)
-                    {
+                    let allowed = session_filters
+                        .get_or_insert_with(|| self.visibility_provider.staged_session_filters())
+                        .as_ref()
+                        .map(|filters| filters.allows(&name));
+                    match allowed {
                         Ok(true) => {}
                         Ok(false) => {
                             resolutions.push(ToolCatalogLoadResolution {
@@ -484,7 +559,7 @@ impl CatalogControlDispatcher {
                         }
                         // The scope authority could not project filter truth:
                         // fail closed, never compose a local fallback filter.
-                        Err(NoToolScope) => {
+                        Err(_) => {
                             resolutions.push(ToolCatalogLoadResolution {
                                 name,
                                 accepted: false,
@@ -503,6 +578,24 @@ impl CatalogControlDispatcher {
                             accepted_noop: false,
                             rejected_reason: Some(
                                 ToolCatalogLoadRejectedReason::TemporarilyUnavailable,
+                            ),
+                        });
+                        continue;
+                    }
+                    // A name the session holds a load of stays bound to the
+                    // source that load was witnessed with, and the generated
+                    // authority refuses a request for it from another source.
+                    // The name is refused here with its own reason, so that
+                    // the authority is not asked for a change it refuses and
+                    // the run goes on. The other names of this load are
+                    // still judged.
+                    if Self::held_by_another_source(&visibility_state, name.as_str(), provenance) {
+                        resolutions.push(ToolCatalogLoadResolution {
+                            name,
+                            accepted: false,
+                            accepted_noop: false,
+                            rejected_reason: Some(
+                                ToolCatalogLoadRejectedReason::HeldByAnotherSource,
                             ),
                         });
                         continue;
@@ -713,6 +806,11 @@ impl AgentToolDispatcher for CatalogControlDispatcher {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct SearchArgs {
+    /// Words to look for in tool names and descriptions, separated by spaces
+    /// and read without regard to case. A tool that holds any of the words
+    /// is found; a tool that holds the whole query as one phrase is listed
+    /// first, then the tools that hold more of its words. Omit it to list
+    /// every deferred tool.
     #[serde(default)]
     query: Option<String>,
     #[serde(default)]
@@ -750,7 +848,6 @@ struct SearchResultItem {
 enum SearchVisibilityStatus {
     Loaded,
     Deferred,
-    BlockedByFilter,
     PendingSource,
     TemporarilyUnavailable,
 }
@@ -763,17 +860,68 @@ struct LoadResponse {
     resolutions: Vec<ToolCatalogLoadResolution>,
 }
 
-fn matches_query(entry: &ToolCatalogEntry, query: &str) -> bool {
-    if query.is_empty() {
-        return true;
+/// A search query read as words: split at whitespace, lowercased, each word
+/// kept once in the order it first occurs.
+struct SearchWords {
+    words: Vec<String>,
+    /// The query's words as it wrote them, repeats included, joined by
+    /// single spaces: what an entry holds when it holds the whole query as
+    /// one phrase.
+    phrase: String,
+}
+
+impl SearchWords {
+    fn of(query: &str) -> Self {
+        let lowered = query.to_lowercase();
+        let mut words: Vec<String> = Vec::new();
+        let mut phrase = String::with_capacity(lowered.len());
+        for word in lowered.split_whitespace() {
+            if !phrase.is_empty() {
+                phrase.push(' ');
+            }
+            phrase.push_str(word);
+            if !words.iter().any(|held| held == word) {
+                words.push(word.to_string());
+            }
+        }
+        Self { words, phrase }
     }
 
-    let haystack = format!(
-        "{} {}",
-        entry.tool.name.to_lowercase(),
-        entry.tool.description.to_lowercase()
-    );
-    haystack.contains(query)
+    /// How fully `entry` holds the query, or `None` when its name and its
+    /// description hold none of the query's words. A query without a word
+    /// is held by every entry alike.
+    fn rank(&self, entry: &ToolCatalogEntry) -> Option<SearchRank> {
+        if self.words.is_empty() {
+            return Some(SearchRank {
+                whole_phrase: false,
+                words_held: 0,
+            });
+        }
+        let haystack = format!(
+            "{} {}",
+            entry.tool.name.to_lowercase(),
+            entry.tool.description.to_lowercase()
+        );
+        let words_held = self
+            .words
+            .iter()
+            .filter(|word| haystack.contains(word.as_str()))
+            .count();
+        (words_held > 0).then(|| SearchRank {
+            whole_phrase: haystack.contains(&self.phrase),
+            words_held,
+        })
+    }
+}
+
+/// How fully one catalog entry holds a search query. The derived order
+/// compares the members as declared: an entry that holds the whole query as
+/// one phrase ranks above an entry that does not, and of two entries alike
+/// in that, the one that holds more of the query's words ranks higher.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct SearchRank {
+    whole_phrase: bool,
+    words_held: usize,
 }
 
 fn control_provenance() -> Option<ToolProvenance> {
@@ -789,7 +937,7 @@ fn search_tool_def() -> ToolDef {
         audience: Default::default(),
         name: SEARCH_TOOL_NAME.into(),
         description:
-            "Search the deferred session tool catalog by name or description. Returns deferred-eligible session tools without loading them."
+            "Search the deferred session tool catalog by words in a tool's name or description. A query of several words finds the tools that hold any of them and lists the fullest matches first. Returns deferred-eligible session tools without loading them."
                 .to_string(),
         input_schema: schema_for::<SearchArgs>(),
         provenance: control_provenance(),
@@ -1870,11 +2018,12 @@ mod tests {
     }
 
     /// Without a bound `ToolScope` the search surface must fail closed too:
-    /// a deferred-eligible entry reports `TemporarilyUnavailable`, never
-    /// `Deferred`/`BlockedByFilter` derived from a locally composed default
-    /// filter — the control plane is not a fallback visibility authority.
+    /// it names no entry at all. Whether the session's filters allow an
+    /// entry cannot be told, so neither its name nor its description is
+    /// answered; the answer says temporarily unavailable at the result
+    /// level. The control plane is not a fallback visibility authority.
     #[tokio::test]
-    async fn search_without_scope_reports_temporarily_unavailable() {
+    async fn search_without_scope_names_no_entry_and_reports_temporarily_unavailable() {
         let deferred = session_tool("deferred_mcp_tool", "Deferred MCP tool");
         let dispatcher = Arc::new(ExactCatalogDispatcher {
             tools: vec![Arc::clone(&deferred)].into(),
@@ -1890,21 +2039,194 @@ mod tests {
         let visibility_provider = Arc::new(CatalogControlVisibilityProvider::new());
         let control = CatalogControlDispatcher::new(dispatcher, visibility_provider);
 
+        // The same answer whether the query matches an entry or not.
+        for query in ["deferred", "matches-nothing"] {
+            let outcome = control
+                .dispatch(search_call(SEARCH_TOOL_NAME, json!({ "query": query })))
+                .await
+                .unwrap();
+            let answer = outcome.result.text_content();
+            let response: SearchResponse = serde_json::from_str(&answer).unwrap();
+
+            assert!(
+                response.results.is_empty(),
+                "no bound scope means no visibility truth: no entry is named: {answer}"
+            );
+            assert_eq!(response.total_matches, 0, "{answer}");
+            assert_eq!(
+                response.empty_result_status,
+                Some(SearchVisibilityStatus::TemporarilyUnavailable),
+                "the caller is told the catalog is temporarily unavailable: {answer}"
+            );
+            assert!(
+                !answer.contains("deferred_mcp_tool") && !answer.contains("Deferred MCP tool"),
+                "neither a name nor a description is in the answer: {answer}"
+            );
+        }
+    }
+
+    /// Three deferred tools behind a bound scope, for the two rows on how a
+    /// search reads the session's filters.
+    fn control_over_three_deferred() -> (
+        CatalogControlDispatcher,
+        Arc<CatalogControlVisibilityProvider>,
+    ) {
+        let tools = [
+            session_tool("first_deferred_tool", "First deferred MCP tool"),
+            session_tool("second_deferred_tool", "Second deferred MCP tool"),
+            session_tool("third_deferred_tool", "Third deferred MCP tool"),
+        ];
+        let dispatcher = Arc::new(ExactCatalogDispatcher {
+            tools: tools.to_vec().into(),
+            catalog: tools
+                .iter()
+                .map(|tool| {
+                    ToolCatalogEntry::session_deferred(
+                        Arc::clone(tool),
+                        true,
+                        callback_provenance("test"),
+                    )
+                })
+                .collect::<Vec<_>>()
+                .into(),
+            pending_sources: Arc::from([]),
+            may_require_control_plane: false,
+        });
+        let visibility_provider = Arc::new(CatalogControlVisibilityProvider::new());
+        visibility_provider.set_scope(generated_visibility_scope(
+            tools.to_vec().into(),
+            tools.iter().map(|tool| tool.name.clone()).collect(),
+        ));
+        (
+            CatalogControlDispatcher::new(dispatcher, Arc::clone(&visibility_provider)),
+            visibility_provider,
+        )
+    }
+
+    /// A search whose session filters cannot be read answers the same for
+    /// every query: the empty answer that says temporarily unavailable,
+    /// whether the query matches every entry, one entry, no entry, or is
+    /// absent. What a caller is told does not depend on what it asked for.
+    #[tokio::test]
+    async fn search_whose_filters_cannot_be_read_answers_the_same_for_every_query() {
+        let (control, visibility_provider) = control_over_three_deferred();
+        visibility_provider.fail_filter_reads_after_for_test(0);
+        let mut answers = Vec::new();
+        for arguments in [
+            json!({ "query": "deferred" }),
+            json!({ "query": "second" }),
+            json!({ "query": "matches-nothing" }),
+            json!({}),
+        ] {
+            let outcome = control
+                .dispatch(search_call(SEARCH_TOOL_NAME, arguments))
+                .await
+                .unwrap();
+            answers.push(outcome.result.text_content());
+        }
+        let response: SearchResponse = serde_json::from_str(&answers[0]).unwrap();
+        assert!(response.results.is_empty(), "{}", answers[0]);
+        assert_eq!(response.total_matches, 0, "{}", answers[0]);
+        assert_eq!(
+            response.empty_result_status,
+            Some(SearchVisibilityStatus::TemporarilyUnavailable),
+            "{}",
+            answers[0]
+        );
+        assert_eq!(
+            answers,
+            vec![answers[0].clone(); 4],
+            "the same answer for every query"
+        );
+    }
+
+    /// A search reads the session's filters once, however many entries its
+    /// query matches. With one read allowed, a search that matches all three
+    /// entries answers all three; the next search needs a read of its own
+    /// and gets none.
+    #[tokio::test]
+    async fn search_reads_the_session_filters_once() {
+        let (control, visibility_provider) = control_over_three_deferred();
+        visibility_provider.fail_filter_reads_after_for_test(1);
+        let search = || async {
+            let outcome = control
+                .dispatch(search_call(
+                    SEARCH_TOOL_NAME,
+                    json!({ "query": "deferred" }),
+                ))
+                .await
+                .unwrap();
+            outcome.result.text_content()
+        };
+
+        let answer = search().await;
+        let response: SearchResponse = serde_json::from_str(&answer).unwrap();
+        assert_eq!(
+            response
+                .results
+                .iter()
+                .map(|item| item.name.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "first_deferred_tool",
+                "second_deferred_tool",
+                "third_deferred_tool"
+            ],
+            "one read of the filters serves the whole search: {answer}"
+        );
+
+        let answer = search().await;
+        let response: SearchResponse = serde_json::from_str(&answer).unwrap();
+        assert_eq!(
+            (response.total_matches, response.empty_result_status),
+            (0, Some(SearchVisibilityStatus::TemporarilyUnavailable)),
+            "the next search reads the filters again: {answer}"
+        );
+    }
+
+    /// A load reads the session's filters once, however many names it is
+    /// asked for. With one read allowed, a load of all three deferred tools
+    /// accepts all three; the next load needs a read of its own and gets
+    /// none, so its name is refused as temporarily unavailable.
+    #[tokio::test]
+    async fn load_reads_the_session_filters_once() {
+        let (control, visibility_provider) = control_over_three_deferred();
+        visibility_provider.fail_filter_reads_after_for_test(1);
+        let names = [
+            "first_deferred_tool",
+            "second_deferred_tool",
+            "third_deferred_tool",
+        ];
+
+        let outcome = control
+            .dispatch(search_call(LOAD_TOOL_NAME, json!({ "names": names })))
+            .await
+            .unwrap();
+        let answer = outcome.result.text_content();
+        let response: LoadResponse = serde_json::from_str(&answer).unwrap();
+        assert_eq!(
+            response.accepted_names, names,
+            "one read of the filters serves the whole load: {answer}"
+        );
+
         let outcome = control
             .dispatch(search_call(
-                SEARCH_TOOL_NAME,
-                json!({ "query": "deferred" }),
+                LOAD_TOOL_NAME,
+                json!({ "names": ["first_deferred_tool"] }),
             ))
             .await
             .unwrap();
-        let response: SearchResponse =
-            serde_json::from_str(&outcome.result.text_content()).unwrap();
-
-        assert_eq!(response.results.len(), 1);
+        let answer = outcome.result.text_content();
+        let response: LoadResponse = serde_json::from_str(&answer).unwrap();
         assert_eq!(
-            response.results[0].visibility_status,
-            SearchVisibilityStatus::TemporarilyUnavailable,
-            "no bound scope means no visibility truth: fail closed"
+            response.resolutions,
+            vec![ToolCatalogLoadResolution {
+                name: "first_deferred_tool".to_string(),
+                accepted: false,
+                accepted_noop: false,
+                rejected_reason: Some(ToolCatalogLoadRejectedReason::TemporarilyUnavailable),
+            }],
+            "the next load reads the filters again: {answer}"
         );
     }
 
@@ -2103,6 +2425,179 @@ mod tests {
         );
     }
 
+    fn session_tool_of(name: &str, source: &str) -> Arc<ToolDef> {
+        Arc::new(ToolDef {
+            audience: Default::default(),
+            name: name.into(),
+            description: format!("{name} of {source}"),
+            input_schema: json!({ "type": "object" }),
+            provenance: Some(callback_provenance(source)),
+        })
+    }
+
+    /// A session that holds a load of a name from one source does not load a
+    /// same-name tool of another source: the name stays with its first
+    /// source. The control tool refuses that name itself with
+    /// `held_by_another_source`, for a load a boundary applied and for one
+    /// still staged. It still judges the other names of the same load, and
+    /// its effect does not carry the refused name, so the machine is never
+    /// asked for a change it refuses.
+    #[tokio::test]
+    async fn load_refuses_a_name_the_session_holds_from_another_source() {
+        for applied in [true, false] {
+            let first = session_tool_of("orders_lookup", "first");
+            let second = session_tool_of("orders_lookup", "second");
+            let beside = session_tool_of("stock_count", "first");
+            let scope = generated_visibility_scope(
+                vec![Arc::clone(&first), Arc::clone(&beside)].into(),
+                ["orders_lookup".into(), "stock_count".into()]
+                    .into_iter()
+                    .collect(),
+            );
+            scope
+                .add_requested_deferred_authorities(&[
+                    meerkat_core::DeferredToolLoadAuthority::new(
+                        "orders_lookup",
+                        meerkat_core::ToolVisibilityWitness {
+                            last_seen_provenance: first.provenance.clone(),
+                        },
+                    ),
+                ])
+                .expect("the load from the first source is accepted");
+            if applied {
+                scope
+                    .apply_staged(vec![Arc::clone(&first), Arc::clone(&beside)].into())
+                    .expect("a boundary applies the load");
+                scope
+                    .apply_staged(vec![Arc::clone(&second), Arc::clone(&beside)].into())
+                    .expect("a boundary takes the second source's tool");
+            }
+            let dispatcher = Arc::new(ExactCatalogDispatcher {
+                tools: vec![Arc::clone(&second), Arc::clone(&beside)].into(),
+                catalog: vec![
+                    ToolCatalogEntry::session_deferred(
+                        Arc::clone(&second),
+                        true,
+                        callback_provenance("second"),
+                    ),
+                    ToolCatalogEntry::session_deferred(
+                        Arc::clone(&beside),
+                        true,
+                        callback_provenance("first"),
+                    ),
+                ]
+                .into(),
+                pending_sources: Arc::from([]),
+                may_require_control_plane: false,
+            });
+            let visibility_provider = Arc::new(CatalogControlVisibilityProvider::new());
+            visibility_provider.set_scope(scope);
+            let control = CatalogControlDispatcher::new(dispatcher, visibility_provider);
+
+            let outcome = control
+                .dispatch(search_call(
+                    LOAD_TOOL_NAME,
+                    json!({ "names": ["orders_lookup", "stock_count"] }),
+                ))
+                .await
+                .unwrap();
+            let answer: serde_json::Value =
+                serde_json::from_str(&outcome.result.text_content()).unwrap();
+
+            assert_eq!(
+                answer["accepted_names"],
+                json!(["stock_count"]),
+                "applied {applied}: only the other name of the load is accepted: {answer}"
+            );
+            assert_eq!(
+                answer["resolutions"],
+                json!([
+                    {
+                        "name": "orders_lookup",
+                        "accepted": false,
+                        "rejected_reason": "held_by_another_source"
+                    },
+                    { "name": "stock_count", "accepted": true }
+                ]),
+                "applied {applied}: the held name is refused with its cause, the other is judged"
+            );
+            assert_eq!(outcome.session_effects.len(), 1, "applied {applied}");
+            let effect = serde_json::to_value(&outcome.session_effects[0]).unwrap();
+            assert_eq!(effect["effect_type"], "request_deferred_tools");
+            let asked = effect["authorities"]
+                .as_array()
+                .expect("the effect lists its authorities")
+                .iter()
+                .map(|authority| authority["name"].clone())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                asked,
+                vec![json!("stock_count")],
+                "applied {applied}: the machine is not asked for the refused name"
+            );
+        }
+    }
+
+    /// A CONTROL for the comparison the refusal makes: the source's kind and
+    /// id, not the artifact. A name the session holds a staged load of from
+    /// the same source, witnessed before that source named an artifact, is
+    /// not refused as held by another source: the load is accepted with the
+    /// witness of the tool as it is mounted now.
+    #[tokio::test]
+    async fn load_does_not_refuse_a_name_held_from_the_same_source_under_another_artifact() {
+        let loaded = session_tool_of("orders_lookup", "first");
+        let mut mounted = (*loaded).clone();
+        mounted.provenance = mounted.provenance.map(|provenance| {
+            provenance.with_artifact(
+                meerkat_core::types::ToolArtifactRef::new("pkg.orders", "sha256:aa").unwrap(),
+            )
+        });
+        let mounted = Arc::new(mounted);
+        let scope = generated_visibility_scope(
+            vec![Arc::clone(&loaded)].into(),
+            ["orders_lookup".into()].into_iter().collect(),
+        );
+        scope
+            .add_requested_deferred_authorities(&[meerkat_core::DeferredToolLoadAuthority::new(
+                "orders_lookup",
+                meerkat_core::ToolVisibilityWitness {
+                    last_seen_provenance: loaded.provenance.clone(),
+                },
+            )])
+            .expect("the load is accepted");
+        let dispatcher = Arc::new(ExactCatalogDispatcher {
+            tools: vec![Arc::clone(&mounted)].into(),
+            catalog: vec![ToolCatalogEntry::session_deferred(
+                Arc::clone(&mounted),
+                true,
+                mounted.provenance.clone().expect("a sourced tool"),
+            )]
+            .into(),
+            pending_sources: Arc::from([]),
+            may_require_control_plane: false,
+        });
+        let visibility_provider = Arc::new(CatalogControlVisibilityProvider::new());
+        visibility_provider.set_scope(scope);
+        let control = CatalogControlDispatcher::new(dispatcher, visibility_provider);
+
+        let outcome = control
+            .dispatch(search_call(
+                LOAD_TOOL_NAME,
+                json!({ "names": ["orders_lookup"] }),
+            ))
+            .await
+            .unwrap();
+        let answer: serde_json::Value =
+            serde_json::from_str(&outcome.result.text_content()).unwrap();
+
+        assert_eq!(
+            answer["resolutions"],
+            json!([{ "name": "orders_lookup", "accepted": true }]),
+            "the same source under another artifact is not another source: {answer}"
+        );
+        assert_eq!(outcome.session_effects.len(), 1);
+    }
+
     #[tokio::test]
     async fn load_rejects_temporarily_unavailable_deferred_names() {
         let deferred = session_tool("deferred_mcp_tool", "Deferred MCP tool");
@@ -2218,10 +2713,11 @@ mod tests {
             pending_sources: Arc::from(["pending-mcp".to_string()]),
             may_require_control_plane: false,
         });
-        let control = CatalogControlDispatcher::new(
-            dispatcher,
-            Arc::new(CatalogControlVisibilityProvider::new()),
-        );
+        // A session's control plane always has its scope bound; the pending
+        // status below is the answer of a readable scope with nothing to find.
+        let visibility_provider = Arc::new(CatalogControlVisibilityProvider::new());
+        visibility_provider.set_scope(generated_visibility_scope(Arc::from([]), HashSet::new()));
+        let control = CatalogControlDispatcher::new(dispatcher, visibility_provider);
 
         let outcome = control
             .dispatch(search_call(SEARCH_TOOL_NAME, json!({ "query": "secret" })))
@@ -2239,8 +2735,13 @@ mod tests {
         );
     }
 
+    /// A search over four entries that all match the query: the loaded, the
+    /// deferred and the temporarily unavailable entries are returned with
+    /// their states (the permitted-entry control), and the entry the
+    /// session's filter blocks is not returned, not counted and not
+    /// described.
     #[tokio::test]
-    async fn search_reports_loaded_deferred_blocked_and_temporarily_unavailable_states() {
+    async fn search_reports_loaded_deferred_and_unavailable_states_and_leaves_a_blocked_tool_out() {
         let loaded = session_tool(
             "loaded_secret_lookup",
             "Deferred secret lookup that is already loaded and visible.",
@@ -2347,8 +2848,18 @@ mod tests {
             .dispatch(search_call(SEARCH_TOOL_NAME, json!({ "query": "secret" })))
             .await
             .unwrap();
-        let response: SearchResponse =
-            serde_json::from_str(&outcome.result.text_content()).unwrap();
+        let answer = outcome.result.text_content();
+        let response: SearchResponse = serde_json::from_str(&answer).unwrap();
+
+        assert_eq!(
+            response.total_matches, 3,
+            "the blocked entry is not counted: {answer}"
+        );
+        assert!(
+            !answer.contains("blocked_secret_lookup")
+                && !answer.contains("currently blocked by a session filter"),
+            "neither the blocked entry's name nor its description is in the answer: {answer}"
+        );
 
         let statuses = response
             .results
@@ -2366,11 +2877,182 @@ mod tests {
         );
         assert_eq!(
             statuses.get("blocked_secret_lookup"),
-            Some(&SearchVisibilityStatus::BlockedByFilter)
+            None,
+            "an entry the session's filter blocks has no row"
         );
         assert_eq!(
             statuses.get("offline_secret_lookup"),
             Some(&SearchVisibilityStatus::TemporarilyUnavailable)
         );
+        assert_eq!(statuses.len(), 3);
+    }
+
+    /// Five deferred tools of an invented office suite, in catalog order.
+    fn office_tools() -> Vec<Arc<ToolDef>> {
+        vec![
+            session_tool("calendar_list", "List the calendars of an account"),
+            session_tool("mail_send", "Send a mail message"),
+            session_tool("calendar_create_event", "Create an event on a calendar"),
+            session_tool("notes_archive", "Move a note to the archive"),
+            session_tool("archive_note", "Archive note by id"),
+        ]
+    }
+
+    /// A control plane over `tools`, every one of them deferred-eligible and
+    /// still deferred, with a bound scope whose filters allow them all.
+    fn control_over_deferred(tools: &[Arc<ToolDef>]) -> CatalogControlDispatcher {
+        let dispatcher = Arc::new(ExactCatalogDispatcher {
+            tools: tools.to_vec().into(),
+            catalog: tools
+                .iter()
+                .map(|tool| {
+                    ToolCatalogEntry::session_deferred(
+                        Arc::clone(tool),
+                        true,
+                        callback_provenance("test"),
+                    )
+                })
+                .collect::<Vec<_>>()
+                .into(),
+            pending_sources: Arc::from([]),
+            may_require_control_plane: false,
+        });
+        let visibility_provider = Arc::new(CatalogControlVisibilityProvider::new());
+        visibility_provider.set_scope(generated_visibility_scope(
+            tools.to_vec().into(),
+            tools.iter().map(|tool| tool.name.clone()).collect(),
+        ));
+        CatalogControlDispatcher::new(dispatcher, visibility_provider)
+    }
+
+    /// The names a search answers, in its order, and its total.
+    async fn searched(
+        control: &CatalogControlDispatcher,
+        args: serde_json::Value,
+    ) -> (Vec<String>, usize) {
+        let outcome = control
+            .dispatch(search_call(SEARCH_TOOL_NAME, args))
+            .await
+            .unwrap();
+        let response: SearchResponse =
+            serde_json::from_str(&outcome.result.text_content()).unwrap();
+        (
+            response.results.into_iter().map(|item| item.name).collect(),
+            response.total_matches,
+        )
+    }
+
+    /// A query of two words finds the tools that hold either of them, where
+    /// the words stand apart in a name and a description, and lists the tool
+    /// that holds both before the tool that holds one. Read as one substring
+    /// the query occurs in no tool, so a search for the whole phrase alone
+    /// finds nothing.
+    #[tokio::test]
+    async fn search_with_several_words_finds_tools_that_hold_them_apart() {
+        let control = control_over_deferred(&office_tools());
+
+        let (names, total) = searched(&control, json!({ "query": "calendar event" })).await;
+
+        assert_eq!(
+            names,
+            vec!["calendar_create_event", "calendar_list"],
+            "the tool holding both words comes before the tool holding one"
+        );
+        assert_eq!(total, 2, "tools that hold neither word are not counted");
+    }
+
+    /// A tool that holds the whole query as one phrase is listed before a
+    /// tool that holds its words apart, also when it stands later in the
+    /// catalog.
+    #[tokio::test]
+    async fn search_lists_the_whole_phrase_before_separate_words() {
+        let control = control_over_deferred(&office_tools());
+
+        let (names, total) = searched(&control, json!({ "query": "archive note" })).await;
+
+        assert_eq!(
+            names,
+            vec!["archive_note", "notes_archive"],
+            "`archive_note` holds the phrase; `notes_archive` holds both words apart"
+        );
+        assert_eq!(total, 2);
+    }
+
+    /// The limit is applied after the order: the one row a limit of one
+    /// keeps is the fullest match, not the first match in the catalog, and
+    /// the total still counts every match.
+    #[tokio::test]
+    async fn search_limit_keeps_the_fullest_matches() {
+        let control = control_over_deferred(&office_tools());
+
+        let (names, total) =
+            searched(&control, json!({ "query": "calendar event", "limit": 1 })).await;
+
+        assert_eq!(names, vec!["calendar_create_event"]);
+        assert_eq!(total, 2);
+    }
+
+    /// Words are read without regard to case, to the whitespace around and
+    /// between them, to their order and to repeats.
+    #[tokio::test]
+    async fn search_reads_words_without_regard_to_case_spacing_order_or_repeats() {
+        let control = control_over_deferred(&office_tools());
+
+        for query in [
+            "calendar event",
+            "  Calendar \t EVENT\n",
+            "event calendar",
+            "calendar calendar event",
+        ] {
+            let (names, total) = searched(&control, json!({ "query": query })).await;
+            assert_eq!(
+                names,
+                vec!["calendar_create_event", "calendar_list"],
+                "query {query:?}"
+            );
+            assert_eq!(total, 2, "query {query:?}");
+        }
+    }
+
+    /// A query that holds no word, like no query, lists every deferred tool
+    /// in catalog order.
+    #[tokio::test]
+    async fn search_without_a_word_lists_every_deferred_tool() {
+        let tools = office_tools();
+        let control = control_over_deferred(&tools);
+        let every_name = tools
+            .iter()
+            .map(|tool| tool.name.to_string())
+            .collect::<Vec<_>>();
+
+        for args in [
+            json!({}),
+            json!({ "query": "" }),
+            json!({ "query": " \t " }),
+        ] {
+            let (names, total) = searched(&control, args.clone()).await;
+            assert_eq!(names, every_name, "arguments {args}");
+            assert_eq!(total, tools.len(), "arguments {args}");
+        }
+    }
+
+    /// CONTROL: a query of one word answers the rows it answered before
+    /// several words were read apart, in catalog order: the tools that hold
+    /// the word in their name or description.
+    #[tokio::test]
+    async fn search_with_one_word_answers_the_substring_matches_in_catalog_order() {
+        let control = control_over_deferred(&office_tools());
+
+        let (names, total) = searched(&control, json!({ "query": "calendar" })).await;
+        assert_eq!(names, vec!["calendar_list", "calendar_create_event"]);
+        assert_eq!(total, 2);
+
+        let (names, total) = searched(&control, json!({ "query": "ARCHIVE" })).await;
+        assert_eq!(names, vec!["notes_archive", "archive_note"]);
+        assert_eq!(total, 2);
+
+        let (names, total) = searched(&control, json!({ "query": "ledger" })).await;
+        assert!(names.is_empty());
+        assert_eq!(total, 0);
     }
 }

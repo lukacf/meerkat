@@ -4,7 +4,7 @@ description: "Unified agent and module envelopes, structural mob events, lossy W
 icon: "timeline"
 ---
 
-*Mirrored from Meerkat Meta main at [319bdb60a60d](https://github.com/lukacf/meerkat/commit/319bdb60a60d6027d6324879c7de1df920257070) on 2026-11-24; Meta version 0.9.18 at that commit.*
+*Mirrored from Meerkat Meta main at [2626efda51ba](https://github.com/lukacf/meerkat/commit/2626efda51ba7188621d8d6440d51aaedc1bf970) on 2026-12-10; Meta version 0.9.22 at that commit.*
 
 Meta exposes three related event surfaces:
 
@@ -103,6 +103,27 @@ A tool call's output travels once, on `tool_result_received`: its typed `content
 ```
 
 The Python SDK exposes the output as `ToolResultReceived.result` and the TypeScript SDK as `ToolResultReceivedEvent.result`; neither SDK's completion type has a `result`. Console timeline frames rebuilt from session history keep the `tool_execution_completed` kind and carry the output, because a transcript records only the result.
+
+### Token usage payload
+
+Under `usage`, `run_completed` carries the session's token total to date, not that run's share, and `turn_completed` carries one model call's counters. Meta's projection forwards both as Meerkat serializes them and adds nothing. The two events use the same counter names for two different accounts (the events' other members are left out here):
+
+```json
+[
+  { "type": "turn_completed", "stop_reason": "tool_use", "usage": { "input_tokens": 1000, "output_tokens": 200, "cache_creation_tokens": 4000, "cache_read_tokens": 0, "accounting": { "provider": "anthropic", "model": "claude-opus-5", "presented_tokens": 5000, "convention": "anthropic_disjoint_input_components", "aggregation": "sum_disjoint_provider_components" } } },
+  { "type": "turn_completed", "stop_reason": "end_turn", "usage": { "input_tokens": 300, "output_tokens": 150, "cache_creation_tokens": 0, "cache_read_tokens": 4000, "accounting": { "provider": "anthropic", "model": "claude-opus-5", "presented_tokens": 4300, "convention": "anthropic_disjoint_input_components", "aggregation": "sum_disjoint_provider_components" } } },
+  { "type": "run_completed", "session_id": "01a068a0-f911-7331-8187-d436145ac895", "result": "Done.", "usage": { "input_tokens": 9300, "output_tokens": 350, "cache_creation_tokens": 4000, "cache_read_tokens": 4000 } }
+]
+```
+
+| Event | `usage` | Scope |
+|-------|---------|-------|
+| `turn_completed` | One model call's counters, with `accounting`: the provider, the model the request was sent to and `presented_tokens`, the whole input presented to the model for that call. | That call. One event per completed model turn, including a tool-loop turn (`stop_reason: tool_use`). Not every model call publishes this event; see the accounting reference below. |
+| `run_completed` | The session's total to date. `input_tokens` is the sum of each recorded call's `presented_tokens`. No `accounting`. | Every recorded call on the member's session so far. On the session's first run it equals that run's calls, as above (5000 + 4300 and 200 + 150); on a later run it also holds the earlier runs. |
+
+A `turn_completed` without `usage` is a call whose provider reported none: it is not a call of zero tokens, and it adds nothing to the session's total. `run_completed` always carries `usage`, so on a session with no measured call it reads `{"input_tokens": 0, "output_tokens": 0, "cache_creation_tokens": null, "cache_read_tokens": null}`: missing and zero are told apart on the turn events, not on that total. A cache or reasoning counter that is `null` or absent was not reported.
+
+In Meta 0.9.22, both SDKs type the two values apart, under the names Meerkat's event schema gives them. In Python `TurnCompleted.usage` is a `TurnUsage` and `RunCompleted.usage` a `CumulativeUsage`, each or `None`; in TypeScript `usage` on `TurnCompletedEvent` is a `TurnUsage` and on `RunCompletedEvent` a `CumulativeUsage`, each or absent. A `CumulativeUsage` has no `accounting`. Neither SDK adds a total of its own. [Token usage on completion events](/meta/sdks/python#token-usage-on-completion-events) shows how to read a run's own share from the turn events. Meerkat's [usage accounting reference](https://docs.rkat.ai/reference/usage-accounting) defines every counter, lists the calls that publish no `turn_completed`, and says what must not be added up.
 
 ### Merged module event names
 

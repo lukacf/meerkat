@@ -2816,6 +2816,19 @@ pub enum SystemNoticeBlock {
         detail: Option<String>,
     },
     RuntimeNotice {
+        // Which runtime fact the notice carries. It is a string to every
+        // reader, so a category a build does not know is still read. Among
+        // the categories this crate writes: `runtime_notice`,
+        // `model_fallback`, `operation_refused`, `operation_review_required`,
+        // `operation_authorization_unavailable`, `consent_attempt`,
+        // `background_hook_completion`, `background_hook_not_scheduled`,
+        // `foreground_hook_launch_refused`,
+        // `mandatory_hook_prerequisite_failed`, and `compaction_near`
+        // (`crate::compact::COMPACTION_NEAR_NOTICE_CATEGORY`: the context is
+        // close to a compaction; its payload is a
+        // `crate::compact::CompactionNearNotice`). Other crates write their
+        // own (`flow_step`, `workgraph_attention`,
+        // `live_transcript_row_unrecorded`).
         category: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         detail: Option<String>,
@@ -3269,9 +3282,22 @@ impl SystemNoticeBlock {
                         lines
                     }
                     CommsNoticeKind::Message | CommsNoticeKind::Other(_) => {
-                        vec![crate::interaction::format_peer_message_projection(
-                            peer_label, &body,
-                        )]
+                        // A peer message without content blocks is admitted
+                        // as this same projection: its content already
+                        // begins with this peer's header line. Only content
+                        // that does not begin with it gets the header, so
+                        // the model reads the line once. A header line the
+                        // sender wrote for another peer is not this line,
+                        // and the host's own header still stands before it.
+                        let header =
+                            crate::interaction::format_peer_message_projection(peer_label, "");
+                        if body.starts_with(header.as_str()) {
+                            vec![body]
+                        } else {
+                            vec![crate::interaction::format_peer_message_projection(
+                                peer_label, &body,
+                            )]
+                        }
                     }
                 };
                 let appends_extras = !matches!(
@@ -3689,10 +3715,31 @@ impl SystemNoticeMessage {
 
     fn joined_projection(&self, project: impl Fn(&SystemNoticeBlock) -> String) -> String {
         let mut parts = Vec::new();
-        if let Some(body) = self.body.as_deref().filter(|body| !body.trim().is_empty()) {
+        let body = self.body.as_deref().filter(|body| !body.trim().is_empty());
+        if let Some(body) = body {
             parts.push(body.to_string());
         }
         for block in &self.blocks {
+            // A refresh notice of a background job states its whole text in
+            // its body, the outcome detail included; its block carries the
+            // same detail typed, not more text. The block's text is left
+            // out exactly when the body already holds it. A persisted
+            // completion record keeps its result in the block alone, after
+            // a body that is the header, and a refresh block whose detail
+            // the body does not hold is read as before.
+            if let (
+                Some(body),
+                SystemNoticeBlock::BackgroundJob {
+                    persisted: false,
+                    detail: Some(detail),
+                    ..
+                },
+            ) = (body, block)
+                && !detail.trim().is_empty()
+                && body.contains(detail.as_str())
+            {
+                continue;
+            }
             let projection = project(block);
             if !projection.trim().is_empty() {
                 parts.push(projection);

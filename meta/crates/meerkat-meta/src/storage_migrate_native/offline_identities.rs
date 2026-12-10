@@ -19,10 +19,14 @@
 //!   rule ([`IdentityStoreRows`]).
 //!
 //! The directory is never written, and no database in it is opened: the
-//! census copies its top-level files (all but SQLite's shared-memory indexes,
-//! the registered backups and the quarantined files) into a scratch
-//! directory outside it and reads the copies, so no `-wal`/`-shm` sidecar,
-//! checkpoint or lock file appears. The held-completion marks are plain
+//! census copies the top-level files it reads into a scratch directory
+//! outside it and reads the copies, so no `-wal`/`-shm` sidecar, checkpoint
+//! or lock file appears. It copies every top-level file but SQLite's
+//! shared-memory indexes, the registered backups, the quarantined files and
+//! the stores it never opens (the Console log among them, which can be many
+//! times the size of everything it reads; see [`copy_top_level_files`]). The
+//! scratch directory is removed when the census returns; a process killed
+//! before that leaves it behind. The held-completion marks are plain
 //! files, read in place. The runtime-lock probe opens existing lock files
 //! read-only and releases them once the copies and the marks are read. A
 //! directory a runtime holds, or one that is not in the native layout, is
@@ -35,8 +39,13 @@ use meerkat_core::types::SessionId;
 use meerkat_runtime::{LogicalRuntimeId, RuntimeStore, SqliteRuntimeStore};
 use serde::Serialize;
 
-use super::census::{NativeMigrateRefusal, exclude_live_runtimes, state_dir_mob_store};
-use super::layout_status::{NativeLayoutReason, NativeLayoutStatus, native_layout_status};
+use super::census::{
+    COMPOSITION_MANIFEST_SUFFIX, NativeMigrateRefusal, exclude_live_runtimes, state_dir_mob_store,
+};
+use super::layout_status::{
+    NativeLayoutReason, NativeLayoutStatus, is_store_file_no_offline_reader_opens,
+    native_layout_status,
+};
 use crate::identity_first::FirstBootRow;
 use crate::identity_first::held_bootstrap::HeldCompletionMarks;
 use crate::member_comms_id::{durable_identity_for_roster_member, roster_member_id_for_identity};
@@ -241,7 +250,10 @@ impl IdentityCensusReport {
 }
 
 /// Run the census of `state_dir`. The scratch copies go under `scratch_dir`,
-/// or the system temporary directory, and are removed when it returns.
+/// or the system temporary directory, and are removed when it returns. A
+/// process killed before it returns leaves its scratch directory behind
+/// (`.meta-identity-census-*` under `scratch_dir`, `meta-identity-census-*`
+/// in the temporary directory).
 pub async fn identity_census_offline(
     state_dir: &Path,
     scratch_dir: Option<&Path>,
@@ -556,11 +568,21 @@ fn reason_in_state_dir(
     }
 }
 
-/// Copy every top-level regular file of `state_dir` into `scratch`, except
-/// SQLite's shared-memory indexes (SQLite rebuilds them from the logs) and
-/// the registered backups and quarantined files (nothing here reads them,
-/// and the startup predicate's scan skips them too). The startup predicate
-/// and the census read the copies exactly as they would read the directory.
+/// Copy into `scratch` the top-level regular files of `state_dir` that the
+/// startup predicate or the census reads. Left out are SQLite's
+/// shared-memory indexes (SQLite rebuilds them from the logs), the
+/// registered backups and quarantined files (nothing here reads them, and
+/// the startup predicate's scan skips them too), and the stores neither
+/// reader opens, each with the log and the journal SQLite keeps beside it
+/// ([`is_store_file_no_offline_reader_opens`]: the Console log, the
+/// metadata, schedule, WorkGraph and council stores, the mob announcement
+/// and extension-state databases and the workgraph admission sidecar). A
+/// Console log can be many times the size of everything the census reads.
+/// One such file is still copied: the store a composition manifest names
+/// as the directory's mob store ([`state_dir_mob_store`]), whatever its
+/// name. The startup predicate and the census read the copies exactly as
+/// they would read the directory: the predicate's scan skips by name every
+/// file this copy leaves out.
 pub(crate) fn copy_top_level_files(
     state_dir: &Path,
     scratch: &Path,
@@ -579,6 +601,8 @@ pub(crate) fn copy_top_level_files(
             || name_text.ends_with("-shm")
             || crate::storage_migrate::is_registered_backup_artifact_name(&name_text)
             || crate::storage_migrate::is_registered_quarantine_artifact_name(&name_text)
+            || (is_store_file_no_offline_reader_opens(&name_text)
+                && !named_by_a_composition_manifest(state_dir, &name_text))
         {
             continue;
         }
@@ -597,7 +621,23 @@ pub(crate) fn copy_top_level_files(
     Ok(())
 }
 
+/// Whether the file `name` of `state_dir` is the store a composition
+/// manifest of the directory names (`<store>.composition.json`), or the log
+/// or the journal SQLite keeps beside that store. The census reads such a
+/// store as the directory's mob store ([`state_dir_mob_store`]), so its
+/// copy holds it under any name.
+fn named_by_a_composition_manifest(state_dir: &Path, name: &str) -> bool {
+    let store = name
+        .strip_suffix("-wal")
+        .or_else(|| name.strip_suffix("-journal"))
+        .unwrap_or(name);
+    state_dir
+        .join(format!("{store}{COMPOSITION_MANIFEST_SUFFIX}"))
+        .exists()
+}
+
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
     use super::*;
@@ -651,6 +691,167 @@ mod tests {
                 name.as_bytes()
             );
         }
+    }
+
+    /// The copy leaves out the stores the census never opens: the Console
+    /// log, the metadata, schedule, WorkGraph and council stores, the mob
+    /// announcement and extension stores and the WorkGraph admission
+    /// sidecar, each with the log and the journal SQLite keeps beside it. A
+    /// Console log can be many times the size of everything the census
+    /// reads. What the census and the layout scan read is copied as before:
+    /// the runtime, continuity and sessions databases under every spelling,
+    /// the mob store and the manifest that names one, the first-boot
+    /// manifest, the migration journal and every file under a name no
+    /// layout knows.
+    #[test]
+    fn the_copy_leaves_out_the_stores_the_census_never_opens() {
+        use crate::storage_layout::{
+            CANONICAL_CONSOLE_DB_FILE_NAME, CANONICAL_METADATA_DB_FILE_NAME,
+            EVENT_LOG_DB_FILE_NAME, EXTENSION_STATE_DB_FILE_NAME, MOB_ANNOUNCEMENTS_DB_FILE_NAME,
+        };
+        let never_opened = [
+            CANONICAL_CONSOLE_DB_FILE_NAME,
+            CANONICAL_METADATA_DB_FILE_NAME,
+            crate::schedule_wiring::SCHEDULE_STORE_FILE,
+            crate::workgraph_wiring::WORKGRAPH_STORE_FILE,
+            crate::council_wiring::COUNCIL_STORE_FILE,
+            MOB_ANNOUNCEMENTS_DB_FILE_NAME,
+            EXTENSION_STATE_DB_FILE_NAME,
+            crate::workgraph_admission::WORKGRAPH_ADMISSION_SIDECAR_FILE,
+        ];
+        let opened = [
+            RUNTIME_DB_FILE_NAME,
+            EVENT_LOG_DB_FILE_NAME,
+            CANONICAL_CONTINUITY_DB_FILE_NAME,
+            "continuity.db",
+            "identity_continuity.sqlite",
+            "sessions.sqlite3",
+            "sessions.db",
+            "sessions.sqlite",
+        ];
+        let read_whole = [
+            crate::identity_first::FIRST_BOOT_MANIFEST_FILE,
+            super::super::layout_status::NATIVE_MIGRATION_JOURNAL_FILE_NAME,
+            "mob.sqlite3",
+            "mob.sqlite3.composition.json",
+            "stray.sqlite",
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str| std::fs::write(dir.path().join(name), name).unwrap();
+        let mut expected = BTreeSet::new();
+        for name in never_opened {
+            for suffix in ["", "-wal", "-journal"] {
+                write(&format!("{name}{suffix}"));
+            }
+        }
+        for name in opened {
+            for suffix in ["", "-wal", "-journal"] {
+                write(&format!("{name}{suffix}"));
+                expected.insert(format!("{name}{suffix}"));
+            }
+        }
+        for name in read_whole {
+            write(name);
+            expected.insert(name.to_owned());
+        }
+
+        let scratch = tempfile::tempdir().unwrap();
+        copy_top_level_files(dir.path(), scratch.path()).unwrap();
+
+        let copied: BTreeSet<String> = std::fs::read_dir(scratch.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(copied, expected);
+    }
+
+    /// The census reads the store a composition manifest names as the
+    /// directory's mob store, whatever the store is called. Under a name
+    /// the copy otherwise leaves out it is copied with its log and journal,
+    /// and the copy names it as the directory does; the same name without
+    /// a manifest is left out.
+    #[test]
+    fn the_store_a_composition_manifest_names_is_copied_under_any_name() {
+        let named = crate::schedule_wiring::SCHEDULE_STORE_FILE;
+        let unnamed = crate::workgraph_wiring::WORKGRAPH_STORE_FILE;
+        let manifest = format!("{named}{COMPOSITION_MANIFEST_SUFFIX}");
+        let dir = tempfile::tempdir().unwrap();
+        let mut expected = BTreeSet::from([manifest.clone()]);
+        std::fs::write(dir.path().join(&manifest), b"{}").unwrap();
+        for suffix in ["", "-wal", "-journal"] {
+            std::fs::write(dir.path().join(format!("{named}{suffix}")), b"").unwrap();
+            std::fs::write(dir.path().join(format!("{unnamed}{suffix}")), b"").unwrap();
+            expected.insert(format!("{named}{suffix}"));
+        }
+
+        let scratch = tempfile::tempdir().unwrap();
+        copy_top_level_files(dir.path(), scratch.path()).unwrap();
+
+        let copied: BTreeSet<String> = std::fs::read_dir(scratch.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(copied, expected);
+        assert_eq!(
+            state_dir_mob_store(scratch.path()).unwrap(),
+            Some(scratch.path().join(named))
+        );
+        assert_eq!(
+            state_dir_mob_store(dir.path()).unwrap(),
+            Some(dir.path().join(named))
+        );
+    }
+
+    /// The census never opens the Console log, so it does not copy it. Its
+    /// answer over a directory is the same, byte for byte, when a Console
+    /// log lies there that no copy could even read, and the scratch
+    /// directory is empty again when it returns. (A user every file is
+    /// readable to cannot make such a log: the answers are then equal for
+    /// another reason.)
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_census_answers_the_same_beside_a_console_log_no_copy_could_read() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let session = SessionId::parse("0192f0a0-0000-7000-8000-000000000002").expect("session id");
+        let identity =
+            |name: &str| crate::identity_first::AgentIdentity::parse(name).expect("identity");
+        let dir = tempfile::tempdir().unwrap();
+        crate::identity_first::FirstBootManifest::write_new(
+            dir.path(),
+            vec![
+                FirstBootRow::Fresh {
+                    identity: identity("agent-a"),
+                    retired_session: session.clone(),
+                },
+                FirstBootRow::Resume {
+                    identity: identity("agent-b"),
+                    session,
+                },
+            ],
+        )
+        .expect("write manifest");
+        let scratch = tempfile::tempdir().unwrap();
+        let answer = |report: &IdentityCensusReport| {
+            serde_json::to_string_pretty(report).expect("the report as JSON")
+        };
+
+        let without = identity_census_offline(dir.path(), Some(scratch.path())).await;
+        assert!(without.refusal.is_none(), "{}", answer(&without));
+        assert_eq!(without.identities.len(), 2, "{}", answer(&without));
+
+        for name in ["meta_console.sqlite3", "meta_console.sqlite3-wal"] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, vec![0_u8; 1 << 20]).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        let with = identity_census_offline(dir.path(), Some(scratch.path())).await;
+
+        assert_eq!(answer(&with), answer(&without));
+        assert!(
+            std::fs::read_dir(scratch.path()).unwrap().next().is_none(),
+            "the scratch directory is empty again"
+        );
     }
 
     /// A pending row is spelled exactly as the manifest spells it.

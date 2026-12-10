@@ -55,14 +55,19 @@ pub mod tools;
 pub mod types;
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 mod escalations_tests;
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 mod host_store_tests;
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 mod keyed_member_apart_tests;
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 mod remote_tests;
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 pub(crate) mod tests;
 
 use std::sync::Arc;
@@ -471,8 +476,24 @@ impl AnnouncementComposition {
                 let path = layout
                     .mob_announcements_db()
                     .map_err(|error| format!("mob announcement database: {error}"))?;
-                storage::open_disk_store(path)
-                    .map_err(|error| format!("mob announcement database: {error}"))?
+                // A candidate launch makes no store in the directory it
+                // shares with the authoritative launch: where the database
+                // is not there, it reads an empty store kept in memory.
+                let (store, kept) = storage::open_state_directory_store(
+                    path.clone(),
+                    runtime.speaks_for_composition(),
+                )
+                .map_err(|error| format!("mob announcement database: {error}"))?;
+                if kept == storage::StateDirectoryStore::InMemoryOfACandidate {
+                    tracing::warn!(
+                        path = %path.display(),
+                        "candidate launch census: the state directory holds no mob \
+                         announcement store and none is made; this launch reads an empty \
+                         store kept in memory, and the authoritative launch makes the store \
+                         when it starts with mob announcements enabled"
+                    );
+                }
+                store
             }
             StoreLocation::HostStore(store) => store,
         };

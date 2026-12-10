@@ -4,6 +4,7 @@
 //! boundary: callers provide a memory provider, and Meta injects selected
 //! memories into the build draft during identity materialization.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::Read;
@@ -23,6 +24,9 @@ use crate::memory::records::{
 };
 use crate::mob_handle_runtime::SessionCreatedContext;
 use async_trait::async_trait;
+use icu_normalizer::ComposingNormalizerBorrowed;
+use icu_properties::CodePointMapData;
+use icu_properties::props::{Script, WordBreak};
 use serde::{Deserialize, Serialize};
 
 const DEFAULT_REALM: &str = "default";
@@ -32,6 +36,10 @@ const MAX_MEMORY_ENTRIES: usize = 64;
 const MAX_RECALL_TIMEOUT_MS: u64 = 30_000;
 const MIN_CONTEXTUAL_RELEVANCE_SCORE: usize = 2;
 const MAX_MEMORY_TAGS: usize = 32;
+/// The bound of the `epistemic:` tags of one record, which an edit keeps
+/// beside the tags its request names: the most a record held before plus
+/// the most one request names.
+const MAX_LEARNED_MEMORY_TAGS: usize = 2 * MAX_MEMORY_TAGS;
 const MAX_MEMORY_TAG_BYTES: usize = 64;
 const MAX_MARKDOWN_MEMORY_FILE_BYTES: usize = 8 * 1024 * 1024;
 // Record markers of the retired markdown format, which only the one-shot
@@ -281,6 +289,75 @@ pub struct AgentMemoryForgetResult {
     pub deleted: bool,
 }
 
+/// The answer to a purge of a tombstoned record's content. `purged` is
+/// false when nothing was blanked: the id is unknown, is a record of another
+/// scope, or was purged before. `purged_ids` names every record whose
+/// content was blanked, newest first: the record and the earlier versions
+/// it replaced.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct AgentMemoryPurgeResult {
+    pub memory_id: String,
+    pub purged: bool,
+    pub purged_ids: Vec<String>,
+}
+
+impl AgentMemoryPurgeResult {
+    /// A receipt for the requested revision and the revisions actually blanked,
+    /// newest first. An empty list means the call changed no content.
+    #[must_use]
+    pub fn from_purged_ids(memory_id: impl Into<String>, purged_ids: Vec<String>) -> Self {
+        Self {
+            memory_id: memory_id.into(),
+            purged: !purged_ids.is_empty(),
+            purged_ids,
+        }
+    }
+}
+
+/// Why a purge did not run.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum AgentMemoryPurgeError {
+    /// The record named is not tombstoned: retiring a record and erasing it
+    /// are two decisions. `status` is the kind of the status it has
+    /// (`active`, `superseded` or `quarantined`). A caller that wants the
+    /// content gone forgets the record first and purges it then.
+    NotTombstoned {
+        memory_id: String,
+        status: &'static str,
+    },
+    /// The store could not do it.
+    Memory(AgentMemoryError),
+}
+
+impl AgentMemoryPurgeError {
+    /// The kind the RPC surfaces carry in the refusal's `data` for
+    /// [`Self::NotTombstoned`].
+    pub const NOT_TOMBSTONED_KIND: &'static str = "record_not_tombstoned";
+}
+
+impl std::fmt::Display for AgentMemoryPurgeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotTombstoned { memory_id, status } => write!(
+                f,
+                "invalid agent memory record: record '{memory_id}' is {status}; only a \
+                 tombstoned record can be purged (forget it first)"
+            ),
+            Self::Memory(err) => std::fmt::Display::fmt(err, f),
+        }
+    }
+}
+
+impl std::error::Error for AgentMemoryPurgeError {}
+
+impl From<AgentMemoryError> for AgentMemoryPurgeError {
+    fn from(err: AgentMemoryError) -> Self {
+        Self::Memory(err)
+    }
+}
+
 /// Receipt for an authored (LLM-principal) write: the landed status is part
 /// of the contract so callers can report quarantine truthfully instead of
 /// re-deriving the gate's decision (§8.2 — "stored but quarantined pending
@@ -289,6 +366,68 @@ pub struct AgentMemoryForgetResult {
 pub struct AuthoredWriteReceipt {
     pub memory_id: MemoryId,
     pub status: crate::memory::records::RecordStatus,
+}
+
+/// What became of a call that sets, moves or clears a record's review-by
+/// time ([`AgentMemoryProvider::set_review_by`]).
+///
+/// A review-by time is the time after which a record is due for a second
+/// look. A record whose time has passed is still recalled, listed and
+/// injected; it is placed after the records whose time has not passed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ReviewByOutcome {
+    /// The record `record_id` holds `review_by_ms` now; `None` is no time.
+    Set {
+        record_id: MemoryId,
+        review_by_ms: Option<u64>,
+    },
+    /// Nothing was set, moved or cleared: the store's write gate holds what
+    /// this author writes for review, and a time has no held form. `reason`
+    /// is the gate's own reason. The answer says nothing of the record the
+    /// call named, whether or not there is one.
+    Held { reason: String },
+    /// Nothing was set, moved or cleared: the times of this realm are kept
+    /// in storage of a later version than this build knows, as a release
+    /// after this one leaves it. This build reads no time from such storage
+    /// and writes none to it. The answer says nothing of the record the
+    /// call named, whether or not there is one.
+    LaterStorage {
+        /// The version the realm's storage is at.
+        stored_version: i64,
+        /// The version this build reads and writes.
+        known_version: i64,
+    },
+}
+
+/// What a storage of review-by times of a later version means here, in one
+/// sentence: the words of the log line an open writes, of the storage
+/// doctor's finding and of the refusal of a write.
+pub(crate) fn review_by_later_storage_sentence(stored_version: i64, known_version: i64) -> String {
+    format!(
+        "the review-by times of this realm are kept in storage of version {stored_version}, \
+         later than version {known_version} this build knows: no time is read, so records are \
+         ordered as if none held a time, and no time is set, moved or cleared until a build \
+         that knows version {stored_version} runs here"
+    )
+}
+
+/// The review-by time one record holds
+/// ([`AgentMemoryProvider::review_by_of`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RecordReviewBy {
+    /// The record's id, which no edit changes.
+    pub record_id: MemoryId,
+    /// The record's active revision: the id a recall and a manifest name
+    /// the record by.
+    pub revision_id: MemoryId,
+    /// The time, in milliseconds since the Unix epoch.
+    pub review_by_ms: u64,
+    /// When the time was last set or moved.
+    pub set_at_ms: u64,
+    /// Who set or moved it last.
+    pub set_by: crate::memory::records::MemoryAuthor,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -552,6 +691,240 @@ pub trait AgentMemoryProvider: Send + Sync {
         false
     }
 
+    /// The stored identity-scope key of a revision, without decoding its
+    /// contents. None for other scope kinds, missing IDs, or a store without
+    /// this index. A gateway uses this hint to resolve a kept-apart member;
+    /// the mutation still checks its authorized scope at the store.
+    async fn revision_identity_scope_key(
+        &self,
+        _realm: &str,
+        _memory_id: &str,
+    ) -> Result<Option<String>, AgentMemoryError> {
+        Ok(None)
+    }
+
+    // ---- whole records under a record id ----
+    //
+    // An edit stores a new revision of a record. A record id
+    // ([`crate::memory::records::WholeMemoryRecord::record_id`]) names the
+    // record across its revisions, and any revision's id names its record
+    // where one is taken. Default-unsupported, like the surfaces above: the
+    // Recorder uses them where `supports_whole_records` answers true.
+
+    /// The lineage id of revision `id` in this exact scope. The default can
+    /// prove it only through the scope-bound whole-record read. Stores that
+    /// can identify inactive revisions in scope may answer for them too.
+    /// A foreign or absent revision gives no evidence; never read it through
+    /// a realm-wide panel to distinguish the two.
+    async fn record_id_of_scope_revision(
+        &self,
+        scope: &MemoryScope,
+        id: &str,
+    ) -> Result<Option<MemoryId>, AgentMemoryError> {
+        Ok(self
+            .read_whole(scope, id)
+            .await?
+            .map(|whole| whole.record_id))
+    }
+
+    /// The active records of `scope` that `request` selects (its selection,
+    /// query and bound; its `identity` and `realm` are not consulted), each
+    /// as a whole and under its record id.
+    async fn recall_whole(
+        &self,
+        _scope: &MemoryScope,
+        _request: AgentMemoryRecallRequest,
+    ) -> Result<Vec<crate::memory::records::WholeMemoryRecord>, AgentMemoryError> {
+        Err(AgentMemoryError::Unsupported(
+            "provider does not support whole records".to_string(),
+        ))
+    }
+
+    /// The record `memory_id` names in `scope`, as a whole and under its
+    /// record id. `None` when `memory_id` names no record of `scope`, or one
+    /// whose latest revision is not active (it was forgotten, or is held
+    /// for review).
+    async fn read_whole(
+        &self,
+        _scope: &MemoryScope,
+        _memory_id: &str,
+    ) -> Result<Option<crate::memory::records::WholeMemoryRecord>, AgentMemoryError> {
+        Err(AgentMemoryError::Unsupported(
+            "provider does not support whole records".to_string(),
+        ))
+    }
+
+    /// Agent-authored field-level edit of the record `memory_id` names in
+    /// the author's own writable scope: the fields `edit` names replace
+    /// those of the record's active revision, read in the same store
+    /// operation that writes the new one, and every other field is kept.
+    /// The receipt names the record's id, which the edit does not change,
+    /// and the status the new revision landed with.
+    async fn edit_authored(
+        &self,
+        _scope: &MemoryScope,
+        _memory_id: &str,
+        _edit: crate::memory::records::MemoryRecordEdit,
+        _author: crate::memory::records::MemoryAuthor,
+    ) -> Result<AuthoredWriteReceipt, AgentMemoryError> {
+        Err(AgentMemoryError::Unsupported(
+            "provider does not support whole records".to_string(),
+        ))
+    }
+
+    /// Agent-authored tombstone of the record `memory_id` names in the
+    /// author's own scope: its active revision, whichever revision's id was
+    /// given. The result names the record's id.
+    async fn forget_record_authored(
+        &self,
+        _scope: &MemoryScope,
+        _memory_id: &str,
+        _author: crate::memory::records::MemoryAuthor,
+    ) -> Result<AgentMemoryForgetResult, AgentMemoryError> {
+        Err(AgentMemoryError::Unsupported(
+            "provider does not support whole records".to_string(),
+        ))
+    }
+
+    /// Forget the record once, with the same stable-id result as
+    /// [`Self::forget_record_authored`]. A store that knows the exact revision
+    /// it retired in that write returns its id alongside the result. `None`
+    /// supplies no such evidence; it does not mean the requested id was the
+    /// revision retired. Existing providers keep their own write path.
+    async fn forget_record_with_revision_authored(
+        &self,
+        scope: &MemoryScope,
+        memory_id: &str,
+        author: crate::memory::records::MemoryAuthor,
+    ) -> Result<(AgentMemoryForgetResult, Option<MemoryId>), AgentMemoryError> {
+        let result = self
+            .forget_record_authored(scope, memory_id, author)
+            .await?;
+        Ok((result, None))
+    }
+
+    /// The record id of each of the revisions `ids` of `realm`, in order. An
+    /// id the provider does not know stands for itself, as does every id of
+    /// a provider that keeps no revisions (the default).
+    async fn record_ids(
+        &self,
+        _realm: &str,
+        ids: &[MemoryId],
+    ) -> Result<Vec<MemoryId>, AgentMemoryError> {
+        Ok(ids.to_vec())
+    }
+
+    fn supports_whole_records(&self) -> bool {
+        false
+    }
+
+    /// Blank the content of the tombstoned record `memory_id` of `scope`
+    /// and of the earlier versions it replaced, keeping the rows. A record
+    /// that is not tombstoned is refused
+    /// ([`AgentMemoryPurgeError::NotTombstoned`]); an unknown id and a
+    /// record of another scope answer `purged: false` alike. What a purge
+    /// leaves (copies that are records of their own, proposals, staged
+    /// batches) is the caller's to purge or accept.
+    async fn purge_authored(
+        &self,
+        _scope: &MemoryScope,
+        _memory_id: &str,
+        _author: crate::memory::records::MemoryAuthor,
+    ) -> Result<AgentMemoryPurgeResult, AgentMemoryPurgeError> {
+        Err(AgentMemoryPurgeError::Memory(
+            AgentMemoryError::Unsupported(
+                "provider does not support purging a record's content".to_string(),
+            ),
+        ))
+    }
+
+    fn supports_purge(&self) -> bool {
+        false
+    }
+
+    // ---- open usage-audit verdicts and the keeper's answer ----
+    //
+    // A steward's usage audit queues a verdict on a record that was put
+    // into turns while no reply depended on it
+    // ([`crate::memory::verdicts`]). A record's keeper reads the open ones
+    // of a scope and answers them. Default-unsupported, like the surfaces
+    // above.
+
+    /// One page of the active records of `scope` that an open dead-weight
+    /// verdict of the usage audit stands against, each whole with its usage
+    /// and its open verdicts: the record that has waited longest first,
+    /// starting after `after`, at most `limit` records. The read marks no
+    /// recall on a record it shows.
+    async fn open_verdicts(
+        &self,
+        _scope: &MemoryScope,
+        _after: Option<crate::memory::verdicts::OpenVerdictCursor>,
+        _limit: usize,
+    ) -> Result<crate::memory::verdicts::OpenVerdictsPage, AgentMemoryError> {
+        Err(AgentMemoryError::Unsupported(
+            "provider keeps no usage-audit verdicts".to_string(),
+        ))
+    }
+
+    /// The keeper's answer that the record `memory_id` names in `scope` is
+    /// kept: every open dead-weight verdict on its active revision is
+    /// settled with `reason` and `resolved_by`. `None` when `memory_id`
+    /// names no record of `scope` that has an active revision (an id no
+    /// record has, a record of another scope, a forgotten one); a record no
+    /// open verdict stands against answers a receipt that settled none.
+    async fn keep_record(
+        &self,
+        _scope: &MemoryScope,
+        _memory_id: &str,
+        _reason: &str,
+        _resolved_by: crate::memory::records::MemoryAuthor,
+    ) -> Result<Option<crate::memory::verdicts::VerdictKeepReceipt>, AgentMemoryError> {
+        Err(AgentMemoryError::Unsupported(
+            "provider keeps no usage-audit verdicts".to_string(),
+        ))
+    }
+
+    fn supports_verdict_review(&self) -> bool {
+        false
+    }
+
+    // ---- review-by times ----
+    //
+    // Provided, like the surfaces above: a provider that keeps no times
+    // stays a valid implementation. It refuses a call that sets one and
+    // answers that no record holds one, so its recalls and manifests keep
+    // the order they have.
+
+    /// Set, move or clear (`None`) the review-by time of the record
+    /// `memory_id` names in `scope`, on behalf of `author`. Any revision's
+    /// id names its record.
+    ///
+    /// A provider that applies a write gate to what a model writes answers
+    /// [`ReviewByOutcome::Held`] where that gate would hold a record
+    /// `author` wrote now, and changes nothing. A call that names no record
+    /// of `scope` is refused in one form, whether another scope holds the
+    /// id or none does.
+    async fn set_review_by(
+        &self,
+        _scope: &MemoryScope,
+        _memory_id: &str,
+        _review_by_ms: Option<u64>,
+        _author: crate::memory::records::MemoryAuthor,
+    ) -> Result<ReviewByOutcome, AgentMemoryError> {
+        Err(AgentMemoryError::Unsupported(
+            "provider does not keep review-by times".to_string(),
+        ))
+    }
+
+    /// The review-by time of each record of `scope` that holds one and has
+    /// an active revision. The default answers that none does.
+    async fn review_by_of(
+        &self,
+        _scope: &MemoryScope,
+    ) -> Result<Vec<RecordReviewBy>, AgentMemoryError> {
+        Ok(Vec::new())
+    }
+
     // ------------------------------------------------------------------
     // Judgment-plane capability accessors (M4 de-weld). These replace the
     // old `as_sqlite_store()` downcast: wiring probes for the ABSTRACT
@@ -615,6 +988,10 @@ pub struct AgentMemoryCustomizer {
     /// Which agents are listed their own memory only
     /// ([`Self::with_own_memory_only`]); none without it.
     own_memory_only: Option<crate::memory::own_memory_only::OwnMemoryOnly>,
+    /// Whether the `memory` tool of the agents it builds has the two
+    /// actions over the usage audit's verdicts
+    /// ([`Self::with_verdict_review`]).
+    verdict_review: bool,
 }
 
 /// Ambient per-turn memory injection plus inbound defanging. Thin caller
@@ -1086,6 +1463,7 @@ impl AgentMemoryCustomizer {
             coordinator: RecallCoordinator::new(provider, config),
             profile_memory_policy: BTreeMap::new(),
             own_memory_only: None,
+            verdict_review: false,
         }
     }
 
@@ -1099,7 +1477,22 @@ impl AgentMemoryCustomizer {
             coordinator: RecallCoordinator::new(provider, config),
             profile_memory_policy: BTreeMap::new(),
             own_memory_only: None,
+            verdict_review: false,
         }
+    }
+
+    /// Give the `memory` tool of the agents this customizer builds the two
+    /// actions over the usage audit's verdicts: `verdicts`, which lists the
+    /// agent's own records an open dead-weight verdict stands against, and
+    /// `keep`, which answers one. The gateway's compositions say so where
+    /// the steward of the agents' realm is enabled: only a steward queues a
+    /// verdict. Without it (the default), and over a provider that keeps no
+    /// verdicts, the tool is the one a build without the two actions has:
+    /// the same name, description and input schema.
+    #[must_use]
+    pub(crate) fn with_verdict_review(mut self, offered: bool) -> Self {
+        self.verdict_review = offered;
+        self
     }
 
     /// The agents that are listed their own memory only: the memory index
@@ -1160,18 +1553,62 @@ impl AgentMemoryCustomizer {
     }
 }
 
+/// What a profile says of agent memory for its agents: the one answer the
+/// build customizer, the side chat's gate and the family of a mob's
+/// long-term agents all read ([`profile_memory_answer`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProfileMemoryAnswer {
+    /// No agent of the profile gets agent memory, whatever its record
+    /// stores: the host said no for the profile, or the profile is bound by
+    /// reference to a realm profile and the host gave no answer for it (its
+    /// declaration is not read here, so it fails closed).
+    Bound,
+    /// The profile's own switch decides where an agent's record stores no
+    /// choice, and an agent's stored choice wins over it either way: the
+    /// host's explicit yes, or the inline profile's `tools.memory`.
+    Own(bool),
+}
+
+/// The answer of the customizer's build for the agent of `spec`: the
+/// host's explicit answer for its profile, else the mob's definition
+/// ([`profile_memory_answer`]). A build with no mob handle and no explicit
+/// answer has no definition to ask and gets agent memory.
 fn profile_enables_agent_memory(
     context: &AgentBuildContext,
     spec: &DurableAgentSpec,
     explicit_policy: &BTreeMap<meerkat_mob::ProfileName, bool>,
-) -> bool {
-    if let Some(enabled) = explicit_policy.get(&spec.profile) {
-        return *enabled;
+) -> ProfileMemoryAnswer {
+    match context.runtime_services.mob_handle() {
+        Some(handle) => profile_memory_answer(handle.definition(), &spec.profile, explicit_policy),
+        None => match explicit_policy.get(&spec.profile) {
+            Some(false) => ProfileMemoryAnswer::Bound,
+            Some(true) | None => ProfileMemoryAnswer::Own(true),
+        },
     }
-    let Some(handle) = context.runtime_services.mob_handle() else {
-        return true;
-    };
-    definition_profile_enables_agent_memory(handle.definition(), &spec.profile, explicit_policy)
+}
+
+/// What `profile` of the mob of `definition` says of agent memory, under
+/// the host's explicit answers `explicit_policy`: the host's no is a bound
+/// and its yes a switch that is on; without an explicit answer an inline
+/// profile's `tools.memory` is the switch, and a profile the definition
+/// only references is a bound (it fails closed), as is a profile the
+/// definition lacks.
+pub(crate) fn profile_memory_answer(
+    definition: &meerkat_mob::MobDefinition,
+    profile: &meerkat_mob::ProfileName,
+    explicit_policy: &BTreeMap<meerkat_mob::ProfileName, bool>,
+) -> ProfileMemoryAnswer {
+    match explicit_policy.get(profile) {
+        Some(true) => ProfileMemoryAnswer::Own(true),
+        Some(false) => ProfileMemoryAnswer::Bound,
+        None => definition
+            .profiles
+            .get(profile)
+            .and_then(|binding| binding.as_inline())
+            .map_or(ProfileMemoryAnswer::Bound, |profile| {
+                ProfileMemoryAnswer::Own(profile.tools.memory)
+            }),
+    }
 }
 
 /// Whether an agent on `profile` gets agent memory: the host's explicit
@@ -1184,14 +1621,73 @@ pub(crate) fn definition_profile_enables_agent_memory(
     profile: &meerkat_mob::ProfileName,
     explicit_policy: &BTreeMap<meerkat_mob::ProfileName, bool>,
 ) -> bool {
-    if let Some(enabled) = explicit_policy.get(profile) {
-        return *enabled;
+    matches!(
+        profile_memory_answer(definition, profile, explicit_policy),
+        ProfileMemoryAnswer::Own(true)
+    )
+}
+
+/// Whether the build of an agent gets agent memory (the recorder tool and
+/// the build's memory section), given what its profile says
+/// (`per_profile`, [`ProfileMemoryAnswer`]) and the agent's own override of
+/// the memory family. No record holds a disable (a request that names one
+/// is refused); a value that held one would get neither. A stored enable
+/// applies only where the profile's own switch decides: an agent switched on gets
+/// both while its profile's switch is off, and gets neither where the
+/// profile's answer is a bound (the host said no, or the profile is bound
+/// by reference with no answer). Core mounts its memory tools by its own
+/// rule, from the profile's switch and the stored choice; the host's
+/// answer governs only what this customizer adds.
+fn agent_memory_enabled(
+    overrides: &crate::identity_creation::AgentToolOverrides,
+    per_profile: ProfileMemoryAnswer,
+) -> bool {
+    use crate::identity_creation::{ToolFamily, ToolSwitch};
+    match (overrides.switch_of(ToolFamily::Memory), per_profile) {
+        (Some(ToolSwitch::Disable), _) | (_, ProfileMemoryAnswer::Bound) => false,
+        (Some(ToolSwitch::Enable), ProfileMemoryAnswer::Own(_)) => true,
+        (None, ProfileMemoryAnswer::Own(on)) => on,
     }
-    definition
-        .profiles
-        .get(profile)
-        .and_then(|binding| binding.as_inline())
-        .is_some_and(|profile| profile.tools.memory)
+}
+
+/// The tool overrides of the agent a build is of, as its row in the mob's
+/// identity store holds them: none for an agent of the host's roster (it
+/// has no row), for a build with no mob handle, and while the row has no
+/// member for them. A store read: no actor command, and it wakes nothing.
+///
+/// A read that fails refuses the build, whatever the failure: a store
+/// fault, a handle whose principal may not read the mob's records, and a
+/// row this build cannot read. What the agent's record holds is then not
+/// known, and a build is not given memory on a guess.
+pub(crate) async fn build_tool_overrides(
+    context: &AgentBuildContext,
+) -> Result<crate::identity_creation::AgentToolOverrides, CustomizerError> {
+    use crate::identity_creation::tool_overrides::{row_holds_tool_overrides, row_tool_overrides};
+    let none = crate::identity_creation::AgentToolOverrides::default;
+    if !row_holds_tool_overrides() {
+        return Ok(none());
+    }
+    let (Some(handle), Some(member)) = (
+        context.runtime_services.mob_handle(),
+        crate::identity_creation::core_member_name(context.identity.as_str()),
+    ) else {
+        return Ok(none());
+    };
+    match handle.identity_record(&member).await {
+        Ok(Some(meerkat_mob::CreatedIdentityObservation::Created(record))) => {
+            Ok(record.spec.as_ref().map_or_else(none, row_tool_overrides))
+        }
+        Ok(None) => Ok(none()),
+        Ok(Some(_)) => Err(CustomizerError::BuildFailed(format!(
+            "the record of '{}' in the mob's identity store cannot be read by this build, so \
+             its tool overrides are not known",
+            context.identity
+        ))),
+        Err(error) => Err(CustomizerError::Io(format!(
+            "reading the tool overrides of '{}': {error}",
+            context.identity
+        ))),
+    }
 }
 
 #[async_trait]
@@ -1210,7 +1706,15 @@ impl AgentCustomizer for AgentMemoryCustomizer {
         // Respect the same `profiles.<name>.tools.memory` declaration used by
         // Meerkat's native memory surface so a memory-disabled member receives
         // neither the Meta recorder nor its behavioral/injection prompt.
-        if !profile_enables_agent_memory(context, spec, &self.profile_memory_policy) {
+        // The agent's own override of the memory family wins over its
+        // profile's switch either way, so a memory switched off for one
+        // agent is off on the actual action, and one switched on brings
+        // the recorder and the build's memory section with Core's memory
+        // tools; it does not win over the host's no for the profile, nor
+        // over a profile bound by reference the host gave no answer for.
+        let per_profile = profile_enables_agent_memory(context, spec, &self.profile_memory_policy);
+        let overrides = build_tool_overrides(context).await?;
+        if !agent_memory_enabled(&overrides, per_profile) {
             return Ok(());
         }
 
@@ -1267,7 +1771,8 @@ impl AgentCustomizer for AgentMemoryCustomizer {
                     .runtime_services
                     .mob_handle()
                     .map(|handle| handle.mob_id().as_str().to_string()),
-            );
+            )
+            .offering_verdict_review(self.verdict_review);
             let inner_tools = draft.local_external_tools.dispatcher();
             draft.local_external_tools = super::types::LocalExternalToolOverlay::new(Arc::new(
                 RecorderToolDispatcher::new(inner_tools, recorder),
@@ -1310,7 +1815,9 @@ decisions, gotchas, open loops. When the operator says \"remember\" or states a 
 that goes to `memory`. Do NOT use a task/workflow tool (e.g. task_create) for this: task tools \
 track work to DO, `memory` stores what is TRUE or PREFERRED.\n\
 - Check the memory index in your context before writing; if a record already covers the fact, \
-use action \"update\" on its id instead of creating a duplicate.\n\
+use action \"update\" on its id instead of creating a duplicate. An update names only the fields \
+that change; the others stay and the record keeps its id, so an id you wrote down still names it. \
+`recall` with a `memory_id` reads that one record whole.\n\
 - One fact per record. Write the `description` for your future self's retrieval — it is what \
 selection reads when deciding whether to recall the record.\n\
 - Mark epistemic status honestly: \"operator_said\" for facts the operator told you, \
@@ -1404,7 +1911,63 @@ impl OperatorFactRefusal {
 /// other failure (an error result that names it).
 enum MemoryToolFailure {
     Refused(OperatorFactRefusal),
+    /// The call asked only for a review-by time to be set, moved or
+    /// cleared, and the store's write gate holds what this member writes
+    /// for review: nothing was changed. Carries the gate's reason. A typed
+    /// tool error, as [`OperatorFactRefusal`] is.
+    ReviewByHeld(String),
+    /// The call asked only for a review-by time to be set, moved or
+    /// cleared, and the realm's storage of the times is of a later version
+    /// than this build knows: nothing was changed. A typed tool error.
+    ReviewByStorageLater {
+        stored_version: i64,
+        known_version: i64,
+    },
     Failed(String),
+}
+
+/// The typed `kind` of the tool error for [`MemoryToolFailure::ReviewByHeld`].
+const REVIEW_BY_HELD_KIND: &str = "review_by_held";
+
+/// The typed `kind` of the tool error for
+/// [`MemoryToolFailure::ReviewByStorageLater`].
+const REVIEW_BY_STORAGE_LATER_KIND: &str = "review_by_storage_later";
+
+/// The typed tool error for a review-by time that the realm's storage, of
+/// a later version than this build knows, does not take. It names the two
+/// versions and nothing of the record the call named.
+fn review_by_storage_later_tool_error(
+    stored_version: i64,
+    known_version: i64,
+) -> meerkat_core::ToolError {
+    meerkat_core::ToolError::execution_failed_with_data(
+        format!(
+            "No review-by time was set, moved or cleared: {}. Nothing was changed.",
+            review_by_later_storage_sentence(stored_version, known_version)
+        ),
+        serde_json::json!({
+            "kind": REVIEW_BY_STORAGE_LATER_KIND,
+            "retryable": false,
+            "stored_version": stored_version,
+            "known_version": known_version,
+        }),
+    )
+}
+
+/// The typed tool error for a review-by time the write gate holds. The
+/// message names the gate's reason and nothing of the record the call
+/// named.
+fn review_by_held_tool_error(reason: &str) -> meerkat_core::ToolError {
+    meerkat_core::ToolError::execution_failed_with_data(
+        format!(
+            "No review-by time was set, moved or cleared: this session's memory writes are held \
+             for review ({reason}), and a review-by time has no held form. Nothing was changed."
+        ),
+        serde_json::json!({
+            "kind": REVIEW_BY_HELD_KIND,
+            "retryable": false,
+        }),
+    )
 }
 
 impl From<String> for MemoryToolFailure {
@@ -1429,7 +1992,9 @@ fn memory_tool_description() -> String {
      Durable identity-scoped memory: remember, update, forget, recall, and propose_to_mob. \
      Records persist across session resets and respawns and are injected into future builds. \
      Protocol: check your injected memory index first and prefer `update` on an existing \
-     record id over writing a near-duplicate; keep one fact per record; write `description` \
+     record id over writing a near-duplicate (an update passes only the fields that change; the \
+     record keeps the others and its id, and `recall` with `memory_id` reads it whole); keep one \
+     fact per record; write `description` \
      for future retrieval; set `epistemic` to \"operator_said\" when the operator told you the \
      fact (with operator memory on, such a fact is filed only for the person whose own message \
      started the run), \"observed\" (default) when you inferred or observed it yourself, or \
@@ -1454,25 +2019,25 @@ fn memory_tool_input_schema() -> serde_json::Value {
             },
             "title": {
                 "type": "string",
-                "description": "Short title (remember/update/propose_to_mob)."
+                "description": "Short title (required for remember/propose_to_mob; in update, only to change it)."
             },
             "body": {
                 "type": "string",
-                "description": "The fact itself (remember/update/propose_to_mob)."
+                "description": "The fact itself (required for remember/propose_to_mob; in update, only to change it)."
             },
             "description": {
                 "type": "string",
-                "description": "One-line retrieval hook written for your future self's selector."
+                "description": "One-line retrieval hook written for your future self's selector (in update, only to change it)."
             },
             "tags": {
                 "type": "array",
                 "items": {"type": "string"},
-                "description": "Optional lowercase tags."
+                "description": "Optional lowercase tags (in update, the new list of tags)."
             },
             "kind": {
                 "type": "string",
                 "enum": ["preference", "fact", "gotcha", "procedure", "relationship", "open_loop", "reference"],
-                "description": "Record kind (default: fact)."
+                "description": "Record kind (default: fact; in update, only to change it)."
             },
             "epistemic": {
                 "type": "string",
@@ -1483,9 +2048,13 @@ fn memory_tool_input_schema() -> serde_json::Value {
                 "type": "string",
                 "description": "What you checked and how (required with epistemic=verified_claim)."
             },
+            "review_by": {
+                "type": "string",
+                "description": "When the record is due for a second look (remember/update): an RFC 3339 date such as 2027-03-01 (the end of that day, UTC) or date-time such as 2027-03-01T09:00:00Z. A record past its time is still recalled, after the records that are not past theirs. In update it may be the only field, and \"none\" clears it."
+            },
             "memory_id": {
                 "type": "string",
-                "description": "Target record id (update/forget)."
+                "description": "The record's id (update/forget; in recall, to read that one record whole). A record keeps its id across updates."
             },
             "query_text": {
                 "type": "string",
@@ -1502,6 +2071,9 @@ fn memory_tool_input_schema() -> serde_json::Value {
     })
 }
 
+/// The durable key of the recorder's `memory` tool in its provenance.
+const RECORDER_TOOL_SOURCE_ID: &str = "mobkit_agent_memory";
+
 fn memory_tool_def() -> meerkat_core::ToolDef {
     meerkat_core::ToolDef {
         audience: Default::default(),
@@ -1512,10 +2084,103 @@ fn memory_tool_def() -> meerkat_core::ToolDef {
             kind: meerkat_core::types::ToolSourceKind::Memory,
             // A durable key, not a name: persisted session visibility
             // witnesses match on it, so it is unchanged by the 0.9 rename.
-            source_id: meerkat_core::types::ToolSourceId::new("mobkit_agent_memory"),
+            source_id: meerkat_core::types::ToolSourceId::new(RECORDER_TOOL_SOURCE_ID),
             artifact: None,
         }),
     }
+}
+
+/// What the description of a `memory` tool gains with the two actions over
+/// the usage audit's verdicts: it follows the description every `memory`
+/// tool has.
+const VERDICT_REVIEW_DESCRIPTION: &str = " `verdicts` lists, in pages, the records of yours that \
+     the memory steward's usage audit judged dead weight (put into your turns while no reply \
+     depended on them), each whole with its usage figures; pass its `next_cursor` back as \
+     `cursor` to read on. Answer each one: `update` it, `forget` it, or `keep` it with a \
+     `reason`. Each of the three settles the verdict.";
+
+/// What the description of `review_by` gains in a `memory` tool with the
+/// two actions over the usage audit's verdicts. The tool's description
+/// says that an `update` settles a verdict; one that names only a time
+/// rewrites nothing and settles none.
+const REVIEW_BY_SETTLES_NO_VERDICT: &str = " An update that names only `review_by` does not \
+     rewrite the record, so it settles no verdict on it.";
+
+/// The input schema of a `memory` tool with the two actions over the usage
+/// audit's verdicts: [`memory_tool_input_schema`] with their two names
+/// among the actions, their two arguments, and the three arguments they
+/// share with or bear on other actions described for them too. Everything
+/// else is that schema's.
+fn memory_tool_input_schema_with_verdict_review() -> serde_json::Value {
+    let mut schema = memory_tool_input_schema();
+    let Some(properties) = schema
+        .get_mut("properties")
+        .and_then(serde_json::Value::as_object_mut)
+    else {
+        return schema;
+    };
+    if let Some(actions) = properties
+        .get_mut("action")
+        .and_then(|action| action.get_mut("enum"))
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        actions.push("verdicts".into());
+        actions.push("keep".into());
+    }
+    for (argument, description) in [
+        (
+            "memory_id",
+            "The record's id (update/forget/keep; in recall, to read that one record whole). A \
+             record keeps its id across updates.",
+        ),
+        (
+            "max_entries",
+            "Recall result cap; in verdicts, the page size.",
+        ),
+    ] {
+        if let Some(described) = properties
+            .get_mut(argument)
+            .and_then(|argument| argument.get_mut("description"))
+        {
+            *described = description.into();
+        }
+    }
+    // An update that names only a review-by time writes no new version of
+    // the record, so it is no answer to a verdict: a tool that has the
+    // verdicts says so where it describes the time.
+    if let Some(serde_json::Value::String(described)) = properties
+        .get_mut("review_by")
+        .and_then(|argument| argument.get_mut("description"))
+    {
+        described.push_str(REVIEW_BY_SETTLES_NO_VERDICT);
+    }
+    properties.insert(
+        "cursor".to_string(),
+        serde_json::json!({
+            "type": "string",
+            "description": "Where the last `verdicts` page ended: its `next_cursor`, as it was \
+                            given. Omit to read from the start."
+        }),
+    );
+    properties.insert(
+        "reason".to_string(),
+        serde_json::json!({
+            "type": "string",
+            "description": "Why the record is kept (required for keep)."
+        }),
+    );
+    schema
+}
+
+/// The `memory` tool with the two actions over the usage audit's verdicts
+/// (`verdicts`, `keep`): [`memory_tool_def`] with the sentence that says
+/// what they do and the schema that takes them. Its name and its provenance
+/// are that tool's, so a session's record of the tool names both.
+fn memory_tool_def_with_verdict_review() -> meerkat_core::ToolDef {
+    let mut def = memory_tool_def();
+    def.description.push_str(VERDICT_REVIEW_DESCRIPTION);
+    def.input_schema = memory_tool_input_schema_with_verdict_review();
+    def
 }
 
 #[derive(Deserialize)]
@@ -1537,11 +2202,82 @@ struct MemoryToolArgs {
     #[serde(default)]
     verification_evidence: Option<String>,
     #[serde(default)]
+    review_by: Option<String>,
+    #[serde(default)]
     memory_id: Option<String>,
     #[serde(default)]
     query_text: Option<String>,
     #[serde(default)]
     max_entries: Option<usize>,
+}
+
+/// What a `verdicts` or a `keep` call names beside the arguments every
+/// `memory` call can name.
+#[derive(Default)]
+struct VerdictReviewArgs {
+    cursor: Option<String>,
+    reason: Option<String>,
+}
+
+/// The arguments of a call of a `memory` tool that has the two actions over
+/// the usage audit's verdicts: [`MemoryToolArgs`] and theirs. A tool
+/// without the two actions takes [`MemoryToolArgs`] alone, and refuses
+/// theirs as it refuses any name it does not know.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MemoryToolArgsWithVerdictReview {
+    action: String,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    tags: Option<Vec<String>>,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    epistemic: Option<String>,
+    #[serde(default)]
+    verification_evidence: Option<String>,
+    #[serde(default)]
+    review_by: Option<String>,
+    #[serde(default)]
+    memory_id: Option<String>,
+    #[serde(default)]
+    query_text: Option<String>,
+    #[serde(default)]
+    max_entries: Option<usize>,
+    #[serde(default)]
+    cursor: Option<String>,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+impl MemoryToolArgsWithVerdictReview {
+    fn split(self) -> (MemoryToolArgs, VerdictReviewArgs) {
+        (
+            MemoryToolArgs {
+                action: self.action,
+                title: self.title,
+                body: self.body,
+                description: self.description,
+                tags: self.tags,
+                kind: self.kind,
+                epistemic: self.epistemic,
+                verification_evidence: self.verification_evidence,
+                review_by: self.review_by,
+                memory_id: self.memory_id,
+                query_text: self.query_text,
+                max_entries: self.max_entries,
+            },
+            VerdictReviewArgs {
+                cursor: self.cursor,
+                reason: self.reason,
+            },
+        )
+    }
 }
 
 /// Per-build Recorder state (§8.2). One instance per materialized member;
@@ -1555,6 +2291,10 @@ pub(crate) struct MemoryRecorder {
     mob: Option<String>,
     /// Where the member's own records are kept.
     keeping: RecorderKeeping,
+    /// Whether the tool has the two actions over the usage audit's verdicts
+    /// on the member's own records (`verdicts`, `keep`): its composition
+    /// offers them and the provider keeps such verdicts.
+    verdict_review: bool,
 }
 
 /// Where a recorder keeps its member's own records. The author of every
@@ -1613,6 +2353,57 @@ impl MemoryRecorder {
             identity,
             mob,
             keeping: RecorderKeeping::Fixed(MemberMemoryKept::UnderItsName),
+            verdict_review: false,
+        }
+    }
+
+    /// This recorder, with the two actions over the usage audit's verdicts
+    /// on the member's own records (`verdicts` and `keep`) when `offered`
+    /// and the provider keeps such verdicts. A composition offers them
+    /// where the memory steward is enabled, which alone queues a verdict;
+    /// a recorder that is not offered them serves the `memory` tool as it
+    /// is without them ([`memory_tool_def`]), and so does a rebinding
+    /// recorder ([`RecorderToolDispatcher::rebinding`]).
+    pub(crate) fn offering_verdict_review(mut self, offered: bool) -> Self {
+        self.verdict_review = offered && self.provider.supports_verdict_review();
+        self
+    }
+
+    /// The `memory` tool this recorder serves.
+    fn tool_def(&self) -> meerkat_core::ToolDef {
+        if self.verdict_review {
+            memory_tool_def_with_verdict_review()
+        } else {
+            memory_tool_def()
+        }
+    }
+
+    /// The arguments of a `memory` call: the ones every `memory` tool
+    /// takes, and the two a tool with the actions over verdicts takes
+    /// beside them. A tool without those actions reads the call as it
+    /// always did, and refuses their arguments as names it does not know.
+    fn call_args(
+        &self,
+        call: meerkat_core::types::ToolCallView<'_>,
+    ) -> Result<(MemoryToolArgs, VerdictReviewArgs), serde_json::Error> {
+        if self.verdict_review {
+            call.parse_args::<MemoryToolArgsWithVerdictReview>()
+                .map(MemoryToolArgsWithVerdictReview::split)
+        } else {
+            call.parse_args::<MemoryToolArgs>()
+                .map(|args| (args, VerdictReviewArgs::default()))
+        }
+    }
+
+    /// What a call is told whose action this recorder's tool does not have.
+    fn unknown_action(&self, action: &str) -> String {
+        if self.verdict_review {
+            format!(
+                "unknown action '{action}' (expected remember, update, forget, recall, \
+                 propose_to_mob, verdicts, or keep)"
+            )
+        } else {
+            unknown_memory_action(action)
         }
     }
 
@@ -1681,7 +2472,12 @@ impl MemoryRecorder {
                 self.mob_scope().ok_or_else(propose_outside_mob)?,
                 meerkat_core::MemoryOperation::Propose,
             ),
-            other => return Err(unknown_memory_action(other)),
+            // The open verdicts on the member's own records are read from
+            // the scope those records are kept in, and a keep answers one
+            // there.
+            "verdicts" if self.verdict_review => (own_scope, meerkat_core::MemoryOperation::Read),
+            "keep" if self.verdict_review => (own_scope, meerkat_core::MemoryOperation::Write),
+            other => return Err(self.unknown_action(other)),
         };
         Ok(meerkat_core::ToolOperationTarget::MemoryOperation {
             scope: scope.operation_scope_ref(),
@@ -1715,35 +2511,8 @@ impl MemoryRecorder {
                 .ok_or_else(|| format!("unknown record kind '{kind}'"))?,
         };
         let mut tags = args.tags.clone().unwrap_or_default();
-        let verification = match args.epistemic.as_deref().unwrap_or("observed") {
-            "observed" => None,
-            // Epistemic attribution, not a tier: recorded as a tag on the
-            // record so recall and the steward see the claim's nature.
-            "operator_said" => {
-                tags.push("epistemic:operator_said".to_string());
-                None
-            }
-            // A verification CLAIM in provenance (§10.2). The trust tier
-            // stays AgentObserved; the upgrade to AgentVerified is a
-            // steward-only staged op after evidence review.
-            "verified_claim" => {
-                let checked = args
-                    .verification_evidence
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|evidence| !evidence.is_empty())
-                    .ok_or_else(|| {
-                        "`verification_evidence` is required with epistemic=\"verified_claim\": \
-                         describe what you checked"
-                            .to_string()
-                    })?;
-                Some(crate::memory::records::VerificationClaim {
-                    checked: checked.to_string(),
-                    evidence: Vec::new(),
-                })
-            }
-            other => return Err(format!("unknown epistemic status '{other}'")),
-        };
+        let (epistemic_tag, verification) = epistemic_marks(args)?;
+        tags.extend(epistemic_tag);
         Ok(NewMemoryRecord {
             kind,
             title,
@@ -1755,6 +2524,43 @@ impl MemoryRecorder {
             body,
             tags,
             evidence: Vec::new(),
+            verification,
+        })
+    }
+
+    /// The field-level edit an `update` call names: each of title, body,
+    /// description, tags and kind it passes, and what its `epistemic` adds.
+    /// A title or body it passes is not empty.
+    fn record_edit(
+        &self,
+        args: &MemoryToolArgs,
+    ) -> Result<crate::memory::records::MemoryRecordEdit, String> {
+        let title = args.title.as_deref().map(compact_whitespace);
+        if title.as_deref().is_some_and(str::is_empty) {
+            return Err("`title` must not be empty when an update names it".to_string());
+        }
+        let body = args.body.as_deref().map(|body| body.trim().to_string());
+        if body.as_deref().is_some_and(str::is_empty) {
+            return Err("`body` must not be empty when an update names it".to_string());
+        }
+        let kind = match args.kind.as_deref() {
+            None => None,
+            Some(kind) => Some(
+                crate::memory::records::MemoryKind::parse(kind)
+                    .ok_or_else(|| format!("unknown record kind '{kind}'"))?,
+            ),
+        };
+        let (epistemic_tag, verification) = match args.epistemic {
+            None => (None, None),
+            Some(_) => epistemic_marks(args)?,
+        };
+        Ok(crate::memory::records::MemoryRecordEdit {
+            kind,
+            title,
+            description: args.description.as_deref().map(compact_whitespace),
+            body,
+            tags: args.tags.clone(),
+            added_tags: epistemic_tag.into_iter().collect(),
             verification,
         })
     }
@@ -1774,6 +2580,262 @@ impl MemoryRecorder {
                 receipt.memory_id
             ),
         }
+    }
+
+    /// The second step of a `remember` or an `update` that names a
+    /// review-by time: set, move or clear the time of the record `receipt`
+    /// names, and say in `message` what became of it. The record write is
+    /// done by then and stays done; a time that could not be stored is
+    /// never passed over in silence, so the answer says that the record is
+    /// stored and its time is not, and why.
+    ///
+    /// A record that landed held for review takes no time: the write gate
+    /// holds what this member writes, and a time has no held form.
+    async fn apply_review_by(
+        &self,
+        scope: &MemoryScope,
+        receipt: &AuthoredWriteReceipt,
+        asked: ReviewByAsk,
+        message: &mut String,
+    ) {
+        let review_by_ms = match asked {
+            ReviewByAsk::Keep => return,
+            ReviewByAsk::Clear => None,
+            ReviewByAsk::Set(at_ms) => Some(at_ms),
+        };
+        if matches!(
+            receipt.status,
+            crate::memory::records::RecordStatus::Quarantined { .. }
+        ) {
+            message.push_str(
+                " Its review-by time was NOT changed: a write that is held for review sets, \
+                 moves and clears no review-by time.",
+            );
+            return;
+        }
+        let outcome = self
+            .provider
+            .set_review_by(scope, &receipt.memory_id, review_by_ms, self.author())
+            .await;
+        match outcome {
+            Ok(ReviewByOutcome::Set {
+                review_by_ms: Some(at_ms),
+                ..
+            }) => {
+                message.push_str(&format!(
+                    " It is due for review by {}.",
+                    review_by_text(at_ms)
+                ));
+            }
+            Ok(ReviewByOutcome::Set {
+                review_by_ms: None, ..
+            }) => message.push_str(" It has no review-by time now."),
+            Ok(ReviewByOutcome::Held { reason }) => {
+                message.push_str(&format!(
+                    " Its review-by time was NOT changed: this session's memory writes are held \
+                     for review ({reason})."
+                ));
+            }
+            Ok(ReviewByOutcome::LaterStorage {
+                stored_version,
+                known_version,
+            }) => {
+                message.push_str(&format!(
+                    " Its review-by time was NOT changed: {}.",
+                    review_by_later_storage_sentence(stored_version, known_version)
+                ));
+            }
+            Err(err) => {
+                message.push_str(&format!(" Its review-by time was NOT stored: {err}."));
+            }
+        }
+    }
+
+    /// An `update` that names a review-by time and no field: the time of
+    /// the record `memory_id` names is set, moved or cleared, and no
+    /// revision is written. Where the write gate holds what this member
+    /// writes, nothing changes and the refusal is typed
+    /// ([`MemoryToolFailure::ReviewByHeld`]).
+    async fn set_review_by_alone(
+        &self,
+        scope: &MemoryScope,
+        memory_id: &str,
+        asked: ReviewByAsk,
+    ) -> Result<String, MemoryToolFailure> {
+        let review_by_ms = match asked {
+            ReviewByAsk::Keep | ReviewByAsk::Clear => None,
+            ReviewByAsk::Set(at_ms) => Some(at_ms),
+        };
+        let outcome = self
+            .provider
+            .set_review_by(scope, memory_id, review_by_ms, self.author())
+            .await
+            .map_err(|err| err.to_string())?;
+        match outcome {
+            ReviewByOutcome::Set {
+                record_id,
+                review_by_ms: Some(at_ms),
+            } => Ok(format!(
+                "Memory {record_id} is due for review by {}. A record past its review-by time \
+                 is still recalled, after the records that are not past theirs.",
+                review_by_text(at_ms)
+            )),
+            ReviewByOutcome::Set {
+                record_id,
+                review_by_ms: None,
+            } => Ok(format!("Memory {record_id} has no review-by time now.")),
+            ReviewByOutcome::Held { reason } => Err(MemoryToolFailure::ReviewByHeld(reason)),
+            ReviewByOutcome::LaterStorage {
+                stored_version,
+                known_version,
+            } => Err(MemoryToolFailure::ReviewByStorageLater {
+                stored_version,
+                known_version,
+            }),
+        }
+    }
+
+    /// `receipt` under the id of the record its revision belongs to (a
+    /// remembered fact the store already holds answers with that record). A
+    /// provider that keeps no revisions, or cannot say, leaves the id: a
+    /// revision's id names its record too.
+    async fn under_its_record_id(
+        &self,
+        scope: &MemoryScope,
+        mut receipt: AuthoredWriteReceipt,
+    ) -> AuthoredWriteReceipt {
+        if self.provider.supports_whole_records()
+            && let Ok(record_ids) = self
+                .provider
+                .record_ids(scope.realm(), std::slice::from_ref(&receipt.memory_id))
+                .await
+            && let [record_id] = record_ids.as_slice()
+        {
+            receipt.memory_id = record_id.clone();
+        }
+        receipt
+    }
+
+    /// §9.2: an explicit pull is the strongest mechanical usefulness signal,
+    /// counted on the revisions that were read. Telemetry never fails the
+    /// read.
+    async fn mark_explicit_recall(&self, revisions: &[MemoryId]) {
+        if revisions.is_empty() {
+            return;
+        }
+        if let Err(err) = self
+            .provider
+            .mark_usage(revisions, UsageEvent::ExplicitRecall)
+            .await
+        {
+            tracing::debug!(error = %err, "recorder recall usage marking skipped");
+        }
+    }
+
+    /// One record as the `recall` action renders it: the whole record under
+    /// its record id.
+    fn render_whole_record(whole: &crate::memory::records::WholeMemoryRecord) -> serde_json::Value {
+        Self::render_record_under(&whole.record_id, &whole.record)
+    }
+
+    /// The revision `record` of a record, rendered whole under `record_id`.
+    fn render_record_under(
+        record_id: &str,
+        record: &crate::memory::records::MemoryRecord,
+    ) -> serde_json::Value {
+        let mut rendered = serde_json::json!({
+            "memory_id": record_id,
+            "kind": record.kind.as_str(),
+            "title": record.title,
+            "description": record.description,
+            "body": record.body,
+            "tags": record.tags,
+            "trust": record.trust.as_str(),
+            "updated_at_ms": record.updated_at_ms,
+        });
+        if let (Some(fields), Some(claim)) =
+            (rendered.as_object_mut(), &record.provenance.verification)
+        {
+            fields.insert(
+                "verification_evidence".to_string(),
+                serde_json::Value::String(claim.checked.clone()),
+            );
+        }
+        rendered
+    }
+
+    /// One record under an open verdict as the `verdicts` action renders
+    /// it: the whole record under its record id, as `recall` renders it,
+    /// with when it was first written, how it was used, and what the usage
+    /// audit judged, when and how often. The audit's own words about the
+    /// record are left out: a model wrote them over transcripts that can
+    /// hold untrusted content, and a verdict records nothing that says its
+    /// words are free of it.
+    fn render_record_under_verdict(
+        under: &crate::memory::verdicts::RecordUnderVerdict,
+    ) -> serde_json::Value {
+        let mut rendered = Self::render_record_under(&under.record_id, &under.record);
+        let usage = &under.record.usage;
+        let judged_at = under.verdicts.iter().map(|verdict| verdict.created_at_ms);
+        if let Some(fields) = rendered.as_object_mut() {
+            fields.insert(
+                "created_at_ms".to_string(),
+                under.first_written_at_ms.into(),
+            );
+            fields.insert(
+                "usage".to_string(),
+                serde_json::json!({
+                    "injected_count": usage.injected_count,
+                    "turn_injections": under.turn_injections,
+                    "last_injected_at_ms": usage.last_injected_at_ms,
+                    "explicit_recall_count": usage.explicit_recall_count,
+                    "last_recalled_at_ms": usage.last_recalled_at_ms,
+                    "judged_useful_count": usage.judged_useful_count,
+                }),
+            );
+            fields.insert(
+                "verdict".to_string(),
+                serde_json::json!({
+                    "verdict": crate::memory::verdicts::DEAD_WEIGHT_VERDICT,
+                    "times_judged": under.verdicts.len(),
+                    "first_judged_at_ms": judged_at.clone().min(),
+                    "last_judged_at_ms": judged_at.max(),
+                }),
+            );
+        }
+        rendered
+    }
+
+    /// The review-by times of the records of `scope`, by record id. A
+    /// provider that keeps none answers none.
+    async fn review_by_times(
+        &self,
+        scope: &MemoryScope,
+    ) -> Result<std::collections::HashMap<MemoryId, u64>, String> {
+        Ok(self
+            .provider
+            .review_by_of(scope)
+            .await
+            .map_err(|err| err.to_string())?
+            .into_iter()
+            .map(|time| (time.record_id, time.review_by_ms))
+            .collect())
+    }
+
+    /// `rendered`, a record as a recall shows it, with its review-by time
+    /// where it holds one. A record that holds none is shown as it always
+    /// was.
+    fn with_review_by(
+        mut rendered: serde_json::Value,
+        review_by_ms: Option<&u64>,
+    ) -> serde_json::Value {
+        if let (Some(fields), Some(at_ms)) = (rendered.as_object_mut(), review_by_ms) {
+            fields.insert(
+                "review_by".to_string(),
+                serde_json::Value::String(review_by_text(*at_ms)),
+            );
+        }
+        rendered
     }
 
     /// Whether this call files a person's own fact while operator memory is
@@ -1829,34 +2891,100 @@ impl MemoryRecorder {
     async fn handle(
         &self,
         args: MemoryToolArgs,
+        review: VerdictReviewArgs,
         operator_requester: Option<&meerkat_core::PrincipalRef>,
     ) -> Result<String, MemoryToolFailure> {
         // Every action reads or writes the scope the member's own records
         // are kept in, or answers why it reaches none.
         let own_scope = self.own_scope()?;
+        // A review-by time is set, moved and cleared by `remember` and
+        // `update` alone. Every other action refuses a call that names one
+        // before it does anything: the actions this tool has, with or
+        // without the two over the usage audit's verdicts, and any it
+        // gains. A time is never taken and dropped.
+        if args.review_by.is_some() && !matches!(args.action.as_str(), "remember" | "update") {
+            return Err(format!(
+                "`review_by` is set with action \"remember\" or \"update\"; action \"{}\" takes \
+                 none, and nothing was done",
+                args.action
+            )
+            .into());
+        }
         match args.action.as_str() {
             "remember" => {
+                // The time is read first: a call whose `review_by` cannot be
+                // read stores nothing.
+                let review_by = review_by_ask(&args)?;
                 let record = self.new_record(&args, "remember")?;
                 if self.files_person_fact(&args) {
+                    if review_by != ReviewByAsk::Keep {
+                        return Err(REVIEW_BY_NOT_ON_A_PERSONS_FACT.to_string().into());
+                    }
                     return self.file_person_fact(record, operator_requester).await;
+                }
+                if review_by == ReviewByAsk::Clear {
+                    return Err(
+                        "`review_by` \"none\" clears a record's review-by time, and a new record \
+                         has none: nothing was stored"
+                            .to_string()
+                            .into(),
+                    );
                 }
                 let receipt = self
                     .provider
                     .remember_authored(&own_scope, record, self.author())
                     .await
                     .map_err(|err| err.to_string())?;
-                Ok(self.describe_receipt("Stored", &receipt))
+                let receipt = self.under_its_record_id(&own_scope, receipt).await;
+                let mut message = self.describe_receipt("Stored", &receipt);
+                self.apply_review_by(&own_scope, &receipt, review_by, &mut message)
+                    .await;
+                Ok(message)
             }
             "update" => {
                 if self.files_person_fact(&args) {
                     return Err(OperatorFactRefusal::Update.into());
                 }
+                let review_by = review_by_ask(&args)?;
                 let prior = args
                     .memory_id
                     .as_deref()
                     .map(str::trim)
                     .filter(|id| !id.is_empty())
                     .ok_or_else(|| "`memory_id` is required for action \"update\"".to_string())?;
+                if self.provider.supports_whole_records() {
+                    // A field-level edit: the fields the call names change,
+                    // the others stay, and the record keeps its id.
+                    let edit = self.record_edit(&args)?;
+                    if edit.is_empty() {
+                        // A call that names a review-by time and no field
+                        // changes that time alone: no revision is written.
+                        return match review_by {
+                            ReviewByAsk::Keep => Err("an update names at least one field to \
+                                                      change: `title`, `body`, `description`, \
+                                                      `tags`, `kind`, `review_by`, or an \
+                                                      `epistemic` other than \"observed\""
+                                .to_string()
+                                .into()),
+                            asked => self.set_review_by_alone(&own_scope, prior, asked).await,
+                        };
+                    }
+                    let receipt = self
+                        .provider
+                        .edit_authored(&own_scope, prior, edit, self.author())
+                        .await
+                        .map_err(|err| err.to_string())?;
+                    let mut message = self.describe_receipt("Updated", &receipt);
+                    if matches!(
+                        receipt.status,
+                        crate::memory::records::RecordStatus::Quarantined { .. }
+                    ) {
+                        message.push_str(" The record keeps its content until review.");
+                    }
+                    self.apply_review_by(&own_scope, &receipt, review_by, &mut message)
+                        .await;
+                    return Ok(message);
+                }
                 let record = self.new_record(&args, "update")?;
                 let receipt = self
                     .provider
@@ -1870,6 +2998,8 @@ impl MemoryRecorder {
                 ) {
                     message.push_str(" The prior record remains active until review.");
                 }
+                self.apply_review_by(&own_scope, &receipt, review_by, &mut message)
+                    .await;
                 Ok(message)
             }
             "forget" => {
@@ -1879,11 +3009,19 @@ impl MemoryRecorder {
                     .map(str::trim)
                     .filter(|id| !id.is_empty())
                     .ok_or_else(|| "`memory_id` is required for action \"forget\"".to_string())?;
-                let result = self
-                    .provider
-                    .forget_authored(&own_scope, memory_id, self.author())
-                    .await
-                    .map_err(|err| err.to_string())?;
+                // Where the provider keeps revisions, the id names the
+                // record: its active revision is forgotten, whichever
+                // revision's id the call holds.
+                let forgotten = if self.provider.supports_whole_records() {
+                    self.provider
+                        .forget_record_authored(&own_scope, memory_id, self.author())
+                        .await
+                } else {
+                    self.provider
+                        .forget_authored(&own_scope, memory_id, self.author())
+                        .await
+                };
+                let result = forgotten.map_err(|err| err.to_string())?;
                 if result.deleted {
                     Ok(format!(
                         "Forgot memory {}. It stops being injected immediately; text already in \
@@ -1895,6 +3033,29 @@ impl MemoryRecorder {
                 }
             }
             "recall" => {
+                // A recall by id reads one record, whole.
+                if self.provider.supports_whole_records()
+                    && let Some(memory_id) = args
+                        .memory_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|id| !id.is_empty())
+                {
+                    let whole = self
+                        .provider
+                        .read_whole(&own_scope, memory_id)
+                        .await
+                        .map_err(|err| err.to_string())?
+                        .ok_or_else(|| format!("memory {memory_id} was not found in your scope"))?;
+                    self.mark_explicit_recall(std::slice::from_ref(&whole.record.id))
+                        .await;
+                    let times = self.review_by_times(&own_scope).await?;
+                    return serde_json::to_string_pretty(&[Self::with_review_by(
+                        Self::render_whole_record(&whole),
+                        times.get(&whole.record_id),
+                    )])
+                    .map_err(|err| MemoryToolFailure::Failed(err.to_string()));
+                }
                 let max_entries = args
                     .max_entries
                     .unwrap_or(self.config.max_entries)
@@ -1918,6 +3079,35 @@ impl MemoryRecorder {
                     selection,
                     max_entries,
                 };
+                // Where the provider keeps revisions, each record is answered
+                // as a whole and under its record id.
+                if self.provider.supports_whole_records() {
+                    let records = self
+                        .provider
+                        .recall_whole(&own_scope, request)
+                        .await
+                        .map_err(|err| err.to_string())?;
+                    if records.is_empty() {
+                        return Ok("No matching memory records.".to_string());
+                    }
+                    let revisions: Vec<MemoryId> = records
+                        .iter()
+                        .map(|whole| whole.record.id.clone())
+                        .collect();
+                    self.mark_explicit_recall(&revisions).await;
+                    let times = self.review_by_times(&own_scope).await?;
+                    let rendered: Vec<serde_json::Value> = records
+                        .iter()
+                        .map(|whole| {
+                            Self::with_review_by(
+                                Self::render_whole_record(whole),
+                                times.get(&whole.record_id),
+                            )
+                        })
+                        .collect();
+                    return serde_json::to_string_pretty(&rendered)
+                        .map_err(|err| MemoryToolFailure::Failed(err.to_string()));
+                }
                 // A scope kept under an owner is no identity's: it is
                 // recalled as a scope, never as the request's identity,
                 // which would be the member's bare name.
@@ -1927,24 +3117,14 @@ impl MemoryRecorder {
                     self.provider.recall(request).await
                 };
                 let records = recalled.map_err(|err| err.to_string())?;
-                // §9.2: an explicit pull is the strongest mechanical
-                // usefulness signal. Telemetry never fails the read.
-                if !records.is_empty() {
-                    let ids: Vec<MemoryId> = records
-                        .iter()
-                        .map(|record| record.memory_id.clone())
-                        .collect();
-                    if let Err(err) = self
-                        .provider
-                        .mark_usage(&ids, UsageEvent::ExplicitRecall)
-                        .await
-                    {
-                        tracing::debug!(error = %err, "recorder recall usage marking skipped");
-                    }
-                }
                 if records.is_empty() {
                     return Ok("No matching memory records.".to_string());
                 }
+                let ids: Vec<MemoryId> = records
+                    .iter()
+                    .map(|record| record.memory_id.clone())
+                    .collect();
+                self.mark_explicit_recall(&ids).await;
                 let rendered: Vec<serde_json::Value> = records
                     .iter()
                     .map(|record| {
@@ -1982,8 +3162,230 @@ impl MemoryRecorder {
                      and commit it before it becomes shared memory."
                 ))
             }
-            other => Err(unknown_memory_action(other).into()),
+            "verdicts" if self.verdict_review => {
+                // The records of the member's own scope that an open verdict
+                // of the usage audit stands against, a page at a time. The
+                // read is no recall: it marks no usage on what it shows.
+                let after = match review
+                    .cursor
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|cursor| !cursor.is_empty())
+                {
+                    None => None,
+                    Some(cursor) => Some(
+                        crate::memory::verdicts::OpenVerdictCursor::decode(cursor).ok_or_else(
+                            || {
+                                "`cursor` is not one a `verdicts` page answered: pass a page's \
+                                 `next_cursor` as it was given, or omit it to read from the start"
+                                    .to_string()
+                            },
+                        )?,
+                    ),
+                };
+                let read_on = after.is_some();
+                let limit = args
+                    .max_entries
+                    .unwrap_or(self.config.max_entries)
+                    .clamp(1, crate::memory::verdicts::MAX_OPEN_VERDICTS_PAGE);
+                let page = self
+                    .provider
+                    .open_verdicts(&own_scope, after, limit)
+                    .await
+                    .map_err(|err| err.to_string())?;
+                if page.records.is_empty() {
+                    return Ok(if read_on {
+                        "No further record of yours is under an open verdict.".to_string()
+                    } else {
+                        "No record of yours is under an open verdict.".to_string()
+                    });
+                }
+                let records: Vec<serde_json::Value> = page
+                    .records
+                    .iter()
+                    .map(Self::render_record_under_verdict)
+                    .collect();
+                let rendered = serde_json::json!({
+                    "records": records,
+                    "next_cursor": page
+                        .next
+                        .as_ref()
+                        .map(crate::memory::verdicts::OpenVerdictCursor::encode),
+                });
+                serde_json::to_string_pretty(&rendered)
+                    .map_err(|err| MemoryToolFailure::Failed(err.to_string()))
+            }
+            "keep" if self.verdict_review => {
+                let memory_id = args
+                    .memory_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .ok_or_else(|| "`memory_id` is required for action \"keep\"".to_string())?;
+                let reason = review
+                    .reason
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|reason| !reason.is_empty())
+                    .ok_or_else(|| {
+                        "`reason` is required for action \"keep\": say why the record is kept"
+                            .to_string()
+                    })?;
+                // The id names the record, whichever revision's id the call
+                // holds; the answer is recorded as this member's.
+                let receipt = self
+                    .provider
+                    .keep_record(&own_scope, memory_id, reason, self.author())
+                    .await
+                    .map_err(|err| err.to_string())?
+                    .ok_or_else(|| format!("memory {memory_id} was not found in your scope"))?;
+                // A keep is this member's own judgment of its record, so it
+                // follows the rule of what the member writes: while that is
+                // held for review, the keep is not applied. The member is
+                // told so and why, as it is told of a write that was held.
+                if let Some(not_applied) = &receipt.not_applied {
+                    return Ok(match not_applied {
+                        crate::memory::verdicts::KeepNotApplied::WritesHeld { reason: held } => {
+                            format!(
+                                "Keep of memory {} NOT APPLIED: what you write to memory is \
+                                 held for review ({held}), and a keep is your own judgment of \
+                                 your record. No verdict was settled; it stays open for a \
+                                 person to review. Calling `keep` again changes nothing while \
+                                 your writes are held.",
+                                receipt.record_id
+                            )
+                        }
+                    });
+                }
+                if receipt.settled == 0 {
+                    Ok(format!(
+                        "Memory {} has no open verdict: nothing was settled.",
+                        receipt.record_id
+                    ))
+                } else {
+                    Ok(format!(
+                        "Kept memory {}: its open verdict is settled with your reason.",
+                        receipt.record_id
+                    ))
+                }
+            }
+            other => Err(self.unknown_action(other).into()),
         }
+    }
+}
+
+/// What a `memory` call's `review_by` asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReviewByAsk {
+    /// The call names no `review_by`: the record's time stays as it is.
+    Keep,
+    /// `"none"`: the record's time is cleared.
+    Clear,
+    /// The time to set or to move to, in milliseconds since the Unix epoch.
+    Set(u64),
+}
+
+/// The word of `review_by` that clears a record's review-by time.
+const REVIEW_BY_NONE: &str = "none";
+
+/// The refusal of a `remember` that files a person's own fact and names a
+/// review-by time: such a fact is a proposal to that person's operator
+/// memory, and a proposal carries no time.
+const REVIEW_BY_NOT_ON_A_PERSONS_FACT: &str = "An \"operator_said\" fact is filed as a proposal to the operator memory of the person who \
+     said it, and a proposal carries no review-by time: nothing was stored. File it without \
+     `review_by`.";
+
+/// What a call's `review_by` asks for: nothing where the call names none, a
+/// clear for `"none"`, and otherwise the time it names.
+///
+/// The time is an RFC 3339 date-time, or an RFC 3339 full date, which
+/// stands for the last millisecond of that day in UTC: a record that is to
+/// be looked at again by a day is due once that day is over, wherever its
+/// reader is.
+fn review_by_ask(args: &MemoryToolArgs) -> Result<ReviewByAsk, String> {
+    let Some(text) = args.review_by.as_deref() else {
+        return Ok(ReviewByAsk::Keep);
+    };
+    let text = text.trim();
+    if text.eq_ignore_ascii_case(REVIEW_BY_NONE) {
+        return Ok(ReviewByAsk::Clear);
+    }
+    let unreadable = || {
+        format!(
+            "`review_by` is an RFC 3339 date (2027-03-01), an RFC 3339 date-time \
+             (2027-03-01T09:00:00Z) or \"none\"; '{text}' is none of them, and nothing was done"
+        )
+    };
+    let at_ms = match chrono::DateTime::parse_from_rfc3339(text) {
+        Ok(at) => at.timestamp_millis(),
+        Err(_) => chrono::NaiveDate::parse_from_str(text, "%Y-%m-%d")
+            .ok()
+            .and_then(|day| day.and_hms_milli_opt(23, 59, 59, 999))
+            .map(|end_of_day| end_of_day.and_utc().timestamp_millis())
+            .ok_or_else(unreadable)?,
+    };
+    u64::try_from(at_ms)
+        .map(ReviewByAsk::Set)
+        .map_err(|_| "`review_by` names a time before 1970, and nothing was done".to_string())
+}
+
+/// `at_ms` as an RFC 3339 date-time in UTC: how a time is shown to a model.
+fn review_by_text(at_ms: u64) -> String {
+    i64::try_from(at_ms)
+        .ok()
+        .and_then(chrono::DateTime::<chrono::Utc>::from_timestamp_millis)
+        .map_or_else(
+            || format!("{at_ms} ms since 1970"),
+            |at| at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        )
+}
+
+/// What a call's `epistemic` adds to its record: the tag that records how
+/// the fact was learned, and the verification claim the call makes. A call
+/// that passes none is `observed`, which adds neither.
+fn epistemic_marks(
+    args: &MemoryToolArgs,
+) -> Result<
+    (
+        Option<String>,
+        Option<crate::memory::records::VerificationClaim>,
+    ),
+    String,
+> {
+    match args.epistemic.as_deref().unwrap_or("observed") {
+        "observed" => Ok((None, None)),
+        // Epistemic attribution, not a tier: recorded as a tag on the
+        // record so recall and the steward see the claim's nature.
+        "operator_said" => Ok((
+            Some(format!(
+                "{}operator_said",
+                crate::memory::records::EPISTEMIC_TAG_PREFIX
+            )),
+            None,
+        )),
+        // A verification CLAIM in provenance (§10.2). The trust tier
+        // stays AgentObserved; the upgrade to AgentVerified is a
+        // steward-only staged op after evidence review.
+        "verified_claim" => {
+            let checked = args
+                .verification_evidence
+                .as_deref()
+                .map(str::trim)
+                .filter(|evidence| !evidence.is_empty())
+                .ok_or_else(|| {
+                    "`verification_evidence` is required with epistemic=\"verified_claim\": \
+                     describe what you checked"
+                        .to_string()
+                })?;
+            Ok((
+                None,
+                Some(crate::memory::records::VerificationClaim {
+                    checked: checked.to_string(),
+                    evidence: Vec::new(),
+                }),
+            ))
+        }
+        other => Err(format!("unknown epistemic status '{other}'")),
     }
 }
 
@@ -2045,13 +3447,52 @@ pub(crate) enum ReboundMemory<'a> {
     Untouched,
 }
 
+/// The `memory` tool of the tools a rebinding recorder wraps, as they are
+/// at one read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InnerMemory {
+    /// The wrapped tools hold no `memory` tool.
+    None,
+    /// The wrapped tools hold a recorder's `memory` tool: the one this
+    /// module's recorders serve ([`memory_tool_def`]), another member's.
+    Recorder,
+    /// The wrapped tools hold another tool of that name: a host's own.
+    Other,
+}
+
+impl InnerMemory {
+    /// The `memory` tool among `tools`: a recorder's by its provenance
+    /// (the kind and the durable key [`memory_tool_def`] gives it).
+    fn of(tools: &[Arc<meerkat_core::ToolDef>]) -> Self {
+        let Some(tool) = tools
+            .iter()
+            .find(|tool| tool.name.as_ref() == MEMORY_TOOL_NAME)
+        else {
+            return Self::None;
+        };
+        let a_recorders = tool.provenance.as_ref().is_some_and(|provenance| {
+            provenance.kind == meerkat_core::types::ToolSourceKind::Memory
+                && provenance.source_id.as_str() == RECORDER_TOOL_SOURCE_ID
+        });
+        if a_recorders {
+            Self::Recorder
+        } else {
+            Self::Other
+        }
+    }
+
+    /// Whether the wrapped tools hold a `memory` tool at all.
+    pub(crate) fn held(self) -> bool {
+        self != Self::None
+    }
+}
+
 /// Decides, at each read of a member's tools, what a rebinding recorder
 /// does with the `memory` tool: a recorder that is bound after the member
 /// was built is served from the read at which it can be built.
 pub(crate) trait ReboundRecorder: Send + Sync {
-    /// `inner_holds_memory`: whether the wrapped tools hold a `memory` tool
-    /// of their own now.
-    fn memory(&self, inner_holds_memory: bool) -> ReboundMemory<'_>;
+    /// `inner`: the `memory` tool the wrapped tools hold now.
+    fn memory(&self, inner: InnerMemory) -> ReboundMemory<'_>;
 }
 
 static NEXT_RECORDER_EXECUTION_AUTHORITY_ID: AtomicU64 = AtomicU64::new(1);
@@ -2069,14 +3510,11 @@ impl RecorderToolDispatcher {
             .flatten()
     }
 
-    /// Whether the wrapped tools hold a `memory` tool of their own now.
-    fn inner_holds_memory(&self) -> bool {
-        self.inner.as_ref().is_some_and(|inner| {
-            inner
-                .tools()
-                .iter()
-                .any(|tool| tool.name.as_ref() == MEMORY_TOOL_NAME)
-        })
+    /// The `memory` tool the wrapped tools hold now.
+    fn inner_memory(&self) -> InnerMemory {
+        self.inner
+            .as_ref()
+            .map_or(InnerMemory::None, |inner| InnerMemory::of(&inner.tools()))
     }
 
     /// Whether this is a rebinding recorder whose composition binds no
@@ -2085,10 +3523,7 @@ impl RecorderToolDispatcher {
         match &self.binding {
             RecorderBinding::Composed { .. } => false,
             RecorderBinding::Rebound(late) => {
-                matches!(
-                    late.memory(self.inner_holds_memory()),
-                    ReboundMemory::Untouched
-                )
+                matches!(late.memory(self.inner_memory()), ReboundMemory::Untouched)
             }
         }
     }
@@ -2099,7 +3534,7 @@ impl RecorderToolDispatcher {
     fn recorder_now(&self) -> Option<&MemoryRecorder> {
         match &self.binding {
             RecorderBinding::Composed { recorder, .. } => Some(recorder),
-            RecorderBinding::Rebound(late) => match late.memory(self.inner_holds_memory()) {
+            RecorderBinding::Rebound(late) => match late.memory(self.inner_memory()) {
                 ReboundMemory::Own(recorder) => Some(recorder),
                 ReboundMemory::Withheld | ReboundMemory::Untouched => None,
             },
@@ -2112,10 +3547,14 @@ impl RecorderToolDispatcher {
         &self,
         call: meerkat_core::types::ToolCallView<'_>,
     ) -> Result<meerkat_core::ToolOperationTarget, String> {
-        let args: MemoryToolArgs = call.parse_args().map_err(|err| err.to_string())?;
-        self.recorder_now()
-            .ok_or_else(|| format!("no `{MEMORY_TOOL_NAME}` tool is offered"))?
-            .operation_target(&args.action)
+        let Some(recorder) = self.recorder_now() else {
+            // No recorder reads the call: its arguments are the ones every
+            // `memory` tool takes, and the tool is not offered.
+            let _: MemoryToolArgs = call.parse_args().map_err(|err| err.to_string())?;
+            return Err(format!("no `{MEMORY_TOOL_NAME}` tool is offered"));
+        };
+        let (args, _) = recorder.call_args(call).map_err(|err| err.to_string())?;
+        recorder.operation_target(&args.action)
     }
 
     /// Whether this recorder resolved `plan` for exactly the `memory` call's
@@ -2157,7 +3596,9 @@ impl RecorderToolDispatcher {
                 tools.push(tool.clone());
             }
         }
-        let memory_tool = Arc::new(memory_tool_def());
+        // The tool this recorder serves: with the two actions over the usage
+        // audit's verdicts where the recorder is offered them.
+        let memory_tool = Arc::new(recorder.tool_def());
         tools.push(Arc::clone(&memory_tool));
         Self::composed(
             inner,
@@ -2388,17 +3829,14 @@ impl meerkat_core::agent::AgentToolDispatcher for RecorderToolDispatcher {
             RecorderBinding::Rebound(late) => late,
         };
         let Some(inner) = self.inner.as_ref() else {
-            return match late.memory(false) {
+            return match late.memory(InnerMemory::None) {
                 ReboundMemory::Own(_) => Arc::from([Arc::clone(&self.memory_tool)]),
                 ReboundMemory::Withheld | ReboundMemory::Untouched => Arc::from([]),
             };
         };
         // One read of the wrapped tools decides the whole list.
         let wrapped = inner.tools();
-        let holds_memory = wrapped
-            .iter()
-            .any(|tool| tool.name.as_ref() == MEMORY_TOOL_NAME);
-        let own = match late.memory(holds_memory) {
+        let own = match late.memory(InnerMemory::of(&wrapped)) {
             ReboundMemory::Untouched => return wrapped,
             ReboundMemory::Own(_) => true,
             ReboundMemory::Withheld => false,
@@ -2500,12 +3938,12 @@ impl meerkat_core::agent::AgentToolDispatcher for RecorderToolDispatcher {
                 name: call.name.to_string(),
             });
         };
-        let args: MemoryToolArgs =
-            call.parse_args()
-                .map_err(|err| meerkat_core::error::ToolError::InvalidArguments {
-                    name: MEMORY_TOOL_NAME.to_string(),
-                    reason: err.to_string(),
-                })?;
+        let (args, review) = recorder.call_args(call).map_err(|err| {
+            meerkat_core::error::ToolError::InvalidArguments {
+                name: MEMORY_TOOL_NAME.to_string(),
+                reason: err.to_string(),
+            }
+        })?;
         // Governed work reaches memory only when its prepared authorization
         // names exactly this call's memory operation, so a wrapper that
         // forwards this dispatch but resolved its own plan never writes.
@@ -2523,11 +3961,26 @@ impl meerkat_core::agent::AgentToolDispatcher for RecorderToolDispatcher {
         } else {
             context.direct_requester()
         };
-        let (text, is_error) = match recorder.handle(args, operator_requester).await {
+        let (text, is_error) = match recorder.handle(args, review, operator_requester).await {
             Ok(text) => (text, false),
             Err(MemoryToolFailure::Failed(text)) => (text, true),
             // A person's own fact this run cannot file: a typed tool error.
             Err(MemoryToolFailure::Refused(refusal)) => return Err(refusal.to_tool_error()),
+            // A review-by time the write gate holds: a typed tool error.
+            Err(MemoryToolFailure::ReviewByHeld(reason)) => {
+                return Err(review_by_held_tool_error(&reason));
+            }
+            // A review-by time the realm's later storage does not take: a
+            // typed tool error.
+            Err(MemoryToolFailure::ReviewByStorageLater {
+                stored_version,
+                known_version,
+            }) => {
+                return Err(review_by_storage_later_tool_error(
+                    stored_version,
+                    known_version,
+                ));
+            }
         };
         Ok(meerkat_core::ToolResult {
             host_metadata: Default::default(),
@@ -2571,9 +4024,17 @@ pub(crate) fn normalize_config(mut config: AgentMemoryConfig) -> AgentMemoryConf
 /// the recency ordering, applied identically by the markdown store and the
 /// bundled SQLite store so `meta/agent_memory/recall` behaves the same
 /// regardless of backend.
+///
+/// `past_due` says which records hold a review-by time that has passed.
+/// Those records are placed after the others, and each of the two groups
+/// keeps the order it would have had; the bound is applied after that, so
+/// where a recall has no room for every record the ones past their time
+/// are the first it leaves out. A caller for which no record is past its
+/// time gets the order the selection always gave.
 pub(crate) fn select_recall_records(
     mut records: Vec<AgentMemoryRecord>,
     request: &AgentMemoryRecallRequest,
+    past_due: impl Fn(&AgentMemoryRecord) -> bool,
 ) -> Vec<AgentMemoryRecord> {
     if request.selection == AgentMemorySelection::Contextual {
         let terms = recall_query_terms(request);
@@ -2588,16 +4049,18 @@ pub(crate) fn select_recall_records(
             })
             .collect::<Vec<_>>();
         scored.sort_by(|(a_score, a), (b_score, b)| {
-            b_score
-                .cmp(a_score)
+            past_due(a)
+                .cmp(&past_due(b))
+                .then_with(|| b_score.cmp(a_score))
                 .then_with(|| b.updated_at_ms.cmp(&a.updated_at_ms))
                 .then_with(|| b.created_at_ms.cmp(&a.created_at_ms))
         });
         records = scored.into_iter().map(|(_, record)| record).collect();
     } else {
         records.sort_by(|a, b| {
-            b.updated_at_ms
-                .cmp(&a.updated_at_ms)
+            past_due(a)
+                .cmp(&past_due(b))
+                .then_with(|| b.updated_at_ms.cmp(&a.updated_at_ms))
                 .then_with(|| b.created_at_ms.cmp(&a.created_at_ms))
         });
     }
@@ -2783,20 +4246,138 @@ fn build_query_text(context: &AgentBuildContext, spec: &DurableAgentSpec) -> Opt
     (!text.is_empty()).then_some(text)
 }
 
-pub(crate) fn insert_terms(terms: &mut BTreeSet<String>, value: &str) {
-    for term in value
-        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
-        .map(str::trim)
-        .filter(|term| term.len() >= 3)
-        .filter(|term| !is_stopword(term))
-    {
-        terms.insert(term.to_ascii_lowercase());
+/// The fewest characters a word holds to be a term.
+const MIN_TERM_CHARS: usize = 3;
+
+/// The fewest characters a term holds to count where it is only a part of a
+/// longer word of a title or a body.
+const MIN_PARTIAL_TERM_CHARS: usize = 5;
+
+/// The form in which the words of a text are read and compared: lower case
+/// by Unicode's mapping, then canonically composed (NFC), so that a letter
+/// typed as a base letter and a combining mark is the letter typed as one
+/// character. A text of ASCII characters comes out as its ASCII lower case:
+/// the mapping is the same there, and composing changes nothing.
+///
+/// This is Unicode's lower-case mapping, not its case folding: "ß" and "ss"
+/// stay different. Compatibility forms (a full-width letter, a ligature) are
+/// not folded to the letters they stand for.
+fn matching_form(value: &str) -> String {
+    let lowered = value.to_lowercase();
+    let composed = match ComposingNormalizerBorrowed::new_nfc().normalize(&lowered) {
+        Cow::Borrowed(_) => None,
+        Cow::Owned(composed) => Some(composed),
+    };
+    composed.unwrap_or(lowered)
+}
+
+/// How a character takes part in the words of a text.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WordPart {
+    /// A letter of a script that writes spaces between its words. It opens
+    /// or continues a word of its script, and the marks after it are its.
+    Letter(Script),
+    /// A digit, `_` or `-`. It opens or continues a word of its script, and
+    /// no mark is its.
+    Joined(Script),
+    /// A combining mark or a joiner of letters: a part of a word only
+    /// directly after a letter of that word or after another such mark.
+    Mark,
+    /// Everything else stands between words. The letters of a script that
+    /// writes no spaces between its words (Chinese, Japanese, Thai and
+    /// others) are here: this reading cannot tell where their words end.
+    Separator,
+}
+
+/// The part `c` takes, by Unicode's `Word_Break` and `Script` properties.
+///
+/// ASCII letters, digits, `_` and `-` are parts of a Latin word, which keeps
+/// a word of them what it was when no other character could be part of a
+/// word: it ends where another script begins ("API" in "API를") and takes in
+/// only a Latin letter outside ASCII or that letter's marks ("blåbär").
+fn word_part(c: char) -> WordPart {
+    if c.is_ascii() {
+        return if c.is_ascii_alphabetic() {
+            WordPart::Letter(Script::Latin)
+        } else if c.is_ascii_digit() || c == '_' || c == '-' {
+            WordPart::Joined(Script::Latin)
+        } else {
+            WordPart::Separator
+        };
+    }
+    match CodePointMapData::<WordBreak>::new().get(c) {
+        WordBreak::ALetter | WordBreak::HebrewLetter => {
+            WordPart::Letter(CodePointMapData::<Script>::new().get(c))
+        }
+        WordBreak::Numeric => WordPart::Joined(CodePointMapData::<Script>::new().get(c)),
+        WordBreak::Extend | WordBreak::ZWJ => WordPart::Mark,
+        _ => WordPart::Separator,
     }
 }
 
+/// The words of `text`, which is in its matching form: each longest run of
+/// letters, digits, `_` and `-` of one script, with the marks that follow
+/// its letters.
+fn words(text: &str) -> impl Iterator<Item = &str> {
+    let mut chars = text.char_indices().peekable();
+    std::iter::from_fn(move || {
+        loop {
+            let (start, first) = chars.next()?;
+            let (script, mut takes_marks) = match word_part(first) {
+                WordPart::Letter(script) => (script, true),
+                WordPart::Joined(script) => (script, false),
+                WordPart::Mark | WordPart::Separator => continue,
+            };
+            let mut end = text.len();
+            while let Some(&(at, next)) = chars.peek() {
+                takes_marks = match word_part(next) {
+                    WordPart::Letter(of) if of == script => true,
+                    WordPart::Joined(of) if of == script => false,
+                    WordPart::Mark if takes_marks => true,
+                    _ => {
+                        end = at;
+                        break;
+                    }
+                };
+                chars.next();
+            }
+            return text.get(start..end);
+        }
+    })
+}
+
+/// Whether `text` holds at least `count` characters.
+fn holds_chars(text: &str, count: usize) -> bool {
+    text.chars().take(count).count() == count
+}
+
+/// The terms of `text`, which is in its matching form: its words of
+/// [`MIN_TERM_CHARS`] characters or more that are no stopwords.
+fn matching_terms(text: &str) -> impl Iterator<Item = &str> {
+    words(text)
+        .filter(|word| holds_chars(word, MIN_TERM_CHARS))
+        .filter(|word| !is_stopword(word))
+}
+
+pub(crate) fn insert_terms(terms: &mut BTreeSet<String>, value: &str) {
+    let text = matching_form(value);
+    terms.extend(matching_terms(&text).map(str::to_string));
+}
+
+/// The terms of `query` that are terms of `text`, which is in its matching
+/// form. A record's words are looked up as they are read: no set of them is
+/// built for each record of a recall.
+fn query_terms_in<'q>(text: &str, query: &'q BTreeSet<String>) -> BTreeSet<&'q str> {
+    matching_terms(text)
+        .filter_map(|term| query.get(term).map(String::as_str))
+        .collect()
+}
+
+/// Whether `term`, in its matching form, is a word too common to select by.
+/// The list is English.
 fn is_stopword(term: &str) -> bool {
     matches!(
-        term.to_ascii_lowercase().as_str(),
+        term,
         "about"
             | "after"
             | "again"
@@ -2862,9 +4443,31 @@ fn recall_query_terms(request: &AgentMemoryRecallRequest) -> BTreeSet<String> {
 }
 
 pub(crate) fn normalize_tags(tags: Vec<String>) -> Result<Vec<String>, AgentMemoryError> {
-    if tags.len() > MAX_MEMORY_TAGS {
+    // A tag that records how a fact was learned is kept across edits
+    // (`MemoryRecordEdit::applied_to`), so it is not one of the tags a writer
+    // names and does not count against their limit: an edit that names the
+    // most tags a request may is taken for a record that holds such a tag
+    // too. The kept tags are bounded on their own, at twice the limit: a
+    // record a released build wrote holds at most the limit of them, and a
+    // request names at most the limit, so the two together are always
+    // taken, and no sequence of requests grows them past that bound.
+    let learned = tags
+        .iter()
+        .filter(|tag| {
+            tag.trim()
+                .to_ascii_lowercase()
+                .starts_with(crate::memory::records::EPISTEMIC_TAG_PREFIX)
+        })
+        .count();
+    if tags.len() - learned > MAX_MEMORY_TAGS {
         return Err(AgentMemoryError::InvalidRecord(format!(
             "tags must contain at most {MAX_MEMORY_TAGS} entries"
+        )));
+    }
+    if learned > MAX_LEARNED_MEMORY_TAGS {
+        return Err(AgentMemoryError::InvalidRecord(format!(
+            "tags must contain at most {MAX_LEARNED_MEMORY_TAGS} `{}` entries",
+            crate::memory::records::EPISTEMIC_TAG_PREFIX
         )));
     }
     let mut normalized = BTreeSet::new();
@@ -2883,28 +4486,29 @@ pub(crate) fn normalize_tags(tags: Vec<String>) -> Result<Vec<String>, AgentMemo
 }
 
 fn record_relevance_score(record: &AgentMemoryRecord, terms: &BTreeSet<String>) -> usize {
-    let title_terms = terms_from_value(&record.title);
-    let body_terms = terms_from_value(&record.body);
-    let tag_terms = record
-        .tags
-        .iter()
-        .flat_map(|tag| terms_from_value(tag))
-        .collect::<BTreeSet<_>>();
-    let title = record.title.to_ascii_lowercase();
-    let body = record.body.to_ascii_lowercase();
+    let title = matching_form(&record.title);
+    let body = matching_form(&record.body);
+    let in_title = query_terms_in(&title, terms);
+    let in_body = query_terms_in(&body, terms);
+    let mut in_tags = BTreeSet::new();
+    for tag in &record.tags {
+        in_tags.extend(query_terms_in(&matching_form(tag), terms));
+    }
     let mut score = 0;
     for term in terms {
-        if tag_terms.contains(term) {
+        let term = term.as_str();
+        let counts_as_a_part = holds_chars(term, MIN_PARTIAL_TERM_CHARS);
+        if in_tags.contains(term) {
             score += 5;
         }
-        if title_terms.contains(term) {
+        if in_title.contains(term) {
             score += 4;
-        } else if term.len() >= 5 && title.contains(term) {
+        } else if counts_as_a_part && title.contains(term) {
             score += 1;
         }
-        if body_terms.contains(term) {
+        if in_body.contains(term) {
             score += 2;
-        } else if term.len() >= 5 && body.contains(term) {
+        } else if counts_as_a_part && body.contains(term) {
             score += 1;
         }
     }
@@ -3024,6 +4628,11 @@ fn stable_suffix(title: &str, body: &str) -> String {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
+mod verdict_tool_tests;
+
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 mod tests {
     use super::*;
     use crate::identity_first::types::{AgentAddressability, DurableAgentSpec};
@@ -3034,6 +4643,8 @@ mod tests {
     use async_trait::async_trait;
     use meerkat_mob::ProfileName;
     use std::error::Error;
+
+    mod review_by_rows;
 
     /// Ask 1: `inject_for_turn` now returns the recall as a SEPARATE
     /// `Vec<ContentInput>` (typed injected-context bodies), not fused with the
@@ -3124,6 +4735,7 @@ mod tests {
                 selection: AgentMemorySelection::Contextual,
                 max_entries: 8,
             },
+            |_| false,
         );
         assert_eq!(matches.len(), 1);
         assert_eq!(matches[0].title, "Passport location");
@@ -3138,9 +4750,1422 @@ mod tests {
                 selection: AgentMemorySelection::Contextual,
                 max_entries: 8,
             },
+            |_| false,
         );
         assert!(stopword_only.is_empty());
         Ok(())
+    }
+
+    /// Whole-word matching of the contextual recall, row by row.
+    ///
+    /// Each row goes through the two functions production calls: the
+    /// selection that both store recalls end in ([`select_recall_records`])
+    /// and the reading of a text's terms that the per-turn injection makes of
+    /// a turn ([`terms_from_value`]). A row's text is the body of the only
+    /// record, and nothing else of that record can match. A whole-word hit in
+    /// a body scores the selection's minimum and a query that is only a part
+    /// of a word scores under it, so the record is selected exactly when the
+    /// query is a whole word of the text.
+    ///
+    /// Every row is printed (`WORD-ROW ...`), so a run with `--no-capture`
+    /// shows what each row came to, not only the rows that differ.
+    mod word_matching {
+        use super::*;
+
+        /// One query against one text.
+        struct Row {
+            label: &'static str,
+            query: &'static str,
+            text: &'static str,
+            /// Whether the query is a whole word of the text.
+            whole_word: bool,
+            /// The one term the query reads as; empty when it reads as none.
+            term: &'static str,
+        }
+
+        const fn row(
+            label: &'static str,
+            query: &'static str,
+            text: &'static str,
+            whole_word: bool,
+            term: &'static str,
+        ) -> Row {
+            Row {
+                label,
+                query,
+                text,
+                whole_word,
+                term,
+            }
+        }
+
+        /// One query against a record that holds the word in its title or in
+        /// a tag, with a body that holds nothing of the query.
+        struct FieldRow {
+            label: &'static str,
+            query: &'static str,
+            title: &'static str,
+            tags: &'static [&'static str],
+            selected: bool,
+        }
+
+        /// A text and the terms it reads as.
+        type TextTerms = (&'static str, &'static [&'static str]);
+
+        /// What matching does today for words of ASCII letters. These rows
+        /// hold before and after words with other letters are matched.
+        const ASCII_ROWS: &[Row] = &[
+            row(
+                "word in a sentence",
+                "passport",
+                "The passport is in the blue travel folder.",
+                true,
+                "passport",
+            ),
+            row(
+                "upper-case query",
+                "PASSPORT",
+                "The passport is in the blue travel folder.",
+                true,
+                "passport",
+            ),
+            row(
+                "upper-case text",
+                "passport",
+                "PASSPORT IS HERE",
+                true,
+                "passport",
+            ),
+            row(
+                "word next to punctuation",
+                "passport",
+                "Where is it? (passport), he said.",
+                true,
+                "passport",
+            ),
+            row(
+                "word at the start of the text",
+                "passport",
+                "passport first",
+                true,
+                "passport",
+            ),
+            row(
+                "word at the end of the text",
+                "passport",
+                "last is the passport",
+                true,
+                "passport",
+            ),
+            row(
+                "word is the whole text",
+                "passport",
+                "passport",
+                true,
+                "passport",
+            ),
+            row(
+                "word between typographic quotes and a dash",
+                "passport",
+                "He said \u{201d}passport\u{201d} \u{2013} twice",
+                true,
+                "passport",
+            ),
+            row(
+                "words joined by a no-break space",
+                "passport",
+                "the passport\u{a0}office",
+                true,
+                "passport",
+            ),
+            row(
+                "query is the start of a longer word",
+                "pass",
+                "The passport is here",
+                false,
+                "pass",
+            ),
+            row(
+                "query of six letters is the start of a longer word",
+                "passpo",
+                "The passport is here",
+                false,
+                "passpo",
+            ),
+            row(
+                "query is the end of a longer word",
+                "sport",
+                "The passport is here",
+                false,
+                "sport",
+            ),
+            row(
+                "a word of the text is a part of the query",
+                "passports",
+                "The passport is here",
+                false,
+                "passports",
+            ),
+            row(
+                "a part of a hyphenated word",
+                "follow",
+                "A follow-up is due",
+                false,
+                "follow",
+            ),
+            row(
+                "a hyphenated word as a whole",
+                "follow-up",
+                "A follow-up is due",
+                true,
+                "follow-up",
+            ),
+            row(
+                "a name with an underscore as a whole",
+                "snake_case",
+                "Use snake_case here",
+                true,
+                "snake_case",
+            ),
+            row(
+                "a word with digits",
+                "101b",
+                "Room 101b upstairs",
+                true,
+                "101b",
+            ),
+            row(
+                "a two-letter word is no term",
+                "ox",
+                "An ox is at it",
+                false,
+                "",
+            ),
+            row("a stopword is no term", "where", "where and the", false, ""),
+        ];
+
+        const ASCII_FIELD_ROWS: &[FieldRow] = &[
+            FieldRow {
+                label: "a word of the title",
+                query: "travel",
+                title: "Travel plan",
+                tags: &[],
+                selected: true,
+            },
+            FieldRow {
+                label: "a tag",
+                query: "travel",
+                title: "Plan",
+                tags: &["Travel"],
+                selected: true,
+            },
+            FieldRow {
+                label: "a part of a word of the title",
+                query: "trave",
+                title: "Travel plan",
+                tags: &[],
+                selected: false,
+            },
+        ];
+
+        const ASCII_TEXTS: &[TextTerms] = &[
+            ("Where did I put my passport?", &["passport"]),
+            (
+                "I need the passport for travel",
+                &["need", "passport", "travel"],
+            ),
+            (
+                "follow-up snake_case Room 101b",
+                &["101b", "follow-up", "room", "snake_case"],
+            ),
+        ];
+
+        /// Words with a-ring, a-umlaut and o-umlaut, written precomposed.
+        const LETTER_ROWS: &[Row] = &[
+            row(
+                "a-ring and a-umlaut inside a word",
+                "blåbär",
+                "Vi plockade blåbär i skogen",
+                true,
+                "blåbär",
+            ),
+            row(
+                "o-umlaut inside a word",
+                "höst",
+                "En kall höst kom tidigt",
+                true,
+                "höst",
+            ),
+            row(
+                "upper-case query, lower-case text",
+                "BLÅBÄR",
+                "Vi plockade blåbär i skogen",
+                true,
+                "blåbär",
+            ),
+            row(
+                "lower-case query, upper-case text",
+                "höst",
+                "HÖST OCH VINTER",
+                true,
+                "höst",
+            ),
+            row(
+                "title-case query, lower-case text",
+                "Östersund",
+                "östersund ligger norrut",
+                true,
+                "östersund",
+            ),
+            row(
+                "capital A-ring opens the text",
+                "ålder",
+                "Ålder spelar ingen roll",
+                true,
+                "ålder",
+            ),
+            row(
+                "capital A-umlaut opens a word",
+                "älg",
+                "En Älg stod vid vägen",
+                true,
+                "älg",
+            ),
+            row(
+                "capital O-umlaut opens the last word",
+                "östersund",
+                "Tåget går till Östersund",
+                true,
+                "östersund",
+            ),
+            row(
+                "word before a comma",
+                "blåbär",
+                "Glöm inte: blåbär, hallon och grädde.",
+                true,
+                "blåbär",
+            ),
+            row(
+                "word in parentheses",
+                "höst",
+                "Säsong (höst) enligt planen",
+                true,
+                "höst",
+            ),
+            row(
+                "word before a full stop",
+                "höst",
+                "Det blir en lång höst.",
+                true,
+                "höst",
+            ),
+            row(
+                "word before a question mark",
+                "blåbär",
+                "Var är mina blåbär?",
+                true,
+                "blåbär",
+            ),
+            row(
+                "word between typographic quotes",
+                "höst",
+                "Hon sa \u{201d}höst\u{201d} igår",
+                true,
+                "höst",
+            ),
+            row(
+                "word at the start of the text",
+                "blåbär",
+                "Blåbär finns i frysen",
+                true,
+                "blåbär",
+            ),
+            row(
+                "word at the end of the text",
+                "blåbär",
+                "I frysen finns blåbär",
+                true,
+                "blåbär",
+            ),
+            row("word is the whole text", "höst", "höst", true, "höst"),
+            row(
+                "word that ends in o-umlaut, at the end of the text",
+                "sjö",
+                "En stuga vid en sjö",
+                true,
+                "sjö",
+            ),
+            row(
+                "word that starts with o-umlaut",
+                "ödla",
+                "En ödla på stenen",
+                true,
+                "ödla",
+            ),
+            row(
+                "an ASCII word beside such a word",
+                "passport",
+                "passport blåbär",
+                true,
+                "passport",
+            ),
+            row(
+                "query is the start of a longer word",
+                "höst",
+                "Det var en höstlig dag",
+                false,
+                "höst",
+            ),
+            row(
+                "query is the end of a longer word",
+                "bär",
+                "Vi plockade blåbär",
+                false,
+                "bär",
+            ),
+            row(
+                "query is the middle of a longer word",
+                "gås",
+                "Ett smörgåsbord",
+                false,
+                "gås",
+            ),
+            row(
+                "a word of the text is a part of the query",
+                "höstlig",
+                "En kall höst",
+                false,
+                "höstlig",
+            ),
+            row(
+                "the rest of a word after o-umlaut is no word",
+                "stlig",
+                "Det var en höstlig dag",
+                false,
+                "stlig",
+            ),
+            row(
+                "the rest of a word after a-ring is no word",
+                "sbord",
+                "Ett smörgåsbord",
+                false,
+                "sbord",
+            ),
+            row(
+                "a two-letter word is no term",
+                "år",
+                "Ett år har gått",
+                false,
+                "",
+            ),
+            row(
+                "a word with a hyphen and digits as a whole",
+                "höst-2024",
+                "Planen för höst-2024 är klar",
+                true,
+                "höst-2024",
+            ),
+            row(
+                "a part of a word with a hyphen and digits",
+                "höst",
+                "Planen för höst-2024 är klar",
+                false,
+                "höst",
+            ),
+        ];
+
+        const LETTER_FIELD_ROWS: &[FieldRow] = &[
+            FieldRow {
+                label: "a word of the title",
+                query: "höst",
+                title: "Höst i fjällen",
+                tags: &[],
+                selected: true,
+            },
+            FieldRow {
+                label: "a tag",
+                query: "höst",
+                title: "Plan",
+                tags: &["Höst"],
+                selected: true,
+            },
+            FieldRow {
+                label: "a part of a word of the title",
+                query: "höst",
+                title: "Höstplan för fjällen",
+                tags: &[],
+                selected: false,
+            },
+        ];
+
+        const LETTER_TEXTS: &[TextTerms] = &[
+            (
+                "Höst, blåbär och smörgåsbord!",
+                &["blåbär", "höst", "och", "smörgåsbord"],
+            ),
+            ("Var är mina blåbär?", &["blåbär", "mina", "var"]),
+            ("ÅÄÖ åäö", &["åäö"]),
+        ];
+
+        /// Letters of other alphabets: the rule is the letter, not a list of
+        /// three.
+        const OTHER_ALPHABET_ROWS: &[Row] = &[
+            row(
+                "e-acute, capital in the text",
+                "café",
+                "Vi ses på Café Opera",
+                true,
+                "café",
+            ),
+            row(
+                "u-umlaut, upper-case text",
+                "müller",
+                "Herr MÜLLER ringde",
+                true,
+                "müller",
+            ),
+            row(
+                "Cyrillic, upper-case text",
+                "москва",
+                "Поезд в МОСКВА прибыл",
+                true,
+                "москва",
+            ),
+        ];
+
+        /// The same letters written as a base letter and a combining mark
+        /// (`a` + U+030A, `a` + U+0308, `o` + U+0308) against the precomposed
+        /// ones: one word however it is written.
+        const COMBINING_ROWS: &[Row] = &[
+            row(
+                "precomposed query, combining text",
+                "blåbär",
+                "Vi plockade bla\u{30a}ba\u{308}r i skogen",
+                true,
+                "blåbär",
+            ),
+            row(
+                "combining query, precomposed text",
+                "bla\u{30a}ba\u{308}r",
+                "Vi plockade blåbär i skogen",
+                true,
+                "blåbär",
+            ),
+            row(
+                "combining query, combining text",
+                "bla\u{30a}ba\u{308}r",
+                "Vi plockade bla\u{30a}ba\u{308}r i skogen",
+                true,
+                "blåbär",
+            ),
+            row(
+                "precomposed query, combining o-umlaut in the text",
+                "höst",
+                "En kall ho\u{308}st kom tidigt",
+                true,
+                "höst",
+            ),
+            row(
+                "precomposed query, upper-case combining text",
+                "blåbär",
+                "BLA\u{30a}BA\u{308}R I FRYSEN",
+                true,
+                "blåbär",
+            ),
+            row(
+                "combining query is the start of a longer word",
+                "ho\u{308}st",
+                "Det var en ho\u{308}stlig dag",
+                false,
+                "höst",
+            ),
+            row(
+                "the letters before a combining mark are no word",
+                "bla",
+                "Vi plockade bla\u{30a}ba\u{308}r",
+                false,
+                "bla",
+            ),
+        ];
+
+        const COMBINING_TEXTS: &[TextTerms] = &[
+            ("bla\u{30a}ba\u{308}r", &["blåbär"]),
+            ("HO\u{308}ST", &["höst"]),
+        ];
+
+        /// Words of ASCII letters and digits directly beside characters that
+        /// are no part of them: the letters of a script written without
+        /// spaces between words, the letters of another script, a symbol,
+        /// and a mark that follows no letter. These rows hold today, when
+        /// every character outside ASCII separates words, and they hold
+        /// after words with other letters are matched: such a word does not
+        /// grow by what stands beside it.
+        const BESIDE_ROWS: &[Row] = &[
+            row(
+                "word inside Chinese text",
+                "passport",
+                "我的passport在抽屉里",
+                true,
+                "passport",
+            ),
+            row(
+                "word inside Japanese text",
+                "passport",
+                "新しいpassportを申請する",
+                true,
+                "passport",
+            ),
+            row(
+                "word between katakana words",
+                "passport",
+                "パスポートpassportメモ",
+                true,
+                "passport",
+            ),
+            row(
+                "word inside Thai text",
+                "passport",
+                "หนังสือเดินทางpassportของฉัน",
+                true,
+                "passport",
+            ),
+            row(
+                "word before a Korean particle",
+                "passport",
+                "제 passport를 찾아 주세요",
+                true,
+                "passport",
+            ),
+            row(
+                "number before a Korean counter",
+                "2024",
+                "2024년 계획",
+                true,
+                "2024",
+            ),
+            row(
+                "word after an emoji",
+                "passport",
+                "\u{2705}passport renewed",
+                true,
+                "passport",
+            ),
+            row(
+                "word after an emoji with a variation selector",
+                "passport",
+                "\u{2764}\u{fe0f}passport renewed",
+                true,
+                "passport",
+            ),
+            row(
+                "word after a keycap digit",
+                "passport",
+                "1\u{fe0f}\u{20e3}passport renewed",
+                true,
+                "passport",
+            ),
+            row(
+                "word before a narrow no-break space",
+                "passport",
+                "Is this my passport\u{202f}?",
+                true,
+                "passport",
+            ),
+            row(
+                "word before a typographic apostrophe",
+                "passport",
+                "the passport\u{2019}s number",
+                true,
+                "passport",
+            ),
+        ];
+
+        /// A text in a script written without spaces between words reads as
+        /// no term of its own, today and after: only its words of ASCII
+        /// letters and digits are terms.
+        const BESIDE_TEXTS: &[TextTerms] = &[
+            ("Rustで書くAPIクライアント", &["api", "rust"]),
+            ("API를 2024년에 사용", &["2024", "api"]),
+            ("2024年3月の東京", &["2024"]),
+            ("東京に行きます", &[]),
+            ("コンピュータ", &[]),
+            ("หนังสือเดินทาง", &[]),
+        ];
+
+        /// Words whose letters carry marks that no precomposed letter holds:
+        /// a Devanagari word with a conjunct (a vowel sign, the conjunct's
+        /// sign, a vowel sign), `o` with a dot below and a grave accent
+        /// (U+1ECD U+0300, also typed as `o` + U+0300 + U+0323), `l` with a
+        /// tilde (`l` + U+0303), and a Cyrillic vowel with a stress mark
+        /// (U+0301). A mark stays in the word of the letter it follows.
+        const MARK_ROWS: &[Row] = &[
+            row(
+                "a Devanagari word with a conjunct",
+                "हिन्दी",
+                "मुझे हिन्दी आती है",
+                true,
+                "हिन्दी",
+            ),
+            row(
+                "the letters before the conjunct's sign are no word",
+                "हिन",
+                "मुझे हिन्दी आती है",
+                false,
+                "हिन",
+            ),
+            row(
+                "marks with no precomposed letter",
+                "\u{1ecd}\u{300}r\u{1ecd}\u{300}",
+                "Kini \u{1ecd}\u{300}r\u{1ecd}\u{300} yii",
+                true,
+                "\u{1ecd}\u{300}r\u{1ecd}\u{300}",
+            ),
+            row(
+                "the same word with its marks typed in the other order",
+                "o\u{300}\u{323}ro\u{300}\u{323}",
+                "Kini \u{1ecd}\u{300}r\u{1ecd}\u{300} yii",
+                true,
+                "\u{1ecd}\u{300}r\u{1ecd}\u{300}",
+            ),
+            row(
+                "the same word in upper case",
+                "\u{1ecc}\u{300}R\u{1ecc}\u{300}",
+                "Kini \u{1ecd}\u{300}r\u{1ecd}\u{300} yii",
+                true,
+                "\u{1ecd}\u{300}r\u{1ecd}\u{300}",
+            ),
+            row(
+                "the letters before such a mark are no word",
+                "vil",
+                "Tai vil\u{303}kas",
+                false,
+                "vil",
+            ),
+            row(
+                "a Cyrillic word with a stress mark",
+                "за\u{301}мок",
+                "Старый за\u{301}мок на холме",
+                true,
+                "за\u{301}мок",
+            ),
+        ];
+
+        const MARK_TEXTS: &[TextTerms] = &[("मुझे हिन्दी आती है", &["आती", "मुझे", "हिन्दी"])];
+
+        /// One query against a record that holds it only inside longer
+        /// words, once in the title and once in the body. A term that counts
+        /// inside a longer word scores one point in each, which together is
+        /// the selection's minimum; a term that does not scores nothing.
+        struct PartRow {
+            label: &'static str,
+            query: &'static str,
+            title: &'static str,
+            body: &'static str,
+            selected: bool,
+        }
+
+        /// Only the ASCII hyphen joins, and only Latin. After a letter of
+        /// another script a hyphen or a run of ASCII digits opens the next
+        /// word, the hyphen included, so the parts of a hyphenated Cyrillic
+        /// name are two words and a number behind a hyphen is not found
+        /// bare. Digits of the word's own script continue it.
+        const HYPHEN_ROWS: &[Row] = &[
+            row(
+                "the first part of a hyphenated Cyrillic name is a word",
+                "санкт",
+                "Поезд в Санкт-Петербург прибыл",
+                true,
+                "санкт",
+            ),
+            row(
+                "the second part of a hyphenated Cyrillic name is a word",
+                "петербург",
+                "Поезд в Санкт-Петербург прибыл",
+                true,
+                "петербург",
+            ),
+            row(
+                "a number after a Cyrillic word and a hyphen is not found bare",
+                "154",
+                "Самолёт Ту-154 вылетел",
+                false,
+                "154",
+            ),
+            row(
+                "the same number is found with its hyphen",
+                "-154",
+                "Самолёт Ту-154 вылетел",
+                true,
+                "-154",
+            ),
+            row(
+                "a number directly after a Cyrillic word is a word",
+                "154",
+                "Самолёт Ту154 вылетел",
+                true,
+                "154",
+            ),
+            row(
+                "digits of the word's own script continue the word",
+                "غرفة",
+                "في غرفة\u{661}\u{662}\u{663} الآن",
+                false,
+                "غرفة",
+            ),
+        ];
+
+        const HYPHEN_TEXTS: &[TextTerms] = &[
+            ("Санкт-Петербург", &["петербург", "санкт"]),
+            ("Ту-154", &["-154"]),
+        ];
+
+        /// Case is matched by Unicode's lower-case mapping, which is not its
+        /// case folding and follows no language. A sharp s is not `ss`; the
+        /// capital sharp s (U+1E9E) is the sharp s. A capital sigma that
+        /// ends a word is the final sigma (U+03C2), which is not the sigma
+        /// written inside a word (U+03C3). A capital I with a dot above
+        /// (U+0130) is `i` and a combining dot (U+0307), which is not the
+        /// plain `i`; a capital I is the plain `i`, not the dotless one
+        /// (U+0131).
+        const CASE_ROWS: &[Row] = &[
+            row(
+                "sharp s in the text, ss in the query",
+                "strasse",
+                "Die Straße ist gesperrt",
+                false,
+                "strasse",
+            ),
+            row(
+                "ss in the text, sharp s in the query",
+                "straße",
+                "DIE STRASSE IST GESPERRT",
+                false,
+                "straße",
+            ),
+            row(
+                "a capital sharp s in the query",
+                "STRA\u{1e9e}E",
+                "Die Straße ist gesperrt",
+                true,
+                "straße",
+            ),
+            row(
+                "a capital sigma that ends a word",
+                "ΦΩΣ",
+                "Το φως είναι αναμμένο",
+                true,
+                "φως",
+            ),
+            row(
+                "the sigma written inside a word, at the end of the query",
+                "φωσ",
+                "Το φως είναι αναμμένο",
+                false,
+                "φωσ",
+            ),
+            row(
+                "a capital I with a dot above, in the query and in the text",
+                "\u{130}stanbul",
+                "Tren \u{130}stanbul garına geldi",
+                true,
+                "i\u{307}stanbul",
+            ),
+            row(
+                "a plain i in the query, a capital I with a dot above in the text",
+                "istanbul",
+                "Tren \u{130}stanbul garına geldi",
+                false,
+                "istanbul",
+            ),
+            row(
+                "a capital I with a dot above in the query, a plain i in the text",
+                "\u{130}stanbul",
+                "tren istanbul garına geldi",
+                false,
+                "i\u{307}stanbul",
+            ),
+            row(
+                "a capital I in the query, a dotless i in the text",
+                "ISPARTA",
+                "\u{131}sparta ilinde",
+                false,
+                "isparta",
+            ),
+        ];
+
+        /// A letter with a mark and the bare letter are different letters,
+        /// whether the mark is in the letter (e-acute, a Greek vowel with
+        /// its tonos) or follows it (Hebrew points, Arabic vowel marks, a
+        /// Russian stress mark). The word without its marks does not find
+        /// the word with them, nor the other way.
+        const MARKED_LETTER_ROWS: &[Row] = &[
+            row(
+                "an e in the query, an e-acute in the text",
+                "cafe",
+                "Vi ses på café Opera",
+                false,
+                "cafe",
+            ),
+            row(
+                "an e-acute in the query, an e in the text",
+                "café",
+                "The cafe is open",
+                false,
+                "café",
+            ),
+            row(
+                "a Greek word without its tonos",
+                "οδος",
+                "Η οδός είναι κλειστή",
+                false,
+                "οδος",
+            ),
+            row(
+                "the same word in capitals, which carry no tonos",
+                "ΟΔΟΣ",
+                "Η οδός είναι κλειστή",
+                false,
+                "οδος",
+            ),
+            row(
+                "a Hebrew word without its points",
+                "שלום",
+                "אמרתי ש\u{5b8}\u{5c1}לו\u{5b9}ם לכולם",
+                false,
+                "שלום",
+            ),
+            row(
+                "an Arabic word without its vowel marks",
+                "سلام",
+                "قلت س\u{64e}ل\u{64e}ام للجميع",
+                false,
+                "سلام",
+            ),
+            row(
+                "a Russian word without its stress mark",
+                "замок",
+                "Старый за\u{301}мок на холме",
+                false,
+                "замок",
+            ),
+        ];
+
+        /// The least length of a term that counts inside a longer word is
+        /// five characters, not five bytes: `höst` is four characters in
+        /// five bytes, `färja` five characters in six.
+        const PART_ROWS: &[PartRow] = &[
+            PartRow {
+                label: "four ASCII characters",
+                query: "pass",
+                title: "Passport",
+                body: "The passports",
+                selected: false,
+            },
+            PartRow {
+                label: "five ASCII characters",
+                query: "sport",
+                title: "Sportsman",
+                body: "The passports",
+                selected: true,
+            },
+            PartRow {
+                label: "four characters in five bytes",
+                query: "höst",
+                title: "Höstplan",
+                body: "En höstlig dag",
+                selected: false,
+            },
+            PartRow {
+                label: "five characters in six bytes",
+                query: "färja",
+                title: "Färjans tidtabell",
+                body: "Vi tar färjan",
+                selected: true,
+            },
+        ];
+
+        /// Words of scripts written from right to left.
+        const RIGHT_TO_LEFT_ROWS: &[Row] = &[
+            row("a Hebrew word", "שלום", "אמרתי שלום לכולם", true, "שלום"),
+            row(
+                "the start of a longer Hebrew word",
+                "שלו",
+                "אמרתי שלום לכולם",
+                false,
+                "שלו",
+            ),
+            row("an Arabic word", "سلام", "قلت سلام للجميع", true, "سلام"),
+            row(
+                "the end of a longer Arabic word",
+                "جميع",
+                "قلت سلام للجميع",
+                false,
+                "جميع",
+            ),
+        ];
+
+        /// A combining mark, a variation selector (U+FE0F), a zero width
+        /// joiner (U+200D) or a zero width non-joiner (U+200C) is in the
+        /// word of the letter it directly follows. So the bare word does not
+        /// find a word that one of them follows, and the two sides of a zero
+        /// width non-joiner are one word. After a digit, `_` or `-`, and
+        /// where no letter stands before it, it is in no word.
+        const JOINER_ROWS: &[Row] = &[
+            row(
+                "a word followed by a zero width joiner",
+                "passport",
+                "the passport\u{200d} office",
+                false,
+                "passport",
+            ),
+            row(
+                "a word followed by a variation selector",
+                "passport",
+                "the passport\u{fe0f} office",
+                false,
+                "passport",
+            ),
+            row(
+                "a word followed by a combining mark",
+                "passport",
+                "the passport\u{301} office",
+                false,
+                "passport",
+            ),
+            row(
+                "a word with a zero width non-joiner as a whole",
+                "می\u{200c}خواهم",
+                "من می\u{200c}خواهم بروم",
+                true,
+                "می\u{200c}خواهم",
+            ),
+            row(
+                "the same word typed without the zero width non-joiner",
+                "میخواهم",
+                "من می\u{200c}خواهم بروم",
+                false,
+                "میخواهم",
+            ),
+            row(
+                "the letters after the zero width non-joiner are no word",
+                "خواهم",
+                "من می\u{200c}خواهم بروم",
+                false,
+                "خواهم",
+            ),
+            row(
+                "a mark after a number is not in it",
+                "2024",
+                "Plan 2024\u{301} klar",
+                true,
+                "2024",
+            ),
+            row(
+                "a mark that opens the text is not in the word after it",
+                "passport",
+                "\u{301}passport renewed",
+                true,
+                "passport",
+            ),
+            row(
+                "a mark that opens the query is not in its term",
+                "\u{301}passport",
+                "the passport renewed",
+                true,
+                "passport",
+            ),
+        ];
+
+        const JOINER_TEXTS: &[TextTerms] = &[
+            ("snake_\u{301}case", &["case", "snake_"]),
+            ("follow-\u{301}up", &["follow-"]),
+        ];
+
+        /// Full-width letters and digits are letters and digits: they form
+        /// words. A full-width letter is a Latin letter, so it and ASCII
+        /// letters make one word, and it is not the ASCII letter it stands
+        /// for. A full-width digit belongs to no one script (its `Script`
+        /// value is Common), so it continues neither a word of full-width
+        /// letters nor an ASCII number.
+        const FULL_WIDTH_ROWS: &[Row] = &[
+            row(
+                "a word of full-width letters",
+                "ｐａｓｓｐｏｒｔ",
+                "新しいｐａｓｓｐｏｒｔを申請する",
+                true,
+                "ｐａｓｓｐｏｒｔ",
+            ),
+            row(
+                "upper-case full-width query",
+                "ＰＡＳＳＰＯＲＴ",
+                "新しいｐａｓｓｐｏｒｔを申請する",
+                true,
+                "ｐａｓｓｐｏｒｔ",
+            ),
+            row(
+                "the ASCII word does not find the full-width word",
+                "passport",
+                "新しいｐａｓｓｐｏｒｔを申請する",
+                false,
+                "passport",
+            ),
+            row(
+                "full-width and ASCII letters make one word",
+                "port",
+                "ｐａｓｓport",
+                false,
+                "port",
+            ),
+            row(
+                "a number of full-width digits",
+                "２０２４",
+                "計画２０２４年",
+                true,
+                "２０２４",
+            ),
+            row(
+                "the ASCII number does not find the full-width number",
+                "2024",
+                "計画２０２４年",
+                false,
+                "2024",
+            ),
+        ];
+
+        const FULL_WIDTH_TEXTS: &[TextTerms] = &[
+            ("ＲＯＯＭ１０１", &["ｒｏｏｍ", "１０１"]),
+            ("2024２０２４", &["2024", "２０２４"]),
+        ];
+
+        fn recall_request(query: &str) -> Result<AgentMemoryRecallRequest, Box<dyn Error>> {
+            Ok(AgentMemoryRecallRequest {
+                identity: identity()?,
+                realm: "default".to_string(),
+                query_text: Some(query.to_string()),
+                query_terms: Vec::new(),
+                selection: AgentMemorySelection::Contextual,
+                max_entries: 8,
+            })
+        }
+
+        fn one_record(title: &str, body: &str, tags: &[&str]) -> AgentMemoryRecord {
+            AgentMemoryRecord {
+                memory_id: "mem-row".to_string(),
+                title: title.to_string(),
+                body: body.to_string(),
+                tags: tags.iter().map(|tag| (*tag).to_string()).collect(),
+                created_at_ms: 1,
+                updated_at_ms: 1,
+            }
+        }
+
+        /// Whether the production selection selects `record` for `query`,
+        /// and the score it gave the record.
+        fn selection_of(
+            query: &str,
+            record: AgentMemoryRecord,
+        ) -> Result<(bool, usize), Box<dyn Error>> {
+            let request = recall_request(query)?;
+            let score = record_relevance_score(&record, &recall_query_terms(&request));
+            let selected = select_recall_records(vec![record], &request, |_| false);
+            Ok((selected.len() == 1, score))
+        }
+
+        fn expectation(matches: bool) -> &'static str {
+            if matches {
+                "a whole-word match"
+            } else {
+                "no match"
+            }
+        }
+
+        fn observation(selected: bool) -> &'static str {
+            if selected { "selected" } else { "not selected" }
+        }
+
+        /// Print one row, and keep it when it differs.
+        fn report(differing: &mut Vec<String>, line: String, wrong: &[&str]) {
+            if wrong.is_empty() {
+                eprintln!("WORD-ROW as expected | {line}");
+            } else {
+                let line = format!("{line} | differs in {}", wrong.join(", "));
+                eprintln!("WORD-ROW DIFFERS | {line}");
+                differing.push(line);
+            }
+        }
+
+        /// Run `rows`, and answer the ones that differ from what they expect.
+        fn differing_rows(table: &str, rows: &[Row]) -> Result<Vec<String>, Box<dyn Error>> {
+            let mut differing = Vec::new();
+            for row in rows {
+                let query_terms = terms_from_value(row.query);
+                let text_terms = terms_from_value(row.text);
+                let (selected, score) = selection_of(row.query, one_record("Row", row.text, &[]))?;
+                let expected_terms: BTreeSet<String> = if row.term.is_empty() {
+                    BTreeSet::new()
+                } else {
+                    BTreeSet::from([row.term.to_string()])
+                };
+                let mut wrong = Vec::new();
+                if query_terms != expected_terms {
+                    wrong.push("the query's terms");
+                }
+                if !row.term.is_empty() && text_terms.contains(row.term) != row.whole_word {
+                    wrong.push("the text's terms");
+                }
+                if selected != row.whole_word {
+                    wrong.push("the selection");
+                }
+                let line = format!(
+                    "{table} | {} | query {:?} reads as {query_terms:?} | text {:?} reads as \
+                     {text_terms:?} | expected {} | {} with score {score}",
+                    row.label,
+                    row.query,
+                    row.text,
+                    expectation(row.whole_word),
+                    observation(selected),
+                );
+                report(&mut differing, line, &wrong);
+            }
+            Ok(differing)
+        }
+
+        /// Run `rows` against a title or a tag, and answer the ones that
+        /// differ.
+        fn differing_fields(table: &str, rows: &[FieldRow]) -> Result<Vec<String>, Box<dyn Error>> {
+            let mut differing = Vec::new();
+            for row in rows {
+                let (selected, score) =
+                    selection_of(row.query, one_record(row.title, "Planen", row.tags))?;
+                let line = format!(
+                    "{table} | {} | query {:?} | title {:?} | tags {:?} | expected {} | {} with \
+                     score {score}",
+                    row.label,
+                    row.query,
+                    row.title,
+                    row.tags,
+                    expectation(row.selected),
+                    observation(selected),
+                );
+                let wrong: &[&str] = if selected == row.selected {
+                    &[]
+                } else {
+                    &["the selection"]
+                };
+                report(&mut differing, line, wrong);
+            }
+            Ok(differing)
+        }
+
+        /// Run `rows` against a title and a body that hold the query only
+        /// inside longer words, and answer the ones that differ.
+        fn differing_parts(table: &str, rows: &[PartRow]) -> Result<Vec<String>, Box<dyn Error>> {
+            let mut differing = Vec::new();
+            for row in rows {
+                let (selected, score) =
+                    selection_of(row.query, one_record(row.title, row.body, &[]))?;
+                let line = format!(
+                    "{table} | {} | query {:?} of {} characters in {} bytes | title {:?} | body \
+                     {:?} | expected {} | {} with score {score}",
+                    row.label,
+                    row.query,
+                    row.query.chars().count(),
+                    row.query.len(),
+                    row.title,
+                    row.body,
+                    observation(row.selected),
+                    observation(selected),
+                );
+                let wrong: &[&str] = if selected == row.selected {
+                    &[]
+                } else {
+                    &["the selection"]
+                };
+                report(&mut differing, line, wrong);
+            }
+            Ok(differing)
+        }
+
+        /// Read the terms of each text, and answer the texts whose terms
+        /// differ.
+        fn differing_texts(table: &str, texts: &[TextTerms]) -> Vec<String> {
+            let mut differing = Vec::new();
+            for (text, expected) in texts {
+                let terms = terms_from_value(text);
+                let expected: BTreeSet<String> =
+                    expected.iter().map(|term| (*term).to_string()).collect();
+                let line = format!(
+                    "{table} | the terms of a text | text {text:?} reads as {terms:?} | expected \
+                     {expected:?}"
+                );
+                let wrong: &[&str] = if terms == expected {
+                    &[]
+                } else {
+                    &["the text's terms"]
+                };
+                report(&mut differing, line, wrong);
+            }
+            differing
+        }
+
+        fn assert_none_differ(checked: usize, differing: &[String]) {
+            assert!(
+                differing.is_empty(),
+                "{} of {checked} rows differ:\n{}",
+                differing.len(),
+                differing.join("\n")
+            );
+        }
+
+        #[test]
+        fn ascii_words_match_as_whole_words() -> Result<(), Box<dyn Error>> {
+            let mut differing = differing_rows("ascii", ASCII_ROWS)?;
+            differing.extend(differing_fields("ascii", ASCII_FIELD_ROWS)?);
+            differing.extend(differing_texts("ascii", ASCII_TEXTS));
+            assert_none_differ(
+                ASCII_ROWS.len() + ASCII_FIELD_ROWS.len() + ASCII_TEXTS.len(),
+                &differing,
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn words_with_letters_outside_ascii_match_as_whole_words() -> Result<(), Box<dyn Error>> {
+            // The rows are written with precomposed letters.
+            assert_eq!("blåbär".chars().count(), 6);
+            assert_eq!("höst".chars().count(), 4);
+            let mut differing = differing_rows("letters", LETTER_ROWS)?;
+            differing.extend(differing_fields("letters", LETTER_FIELD_ROWS)?);
+            differing.extend(differing_texts("letters", LETTER_TEXTS));
+            assert_none_differ(
+                LETTER_ROWS.len() + LETTER_FIELD_ROWS.len() + LETTER_TEXTS.len(),
+                &differing,
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn words_of_other_alphabets_match_as_whole_words() -> Result<(), Box<dyn Error>> {
+            let differing = differing_rows("other alphabets", OTHER_ALPHABET_ROWS)?;
+            assert_none_differ(OTHER_ALPHABET_ROWS.len(), &differing);
+            Ok(())
+        }
+
+        #[test]
+        fn combining_forms_match_as_their_precomposed_letters() -> Result<(), Box<dyn Error>> {
+            // The combining rows hold a base letter and a mark: two
+            // characters where the precomposed letter is one.
+            assert_eq!("bla\u{30a}ba\u{308}r".chars().count(), 8);
+            assert_eq!("ho\u{308}st".chars().count(), 5);
+            let mut differing = differing_rows("combining forms", COMBINING_ROWS)?;
+            differing.extend(differing_texts("combining forms", COMBINING_TEXTS));
+            assert_none_differ(COMBINING_ROWS.len() + COMBINING_TEXTS.len(), &differing);
+            Ok(())
+        }
+
+        #[test]
+        fn ascii_words_beside_other_scripts_and_symbols_stay_whole_words()
+        -> Result<(), Box<dyn Error>> {
+            let mut differing = differing_rows("beside", BESIDE_ROWS)?;
+            differing.extend(differing_texts("beside", BESIDE_TEXTS));
+            assert_none_differ(BESIDE_ROWS.len() + BESIDE_TEXTS.len(), &differing);
+            Ok(())
+        }
+
+        #[test]
+        fn marks_stay_in_the_word_of_their_letter() -> Result<(), Box<dyn Error>> {
+            // The Devanagari word is six characters: three letters, two
+            // vowel signs and the conjunct's sign.
+            assert_eq!("हिन्दी".chars().count(), 6);
+            let mut differing = differing_rows("marks", MARK_ROWS)?;
+            differing.extend(differing_texts("marks", MARK_TEXTS));
+            assert_none_differ(MARK_ROWS.len() + MARK_TEXTS.len(), &differing);
+            Ok(())
+        }
+
+        #[test]
+        fn only_the_ascii_hyphen_joins_and_only_latin_words() -> Result<(), Box<dyn Error>> {
+            // The digits of the last row (U+0661 to U+0663) are Arabic-Indic
+            // digits: digits of the Arabic script, which the word before
+            // them is written in.
+            let mut differing = differing_rows("hyphen", HYPHEN_ROWS)?;
+            differing.extend(differing_texts("hyphen", HYPHEN_TEXTS));
+            assert_none_differ(HYPHEN_ROWS.len() + HYPHEN_TEXTS.len(), &differing);
+            Ok(())
+        }
+
+        #[test]
+        fn case_is_matched_by_the_lower_case_mapping_not_by_folding() -> Result<(), Box<dyn Error>>
+        {
+            // The rows are written with the letters they name.
+            assert!("straße".contains('\u{df}'));
+            assert!("φως".ends_with('\u{3c2}'));
+            assert!("φωσ".ends_with('\u{3c3}'));
+            assert!("ΦΩΣ".ends_with('\u{3a3}'));
+            let differing = differing_rows("case", CASE_ROWS)?;
+            assert_none_differ(CASE_ROWS.len(), &differing);
+            Ok(())
+        }
+
+        #[test]
+        fn a_letter_with_a_mark_is_not_the_bare_letter() -> Result<(), Box<dyn Error>> {
+            // The e-acute and the Greek vowel with its tonos are written as
+            // one character each; the points, the vowel marks and the stress
+            // mark follow their letters.
+            assert!("café".ends_with('\u{e9}'));
+            assert!("οδός".contains('\u{3cc}'));
+            assert_eq!("ש\u{5b8}\u{5c1}לו\u{5b9}ם".chars().count(), 7);
+            assert_eq!("س\u{64e}ل\u{64e}ام".chars().count(), 6);
+            let differing = differing_rows("marked letters", MARKED_LETTER_ROWS)?;
+            assert_none_differ(MARKED_LETTER_ROWS.len(), &differing);
+            Ok(())
+        }
+
+        #[test]
+        fn a_part_of_a_longer_word_counts_from_five_characters_not_five_bytes()
+        -> Result<(), Box<dyn Error>> {
+            assert_eq!(("höst".chars().count(), "höst".len()), (4, 5));
+            assert_eq!(("färja".chars().count(), "färja".len()), (5, 6));
+            let differing = differing_parts("parts", PART_ROWS)?;
+            assert_none_differ(PART_ROWS.len(), &differing);
+            Ok(())
+        }
+
+        #[test]
+        fn words_written_from_right_to_left_match_as_whole_words() -> Result<(), Box<dyn Error>> {
+            let differing = differing_rows("right to left", RIGHT_TO_LEFT_ROWS)?;
+            assert_none_differ(RIGHT_TO_LEFT_ROWS.len(), &differing);
+            Ok(())
+        }
+
+        #[test]
+        fn a_mark_or_a_joiner_is_in_the_word_of_the_letter_before_it() -> Result<(), Box<dyn Error>>
+        {
+            // The word with the zero width non-joiner is eight characters:
+            // two letters, the non-joiner, five letters.
+            assert_eq!("می\u{200c}خواهم".chars().count(), 8);
+            assert_eq!("میخواهم".chars().count(), 7);
+            let mut differing = differing_rows("joiners", JOINER_ROWS)?;
+            differing.extend(differing_texts("joiners", JOINER_TEXTS));
+            assert_none_differ(JOINER_ROWS.len() + JOINER_TEXTS.len(), &differing);
+            Ok(())
+        }
+
+        #[test]
+        fn full_width_letters_and_digits_form_words() -> Result<(), Box<dyn Error>> {
+            // The rows are written with full-width letters (U+FF21 to
+            // U+FF3A, U+FF41 to U+FF5A) and full-width digits (U+FF10 to
+            // U+FF19).
+            assert!("ｐａｓｓｐｏｒｔ".starts_with('\u{ff50}'));
+            assert!("ＰＡＳＳＰＯＲＴ".starts_with('\u{ff30}'));
+            assert_eq!("ｐａｓｓport".chars().count(), 8);
+            assert!("２０２４".starts_with('\u{ff12}'));
+            assert!("ＲＯＯＭ１０１".ends_with('\u{ff11}'));
+            let mut differing = differing_rows("full width", FULL_WIDTH_ROWS)?;
+            differing.extend(differing_texts("full width", FULL_WIDTH_TEXTS));
+            assert_none_differ(FULL_WIDTH_ROWS.len() + FULL_WIDTH_TEXTS.len(), &differing);
+            Ok(())
+        }
     }
 
     #[test]
@@ -3171,6 +6196,55 @@ mod tests {
                 Some(request);
             Ok(self.records.clone())
         }
+    }
+
+    #[tokio::test]
+    async fn a_legacy_record_forget_reports_no_retired_revision() -> Result<(), AgentMemoryError> {
+        use crate::memory::records::MemoryAuthor;
+
+        struct LegacyForget(AtomicBool);
+        #[async_trait]
+        impl AgentMemoryProvider for LegacyForget {
+            async fn recall(
+                &self,
+                _: AgentMemoryRecallRequest,
+            ) -> Result<Vec<AgentMemoryRecord>, AgentMemoryError> {
+                Ok(Vec::new())
+            }
+
+            async fn forget_record_authored(
+                &self,
+                scope: &MemoryScope,
+                memory_id: &str,
+                author: MemoryAuthor,
+            ) -> Result<AgentMemoryForgetResult, AgentMemoryError> {
+                assert_eq!(scope.realm(), "test");
+                assert_eq!(memory_id, "earlier-revision");
+                assert_eq!(author, MemoryAuthor::Application);
+                assert!(!self.0.swap(true, Ordering::SeqCst), "forget must run once");
+                Ok(AgentMemoryForgetResult {
+                    memory_id: "stable-record".into(),
+                    deleted: true,
+                })
+            }
+        }
+
+        let store = LegacyForget(AtomicBool::new(false));
+        let scope = MemoryScope::Realm {
+            realm: "test".into(),
+        };
+        let (record, retired_revision) = store
+            .forget_record_with_revision_authored(
+                &scope,
+                "earlier-revision",
+                MemoryAuthor::Application,
+            )
+            .await?;
+        assert!(store.0.load(Ordering::SeqCst));
+        assert!(record.deleted);
+        assert_eq!(record.memory_id, "stable-record");
+        assert_eq!(retired_revision, None);
+        Ok(())
     }
 
     struct FailingProvider;
@@ -3448,7 +6522,12 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
+    /// The clock is paused: it reaches the recall's bound before the slow
+    /// provider's answer however late the row's thread runs. On the real
+    /// clock a thread not run until the provider has answered would take
+    /// the answer (the bound polls the recall first) and see a memory
+    /// injected.
+    #[tokio::test(start_paused = true)]
     async fn runtime_injector_skips_recall_timeouts_by_default() -> Result<(), Box<dyn Error>> {
         let injector = AgentMemoryRuntimeInjector::new(
             Arc::new(SlowProvider),
@@ -3716,6 +6795,133 @@ memory = false
             &realm_profile,
             &explicit_policy,
         ));
+        Ok(())
+    }
+
+    /// Agent memory follows the agent's own switch of the memory family
+    /// where its profile's own switch decides: a value that named a
+    /// disable (no request is taken with one, and no record holds one)
+    /// would get neither the recorder nor the build's memory section
+    /// whatever its profile gives, an agent switched on gets both while its profile's
+    /// switch is off, and an agent that overrides another family, or none,
+    /// gets what its profile gives. Where the profile's answer is a bound
+    /// (the host said no, or the profile is bound by reference and the host
+    /// gave no answer) no agent gets it, a stored enable included.
+    #[test]
+    fn agent_memory_follows_the_agents_own_memory_switch_over_its_profiles()
+    -> Result<(), Box<dyn Error>> {
+        let host = crate::identity_creation::Requester::Host {
+            surface: "rpc".to_owned(),
+        };
+        let overrides = |family: &str, switch: &str| {
+            crate::identity_creation::ToolOverridesRequest::of([(family, switch)])
+                .normalized(&host, "set.tool_overrides")
+                .map_err(|refusal| refusal.to_string())
+        };
+        // A request that names a disable is refused for what it asks, at
+        // the family's field: the kind, the feature and the field.
+        let refused =
+            match crate::identity_creation::ToolOverridesRequest::of([("memory", "disable")])
+                .normalized(&host, "set.tool_overrides")
+            {
+                Err(refusal) => refusal.to_data(),
+                Ok(taken) => {
+                    return Err(
+                        format!("a request that names a disable was taken: {taken:?}").into(),
+                    );
+                }
+            };
+        assert_eq!(
+            refused,
+            serde_json::json!({
+                "kind": "unsupported",
+                "feature": "tool_family_not_removed_per_agent",
+                "field": "set.tool_overrides.families.memory",
+            })
+        );
+        let off: crate::identity_creation::AgentToolOverrides =
+            serde_json::from_value(serde_json::json!({"families": {"memory": "disable"}}))?;
+        let on = overrides("memory", "enable")?;
+        let other = overrides("shell", "enable")?;
+        let none = crate::identity_creation::AgentToolOverrides::default();
+        for per_profile in [false, true] {
+            let own = ProfileMemoryAnswer::Own(per_profile);
+            assert!(!agent_memory_enabled(&off, own), "{per_profile}");
+            assert!(agent_memory_enabled(&on, own), "{per_profile}");
+            assert_eq!(agent_memory_enabled(&other, own), per_profile);
+            assert_eq!(agent_memory_enabled(&none, own), per_profile);
+        }
+        for stored in [&off, &on, &other, &none] {
+            assert!(
+                !agent_memory_enabled(stored, ProfileMemoryAnswer::Bound),
+                "{stored:?}"
+            );
+        }
+        Ok(())
+    }
+
+    /// What a profile says of agent memory, one answer for the build, the
+    /// side chat, the write and the read: the host's no is a bound, its
+    /// yes a switch that is on; with no explicit answer an inline profile's
+    /// `tools.memory` is the switch, and a profile bound by reference, or
+    /// one the mob lacks, is a bound.
+    #[test]
+    fn a_profiles_answer_on_agent_memory_is_a_bound_or_its_own_switch() -> Result<(), Box<dyn Error>>
+    {
+        fn name(profile: &str) -> meerkat_mob::ProfileName {
+            meerkat_mob::ProfileName::from(profile)
+        }
+        let definition = meerkat_mob::MobDefinition::from_toml(
+            "[mob]\nid = \"answers\"\n\n[profiles.keeper]\nmodel = \"gpt-5.5\"\n\n\
+             [profiles.keeper.tools]\ncomms = true\nmemory = true\n\n\
+             [profiles.plain]\nmodel = \"gpt-5.5\"\n\n\
+             [profiles.plain.tools]\ncomms = true\n\n\
+             [profiles.shared]\nrealm_profile = \"shared\"\n",
+        )?;
+        let none = BTreeMap::new();
+        let answer = |profile: &str, explicit: &BTreeMap<meerkat_mob::ProfileName, bool>| {
+            profile_memory_answer(&definition, &name(profile), explicit)
+        };
+        assert_eq!(answer("keeper", &none), ProfileMemoryAnswer::Own(true));
+        assert_eq!(answer("plain", &none), ProfileMemoryAnswer::Own(false));
+        assert_eq!(answer("shared", &none), ProfileMemoryAnswer::Bound);
+        assert_eq!(answer("absent", &none), ProfileMemoryAnswer::Bound);
+        for profile in ["keeper", "plain", "shared", "absent"] {
+            let yes = BTreeMap::from([(name(profile), true)]);
+            let no = BTreeMap::from([(name(profile), false)]);
+            assert_eq!(
+                answer(profile, &yes),
+                ProfileMemoryAnswer::Own(true),
+                "{profile}"
+            );
+            assert_eq!(
+                answer(profile, &no),
+                ProfileMemoryAnswer::Bound,
+                "{profile}"
+            );
+            // The side chat's gate and the build read the same answer.
+            assert!(definition_profile_enables_agent_memory(
+                &definition,
+                &name(profile),
+                &yes
+            ));
+            assert!(!definition_profile_enables_agent_memory(
+                &definition,
+                &name(profile),
+                &no
+            ));
+        }
+        assert!(definition_profile_enables_agent_memory(
+            &definition,
+            &name("keeper"),
+            &none
+        ));
+        for profile in ["plain", "shared", "absent"] {
+            assert!(
+                !definition_profile_enables_agent_memory(&definition, &name(profile), &none),
+                "{profile}"
+            );
+        }
         Ok(())
     }
 
@@ -4090,6 +7296,678 @@ memory = false
             call_memory_tool(&dispatcher, serde_json::json!({"action": "recall"})).await?;
         assert!(!is_error);
         assert!(text.contains("No matching memory records"), "{text}");
+        Ok(())
+    }
+
+    /// The records one `recall` call answers, as the tool rendered them.
+    async fn recall_rows(
+        dispatcher: &Arc<dyn AgentToolDispatcher>,
+        args: serde_json::Value,
+    ) -> Result<Vec<serde_json::Value>, Box<dyn Error>> {
+        let (text, is_error) = call_memory_tool(dispatcher, args).await?;
+        if is_error {
+            return Err(format!("recall failed: {text}").into());
+        }
+        Ok(serde_json::from_str(&text)?)
+    }
+
+    /// A recall answers the whole record under an id that stays the record's
+    /// id across edits, and an edit that names one field changes that field
+    /// only. Every unmet fact is reported, so one run shows all of them.
+    #[tokio::test]
+    async fn memory_tool_recall_answers_the_whole_record_and_a_field_edit_keeps_its_id()
+    -> Result<(), Box<dyn Error>> {
+        const TITLE: &str = "Release notes owner";
+        const DESCRIPTION: &str = "who writes the release notes";
+        const FIRST_BODY: &str = "The platform team writes the release notes.";
+        const EDITED_BODY: &str = "The documentation agent writes the release notes.";
+        const EDITED_AGAIN_BODY: &str = "The documentation agent writes them, after the tag.";
+
+        let dir = tempfile::tempdir()?;
+        let store = SqliteAgentMemoryStore::open(dir.path())?;
+        let provider: Arc<dyn AgentMemoryProvider> = Arc::new(store);
+        let dispatcher = recorder_dispatcher(provider, AgentMemoryConfig::default())
+            .await?
+            .ok_or("recorder registered")?;
+
+        let (text, is_error) = call_memory_tool(
+            &dispatcher,
+            serde_json::json!({
+                "action": "remember",
+                "title": TITLE,
+                "body": FIRST_BODY,
+                "description": DESCRIPTION,
+                "tags": ["release"],
+                "kind": "preference",
+            }),
+        )
+        .await?;
+        assert!(!is_error, "{text}");
+
+        let mut unmet: Vec<String> = Vec::new();
+
+        // A recall of a relevant memory answers the whole record.
+        let recalled = recall_rows(
+            &dispatcher,
+            serde_json::json!({"action": "recall", "query_text": "release notes owner"}),
+        )
+        .await?;
+        assert_eq!(recalled.len(), 1, "{recalled:?}");
+        let before = recalled[0].clone();
+        let memory_id = before["memory_id"]
+            .as_str()
+            .ok_or("a recalled record names its id")?
+            .to_string();
+        assert_eq!(before["title"], TITLE);
+        assert_eq!(before["body"], FIRST_BODY);
+        for (field, expected) in [("description", DESCRIPTION), ("kind", "preference")] {
+            if before[field] != expected {
+                unmet.push(format!(
+                    "recall answers no `{field}` of the record: {}",
+                    before[field]
+                ));
+            }
+        }
+
+        // An edit that names one field is taken and changes that field only;
+        // so does one that names two. Both keep the record's id.
+        let edits = [
+            (
+                "the body alone",
+                serde_json::json!({
+                    "action": "update",
+                    "memory_id": memory_id,
+                    "body": EDITED_BODY,
+                }),
+                EDITED_BODY,
+            ),
+            (
+                "the title and the body",
+                serde_json::json!({
+                    "action": "update",
+                    "memory_id": memory_id,
+                    "title": TITLE,
+                    "body": EDITED_AGAIN_BODY,
+                }),
+                EDITED_AGAIN_BODY,
+            ),
+        ];
+        for (named, edit, expected_body) in edits {
+            let (text, is_error) = call_memory_tool(&dispatcher, edit).await?;
+            if is_error {
+                unmet.push(format!("an edit of {named} is refused: {text}"));
+                continue;
+            }
+
+            // The record is read back by its id, which the edit kept.
+            let by_id = recall_rows(
+                &dispatcher,
+                serde_json::json!({"action": "recall", "memory_id": memory_id}),
+            )
+            .await?;
+            assert_eq!(by_id.len(), 1, "one record under one id: {by_id:?}");
+            let after = &by_id[0];
+            if after["memory_id"] != memory_id.as_str() {
+                unmet.push(format!(
+                    "the edit of {named} changed the record's id from {memory_id} to {}",
+                    after["memory_id"]
+                ));
+            }
+            if after["body"] != expected_body {
+                unmet.push(format!(
+                    "after the edit of {named} the record's body is {}",
+                    after["body"]
+                ));
+            }
+            for (field, expected) in [
+                ("title", TITLE),
+                ("description", DESCRIPTION),
+                ("kind", "preference"),
+            ] {
+                if after[field] != expected {
+                    unmet.push(format!(
+                        "the edit of {named} did not keep `{field}`: {}",
+                        after[field]
+                    ));
+                }
+            }
+            let keeps_its_tag = after["tags"]
+                .as_array()
+                .is_some_and(|tags| tags.iter().any(|tag| tag == "release"));
+            if !keeps_its_tag {
+                unmet.push(format!(
+                    "the edit of {named} did not keep the record's tag: {}",
+                    after["tags"]
+                ));
+            }
+
+            // A search answers the same single record under the same id.
+            let searched = recall_rows(
+                &dispatcher,
+                serde_json::json!({"action": "recall", "query_text": "release notes owner"}),
+            )
+            .await?;
+            assert_eq!(searched.len(), 1, "an edit leaves one record: {searched:?}");
+            if searched[0]["memory_id"] != memory_id.as_str() {
+                unmet.push(format!(
+                    "a search after the edit of {named} names another id: {}",
+                    searched[0]["memory_id"]
+                ));
+            }
+        }
+
+        assert!(unmet.is_empty(), "{unmet:#?}");
+        Ok(())
+    }
+
+    /// Every record a recall without a query answers; none when the tool
+    /// answers that there is none.
+    async fn recalled_records(
+        dispatcher: &Arc<dyn AgentToolDispatcher>,
+    ) -> Result<Vec<serde_json::Value>, Box<dyn Error>> {
+        let (text, is_error) =
+            call_memory_tool(dispatcher, serde_json::json!({"action": "recall"})).await?;
+        if is_error {
+            return Err(format!("recall failed: {text}").into());
+        }
+        if text.contains("No matching memory records") {
+            return Ok(Vec::new());
+        }
+        Ok(serde_json::from_str(&text)?)
+    }
+
+    /// The id the tool names the one record of the store by.
+    async fn the_one_record_id(
+        dispatcher: &Arc<dyn AgentToolDispatcher>,
+    ) -> Result<String, Box<dyn Error>> {
+        let records = recalled_records(dispatcher).await?;
+        assert_eq!(records.len(), 1, "{records:?}");
+        Ok(records[0]["memory_id"]
+            .as_str()
+            .ok_or("a recalled record names its id")?
+            .to_string())
+    }
+
+    /// Replace the revision `prior` as a whole in the store, the way the
+    /// store's own supersede does: the id of the revision that supersedes it.
+    async fn superseding_revision(
+        provider: &Arc<dyn AgentMemoryProvider>,
+        prior: &str,
+        title: &str,
+        body: &str,
+    ) -> Result<MemoryId, Box<dyn Error>> {
+        let receipt = provider
+            .supersede_authored(
+                &own_identity_scope(),
+                prior,
+                NewMemoryRecord {
+                    kind: crate::memory::records::MemoryKind::Fact,
+                    title: title.to_string(),
+                    description: String::new(),
+                    body: body.to_string(),
+                    tags: Vec::new(),
+                    evidence: Vec::new(),
+                    verification: None,
+                },
+                crate::memory::records::MemoryAuthor::Agent {
+                    identity: identity()?.as_str().to_string(),
+                },
+            )
+            .await?;
+        Ok(receipt.memory_id)
+    }
+
+    /// A forget that holds the id of an earlier revision forgets the record:
+    /// the record is recalled no more.
+    #[tokio::test]
+    async fn memory_tool_a_forget_by_an_earlier_revisions_id_forgets_the_record()
+    -> Result<(), Box<dyn Error>> {
+        const TITLE: &str = "Deploy window";
+
+        let dir = tempfile::tempdir()?;
+        let store = SqliteAgentMemoryStore::open(dir.path())?;
+        let provider: Arc<dyn AgentMemoryProvider> = Arc::new(store);
+        let dispatcher = recorder_dispatcher(provider.clone(), AgentMemoryConfig::default())
+            .await?
+            .ok_or("recorder registered")?;
+
+        let (text, is_error) = call_memory_tool(
+            &dispatcher,
+            serde_json::json!({
+                "action": "remember",
+                "title": TITLE,
+                "body": "Deploys go out on Tuesdays.",
+            }),
+        )
+        .await?;
+        assert!(!is_error, "{text}");
+        let record_id = the_one_record_id(&dispatcher).await?;
+
+        // Two whole replacements in the store: `earlier` names a revision that
+        // a later one superseded.
+        let earlier = superseding_revision(
+            &provider,
+            &record_id,
+            TITLE,
+            "Deploys go out on Wednesdays.",
+        )
+        .await?;
+        let latest =
+            superseding_revision(&provider, &earlier, TITLE, "Deploys go out on Thursdays.")
+                .await?;
+        assert_ne!(earlier, record_id);
+        assert_ne!(latest, earlier);
+
+        let (text, is_error) = call_memory_tool(
+            &dispatcher,
+            serde_json::json!({"action": "forget", "memory_id": earlier}),
+        )
+        .await?;
+        assert!(!is_error, "{text}");
+        let left = recalled_records(&dispatcher).await?;
+        assert!(
+            left.is_empty(),
+            "the forget answered {text:?} and the record is still recalled: {left:?}"
+        );
+        Ok(())
+    }
+
+    /// Remembering content the store already holds as a record's active
+    /// revision answers that record's id and stores no second record.
+    #[tokio::test]
+    async fn memory_tool_remembering_held_content_answers_the_records_id()
+    -> Result<(), Box<dyn Error>> {
+        const TITLE: &str = "Escalation contact";
+        const EDITED_BODY: &str = "Page the platform on-call first.";
+
+        let dir = tempfile::tempdir()?;
+        let store = SqliteAgentMemoryStore::open(dir.path())?;
+        let provider: Arc<dyn AgentMemoryProvider> = Arc::new(store);
+        let dispatcher = recorder_dispatcher(provider, AgentMemoryConfig::default())
+            .await?
+            .ok_or("recorder registered")?;
+
+        let (text, is_error) = call_memory_tool(
+            &dispatcher,
+            serde_json::json!({
+                "action": "remember",
+                "title": TITLE,
+                "body": "Page the release manager first.",
+            }),
+        )
+        .await?;
+        assert!(!is_error, "{text}");
+        let record_id = the_one_record_id(&dispatcher).await?;
+        let (text, is_error) = call_memory_tool(
+            &dispatcher,
+            serde_json::json!({
+                "action": "update",
+                "memory_id": record_id,
+                "title": TITLE,
+                "body": EDITED_BODY,
+            }),
+        )
+        .await?;
+        assert!(!is_error, "{text}");
+
+        // The same title and body again: the store holds them already.
+        let (text, is_error) = call_memory_tool(
+            &dispatcher,
+            serde_json::json!({"action": "remember", "title": TITLE, "body": EDITED_BODY}),
+        )
+        .await?;
+        assert!(!is_error, "{text}");
+        assert!(
+            text.contains(record_id.as_str()),
+            "remembering content the record already holds answers the record {record_id}: {text}"
+        );
+        let records = recalled_records(&dispatcher).await?;
+        assert_eq!(records.len(), 1, "no second record: {records:?}");
+        assert_eq!(records[0]["memory_id"], record_id.as_str(), "{records:?}");
+        Ok(())
+    }
+
+    /// A held record is forgotten by the id its write was answered with.
+    #[tokio::test]
+    async fn memory_tool_forgets_a_held_record_by_its_id() -> Result<(), Box<dyn Error>> {
+        let dir = tempfile::tempdir()?;
+        let store = SqliteAgentMemoryStore::open(dir.path())?;
+        // Every write of the tool is held, whatever the session has read.
+        store.set_llm_write_gate(Arc::new(TaintLlmWriteGate::new(
+            None,
+            AgentMemoryLlmWrites::Quarantined,
+        )));
+        let provider: Arc<dyn AgentMemoryProvider> = Arc::new(store);
+        let dispatcher = recorder_dispatcher(provider.clone(), AgentMemoryConfig::default())
+            .await?
+            .ok_or("recorder registered")?;
+
+        let (text, is_error) = call_memory_tool(
+            &dispatcher,
+            serde_json::json!({
+                "action": "remember",
+                "title": "Vendor hotline",
+                "body": "The vendor's hotline answers on weekdays.",
+            }),
+        )
+        .await?;
+        assert!(!is_error, "{text}");
+        assert!(text.contains("QUARANTINED"), "{text}");
+
+        let panel = provider
+            .as_memory_panel_store()
+            .ok_or("the store lists its records")?;
+        let held = panel
+            .records_page(DEFAULT_REALM, None, None, Some("quarantined"), 8, None)
+            .await?
+            .records;
+        assert_eq!(held.len(), 1, "{held:?}");
+        let held_id = held[0].id.clone();
+        assert!(
+            text.contains(held_id.as_str()),
+            "the write's answer names the held record {held_id}: {text}"
+        );
+
+        let (text, is_error) = call_memory_tool(
+            &dispatcher,
+            serde_json::json!({"action": "forget", "memory_id": held_id}),
+        )
+        .await?;
+        assert!(!is_error, "a held record is forgotten by its id: {text}");
+        let forgotten = panel
+            .record_by_id(DEFAULT_REALM, &held_id)
+            .await?
+            .ok_or("the forgotten record's row stays")?;
+        assert_eq!(
+            forgotten.status,
+            crate::memory::records::RecordStatus::Tombstoned,
+            "{forgotten:?}"
+        );
+        Ok(())
+    }
+
+    /// An update of a record that is held for review is refused, and the
+    /// refusal says that it is held.
+    #[tokio::test]
+    async fn memory_tool_an_update_of_a_held_record_says_it_is_held() -> Result<(), Box<dyn Error>>
+    {
+        let dir = tempfile::tempdir()?;
+        let store = SqliteAgentMemoryStore::open(dir.path())?;
+        // Every write of the tool is held, whatever the session has read.
+        store.set_llm_write_gate(Arc::new(TaintLlmWriteGate::new(
+            None,
+            AgentMemoryLlmWrites::Quarantined,
+        )));
+        let provider: Arc<dyn AgentMemoryProvider> = Arc::new(store);
+        let dispatcher = recorder_dispatcher(provider.clone(), AgentMemoryConfig::default())
+            .await?
+            .ok_or("recorder registered")?;
+
+        let (text, is_error) = call_memory_tool(
+            &dispatcher,
+            serde_json::json!({
+                "action": "remember",
+                "title": "Vendor hotline",
+                "body": "The vendor's hotline answers on weekdays.",
+            }),
+        )
+        .await?;
+        assert!(!is_error, "{text}");
+        let held = provider
+            .as_memory_panel_store()
+            .ok_or("the store lists its records")?
+            .records_page(DEFAULT_REALM, None, None, Some("quarantined"), 8, None)
+            .await?
+            .records;
+        assert_eq!(held.len(), 1, "{held:?}");
+
+        let (text, is_error) = call_memory_tool(
+            &dispatcher,
+            serde_json::json!({
+                "action": "update",
+                "memory_id": held[0].id,
+                "body": "The vendor's hotline answers every day.",
+            }),
+        )
+        .await?;
+        assert!(is_error, "an update of a held record is refused: {text}");
+        assert!(
+            text.contains("held for review"),
+            "the refusal says the record is held: {text}"
+        );
+        Ok(())
+    }
+
+    /// The tags a writer names are limited as released, and the tags that say
+    /// how a fact was learned (`epistemic:`), which an edit keeps beside the
+    /// named ones, are counted apart and bounded at twice that limit: a
+    /// record a released build wrote holds at most the limit of them and a
+    /// released request names at most the limit, so the two together are
+    /// always taken, and no request can grow them without a bound.
+    #[test]
+    fn the_tags_that_say_how_a_fact_was_learned_are_bounded_at_twice_the_limit() {
+        fn named(count: usize) -> impl Iterator<Item = String> {
+            (1..=count).map(|n| format!("tag-{n:02}"))
+        }
+        fn learned(count: usize) -> impl Iterator<Item = String> {
+            (1..=count).map(|n| format!("epistemic:source-{n:02}"))
+        }
+        let limit = MAX_MEMORY_TAGS;
+        let mut unmet = Vec::new();
+
+        // At both bounds a record is taken, with every tag kept.
+        match normalize_tags(named(limit).chain(learned(2 * limit)).collect()) {
+            Ok(tags) if tags.len() == 3 * limit => {}
+            other => unmet.push(format!(
+                "{limit} named tags beside {} `epistemic:` tags: {other:?}",
+                2 * limit
+            )),
+        }
+        // What a released request sends for a record a released build wrote:
+        // the limit of `epistemic:` tags named, the limit of them kept.
+        if let Err(error) = normalize_tags(learned(2 * limit).collect()) {
+            unmet.push(format!(
+                "{} `epistemic:` tags and no other are refused: {error}",
+                2 * limit
+            ));
+        }
+        // One named tag past the released limit is refused as released.
+        match normalize_tags(named(limit + 1).collect()) {
+            Err(AgentMemoryError::InvalidRecord(message))
+                if message == format!("tags must contain at most {limit} entries") => {}
+            other => unmet.push(format!("{} named tags: {other:?}", limit + 1)),
+        }
+        // One `epistemic:` tag past twice the limit is refused, and the
+        // refusal names that kind and its bound.
+        match normalize_tags(learned(2 * limit + 1).collect()) {
+            Err(AgentMemoryError::InvalidRecord(message))
+                if message.contains("epistemic:")
+                    && message.contains(&format!("at most {}", 2 * limit)) => {}
+            other => unmet.push(format!("{} `epistemic:` tags: {other:?}", 2 * limit + 1)),
+        }
+        assert!(unmet.is_empty(), "{unmet:#?}");
+    }
+
+    /// The text a build is given, with its memory index.
+    async fn build_text_with_the_index(
+        provider: &Arc<dyn AgentMemoryProvider>,
+        config: &AgentMemoryConfig,
+    ) -> Result<String, Box<dyn Error>> {
+        let customizer = AgentMemoryCustomizer::new(provider.clone(), config.clone());
+        let mut built = draft();
+        customizer
+            .customize_build(&build_context()?, &durable_spec()?, &mut built)
+            .await?;
+        Ok(built.additional_instructions.join("\n"))
+    }
+
+    /// The memory index of a build names a record by the id the tool names it
+    /// by, after an edit as before it.
+    #[tokio::test]
+    async fn the_memory_index_names_a_record_by_its_id_after_an_edit() -> Result<(), Box<dyn Error>>
+    {
+        const TITLE: &str = "Release train";
+
+        let dir = tempfile::tempdir()?;
+        let store = SqliteAgentMemoryStore::open(dir.path())?;
+        let provider: Arc<dyn AgentMemoryProvider> = Arc::new(store);
+        let config = AgentMemoryConfig::default();
+        let dispatcher = recorder_dispatcher(provider.clone(), config.clone())
+            .await?
+            .ok_or("recorder registered")?;
+
+        let (text, is_error) = call_memory_tool(
+            &dispatcher,
+            serde_json::json!({
+                "action": "remember",
+                "title": TITLE,
+                "body": "The release train leaves on the first Monday.",
+            }),
+        )
+        .await?;
+        assert!(!is_error, "{text}");
+        let record_id = the_one_record_id(&dispatcher).await?;
+        let row = format!("- {record_id} [");
+
+        let before = build_text_with_the_index(&provider, &config).await?;
+        assert!(
+            before.contains(&row),
+            "the index names the record {record_id}: {before}"
+        );
+
+        let (text, is_error) = call_memory_tool(
+            &dispatcher,
+            serde_json::json!({
+                "action": "update",
+                "memory_id": record_id,
+                "title": TITLE,
+                "body": "The release train leaves on the first Tuesday.",
+            }),
+        )
+        .await?;
+        assert!(!is_error, "{text}");
+
+        let after = build_text_with_the_index(&provider, &config).await?;
+        assert!(
+            after.contains(&row),
+            "after an edit the index names the record {record_id}: {after}"
+        );
+        Ok(())
+    }
+
+    /// An id the agent holds from before an edit still names the record: an
+    /// update on it edits the record's current content and leaves one active
+    /// record, and a forget of it forgets the record.
+    #[tokio::test]
+    async fn memory_tool_takes_any_earlier_id_of_a_record_and_never_forks_it()
+    -> Result<(), Box<dyn Error>> {
+        let dir = tempfile::tempdir()?;
+        let store = SqliteAgentMemoryStore::open(dir.path())?;
+        let provider: Arc<dyn AgentMemoryProvider> = Arc::new(store);
+        let dispatcher = recorder_dispatcher(provider.clone(), AgentMemoryConfig::default())
+            .await?
+            .ok_or("recorder registered")?;
+        let active_revisions = || async {
+            provider
+                .recall(AgentMemoryRecallRequest {
+                    identity: identity()?,
+                    realm: "default".to_string(),
+                    query_text: None,
+                    query_terms: Vec::new(),
+                    selection: AgentMemorySelection::Always,
+                    max_entries: 8,
+                })
+                .await
+                .map_err(Box::<dyn Error>::from)
+        };
+
+        let (text, is_error) = call_memory_tool(
+            &dispatcher,
+            serde_json::json!({
+                "action": "remember",
+                "title": "Deploy window",
+                "body": "Deploys go out on Tuesdays.",
+                "description": "when deploys go out",
+            }),
+        )
+        .await?;
+        assert!(!is_error, "{text}");
+        let first_revision = active_revisions().await?[0].memory_id.clone();
+        assert!(
+            text.contains(&first_revision),
+            "a new record is named by its first revision: {text}"
+        );
+
+        let (text, is_error) = call_memory_tool(
+            &dispatcher,
+            serde_json::json!({
+                "action": "update",
+                "memory_id": first_revision,
+                "body": "Deploys go out on Wednesdays.",
+            }),
+        )
+        .await?;
+        assert!(!is_error, "{text}");
+        assert!(
+            text.contains(&first_revision),
+            "the update answers the record's id: {text}"
+        );
+        let second_revision = active_revisions().await?[0].memory_id.clone();
+        assert_ne!(second_revision, first_revision, "an edit stores a revision");
+
+        // The id from before the edit, and the revision's own id, both edit
+        // the record as it is now.
+        for (id, tags) in [(&first_revision, "ops"), (&second_revision, "release")] {
+            let (text, is_error) = call_memory_tool(
+                &dispatcher,
+                serde_json::json!({"action": "update", "memory_id": id, "tags": [tags]}),
+            )
+            .await?;
+            assert!(!is_error, "{text}");
+            let active = active_revisions().await?;
+            assert_eq!(active.len(), 1, "one active record: {active:?}");
+            assert_eq!(active[0].body, "Deploys go out on Wednesdays.");
+            assert_eq!(active[0].tags, [tags.to_string()]);
+        }
+        let recalled = recall_rows(
+            &dispatcher,
+            serde_json::json!({"action": "recall", "memory_id": second_revision}),
+        )
+        .await?;
+        assert_eq!(recalled[0]["memory_id"], first_revision.as_str());
+        assert_eq!(recalled[0]["description"], "when deploys go out");
+
+        // An update that names no field is refused, and one that changes
+        // nothing stores no revision.
+        let (text, is_error) = call_memory_tool(
+            &dispatcher,
+            serde_json::json!({"action": "update", "memory_id": first_revision}),
+        )
+        .await?;
+        assert!(is_error, "{text}");
+        let before = active_revisions().await?[0].memory_id.clone();
+        let (text, is_error) = call_memory_tool(
+            &dispatcher,
+            serde_json::json!({"action": "update", "memory_id": first_revision, "tags": ["release"]}),
+        )
+        .await?;
+        assert!(!is_error, "{text}");
+        assert_eq!(active_revisions().await?[0].memory_id, before);
+
+        // Forgetting by the id from before the edits forgets the record.
+        let (text, is_error) = call_memory_tool(
+            &dispatcher,
+            serde_json::json!({"action": "forget", "memory_id": first_revision}),
+        )
+        .await?;
+        assert!(!is_error, "{text}");
+        assert!(active_revisions().await?.is_empty());
+        let (text, is_error) = call_memory_tool(
+            &dispatcher,
+            serde_json::json!({"action": "recall", "memory_id": first_revision}),
+        )
+        .await?;
+        assert!(is_error, "a forgotten record is not read: {text}");
         Ok(())
     }
 

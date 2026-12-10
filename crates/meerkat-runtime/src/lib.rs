@@ -47,7 +47,8 @@
         feature = "test-support",
         feature = "sqlite-store",
         feature = "live",
-        feature = "local-authorization"
+        feature = "local-authorization",
+        feature = "transition-exclusivity-checks"
     ))
 ))]
 mod test_features_canary {
@@ -57,7 +58,7 @@ mod test_features_canary {
             assert!(
                 option_env!("MEERKAT_WORKSPACE_TEST_FEATURES").is_none(),
                 "meerkat-runtime: this repository's test builds need the crate's test features: \
-                 `cargo test -p meerkat-runtime --features test-support,sqlite-store,live,local-authorization` \
+                 `cargo test -p meerkat-runtime --features transition-exclusivity-checks,test-support,sqlite-store,live,local-authorization` \
                  (core-workspace-args.mjs --tests prints the flags for any selection)"
             );
         }
@@ -79,6 +80,7 @@ pub mod tokio {
 pub use ::tokio;
 
 pub mod accept;
+pub mod alert_user;
 #[cfg(all(feature = "local-authorization", not(target_arch = "wasm32")))]
 pub mod approval_grants;
 pub mod ask_user;
@@ -106,6 +108,7 @@ pub mod host_stack;
 pub mod identifiers;
 pub mod ingress_types;
 pub mod input;
+pub mod input_acknowledgement;
 pub mod input_admission_custody;
 pub mod input_audit;
 pub mod input_authority;
@@ -122,8 +125,11 @@ pub mod member_live;
 pub mod member_observation;
 pub mod mob_adapter;
 pub mod mob_operator_authority;
+pub mod operator_notice;
 pub mod ops_lifecycle;
 pub(crate) mod panic_boundary;
+pub(crate) mod peer_attachments;
+mod peer_brief;
 pub mod peer_handling_mode;
 pub mod policy;
 pub mod policy_table;
@@ -156,12 +162,17 @@ pub(crate) mod runtime_loop;
 pub mod runtime_state;
 pub mod service_ext;
 pub mod session_hosting;
+pub mod session_input_cause;
+pub mod session_inputs;
+pub(crate) mod session_quiescence;
 pub(crate) mod silent_intent;
 pub mod stack_relief;
+pub mod starter_job_end;
 pub mod store;
 pub mod terminal_status;
 pub mod tool_grant;
 pub mod traits;
+mod worker_wait;
 
 use meerkat_core::lifecycle::run_primitive::RuntimeTurnMetadata as RuntimeStampedTurnMetadata;
 use std::any::Any;
@@ -184,6 +195,12 @@ pub(crate) struct SessionRuntimeBindingsAuthority {
     /// Minted by an attached actor recovery lease, whose claim sits on an
     /// entry with a serving attachment. Such bindings own no rollback.
     pub(crate) attached_actor_recovery: bool,
+    /// The runtime owner that minted these bindings, held weakly: a session
+    /// entry keeps its canonical bindings, so a strong reference here would
+    /// keep the owner alive through its own registry. Read only to bind a
+    /// session's own authority to its owner (its acknowledgement authority);
+    /// it grants nothing by itself.
+    pub(crate) machine: std::sync::Weak<meerkat_machine::MeerkatMachineShared>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -275,6 +292,7 @@ pub(crate) fn session_runtime_bindings_authority(
     materialization_claim_state: Arc<std::sync::Mutex<RuntimeActorMaterializationClaimState>>,
     legacy_actor_materialization_generation: Option<u64>,
     release_materialization_claim_on_drop: bool,
+    machine: std::sync::Weak<meerkat_machine::MeerkatMachineShared>,
 ) -> Arc<dyn Any + Send + Sync> {
     Arc::new(SessionRuntimeBindingsAuthority {
         session_id,
@@ -286,6 +304,7 @@ pub(crate) fn session_runtime_bindings_authority(
         legacy_actor_materialization_generation,
         release_materialization_claim_on_drop,
         attached_actor_recovery: false,
+        machine,
     })
 }
 
@@ -299,6 +318,7 @@ pub(crate) fn attached_actor_recovery_bindings_authority(
     teardown_gate: Arc<handles::HandleTeardownGate>,
     materialization_claim_id: uuid::Uuid,
     materialization_claim_state: Arc<std::sync::Mutex<RuntimeActorMaterializationClaimState>>,
+    machine: std::sync::Weak<meerkat_machine::MeerkatMachineShared>,
 ) -> Arc<dyn Any + Send + Sync> {
     Arc::new(SessionRuntimeBindingsAuthority {
         session_id,
@@ -310,6 +330,7 @@ pub(crate) fn attached_actor_recovery_bindings_authority(
         legacy_actor_materialization_generation: None,
         release_materialization_claim_on_drop: false,
         attached_actor_recovery: true,
+        machine,
     })
 }
 
@@ -323,6 +344,7 @@ pub(crate) fn local_session_runtime_bindings_authority(
     materialization_claim_state: Arc<std::sync::Mutex<RuntimeActorMaterializationClaimState>>,
     legacy_actor_materialization_generation: Option<u64>,
     release_materialization_claim_on_drop: bool,
+    machine: std::sync::Weak<meerkat_machine::MeerkatMachineShared>,
 ) -> Arc<dyn Any + Send + Sync> {
     session_runtime_bindings_authority(
         session_id,
@@ -333,6 +355,7 @@ pub(crate) fn local_session_runtime_bindings_authority(
         materialization_claim_state,
         legacy_actor_materialization_generation,
         release_materialization_claim_on_drop,
+        machine,
     )
 }
 
@@ -644,16 +667,17 @@ pub use identifiers::{
 pub use ingress_types::{ContentShape, RequestId, ReservationKey};
 pub use input::{
     ContinuationInput, ContinuationKind, ExternalEventInput, FlowStepInput, Input, InputDurability,
-    InputHeader, InputOrigin, InputVisibility, OperationInput, PeerConvention, PeerInput,
-    PromptInput, ResponseProgressPhase, ResponseTerminalStatus, peer_response_terminal_input,
-    response_terminal_status_from_wire,
+    InputHeader, InputOrigin, InputVisibility, OperationInput, OperatorNoticeMark, PeerConvention,
+    PeerInput, PromptInput, ResponseProgressPhase, ResponseTerminalStatus,
+    peer_response_terminal_input, response_terminal_status_from_wire,
 };
+pub use input_acknowledgement::InputAcknowledgement;
 pub use input_ledger::InputLedger;
 pub use input_scope::InputScope;
 pub use input_state::{
     InputAbandonReason, InputLifecycleState, InputState, InputStateEvent, InputStateHistoryEntry,
-    InputTerminalOutcome, PolicySnapshot, ReconstructionSource, verify_exact_replay,
-    verify_exact_resume_replay,
+    InputTerminalOutcome, PolicySnapshot, ReconstructionSource,
+    verify_exact_operator_notice_replay, verify_exact_replay, verify_exact_resume_replay,
 };
 /// The source-owned original work a governed input's authority association
 /// names, re-exported so a host or the facade can name it without its own
@@ -705,6 +729,9 @@ pub use meerkat_machine::{
     PredecessorPublication, PredecessorPublicationRefused, PredecessorSettlementRefusal,
     PredecessorTailCommit, PredecessorWork, SettledBy, SettledInput,
 };
+pub use meerkat_machine::{
+    SessionArrivalAcknowledger, ShownArrivalAcknowledgement, session_arrival_acknowledger,
+};
 pub use meerkat_machine_types::{
     CommittedModelRoutingHandoff, HydratedSessionLlmState, ImageOperationRoutingRequest,
     ImageOperationRoutingResult, ModelRoutingApprovalDisposition, ModelRoutingHandoffHoldReason,
@@ -720,7 +747,9 @@ pub use meerkat_machine_types::{
     MeerkatCursorSnapshot, MeerkatDrainSnapshot, MeerkatDriverKind, MeerkatInputsSnapshot,
     MeerkatMachineCatalogInput, MeerkatMachineCommandClassification,
     MeerkatMachineCommandClassificationRecord, MeerkatMachineCommandVariant,
-    MeerkatMachineFieldlessRuntimeInternalInput, MeerkatMachineRuntimeInternalClassificationRecord,
+    MeerkatMachineFieldlessRuntimeInternalInput,
+    MeerkatMachineLaterRuntimeInternalClassificationRecord,
+    MeerkatMachineLaterRuntimeInternalInput, MeerkatMachineRuntimeInternalClassificationRecord,
     MeerkatMachineRuntimeInternalInput, MeerkatMachineRuntimeInternalReason,
     MeerkatMachineShellMechanicReason, MeerkatMachineSpineSnapshot, MeerkatOpsSnapshot,
     OffDrainResponder, SupervisorBridgeCommandAdmissionRoute,
@@ -728,12 +757,14 @@ pub use meerkat_machine_types::{
     SupervisorBridgeCommandRealization, canonical_meerkat_machine_command_classifications,
     canonical_meerkat_machine_command_input_variant_manifest,
     canonical_meerkat_machine_command_manifest,
+    canonical_meerkat_machine_later_runtime_internal_classifications,
     canonical_meerkat_machine_runtime_internal_classifications,
     canonical_meerkat_machine_runtime_internal_fieldless_input_variant_manifest,
     canonical_meerkat_machine_runtime_internal_input_variant_manifest,
     canonical_meerkat_machine_runtime_internal_manifest,
     canonical_supervisor_bridge_command_classifications,
 };
+pub use operator_notice::OperatorNoticeState;
 pub use ops_lifecycle::{
     OpsLifecycleConfig, OpsLifecyclePersistenceRequest, PersistedOpsSnapshot,
     RuntimeOpsLifecycleRegistry,
@@ -759,6 +790,19 @@ pub use session_hosting::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use session_hosting::{DELIVERY_STORE_SWEEP, DeliveryStoreWatch, watch_delivery_store};
+#[doc(hidden)]
+pub use session_quiescence::{
+    SessionLiveCloseReplay, SessionLiveCloseReplayEnd, SessionQuiescence, SessionQuiescenceRead,
+    SessionQuiescenceUnavailable, StandingMemberOperation,
+};
+
+/// How often the admission walked the input `input` for a reserved JSON
+/// key, for the rows that pin how many times one admission walks its input.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn test_reserved_json_key_walks(input: &meerkat_core::lifecycle::InputId) -> usize {
+    crate::input::reserved_json_key_walks::of(input)
+}
 
 #[cfg(all(not(target_arch = "wasm32"), any(test, feature = "test-support")))]
 #[doc(hidden)]
@@ -945,6 +989,43 @@ impl TestPeerIngressRuntimeFinalizer {
             .map_err(|error| error.to_string())
     }
 
+    /// Place this finalizer's session as a mob member, and return the
+    /// incarnation an incarnation-fenced peer message must name for this
+    /// session to admit it.
+    #[doc(hidden)]
+    pub async fn place_test_member(
+        &self,
+    ) -> Result<meerkat_core::comms::PeerRecipientIncarnation, String> {
+        let recipient = meerkat_core::comms::PeerRecipientIncarnation {
+            mob_id: "test-mob".to_string(),
+            agent_identity: "test-member".to_string(),
+            host_id: "test-host".to_string(),
+            binding_generation: 1,
+            member_session_id: self.session_id.to_string(),
+            generation: 1,
+            fence_token: 1,
+        };
+        let incarnation = meerkat_contracts::wire::supervisor_bridge::BridgeMemberIncarnation {
+            mob_id: recipient.mob_id.clone(),
+            agent_identity: recipient.agent_identity.clone(),
+            host_id: recipient.host_id.clone(),
+            binding_generation: recipient.binding_generation,
+            member_session_id: recipient.member_session_id.clone(),
+            generation: recipient.generation,
+            fence_token: recipient.fence_token,
+        };
+        let update = self
+            .machine
+            .begin_member_residency_update(self.session_id.clone())
+            .await;
+        let publication = update
+            .commit(incarnation, None)
+            .await
+            .map_err(|error| format!("test member residency was not placed: {error}"))?;
+        drop(publication);
+        Ok(recipient)
+    }
+
     /// Run the exact claimed runtime-bound candidate through real
     /// AcceptWithCompletion, then commit only the machine-minted opaque
     /// receipt to the queue lease.
@@ -960,11 +1041,24 @@ impl TestPeerIngressRuntimeFinalizer {
             .candidate()
             .cloned()
             .ok_or_else(|| "test runtime finalizer requires a runtime candidate".to_string())?;
-        let input = crate::comms_bridge::classified_interaction_to_runtime_input(
+        let mut input = crate::comms_bridge::classified_interaction_to_runtime_input(
             &candidate,
             &self.runtime_id,
         )
         .map_err(|error| format!("test peer-ingress projection failed: {error}"))?;
+        // The delivery marks the claim holds, as the drain takes them: the
+        // lines for what the message attaches, and the marks for the row.
+        let message_marks = claim.message_marks().clone();
+        if claim.class() == meerkat_core::PeerInputClass::ActionableMessage {
+            crate::peer_attachments::attach_notice_lines(
+                self.machine
+                    .peer_attachment_blob_store_of(&self.session_id)
+                    .as_ref(),
+                &mut input,
+                &message_marks,
+            )
+            .await;
+        }
         let facts = meerkat_core::interaction::PeerIngressClaimCommitFacts {
             claim_id: claim.claim_id(),
             raw_item_id: claim.raw_item_id(),
@@ -995,12 +1089,18 @@ impl TestPeerIngressRuntimeFinalizer {
                         &self.session_id,
                         input,
                         Some(expected_member),
+                        message_marks,
                     )
                     .await
             }
             None => {
                 self.machine
-                    .accept_peer_ingress_with_completion(facts, &self.session_id, input)
+                    .accept_peer_ingress_with_completion(
+                        facts,
+                        &self.session_id,
+                        input,
+                        message_marks,
+                    )
                     .await
             }
         };
@@ -1018,6 +1118,42 @@ impl TestPeerIngressRuntimeFinalizer {
             }
         }
     }
+
+    /// What this finalizer's machine holds to show before each peer message
+    /// it accepted and that waits for a run, in the machine's backlog order:
+    /// for each message, the text entries of its host context.
+    #[doc(hidden)]
+    pub async fn host_context_of_waiting_peer_messages(&self) -> Result<Vec<Vec<String>>, String> {
+        use crate::service_ext::SessionServiceRuntimeExt;
+        let read = self
+            .machine
+            .list_session_inputs(&self.session_id, 0)
+            .await
+            .map_err(|error| format!("test read of the session's inputs failed: {error}"))?;
+        let mut shown = Vec::new();
+        for row in &read.waiting {
+            let stored = self
+                .machine
+                .input_state(&self.session_id, &row.input_id)
+                .await
+                .map_err(|error| format!("test read of an input's row failed: {error}"))?;
+            let Some(crate::input::Input::Peer(peer)) =
+                stored.and_then(|stored| stored.state.persisted_input)
+            else {
+                continue;
+            };
+            shown.push(
+                peer.injected_context
+                    .iter()
+                    .filter_map(|entry| match entry {
+                        meerkat_core::types::ContentInput::Text(text) => Some(text.clone()),
+                        meerkat_core::types::ContentInput::Blocks(_) => None,
+                    })
+                    .collect(),
+            );
+        }
+        Ok(shown)
+    }
 }
 
 /// Build a generated classification handle and matching durable-admission
@@ -1029,13 +1165,42 @@ pub fn test_peer_comms_handle_and_runtime_finalizer() -> (
     Arc<dyn meerkat_core::handles::PeerCommsHandle>,
     TestPeerIngressRuntimeFinalizer,
 ) {
+    test_peer_ingress_finalizer_over(MeerkatMachine::ephemeral)
+}
+
+/// [`test_peer_comms_handle_and_runtime_finalizer`] over a machine that has
+/// `blob_store` as its own blob store: the store a receiving host asks for
+/// what a peer message attaches.
+#[cfg(all(not(target_arch = "wasm32"), any(test, feature = "test-support")))]
+#[doc(hidden)]
+#[allow(clippy::expect_used)]
+pub fn test_peer_comms_handle_and_runtime_finalizer_with_blob_store(
+    blob_store: Arc<dyn meerkat_core::BlobStore>,
+) -> (
+    Arc<dyn meerkat_core::handles::PeerCommsHandle>,
+    TestPeerIngressRuntimeFinalizer,
+) {
+    test_peer_ingress_finalizer_over(move || {
+        MeerkatMachine::persistent(Arc::new(store::InMemoryRuntimeStore::new()), blob_store)
+            .expect("a machine over an in-memory store and a blob store should build")
+    })
+}
+
+#[cfg(all(not(target_arch = "wasm32"), any(test, feature = "test-support")))]
+#[allow(clippy::expect_used)]
+fn test_peer_ingress_finalizer_over(
+    machine: impl FnOnce() -> MeerkatMachine + Send + 'static,
+) -> (
+    Arc<dyn meerkat_core::handles::PeerCommsHandle>,
+    TestPeerIngressRuntimeFinalizer,
+) {
     std::thread::spawn(move || {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .expect("test peer-ingress runtime should build");
         runtime.block_on(async move {
-            let machine = Arc::new(MeerkatMachine::ephemeral());
+            let machine = Arc::new(machine());
             let session_id = meerkat_core::SessionId::new();
             let bindings = machine
                 .prepare_bindings(session_id.clone())
@@ -1165,15 +1330,31 @@ pub fn test_peer_input_candidate_from_interaction(
 /// machine admission and must pass a runtime-classified prompt turn into the
 /// session layer. New prompt materialization should prefer `MeerkatMachine`
 /// input admission so the machine creates this metadata directly.
+///
+/// The prompt it stamps is an operator prompt, and the turn it describes
+/// starts with that prompt: the metadata says the turn answers an operator
+/// prompt, as a batch of admitted inputs that holds one does
+/// ([`meerkat_core::service::TURN_ANSWERS_OPERATOR_PROMPT_CONTEXT_KEY`]).
 pub fn runtime_stamped_prompt_turn_metadata(
     metadata: Option<RuntimeStampedTurnMetadata>,
 ) -> RuntimeStampedTurnMetadata {
+    // Metadata this helper stamped before (a create's first turn is stamped
+    // by its door and again by the runtime-backed create) carries the entry
+    // already. It is the runtime's, not the prompt's own, so it is taken off
+    // before the prompt is classified and written again after: the prompt
+    // is admitted exactly as one that was never stamped.
+    let metadata = metadata.map(|mut metadata| {
+        runtime_loop::unmark_turn_answers_operator_prompt(&mut metadata);
+        metadata
+    });
     let input = Input::Prompt(PromptInput::from_content_input(
         meerkat_core::ContentInput::Text(String::new()),
         metadata,
     ));
     let semantics = runtime_prompt_semantics_from_machine(&input);
-    runtime_loop::for_input(&input, semantics)
+    let mut stamped = runtime_loop::for_input(&input, semantics);
+    runtime_loop::mark_turn_answers_operator_prompt(&mut stamped);
+    stamped
 }
 
 #[allow(clippy::expect_used)]
@@ -1239,6 +1420,40 @@ mod runtime_prompt_metadata_tests {
             Some(meerkat_core::lifecycle::RuntimeExecutionKind::ContentTurn)
         );
         assert!(metadata.peer_response_terminal_apply_intent.is_none());
+    }
+
+    /// The prompt this helper stamps is an operator prompt: the metadata
+    /// says the turn answers one, in one dispatch-context entry, and blocks
+    /// no tool.
+    #[test]
+    fn runtime_stamped_prompt_turn_metadata_says_the_turn_answers_an_operator_prompt() {
+        let metadata = super::runtime_stamped_prompt_turn_metadata(None);
+        let overlay = metadata
+            .turn_tool_overlay
+            .expect("the entry rides the turn's overlay");
+        assert_eq!(
+            overlay
+                .dispatch_context
+                .get(meerkat_core::service::TURN_ANSWERS_OPERATOR_PROMPT_CONTEXT_KEY),
+            Some(&serde_json::json!(true))
+        );
+        assert_eq!(overlay.dispatch_context.len(), 1);
+        assert_eq!(overlay.blocked_tools, None, "no tool is blocked");
+        assert_eq!(overlay.allowed_tools, None, "no tool is allowed apart");
+
+        // Stamped twice, as a create's first turn is by its door and then by
+        // the runtime-backed create, it says the same once.
+        let again = super::runtime_stamped_prompt_turn_metadata(Some(
+            super::runtime_stamped_prompt_turn_metadata(None),
+        ));
+        assert_eq!(
+            again
+                .turn_tool_overlay
+                .expect("the entry's overlay")
+                .dispatch_context
+                .len(),
+            1
+        );
     }
 }
 

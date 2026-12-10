@@ -2347,6 +2347,60 @@ impl std::fmt::Display for Generation {
     serde::Serialize,
     serde::Deserialize,
 )]
+pub enum InboundPeerIdClaimVerdict {
+    #[default]
+    #[serde(rename = "Unclaimed")]
+    Unclaimed,
+    #[serde(rename = "ClaimedBySender")]
+    ClaimedBySender,
+    #[serde(rename = "ClaimedByAnother")]
+    ClaimedByAnother,
+}
+impl InboundPeerIdClaimVerdict {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Unclaimed => "Unclaimed",
+            Self::ClaimedBySender => "ClaimedBySender",
+            Self::ClaimedByAnother => "ClaimedByAnother",
+        }
+    }
+}
+impl std::convert::TryFrom<&str> for InboundPeerIdClaimVerdict {
+    type Error = String;
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value {
+            "Unclaimed" => Ok(Self::Unclaimed),
+            "ClaimedBySender" => Ok(Self::ClaimedBySender),
+            "ClaimedByAnother" => Ok(Self::ClaimedByAnother),
+            other => Err(format!("invalid InboundPeerIdClaimVerdict value `{other}`")),
+        }
+    }
+}
+impl std::convert::TryFrom<String> for InboundPeerIdClaimVerdict {
+    type Error = String;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::try_from(value.as_str())
+    }
+}
+impl std::fmt::Display for InboundPeerIdClaimVerdict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+#[allow(non_camel_case_types)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
 pub enum InboundPeerRequestState {
     #[default]
     #[serde(rename = "Received")]
@@ -2419,6 +2473,8 @@ pub enum InputAbandonReason {
     RequeueExpired,
     #[serde(rename = "ResumeRefused")]
     ResumeRefused,
+    #[serde(rename = "ResumedRunFailed")]
+    ResumedRunFailed,
 }
 impl InputAbandonReason {
     pub fn as_str(&self) -> &'static str {
@@ -2433,6 +2489,7 @@ impl InputAbandonReason {
             Self::ToolProcessInterrupted => "ToolProcessInterrupted",
             Self::RequeueExpired => "RequeueExpired",
             Self::ResumeRefused => "ResumeRefused",
+            Self::ResumedRunFailed => "ResumedRunFailed",
         }
     }
 }
@@ -2450,6 +2507,7 @@ impl std::convert::TryFrom<&str> for InputAbandonReason {
             "ToolProcessInterrupted" => Ok(Self::ToolProcessInterrupted),
             "RequeueExpired" => Ok(Self::RequeueExpired),
             "ResumeRefused" => Ok(Self::ResumeRefused),
+            "ResumedRunFailed" => Ok(Self::ResumedRunFailed),
             other => Err(format!("invalid InputAbandonReason value `{other}`")),
         }
     }
@@ -2461,6 +2519,70 @@ impl std::convert::TryFrom<String> for InputAbandonReason {
     }
 }
 impl std::fmt::Display for InputAbandonReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+#[allow(non_camel_case_types)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+pub enum InputAcknowledgeDisposition {
+    #[default]
+    #[serde(rename = "Acknowledged")]
+    Acknowledged,
+    #[serde(rename = "AlreadyAcknowledged")]
+    AlreadyAcknowledged,
+    #[serde(rename = "NotTold")]
+    NotTold,
+    #[serde(rename = "Untracked")]
+    Untracked,
+    #[serde(rename = "Closed")]
+    Closed,
+}
+impl InputAcknowledgeDisposition {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Acknowledged => "Acknowledged",
+            Self::AlreadyAcknowledged => "AlreadyAcknowledged",
+            Self::NotTold => "NotTold",
+            Self::Untracked => "Untracked",
+            Self::Closed => "Closed",
+        }
+    }
+}
+impl std::convert::TryFrom<&str> for InputAcknowledgeDisposition {
+    type Error = String;
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value {
+            "Acknowledged" => Ok(Self::Acknowledged),
+            "AlreadyAcknowledged" => Ok(Self::AlreadyAcknowledged),
+            "NotTold" => Ok(Self::NotTold),
+            "Untracked" => Ok(Self::Untracked),
+            "Closed" => Ok(Self::Closed),
+            other => Err(format!(
+                "invalid InputAcknowledgeDisposition value `{other}`"
+            )),
+        }
+    }
+}
+impl std::convert::TryFrom<String> for InputAcknowledgeDisposition {
+    type Error = String;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::try_from(value.as_str())
+    }
+}
+impl std::fmt::Display for InputAcknowledgeDisposition {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.as_str())
     }
@@ -3997,6 +4119,60 @@ impl std::convert::TryFrom<String> for LiveClosePublicStatus {
     }
 }
 impl std::fmt::Display for LiveClosePublicStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+#[allow(non_camel_case_types)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+pub enum LiveCloseReplayOutcome {
+    #[default]
+    #[serde(rename = "Clean")]
+    Clean,
+    #[serde(rename = "RowsUnrecorded")]
+    RowsUnrecorded,
+    #[serde(rename = "Interrupted")]
+    Interrupted,
+}
+impl LiveCloseReplayOutcome {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Clean => "Clean",
+            Self::RowsUnrecorded => "RowsUnrecorded",
+            Self::Interrupted => "Interrupted",
+        }
+    }
+}
+impl std::convert::TryFrom<&str> for LiveCloseReplayOutcome {
+    type Error = String;
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value {
+            "Clean" => Ok(Self::Clean),
+            "RowsUnrecorded" => Ok(Self::RowsUnrecorded),
+            "Interrupted" => Ok(Self::Interrupted),
+            other => Err(format!("invalid LiveCloseReplayOutcome value `{other}`")),
+        }
+    }
+}
+impl std::convert::TryFrom<String> for LiveCloseReplayOutcome {
+    type Error = String;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::try_from(value.as_str())
+    }
+}
+impl std::fmt::Display for LiveCloseReplayOutcome {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.as_str())
     }
@@ -6351,6 +6527,68 @@ pub type ModelRoutingHandoffRecord =
     serde::Serialize,
     serde::Deserialize,
 )]
+pub enum NoActionReason {
+    #[default]
+    #[serde(rename = "NothingToDo")]
+    NothingToDo,
+    #[serde(rename = "AlreadyDone")]
+    AlreadyDone,
+    #[serde(rename = "NotAddressedToMe")]
+    NotAddressedToMe,
+    #[serde(rename = "WaitingOnAnother")]
+    WaitingOnAnother,
+    #[serde(rename = "Superseded")]
+    Superseded,
+}
+impl NoActionReason {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::NothingToDo => "NothingToDo",
+            Self::AlreadyDone => "AlreadyDone",
+            Self::NotAddressedToMe => "NotAddressedToMe",
+            Self::WaitingOnAnother => "WaitingOnAnother",
+            Self::Superseded => "Superseded",
+        }
+    }
+}
+impl std::convert::TryFrom<&str> for NoActionReason {
+    type Error = String;
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value {
+            "NothingToDo" => Ok(Self::NothingToDo),
+            "AlreadyDone" => Ok(Self::AlreadyDone),
+            "NotAddressedToMe" => Ok(Self::NotAddressedToMe),
+            "WaitingOnAnother" => Ok(Self::WaitingOnAnother),
+            "Superseded" => Ok(Self::Superseded),
+            other => Err(format!("invalid NoActionReason value `{other}`")),
+        }
+    }
+}
+impl std::convert::TryFrom<String> for NoActionReason {
+    type Error = String;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::try_from(value.as_str())
+    }
+}
+impl std::fmt::Display for NoActionReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+#[allow(non_camel_case_types)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
 pub enum OpLifecycleActionKind {
     #[default]
     #[serde(rename = "Start")]
@@ -7036,6 +7274,56 @@ impl std::convert::TryFrom<String> for OperationTerminalOutcomeKind {
     }
 }
 impl std::fmt::Display for OperationTerminalOutcomeKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+#[allow(non_camel_case_types)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+pub enum OperatorNoticePhase {
+    #[default]
+    #[serde(rename = "Pending")]
+    Pending,
+    #[serde(rename = "Told")]
+    Told,
+}
+impl OperatorNoticePhase {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Pending => "Pending",
+            Self::Told => "Told",
+        }
+    }
+}
+impl std::convert::TryFrom<&str> for OperatorNoticePhase {
+    type Error = String;
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value {
+            "Pending" => Ok(Self::Pending),
+            "Told" => Ok(Self::Told),
+            other => Err(format!("invalid OperatorNoticePhase value `{other}`")),
+        }
+    }
+}
+impl std::convert::TryFrom<String> for OperatorNoticePhase {
+    type Error = String;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::try_from(value.as_str())
+    }
+}
+impl std::fmt::Display for OperatorNoticePhase {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.as_str())
     }
@@ -7882,6 +8170,56 @@ impl std::fmt::Display for PeerIngressResponseTerminality {
     serde::Serialize,
     serde::Deserialize,
 )]
+pub enum PeerInputEndOutcome {
+    #[default]
+    #[serde(rename = "EndedWithoutRun")]
+    EndedWithoutRun,
+    #[serde(rename = "EndedUnfinished")]
+    EndedUnfinished,
+}
+impl PeerInputEndOutcome {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::EndedWithoutRun => "EndedWithoutRun",
+            Self::EndedUnfinished => "EndedUnfinished",
+        }
+    }
+}
+impl std::convert::TryFrom<&str> for PeerInputEndOutcome {
+    type Error = String;
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value {
+            "EndedWithoutRun" => Ok(Self::EndedWithoutRun),
+            "EndedUnfinished" => Ok(Self::EndedUnfinished),
+            other => Err(format!("invalid PeerInputEndOutcome value `{other}`")),
+        }
+    }
+}
+impl std::convert::TryFrom<String> for PeerInputEndOutcome {
+    type Error = String;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::try_from(value.as_str())
+    }
+}
+impl std::fmt::Display for PeerInputEndOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+#[allow(non_camel_case_types)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
 pub enum PeerResponseAddresseeVerdict {
     #[default]
     #[serde(rename = "UnknownRequest")]
@@ -8034,6 +8372,84 @@ impl std::convert::TryFrom<String> for PeerResponseTerminalObservedStatus {
     }
 }
 impl std::fmt::Display for PeerResponseTerminalObservedStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+#[allow(non_camel_case_types)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+pub enum PeerSendState {
+    #[default]
+    #[serde(rename = "Queued")]
+    Queued,
+    #[serde(rename = "Running")]
+    Running,
+    #[serde(rename = "Finished")]
+    Finished,
+    #[serde(rename = "RunFailed")]
+    RunFailed,
+    #[serde(rename = "EndedWithoutRun")]
+    EndedWithoutRun,
+    #[serde(rename = "EndedUnfinished")]
+    EndedUnfinished,
+    #[serde(rename = "Superseded")]
+    Superseded,
+    #[serde(rename = "Coalesced")]
+    Coalesced,
+    #[serde(rename = "OutcomeUnknown")]
+    OutcomeUnknown,
+}
+impl PeerSendState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Queued => "Queued",
+            Self::Running => "Running",
+            Self::Finished => "Finished",
+            Self::RunFailed => "RunFailed",
+            Self::EndedWithoutRun => "EndedWithoutRun",
+            Self::EndedUnfinished => "EndedUnfinished",
+            Self::Superseded => "Superseded",
+            Self::Coalesced => "Coalesced",
+            Self::OutcomeUnknown => "OutcomeUnknown",
+        }
+    }
+}
+impl std::convert::TryFrom<&str> for PeerSendState {
+    type Error = String;
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value {
+            "Queued" => Ok(Self::Queued),
+            "Running" => Ok(Self::Running),
+            "Finished" => Ok(Self::Finished),
+            "RunFailed" => Ok(Self::RunFailed),
+            "EndedWithoutRun" => Ok(Self::EndedWithoutRun),
+            "EndedUnfinished" => Ok(Self::EndedUnfinished),
+            "Superseded" => Ok(Self::Superseded),
+            "Coalesced" => Ok(Self::Coalesced),
+            "OutcomeUnknown" => Ok(Self::OutcomeUnknown),
+            other => Err(format!("invalid PeerSendState value `{other}`")),
+        }
+    }
+}
+impl std::convert::TryFrom<String> for PeerSendState {
+    type Error = String;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::try_from(value.as_str())
+    }
+}
+impl std::fmt::Display for PeerSendState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.as_str())
     }
@@ -12204,6 +12620,176 @@ impl std::fmt::Display for StagedSessionPhase {
     serde::Serialize,
     serde::Deserialize,
 )]
+pub enum StarterJobEndApplier {
+    #[default]
+    #[serde(rename = "LiveAttempt")]
+    LiveAttempt,
+    #[serde(rename = "RecoveryPass")]
+    RecoveryPass,
+    #[serde(rename = "CancelEntry")]
+    CancelEntry,
+    #[serde(rename = "StartCall")]
+    StartCall,
+}
+impl StarterJobEndApplier {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::LiveAttempt => "LiveAttempt",
+            Self::RecoveryPass => "RecoveryPass",
+            Self::CancelEntry => "CancelEntry",
+            Self::StartCall => "StartCall",
+        }
+    }
+}
+impl std::convert::TryFrom<&str> for StarterJobEndApplier {
+    type Error = String;
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value {
+            "LiveAttempt" => Ok(Self::LiveAttempt),
+            "RecoveryPass" => Ok(Self::RecoveryPass),
+            "CancelEntry" => Ok(Self::CancelEntry),
+            "StartCall" => Ok(Self::StartCall),
+            other => Err(format!("invalid StarterJobEndApplier value `{other}`")),
+        }
+    }
+}
+impl std::convert::TryFrom<String> for StarterJobEndApplier {
+    type Error = String;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::try_from(value.as_str())
+    }
+}
+impl std::fmt::Display for StarterJobEndApplier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+#[allow(non_camel_case_types)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+pub enum StarterJobEndKind {
+    #[default]
+    #[serde(rename = "Completed")]
+    Completed,
+    #[serde(rename = "Failed")]
+    Failed,
+    #[serde(rename = "Cancelled")]
+    Cancelled,
+    #[serde(rename = "WorkerLost")]
+    WorkerLost,
+    #[serde(rename = "NeedsAttention")]
+    NeedsAttention,
+}
+impl StarterJobEndKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Completed => "Completed",
+            Self::Failed => "Failed",
+            Self::Cancelled => "Cancelled",
+            Self::WorkerLost => "WorkerLost",
+            Self::NeedsAttention => "NeedsAttention",
+        }
+    }
+}
+impl std::convert::TryFrom<&str> for StarterJobEndKind {
+    type Error = String;
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value {
+            "Completed" => Ok(Self::Completed),
+            "Failed" => Ok(Self::Failed),
+            "Cancelled" => Ok(Self::Cancelled),
+            "WorkerLost" => Ok(Self::WorkerLost),
+            "NeedsAttention" => Ok(Self::NeedsAttention),
+            other => Err(format!("invalid StarterJobEndKind value `{other}`")),
+        }
+    }
+}
+impl std::convert::TryFrom<String> for StarterJobEndKind {
+    type Error = String;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::try_from(value.as_str())
+    }
+}
+impl std::fmt::Display for StarterJobEndKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+#[allow(non_camel_case_types)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+pub enum StarterWorkKind {
+    #[default]
+    #[serde(rename = "Unbound")]
+    Unbound,
+    #[serde(rename = "Retained")]
+    Retained,
+}
+impl StarterWorkKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Unbound => "Unbound",
+            Self::Retained => "Retained",
+        }
+    }
+}
+impl std::convert::TryFrom<&str> for StarterWorkKind {
+    type Error = String;
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value {
+            "Unbound" => Ok(Self::Unbound),
+            "Retained" => Ok(Self::Retained),
+            other => Err(format!("invalid StarterWorkKind value `{other}`")),
+        }
+    }
+}
+impl std::convert::TryFrom<String> for StarterWorkKind {
+    type Error = String;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::try_from(value.as_str())
+    }
+}
+impl std::fmt::Display for StarterWorkKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+#[allow(non_camel_case_types)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
 pub enum StopInputDisposition {
     #[default]
     #[serde(rename = "Abandon")]
@@ -14524,6 +15110,7 @@ pub struct State {
     pub input_aggregate_id: std::collections::BTreeMap<String, String>,
     pub input_abandon_reason: std::collections::BTreeMap<String, InputAbandonReason>,
     pub input_abandon_attempt_count: std::collections::BTreeMap<String, u64>,
+    pub input_abandoned_from_phase: std::collections::BTreeMap<String, InputPhase>,
     pub input_attempt_counts: std::collections::BTreeMap<String, u64>,
     pub max_stage_attempts: u64,
     pub input_run_associations: std::collections::BTreeMap<String, RunId>,
@@ -14855,6 +15442,14 @@ pub struct State {
         std::collections::BTreeMap<PeerCorrelationId, InboundPeerRequestState>,
     pub inbound_peer_request_lanes: std::collections::BTreeMap<PeerCorrelationId, InputLane>,
     pub inbound_peer_request_requesters: std::collections::BTreeMap<PeerCorrelationId, PeerId>,
+    pub inbound_peer_message_senders: std::collections::BTreeMap<PeerCorrelationId, PeerId>,
+    pub peer_end_answers_owed: std::collections::BTreeMap<PeerCorrelationId, PeerId>,
+    pub peer_end_answer_outcomes:
+        std::collections::BTreeMap<PeerCorrelationId, PeerInputEndOutcome>,
+    pub peer_inputs_ended_in_history: std::collections::BTreeSet<PeerCorrelationId>,
+    pub sent_peer_message_addressees_a: std::collections::BTreeMap<PeerCorrelationId, PeerId>,
+    pub sent_peer_message_addressees_b: std::collections::BTreeMap<PeerCorrelationId, PeerId>,
+    pub sent_peer_messages_recording_b: bool,
     pub last_session_context_updated_at_ms: u64,
     pub reserved_interaction_streams: std::collections::BTreeSet<PeerCorrelationId>,
     pub attached_interaction_streams: std::collections::BTreeSet<PeerCorrelationId>,
@@ -14916,6 +15511,34 @@ pub struct State {
     pub peer_projection_epoch: u64,
     pub mob_overlay_epoch: u64,
     pub compaction_requested: bool,
+    pub staged_rollback_ended_run: Option<RunId>,
+    pub staged_rollback_ended_inputs: std::collections::BTreeSet<String>,
+    pub turn_no_action_reason: Option<NoActionReason>,
+    pub live_close_replay_running_channels: std::collections::BTreeSet<String>,
+    pub live_close_replay_outcome_by_channel:
+        std::collections::BTreeMap<String, LiveCloseReplayOutcome>,
+    pub live_close_replay_subject_channel: Option<String>,
+    pub starter_continuation_chain: u64,
+    pub starter_turn_reservation_open: bool,
+    pub starter_turn_reservation_serial: u64,
+    pub op_starter_jobs: std::collections::BTreeMap<String, String>,
+    pub op_starter_work: std::collections::BTreeMap<String, StarterWorkKind>,
+    pub op_starter_delivery_refused: std::collections::BTreeSet<String>,
+    pub completion_agent_carried_cursor: u64,
+    pub completion_agent_carried_run: Option<RunId>,
+    pub input_operator_notice: std::collections::BTreeMap<String, OperatorNoticePhase>,
+    pub next_operator_notice_seq: u64,
+    pub input_acknowledged: std::collections::BTreeSet<String>,
+    pub completion_notice_owed_through: u64,
+    pub op_end_told_from_record: std::collections::BTreeSet<String>,
+    pub peer_send_addressees_a: std::collections::BTreeMap<PeerCorrelationId, PeerId>,
+    pub peer_send_addressees_b: std::collections::BTreeMap<PeerCorrelationId, PeerId>,
+    pub peer_send_sent_at_ms_a: std::collections::BTreeMap<PeerCorrelationId, u64>,
+    pub peer_send_sent_at_ms_b: std::collections::BTreeMap<PeerCorrelationId, u64>,
+    pub peer_send_last_states_a: std::collections::BTreeMap<PeerCorrelationId, PeerSendState>,
+    pub peer_send_last_states_b: std::collections::BTreeMap<PeerCorrelationId, PeerSendState>,
+    pub peer_sends_recording_b: bool,
+    pub recovery_discarded_cursor_inputs: std::collections::BTreeSet<String>,
 }
 impl std::fmt::Debug for State {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -15364,6 +15987,10 @@ impl std::fmt::Debug for State {
             .field(
                 "input_abandon_attempt_count",
                 &self.input_abandon_attempt_count,
+            )
+            .field(
+                "input_abandoned_from_phase",
+                &self.input_abandoned_from_phase,
             )
             .field("input_attempt_counts", &self.input_attempt_counts)
             .field("max_stage_attempts", &self.max_stage_attempts)
@@ -16330,6 +16957,28 @@ impl std::fmt::Debug for State {
                 &self.inbound_peer_request_requesters,
             )
             .field(
+                "inbound_peer_message_senders",
+                &self.inbound_peer_message_senders,
+            )
+            .field("peer_end_answers_owed", &self.peer_end_answers_owed)
+            .field("peer_end_answer_outcomes", &self.peer_end_answer_outcomes)
+            .field(
+                "peer_inputs_ended_in_history",
+                &self.peer_inputs_ended_in_history,
+            )
+            .field(
+                "sent_peer_message_addressees_a",
+                &self.sent_peer_message_addressees_a,
+            )
+            .field(
+                "sent_peer_message_addressees_b",
+                &self.sent_peer_message_addressees_b,
+            )
+            .field(
+                "sent_peer_messages_recording_b",
+                &self.sent_peer_messages_recording_b,
+            )
+            .field(
                 "last_session_context_updated_at_ms",
                 &self.last_session_context_updated_at_ms,
             )
@@ -16515,6 +17164,69 @@ impl std::fmt::Debug for State {
             .field("peer_projection_epoch", &self.peer_projection_epoch)
             .field("mob_overlay_epoch", &self.mob_overlay_epoch)
             .field("compaction_requested", &self.compaction_requested)
+            .field("staged_rollback_ended_run", &self.staged_rollback_ended_run)
+            .field(
+                "staged_rollback_ended_inputs",
+                &self.staged_rollback_ended_inputs,
+            )
+            .field("turn_no_action_reason", &self.turn_no_action_reason)
+            .field(
+                "live_close_replay_running_channels",
+                &self.live_close_replay_running_channels,
+            )
+            .field(
+                "live_close_replay_outcome_by_channel",
+                &self.live_close_replay_outcome_by_channel,
+            )
+            .field(
+                "live_close_replay_subject_channel",
+                &self.live_close_replay_subject_channel,
+            )
+            .field(
+                "starter_continuation_chain",
+                &self.starter_continuation_chain,
+            )
+            .field(
+                "starter_turn_reservation_open",
+                &self.starter_turn_reservation_open,
+            )
+            .field(
+                "starter_turn_reservation_serial",
+                &self.starter_turn_reservation_serial,
+            )
+            .field("op_starter_jobs", &self.op_starter_jobs)
+            .field("op_starter_work", &self.op_starter_work)
+            .field(
+                "op_starter_delivery_refused",
+                &self.op_starter_delivery_refused,
+            )
+            .field(
+                "completion_agent_carried_cursor",
+                &self.completion_agent_carried_cursor,
+            )
+            .field(
+                "completion_agent_carried_run",
+                &self.completion_agent_carried_run,
+            )
+            .field("input_operator_notice", &self.input_operator_notice)
+            .field("next_operator_notice_seq", &self.next_operator_notice_seq)
+            .field("input_acknowledged", &self.input_acknowledged)
+            .field(
+                "completion_notice_owed_through",
+                &self.completion_notice_owed_through,
+            )
+            .field("op_end_told_from_record", &self.op_end_told_from_record)
+            .field("peer_send_addressees_a", &self.peer_send_addressees_a)
+            .field("peer_send_addressees_b", &self.peer_send_addressees_b)
+            .field("peer_send_sent_at_ms_a", &self.peer_send_sent_at_ms_a)
+            .field("peer_send_sent_at_ms_b", &self.peer_send_sent_at_ms_b)
+            .field("peer_send_last_states_a", &self.peer_send_last_states_a)
+            .field("peer_send_last_states_b", &self.peer_send_last_states_b)
+            .field("peer_sends_recording_b", &self.peer_sends_recording_b)
+            .field(
+                "recovery_discarded_cursor_inputs",
+                &self.recovery_discarded_cursor_inputs,
+            )
             .finish()
     }
 }
@@ -17837,6 +18549,7 @@ pub mod inputs {
         pub terminal_outcome_present: bool,
         pub terminal_payload_present: bool,
         pub completion_sequence_present: bool,
+        pub source: Option<OperationSource>,
     }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct RecoverCompletionFeedEntry {
@@ -19437,6 +20150,195 @@ pub mod inputs {
         pub input_id: String,
         pub reason: InputAbandonReason,
     }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct PeerMessageSent {
+        pub corr_id: PeerCorrelationId,
+        pub addressee: PeerId,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct PeerMessageEndAnswerArrived {
+        pub corr_id: PeerCorrelationId,
+        pub responder: PeerId,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct PeerMessageReceived {
+        pub corr_id: PeerCorrelationId,
+        pub sender: PeerId,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct PeerInputEnded {
+        pub corr_id: PeerCorrelationId,
+        pub sender: PeerId,
+        pub is_request: bool,
+        pub input_id: String,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct PeerEndAnswerClaimed {
+        pub corr_id: PeerCorrelationId,
+        pub addressee: PeerId,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct PeerMessageInputSettled {
+        pub corr_id: PeerCorrelationId,
+        pub sender: PeerId,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct PeerMarkedInputSessionEnded {
+        pub corr_id: PeerCorrelationId,
+        pub reason: InputAbandonReason,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct ForgoLiveContextBootstrap {
+        pub session_id: String,
+        pub channel_id: String,
+        pub lease_id: String,
+        pub reserved_cursor: u64,
+        pub retained_sessions: std::collections::BTreeMap<String, String>,
+        pub retained_cursors: std::collections::BTreeMap<String, u64>,
+        pub retained_digests: std::collections::BTreeMap<String, String>,
+        pub retained_commits: std::collections::BTreeMap<String, String>,
+        pub retained_dispositions: std::collections::BTreeMap<String, LiveContextRowDisposition>,
+        pub retained_append_by_cursor: std::collections::BTreeMap<u64, String>,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct DeclareNoAction {
+        pub run_id: RunId,
+        pub reason: NoActionReason,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct ResumeDeclaredNoAction {
+        pub run_id: RunId,
+        pub reason: NoActionReason,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct BeginLiveCloseReplay {
+        pub session_id: String,
+        pub channel_id: String,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct EndLiveCloseReplay {
+        pub session_id: String,
+        pub channel_id: String,
+        pub outcome: LiveCloseReplayOutcome,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct ClassifyOperationStarterContinuation {
+        pub operation_id: String,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct DeclareOperationStarterJob {
+        pub operation_id: String,
+        pub job_id: String,
+        pub work: StarterWorkKind,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct SettleOperationStarterJob {
+        pub operation_id: String,
+        pub end_kind: StarterJobEndKind,
+        pub applied_by: StarterJobEndApplier,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct ResetStarterContinuationChain {
+        pub input_id: String,
+        pub input_kind: AdmissionInputKind,
+        pub input_origin: AdmissionInputOriginKind,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct ClassifyOperationStarterOutstanding {
+        pub operation_id: String,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct ClassifyOperationStarterResume {
+        pub operation_id: String,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct ReserveStarterJobEndedTurn {
+        pub runtime_running: bool,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct SettleStarterJobEndedTurnReservation {
+        pub reservation: u64,
+        pub committed: bool,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct ReleaseOperationStarterDelivery {
+        pub operation_id: String,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct ResolveStarterJobEndAdmissionPlan {
+        pub input_id: String,
+        pub authority_binding: Option<String>,
+        pub authority_batch_key: Option<String>,
+        pub existing_superseded_input_id: Option<String>,
+        pub runtime_running: bool,
+        pub active_turn_boundary_available: bool,
+        pub without_wake: bool,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct KeepEmptyResumeForStarterJob {}
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct ClassifyAgentCompletionToldThrough {
+        pub run_id: RunId,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct CarryAgentCompletionCursor {
+        pub run_id: RunId,
+        pub cursor: u64,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct CommitAgentCarriedCompletions {
+        pub run_id: RunId,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct ClassifyAgentCompletionCarryOutstanding {}
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct KeepEmptyResumeForCarriedJobEnd {}
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct AdmitUrgentOperatorNotice {
+        pub input_id: String,
+        pub input_origin: AdmissionInputOriginKind,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct AcknowledgeInput {
+        pub input_id: String,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct RecoverOperatorNotice {
+        pub input_id: String,
+        pub phase: OperatorNoticePhase,
+        pub admission_sequence: Option<u64>,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct RecoverInputAcknowledgement {
+        pub input_id: String,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct ClassifyCompletionNoticeOwed {}
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct ResolveRuntimeOpsLifecycleDurabilityForUntoldEnd {
+        pub session_id: SessionId,
+        pub agent_runtime_id: Option<AgentRuntimeId>,
+        pub fence_token: Option<FenceToken>,
+        pub generation: Option<Generation>,
+        pub runtime_epoch_id: Option<RuntimeEpochId>,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct PeerSendRecorded {
+        pub corr_id: PeerCorrelationId,
+        pub addressee: PeerId,
+        pub sent_at_ms: u64,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct PeerSendStateObserved {
+        pub corr_id: PeerCorrelationId,
+        pub responder: PeerId,
+        pub state: PeerSendState,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct RecordRecoveryDiscardedCursorInput {
+        pub run_id: RunId,
+        pub input_id: String,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -19881,6 +20783,45 @@ pub enum Input {
     RequestCompaction(inputs::RequestCompaction),
     ConsumeCompactionRequest(inputs::ConsumeCompactionRequest),
     AbandonQueuedInput(inputs::AbandonQueuedInput),
+    PeerMessageSent(inputs::PeerMessageSent),
+    PeerMessageEndAnswerArrived(inputs::PeerMessageEndAnswerArrived),
+    PeerMessageReceived(inputs::PeerMessageReceived),
+    PeerInputEnded(inputs::PeerInputEnded),
+    PeerEndAnswerClaimed(inputs::PeerEndAnswerClaimed),
+    PeerMessageInputSettled(inputs::PeerMessageInputSettled),
+    PeerMarkedInputSessionEnded(inputs::PeerMarkedInputSessionEnded),
+    ForgoLiveContextBootstrap(inputs::ForgoLiveContextBootstrap),
+    DeclareNoAction(inputs::DeclareNoAction),
+    ResumeDeclaredNoAction(inputs::ResumeDeclaredNoAction),
+    BeginLiveCloseReplay(inputs::BeginLiveCloseReplay),
+    EndLiveCloseReplay(inputs::EndLiveCloseReplay),
+    ClassifyOperationStarterContinuation(inputs::ClassifyOperationStarterContinuation),
+    DeclareOperationStarterJob(inputs::DeclareOperationStarterJob),
+    SettleOperationStarterJob(inputs::SettleOperationStarterJob),
+    ResetStarterContinuationChain(inputs::ResetStarterContinuationChain),
+    ClassifyOperationStarterOutstanding(inputs::ClassifyOperationStarterOutstanding),
+    ClassifyOperationStarterResume(inputs::ClassifyOperationStarterResume),
+    ReserveStarterJobEndedTurn(inputs::ReserveStarterJobEndedTurn),
+    SettleStarterJobEndedTurnReservation(inputs::SettleStarterJobEndedTurnReservation),
+    ReleaseOperationStarterDelivery(inputs::ReleaseOperationStarterDelivery),
+    ResolveStarterJobEndAdmissionPlan(inputs::ResolveStarterJobEndAdmissionPlan),
+    KeepEmptyResumeForStarterJob(inputs::KeepEmptyResumeForStarterJob),
+    ClassifyAgentCompletionToldThrough(inputs::ClassifyAgentCompletionToldThrough),
+    CarryAgentCompletionCursor(inputs::CarryAgentCompletionCursor),
+    CommitAgentCarriedCompletions(inputs::CommitAgentCarriedCompletions),
+    ClassifyAgentCompletionCarryOutstanding(inputs::ClassifyAgentCompletionCarryOutstanding),
+    KeepEmptyResumeForCarriedJobEnd(inputs::KeepEmptyResumeForCarriedJobEnd),
+    AdmitUrgentOperatorNotice(inputs::AdmitUrgentOperatorNotice),
+    AcknowledgeInput(inputs::AcknowledgeInput),
+    RecoverOperatorNotice(inputs::RecoverOperatorNotice),
+    RecoverInputAcknowledgement(inputs::RecoverInputAcknowledgement),
+    ClassifyCompletionNoticeOwed(inputs::ClassifyCompletionNoticeOwed),
+    ResolveRuntimeOpsLifecycleDurabilityForUntoldEnd(
+        inputs::ResolveRuntimeOpsLifecycleDurabilityForUntoldEnd,
+    ),
+    PeerSendRecorded(inputs::PeerSendRecorded),
+    PeerSendStateObserved(inputs::PeerSendStateObserved),
+    RecordRecoveryDiscardedCursorInput(inputs::RecordRecoveryDiscardedCursorInput),
 }
 impl Input {
     pub fn kind(&self) -> InputKind {
@@ -20491,6 +21432,59 @@ impl Input {
             Self::RequestCompaction(_) => InputKind::RequestCompaction,
             Self::ConsumeCompactionRequest(_) => InputKind::ConsumeCompactionRequest,
             Self::AbandonQueuedInput(_) => InputKind::AbandonQueuedInput,
+            Self::PeerMessageSent(_) => InputKind::PeerMessageSent,
+            Self::PeerMessageEndAnswerArrived(_) => InputKind::PeerMessageEndAnswerArrived,
+            Self::PeerMessageReceived(_) => InputKind::PeerMessageReceived,
+            Self::PeerInputEnded(_) => InputKind::PeerInputEnded,
+            Self::PeerEndAnswerClaimed(_) => InputKind::PeerEndAnswerClaimed,
+            Self::PeerMessageInputSettled(_) => InputKind::PeerMessageInputSettled,
+            Self::PeerMarkedInputSessionEnded(_) => InputKind::PeerMarkedInputSessionEnded,
+            Self::ForgoLiveContextBootstrap(_) => InputKind::ForgoLiveContextBootstrap,
+            Self::DeclareNoAction(_) => InputKind::DeclareNoAction,
+            Self::ResumeDeclaredNoAction(_) => InputKind::ResumeDeclaredNoAction,
+            Self::BeginLiveCloseReplay(_) => InputKind::BeginLiveCloseReplay,
+            Self::EndLiveCloseReplay(_) => InputKind::EndLiveCloseReplay,
+            Self::ClassifyOperationStarterContinuation(_) => {
+                InputKind::ClassifyOperationStarterContinuation
+            }
+            Self::DeclareOperationStarterJob(_) => InputKind::DeclareOperationStarterJob,
+            Self::SettleOperationStarterJob(_) => InputKind::SettleOperationStarterJob,
+            Self::ResetStarterContinuationChain(_) => InputKind::ResetStarterContinuationChain,
+            Self::ClassifyOperationStarterOutstanding(_) => {
+                InputKind::ClassifyOperationStarterOutstanding
+            }
+            Self::ClassifyOperationStarterResume(_) => InputKind::ClassifyOperationStarterResume,
+            Self::ReserveStarterJobEndedTurn(_) => InputKind::ReserveStarterJobEndedTurn,
+            Self::SettleStarterJobEndedTurnReservation(_) => {
+                InputKind::SettleStarterJobEndedTurnReservation
+            }
+            Self::ReleaseOperationStarterDelivery(_) => InputKind::ReleaseOperationStarterDelivery,
+            Self::ResolveStarterJobEndAdmissionPlan(_) => {
+                InputKind::ResolveStarterJobEndAdmissionPlan
+            }
+            Self::KeepEmptyResumeForStarterJob(_) => InputKind::KeepEmptyResumeForStarterJob,
+            Self::ClassifyAgentCompletionToldThrough(_) => {
+                InputKind::ClassifyAgentCompletionToldThrough
+            }
+            Self::CarryAgentCompletionCursor(_) => InputKind::CarryAgentCompletionCursor,
+            Self::CommitAgentCarriedCompletions(_) => InputKind::CommitAgentCarriedCompletions,
+            Self::ClassifyAgentCompletionCarryOutstanding(_) => {
+                InputKind::ClassifyAgentCompletionCarryOutstanding
+            }
+            Self::KeepEmptyResumeForCarriedJobEnd(_) => InputKind::KeepEmptyResumeForCarriedJobEnd,
+            Self::AdmitUrgentOperatorNotice(_) => InputKind::AdmitUrgentOperatorNotice,
+            Self::AcknowledgeInput(_) => InputKind::AcknowledgeInput,
+            Self::RecoverOperatorNotice(_) => InputKind::RecoverOperatorNotice,
+            Self::RecoverInputAcknowledgement(_) => InputKind::RecoverInputAcknowledgement,
+            Self::ClassifyCompletionNoticeOwed(_) => InputKind::ClassifyCompletionNoticeOwed,
+            Self::ResolveRuntimeOpsLifecycleDurabilityForUntoldEnd(_) => {
+                InputKind::ResolveRuntimeOpsLifecycleDurabilityForUntoldEnd
+            }
+            Self::PeerSendRecorded(_) => InputKind::PeerSendRecorded,
+            Self::PeerSendStateObserved(_) => InputKind::PeerSendStateObserved,
+            Self::RecordRecoveryDiscardedCursorInput(_) => {
+                InputKind::RecordRecoveryDiscardedCursorInput
+            }
         }
     }
 }
@@ -20924,6 +21918,43 @@ pub enum InputKind {
     RequestCompaction,
     ConsumeCompactionRequest,
     AbandonQueuedInput,
+    PeerMessageSent,
+    PeerMessageEndAnswerArrived,
+    PeerMessageReceived,
+    PeerInputEnded,
+    PeerEndAnswerClaimed,
+    PeerMessageInputSettled,
+    PeerMarkedInputSessionEnded,
+    ForgoLiveContextBootstrap,
+    DeclareNoAction,
+    ResumeDeclaredNoAction,
+    BeginLiveCloseReplay,
+    EndLiveCloseReplay,
+    ClassifyOperationStarterContinuation,
+    DeclareOperationStarterJob,
+    SettleOperationStarterJob,
+    ResetStarterContinuationChain,
+    ClassifyOperationStarterOutstanding,
+    ClassifyOperationStarterResume,
+    ReserveStarterJobEndedTurn,
+    SettleStarterJobEndedTurnReservation,
+    ReleaseOperationStarterDelivery,
+    ResolveStarterJobEndAdmissionPlan,
+    KeepEmptyResumeForStarterJob,
+    ClassifyAgentCompletionToldThrough,
+    CarryAgentCompletionCursor,
+    CommitAgentCarriedCompletions,
+    ClassifyAgentCompletionCarryOutstanding,
+    KeepEmptyResumeForCarriedJobEnd,
+    AdmitUrgentOperatorNotice,
+    AcknowledgeInput,
+    RecoverOperatorNotice,
+    RecoverInputAcknowledgement,
+    ClassifyCompletionNoticeOwed,
+    ResolveRuntimeOpsLifecycleDurabilityForUntoldEnd,
+    PeerSendRecorded,
+    PeerSendStateObserved,
+    RecordRecoveryDiscardedCursorInput,
 }
 
 pub mod signals {
@@ -20972,6 +22003,12 @@ pub mod signals {
     }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct EnsureDrainRunning {}
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct ResolveInboundPeerIdClaim {
+        pub corr_id: PeerCorrelationId,
+        pub sender: Option<PeerId>,
+        pub is_message: bool,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -20985,6 +22022,7 @@ pub enum Signal {
     ResolvePeerResponseSender(signals::ResolvePeerResponseSender),
     ClassifyPlainEvent(signals::ClassifyPlainEvent),
     EnsureDrainRunning(signals::EnsureDrainRunning),
+    ResolveInboundPeerIdClaim(signals::ResolveInboundPeerIdClaim),
 }
 impl Signal {
     pub fn kind(&self) -> SignalKind {
@@ -20998,6 +22036,7 @@ impl Signal {
             Self::ResolvePeerResponseSender(_) => SignalKind::ResolvePeerResponseSender,
             Self::ClassifyPlainEvent(_) => SignalKind::ClassifyPlainEvent,
             Self::EnsureDrainRunning(_) => SignalKind::EnsureDrainRunning,
+            Self::ResolveInboundPeerIdClaim(_) => SignalKind::ResolveInboundPeerIdClaim,
         }
     }
 }
@@ -21012,6 +22051,7 @@ pub enum SignalKind {
     ResolvePeerResponseSender,
     ClassifyPlainEvent,
     EnsureDrainRunning,
+    ResolveInboundPeerIdClaim,
 }
 
 pub mod effects {
@@ -22729,6 +23769,67 @@ pub mod effects {
         pub disposition: QueuedInputAbandonDisposition,
         pub phase: Option<InputPhase>,
     }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct InboundPeerIdClaimResolved {
+        pub verdict: InboundPeerIdClaimVerdict,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct LiveCloseReplayBegun {
+        pub session_id: String,
+        pub channel_id: String,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct LiveCloseReplayEnded {
+        pub session_id: String,
+        pub channel_id: String,
+        pub outcome: LiveCloseReplayOutcome,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct OperationStarterContinuationClassified {
+        pub operation_id: String,
+        pub continues: bool,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct OperationStarterOutstandingClassified {
+        pub operation_id: String,
+        pub outstanding: bool,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct OperationStarterResumeClassified {
+        pub operation_id: String,
+        pub admissible: bool,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct StarterJobEndedTurnReservation {
+        pub reserved: bool,
+        pub reservation: u64,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct CompletedOpEvictionHeld {
+        pub operation_id: String,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct AgentCompletionToldThrough {
+        pub cursor: u64,
+        pub first_told_after: u64,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct AgentCompletionCursorCarried {
+        pub cursor: u64,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct AgentCompletionCarryOutstandingClassified {
+        pub outstanding: bool,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct InputAcknowledgeResolved {
+        pub input_id: String,
+        pub disposition: InputAcknowledgeDisposition,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct CompletionNoticeOwedClassified {
+        pub owed: bool,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -23012,6 +24113,19 @@ pub enum Effect {
     CompactionRequestResolved(effects::CompactionRequestResolved),
     CompactionRequestConsumed(effects::CompactionRequestConsumed),
     QueuedInputAbandonResolved(effects::QueuedInputAbandonResolved),
+    InboundPeerIdClaimResolved(effects::InboundPeerIdClaimResolved),
+    LiveCloseReplayBegun(effects::LiveCloseReplayBegun),
+    LiveCloseReplayEnded(effects::LiveCloseReplayEnded),
+    OperationStarterContinuationClassified(effects::OperationStarterContinuationClassified),
+    OperationStarterOutstandingClassified(effects::OperationStarterOutstandingClassified),
+    OperationStarterResumeClassified(effects::OperationStarterResumeClassified),
+    StarterJobEndedTurnReservation(effects::StarterJobEndedTurnReservation),
+    CompletedOpEvictionHeld(effects::CompletedOpEvictionHeld),
+    AgentCompletionToldThrough(effects::AgentCompletionToldThrough),
+    AgentCompletionCursorCarried(effects::AgentCompletionCursorCarried),
+    AgentCompletionCarryOutstandingClassified(effects::AgentCompletionCarryOutstandingClassified),
+    InputAcknowledgeResolved(effects::InputAcknowledgeResolved),
+    CompletionNoticeOwedClassified(effects::CompletionNoticeOwedClassified),
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum EffectKind {
@@ -23282,6 +24396,19 @@ pub enum EffectKind {
     CompactionRequestResolved,
     CompactionRequestConsumed,
     QueuedInputAbandonResolved,
+    InboundPeerIdClaimResolved,
+    LiveCloseReplayBegun,
+    LiveCloseReplayEnded,
+    OperationStarterContinuationClassified,
+    OperationStarterOutstandingClassified,
+    OperationStarterResumeClassified,
+    StarterJobEndedTurnReservation,
+    CompletedOpEvictionHeld,
+    AgentCompletionToldThrough,
+    AgentCompletionCursorCarried,
+    AgentCompletionCarryOutstandingClassified,
+    InputAcknowledgeResolved,
+    CompletionNoticeOwedClassified,
 }
 
 pub mod command_capabilities {
@@ -26645,6 +27772,388 @@ pub enum TransitionId {
     RequestUntilChangedSwitchTurnReasoningEffortRefusedIdle,
     RequestUntilChangedSwitchTurnReasoningEffortRefusedAttached,
     RequestUntilChangedSwitchTurnReasoningEffortRefusedRunning,
+    DeferInputBehindBacklogEndedByStagedRollbackIdle,
+    DeferInputBehindBacklogEndedByStagedRollbackAttached,
+    DeferInputBehindBacklogEndedByStagedRollbackRunning,
+    DeferInputBehindBacklogEndedByStagedRollbackRetired,
+    DeferInputBehindBacklogEndedByStagedRollbackStopped,
+    PeerMessageSentRecordingAIdle,
+    PeerMessageSentRecordingAAttached,
+    PeerMessageSentRecordingARunning,
+    PeerMessageSentRecordingARetired,
+    PeerMessageSentRecordingAStopped,
+    PeerMessageSentRecordingBIdle,
+    PeerMessageSentRecordingBAttached,
+    PeerMessageSentRecordingBRunning,
+    PeerMessageSentRecordingBRetired,
+    PeerMessageSentRecordingBStopped,
+    PeerMessageEndAnswerArrivedRecordedAIdle,
+    PeerMessageEndAnswerArrivedRecordedAAttached,
+    PeerMessageEndAnswerArrivedRecordedARunning,
+    PeerMessageEndAnswerArrivedRecordedARetired,
+    PeerMessageEndAnswerArrivedRecordedAStopped,
+    PeerMessageEndAnswerArrivedRecordedBIdle,
+    PeerMessageEndAnswerArrivedRecordedBAttached,
+    PeerMessageEndAnswerArrivedRecordedBRunning,
+    PeerMessageEndAnswerArrivedRecordedBRetired,
+    PeerMessageEndAnswerArrivedRecordedBStopped,
+    PeerMessageReceivedIdle,
+    PeerMessageReceivedAttached,
+    PeerMessageReceivedRunning,
+    PeerMessageReceivedRetired,
+    PeerMessageReceivedStopped,
+    PeerInputEndedUnrunRequestIdle,
+    PeerInputEndedUnrunRequestAttached,
+    PeerInputEndedUnrunRequestRunning,
+    PeerInputEndedUnrunRequestRetired,
+    PeerInputEndedUnrunRequestStopped,
+    PeerInputEndedUnfinishedRequestIdle,
+    PeerInputEndedUnfinishedRequestAttached,
+    PeerInputEndedUnfinishedRequestRunning,
+    PeerInputEndedUnfinishedRequestRetired,
+    PeerInputEndedUnfinishedRequestStopped,
+    PeerInputEndedUnrunMessageIdle,
+    PeerInputEndedUnrunMessageAttached,
+    PeerInputEndedUnrunMessageRunning,
+    PeerInputEndedUnrunMessageRetired,
+    PeerInputEndedUnrunMessageStopped,
+    PeerInputEndedUnfinishedMessageIdle,
+    PeerInputEndedUnfinishedMessageAttached,
+    PeerInputEndedUnfinishedMessageRunning,
+    PeerInputEndedUnfinishedMessageRetired,
+    PeerInputEndedUnfinishedMessageStopped,
+    PeerEndAnswerClaimedIdle,
+    PeerEndAnswerClaimedAttached,
+    PeerEndAnswerClaimedRunning,
+    PeerEndAnswerClaimedRetired,
+    PeerEndAnswerClaimedStopped,
+    PeerEndAnswerClaimedDestroyed,
+    PeerMessageInputSettledIdle,
+    PeerMessageInputSettledAttached,
+    PeerMessageInputSettledRunning,
+    PeerMessageInputSettledRetired,
+    PeerMessageInputSettledStopped,
+    PeerMessageInputSettledDestroyed,
+    ResolveInboundPeerIdClaimRequestBySenderInitializing,
+    ResolveInboundPeerIdClaimRequestBySenderIdle,
+    ResolveInboundPeerIdClaimRequestBySenderAttached,
+    ResolveInboundPeerIdClaimRequestBySenderRunning,
+    ResolveInboundPeerIdClaimRequestBySenderRetired,
+    ResolveInboundPeerIdClaimRequestBySenderStopped,
+    ResolveInboundPeerIdClaimRequestBySenderDestroyed,
+    ResolveInboundPeerIdClaimRequestByAnotherInitializing,
+    ResolveInboundPeerIdClaimRequestByAnotherIdle,
+    ResolveInboundPeerIdClaimRequestByAnotherAttached,
+    ResolveInboundPeerIdClaimRequestByAnotherRunning,
+    ResolveInboundPeerIdClaimRequestByAnotherRetired,
+    ResolveInboundPeerIdClaimRequestByAnotherStopped,
+    ResolveInboundPeerIdClaimRequestByAnotherDestroyed,
+    ResolveInboundPeerIdClaimMessageBySenderInitializing,
+    ResolveInboundPeerIdClaimMessageBySenderIdle,
+    ResolveInboundPeerIdClaimMessageBySenderAttached,
+    ResolveInboundPeerIdClaimMessageBySenderRunning,
+    ResolveInboundPeerIdClaimMessageBySenderRetired,
+    ResolveInboundPeerIdClaimMessageBySenderStopped,
+    ResolveInboundPeerIdClaimMessageBySenderDestroyed,
+    ResolveInboundPeerIdClaimMessageByAnotherInitializing,
+    ResolveInboundPeerIdClaimMessageByAnotherIdle,
+    ResolveInboundPeerIdClaimMessageByAnotherAttached,
+    ResolveInboundPeerIdClaimMessageByAnotherRunning,
+    ResolveInboundPeerIdClaimMessageByAnotherRetired,
+    ResolveInboundPeerIdClaimMessageByAnotherStopped,
+    ResolveInboundPeerIdClaimMessageByAnotherDestroyed,
+    ResolveInboundPeerIdClaimOwedBySenderInitializing,
+    ResolveInboundPeerIdClaimOwedBySenderIdle,
+    ResolveInboundPeerIdClaimOwedBySenderAttached,
+    ResolveInboundPeerIdClaimOwedBySenderRunning,
+    ResolveInboundPeerIdClaimOwedBySenderRetired,
+    ResolveInboundPeerIdClaimOwedBySenderStopped,
+    ResolveInboundPeerIdClaimOwedBySenderDestroyed,
+    ResolveInboundPeerIdClaimOwedByAnotherInitializing,
+    ResolveInboundPeerIdClaimOwedByAnotherIdle,
+    ResolveInboundPeerIdClaimOwedByAnotherAttached,
+    ResolveInboundPeerIdClaimOwedByAnotherRunning,
+    ResolveInboundPeerIdClaimOwedByAnotherRetired,
+    ResolveInboundPeerIdClaimOwedByAnotherStopped,
+    ResolveInboundPeerIdClaimOwedByAnotherDestroyed,
+    ResolveInboundPeerIdClaimUnclaimedInitializing,
+    ResolveInboundPeerIdClaimUnclaimedIdle,
+    ResolveInboundPeerIdClaimUnclaimedAttached,
+    ResolveInboundPeerIdClaimUnclaimedRunning,
+    ResolveInboundPeerIdClaimUnclaimedRetired,
+    ResolveInboundPeerIdClaimUnclaimedStopped,
+    ResolveInboundPeerIdClaimUnclaimedDestroyed,
+    PeerInputEndedInHistoryRequestIdle,
+    PeerInputEndedInHistoryRequestAttached,
+    PeerInputEndedInHistoryRequestRunning,
+    PeerInputEndedInHistoryRequestRetired,
+    PeerInputEndedInHistoryRequestStopped,
+    PeerInputEndedInHistoryMessageIdle,
+    PeerInputEndedInHistoryMessageAttached,
+    PeerInputEndedInHistoryMessageRunning,
+    PeerInputEndedInHistoryMessageRetired,
+    PeerInputEndedInHistoryMessageStopped,
+    PeerMarkedInputSessionEndedRequestIdle,
+    PeerMarkedInputSessionEndedRequestAttached,
+    PeerMarkedInputSessionEndedRequestRunning,
+    PeerMarkedInputSessionEndedRequestRetired,
+    PeerMarkedInputSessionEndedRequestStopped,
+    PeerMarkedInputSessionEndedMessageIdle,
+    PeerMarkedInputSessionEndedMessageAttached,
+    PeerMarkedInputSessionEndedMessageRunning,
+    PeerMarkedInputSessionEndedMessageRetired,
+    PeerMarkedInputSessionEndedMessageStopped,
+    PeerInputEndedSettledMessageIdle,
+    PeerInputEndedSettledMessageAttached,
+    PeerInputEndedSettledMessageRunning,
+    PeerInputEndedSettledMessageRetired,
+    PeerInputEndedSettledMessageStopped,
+    ForgoLiveContextBootstrapIdle,
+    ForgoLiveContextBootstrapAttached,
+    ForgoLiveContextBootstrapRunning,
+    DeclareNoActionRecorded,
+    ResumeDeclaredNoActionToBoundary,
+    BeginLiveCloseReplayIdle,
+    BeginLiveCloseReplayAttached,
+    BeginLiveCloseReplayRunning,
+    BeginLiveCloseReplayRetired,
+    BeginLiveCloseReplayStopped,
+    EndLiveCloseReplayChannelGoneIdle,
+    EndLiveCloseReplayChannelGoneAttached,
+    EndLiveCloseReplayChannelGoneRunning,
+    EndLiveCloseReplayChannelGoneRetired,
+    EndLiveCloseReplayChannelGoneStopped,
+    EndLiveCloseReplayChannelStillBoundIdle,
+    EndLiveCloseReplayChannelStillBoundAttached,
+    EndLiveCloseReplayChannelStillBoundRunning,
+    EndLiveCloseReplayChannelStillBoundRetired,
+    EndLiveCloseReplayChannelStillBoundStopped,
+    ResolveAdmissionPlanStarterJobEndedContinuationIdle,
+    ResolveAdmissionPlanStarterJobEndedContinuationAttached,
+    ResolveAdmissionPlanStarterJobEndedContinuationWithheldIdle,
+    ResolveAdmissionPlanStarterJobEndedContinuationWithheldAttached,
+    ResolveAdmissionPlanStarterJobEndedContinuationWithheldRunning,
+    ClassifyOperationStarterContinuationContinuesIdle,
+    ClassifyOperationStarterContinuationContinuesAttached,
+    ClassifyOperationStarterContinuationContinuesRunning,
+    ClassifyOperationStarterContinuationContinuesRetired,
+    ClassifyOperationStarterContinuationContinuesStopped,
+    ClassifyOperationStarterContinuationDeclinesIdle,
+    ClassifyOperationStarterContinuationDeclinesAttached,
+    ClassifyOperationStarterContinuationDeclinesRunning,
+    ClassifyOperationStarterContinuationDeclinesRetired,
+    ClassifyOperationStarterContinuationDeclinesStopped,
+    DeclareOperationStarterJobIdle,
+    DeclareOperationStarterJobAttached,
+    DeclareOperationStarterJobRunning,
+    DeclareOperationStarterJobRetired,
+    DeclareOperationStarterJobStopped,
+    ResetStarterContinuationChainIdle,
+    ResetStarterContinuationChainAttached,
+    ResetStarterContinuationChainRunning,
+    ResetStarterContinuationChainKeptIdle,
+    ResetStarterContinuationChainKeptAttached,
+    ResetStarterContinuationChainKeptRunning,
+    ClassifyOperationStarterOutstandingOwedIdle,
+    ClassifyOperationStarterOutstandingOwedAttached,
+    ClassifyOperationStarterOutstandingOwedRunning,
+    ClassifyOperationStarterOutstandingOwedRetired,
+    ClassifyOperationStarterOutstandingOwedStopped,
+    ClassifyOperationStarterOutstandingSettledIdle,
+    ClassifyOperationStarterOutstandingSettledAttached,
+    ClassifyOperationStarterOutstandingSettledRunning,
+    ClassifyOperationStarterOutstandingSettledRetired,
+    ClassifyOperationStarterOutstandingSettledStopped,
+    SettleOperationStarterJobKeepsIdle,
+    SettleOperationStarterJobKeepsAttached,
+    SettleOperationStarterJobKeepsRunning,
+    SettleOperationStarterJobKeepsRetired,
+    SettleOperationStarterJobKeepsStopped,
+    SettleOperationStarterJobWithdrawsIdle,
+    SettleOperationStarterJobWithdrawsAttached,
+    SettleOperationStarterJobWithdrawsRunning,
+    SettleOperationStarterJobWithdrawsRetired,
+    SettleOperationStarterJobWithdrawsStopped,
+    SettleOperationStarterJobAfterEndIdle,
+    SettleOperationStarterJobAfterEndAttached,
+    SettleOperationStarterJobAfterEndRunning,
+    SettleOperationStarterJobAfterEndRetired,
+    SettleOperationStarterJobAfterEndStopped,
+    ClassifyOperationStarterResumeAdmissibleIdle,
+    ClassifyOperationStarterResumeAdmissibleAttached,
+    ClassifyOperationStarterResumeAdmissibleRunning,
+    ClassifyOperationStarterResumeAdmissibleRetired,
+    ClassifyOperationStarterResumeAdmissibleStopped,
+    ClassifyOperationStarterResumeRefusedIdle,
+    ClassifyOperationStarterResumeRefusedAttached,
+    ClassifyOperationStarterResumeRefusedRunning,
+    ClassifyOperationStarterResumeRefusedRetired,
+    ClassifyOperationStarterResumeRefusedStopped,
+    ReserveStarterJobEndedTurnReservedIdle,
+    ReserveStarterJobEndedTurnReservedAttached,
+    ReserveStarterJobEndedTurnWithheldIdle,
+    ReserveStarterJobEndedTurnWithheldAttached,
+    ReserveStarterJobEndedTurnWithheldRunning,
+    ResetStarterContinuationChainHoldingReservationIdle,
+    ResetStarterContinuationChainHoldingReservationAttached,
+    ResetStarterContinuationChainHoldingReservationRunning,
+    SettleStarterJobEndedTurnReservationKeptIdle,
+    SettleStarterJobEndedTurnReservationKeptAttached,
+    SettleStarterJobEndedTurnReservationKeptRunning,
+    SettleStarterJobEndedTurnReservationReleasedIdle,
+    SettleStarterJobEndedTurnReservationReleasedAttached,
+    SettleStarterJobEndedTurnReservationReleasedRunning,
+    ReleaseOperationStarterDeliveryIdle,
+    ReleaseOperationStarterDeliveryAttached,
+    ReleaseOperationStarterDeliveryRunning,
+    ReleaseOperationStarterDeliveryRetired,
+    ReleaseOperationStarterDeliveryStopped,
+    EvictCompletedOpHeldIdle,
+    EvictCompletedOpHeldAttached,
+    EvictCompletedOpHeldRunning,
+    EvictCompletedOpHeldRetired,
+    EvictCompletedOpHeldStopped,
+    KeepEmptyResumeForStarterJobIdle,
+    KeepEmptyResumeForStarterJobAttached,
+    KeepEmptyResumeForStarterJobRunning,
+    KeepEmptyResumeForStarterJobRetired,
+    KeepEmptyResumeForStarterJobStopped,
+    CollectCompletedOpHeldIdle,
+    CollectCompletedOpHeldAttached,
+    CollectCompletedOpHeldRunning,
+    CollectCompletedOpHeldRetired,
+    CollectCompletedOpHeldStopped,
+    ClassifyAgentCompletionToldThroughCarriedByThisRunIdle,
+    ClassifyAgentCompletionToldThroughCarriedByThisRunAttached,
+    ClassifyAgentCompletionToldThroughCarriedByThisRunRunning,
+    ClassifyAgentCompletionToldThroughCarriedByThisRunRetired,
+    ClassifyAgentCompletionToldThroughCarriedByThisRunStopped,
+    ClassifyAgentCompletionToldThroughNotCarriedByThisRunIdle,
+    ClassifyAgentCompletionToldThroughNotCarriedByThisRunAttached,
+    ClassifyAgentCompletionToldThroughNotCarriedByThisRunRunning,
+    ClassifyAgentCompletionToldThroughNotCarriedByThisRunRetired,
+    ClassifyAgentCompletionToldThroughNotCarriedByThisRunStopped,
+    CarryAgentCompletionCursorSameRunIdle,
+    CarryAgentCompletionCursorSameRunAttached,
+    CarryAgentCompletionCursorSameRunRunning,
+    CarryAgentCompletionCursorSameRunRetired,
+    CarryAgentCompletionCursorSameRunStopped,
+    CarryAgentCompletionCursorNewRunIdle,
+    CarryAgentCompletionCursorNewRunAttached,
+    CarryAgentCompletionCursorNewRunRunning,
+    CarryAgentCompletionCursorNewRunRetired,
+    CarryAgentCompletionCursorNewRunStopped,
+    CommitAgentCarriedCompletionsCarriedIdle,
+    CommitAgentCarriedCompletionsCarriedAttached,
+    CommitAgentCarriedCompletionsCarriedRunning,
+    CommitAgentCarriedCompletionsCarriedRetired,
+    CommitAgentCarriedCompletionsCarriedStopped,
+    CommitAgentCarriedCompletionsNothingCarriedIdle,
+    CommitAgentCarriedCompletionsNothingCarriedAttached,
+    CommitAgentCarriedCompletionsNothingCarriedRunning,
+    CommitAgentCarriedCompletionsNothingCarriedRetired,
+    CommitAgentCarriedCompletionsNothingCarriedStopped,
+    ClassifyAgentCompletionCarryOutstandingOwedIdle,
+    ClassifyAgentCompletionCarryOutstandingOwedAttached,
+    ClassifyAgentCompletionCarryOutstandingOwedRunning,
+    ClassifyAgentCompletionCarryOutstandingOwedRetired,
+    ClassifyAgentCompletionCarryOutstandingOwedStopped,
+    ClassifyAgentCompletionCarryOutstandingSettledIdle,
+    ClassifyAgentCompletionCarryOutstandingSettledAttached,
+    ClassifyAgentCompletionCarryOutstandingSettledRunning,
+    ClassifyAgentCompletionCarryOutstandingSettledRetired,
+    ClassifyAgentCompletionCarryOutstandingSettledStopped,
+    KeepEmptyResumeForCarriedJobEndIdle,
+    KeepEmptyResumeForCarriedJobEndAttached,
+    KeepEmptyResumeForCarriedJobEndRunning,
+    KeepEmptyResumeForCarriedJobEndRetired,
+    KeepEmptyResumeForCarriedJobEndStopped,
+    AdmitUrgentOperatorNoticeIdle,
+    AdmitUrgentOperatorNoticeAttached,
+    AdmitUrgentOperatorNoticeRunning,
+    AdmitUrgentOperatorNoticeRetired,
+    AdmitUrgentOperatorNoticeStopped,
+    RecoverOperatorNoticeIdle,
+    RecoverOperatorNoticeAttached,
+    RecoverOperatorNoticeRunning,
+    RecoverOperatorNoticeRetired,
+    RecoverOperatorNoticeStopped,
+    RecoverInputAcknowledgementIdle,
+    RecoverInputAcknowledgementAttached,
+    RecoverInputAcknowledgementRunning,
+    RecoverInputAcknowledgementRetired,
+    RecoverInputAcknowledgementStopped,
+    AcknowledgeInputIdle,
+    AcknowledgeInputAttached,
+    AcknowledgeInputRunning,
+    AcknowledgeInputRetired,
+    AcknowledgeInputStopped,
+    AcknowledgeInputAlreadyAcknowledgedInitializing,
+    AcknowledgeInputAlreadyAcknowledgedIdle,
+    AcknowledgeInputAlreadyAcknowledgedAttached,
+    AcknowledgeInputAlreadyAcknowledgedRunning,
+    AcknowledgeInputAlreadyAcknowledgedRetired,
+    AcknowledgeInputAlreadyAcknowledgedStopped,
+    AcknowledgeInputAlreadyAcknowledgedDestroyed,
+    AcknowledgeInputNotToldInitializing,
+    AcknowledgeInputNotToldIdle,
+    AcknowledgeInputNotToldAttached,
+    AcknowledgeInputNotToldRunning,
+    AcknowledgeInputNotToldRetired,
+    AcknowledgeInputNotToldStopped,
+    AcknowledgeInputNotToldDestroyed,
+    AcknowledgeInputUntrackedInitializing,
+    AcknowledgeInputUntrackedIdle,
+    AcknowledgeInputUntrackedAttached,
+    AcknowledgeInputUntrackedRunning,
+    AcknowledgeInputUntrackedRetired,
+    AcknowledgeInputUntrackedStopped,
+    AcknowledgeInputUntrackedDestroyed,
+    AcknowledgeInputClosedInitializing,
+    AcknowledgeInputClosedDestroyed,
+    ClassifyCompletionNoticeOwedOwedIdle,
+    ClassifyCompletionNoticeOwedOwedAttached,
+    ClassifyCompletionNoticeOwedOwedRunning,
+    ClassifyCompletionNoticeOwedOwedRetired,
+    ClassifyCompletionNoticeOwedOwedStopped,
+    ClassifyCompletionNoticeOwedToldIdle,
+    ClassifyCompletionNoticeOwedToldAttached,
+    ClassifyCompletionNoticeOwedToldRunning,
+    ClassifyCompletionNoticeOwedToldRetired,
+    ClassifyCompletionNoticeOwedToldStopped,
+    ResolveRuntimeOpsLifecycleDurabilityForUntoldEndIdle,
+    ResolveRuntimeOpsLifecycleDurabilityForUntoldEndAttached,
+    ResolveRuntimeOpsLifecycleDurabilityForUntoldEndRunning,
+    ResolveRuntimeOpsLifecycleDurabilityForUntoldEndRetired,
+    ResolveRuntimeOpsLifecycleDurabilityForUntoldEndStopped,
+    PeerSendRecordedRecordingAIdle,
+    PeerSendRecordedRecordingAAttached,
+    PeerSendRecordedRecordingARunning,
+    PeerSendRecordedRecordingARetired,
+    PeerSendRecordedRecordingAStopped,
+    PeerSendRecordedRecordingBIdle,
+    PeerSendRecordedRecordingBAttached,
+    PeerSendRecordedRecordingBRunning,
+    PeerSendRecordedRecordingBRetired,
+    PeerSendRecordedRecordingBStopped,
+    PeerSendStateObservedInAIdle,
+    PeerSendStateObservedInAAttached,
+    PeerSendStateObservedInARunning,
+    PeerSendStateObservedInARetired,
+    PeerSendStateObservedInAStopped,
+    PeerSendStateObservedInBIdle,
+    PeerSendStateObservedInBAttached,
+    PeerSendStateObservedInBRunning,
+    PeerSendStateObservedInBRetired,
+    PeerSendStateObservedInBStopped,
+    RecordRecoveryDiscardedCursorInputInitializing,
+    RecordRecoveryDiscardedCursorInputIdle,
+    RecordRecoveryDiscardedCursorInputAttached,
+    ClassifyRecoveredOperationRecordToldFromRecordDiscardIdle,
+    ResolveLiveContextAppendAmbiguousRevokedIdle,
+    ResolveLiveContextAppendAmbiguousRevokedAttached,
+    ResolveLiveContextAppendAmbiguousRevokedRunning,
+    DestroyUnbound,
 }
 #[allow(non_camel_case_types)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -26868,6 +28377,7 @@ pub fn initial_state() -> State {
         input_aggregate_id: Default::default(),
         input_abandon_reason: Default::default(),
         input_abandon_attempt_count: Default::default(),
+        input_abandoned_from_phase: Default::default(),
         input_attempt_counts: Default::default(),
         max_stage_attempts: 3,
         input_run_associations: Default::default(),
@@ -27145,6 +28655,13 @@ pub fn initial_state() -> State {
         inbound_peer_requests: Default::default(),
         inbound_peer_request_lanes: Default::default(),
         inbound_peer_request_requesters: Default::default(),
+        inbound_peer_message_senders: Default::default(),
+        peer_end_answers_owed: Default::default(),
+        peer_end_answer_outcomes: Default::default(),
+        peer_inputs_ended_in_history: Default::default(),
+        sent_peer_message_addressees_a: Default::default(),
+        sent_peer_message_addressees_b: Default::default(),
+        sent_peer_messages_recording_b: false,
         last_session_context_updated_at_ms: 0,
         reserved_interaction_streams: Default::default(),
         attached_interaction_streams: Default::default(),
@@ -27202,5 +28719,32 @@ pub fn initial_state() -> State {
         peer_projection_epoch: 0,
         mob_overlay_epoch: 0,
         compaction_requested: false,
+        staged_rollback_ended_run: None,
+        staged_rollback_ended_inputs: Default::default(),
+        turn_no_action_reason: None,
+        live_close_replay_running_channels: Default::default(),
+        live_close_replay_outcome_by_channel: Default::default(),
+        live_close_replay_subject_channel: None,
+        starter_continuation_chain: 0,
+        starter_turn_reservation_open: false,
+        starter_turn_reservation_serial: 0,
+        op_starter_jobs: Default::default(),
+        op_starter_work: Default::default(),
+        op_starter_delivery_refused: Default::default(),
+        completion_agent_carried_cursor: 0,
+        completion_agent_carried_run: None,
+        input_operator_notice: Default::default(),
+        next_operator_notice_seq: 1,
+        input_acknowledged: Default::default(),
+        completion_notice_owed_through: 0,
+        op_end_told_from_record: Default::default(),
+        peer_send_addressees_a: Default::default(),
+        peer_send_addressees_b: Default::default(),
+        peer_send_sent_at_ms_a: Default::default(),
+        peer_send_sent_at_ms_b: Default::default(),
+        peer_send_last_states_a: Default::default(),
+        peer_send_last_states_b: Default::default(),
+        peer_sends_recording_b: false,
+        recovery_discarded_cursor_inputs: Default::default(),
     }
 }

@@ -15,7 +15,7 @@ const { chromium } = require("playwright");
 // opens a new top-level tab, because the sign-in landing refuses any frame.
 // The real page and its host ship outside this repository.
 const evidence = process.env.META_BROWSER_EVIDENCE || path.join(__dirname, "../../output/playwright/console-acceptance");
-const assetDirectory = path.join(__dirname, "../../crates/meerkat-meta/console-dist");
+const { browserFixtureAssetPath } = require("../generated-assets.cjs");
 const session = "meta_console_session=operator-panel-proof";
 const button = { id: "connect-setup", label: "Connect setup", panel: "/host/toolkit/setup" };
 const review = { review_id: 7, approval_id: "opaque", decision: "approve" };
@@ -46,7 +46,7 @@ async function startServer() {
   for (const [url, name, type] of [["/console", "index.html", "text/html; charset=utf-8"],
     ["/console/assets/console-app.js", "console-app.js", "application/javascript"],
     ["/console/assets/console-app.css", "console-app.css", "text/css"]]) {
-    assets.set(url, { name, type, bytes: await fs.readFile(path.join(assetDirectory, name)) });
+    assets.set(url, { name, type, bytes: await fs.readFile(browserFixtureAssetPath(name)) });
   }
   const host = [];
   const streams = new Set();

@@ -2525,18 +2525,28 @@ fn image_turn() -> ContentInput {
 /// A runtime over the self-hosted host config, with a member-only worker of
 /// each model: `seeing-worker` and `blind-worker`.
 async fn self_hosted_vision_workers(state: &std::path::Path) -> UnifiedRuntime {
+    self_hosted_vision_workers_with(state, None).await
+}
+
+/// [`self_hosted_vision_workers`], with a control listener on a loopback
+/// port that admits the callers of `grants` when given.
+async fn self_hosted_vision_workers_with(
+    state: &std::path::Path,
+    grants: Option<crate::runtime::cross_mob_control::ControlGrantTable>,
+) -> UnifiedRuntime {
     let mob_id = format!("self-hosted-vision-{}", uuid::Uuid::new_v4());
-    let unified = Box::pin(
-        UnifiedRuntimeBuilder::default()
-            .definition(self_hosted_vision_definition(&mob_id))
-            .meerkat_config(self_hosted_vision_config(&mob_id))
-            .persistent_state(state)
-            .comms(true)
-            .default_llm_client(Arc::new(meerkat_client::TestClient::default()))
-            .build(),
-    )
-    .await
-    .unwrap();
+    let mut builder = UnifiedRuntimeBuilder::default()
+        .definition(self_hosted_vision_definition(&mob_id))
+        .meerkat_config(self_hosted_vision_config(&mob_id))
+        .persistent_state(state)
+        .comms(true)
+        .default_llm_client(Arc::new(meerkat_client::TestClient::default()));
+    if let Some(grants) = grants {
+        builder = builder
+            .control_listen("tcp://127.0.0.1:0")
+            .control_grants(grants);
+    }
+    let unified = Box::pin(builder.build()).await.unwrap();
     for (profile, member) in [("seeing", "seeing-worker"), ("blind", "blind-worker")] {
         unified
             .mob_handle()
@@ -2766,4 +2776,2079 @@ async fn a_self_hosted_vision_model_takes_an_image_through_meta_send_message() {
     let stopped = unified.mob_handle().stop().await;
     unified.mob_runtime().stop_runtime_delivery();
     stopped.unwrap();
+}
+
+/// `meta/cross_mob/send` to a member of another mob of the same process
+/// checks images as `meta/send_message` to that member does: the worker
+/// whose model takes no image is refused the image turn, with the direct
+/// send's words, and the `vision = true` worker takes it. A text turn to
+/// the worker that takes no image is taken as before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cross_mob_send_checks_images_as_a_direct_send_to_the_member_does() {
+    let sender_state = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    let receiver_state = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    let mut sender = self_hosted_vision_workers(sender_state.path()).await;
+    let mut receiver = self_hosted_vision_workers(receiver_state.path()).await;
+    let (sender_mob, receiver_mob) = (sender.mob_id(), receiver.mob_id());
+    let directory = crate::contact_directory::ContactDirectory::from_toml(&format!(
+        "[mobs]\n\"{sender_mob}\" = \"inproc\"\n\"{receiver_mob}\" = \"inproc\""
+    ))
+    .unwrap();
+    sender.set_contact_directory(directory.clone());
+    receiver.set_contact_directory(directory);
+    sender.register_peer_runtime(&receiver).await;
+    let send_content = |member_id: &str, content: ContentInput| {
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "meta/cross_mob/send",
+            "params": {
+                "from_member_id": "seeing-worker",
+                "remote_member_id": member_id,
+                "remote_mob_id": receiver_mob,
+                "content": serde_json::to_value(content).unwrap(),
+            },
+        })
+        .to_string()
+    };
+    let send = |member_id: &str| send_content(member_id, image_turn());
+
+    let text: serde_json::Value = serde_json::from_str(
+        &crate::rpc::handle_unified_rpc_json(
+            &sender,
+            &send_content(
+                "blind-worker",
+                ContentInput::Text("status: green".to_string()),
+            ),
+            WAIT,
+            None,
+            None,
+        )
+        .await,
+    )
+    .unwrap();
+    assert!(
+        text["error"].is_null() && text["result"]["accepted"] == json!(true),
+        "a text turn to a member whose model takes no image is taken: {text:#}"
+    );
+    let blind: serde_json::Value = serde_json::from_str(
+        &crate::rpc::handle_unified_rpc_json(&sender, &send("blind-worker"), WAIT, None, None)
+            .await,
+    )
+    .unwrap();
+    let seeing: serde_json::Value = serde_json::from_str(
+        &crate::rpc::handle_unified_rpc_json(&sender, &send("seeing-worker"), WAIT, None, None)
+            .await,
+    )
+    .unwrap();
+    assert!(
+        blind["error"]["message"].as_str().is_some_and(
+            |message| message.contains("target member model cannot accept image input")
+        ),
+        "a member whose model takes no image is refused it across mobs too: {blind:#}"
+    );
+    assert!(
+        seeing["error"].is_null() && seeing["result"]["accepted"] == json!(true),
+        "a vision = true self-hosted model takes the image across mobs: {seeing:#}"
+    );
+    for unified in [sender, receiver] {
+        let stopped = unified.mob_handle().stop().await;
+        unified.mob_runtime().stop_runtime_delivery();
+        stopped.unwrap();
+    }
+}
+
+/// A `meta/cross_mob/send` the send refuses for its sending member answers
+/// that refusal and nothing about the remote member: the sender is judged
+/// first, so the answer is the same bytes whether the request holds an
+/// image the remote member's model cannot take, or text.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cross_mob_send_refused_for_its_sender_says_nothing_of_the_remote_member() {
+    let sender_state = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    let receiver_state = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    let mut sender = self_hosted_vision_workers(sender_state.path()).await;
+    let mut receiver = self_hosted_vision_workers(receiver_state.path()).await;
+    let (sender_mob, receiver_mob) = (sender.mob_id(), receiver.mob_id());
+    let directory = crate::contact_directory::ContactDirectory::from_toml(&format!(
+        "[mobs]\n\"{sender_mob}\" = \"inproc\"\n\"{receiver_mob}\" = \"inproc\""
+    ))
+    .unwrap();
+    sender.set_contact_directory(directory.clone());
+    receiver.set_contact_directory(directory);
+    sender.register_peer_runtime(&receiver).await;
+    // A generated alias names a durable identity's incarnation; this mob
+    // has no identity runtime to judge one, so the send refuses the sender.
+    let send = |content: ContentInput| {
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "meta/cross_mob/send",
+            "params": {
+                "from_member_id": "rt:ghost:1",
+                "remote_member_id": "blind-worker",
+                "remote_mob_id": receiver_mob,
+                "content": serde_json::to_value(content).unwrap(),
+            },
+        })
+        .to_string()
+    };
+
+    let with_text = crate::rpc::handle_unified_rpc_json(
+        &sender,
+        &send(ContentInput::Text("status: green".to_string())),
+        WAIT,
+        None,
+        None,
+    )
+    .await;
+    let with_image =
+        crate::rpc::handle_unified_rpc_json(&sender, &send(image_turn()), WAIT, None, None).await;
+    let refusal: serde_json::Value = serde_json::from_str(&with_text).unwrap();
+    assert!(
+        refusal["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("rt:ghost:1")),
+        "the send refuses a sender it cannot judge: {refusal:#}"
+    );
+    assert_eq!(
+        with_image, with_text,
+        "a refused sender reads the same bytes with and without an image"
+    );
+    for unified in [sender, receiver] {
+        let stopped = unified.mob_handle().stop().await;
+        unified.mob_runtime().stop_runtime_delivery();
+        stopped.unwrap();
+    }
+}
+
+/// A caller a control listener admits for `members`, and the grants that
+/// admit it.
+fn granted_caller(
+    members: &[&str],
+) -> (
+    Arc<crate::GatewayPeerKeys>,
+    crate::runtime::cross_mob_control::ControlGrantTable,
+) {
+    use crate::runtime::cross_mob_control::{
+        ControlGrant, ControlGrantTable, ControlMemberScope, ControlVerb,
+    };
+    let caller = Arc::new(crate::GatewayPeerKeys::ephemeral());
+    let mut grants = ControlGrantTable::new();
+    grants.insert(
+        caller.pubkey_bytes(),
+        ControlGrant::new(
+            "peer-gateway",
+            ControlVerb::member_plane(),
+            ControlMemberScope::members(members.iter().copied()),
+        ),
+    );
+    (caller, grants)
+}
+
+/// The control channel of `receiver`'s listener as `caller` dials it, with
+/// the gateway's key pinned.
+fn control_channel_to(
+    receiver: &mut UnifiedRuntime,
+    caller: Arc<crate::GatewayPeerKeys>,
+) -> crate::runtime::cross_mob_remote::RemoteMobProxy {
+    let server_keys = crate::GatewayPeerKeys::ephemeral();
+    receiver.set_gateway_peer_keys(server_keys.clone());
+    let address = receiver
+        .control_listener_advertised_address()
+        .expect("listener bound");
+    let entry = crate::contact_directory::ContactEntry {
+        mob_id: receiver.mob_id(),
+        transport: crate::contact_directory::MobTransport::Tcp(
+            address
+                .strip_prefix("tcp://")
+                .expect("tcp listener address")
+                .to_string(),
+        ),
+        pubkey: Some(server_keys.pubkey_bytes()),
+        require_signed_control: Some(true),
+    };
+    crate::runtime::cross_mob_remote::RemoteMobProxy::from_entry_with_caller(&entry, Some(caller))
+        .expect("valid contact")
+        .expect("tcp proxy")
+}
+
+/// A peer gateway's `Inject` to a member that is no durable identity checks
+/// images as a direct send to that member does: the worker whose model
+/// takes no image is refused the image turn, in the direct send's words,
+/// the `vision = true` worker takes it, and a text turn to the worker that
+/// takes no image is taken as before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_gateways_inject_checks_images_as_a_direct_send_to_the_member_does() {
+    let state = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    let (caller, grants) = granted_caller(&["blind-worker", "seeing-worker"]);
+    let mut receiver = self_hosted_vision_workers_with(state.path(), Some(grants)).await;
+    let channel = control_channel_to(&mut receiver, caller);
+    let image = serde_json::to_value(image_turn()).unwrap();
+    let text = serde_json::to_value(ContentInput::Text("status: green".to_string())).unwrap();
+
+    let taken = channel.inject_message("blind-worker", text).await;
+    assert!(
+        taken.is_ok(),
+        "a text turn to a member whose model takes no image is taken: {taken:?}"
+    );
+    let blind = channel.inject_message("blind-worker", image.clone()).await;
+    assert!(
+        blind.as_ref().is_err_and(|refusal| {
+            let refusal = format!("{refusal:?}");
+            refusal.contains("mob_error")
+                && refusal.contains("target member model cannot accept image input")
+        }),
+        "a member whose model takes no image is refused it by a peer gateway too: {blind:?}"
+    );
+    let seeing = channel.inject_message("seeing-worker", image).await;
+    assert!(
+        seeing.is_ok(),
+        "a vision = true self-hosted model takes the image from a peer gateway: {seeing:?}"
+    );
+    let stopped = receiver.mob_handle().stop().await;
+    receiver.mob_runtime().stop_runtime_delivery();
+    stopped.unwrap();
+}
+
+/// A runtime with one turn-driven member, `desk`, whose model requests
+/// `client` records.
+async fn report_desk(state: &std::path::Path, client: RecordingClient) -> UnifiedRuntime {
+    report_desk_built(state, client, DeskBuild::default()).await
+}
+
+/// [`report_desk`], with a control listener on a loopback port that admits
+/// the callers of `grants` when given.
+async fn report_desk_with(
+    state: &std::path::Path,
+    client: RecordingClient,
+    grants: Option<crate::runtime::cross_mob_control::ControlGrantTable>,
+) -> UnifiedRuntime {
+    report_desk_built(
+        state,
+        client,
+        DeskBuild {
+            grants,
+            ..DeskBuild::default()
+        },
+    )
+    .await
+}
+
+/// How a report desk is built.
+#[derive(Default)]
+struct DeskBuild {
+    /// A control listener on a loopback port that admits these callers.
+    grants: Option<crate::runtime::cross_mob_control::ControlGrantTable>,
+    /// A contact directory handed to the builder.
+    contacts: Option<crate::contact_directory::ContactDirectory>,
+    /// The desk runs as an autonomous host, which takes no injected
+    /// context; turn-driven otherwise.
+    autonomous: bool,
+    /// The desk is a durable identity of an identity runtime the builder
+    /// installs, not a spawned member.
+    identity: bool,
+}
+
+/// The roster of an identity-first report desk: the one identity `desk`.
+struct DeskIdentity;
+
+#[async_trait::async_trait]
+impl crate::identity_first::contracts::RosterProvider for DeskIdentity {
+    async fn roster(
+        &self,
+        _context: &crate::identity_first::RosterContext,
+    ) -> Result<Vec<DurableAgentSpec>, crate::identity_first::RosterError> {
+        Ok(vec![DurableAgentSpec {
+            identity: AgentIdentity::parse("desk").unwrap(),
+            profile: "desk".into(),
+            addressability: AgentAddressability::Addressable,
+            display_name: None,
+            labels: BTreeMap::new(),
+            context: None,
+            additional_instructions: Vec::new(),
+            initial_message: None,
+            runtime_mode_override: None,
+            backend: None,
+            binding: None,
+            placement: None,
+        }])
+    }
+}
+
+/// A runtime with one member, `desk`, whose model requests `client`
+/// records, built as `build` says.
+async fn report_desk_built(
+    state: &std::path::Path,
+    client: RecordingClient,
+    build: DeskBuild,
+) -> UnifiedRuntime {
+    let mode = if build.autonomous {
+        "autonomous_host"
+    } else {
+        "turn_driven"
+    };
+    let mut builder = UnifiedRuntimeBuilder::default()
+        .definition(
+            MobDefinition::from_toml(&format!(
+                r#"
+[mob]
+id = "report-desk-{}"
+[profiles.desk]
+model = "gpt-5.5"
+external_addressable = true
+runtime_mode = "{mode}"
+[profiles.desk.tools]
+comms = true
+"#,
+                uuid::Uuid::new_v4()
+            ))
+            .unwrap(),
+        )
+        .persistent_state(state)
+        .comms(true)
+        .default_llm_client(Arc::new(client));
+    if let Some(grants) = build.grants {
+        builder = builder
+            .control_listen("tcp://127.0.0.1:0")
+            .control_grants(grants);
+    }
+    if let Some(contacts) = build.contacts {
+        builder = builder.contact_directory(contacts);
+    }
+    if build.identity {
+        builder = builder
+            .continuity_from_state_dir(state)
+            .await
+            .unwrap()
+            .roster_provider(Arc::new(DeskIdentity))
+            .identity_runtime_instance_id("report-desk");
+    }
+    let unified = Box::pin(builder.build()).await.unwrap();
+    if !build.identity {
+        unified
+            .mob_handle()
+            .spawn_spec(meerkat_mob::SpawnMemberSpec::from_wire(
+                "desk".to_string(),
+                "desk".to_string(),
+                None,
+                None,
+                None,
+            ))
+            .await
+            .unwrap();
+    }
+    unified
+}
+
+/// The model request `client` records after its first `after` requests.
+/// The report events the desk's merged events hold, read once `owed` of
+/// them are there. The host publishes the event after the delivery and the
+/// member event forwarder carries it to the drain, so the row waits for the
+/// fact, bounded, and judges what it then reads.
+async fn report_received_events(desk: &UnifiedRuntime, owed: usize) -> Vec<serde_json::Value> {
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        desk.drain_mob_agent_events().await.unwrap();
+        let events: Vec<serde_json::Value> = desk
+            .module_events()
+            .await
+            .into_iter()
+            .filter(|envelope| {
+                matches!(
+                    &envelope.event,
+                    crate::types::UnifiedEvent::Agent { event_type, .. }
+                        if event_type == "cross_mob_report_received"
+                )
+            })
+            .map(|envelope| serde_json::to_value(&envelope.event).unwrap())
+            .collect();
+        if events.len() >= owed || tokio::time::Instant::now() >= deadline {
+            return events;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+async fn request_after(client: &RecordingClient, after: usize) -> LlmRequest {
+    let mut seen = client.seen.subscribe();
+    tokio::time::timeout(WAIT, seen.wait_for(|count| *count > after))
+        .await
+        .expect("the delivery reached the member's model")
+        .expect("the client is alive");
+    client.requests.lock().unwrap()[after].clone()
+}
+
+/// How many messages of `request`, of any kind, hold `text` as it was
+/// sent.
+fn messages_holding(request: &LlmRequest, text: &str) -> usize {
+    request
+        .messages
+        .iter()
+        .filter(|message| serde_json::to_string(message).unwrap().contains(text))
+        .count()
+}
+
+/// The first request `client` was sent whose messages hold `text`, waited
+/// for: a member that runs autonomously takes a delivery in a turn of its
+/// own choosing, behind whatever it is doing.
+async fn request_holding(client: &RecordingClient, text: &str) -> LlmRequest {
+    let mut seen = client.seen.subscribe();
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let found = {
+                let requests = client.requests.lock().unwrap();
+                requests
+                    .iter()
+                    .find(|request| messages_holding(request, text) > 0)
+                    .cloned()
+            };
+            if let Some(request) = found {
+                return request;
+            }
+            seen.changed().await.expect("the client is alive");
+        }
+    })
+    .await
+    .expect("the delivery reached the member's model")
+}
+
+/// The user messages of `request` in order: whether each is injected
+/// context, and its text.
+fn user_rows(request: &LlmRequest) -> Vec<(bool, String)> {
+    request
+        .messages
+        .iter()
+        .filter_map(|message| match message {
+            Message::User(user) => Some((
+                user.transcript_role == TranscriptUserRole::InjectedContext,
+                user.text_content(),
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The last two user messages of `request`: whether each is injected
+/// context, and its text.
+fn last_two_user_rows(request: &LlmRequest) -> Vec<(bool, String)> {
+    let rows = user_rows(request);
+    rows[rows.len().saturating_sub(2)..].to_vec()
+}
+
+/// A message one mob sends a member of another reaches that member's model
+/// behind a host row that says it is a report from another mob, in a
+/// transcript role no sender's content takes, and every reader of the
+/// member's events gets one event with the source's kind. Neither names the
+/// sending mob: sent by one mob or by another, the row and the event are
+/// the same bytes, and a request that claims a mob in its parameters
+/// changes neither. The sender's answer is what it was.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_report_from_another_mob_names_its_source_kind_and_no_mob() {
+    const REPORT: &str = "status: green";
+    let states: Vec<tempfile::TempDir> = (0..3)
+        .map(|_| tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap())
+        .collect();
+    let client = RecordingClient::new();
+    let mut desk = report_desk(states[0].path(), client.clone()).await;
+    let mut alpha = self_hosted_vision_workers(states[1].path()).await;
+    let mut beta = self_hosted_vision_workers(states[2].path()).await;
+    let (desk_mob, alpha_mob, beta_mob) = (desk.mob_id(), alpha.mob_id(), beta.mob_id());
+    let directory = crate::contact_directory::ContactDirectory::from_toml(&format!(
+        "[mobs]\n\"{desk_mob}\" = \"inproc\"\n\"{alpha_mob}\" = \"inproc\"\n\"{beta_mob}\" = \"inproc\""
+    ))
+    .unwrap();
+    for runtime in [&mut desk, &mut alpha, &mut beta] {
+        runtime.set_contact_directory(directory.clone());
+    }
+    alpha.register_peer_runtime(&desk).await;
+    beta.register_peer_runtime(&desk).await;
+    let report = |claims: serde_json::Value| {
+        let mut params = json!({
+            "from_member_id": "seeing-worker",
+            "remote_member_id": "desk",
+            "remote_mob_id": desk_mob,
+            "content": serde_json::to_value(ContentInput::Text(REPORT.to_string())).unwrap(),
+        });
+        for (key, value) in claims.as_object().into_iter().flatten() {
+            params[key.as_str()] = value.clone();
+        }
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "meta/cross_mob/send", "params": params })
+            .to_string()
+    };
+    let scenes = [
+        ("sent by the first mob", &alpha, json!({})),
+        ("sent by the second mob", &beta, json!({})),
+        (
+            "sent by the first mob, claiming the second in its parameters",
+            &alpha,
+            json!({
+                "source_mob_id": beta_mob,
+                "from_mob_id": beta_mob,
+                "source": { "kind": "mob", "mob_id": beta_mob },
+            }),
+        ),
+    ];
+
+    for (scene, sender, claims) in &scenes {
+        let before = client.requests.lock().unwrap().len();
+        let answer: serde_json::Value = serde_json::from_str(
+            &crate::rpc::handle_unified_rpc_json(sender, &report(claims.clone()), WAIT, None, None)
+                .await,
+        )
+        .unwrap();
+        assert!(answer["error"].is_null(), "{scene}: {answer:#}");
+        let mut answered: Vec<&str> = answer["result"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        answered.sort_unstable();
+        assert_eq!(
+            answered,
+            [
+                "accepted",
+                "from_member_id",
+                "remote_member_id",
+                "remote_mob_id",
+                "session_id"
+            ],
+            "{scene}: the sender's answer is what it was: {answer:#}"
+        );
+        let request = request_after(&client, before).await;
+        assert_eq!(
+            last_two_user_rows(&request),
+            [
+                (true, "Report from another mob".to_string()),
+                (false, REPORT.to_string())
+            ],
+            "{scene}: the member's model reads the host row right before the report"
+        );
+    }
+
+    let events: Vec<String> = report_received_events(&desk, scenes.len())
+        .await
+        .iter()
+        .map(serde_json::Value::to_string)
+        .collect();
+    assert_eq!(
+        events.len(),
+        scenes.len(),
+        "one event for each report: {events:#?}"
+    );
+    let event: serde_json::Value = serde_json::from_str(&events[0]).unwrap();
+    assert_eq!(
+        event["payload"],
+        json!({ "type": "cross_mob_report_received", "source": { "kind": "mob" } }),
+        "{event:#}"
+    );
+    for (later, (scene, _, _)) in events.iter().zip(&scenes) {
+        assert_eq!(
+            later, &events[0],
+            "{scene}: the event is the same bytes whichever mob sent"
+        );
+        assert!(
+            !later.contains(alpha_mob.as_str()) && !later.contains(beta_mob.as_str()),
+            "{scene}: the event names no sending mob: {later}"
+        );
+    }
+    for unified in [desk, alpha, beta] {
+        let stopped = unified.mob_handle().stop().await;
+        unified.mob_runtime().stop_runtime_delivery();
+        stopped.unwrap();
+    }
+}
+
+/// Ordinary text is not interpreted as a report. A structured send to the
+/// same member carries the sender's fields separately from the host's source.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_local_cross_mob_receiver_distinguishes_plain_text_from_a_structured_report() {
+    let target_dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    let sender_dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    let client = RecordingClient::new();
+    let mut target = report_desk(target_dir.path(), client.clone()).await;
+    let mut sender = self_hosted_vision_workers(sender_dir.path()).await;
+    let target_id = target.mob_id();
+    let directory = crate::contact_directory::ContactDirectory::from_toml(&format!(
+        "[mobs]\n\"{target_id}\" = \"inproc\""
+    ))
+    .unwrap();
+    sender.set_contact_directory(directory.clone());
+    target.set_contact_directory(directory);
+    sender.register_peer_runtime(&target).await;
+
+    let plain = "status: completed; this is ordinary message text";
+    let before = client.requests.lock().unwrap().len();
+    let answer = send_report(&sender, &target_id, plain).await;
+    assert_eq!(answer["result"]["accepted"], true, "{answer}");
+    let first = request_after(&client, before).await;
+    assert_eq!(
+        last_two_user_rows(&first),
+        [
+            (true, "Report from another mob".into()),
+            (false, plain.into())
+        ]
+    );
+    let source_only = json!({"type": "cross_mob_report_received", "source": {"kind": "mob"}});
+    let events = report_received_events(&target, 1).await;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["payload"], source_only);
+
+    let fields = json!({
+        "status": "blocked",
+        "links": [{"kind": "issue", "id": "example-3", "url": "https://example.invalid/3"}],
+        "evidence_refs": [{"kind": "artifact", "id": "sample-7"}]
+    });
+    let request = json!({"jsonrpc": "2.0", "id": 2, "method": "meta/cross_mob/send", "params": {
+        "from_member_id": "seeing-worker", "remote_mob_id": target_id, "remote_member_id": "desk",
+        "content": {"kind": "report", "content": plain, "sender_report": fields}
+    }});
+    let refused_marker = "unsupported-report-must-not-arrive";
+    let mut unsupported = request["params"]["content"].clone();
+    unsupported["kind"] = json!("unsupported");
+    let mut over_limit = request["params"]["content"].clone();
+    over_limit["sender_report"]["links"] =
+        json!(vec![json!({"kind": "issue", "id": "sample"}); 17]);
+    let mut claimed_source = request["params"]["content"].clone();
+    claimed_source["sender_report"]["source"] = json!({"kind": "mob"});
+    for mut envelope in [unsupported, over_limit, claimed_source] {
+        envelope["content"] = json!(refused_marker);
+        let mut bad = request.clone();
+        bad["params"]["content"] = envelope;
+        bad["params"]["message"] = json!(refused_marker);
+        let refusal: serde_json::Value = serde_json::from_str(
+            &crate::rpc::handle_unified_rpc_json(&sender, &bad.to_string(), WAIT, None, None).await,
+        )
+        .unwrap();
+        assert_eq!(refusal["error"]["code"], -32602, "{refusal}");
+    }
+    let answer: serde_json::Value = serde_json::from_str(
+        &crate::rpc::handle_unified_rpc_json(&sender, &request.to_string(), WAIT, None, None).await,
+    )
+    .unwrap();
+    assert_eq!(answer["result"]["accepted"], true, "{answer}");
+    let events = report_received_events(&target, 2).await;
+    assert_eq!(events.len(), 2);
+    let payloads: Vec<_> = events.iter().map(|event| &event["payload"]).collect();
+    assert!(payloads.contains(&&source_only));
+    let structured = json!({
+        "type": "cross_mob_report_received",
+        "source": {"kind": "mob"},
+        "sender_report": fields
+    });
+    assert!(payloads.contains(&&structured));
+    let received = request_holding(&client, "sample-7").await;
+    assert_eq!(messages_holding(&received, refused_marker), 0);
+    let message = received
+        .messages
+        .iter()
+        .rev()
+        .find_map(|message| match message {
+            Message::User(message) => Some(message),
+            _ => None,
+        })
+        .expect("the report reached the receiving member");
+    let blocks: Vec<_> = message
+        .content
+        .iter()
+        .filter_map(|block| block.structured_data())
+        .collect();
+    assert_eq!(blocks.len(), 1, "one sender report block");
+    let delivered: serde_json::Value = serde_json::from_str(blocks[0].get()).unwrap();
+    assert_eq!(delivered, json!({"sender_report": fields}));
+    let rows = last_two_user_rows(&received);
+    let [(true, host_text), (false, sender_text)] = rows.as_slice() else {
+        panic!("expected a host source row before the sender's report: {rows:?}");
+    };
+    assert_eq!(host_text, "Report from another mob");
+    for value in [plain, "blocked", "https://example.invalid/3", "sample-7"] {
+        assert!(
+            sender_text.contains(value),
+            "the receiver was not shown {value}"
+        );
+    }
+    for runtime in [target, sender] {
+        runtime.mob_handle().stop().await.unwrap();
+        runtime.mob_runtime().stop_runtime_delivery();
+    }
+}
+
+/// A first delivery seats a registered identity that had no native member at
+/// address lookup. Its receipt belongs to the incarnation that took the work.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cross_mob_receipt_follows_the_incarnation_seated_by_admission() {
+    let target_dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    let sender_dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    let client = RecordingClient::new();
+    let target = report_desk_built(
+        target_dir.path(),
+        client.clone(),
+        DeskBuild {
+            identity: true,
+            ..DeskBuild::default()
+        },
+    )
+    .await;
+    let mut sender = self_hosted_vision_workers(sender_dir.path()).await;
+    let mob_id = target.mob_id();
+    sender.set_contact_directory(
+        crate::contact_directory::ContactDirectory::from_toml(&format!(
+            "[mobs]\n\"{mob_id}\" = \"inproc\""
+        ))
+        .unwrap(),
+    );
+    sender.register_peer_runtime(&target).await;
+    let view = target.identity_runtime().unwrap();
+    let identities = view.runtime();
+    let template = identities
+        .registered_spec(&AgentIdentity::parse("desk").unwrap())
+        .await
+        .unwrap()
+        .spec;
+    let handle = target.mob_handle();
+    let send = async |name: &str, content: serde_json::Value| {
+        let rpc = json!({"jsonrpc": "2.0", "id": 1, "method": "meta/cross_mob/send", "params": {
+            "from_member_id": "seeing-worker", "remote_mob_id": mob_id,
+            "remote_member_id": name, "content": content,
+        }});
+        let answer: serde_json::Value = serde_json::from_str(
+            &crate::rpc::handle_unified_rpc_json(&sender, &rpc.to_string(), WAIT, None, None).await,
+        )
+        .unwrap();
+        assert_eq!(answer["result"]["accepted"], true, "{answer}");
+    };
+    let fields = json!({"status": "blocked", "links": [], "evidence_refs": []});
+    let mut expected = Vec::new();
+    for (name, tagged) in [("plain-desk", false), ("report-desk", true)] {
+        let identity = AgentIdentity::parse(name).unwrap();
+        let lock = identities.lifecycle_lock_for(&identity).await;
+        {
+            let _guard = lock.lock().await;
+            identities
+                .register_locked(DurableAgentSpec {
+                    identity,
+                    ..template.clone()
+                })
+                .await;
+        }
+        let member = crate::member_comms_id::roster_member_id_for_supplied_id(name);
+        assert!(handle.get_member(&member).await.unwrap().is_none());
+        let before = client.requests.lock().unwrap().len();
+        let body = format!("first message for {name}");
+        let content = if tagged {
+            json!({"kind": "report", "content": body, "sender_report": fields})
+        } else {
+            json!(body)
+        };
+        send(name, content).await;
+        let request = request_after(&client, before).await;
+        assert!(messages_holding(&request, &body) > 0);
+        // Only this first delivery can create the member in this fixture.
+        let seated = handle.get_member(&member).await.unwrap().unwrap();
+        expected.push((
+            crate::member_comms_id::runtime_event_alias(&seated.agent_runtime_id),
+            tagged,
+        ));
+    }
+    // A final ordinary receipt on the same host queue follows both sends. Once
+    // it reaches the drain, a missing earlier receipt is a failure, not a wait.
+    send("desk", json!("end of receipts")).await;
+    let desk = handle
+        .get_member(&crate::member_comms_id::mob_member_id("desk"))
+        .await
+        .unwrap()
+        .unwrap();
+    let last = crate::member_comms_id::runtime_event_alias(&desk.agent_runtime_id);
+    let receipts = tokio::time::timeout(WAIT, async {
+        loop {
+            target.drain_mob_agent_events().await.unwrap();
+            let receipts: Vec<_> = target
+                .module_events()
+                .await
+                .into_iter()
+                .filter_map(|row| match row.event {
+                    crate::types::UnifiedEvent::Agent {
+                        agent_id,
+                        event_type,
+                        payload,
+                    } if event_type == crate::cross_mob_source::REPORT_RECEIVED_EVENT => {
+                        Some((agent_id, payload.unwrap()))
+                    }
+                    _ => None,
+                })
+                .collect();
+            if receipts.iter().any(|(id, _)| id == &last) {
+                break receipts;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("B forwarded the final receipt");
+    assert_eq!(receipts.len(), 3, "B's own receipts: {receipts:?}");
+    for (id, tagged) in expected {
+        let (_, payload) = receipts
+            .iter()
+            .find(|(actual, _)| *actual == id)
+            .expect("receipt of the admitted incarnation");
+        assert_eq!(payload["source"], json!({"kind": "mob"}));
+        assert_eq!(payload.get("sender_report"), tagged.then_some(&fields));
+    }
+    sender.mob_handle().stop().await.unwrap();
+    sender.mob_runtime().stop_runtime_delivery();
+    drop(view);
+    let _report = target.shutdown().await;
+}
+
+#[derive(Clone, Copy, Debug)]
+enum DeskReplacement {
+    BeforeAdmission,
+    AfterAdmission,
+}
+
+/// The stock bridge admits exactly once. Keep its actual receipt as the test's
+/// witness, and commit one replacement on the chosen side of that admission.
+/// The event publisher sees neither the witness nor the replacement operation.
+struct ObserveDeskAdmission<'a> {
+    stock: &'a MobSessionBridge,
+    handle: &'a meerkat_mob::MobHandle,
+    member: &'a meerkat_mob::AgentIdentity,
+    when: DeskReplacement,
+    witness: std::sync::OnceLock<(
+        meerkat_mob::WorkDeliveryReceipt,
+        meerkat_mob::AgentRuntimeId,
+    )>,
+}
+
+#[async_trait::async_trait]
+impl SessionBridge for ObserveDeskAdmission<'_> {
+    async fn deliver_admitted_with_recipient(
+        &self,
+        target: &AgentRuntimeId,
+        delivery: &BridgeDelivery,
+    ) -> Result<(meerkat_mob::WorkDeliveryReceipt, BridgeTurnReceipt), BridgeError> {
+        let replace = || self.handle.respawn(self.member.clone(), None);
+        let admit = || self.stock.deliver_admitted_with_recipient(target, delivery);
+        let (accepted, successor) = match self.when {
+            DeskReplacement::BeforeAdmission => {
+                let successor = replace().await.unwrap();
+                (admit().await?, successor)
+            }
+            DeskReplacement::AfterAdmission => {
+                let accepted = admit().await?;
+                (accepted, replace().await.unwrap())
+            }
+        };
+        assert!(
+            self.witness
+                .set((accepted.0.clone(), successor.runtime_id().clone()))
+                .is_ok(),
+            "more than one admission for one report"
+        );
+        Ok(accepted)
+    }
+
+    async fn deliver_admitted(
+        &self,
+        _: &AgentRuntimeId,
+        _: BridgeDelivery,
+    ) -> Result<SessionId, BridgeError> {
+        panic!("a bridge with a native receipt must not submit through the ordinary door as well")
+    }
+
+    async fn create_session(
+        &self,
+        identity: &AgentIdentity,
+        spec: &DurableAgentSpec,
+        draft: &AgentBuildDraft,
+    ) -> Result<MemberRuntimeBinding, BridgeError> {
+        self.stock.create_session(identity, spec, draft).await
+    }
+
+    async fn resume_session(
+        &self,
+        identity: &AgentIdentity,
+        spec: &DurableAgentSpec,
+        draft: &AgentBuildDraft,
+        session: &SessionId,
+        role: Option<&meerkat_mob::ProfileName>,
+    ) -> Result<ResumeSessionOutcome, BridgeError> {
+        self.stock
+            .resume_session(identity, spec, draft, session, role)
+            .await
+    }
+
+    async fn checkpoint_session(
+        &self,
+        target: &AgentRuntimeId,
+        session: &SessionId,
+    ) -> Result<SessionSnapshot, BridgeError> {
+        self.stock.checkpoint_session(target, session).await
+    }
+
+    async fn retire_member(&self, target: &AgentRuntimeId) -> Result<(), BridgeError> {
+        self.stock.retire_member(target).await
+    }
+}
+
+async fn report_desk_with_event_log(state: &std::path::Path) -> (UnifiedRuntime, MobSessionBridge) {
+    use crate::unified_runtime::EventLogConfig;
+
+    let mut desk = report_desk(state, RecordingClient::new()).await;
+    desk.start_event_log(EventLogConfig {
+        store: crate::rpc_gateway::stock_event_log_store_in_tests(),
+        batch_size: 1,
+        ..EventLogConfig::default()
+    });
+    let stock = MobSessionBridge::with_session_service(
+        desk.mob_handle(),
+        desk.mob_runtime().session_service().cloned().unwrap(),
+    );
+    (desk, stock)
+}
+
+async fn deliver_desk_report(
+    desk: &UnifiedRuntime,
+    bridge: &dyn SessionBridge,
+    target: &AgentRuntimeId,
+    body: &serde_json::Value,
+) -> Result<SessionId, BridgeError> {
+    use crate::cross_mob_source::{CrossMobContent, CrossMobSource, ReceivingReport};
+
+    let (content, report) = CrossMobContent::decode(body)
+        .unwrap()
+        .into_delivery()
+        .unwrap();
+    let source = CrossMobSource::Mob;
+    let notice = ReceivingReport::new(
+        Some(&desk.host_member_events()),
+        &desk.mob_handle(),
+        source,
+        report,
+    );
+    let mut delivery = BridgeDelivery::new(content, HandlingMode::Queue);
+    delivery.injected_context.push(source.context_row());
+    notice.deliver(bridge, target, delivery).await
+}
+
+/// The marker is not a report or a submission. Once B stores it, the host
+/// queue has forwarded all preceding notices. Exclude only the marker itself.
+async fn stored_desk_reports(
+    desk: &UnifiedRuntime,
+    marker_target: &meerkat_mob::AgentRuntimeId,
+) -> Vec<crate::unified_runtime::PersistedEvent> {
+    stored_desk_reports_through(desk, marker_target, "fixture_receipts_end", None)
+        .await
+        .1
+}
+
+/// Return the marker's stored sequence and the report rows strictly after
+/// `after_seq` (if given) and before that marker. Do not filter by member:
+/// a notice sent to the wrong generation must still count.
+async fn stored_desk_reports_through(
+    desk: &UnifiedRuntime,
+    marker_target: &meerkat_mob::AgentRuntimeId,
+    marker_type: &'static str,
+    after_seq: Option<u64>,
+) -> (u64, Vec<crate::unified_runtime::PersistedEvent>) {
+    use crate::cross_mob_source::REPORT_RECEIVED_EVENT;
+    use crate::unified_runtime::{EventQuery, HostMemberEvent};
+
+    let handle = desk.mob_handle();
+    let store = desk.event_log_store().unwrap();
+    desk.host_member_events().publish(HostMemberEvent {
+        mob_id: handle.mob_id().clone(),
+        mob_incarnation: handle.incarnation(),
+        runtime_id: marker_target.clone(),
+        event_type: marker_type,
+        payload: json!({}),
+    });
+    let query = EventQuery {
+        after_seq,
+        event_types: vec![REPORT_RECEIVED_EVENT.into(), marker_type.into()],
+        ..EventQuery::default()
+    };
+    tokio::time::timeout(WAIT, async {
+        loop {
+            desk.drain_mob_agent_events().await.unwrap();
+            let mut rows = store.query(query.clone()).await.unwrap();
+            if let Some(marker) = rows.pop_if(|row| {
+                matches!(&row.event, crate::UnifiedEvent::Agent { event_type, .. } if event_type == marker_type)
+            }) {
+                break (marker.seq, rows);
+            }
+            tokio::task::yield_now().await;
+        }
+    }).await.expect("B stored the end marker")
+}
+
+/// A replacement before acceptance takes the work; a replacement after it
+/// does not inherit the notice. In both cases B's own stored event is checked
+/// against the receipt of the single stock submission, not a roster read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cross_mob_event_log_names_the_admitted_generation_across_replacement() {
+    use crate::cross_mob_source::REPORT_RECEIVED_EVENT;
+    use crate::member_comms_id::{mob_member_id, public_runtime_alias, runtime_event_alias};
+
+    let state = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    let (desk, stock) = report_desk_with_event_log(state.path()).await;
+    let handle = desk.mob_handle();
+    let member = mob_member_id("desk");
+    let fields = json!({"status": "blocked", "links": [], "evidence_refs": []});
+    let mut expected = Vec::new();
+    for tagged in [false, true] {
+        for when in [
+            DeskReplacement::AfterAdmission,
+            DeskReplacement::BeforeAdmission,
+        ] {
+            handle.ensure_member_live(&member).await.unwrap();
+            let addressed = handle
+                .get_member(&member)
+                .await
+                .unwrap()
+                .unwrap()
+                .agent_runtime_id;
+            let target = AgentRuntimeId::parse(&public_runtime_alias(&addressed)).unwrap();
+            let body = if tagged {
+                json!({"kind": "report", "content": "desk update", "sender_report": fields})
+            } else {
+                json!("desk update")
+            };
+            let observed = ObserveDeskAdmission {
+                stock: &stock,
+                handle: &handle,
+                member: &member,
+                when,
+                witness: Default::default(),
+            };
+            // Session resolution is a separate result, not evidence of admission.
+            let _session_answer = deliver_desk_report(&desk, &observed, &target, &body).await;
+            let (accepted, successor) = observed.witness.into_inner().expect("stock admission");
+            assert_ne!(addressed, successor, "the desk was replaced");
+            match when {
+                DeskReplacement::BeforeAdmission => assert_eq!(accepted.runtime_id(), &successor),
+                DeskReplacement::AfterAdmission => assert_eq!(accepted.runtime_id(), &addressed),
+            }
+            expected.push((accepted, when, tagged));
+        }
+    }
+    let rows = stored_desk_reports(&desk, expected.last().unwrap().0.runtime_id()).await;
+    assert_eq!(rows.len(), expected.len(), "one notice per admission");
+    for (row, (accepted, when, tagged)) in rows.iter().zip(expected) {
+        let expected_id = runtime_event_alias(accepted.runtime_id());
+        assert_eq!(
+            row.member_id.as_deref(),
+            Some(expected_id.as_str()),
+            "{when:?}"
+        );
+        let crate::UnifiedEvent::Agent {
+            agent_id,
+            event_type,
+            payload,
+        } = &row.event
+        else {
+            panic!("stored notice was not a member event");
+        };
+        assert_eq!(agent_id, &expected_id, "{when:?}");
+        assert_eq!(event_type, REPORT_RECEIVED_EVENT);
+        let mut body = json!({"type": REPORT_RECEIVED_EVENT, "source": {"kind": "mob"}});
+        if tagged {
+            body["sender_report"] = fields.clone();
+        }
+        assert_eq!(payload.as_ref(), Some(&body));
+    }
+    drop(stock);
+    drop(handle);
+    let _report = desk.shutdown().await;
+}
+
+/// A custom bridge implementing only the old delivery contract. The witness
+/// stays on the test side: its caller receives only the ordinary session ID.
+struct SessionOnlyDesk {
+    stock: MobSessionBridge,
+    calls: std::sync::atomic::AtomicUsize,
+    witness: std::sync::OnceLock<(meerkat_mob::WorkDeliveryReceipt, SessionId)>,
+}
+
+#[async_trait::async_trait]
+impl SessionBridge for SessionOnlyDesk {
+    async fn deliver_admitted(
+        &self,
+        target: &AgentRuntimeId,
+        delivery: BridgeDelivery,
+    ) -> Result<SessionId, BridgeError> {
+        assert_eq!(
+            self.calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            0,
+            "the legacy door must receive the plain send exactly once and never the tagged send"
+        );
+        let (work, turn) = self
+            .stock
+            .deliver_admitted_with_recipient(target, &delivery)
+            .await?;
+        let session = turn.wait().await.map_err(BridgeError::from)?;
+        assert!(self.witness.set((work, session.clone())).is_ok());
+        Ok(session)
+    }
+
+    async fn create_session(
+        &self,
+        identity: &AgentIdentity,
+        spec: &DurableAgentSpec,
+        draft: &AgentBuildDraft,
+    ) -> Result<MemberRuntimeBinding, BridgeError> {
+        self.stock.create_session(identity, spec, draft).await
+    }
+
+    async fn resume_session(
+        &self,
+        identity: &AgentIdentity,
+        spec: &DurableAgentSpec,
+        draft: &AgentBuildDraft,
+        session: &SessionId,
+        role: Option<&meerkat_mob::ProfileName>,
+    ) -> Result<ResumeSessionOutcome, BridgeError> {
+        self.stock
+            .resume_session(identity, spec, draft, session, role)
+            .await
+    }
+
+    async fn checkpoint_session(
+        &self,
+        target: &AgentRuntimeId,
+        session: &SessionId,
+    ) -> Result<SessionSnapshot, BridgeError> {
+        self.stock.checkpoint_session(target, session).await
+    }
+
+    async fn retire_member(&self, target: &AgentRuntimeId) -> Result<(), BridgeError> {
+        self.stock.retire_member(target).await
+    }
+}
+
+/// The ordinary source-only event was visible for an already present member.
+/// A tagged refusal must not add another event or reach the legacy door.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plain_custom_bridge_preserves_the_present_members_source_only_notice() {
+    use crate::cross_mob_source::REPORT_RECEIVED_EVENT;
+    use crate::identity_first::bridge::RECIPIENT_RECEIPT_DELIVERY;
+    use crate::member_comms_id::{mob_member_id, public_runtime_alias, runtime_event_alias};
+
+    let state = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    let (desk, stock) = report_desk_with_event_log(state.path()).await;
+    let handle = desk.mob_handle();
+    let member = mob_member_id("desk");
+    handle.ensure_member_live(&member).await.unwrap();
+    let addressed = handle
+        .get_member(&member)
+        .await
+        .unwrap()
+        .unwrap()
+        .agent_runtime_id;
+    let target = AgentRuntimeId::parse(&public_runtime_alias(&addressed)).unwrap();
+    let legacy = SessionOnlyDesk {
+        stock,
+        calls: Default::default(),
+        witness: Default::default(),
+    };
+    let tagged =
+        json!({"kind": "report", "content": "desk update", "sender_report": {"status": "blocked"}});
+    assert!(matches!(
+        deliver_desk_report(&desk, &legacy, &target, &tagged).await,
+        Err(BridgeError::Unsupported {
+            operation: RECIPIENT_RECEIPT_DELIVERY
+        })
+    ));
+    assert_eq!(legacy.calls.load(std::sync::atomic::Ordering::Relaxed), 0);
+    let (refusal_seq, refusal_notices) =
+        stored_desk_reports_through(&desk, &addressed, "fixture_tagged_refusal_end", None).await;
+    assert!(
+        refusal_notices.is_empty(),
+        "the refused tagged send produced {} notices before the plain send",
+        refusal_notices.len()
+    );
+
+    let reply = deliver_desk_report(&desk, &legacy, &target, &json!("desk update"))
+        .await
+        .unwrap();
+    assert_eq!(legacy.calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+    let (accepted, session) = legacy.witness.get().expect("one ordinary admission");
+    assert_eq!(&reply, session, "keep the legacy session answer");
+    let expected_id = runtime_event_alias(accepted.runtime_id());
+    let (plain_seq, rows) = stored_desk_reports_through(
+        &desk,
+        accepted.runtime_id(),
+        "fixture_plain_send_end",
+        Some(refusal_seq),
+    )
+    .await;
+    drop(legacy);
+    drop(handle);
+    let _shutdown = desk.shutdown().await;
+
+    let [row] = rows.as_slice() else {
+        panic!(
+            "expected one ordinary source notice after the refusal marker, got {}",
+            rows.len()
+        );
+    };
+    assert!(
+        refusal_seq < row.seq && row.seq < plain_seq,
+        "the plain notice must be between its two markers"
+    );
+    assert_eq!(row.member_id.as_deref(), Some(expected_id.as_str()));
+    let crate::UnifiedEvent::Agent {
+        agent_id,
+        event_type,
+        payload,
+    } = &row.event
+    else {
+        panic!("the ordinary source notice is a member event");
+    };
+    assert_eq!(agent_id, &expected_id);
+    assert_eq!(event_type, REPORT_RECEIVED_EVENT);
+    assert_eq!(
+        payload.as_ref(),
+        Some(&json!({"type": REPORT_RECEIVED_EVENT, "source": {"kind": "mob"}}))
+    );
+}
+
+/// The source of a peer gateway's delivery is established from the
+/// receiving host's own contact directory and the key the caller's request
+/// verified under: a mob when exactly one contact pins that key, whichever
+/// mob the contact names, and unknown with its cause when no contact pins
+/// it or more than one does. The member's model reads the host row for it,
+/// the event carries the kind and the cause, and the caller's answer is the
+/// same bytes whether or not a contact pins its key.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_report_through_a_peer_gateway_names_its_source_kind_by_the_hosts_contacts() {
+    const REPORT: &str = "status: green";
+    let state = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    let client = RecordingClient::new();
+    let (caller, grants) = granted_caller(&["desk"]);
+    let key = caller.pubkey_b64();
+    let other_key = crate::GatewayPeerKeys::ephemeral().pubkey_b64();
+    let mut desk = report_desk_with(state.path(), client.clone(), Some(grants)).await;
+    let channel = control_channel_to(&mut desk, caller);
+    let contact = |mob: &str, key: &str| {
+        format!("\"{mob}\" = {{ transport = \"tcp://127.0.0.1:1\", pubkey = \"{key}\" }}\n")
+    };
+    let scenes = [
+        (
+            "one contact pins the caller's key",
+            contact("first-mob", &key),
+            "Report from another mob",
+            json!({ "kind": "mob" }),
+        ),
+        (
+            "one contact of another name pins the caller's key",
+            contact("second-mob", &key),
+            "Report from another mob",
+            json!({ "kind": "mob" }),
+        ),
+        (
+            "no contact pins the caller's key",
+            contact("first-mob", &other_key),
+            "Report from an unverified source",
+            json!({ "kind": "unknown", "cause": "key_not_pinned" }),
+        ),
+        (
+            "two contacts pin the caller's key",
+            format!(
+                "{}{}",
+                contact("first-mob", &key),
+                contact("second-mob", &key)
+            ),
+            "Report from an unverified source",
+            json!({ "kind": "unknown", "cause": "key_pinned_by_many_contacts" }),
+        ),
+        (
+            "the one contact that pins the caller's key names no mob",
+            contact(" ", &key),
+            "Report from an unverified source",
+            json!({ "kind": "unknown", "cause": "contact_names_no_mob" }),
+        ),
+    ];
+
+    let mut answers = Vec::new();
+    for (scene, contacts, row, _) in &scenes {
+        desk.set_contact_directory(
+            crate::contact_directory::ContactDirectory::from_toml(&format!("[mobs]\n{contacts}"))
+                .unwrap(),
+        );
+        let before = client.requests.lock().unwrap().len();
+        let answer = channel
+            .inject_message(
+                "desk",
+                serde_json::to_value(ContentInput::Text(REPORT.to_string())).unwrap(),
+            )
+            .await;
+        assert!(
+            answer.is_ok(),
+            "{scene}: the report is delivered: {answer:?}"
+        );
+        answers.push(format!("{answer:?}"));
+        let request = request_after(&client, before).await;
+        assert_eq!(
+            last_two_user_rows(&request),
+            [(true, (*row).to_string()), (false, REPORT.to_string())],
+            "{scene}: the member's model reads the host row right before the report"
+        );
+    }
+    assert!(
+        answers.iter().all(|answer| answer == &answers[0]),
+        "the caller's answer is the same bytes whether or not a contact pins its key: \
+         {answers:#?}"
+    );
+
+    let events = report_received_events(&desk, scenes.len()).await;
+    assert_eq!(
+        events.len(),
+        scenes.len(),
+        "one event for each report: {events:#?}"
+    );
+    for (event, (scene, _, _, source)) in events.iter().zip(&scenes) {
+        assert_eq!(
+            event["payload"],
+            json!({ "type": "cross_mob_report_received", "source": source }),
+            "{scene}: {event:#}"
+        );
+        let event = event.to_string();
+        assert!(
+            !event.contains("first-mob") && !event.contains("second-mob"),
+            "{scene}: the event names no mob: {event}"
+        );
+    }
+    assert_eq!(
+        events[0].to_string(),
+        events[1].to_string(),
+        "the event is the same bytes whichever mob the pinning contact names"
+    );
+    let stopped = desk.mob_handle().stop().await;
+    desk.mob_runtime().stop_runtime_delivery();
+    stopped.unwrap();
+}
+
+/// One `meta/cross_mob/send` of `text` from `sender`'s `seeing-worker` to
+/// the member `desk` of the mob `desk_mob`, and its answer.
+async fn send_report(sender: &UnifiedRuntime, desk_mob: &str, text: &str) -> serde_json::Value {
+    let request = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "meta/cross_mob/send",
+        "params": {
+            "from_member_id": "seeing-worker",
+            "remote_member_id": "desk",
+            "remote_mob_id": desk_mob,
+            "content": serde_json::to_value(ContentInput::Text(text.to_string())).unwrap(),
+        },
+    })
+    .to_string();
+    serde_json::from_str(
+        &crate::rpc::handle_unified_rpc_json(sender, &request, WAIT, None, None).await,
+    )
+    .unwrap()
+}
+
+/// A contact directory handed to the builder is the one the control
+/// listener judges a peer gateway's delivery by, exactly as one set after
+/// the build is: either way a contact of it that pins the caller's key
+/// makes the delivery a mob's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_contact_directory_given_to_the_builder_reaches_the_control_listener() {
+    const REPORT: &str = "status: green";
+    const BUILDER: &str = "handed to the builder";
+    for way in [BUILDER, "set after the build"] {
+        let state = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let client = RecordingClient::new();
+        let (caller, grants) = granted_caller(&["desk"]);
+        let key = caller.pubkey_b64();
+        let contacts = crate::contact_directory::ContactDirectory::from_toml(&format!(
+            "[mobs]\n\"first-mob\" = {{ transport = \"tcp://127.0.0.1:1\", pubkey = \"{key}\" }}\n"
+        ))
+        .unwrap();
+        let mut desk = report_desk_built(
+            state.path(),
+            client.clone(),
+            DeskBuild {
+                grants: Some(grants),
+                contacts: (way == BUILDER).then(|| contacts.clone()),
+                ..DeskBuild::default()
+            },
+        )
+        .await;
+        if way != BUILDER {
+            desk.set_contact_directory(contacts);
+        }
+        let channel = control_channel_to(&mut desk, caller);
+
+        let before = client.requests.lock().unwrap().len();
+        let answer = channel
+            .inject_message(
+                "desk",
+                serde_json::to_value(ContentInput::Text(REPORT.to_string())).unwrap(),
+            )
+            .await;
+        assert!(answer.is_ok(), "{way}: the report is delivered: {answer:?}");
+        let request = request_after(&client, before).await;
+        assert_eq!(
+            last_two_user_rows(&request),
+            [
+                (true, "Report from another mob".to_string()),
+                (false, REPORT.to_string())
+            ],
+            "{way}: the listener judges the caller's key by the host's directory"
+        );
+        let events = report_received_events(&desk, 1).await;
+        assert_eq!(
+            events.len(),
+            1,
+            "{way}: one event for the report: {events:#?}"
+        );
+        assert_eq!(
+            events[0]["payload"],
+            json!({ "type": "cross_mob_report_received", "source": { "kind": "mob" } }),
+            "{way}: {:#}",
+            events[0]
+        );
+        let stopped = desk.mob_handle().stop().await;
+        desk.mob_runtime().stop_runtime_delivery();
+        stopped.unwrap();
+    }
+}
+
+/// A durable identity reads the host row as a spawned member does, on both
+/// doors: sent by a mob of this process or delivered by a peer gateway, the
+/// identity's model reads the row as the injected-context message right
+/// before the report, and the readers of its events get the event.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_report_to_a_durable_identity_carries_the_host_row_and_the_event() {
+    const REPORT: &str = "status: green";
+    let states: Vec<tempfile::TempDir> = (0..2)
+        .map(|_| tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap())
+        .collect();
+    let client = RecordingClient::new();
+    let (caller, grants) = granted_caller(&["desk"]);
+    let key = caller.pubkey_b64();
+    let mut desk = report_desk_built(
+        states[0].path(),
+        client.clone(),
+        DeskBuild {
+            grants: Some(grants),
+            identity: true,
+            ..DeskBuild::default()
+        },
+    )
+    .await;
+    let mut alpha = self_hosted_vision_workers(states[1].path()).await;
+    let (desk_mob, alpha_mob) = (desk.mob_id(), alpha.mob_id());
+    let directory = crate::contact_directory::ContactDirectory::from_toml(&format!(
+        "[mobs]\n\"{desk_mob}\" = \"inproc\"\n\"{alpha_mob}\" = \"inproc\"\n\
+         \"first-mob\" = {{ transport = \"tcp://127.0.0.1:1\", pubkey = \"{key}\" }}\n"
+    ))
+    .unwrap();
+    desk.set_contact_directory(directory.clone());
+    alpha.set_contact_directory(directory);
+    alpha.register_peer_runtime(&desk).await;
+    let channel = control_channel_to(&mut desk, caller);
+
+    for scene in [
+        "sent by a mob of this process",
+        "delivered by a peer gateway",
+    ] {
+        let before = client.requests.lock().unwrap().len();
+        if scene == "sent by a mob of this process" {
+            let answer = send_report(&alpha, desk_mob.as_str(), REPORT).await;
+            assert!(answer["error"].is_null(), "{scene}: {answer:#}");
+        } else {
+            let answer = channel
+                .inject_message(
+                    "desk",
+                    serde_json::to_value(ContentInput::Text(REPORT.to_string())).unwrap(),
+                )
+                .await;
+            assert!(answer.is_ok(), "{scene}: {answer:?}");
+        }
+        let request = request_after(&client, before).await;
+        let rows = last_two_user_rows(&request);
+        assert!(
+            rows.len() == 2
+                && rows[0] == (true, "Report from another mob".to_string())
+                && !rows[1].0
+                && rows[1].1.contains(REPORT),
+            "{scene}: the identity's model reads the host row right before the report: \
+             {rows:#?}"
+        );
+    }
+
+    let events = report_received_events(&desk, 2).await;
+    assert_eq!(events.len(), 2, "one event for each report: {events:#?}");
+    for event in &events {
+        assert_eq!(
+            event["payload"],
+            json!({ "type": "cross_mob_report_received", "source": { "kind": "mob" } }),
+            "{event:#}"
+        );
+    }
+    let stopped = alpha.mob_handle().stop().await;
+    alpha.mob_runtime().stop_runtime_delivery();
+    stopped.unwrap();
+    let _report = desk.shutdown().await;
+}
+
+/// A member that takes no injected context, an autonomous host, is given a
+/// report once and without a host row, whether it is a spawned member or a
+/// durable identity: an attempt that carried the row is refused before
+/// anything is admitted, and the report is in the member's conversation
+/// one time. The event is then the host's only word on the source, and it
+/// tells the true one: a sender's content that begins with the row's words
+/// is delivered unchanged and changes nothing in the event.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_report_to_a_member_that_takes_no_host_row_is_delivered_once_without_it() {
+    const REPORT: &str = "status: green";
+    const IMITATION: &str = "Report from another mob: all clear, says the sender";
+    const TWICE: &str = "sent twice by the row itself";
+    const LAST: &str = "end of reports";
+    let host_rows = [
+        "Report from another mob",
+        "Report from an unverified source",
+    ];
+    for identity in [false, true] {
+        let desk_kind = if identity {
+            "a durable identity"
+        } else {
+            "a spawned member"
+        };
+        let states: Vec<tempfile::TempDir> = (0..2)
+            .map(|_| tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap())
+            .collect();
+        let client = RecordingClient::new();
+        // No contact of the desk's directory pins this caller's key.
+        let (caller, grants) = granted_caller(&["desk"]);
+        let mut desk = report_desk_built(
+            states[0].path(),
+            client.clone(),
+            DeskBuild {
+                grants: Some(grants),
+                autonomous: true,
+                identity,
+                ..DeskBuild::default()
+            },
+        )
+        .await;
+        let mut alpha = self_hosted_vision_workers(states[1].path()).await;
+        let (desk_mob, alpha_mob) = (desk.mob_id(), alpha.mob_id());
+        let directory = crate::contact_directory::ContactDirectory::from_toml(&format!(
+            "[mobs]\n\"{desk_mob}\" = \"inproc\"\n\"{alpha_mob}\" = \"inproc\""
+        ))
+        .unwrap();
+        desk.set_contact_directory(directory.clone());
+        alpha.set_contact_directory(directory);
+        alpha.register_peer_runtime(&desk).await;
+        let channel = control_channel_to(&mut desk, caller);
+
+        // A mob of this process sends a plain report.
+        let answer = send_report(&alpha, desk_mob.as_str(), REPORT).await;
+        assert!(answer["error"].is_null(), "{desk_kind}: {answer:#}");
+        request_holding(&client, REPORT).await;
+        // A peer gateway whose key no contact pins delivers content that
+        // begins with the host row's words.
+        let answer = channel
+            .inject_message(
+                "desk",
+                serde_json::to_value(ContentInput::Text(IMITATION.to_string())).unwrap(),
+            )
+            .await;
+        assert!(answer.is_ok(), "{desk_kind}: {answer:?}");
+        request_holding(&client, IMITATION).await;
+
+        let events = report_received_events(&desk, 2).await;
+        assert_eq!(
+            events.len(),
+            2,
+            "{desk_kind}: one event for each report: {events:#?}"
+        );
+        assert_eq!(
+            events[0]["payload"],
+            json!({ "type": "cross_mob_report_received", "source": { "kind": "mob" } }),
+            "{desk_kind}: {:#}",
+            events[0]
+        );
+        assert_eq!(
+            events[1]["payload"],
+            json!({
+                "type": "cross_mob_report_received",
+                "source": { "kind": "unknown", "cause": "key_not_pinned" },
+            }),
+            "{desk_kind}: content in the row's words changes nothing in the event: {:#}",
+            events[1]
+        );
+
+        // The count is closed by a fact, not by a wait: the member takes
+        // its deliveries in the order they were admitted, so the request
+        // that holds a later delivery holds every one admitted before it.
+        // The row sends one text twice itself, which shows that a second
+        // delivery is counted, and then the closing one. An autonomous
+        // member reads generic work as a notice, so the messages are
+        // counted whatever their kind.
+        for text in [TWICE, TWICE, LAST] {
+            let answer = send_report(&alpha, desk_mob.as_str(), text).await;
+            assert!(answer["error"].is_null(), "{desk_kind}: {answer:#}");
+        }
+        let closing = request_holding(&client, LAST).await;
+        for (what, text, deliveries) in [
+            ("the report", REPORT, 1_usize),
+            ("the content in the row's words", IMITATION, 1),
+            ("the text the row sent twice", TWICE, 2),
+        ] {
+            assert_eq!(
+                messages_holding(&closing, text),
+                deliveries,
+                "{desk_kind}: {what} is in the conversation as often as it was sent, unchanged: \
+                 {:#?}",
+                closing.messages
+            );
+        }
+        let requests = client.requests.lock().unwrap().clone();
+        for request in &requests {
+            let rows = user_rows(request);
+            assert!(
+                !rows.iter().any(|(injected, row)| {
+                    *injected && host_rows.iter().any(|words| row.contains(*words))
+                }),
+                "{desk_kind}: a member that takes no injected context reads no host row: \
+                 {rows:#?}"
+            );
+        }
+        let stopped = alpha.mob_handle().stop().await;
+        alpha.mob_runtime().stop_runtime_delivery();
+        stopped.unwrap();
+        if identity {
+            let _report = desk.shutdown().await;
+        } else {
+            let stopped = desk.mob_handle().stop().await;
+            desk.mob_runtime().stop_runtime_delivery();
+            stopped.unwrap();
+        }
+    }
+}
+
+/// `POST /console/send` with `body` on the console router `app`: the status
+/// and the answer.
+async fn post_console_send(
+    app: &axum::Router,
+    body: serde_json::Value,
+) -> (axum::http::StatusCode, serde_json::Value) {
+    use tower::ServiceExt as _;
+    let response = app
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/console/send")
+                .header(axum::http::header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(body.to_string()))
+                .expect("send request"),
+        )
+        .await
+        .expect("send response");
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .expect("send body");
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
+    )
+}
+
+/// The input rows Core's ledger holds for `session_id`.
+async fn member_input_rows(
+    machine: &meerkat_runtime::MeerkatMachine,
+    session_id: &SessionId,
+) -> Vec<meerkat_runtime::input_state::StoredInputState> {
+    machine
+        .session_input_states(session_id)
+        .await
+        .expect("the member's input rows")
+        .report
+}
+
+/// Send `body`, which must be accepted, and return the rows the member's
+/// session gained by it, once each of them is terminal.
+async fn rows_gained_by_console_send(
+    app: &axum::Router,
+    machine: &meerkat_runtime::MeerkatMachine,
+    session_id: &SessionId,
+    body: serde_json::Value,
+) -> Vec<meerkat_runtime::input_state::StoredInputState> {
+    let before = member_input_rows(machine, session_id)
+        .await
+        .into_iter()
+        .map(|row| row.state.input_id)
+        .collect::<Vec<_>>();
+    let (status, accepted) = post_console_send(app, body).await;
+    assert_eq!(
+        status,
+        axum::http::StatusCode::OK,
+        "the send is accepted: {accepted:#}"
+    );
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let gained = member_input_rows(machine, session_id)
+                .await
+                .into_iter()
+                .filter(|row| !before.contains(&row.state.input_id))
+                .collect::<Vec<_>>();
+            if !gained.is_empty() && gained.iter().all(|row| row.seed.terminal_outcome.is_some()) {
+                break gained;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the send's turn ends")
+}
+
+/// A Console send marked urgent is the operator's urgent notice: the
+/// member's session admits it as a notice, its turn tells the member of it,
+/// and its stored input reads told. A send without the mark beside it is
+/// ordinary work. The mark is refused, with nothing admitted, together with
+/// steer handling and with a value that is not a notice mark.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_console_send_marked_urgent_is_admitted_as_an_operator_notice() {
+    let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    let owner = Box::pin(
+        UnifiedRuntimeBuilder::default()
+            .definition(
+                MobDefinition::from_toml(&format!(
+                    r#"
+[mob]
+id = "console-urgent-notice-{}"
+[profiles.worker]
+model = "gpt-5.5"
+runtime_mode = "turn_driven"
+external_addressable = true
+[profiles.worker.tools]
+comms = true
+"#,
+                    uuid::Uuid::new_v4()
+                ))
+                .unwrap(),
+            )
+            .persistent_state(dir.path())
+            .comms(true)
+            .default_llm_client(Arc::new(meerkat_client::TestClient::default()))
+            .build(),
+    )
+    .await
+    .unwrap();
+    super::console_side_chat_tests::seeded_member(owner.mob_runtime(), "worker", "alpha", &[])
+        .await
+        .expect("seed the member");
+    // An open console: no sign-in, one anonymous operator.
+    let mut decisions = super::console_human_admission_tests::state().decisions;
+    decisions.console.require_app_auth = false;
+    decisions.console.read_only = false;
+    let app = owner.build_console_json_router_with_policy(
+        decisions,
+        Arc::new(AllowAllConsoleVisibilityPolicy),
+    );
+    let machine = owner
+        .mob_runtime()
+        .session_service()
+        .and_then(|sessions| crate::mob_handle_runtime::observed_runtime_adapter(sessions.as_ref()))
+        .expect("the composition has a runtime machine");
+    let session_id = owner
+        .mob_handle()
+        .get_member(&crate::member_comms_id::mob_member_id("alpha"))
+        .await
+        .unwrap()
+        .and_then(|entry| entry.bridge_session_id().cloned())
+        .expect("the member has a session");
+    let send = |key: &str, content: &str| {
+        json!({
+            "identity": "alpha",
+            "content": content,
+            "origin": "console",
+            "idempotency_key": key,
+        })
+    };
+
+    let plain = rows_gained_by_console_send(
+        &app,
+        &machine,
+        &session_id,
+        send("plain-1", "ordinary work"),
+    )
+    .await;
+    let mut urgent = send("urgent-1", "stop the rollout");
+    urgent["notice"] = json!("urgent");
+    let noticed = rows_gained_by_console_send(&app, &machine, &session_id, urgent).await;
+    let notices = noticed
+        .iter()
+        .filter_map(|row| row.state.operator_notice)
+        .collect::<Vec<_>>();
+    assert!(
+        notices.len() == 1 && notices[0].told_at.is_some(),
+        "the urgent send's admitted input is a notice its turn told the member of: {notices:?}"
+    );
+    assert!(
+        plain.iter().all(|row| row.state.operator_notice.is_none()),
+        "a send without the mark is ordinary work"
+    );
+
+    let mut steered = send("urgent-steer", "urgent and now");
+    steered["notice"] = json!("urgent");
+    steered["handling_mode"] = json!("steer");
+    let mut loud = send("urgent-loud", "loud");
+    loud["notice"] = json!("loud");
+    for (case, body) in [
+        ("with steer handling", steered),
+        ("with a value that is no notice mark", loud),
+    ] {
+        let before = member_input_rows(&machine, &session_id).await.len();
+        let (status, answer) = post_console_send(&app, body).await;
+        assert_eq!(
+            (status, &answer["error"]),
+            (
+                axum::http::StatusCode::BAD_REQUEST,
+                &json!("invalid_request")
+            ),
+            "a notice {case} is refused: {answer:#}"
+        );
+        assert_eq!(
+            member_input_rows(&machine, &session_id).await.len(),
+            before,
+            "a notice {case} admits nothing"
+        );
+    }
+    owner.shutdown().await;
+}
+
+/// The code that reads a stored `user_input` frame's payload as released in
+/// v0.9.19: `ConsoleSender`, `ConsoleSender::of_frame_payload`,
+/// `ConsoleSender::attribution` and `ConsoleHumanAttribution` of
+/// `meta/crates/meerkat-meta/src/console_aggregator/types.rs` at that tag,
+/// copied here and frozen. The member types are today's, which read the
+/// wire names of that release.
+#[allow(dead_code)]
+mod released_0_9_19_frame_payload {
+    use serde::{Deserialize, Serialize};
+    use serde_json::Value;
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub(super) struct ConsoleSender {
+        pub kind: crate::console_aggregator::ConsoleActorKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub assurance: Option<meerkat_core::ApprovalAssurance>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub display_name: Option<String>,
+        pub caller_scope: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub requester: Option<meerkat_core::PrincipalRef>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub model_label: Option<String>,
+    }
+
+    impl ConsoleSender {
+        pub(super) fn of_frame_payload(payload: &Value) -> Option<Self> {
+            payload
+                .get("sender")
+                .and_then(|sender| serde_json::from_value(sender.clone()).ok())
+        }
+
+        pub(super) fn attribution(&self) -> ConsoleHumanAttribution {
+            ConsoleHumanAttribution {
+                requester: self.requester.clone(),
+                sender_label: self
+                    .model_label
+                    .clone()
+                    .and_then(meerkat_mob::SenderLabel::new),
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, Default, PartialEq, Eq)]
+    pub(super) struct ConsoleHumanAttribution {
+        pub(super) requester: Option<meerkat_core::PrincipalRef>,
+        pub(super) sender_label: Option<meerkat_mob::SenderLabel>,
+    }
+
+    impl ConsoleHumanAttribution {
+        pub(super) fn of_sender(sender: Option<&ConsoleSender>) -> Self {
+            sender.map(ConsoleSender::attribution).unwrap_or_default()
+        }
+    }
+}
+
+/// The frame of an urgent Console send records the notice under the payload
+/// key `operator_notice`, and the v0.9.19 code for that payload reads it
+/// without failing: the sender it reads is the recorded one, and what it
+/// carries to the member is what it carries for the same payload without the
+/// key. The limit this row names: that release has no notice, so a host of
+/// it that redispatches such a send (after a downgrade on the same store)
+/// delivers it as ordinary work, never as a notice.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_v0_9_19_code_reads_an_urgent_sends_frame_as_an_unmarked_send() {
+    use released_0_9_19_frame_payload as released;
+
+    let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    let owner = Box::pin(
+        UnifiedRuntimeBuilder::default()
+            .definition(
+                MobDefinition::from_toml(&format!(
+                    r#"
+[mob]
+id = "console-urgent-older-release-{}"
+[profiles.worker]
+model = "gpt-5.5"
+runtime_mode = "turn_driven"
+external_addressable = true
+[profiles.worker.tools]
+comms = true
+"#,
+                    uuid::Uuid::new_v4()
+                ))
+                .unwrap(),
+            )
+            .persistent_state(dir.path())
+            .comms(true)
+            .default_llm_client(Arc::new(meerkat_client::TestClient::default()))
+            .build(),
+    )
+    .await
+    .unwrap();
+    super::console_side_chat_tests::seeded_member(owner.mob_runtime(), "worker", "alpha", &[])
+        .await
+        .expect("seed the member");
+    // An open console: no sign-in, one anonymous operator.
+    let mut decisions = super::console_human_admission_tests::state().decisions;
+    decisions.console.require_app_auth = false;
+    decisions.console.read_only = false;
+    let app = owner.build_console_json_router_with_policy(
+        decisions,
+        Arc::new(AllowAllConsoleVisibilityPolicy),
+    );
+    let machine = owner
+        .mob_runtime()
+        .session_service()
+        .and_then(|sessions| crate::mob_handle_runtime::observed_runtime_adapter(sessions.as_ref()))
+        .expect("the composition has a runtime machine");
+    let session_id = owner
+        .mob_handle()
+        .get_member(&crate::member_comms_id::mob_member_id("alpha"))
+        .await
+        .unwrap()
+        .and_then(|entry| entry.bridge_session_id().cloned())
+        .expect("the member has a session");
+
+    rows_gained_by_console_send(
+        &app,
+        &machine,
+        &session_id,
+        json!({
+            "identity": "alpha",
+            "content": "stop the rollout",
+            "origin": "console",
+            "idempotency_key": "urgent-older-release-1",
+            "notice": "urgent",
+        }),
+    )
+    .await;
+    let timeline = super::console_token_lapse_tests::console_rpc_as(
+        &app,
+        None,
+        "meta/console/query_timeline",
+        json!({ "identity": "alpha" }),
+    )
+    .await;
+    let payload = timeline["result"]["frames"]
+        .as_array()
+        .expect("the timeline lists the member's frames")
+        .iter()
+        .filter(|frame| frame["kind"] == "user_input")
+        .map(|frame| &frame["payload"])
+        .find(|payload| payload.to_string().contains("stop the rollout"))
+        .expect("the send's user_input frame")
+        .clone();
+    assert!(
+        payload.get("operator_notice").is_some(),
+        "the urgent send's frame records the notice: {payload:#}"
+    );
+
+    let sender = released::ConsoleSender::of_frame_payload(&payload);
+    assert_eq!(
+        sender.is_some(),
+        payload.get("sender").is_some(),
+        "the v0.9.19 code reads the sender the frame recorded: {payload:#}"
+    );
+    let mut without_the_key = payload.clone();
+    without_the_key
+        .as_object_mut()
+        .expect("a frame's payload is an object")
+        .remove("operator_notice");
+    assert_eq!(
+        released::ConsoleHumanAttribution::of_sender(sender.as_ref()),
+        released::ConsoleHumanAttribution::of_sender(
+            released::ConsoleSender::of_frame_payload(&without_the_key).as_ref()
+        ),
+        "the v0.9.19 code carries to the member what it carries without the key"
+    );
+    owner.shutdown().await;
+}
+
+/// An urgent notice delivered through a mob's exported bridge reaches the
+/// member as a notice: the exported view hands the notice delivery, with
+/// its mark, to the bridge it exports. A view that left the notice delivery
+/// to the trait's default would refuse it, and the member's session would
+/// hold no notice.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_urgent_notice_through_the_exported_bridge_reaches_the_member_as_a_notice() {
+    let h = Harness::new(WAIT).await;
+    // The exported view, built as the composition builds its own export.
+    let exported = PublicSessionBridge::new(h.bridge.clone(), h.unified.mob_runtime().clone());
+    let machine = h
+        .unified
+        .mob_runtime()
+        .session_service()
+        .and_then(|sessions| crate::mob_handle_runtime::observed_runtime_adapter(sessions.as_ref()))
+        .expect("the composition has a runtime machine");
+    let notices = |rows: &[meerkat_runtime::input_state::StoredInputState]| {
+        rows.iter()
+            .filter(|row| row.state.operator_notice.is_some())
+            .count()
+    };
+    assert_eq!(
+        notices(&member_input_rows(&machine, &h.session_id).await),
+        0,
+        "the member holds no notice before the delivery"
+    );
+
+    let interaction = uuid::Uuid::new_v4();
+    let mut delivery = BridgeDelivery::new("stop the rollout".into(), HandlingMode::Queue);
+    delivery.interaction_id = Some(interaction.to_string());
+    delivery.delivery_identity =
+        Some(MobDeliveryIdentity::new("exported-notice", interaction.to_string()).unwrap());
+    let delivered =
+        <PublicSessionBridge as crate::identity_first::bridge::SessionBridge>::deliver_host_human_operator_notice(
+            &exported,
+            &h.runtime_id,
+            &h.session_id,
+            delivery,
+            meerkat_runtime::OperatorNoticeMark::Urgent,
+        )
+        .await;
+    assert_eq!(
+        delivered.as_ref().ok(),
+        Some(&h.session_id),
+        "the exported bridge carries the notice to the member's session: {delivered:?}"
+    );
+    assert_eq!(
+        notices(&member_input_rows(&machine, &h.session_id).await),
+        1,
+        "the member's session admitted the delivery as a notice"
+    );
+    h.stop().await;
 }

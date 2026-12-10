@@ -642,6 +642,25 @@ pub struct WorkSpec {
     /// [`Self::with_sender_label`]; never accepted from a wire.
     #[serde(skip)]
     pub(crate) sender_label: Option<SenderLabel>,
+    /// The host operator's notice mark on this host human input
+    /// ([`meerkat_runtime::OperatorNoticeMark`]): the member's next turn
+    /// takes it before its other queued inputs, and the operator can read
+    /// whether the member was told of it and acknowledged it. Only host
+    /// human input to a member this host serves carries one; other work
+    /// that carries one is refused. Set only through
+    /// [`Self::with_operator_notice`]; never accepted from a wire.
+    #[serde(skip)]
+    pub(crate) operator_notice: Option<meerkat_runtime::OperatorNoticeMark>,
+    /// Whether this host human input is a scheduled send: a schedule the
+    /// host keeps for a person fired it, and no person waits for the answer.
+    /// Host human input answers a person, so its turn cannot end by
+    /// declaring no action; a scheduled send is the host's exception, and
+    /// its turn may. It says something about host human input only: other
+    /// work never answers a person and keeps the declaration with or
+    /// without it. Set only through [`Self::as_scheduled_send`]; never
+    /// accepted from a wire.
+    #[serde(skip)]
+    pub(crate) scheduled_send: bool,
 }
 
 /// The label a host gives the member's model for the person who sent host
@@ -685,7 +704,26 @@ impl WorkSpec {
             requester: None,
             request_only_context: None,
             sender_label: None,
+            operator_notice: None,
+            scheduled_send: false,
         }
+    }
+
+    /// State that this host human input is a scheduled send (see the
+    /// `scheduled_send` field): a schedule fired it and no person waits for
+    /// the answer, so the member's turn may end by declaring no action.
+    /// Without it, host human input answers a person. On work that is not
+    /// host human input it changes nothing: that work keeps the declaration
+    /// already.
+    #[must_use]
+    pub fn as_scheduled_send(mut self) -> Self {
+        self.scheduled_send = true;
+        self
+    }
+
+    /// Whether this work is stated to be a scheduled send.
+    pub fn is_scheduled_send(&self) -> bool {
+        self.scheduled_send
     }
 
     /// Carry request-only context for this member turn (see the
@@ -725,6 +763,19 @@ impl WorkSpec {
     /// The sender label this work carries, if any.
     pub fn sender_label(&self) -> Option<&SenderLabel> {
         self.sender_label.as_ref()
+    }
+
+    /// Mark this work as a notice of the host operator (see the
+    /// `operator_notice` field): only host human input may carry the mark.
+    #[must_use]
+    pub fn with_operator_notice(mut self, mark: meerkat_runtime::OperatorNoticeMark) -> Self {
+        self.operator_notice = Some(mark);
+        self
+    }
+
+    /// The operator's notice mark this work carries, if any.
+    pub fn operator_notice(&self) -> Option<meerkat_runtime::OperatorNoticeMark> {
+        self.operator_notice
     }
 
     /// Carry a live delegation admission's reasoning preference.
@@ -805,6 +856,18 @@ impl WorkOrigin {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `WorkSpec` is a released type with crate-set members: a member added
+    /// to it must not take away an auto trait a host relies on. This does
+    /// not compile if one does.
+    #[test]
+    fn work_spec_keeps_its_auto_traits() {
+        fn assert_auto_traits<
+            T: Send + Sync + std::panic::UnwindSafe + std::panic::RefUnwindSafe,
+        >() {
+        }
+        assert_auto_traits::<WorkSpec>();
+    }
 
     #[test]
     fn work_spec_interaction_id_is_serde_additive() {

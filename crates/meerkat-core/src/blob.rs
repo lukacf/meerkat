@@ -664,4 +664,50 @@ pub trait BlobStore: Send + Sync {
     fn max_blob_bytes(&self) -> Option<u64> {
         None
     }
+
+    /// The store that keeps the blobs of the sessions of the members of the
+    /// mob `mob_id`, when that is not this store.
+    ///
+    /// `Ok(None)` (the default) says this store keeps them itself: every
+    /// session a holder of this store serves then reads and writes it,
+    /// whatever its mob. A host that keeps a mob's blobs apart from its
+    /// other mobs' answers that mob's own store here, and every holder of
+    /// this store (the session service, the runtime's drivers) uses the
+    /// answer for a session whose member binding names that mob
+    /// ([`blob_store_of_member`]). An error refuses the session blob storage:
+    /// nothing of it is written to this store instead.
+    ///
+    /// The answer for one mob id must not change while a session of that
+    /// mob is served: holders ask once per session, not once per blob.
+    fn store_of_mob(
+        &self,
+        mob_id: &str,
+    ) -> Result<Option<std::sync::Arc<dyn BlobStore>>, BlobStoreError> {
+        let _ = mob_id;
+        Ok(None)
+    }
+}
+
+/// The store a session reads and writes its blobs in: `store` itself for a
+/// session that is no mob member's (`binding` is `None`) and for a member of
+/// a mob `store` keeps itself, and otherwise the store `store` answers for
+/// the member's mob ([`BlobStore::store_of_mob`]).
+///
+/// The mob is read from the session's typed member binding and from nothing
+/// else: a session's store is a function of a fact the session already
+/// holds, so no holder records which store a session uses.
+///
+/// # Errors
+/// What [`BlobStore::store_of_mob`] answers: the session has no blob store
+/// then, and the caller must not fall back to `store`.
+pub fn blob_store_of_member(
+    store: &std::sync::Arc<dyn BlobStore>,
+    binding: Option<&crate::MobMemberBinding>,
+) -> Result<std::sync::Arc<dyn BlobStore>, BlobStoreError> {
+    match binding {
+        None => Ok(std::sync::Arc::clone(store)),
+        Some(binding) => Ok(store
+            .store_of_mob(&binding.mob_id)?
+            .unwrap_or_else(|| std::sync::Arc::clone(store))),
+    }
 }

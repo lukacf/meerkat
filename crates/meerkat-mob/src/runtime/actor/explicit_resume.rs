@@ -393,16 +393,31 @@ impl MobActor {
                 // The rebuild request carries the overlay the member is rebuilt
                 // with (see `recustomized_rebuild_overlay`), and the continuity
                 // intent its incarnation was spawned with, read before the
-                // recipe takes its provision owner.
+                // recipe takes its provision owner. The recipe composes the
+                // member's local tool sources under the tool discovery choice
+                // its build carries, resolved here for its role.
                 let recipe = match profile {
-                    Ok(profile) => Box::pin(self.recorded_member_continuity_intent(
-                        &work.rebuild.entry,
-                        &work.rebuild.bridge_session_id,
-                    ))
-                    .await
-                    .and_then(|continuity_intent| {
-                        self.explicit_resume_provision_recipe(&work, *profile, continuity_intent)
-                    }),
+                    Ok(profile) => {
+                        let continuity_intent = Box::pin(self.recorded_member_continuity_intent(
+                            &work.rebuild.entry,
+                            &work.rebuild.bridge_session_id,
+                        ))
+                        .await;
+                        match continuity_intent {
+                            Ok(continuity_intent) => self
+                                .member_tool_discovery(&work.rebuild.entry.role, &profile.profile)
+                                .await
+                                .and_then(|tool_discovery| {
+                                    self.explicit_resume_provision_recipe(
+                                        &work,
+                                        *profile,
+                                        &tool_discovery,
+                                        continuity_intent,
+                                    )
+                                }),
+                            Err(error) => Err(error),
+                        }
+                    }
                     Err(error) => Err(error),
                 };
                 match recipe {
@@ -464,9 +479,11 @@ impl MobActor {
     fn explicit_resume_provision_recipe(
         &mut self,
         work: &ExplicitResumeMemberWork,
-        profile: crate::profile::Profile,
+        tooling: super::super::identity_change::RebuildToolProfile,
+        tool_discovery: &crate::build::MemberToolDiscovery,
         continuity_intent: crate::runtime::SpawnContinuityIntent,
     ) -> Result<Box<DeferredResumeProvision>, MobError> {
+        let super::super::identity_change::RebuildToolProfile { profile, handoff } = tooling;
         let entry = &work.rebuild.entry;
         self.authorize_spawn_profile_material(
             &entry.agent_identity,
@@ -476,6 +493,7 @@ impl MobActor {
         )?;
         let external_tools = self.external_tools_for_profile(
             &profile,
+            tool_discovery,
             work.rebuild.restore_spec.external_tools.clone(),
         )?;
         let identity = mob_dsl::AgentIdentity::from_domain(&entry.agent_identity);
@@ -520,6 +538,7 @@ impl MobActor {
             agent_identity: entry.agent_identity.clone(),
             profile,
             external_tools,
+            tool_discovery: tool_discovery.clone(),
             bundle_tools,
             compaction_curator_override: work
                 .rebuild
@@ -534,7 +553,7 @@ impl MobActor {
             labels: Some(entry.labels.clone()),
             additional_instructions: None,
             shell_env: None,
-            inherited_tool_filter: None,
+            tool_handoff: handoff,
             tool_access_policy: None,
             // The admission the rebuild request carries: the host's, decided
             // by MobMachine from the member's lineage when the rebuild was
@@ -565,6 +584,9 @@ impl MobActor {
             ops_registry: None,
             generated_self_owned_operation_owner: Some(work.rebuild.bridge_session_id.clone()),
             direct_member_incarnation: None,
+            // An explicit resume rebuilds the roster's own incarnation of
+            // the member.
+            member_generation: Some(entry.generation),
             continuity_intent,
             // The customized restore spec's binding, as a boot restore
             // applies it; `None` keeps the one the session recorded.
@@ -596,7 +618,7 @@ impl MobActor {
         let command_tx = self.command_tx.clone();
         // The observer can be aborted with the actor; the custody owner must
         // continue to either transfer ownership or acknowledge compensation.
-        self.actor_io_tasks.spawn(async move {
+        self.spawn_work("explicit_resume_provision_observer", async move {
             if let Err(error) = worker.await {
                 let failure = ProvisionAttemptFailure::unproven(MobError::Internal(format!(
                     "resume provisioning owner failed before settlement: {error}"
@@ -681,6 +703,14 @@ impl MobActor {
             .write()
             .await
             .remove(&entry.agent_identity);
+        // The rebuilt session was built with the accept of its comms
+        // listeners held. The Resume restores the member's trust rows in its
+        // topology step, whose completion releases them; so does every end
+        // of the attempt.
+        #[cfg(feature = "runtime-adapter")]
+        self.explicit_resume_held_listeners
+            .take(self.provisioner.as_ref(), &work.rebuild.member_ref)
+            .await;
         Ok(())
     }
 
@@ -932,7 +962,7 @@ impl MobActor {
         let readiness = self.spawn_member_readiness_tasks(vec![target], progress);
         let command_tx = self.command_tx.clone();
         let mob_id = self.definition.id.clone();
-        self.actor_io_tasks.spawn(async move {
+        self.spawn_work("explicit_resume_member_readiness", async move {
             let outcomes = collect_member_readiness_outcomes(readiness, expected, &mob_id).await;
             let _ = command_tx
                 .send(RoutedMobCommand::internal(
@@ -990,6 +1020,19 @@ impl MobActor {
             attempts,
             "explicit resume retains exact member cleanup custody"
         );
+        // The rollback of the rebuild did not settle, so the session it
+        // built may stand: its listeners are not left bound with their
+        // accept held. Only the first notice releases: a later retry's
+        // notice must not release a hold a newer rebuild of the member asked
+        // for.
+        #[cfg(feature = "runtime-adapter")]
+        if attempts == 1 {
+            super::member_wake_turn::release_listeners_of(
+                self.provisioner.as_ref(),
+                &work.rebuild.member_ref,
+            )
+            .await;
+        }
         if attempts == 1 && automatic_retry {
             if retry_tx.send(()).is_err() {
                 Box::pin(self.explicit_resume_member_unproven(
@@ -1052,6 +1095,14 @@ impl MobActor {
             .await;
             return;
         }
+        // The rebuild's own cleanup is not proven, so a session it built may
+        // stand: its listeners are not left bound with their accept held.
+        #[cfg(feature = "runtime-adapter")]
+        super::member_wake_turn::release_listeners_of(
+            self.provisioner.as_ref(),
+            &work.rebuild.member_ref,
+        )
+        .await;
         let reason = format!(
             "explicit resume of bridge session '{}' could not certify cleanup of its own attempt: {failure}; {UNCERTIFIED_RESUME_REPAIR_ADVICE}; the parked cleanup obligation is reported separately on each lifecycle control",
             work.rebuild.bridge_session_id

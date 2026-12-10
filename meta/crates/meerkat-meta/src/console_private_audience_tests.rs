@@ -73,6 +73,14 @@ fn member_requests(name: &str) -> Vec<(&'static str, Value)> {
                 "input_id": "00000000-0000-4000-8000-000000000001",
             }),
         ),
+        (
+            "meta/input_facts",
+            json!({
+                "identity": name,
+                "session_id": "01a1b8c0-96e4-71d4-8671-d7a73527e863",
+                "input_id": "00000000-0000-4000-8000-000000000001",
+            }),
+        ),
         ("meta/schedule/list", json!({ "identity": name })),
         (
             "meta/agent_memory/recall",
@@ -85,6 +93,7 @@ fn member_requests(name: &str) -> Vec<(&'static str, Value)> {
         ),
         ("meta/retire", json!({ "identity": name })),
         ("meta/retire_member", json!({ "member_id": name })),
+        ("meta/release_member", json!({ "member_id": name })),
         ("meta/respawn", json!({ "identity": name })),
         ("meta/respawn_member", json!({ "member_id": name })),
         ("meta/reload_member", json!({ "member_id": name })),
@@ -389,6 +398,11 @@ fn every_console_method_is_in_the_member_field_table() {
             .iter()
             .chain(crate::rpc::workgraph_methods::WORKGRAPH_MUTATE_METHODS)
             .chain(crate::rpc::workgraph_methods::WORKGRAPH_CONSOLE_MUTATE_METHODS)
+            // The work order doors the console serves by a test of their
+            // family: the order doors and the exchange's read.
+            .chain(crate::rpc::work_order_methods::WORK_ORDER_READ_METHODS)
+            .chain(crate::rpc::work_order_methods::WORK_ORDER_MUTATE_METHODS)
+            .chain(&[crate::rpc::work_order_exchange_methods::EXCHANGES_GET_METHOD])
             .chain(crate::mob_announcements::rpc::ANNOUNCEMENT_METHODS)
             .chain(crate::rpc::mob_methods::MEMBER_DECLARATION_METHODS)
             .map(|method| (*method).to_string()),
@@ -4998,7 +5012,7 @@ impl meerkat_core::AgentToolDispatcher for OwnedMemberTools {
                 meerkat_core::types::ToolResult::new(call.id.to_string(), "{}".to_string(), false),
             ))
         };
-        if call.name != "mob_check_member" && call.name != "mob_retire_member" {
+        if !ONE_MEMBER_TOOLS.contains(&call.name) {
             return done();
         }
         let args: Value = serde_json::from_str(call.args.get()).map_err(|error| {
@@ -5021,6 +5035,41 @@ impl meerkat_core::AgentToolDispatcher for OwnedMemberTools {
             }
         }
     }
+}
+
+/// The agent mob tools that name one member by `member_id` and answer a
+/// member private to a person the calling agent does not act for as a name
+/// no member holds: the check, the three reads of one member (its inbox,
+/// why one of its inputs is where it is, its load) and the retire, which
+/// stands at the end because it is the one that would change something.
+const ONE_MEMBER_TOOLS: [&str; 5] = [
+    "mob_check_member",
+    "mob_member_inbox",
+    "mob_member_input_cause",
+    "mob_member_load",
+    "mob_retire_member",
+];
+
+/// The three reads of one member among [`ONE_MEMBER_TOOLS`]: the tools that
+/// check their member argument for Meta's reserved spelling before any
+/// member is looked up.
+const ONE_MEMBER_READS: [&str; 3] = [
+    "mob_member_inbox",
+    "mob_member_input_cause",
+    "mob_member_load",
+];
+
+/// A well-formed input id that no member holds.
+const AN_INPUT_ID: &str = "018f6f2e-7c1a-7b3c-9d4e-5f6a7b8c9d0e";
+
+/// The arguments of the one-member tool `tool` naming `member` of `mob`.
+/// The read of an input's cause also names an input, by a well-formed id.
+fn one_member_tool_args(tool: &str, mob: &str, member: &str) -> Value {
+    let mut args = json!({ "mob_id": mob, "member_id": member });
+    if tool == "mob_member_input_cause" {
+        args["input_id"] = json!(AN_INPUT_ID);
+    }
+    args
 }
 
 /// One agent mob tool call `name` with `args`, through `tools`.
@@ -5145,13 +5194,13 @@ async fn mob_check_and_retire_member_answer_a_hidden_member_as_an_absent_one() -
         member_session(&runtime, "alpha").await?,
     );
     let mut absent_answers = BTreeMap::new();
-    for tool in ["mob_check_member", "mob_retire_member"] {
+    for tool in ONE_MEMBER_TOOLS {
         let hidden = answer(
-            agent_tool_call(&shared, tool, check("alpha-side")).await,
+            agent_tool_call(&shared, tool, one_member_tool_args(tool, MOB, "alpha-side")).await,
             "alpha-side",
         );
         let absent = answer(
-            agent_tool_call(&shared, tool, check("alpha-gone")).await,
+            agent_tool_call(&shared, tool, one_member_tool_args(tool, MOB, "alpha-gone")).await,
             "alpha-gone",
         );
         assert_eq!(
@@ -5174,6 +5223,978 @@ async fn mob_check_and_retire_member_answer_a_hidden_member_as_an_absent_one() -
     assert_ne!(
         own, absent_answers["mob_check_member"],
         "the owner's own private member checks it as an existing member"
+    );
+    Ok(())
+}
+
+/// A member id built from `name` in each of Meta's reserved spellings: the
+/// generated alias, that alias as a roster holds it, and the roster marker
+/// before the name.
+fn reserved_member_spellings(name: &str) -> Vec<String> {
+    let alias = format!("rt:{name}:0");
+    vec![
+        crate::member_comms_id::mob_member_id_str(&alias).into_owned(),
+        format!("{}{name}", meerkat_mob::ids::ENCODED_MEMBER_ID_MARKER),
+        alias,
+    ]
+}
+
+/// An agent's `mob_check_member` of a member id in one of Meta's reserved
+/// spellings is refused with the refusal `mob_retire_member` gives that id,
+/// whichever name the id is built from: a shared member's, a member's
+/// private to a person the agent does not act for, or a name no member
+/// holds. No member is retired.
+#[tokio::test]
+async fn mob_check_member_refuses_a_reserved_member_spelling_as_mob_retire_member_does()
+-> TestResult {
+    const MOB: &str = "private-check-reserved-spelling";
+    let state = tempfile::tempdir()?;
+    let runtime = persistent_gateway_runtime_in(state.path(), MOB, "", "").await?;
+    seeded_member(&runtime, "worker", "alpha", &[]).await?;
+    seeded_member(&runtime, "worker", "beta", &[]).await?;
+    let app = console_json_router_with_state(enforced_console(&runtime, None));
+    let forked = fork_on_console(&app, Some(&bearer(alice_claims())), "alpha", "alpha-side").await;
+    assert!(forked["error"].is_null(), "{forked:#}");
+    let overrides = runtime
+        .implicit_delegate_retirement_overrides()
+        .ok_or("the runtime installs the agent mob tools")?;
+    let shared = crate::mob_handle_runtime::agent_mob_tool_wrapper_as_member_for_test(
+        OwnedMemberTools::new(runtime.handle(), "alpha"),
+        overrides,
+        &runtime,
+        member_session(&runtime, "alpha").await?,
+    );
+    let mut wrong = Vec::new();
+    let mut compared = 0usize;
+    for name in ["beta", "alpha-side", "alpha-gone"] {
+        for spelling in reserved_member_spellings(name) {
+            let mut answers = Vec::new();
+            for tool in ["mob_check_member", "mob_retire_member"] {
+                let outcome = agent_tool_call(
+                    &shared,
+                    tool,
+                    json!({ "mob_id": MOB, "member_id": spelling }),
+                )
+                .await;
+                answers.push(
+                    match outcome {
+                        Ok(outcome) => format!("ok: {outcome:?}"),
+                        Err(error) => format!("error: {}", error.to_transcript_content()),
+                    }
+                    .replace(tool, "<tool>"),
+                );
+            }
+            compared += 1;
+            println!(
+                "ROW: {spelling}: check {} / retire {}",
+                answers[0], answers[1]
+            );
+            if answers[0] != answers[1] || !answers[0].contains("reserved rt:* / mk--") {
+                wrong.push(format!(
+                    "{spelling}: a check reads {} where a retire reads {}",
+                    answers[0], answers[1]
+                ));
+            }
+        }
+    }
+    println!("ROW: {compared} spellings compared, {} wrong", wrong.len());
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    for member in ["alpha", "beta", "alpha-side"] {
+        assert!(
+            runtime
+                .handle()
+                .get_member(&AgentIdentity::from(member))
+                .await?
+                .is_some(),
+            "no member is retired: {member} is on the roster"
+        );
+    }
+    Ok(())
+}
+
+/// The member list hands an agent each listed member's roster id, and a
+/// member whose name is not a plain word is seated under an id in the
+/// reserved `mk--` form. `mob_check_member` answers such an id when the
+/// list shows the caller that member, as it answers a listed plain name:
+/// an agent that lists its mob can check every member the list names. A
+/// reserved id the list does not show the caller is refused in the same
+/// words, whether a member private to a person the agent does not act for
+/// is seated under it or no member holds it. The row runs Meerkat's own
+/// agent mob tools behind Meta's wrapper.
+#[tokio::test]
+async fn mob_check_member_answers_a_listed_member_whose_roster_id_is_a_reserved_spelling()
+-> TestResult {
+    const MOB: &str = "private-check-listed-reserved-id";
+    let state = tempfile::tempdir()?;
+    let runtime = persistent_gateway_runtime_in(state.path(), MOB, "", "").await?;
+    seeded_member(&runtime, "worker", "alpha", &[]).await?;
+    seeded_member(&runtime, "worker", "beta", &[]).await?;
+    // A shared member whose name holds a colon: its roster id is in the
+    // reserved form.
+    let colon = crate::member_comms_id::mob_member_id_str("review:singleton").into_owned();
+    assert!(
+        crate::member_comms_id::uses_reserved_roster_marker(&colon),
+        "control: the roster id of a name with a colon is in the reserved form: {colon}"
+    );
+    Box::pin(runtime.handle().spawn_spec(SpawnMemberSpec::new(
+        "worker",
+        AgentIdentity::from(colon.as_str()),
+    )))
+    .await?;
+    // A member private to a person the agent does not act for, seated under
+    // such an id, and such an id no member holds.
+    let hidden = crate::member_comms_id::mob_member_id_str("vault:kept").into_owned();
+    Box::pin(runtime.handle().spawn_spec(
+        SpawnMemberSpec::new("worker", AgentIdentity::from(hidden.as_str())).with_labels(
+            BTreeMap::from([(
+                crate::access::PRIVATE_TO_LABEL.to_string(),
+                "person:dana".to_string(),
+            )]),
+        ),
+    ))
+    .await?;
+    let unheld = crate::member_comms_id::mob_member_id_str("vault:none").into_owned();
+    let (surface, session) = agent_mob_tools_of(&runtime, "alpha").await?;
+    let shared = crate::mob_handle_runtime::agent_mob_tool_wrapper_as_member_for_test(
+        surface,
+        runtime
+            .implicit_delegate_retirement_overrides()
+            .ok_or("the runtime installs the agent mob tools")?,
+        &runtime,
+        session,
+    );
+    let listed = agent_tool_call(&shared, "mob_list_members", json!({ "mob_id": MOB }))
+        .await
+        .map_err(|error| error.to_transcript_content())?;
+    let payload: Value = serde_json::from_str(&listed.result.text_content())?;
+    let ids: Vec<&str> = payload["members"]
+        .as_array()
+        .ok_or("the list answers members")?
+        .iter()
+        .filter_map(|entry| entry["agent_identity"].as_str())
+        .collect();
+    assert!(
+        ids.contains(&colon.as_str()) && ids.contains(&"beta") && !ids.contains(&hidden.as_str()),
+        "control: the list hands the caller the two shared ids and not the private member's: \
+         {ids:?}"
+    );
+    let check = async |id: &str| {
+        agent_tool_call(
+            &shared,
+            "mob_check_member",
+            json!({ "mob_id": MOB, "member_id": id }),
+        )
+        .await
+    };
+    let mut wrong = Vec::new();
+    for id in [colon.as_str(), "beta"] {
+        let outcome = check(id).await;
+        println!(
+            "ROW: a check of the listed id {id}: answered {}",
+            outcome.is_ok()
+        );
+        if let Err(error) = outcome {
+            wrong.push(format!("{id}: {}", error.to_transcript_content()));
+        }
+    }
+    // The two ids the list does not show: one answer, word for word.
+    let mut refused = Vec::new();
+    for (id, name) in [(&hidden, "vault:kept"), (&unheld, "vault:none")] {
+        refused.push(
+            match check(id.as_str()).await {
+                Ok(outcome) => format!("ok: {}", outcome.result.text_content()),
+                Err(error) => format!("error: {}", error.to_transcript_content()),
+            }
+            .replace(id.as_str(), "<member id>")
+            .replace(name, "<member>"),
+        );
+    }
+    println!(
+        "ROW: a check of an id the list does not show: {}",
+        refused[1]
+    );
+    if refused[0] != refused[1] || !refused[1].starts_with("error:") {
+        wrong.push(format!(
+            "the private member's id reads {} where an id no member holds reads {}",
+            refused[0], refused[1]
+        ));
+    }
+    println!(
+        "ROW: 2 listed ids checked, 1 pair of ids not shown compared, {} wrong",
+        wrong.len()
+    );
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    assert!(
+        runtime
+            .handle()
+            .get_member(&AgentIdentity::from(hidden.as_str()))
+            .await?
+            .is_some(),
+        "the private member is still on the roster"
+    );
+    Ok(())
+}
+
+/// A member of `runtime`'s mob seated under the roster id of `name`, a name
+/// that is not a plain word, private to `private_to` when one is given: its
+/// id, which is in the reserved `mk--` form.
+async fn seated_under_a_reserved_id(
+    runtime: &MobRuntime,
+    name: &str,
+    private_to: Option<&str>,
+) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    let id = crate::member_comms_id::mob_member_id_str(name).into_owned();
+    if !crate::member_comms_id::uses_reserved_roster_marker(&id) {
+        return Err(
+            format!("fixture: the roster id of {name} is not in the reserved form: {id}").into(),
+        );
+    }
+    let mut spec = SpawnMemberSpec::new("worker", AgentIdentity::from(id.as_str()));
+    if let Some(owner) = private_to {
+        spec = spec.with_labels(BTreeMap::from([(
+            crate::access::PRIVATE_TO_LABEL.to_string(),
+            owner.to_string(),
+        )]));
+    }
+    Box::pin(runtime.handle().spawn_spec(spec)).await?;
+    Ok(id)
+}
+
+/// Meerkat's own agent mob tools for `member` of `runtime`
+/// ([`agent_mob_tools_of`]) behind Meta's wrapper, as the runtime builds
+/// them for that member's agent.
+async fn wrapped_agent_mob_tools_of(
+    runtime: &MobRuntime,
+    member: &str,
+) -> Result<Arc<dyn meerkat_core::AgentToolDispatcher>, Box<dyn std::error::Error + Send + Sync>> {
+    let (surface, session) = agent_mob_tools_of(runtime, member).await?;
+    Ok(
+        crate::mob_handle_runtime::agent_mob_tool_wrapper_as_member_for_test(
+            surface,
+            runtime
+                .implicit_delegate_retirement_overrides()
+                .ok_or("the runtime installs the agent mob tools")?,
+            runtime,
+            session,
+        ),
+    )
+}
+
+/// The refusal of a mob tool argument in one of Meta's reserved spellings,
+/// word for word, as an agent reads it: `field`, and the name the argument
+/// decodes to.
+fn reserved_spelling_refusal_text(tool: &str, field: &str, name: &str) -> String {
+    meerkat_core::ToolError::invalid_arguments(
+        tool,
+        format!(
+            "{field} '{name}' uses Meta's reserved rt:* / mk-- member namespace; use a public \
+             non-reserved alias or the IdentityRuntime authority"
+        ),
+    )
+    .to_transcript_content()
+}
+
+/// One tool call's answer as text: `ok:` and the result, or `error:` and
+/// the refusal as an agent reads it.
+async fn tool_answer_text(
+    tools: &Arc<dyn meerkat_core::AgentToolDispatcher>,
+    name: &str,
+    args: Value,
+) -> String {
+    match agent_tool_call(tools, name, args).await {
+        Ok(outcome) => format!("ok: {}", outcome.result.text_content()),
+        Err(error) => format!("error: {}", error.to_transcript_content()),
+    }
+}
+
+/// One step of the rows on a listed reserved id: `tool` on plain names (the
+/// control, which answers ok or not as `allowed` says when it says), then
+/// each of `listed`, the same call with the listed id in a plain name's
+/// place. The answer for the listed id must be the tool's own: of the
+/// control's kind, and not the reserved spelling's refusal. Answers what is
+/// wrong.
+async fn listed_id_step(
+    tools: &Arc<dyn meerkat_core::AgentToolDispatcher>,
+    what: &str,
+    tool: &str,
+    plain: Value,
+    listed: Vec<Value>,
+    allowed: Option<bool>,
+) -> Vec<String> {
+    let mut wrong = Vec::new();
+    let control = tool_answer_text(tools, tool, plain).await;
+    if allowed.is_some_and(|allowed| control.starts_with("ok:") != allowed) {
+        wrong.push(format!(
+            "control, {what}: {tool} on plain names reads {control}"
+        ));
+    }
+    for args in listed {
+        let answer = tool_answer_text(tools, tool, args).await;
+        let own = !answer.contains("reserved rt:* / mk-- member namespace")
+            && answer.starts_with("ok:") == control.starts_with("ok:");
+        println!("ROW: {what}: {tool} of the listed id reads the tool's own answer: {own}");
+        if !own {
+            wrong.push(format!(
+                "{what}: {tool} of the listed id reads {answer} where plain names read {control}"
+            ));
+        }
+    }
+    wrong
+}
+
+/// `mob_retire_member`, `mob_wire` and `mob_unwire` take a member id in the
+/// reserved `mk--` form when it is the roster id of a member the member
+/// list shows their caller, and then answer as they answer a listed plain
+/// name in the same state: a wire and an unwire of such a member are made,
+/// at either end; a wire of a member to itself reads as the tool's own
+/// answer; the retire retires the member.
+#[tokio::test]
+async fn mob_retire_member_mob_wire_and_mob_unwire_take_a_listed_member_whose_roster_id_is_a_reserved_spelling()
+-> TestResult {
+    const MOB: &str = "private-listed-reserved-id-tools";
+    let state = tempfile::tempdir()?;
+    let runtime = persistent_gateway_runtime_in(state.path(), MOB, "", "").await?;
+    for member in ["alpha", "beta", "gamma", "delta"] {
+        seeded_member(&runtime, "worker", member, &[]).await?;
+    }
+    let colon = seated_under_a_reserved_id(&runtime, "review:singleton", None).await?;
+    let leaving = seated_under_a_reserved_id(&runtime, "review:leaving", None).await?;
+    let tools = wrapped_agent_mob_tools_of(&runtime, "alpha").await?;
+    let wired = async |member: &str,
+                       peer: &str|
+           -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+        Ok(runtime
+            .handle()
+            .get_member(&AgentIdentity::from(member))
+            .await?
+            .ok_or("the member is seated")?
+            .wired_to
+            .iter()
+            .any(|wired| wired.as_str() == peer))
+    };
+    let ends = |member: &str, peer: &str| json!({ "mob_id": MOB, "member_id": member, "peer": { "local": peer } });
+    let mut wrong = listed_id_step(
+        &tools,
+        "a wire",
+        "mob_wire",
+        ends("beta", "gamma"),
+        vec![ends(&colon, "gamma"), ends("beta", &colon)],
+        Some(true),
+    )
+    .await;
+    wrong.extend(
+        listed_id_step(
+            &tools,
+            "a wire of a member to itself",
+            "mob_wire",
+            ends("delta", "delta"),
+            vec![ends(&colon, &colon)],
+            None,
+        )
+        .await,
+    );
+    let made = wired(&colon, "gamma").await? && wired("beta", &colon).await?;
+    println!("ROW: the two wires of the listed id are on the roster: {made}");
+    if !made {
+        wrong.push("the wires of the listed id were not made".to_string());
+    }
+    wrong.extend(
+        listed_id_step(
+            &tools,
+            "an unwire",
+            "mob_unwire",
+            ends("beta", "gamma"),
+            vec![ends(&colon, "gamma"), ends("beta", &colon)],
+            Some(true),
+        )
+        .await,
+    );
+    let unmade = !wired(&colon, "gamma").await? && !wired("beta", &colon).await?;
+    println!("ROW: the two wires of the listed id are off the roster: {unmade}");
+    if !unmade {
+        wrong.push("the wires of the listed id were not taken off".to_string());
+    }
+    wrong.extend(
+        listed_id_step(
+            &tools,
+            "a retire",
+            "mob_retire_member",
+            json!({ "mob_id": MOB, "member_id": "delta" }),
+            vec![json!({ "mob_id": MOB, "member_id": leaving })],
+            Some(true),
+        )
+        .await,
+    );
+    println!("ROW: 6 answers compared, {} wrong", wrong.len());
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
+
+/// A member id in a reserved spelling that the member list does not show
+/// the caller is refused by `mob_retire_member`, `mob_wire` and
+/// `mob_unwire` in the one fixed wording of a reserved spelling: whether a
+/// member private to a person the agent does not act for is seated under
+/// it or no member holds it, at either end of a wire, and beside a listed
+/// id, where the refusal names the first argument in a reserved spelling.
+/// The private member stays seated.
+#[tokio::test]
+async fn a_reserved_spelling_the_member_list_does_not_show_is_refused_by_the_member_tools_word_for_word()
+-> TestResult {
+    const MOB: &str = "private-unlisted-reserved-id-tools";
+    let state = tempfile::tempdir()?;
+    let runtime = persistent_gateway_runtime_in(state.path(), MOB, "", "").await?;
+    seeded_member(&runtime, "worker", "alpha", &[]).await?;
+    seeded_member(&runtime, "worker", "beta", &[]).await?;
+    let colon = seated_under_a_reserved_id(&runtime, "review:singleton", None).await?;
+    let kept = seated_under_a_reserved_id(&runtime, "vault:kept", Some("person:dana")).await?;
+    let none = crate::member_comms_id::mob_member_id_str("vault:none").into_owned();
+    let tools = wrapped_agent_mob_tools_of(&runtime, "alpha").await?;
+    let ends = |member: &str, peer: &str| json!({ "mob_id": MOB, "member_id": member, "peer": { "local": peer } });
+    let mut cases = Vec::new();
+    for (id, name) in [
+        (kept.as_str(), "vault:kept"),
+        (none.as_str(), "vault:none"),
+        ("rt:nobody:0", "rt:nobody:0"),
+    ] {
+        cases.push((
+            "mob_retire_member",
+            json!({ "mob_id": MOB, "member_id": id }),
+            "member_id",
+            name,
+        ));
+        for tool in ["mob_wire", "mob_unwire"] {
+            cases.push((tool, ends(id, "beta"), "member_id", name));
+            cases.push((tool, ends("beta", id), "peer.local", name));
+            cases.push((tool, ends(id, &colon), "member_id", name));
+            cases.push((tool, ends(&colon, id), "member_id", "review:singleton"));
+        }
+    }
+    let mut wrong = Vec::new();
+    let compared = cases.len();
+    for (tool, args, field, name) in cases {
+        let expected = format!(
+            "error: {}",
+            reserved_spelling_refusal_text(tool, field, name)
+        );
+        let answer = tool_answer_text(&tools, tool, args.clone()).await;
+        if answer != expected {
+            wrong.push(format!(
+                "{tool} {args}: reads {answer} where {expected} is expected"
+            ));
+        }
+    }
+    println!("ROW: {compared} answers compared, {} wrong", wrong.len());
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    let seated = runtime
+        .handle()
+        .get_member(&AgentIdentity::from(kept.as_str()))
+        .await?
+        .ok_or("the private member is still on the roster")?;
+    assert!(
+        seated.wired_to.is_empty(),
+        "the private member's wiring is unchanged"
+    );
+    Ok(())
+}
+
+/// The five tools that create a member refuse a member id in a reserved
+/// spelling in the one fixed wording, whatever it names: the roster id of a
+/// member the member list shows their caller too.
+#[tokio::test]
+async fn the_member_creating_tools_refuse_a_listed_reserved_spelling_word_for_word() -> TestResult {
+    const MOB: &str = "private-listed-reserved-id-creating";
+    let state = tempfile::tempdir()?;
+    let runtime = persistent_gateway_runtime_in(state.path(), MOB, "", "").await?;
+    seeded_member(&runtime, "worker", "alpha", &[]).await?;
+    let colon = seated_under_a_reserved_id(&runtime, "review:singleton", None).await?;
+    let tools = wrapped_agent_mob_tools_of(&runtime, "alpha").await?;
+    let listed = tool_answer_text(&tools, "mob_list_members", json!({ "mob_id": MOB })).await;
+    assert!(
+        listed.starts_with("ok:") && listed.contains(colon.as_str()),
+        "control: the list shows the caller the id: {listed}"
+    );
+    let named = json!({ "mob_id": MOB, "member_id": colon });
+    let cases = [
+        ("delegate", named.clone(), "member_id"),
+        ("mob_spawn_member", named.clone(), "member_id"),
+        ("fork_off", named.clone(), "member_id"),
+        ("spawn_member", named, "member_id"),
+        (
+            "spawn_many_members",
+            json!({ "mob_id": MOB, "specs": [{ "member_id": colon }] }),
+            "specs[].member_id",
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (tool, args, field) in cases {
+        let expected = format!(
+            "error: {}",
+            reserved_spelling_refusal_text(tool, field, "review:singleton")
+        );
+        let answer = tool_answer_text(&tools, tool, args).await;
+        if answer != expected {
+            wrong.push(format!(
+                "{tool}: reads {answer} where {expected} is expected"
+            ));
+        }
+    }
+    println!("ROW: 5 answers compared, {} wrong", wrong.len());
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
+
+/// `mob_check_member` of a member the member list shows its caller, by a
+/// plain name and by a roster id in the reserved form, reads behind Meta's
+/// wrapper what Meerkat's own tool reads without it: the same status, apart
+/// from what a status says of the read before it.
+#[tokio::test]
+async fn mob_check_member_of_a_listed_member_reads_behind_the_wrapper_as_without_it() -> TestResult
+{
+    const MOB: &str = "private-listed-reserved-id-check";
+    let state = tempfile::tempdir()?;
+    let runtime = persistent_gateway_runtime_in(state.path(), MOB, "", "").await?;
+    seeded_member(&runtime, "worker", "alpha", &[]).await?;
+    seeded_member(&runtime, "worker", "beta", &[]).await?;
+    let colon = seated_under_a_reserved_id(&runtime, "review:singleton", None).await?;
+    let (bare, session) = agent_mob_tools_of(&runtime, "alpha").await?;
+    let wrapped = crate::mob_handle_runtime::agent_mob_tool_wrapper_as_member_for_test(
+        Arc::clone(&bare),
+        runtime
+            .implicit_delegate_retirement_overrides()
+            .ok_or("the runtime installs the agent mob tools")?,
+        &runtime,
+        session,
+    );
+    // A status says how it relates to the read before it (its last progress
+    // event, and when): that is the read's own and is left out of the
+    // comparison.
+    let settled = |answer: &str| -> Option<Value> {
+        let mut status: Value = serde_json::from_str(answer.strip_prefix("ok: ")?).ok()?;
+        let progress = status.get_mut("progress")?.as_object_mut()?;
+        progress.remove("last_progress_event");
+        progress.remove("last_progress_at_ms");
+        Some(status)
+    };
+    let mut wrong = Vec::new();
+    for id in [colon.as_str(), "beta"] {
+        let check = json!({ "mob_id": MOB, "member_id": id });
+        let without = tool_answer_text(&bare, "mob_check_member", check.clone()).await;
+        let behind = tool_answer_text(&wrapped, "mob_check_member", check).await;
+        let answered = settled(&without);
+        let same = answered.is_some() && answered == settled(&behind);
+        println!(
+            "ROW: a check of the listed id {id}: answered {}, the same behind the wrapper {same}",
+            answered.is_some()
+        );
+        if !same {
+            wrong.push(format!(
+                "{id}: reads {behind} behind the wrapper where Meerkat's own tool reads {without}"
+            ));
+        }
+    }
+    println!("ROW: 2 listed ids compared, {} wrong", wrong.len());
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
+
+/// The comparison of
+/// [`mob_check_and_retire_member_answer_a_hidden_member_as_an_absent_one`]
+/// under Meta's reserved member spellings, for both tools. A member private
+/// to a person the agent does not act for that is seated under a reserved
+/// identity (the roster form of a generated alias) is answered, by that
+/// identity, exactly as a reserved identity no member holds. A member id
+/// built, in each reserved spelling, from the name of such a member seated
+/// under its plain name answers exactly as the id built in that spelling
+/// from a name no member holds. Both private members stay on the roster.
+#[tokio::test]
+async fn mob_check_and_retire_member_answer_a_reserved_spelling_of_a_hidden_member_as_one_of_an_absent_one()
+-> TestResult {
+    const MOB: &str = "private-check-hidden-reserved-spelling";
+    let state = tempfile::tempdir()?;
+    let runtime = persistent_gateway_runtime_in(state.path(), MOB, "", "").await?;
+    seeded_member(&runtime, "worker", "alpha", &[]).await?;
+    let app = console_json_router_with_state(enforced_console(&runtime, None));
+    let forked = fork_on_console(&app, Some(&bearer(alice_claims())), "alpha", "alpha-side").await;
+    assert!(forked["error"].is_null(), "{forked:#}");
+    // A member private to a person, seated under a reserved identity.
+    let seated = crate::member_comms_id::mob_member_id_str("rt:vault:0").into_owned();
+    Box::pin(runtime.handle().spawn_spec(
+        SpawnMemberSpec::new("worker", AgentIdentity::from(seated.as_str())).with_labels(
+            BTreeMap::from([(
+                crate::access::PRIVATE_TO_LABEL.to_string(),
+                "person:dana".to_string(),
+            )]),
+        ),
+    ))
+    .await?;
+    let unheld = crate::member_comms_id::mob_member_id_str("rt:nobody:0").into_owned();
+    let mut pairs = vec![(seated.clone(), "vault", unheld, "nobody")];
+    pairs.extend(
+        reserved_member_spellings("alpha-side")
+            .into_iter()
+            .zip(reserved_member_spellings("alpha-gone"))
+            .map(|(hidden, absent)| (hidden, "alpha-side", absent, "alpha-gone")),
+    );
+    let overrides = runtime
+        .implicit_delegate_retirement_overrides()
+        .ok_or("the runtime installs the agent mob tools")?;
+    let shared = crate::mob_handle_runtime::agent_mob_tool_wrapper_as_member_for_test(
+        OwnedMemberTools::new(runtime.handle(), "alpha"),
+        overrides,
+        &runtime,
+        member_session(&runtime, "alpha").await?,
+    );
+    let mut wrong = Vec::new();
+    let mut compared = 0usize;
+    for tool in ["mob_check_member", "mob_retire_member"] {
+        for (hidden, hidden_name, absent, absent_name) in &pairs {
+            let mut answers = Vec::new();
+            for (spelling, name) in [(hidden, hidden_name), (absent, absent_name)] {
+                let outcome = agent_tool_call(
+                    &shared,
+                    tool,
+                    json!({ "mob_id": MOB, "member_id": spelling }),
+                )
+                .await;
+                answers.push(
+                    match outcome {
+                        Ok(outcome) => format!("ok: {outcome:?}"),
+                        Err(error) => format!("error: {}", error.to_transcript_content()),
+                    }
+                    .replace(spelling.as_str(), "<member id>")
+                    .replace(name, "<member>"),
+                );
+            }
+            compared += 1;
+            if answers[0] != answers[1] {
+                println!("ROW: {tool}: {hidden}: hidden {}", answers[0]);
+                println!("ROW: {tool}: {absent}: absent {}", answers[1]);
+                wrong.push(format!(
+                    "{tool}: {hidden} reads {} where {absent} reads {}",
+                    answers[0], answers[1]
+                ));
+            }
+        }
+    }
+    println!("ROW: {compared} answers compared, {} wrong", wrong.len());
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    for member in ["alpha-side", seated.as_str()] {
+        assert!(
+            runtime
+                .handle()
+                .get_member(&AgentIdentity::from(member))
+                .await?
+                .is_some(),
+            "the private member {member} is still on the roster"
+        );
+    }
+    Ok(())
+}
+
+/// An agent's `mob_member_inbox` that names a member in Meta's reserved
+/// internal spelling is refused as invalid arguments before meerkat's tool
+/// runs, as `member_status` and `mob_retire_member` are: a rule written
+/// against a member's public name is not passed by its encoded spelling. A
+/// public name reaches the tool.
+#[tokio::test]
+async fn mob_member_inbox_refuses_a_member_named_in_the_reserved_spelling() -> TestResult {
+    const MOB: &str = "reserved-inbox-name";
+    let state = tempfile::tempdir()?;
+    let runtime = persistent_gateway_runtime_in(state.path(), MOB, "", "").await?;
+    seeded_member(&runtime, "worker", "alpha", &[]).await?;
+    seeded_member(&runtime, "worker", "beta", &[]).await?;
+    let overrides = runtime
+        .implicit_delegate_retirement_overrides()
+        .ok_or("the runtime installs the agent mob tools")?;
+    let tools = OwnedMemberTools::new(runtime.handle(), "alpha");
+    let shared = crate::mob_handle_runtime::agent_mob_tool_wrapper_as_member_for_test(
+        tools.clone(),
+        overrides,
+        &runtime,
+        member_session(&runtime, "alpha").await?,
+    );
+    for reserved in ["rt:beta:1", "mk--beta"] {
+        let refused = agent_tool_call(
+            &shared,
+            "mob_member_inbox",
+            json!({ "mob_id": MOB, "member_id": reserved }),
+        )
+        .await;
+        match refused {
+            Err(meerkat_core::ToolError::InvalidArguments { reason, .. }) => assert!(
+                reason.contains("reserved"),
+                "{reserved}: the refusal says the name is reserved: {reason}"
+            ),
+            other => panic!("{reserved}: refused as invalid arguments: {other:?}"),
+        }
+    }
+    assert!(
+        tools.calls().is_empty(),
+        "meerkat's tool never ran for a reserved name: {:?}",
+        tools.calls()
+    );
+
+    let _ = agent_tool_call(
+        &shared,
+        "mob_member_inbox",
+        json!({ "mob_id": MOB, "member_id": "beta" }),
+    )
+    .await;
+    assert_eq!(
+        tools.calls(),
+        vec!["mob_member_inbox".to_string()],
+        "a public name reaches the tool"
+    );
+    Ok(())
+}
+
+/// An agent's `mob_member_inbox` answers a reserved spelling the same way
+/// in the two set-ups this row builds: the roster's encoded spelling of a
+/// side chat of a member whose name holds `:`, private to a person the
+/// calling agent does not act for, and a spelling of the same form that no
+/// member holds. Both are refused as a reserved name, in the same words,
+/// and Meerkat's tool runs for neither.
+#[tokio::test]
+async fn mob_member_inbox_answers_a_reserved_spelling_alike_whoever_holds_it() -> TestResult {
+    const MOB: &str = "reserved-inbox-private";
+    let state = tempfile::tempdir()?;
+    let runtime = persistent_gateway_runtime_in(state.path(), MOB, "", "").await?;
+    seeded_member(&runtime, "worker", "alpha", &[]).await?;
+    seeded_member(
+        &runtime,
+        "worker",
+        crate::member_comms_id::mob_member_id("router:main").as_str(),
+        &[],
+    )
+    .await?;
+    let app = console_json_router_with_state(enforced_console(&runtime, None));
+    let forked = fork_on_console(
+        &app,
+        Some(&bearer(alice_claims())),
+        "router:main",
+        "router:main-side",
+    )
+    .await;
+    assert!(forked["error"].is_null(), "{forked:#}");
+    let held = crate::member_comms_id::mob_member_id("router:main-side");
+    let unheld = crate::member_comms_id::mob_member_id("router:nobody-side");
+    let row = runtime
+        .handle()
+        .get_member(&held)
+        .await?
+        .ok_or("the side chat is seated under the roster's encoded spelling")?;
+    assert!(
+        crate::access::private_owner(&row.labels).is_some(),
+        "the side chat is private to a person: {:?}",
+        row.labels
+    );
+    assert!(
+        runtime.handle().get_member(&unheld).await?.is_none(),
+        "no member holds the other spelling"
+    );
+    for spelling in [&held, &unheld] {
+        assert!(
+            crate::member_comms_id::uses_reserved_roster_marker(spelling.as_str()),
+            "{} is a reserved spelling",
+            spelling.as_str()
+        );
+    }
+
+    let overrides = runtime
+        .implicit_delegate_retirement_overrides()
+        .ok_or("the runtime installs the agent mob tools")?;
+    let tools = OwnedMemberTools::new(runtime.handle(), "alpha");
+    let shared = crate::mob_handle_runtime::agent_mob_tool_wrapper_as_member_for_test(
+        tools.clone(),
+        overrides,
+        &runtime,
+        member_session(&runtime, "alpha").await?,
+    );
+    let mut answers = Vec::new();
+    for (spelling, public) in [
+        (held.as_str(), "router:main-side"),
+        (unheld.as_str(), "router:nobody-side"),
+    ] {
+        let outcome = agent_tool_call(
+            &shared,
+            "mob_member_inbox",
+            json!({ "mob_id": MOB, "member_id": spelling }),
+        )
+        .await;
+        let text = match outcome {
+            Ok(outcome) => format!("ok: {outcome:?}"),
+            Err(error) => format!("error: {error:?}"),
+        };
+        answers.push(text.replace(spelling, "<member>").replace(public, "<name>"));
+    }
+    let [of_held, of_unheld] = answers.as_slice() else {
+        panic!("two answers: {answers:?}");
+    };
+    assert_eq!(
+        of_held, of_unheld,
+        "a reserved spelling a private member holds answers as one no member holds"
+    );
+    assert!(
+        of_held.contains("InvalidArguments") && of_held.contains("reserved"),
+        "both are refused as a reserved name: {of_held}"
+    );
+    assert!(
+        tools.calls().is_empty(),
+        "meerkat's tool ran for neither: {:?}",
+        tools.calls()
+    );
+    Ok(())
+}
+
+/// An agent's `mob_member_input_cause` and `mob_member_load` that name a
+/// member in Meta's reserved internal spelling are refused as invalid
+/// arguments before meerkat's tool runs, as `mob_member_inbox` is: a rule
+/// written against a member's public name is not passed by its encoded
+/// spelling. A public name reaches each tool.
+#[tokio::test]
+async fn the_reads_of_one_member_refuse_a_member_named_in_the_reserved_spelling() -> TestResult {
+    const MOB: &str = "reserved-member-read-name";
+    let state = tempfile::tempdir()?;
+    let runtime = persistent_gateway_runtime_in(state.path(), MOB, "", "").await?;
+    seeded_member(&runtime, "worker", "alpha", &[]).await?;
+    seeded_member(&runtime, "worker", "beta", &[]).await?;
+    let overrides = runtime
+        .implicit_delegate_retirement_overrides()
+        .ok_or("the runtime installs the agent mob tools")?;
+    let tools = OwnedMemberTools::new(runtime.handle(), "alpha");
+    let shared = crate::mob_handle_runtime::agent_mob_tool_wrapper_as_member_for_test(
+        tools.clone(),
+        overrides,
+        &runtime,
+        member_session(&runtime, "alpha").await?,
+    );
+    let reads = ["mob_member_input_cause", "mob_member_load"];
+    for tool in reads {
+        assert!(
+            ONE_MEMBER_READS.contains(&tool),
+            "{tool} is a read of one member"
+        );
+        for reserved in ["rt:beta:1", "mk--beta"] {
+            let refused =
+                agent_tool_call(&shared, tool, one_member_tool_args(tool, MOB, reserved)).await;
+            match refused {
+                Err(meerkat_core::ToolError::InvalidArguments { reason, .. }) => assert!(
+                    reason.contains("reserved"),
+                    "{tool} {reserved}: the refusal says the name is reserved: {reason}"
+                ),
+                other => panic!("{tool} {reserved}: refused as invalid arguments: {other:?}"),
+            }
+        }
+    }
+    assert!(
+        tools.calls().is_empty(),
+        "meerkat's tools never ran for a reserved name: {:?}",
+        tools.calls()
+    );
+
+    for tool in reads {
+        let _ = agent_tool_call(&shared, tool, one_member_tool_args(tool, MOB, "beta")).await;
+    }
+    assert_eq!(
+        tools.calls(),
+        reads.map(str::to_string).to_vec(),
+        "a public name reaches each tool"
+    );
+    Ok(())
+}
+
+/// An agent's `mob_member_input_cause` and `mob_member_load` answer a
+/// reserved spelling the same way in the two set-ups this row builds: the
+/// roster's encoded spelling of a side chat of a member whose name holds
+/// `:`, private to a person the calling agent does not act for, and a
+/// spelling of the same form that no member holds. Both are refused as a
+/// reserved name, in the same words, and Meerkat's tool runs for neither.
+#[tokio::test]
+async fn the_reads_of_one_member_answer_a_reserved_spelling_alike_whoever_holds_it() -> TestResult {
+    const MOB: &str = "reserved-member-read-private";
+    let state = tempfile::tempdir()?;
+    let runtime = persistent_gateway_runtime_in(state.path(), MOB, "", "").await?;
+    seeded_member(&runtime, "worker", "alpha", &[]).await?;
+    seeded_member(
+        &runtime,
+        "worker",
+        crate::member_comms_id::mob_member_id("router:main").as_str(),
+        &[],
+    )
+    .await?;
+    let app = console_json_router_with_state(enforced_console(&runtime, None));
+    let forked = fork_on_console(
+        &app,
+        Some(&bearer(alice_claims())),
+        "router:main",
+        "router:main-side",
+    )
+    .await;
+    assert!(forked["error"].is_null(), "{forked:#}");
+    let held = crate::member_comms_id::mob_member_id("router:main-side");
+    let unheld = crate::member_comms_id::mob_member_id("router:nobody-side");
+    let row = runtime
+        .handle()
+        .get_member(&held)
+        .await?
+        .ok_or("the side chat is seated under the roster's encoded spelling")?;
+    assert!(
+        crate::access::private_owner(&row.labels).is_some(),
+        "the side chat is private to a person: {:?}",
+        row.labels
+    );
+    assert!(
+        runtime.handle().get_member(&unheld).await?.is_none(),
+        "no member holds the other spelling"
+    );
+    for spelling in [&held, &unheld] {
+        assert!(
+            crate::member_comms_id::uses_reserved_roster_marker(spelling.as_str()),
+            "{} is a reserved spelling",
+            spelling.as_str()
+        );
+    }
+
+    let overrides = runtime
+        .implicit_delegate_retirement_overrides()
+        .ok_or("the runtime installs the agent mob tools")?;
+    let tools = OwnedMemberTools::new(runtime.handle(), "alpha");
+    let shared = crate::mob_handle_runtime::agent_mob_tool_wrapper_as_member_for_test(
+        tools.clone(),
+        overrides,
+        &runtime,
+        member_session(&runtime, "alpha").await?,
+    );
+    for tool in ["mob_member_input_cause", "mob_member_load"] {
+        let mut answers = Vec::new();
+        for (spelling, public) in [
+            (held.as_str(), "router:main-side"),
+            (unheld.as_str(), "router:nobody-side"),
+        ] {
+            let outcome =
+                agent_tool_call(&shared, tool, one_member_tool_args(tool, MOB, spelling)).await;
+            let text = match outcome {
+                Ok(outcome) => format!("ok: {outcome:?}"),
+                Err(error) => format!("error: {error:?}"),
+            };
+            answers.push(text.replace(spelling, "<member>").replace(public, "<name>"));
+        }
+        let [of_held, of_unheld] = answers.as_slice() else {
+            panic!("{tool}: two answers: {answers:?}");
+        };
+        assert_eq!(
+            of_held, of_unheld,
+            "{tool}: a reserved spelling a private member holds answers as one no member holds"
+        );
+        assert!(
+            of_held.contains("InvalidArguments") && of_held.contains("reserved"),
+            "{tool}: both are refused as a reserved name: {of_held}"
+        );
+    }
+    assert!(
+        tools.calls().is_empty(),
+        "meerkat's tools ran for neither: {:?}",
+        tools.calls()
     );
     Ok(())
 }
@@ -5211,7 +6232,6 @@ async fn per_member_tools_hide_a_private_member_this_process_has_not_built() -> 
     );
     // A record that knows no member of the mob.
     let unread = crate::private_owners::PrivateOwners::default();
-    let check = |member: &str| json!({ "mob_id": MOB, "member_id": member });
     let answer = |outcome: Result<meerkat_core::ToolDispatchOutcome, meerkat_core::ToolError>,
                   name: &str| {
         let text = match outcome {
@@ -5228,13 +6248,13 @@ async fn per_member_tools_hide_a_private_member_this_process_has_not_built() -> 
         member_session(&runtime, "alpha").await?,
         unread.clone(),
     );
-    for tool in ["mob_check_member", "mob_retire_member"] {
+    for tool in ONE_MEMBER_TOOLS {
         let hidden = answer(
-            agent_tool_call(&shared, tool, check("alpha-side")).await,
+            agent_tool_call(&shared, tool, one_member_tool_args(tool, MOB, "alpha-side")).await,
             "alpha-side",
         );
         let absent = answer(
-            agent_tool_call(&shared, tool, check("alpha-gone")).await,
+            agent_tool_call(&shared, tool, one_member_tool_args(tool, MOB, "alpha-gone")).await,
             "alpha-gone",
         );
         assert_eq!(
@@ -5557,11 +6577,12 @@ async fn council_and_wiring_tools_answer_a_private_member_as_an_absent_one() -> 
     Ok(())
 }
 
-/// Meerkat's own `mob_check_member` and `mob_retire_member` keep to the
-/// audience without Meta's wrapper around them: with manage scope, a shared
-/// member's agent naming a member private to a person it does not act for
-/// is answered exactly as for a name no member holds, and the private
-/// member stays seated.
+/// Meerkat's own `mob_check_member` and `mob_retire_member`, and its reads
+/// of one member (`mob_member_inbox`, `mob_member_input_cause`,
+/// `mob_member_load`), keep to the audience without Meta's wrapper around
+/// them: with manage scope, a shared member's agent naming a member private
+/// to a person it does not act for is answered exactly as for a name no
+/// member holds, and the private member stays seated.
 #[tokio::test]
 async fn meerkats_check_and_retire_tools_answer_a_private_member_as_an_absent_one() -> TestResult {
     const MOB: &str = "private-check-unwrapped";
@@ -5572,16 +6593,21 @@ async fn meerkats_check_and_retire_tools_answer_a_private_member_as_an_absent_on
     let forked = fork_on_console(&app, Some(&bearer(alice_claims())), "alpha", "alpha-side").await;
     assert!(forked["error"].is_null(), "{forked:#}");
     let (tools, _session) = agent_mob_tools_of(&runtime, "alpha").await?;
-    let member = |member: &str| json!({ "mob_id": MOB, "member_id": member });
 
-    for tool in ["mob_check_member", "mob_retire_member"] {
+    for tool in ONE_MEMBER_TOOLS {
         let absent = masked_tool_answer(
-            agent_tool_call(&tools, tool, member("alpha-gone")),
+            agent_tool_call(&tools, tool, one_member_tool_args(tool, MOB, "alpha-gone")),
             "alpha-gone",
         )
         .await;
+        // The tool's own answer for a name no member holds, and not the
+        // answer of a call the surface does not know.
+        assert!(
+            absent.starts_with("error:") && absent.contains("mob member not found"),
+            "{tool}: a name no member holds is answered as not found: {absent}"
+        );
         let hidden = masked_tool_answer(
-            agent_tool_call(&tools, tool, member("alpha-side")),
+            agent_tool_call(&tools, tool, one_member_tool_args(tool, MOB, "alpha-side")),
             "alpha-side",
         )
         .await;
@@ -5598,6 +6624,64 @@ async fn meerkats_check_and_retire_tools_answer_a_private_member_as_an_absent_on
             .is_some(),
         "the private member stays seated"
     );
+    Ok(())
+}
+
+/// Meta's wrapper around Meerkat's own `mob_member_input_cause` answers a
+/// member private to a person the calling agent does not act for exactly
+/// as a name no member holds, whatever the call says of the input: with a
+/// well-formed input id, with a text that is no input id and with no input
+/// id at all. What is asked of a member is judged after the member is
+/// settled, so the answers for the two names never differ.
+#[tokio::test]
+async fn an_inputs_cause_read_answers_a_private_member_as_absent_whatever_the_input_id()
+-> TestResult {
+    const MOB: &str = "private-input-cause-wrapped";
+    const TOOL: &str = "mob_member_input_cause";
+    let state = tempfile::tempdir()?;
+    let runtime = persistent_gateway_runtime_in(state.path(), MOB, "", "").await?;
+    seeded_member(&runtime, "worker", "alpha", &[]).await?;
+    let app = console_json_router_with_state(enforced_console(&runtime, None));
+    let forked = fork_on_console(&app, Some(&bearer(alice_claims())), "alpha", "alpha-side").await;
+    assert!(forked["error"].is_null(), "{forked:#}");
+    let overrides = runtime
+        .implicit_delegate_retirement_overrides()
+        .ok_or("the runtime installs the agent mob tools")?;
+    let (tools, session) = agent_mob_tools_of(&runtime, "alpha").await?;
+    let shared = crate::mob_handle_runtime::agent_mob_tool_wrapper_as_member_for_test(
+        tools, overrides, &runtime, session,
+    );
+    let asked = |member: &str, input_id: Option<&str>| {
+        let mut args = json!({ "mob_id": MOB, "member_id": member });
+        if let Some(input_id) = input_id {
+            args["input_id"] = json!(input_id);
+        }
+        args
+    };
+    for (input_id, said) in [
+        (Some(AN_INPUT_ID), "a well-formed input id"),
+        (Some("no-input-id"), "a text that is no input id"),
+        (None, "no input id"),
+    ] {
+        let absent = masked_tool_answer(
+            agent_tool_call(&shared, TOOL, asked("alpha-gone", input_id)),
+            "alpha-gone",
+        )
+        .await;
+        assert!(
+            absent.starts_with("error:") && absent.contains("mob member not found"),
+            "with {said}, a name no member holds is answered as not found: {absent}"
+        );
+        let hidden = masked_tool_answer(
+            agent_tool_call(&shared, TOOL, asked("alpha-side", input_id)),
+            "alpha-side",
+        )
+        .await;
+        assert_eq!(
+            hidden, absent,
+            "with {said}, a private member answers as for a name no member holds"
+        );
+    }
     Ok(())
 }
 
@@ -6075,9 +7159,25 @@ async fn a_private_member_schedules_only_into_itself() -> TestResult {
         json!({ "schedule_id": own_id, "name": "the salary review" }),
     )
     .await?;
+    // The update answers a short receipt that names the changed field, not
+    // the schedule: the new name is read from the schedule itself.
+    let renamed: serde_json::Value = serde_json::from_str(&renamed)?;
     assert!(
-        renamed.contains("the salary review"),
+        renamed["changed"]["kind"] == "updated"
+            && renamed["changed"]["fields"] == json!(["name"])
+            && renamed["schedule_id"] == json!(own_id),
         "the private member renames its own schedule: {renamed}"
+    );
+    let renamed_read = schedule_tool_call(
+        &tools,
+        &private,
+        "meerkat_schedule_get",
+        json!({ "schedule_id": own_id }),
+    )
+    .await?;
+    assert!(
+        renamed_read.contains("the salary review"),
+        "the private member's schedule holds its new name: {renamed_read}"
     );
     let shared_id = created_schedule_id(
         &schedule_tool_call(
@@ -6294,6 +7394,1721 @@ async fn a_workgraph_binding_on_a_private_member_is_refused_to_its_owner_too() -
             && !listed.to_string().contains(&session),
         "nothing is bound to the private side chat: {listed:#}"
     );
+    Ok(())
+}
+
+/// A console caller's access view shows or hides a member by the entry it
+/// holds of that member. A WorkGraph request that the method refuses because
+/// it names a member private to a person is answered with the unknown
+/// member's refusal, value for value, to a console caller the member is
+/// hidden from and to one whose view holds no entry of that member (another
+/// person and the member's owner alike): a goal, a reassignment, a
+/// break-glass reassignment, a supervised goal and an escalation, in every
+/// form of the target. The resume, or the pause with a deadline, of a
+/// binding whose target is the member is answered to those callers as the
+/// same request for a binding id no binding holds. The refusal that names
+/// the member is read on the host's own surface, on a console with no access
+/// view, and by the owner whose view holds the entry. No request writes
+/// anything.
+#[tokio::test]
+async fn a_workgraph_request_refused_for_a_private_member_reads_the_unknown_members_refusal_where_the_view_does_not_show_it()
+-> TestResult {
+    use crate::rpc::workgraph_methods::{WorkgraphSurface, handle_workgraph_method};
+    const MOB: &str = "private-workgraph-no-entry";
+    const ALICE: &str = "alice@example.test";
+    let (_state, runtime, app) = signed_in_unified_runtime(MOB).await?;
+    let alice = bearer(alice_claims());
+    let forked = fork_on_console(&app, Some(&alice), "alpha", "alpha-side").await;
+    assert!(forked["error"].is_null(), "{forked:#}");
+    let side = AgentIdentity::from("alpha-side");
+    runtime.mob_handle().ensure_member_live(&side).await?;
+    let entry = runtime
+        .mob_handle()
+        .get_member(&side)
+        .await?
+        .ok_or("the side chat is on the roster")?;
+    let session = entry
+        .bridge_session_id()
+        .cloned()
+        .ok_or("the side chat has a session")?
+        .to_string();
+    let owner = crate::access::private_owner(&entry.labels)
+        .ok_or("the side chat is private to a person")?
+        .to_string();
+    let service = runtime
+        .workgraph_service()
+        .ok_or("the runtime has a WorkGraph service")?;
+    let admission = runtime.mob_runtime().workgraph_admission();
+    let plane = (service, admission);
+    async fn call(
+        plane: &(
+            meerkat::WorkGraphService,
+            Arc<crate::workgraph_admission::WorkGraphAdmission>,
+        ),
+        surface: WorkgraphSurface<'_>,
+        method: &str,
+        params: &Value,
+    ) -> Result<Value, crate::rpc::JsonRpcError> {
+        handle_workgraph_method(Some(&plane.0), &plane.1, surface, method, params).await
+    }
+
+    // A view of a controller that holds no entry of the member, and one of
+    // a controller that holds its entry.
+    let no_entry = AccessController::audience_only();
+    let with_entry = AccessController::audience_only();
+    with_entry.record_agent_attributes(crate::access::AgentResourceAttributes {
+        identity: "alpha-side".to_string(),
+        agent_id: None,
+        role: Some("worker".to_string()),
+        labels: entry.labels.clone(),
+    });
+    let views = [
+        (
+            "another person, no entry",
+            BOB,
+            no_entry.view_for_caller(Some(BOB), Some("bob-key")),
+        ),
+        (
+            "the owner, no entry",
+            ALICE,
+            no_entry.view_for_caller(Some(ALICE), Some(&owner)),
+        ),
+        (
+            "another person, the entry held",
+            BOB,
+            with_entry.view_for_caller(Some(BOB), Some("bob-key")),
+        ),
+        (
+            "the owner, the entry held",
+            ALICE,
+            with_entry.view_for_caller(Some(ALICE), Some(&owner)),
+        ),
+    ];
+    assert!(
+        !views[0].2.knows_agent("alpha-side")
+            && !views[0].2.hides_agent("alpha-side")
+            && !views[1].2.knows_agent("alpha-side")
+            && views[2].2.knows_agent("alpha-side")
+            && views[2].2.hides_agent("alpha-side")
+            && views[3].2.knows_agent("alpha-side")
+            && !views[3].2.hides_agent("alpha-side"),
+        "control: the first two views hold no entry of the member, the third hides it and the \
+         fourth shows it"
+    );
+
+    let shared = call(
+        &plane,
+        WorkgraphSurface::HostStdin,
+        "meta/workgraph/goal/create",
+        &json!({
+            "title": "A goal for the shared agent",
+            "target": { "kind": "identity", "identity": "alpha" },
+        }),
+    )
+    .await
+    .map_err(|error| format!("a shared member takes a goal: {error:?}"))?;
+    let binding_id = shared["attention"]["binding_id"].clone();
+    let revision = shared["item"]["revision"].clone();
+    let supervisor = json!({
+        "kind": "supervisor",
+        "owner_key": agent_owner_key(MOB, "alpha-side"),
+    });
+    let mut requests: Vec<(String, &'static str, Value)> = Vec::new();
+    for target in [
+        json!({ "kind": "identity", "identity": "alpha-side" }),
+        json!({ "kind": "owner", "owner_key": agent_owner_key(MOB, "alpha-side") }),
+        json!({ "kind": "lowered_owner", "owner_key": agent_owner_key(MOB, "alpha-side") }),
+        json!({ "kind": "owner", "owner_key": { "kind": "session", "id": session } }),
+        json!({ "kind": "session", "session_id": session }),
+    ] {
+        requests.push((
+            format!("a goal aimed at {target}"),
+            "meta/workgraph/goal/create",
+            json!({ "title": "A goal for the side chat", "target": target }),
+        ));
+        requests.push((
+            format!("a reassignment onto {target}"),
+            "meta/workgraph/attention/reassign",
+            json!({ "binding_id": binding_id, "expected_revision": revision, "target": target }),
+        ));
+        requests.push((
+            format!("a break-glass reassignment onto {target}"),
+            "meta/workgraph/attention/break_glass_reassign",
+            json!({
+                "binding_id": binding_id,
+                "expected_revision": revision,
+                "reason": "the shared agent is wedged",
+                "target": target,
+            }),
+        ));
+    }
+    requests.push((
+        "a goal supervised by the member".to_string(),
+        "meta/workgraph/goal/create",
+        json!({
+            "title": "A supervised goal",
+            "target": { "kind": "identity", "identity": "nobody-here" },
+            "completion_policy": supervisor,
+        }),
+    ));
+    requests.push((
+        "an escalation to the member as supervisor".to_string(),
+        "meta/workgraph/policy/escalate",
+        json!({
+            "binding_id": binding_id,
+            "id": shared["item"]["id"],
+            "expected_revision": revision,
+            "completion_policy": supervisor,
+        }),
+    ));
+    // The WorkGraph itself knows no private member: a binding written to it
+    // directly names one, as a store of an earlier release may.
+    let stored = plane
+        .0
+        .create_goal(serde_json::from_value(json!({
+            "title": "A goal bound past the host's methods",
+            "target": { "kind": "owner", "owner_key": agent_owner_key(MOB, "alpha-side") },
+        }))?)
+        .await?;
+    let stored_binding = serde_json::to_value(&stored.attention.binding_id)?;
+    let stored_revision = json!(stored.attention.machine_state.revision);
+    // A binding id no binding holds: the stored one's, with its last
+    // character changed.
+    let mut unknown_binding = stored_binding.as_str().unwrap_or_default().to_string();
+    let last = unknown_binding.pop();
+    unknown_binding.push(if last == Some('0') { '1' } else { '0' });
+    requests.push((
+        "the resume of a binding whose target is the member".to_string(),
+        "meta/workgraph/attention/resume",
+        json!({ "binding_id": stored_binding, "expected_revision": stored_revision }),
+    ));
+    requests.push((
+        "a pause with a deadline of a binding whose target is the member".to_string(),
+        "meta/workgraph/attention/pause",
+        json!({
+            "binding_id": stored_binding,
+            "expected_revision": stored_revision,
+            "until": "2099-01-01T00:00:00Z",
+        }),
+    ));
+
+    let names_the_member = |answer: &Result<Value, crate::rpc::JsonRpcError>| {
+        answer.as_ref().is_err_and(|error| {
+            error.code == -32602
+                && error.data.as_ref().is_some_and(|data| {
+                    data["kind"] == json!("private_member_workgraph_target")
+                        && data["member"] == json!("alpha-side")
+                })
+        })
+    };
+    let mut wrong = Vec::new();
+    let mut compared = 0usize;
+    for (what, method, params) in &requests {
+        let mut answers = Vec::new();
+        for (who, subject, view) in &views {
+            let answer = call(
+                &plane,
+                WorkgraphSurface::Console {
+                    authenticated_principal: Some(*subject),
+                    person: None,
+                    access: Some(view),
+                },
+                method,
+                params,
+            )
+            .await;
+            println!("ROW: {what}: {who}: {answer:?}");
+            answers.push(answer);
+        }
+        // A caller whose view holds no entry of the member (another person
+        // and the owner alike) and a caller the member is hidden from read
+        // the unknown member's refusal, value for value. It carries the
+        // words the caller spelled and no other name: the member's name in
+        // a target or supervisor key that names it, and the session's id in
+        // a target that names a session. A request that names only a
+        // binding (the resume, the pause with a deadline) is judged before
+        // it is taken, as every write that names a binding is: these
+        // callers read what they read for a binding id no binding holds.
+        let by_binding = matches!(
+            *method,
+            "meta/workgraph/attention/resume" | "meta/workgraph/attention/pause"
+        );
+        let spelled = if params["target"]["kind"] == json!("session")
+            || params["target"]["owner_key"]["kind"] == json!("session")
+        {
+            session.clone()
+        } else {
+            "alpha-side".to_string()
+        };
+        let unknown = crate::http_console::unknown_identity_rpc_error(&spelled);
+        for index in [0, 1, 2] {
+            compared += 1;
+            let expected = if by_binding {
+                let mut absent = params.clone();
+                absent["binding_id"] = json!(unknown_binding);
+                let (_, subject, view) = &views[index];
+                format!(
+                    "{:?}",
+                    call(
+                        &plane,
+                        WorkgraphSurface::Console {
+                            authenticated_principal: Some(*subject),
+                            person: None,
+                            access: Some(view),
+                        },
+                        method,
+                        &absent,
+                    )
+                    .await
+                )
+                .replace(unknown_binding.as_str(), "<binding>")
+            } else {
+                format!("{:?}", Err::<Value, _>(unknown.clone()))
+            };
+            let read = format!("{:?}", answers[index])
+                .replace(stored_binding.as_str().unwrap_or_default(), "<binding>");
+            if read != expected || !read.starts_with("Err(") {
+                wrong.push(format!(
+                    "{what}: {} reads {read} where {expected} is expected",
+                    views[index].0
+                ));
+            }
+        }
+        // The owner whose view holds the entry, a console with no access
+        // view and the host's own surface read the refusal naming the member.
+        if !names_the_member(&answers[3]) {
+            wrong.push(format!(
+                "control, {what}: the owner whose view holds the entry reads {:?}",
+                answers[3]
+            ));
+        }
+        let no_view = call(
+            &plane,
+            WorkgraphSurface::Console {
+                authenticated_principal: Some(ALICE),
+                person: None,
+                access: None,
+            },
+            method,
+            params,
+        )
+        .await;
+        if !names_the_member(&no_view) {
+            wrong.push(format!(
+                "control, {what}: a console with no access view reads {no_view:?}"
+            ));
+        }
+        if *method != "meta/workgraph/attention/break_glass_reassign" {
+            let host = call(&plane, WorkgraphSurface::HostStdin, method, params).await;
+            if !names_the_member(&host) {
+                wrong.push(format!(
+                    "control, {what}: the host's own surface reads {host:?}"
+                ));
+            }
+        }
+    }
+    println!(
+        "ROW: {} requests, {compared} answers compared, {} wrong",
+        requests.len(),
+        wrong.len()
+    );
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+
+    let listed = call(
+        &plane,
+        WorkgraphSurface::HostStdin,
+        "meta/workgraph/attention/list",
+        &json!({}),
+    )
+    .await
+    .map_err(|error| format!("the host lists attention: {error:?}"))?;
+    let naming: Vec<&Value> = listed["attention"]
+        .as_array()
+        .ok_or("the attention list is a list")?
+        .iter()
+        .filter(|binding| {
+            binding.to_string().contains("agent/alpha-side")
+                || binding.to_string().contains(&session)
+        })
+        .collect();
+    assert!(
+        naming.len() == 1
+            && naming[0]["binding_id"] == stored_binding
+            && naming[0]["machine_state"]["revision"] == stored_revision
+            && naming[0]["status"]["state"] == json!("active"),
+        "no request wrote anything: the one binding that names the member is the one stored \
+         directly, as it was stored: {naming:#?}"
+    );
+    Ok(())
+}
+
+/// A WorkGraph read answers a console caller what that caller may see. A
+/// caller a member private to a person is hidden from, and one whose view
+/// holds no entry of that member (another person and the member's owner
+/// alike), reads every list (attention, snapshot, items, ready items,
+/// events, facts) without the entries that name the member by its key or by
+/// its session, and reads the status of a binding whose target is the
+/// member as the status of a binding that does not exist. What names a name
+/// no member holds is still read. The owner whose view holds the entry, a
+/// console with no access view and the host's own surface read the entries
+/// that name the member.
+#[tokio::test]
+async fn a_workgraph_read_answers_a_console_caller_without_what_names_a_member_their_view_does_not_show()
+-> TestResult {
+    use crate::rpc::workgraph_methods::{WorkgraphSurface, handle_workgraph_method};
+    const MOB: &str = "private-workgraph-reads";
+    const ALICE: &str = "alice@example.test";
+    let (_state, runtime, app) = signed_in_unified_runtime(MOB).await?;
+    let alice = bearer(alice_claims());
+    let forked = fork_on_console(&app, Some(&alice), "alpha", "alpha-side").await;
+    assert!(forked["error"].is_null(), "{forked:#}");
+    let side = AgentIdentity::from("alpha-side");
+    runtime.mob_handle().ensure_member_live(&side).await?;
+    let entry = runtime
+        .mob_handle()
+        .get_member(&side)
+        .await?
+        .ok_or("the side chat is on the roster")?;
+    let session = entry
+        .bridge_session_id()
+        .cloned()
+        .ok_or("the side chat has a session")?
+        .to_string();
+    let owner = crate::access::private_owner(&entry.labels)
+        .ok_or("the side chat is private to a person")?
+        .to_string();
+    let service = runtime
+        .workgraph_service()
+        .ok_or("the runtime has a WorkGraph service")?;
+    let admission = runtime.mob_runtime().workgraph_admission();
+
+    // The WorkGraph itself knows no private member: bindings written to it
+    // directly name one by its key and by its session, as a store of an
+    // earlier release may. A third names a name no member holds.
+    let mut bindings = Vec::new();
+    for (title, target) in [
+        (
+            "The first goal bound past the host's methods",
+            json!({ "kind": "owner", "owner_key": agent_owner_key(MOB, "alpha-side") }),
+        ),
+        (
+            "The second goal bound past the host's methods",
+            json!({ "kind": "session", "session_id": session }),
+        ),
+        (
+            "The third goal bound past the host's methods",
+            json!({ "kind": "owner", "owner_key": agent_owner_key(MOB, "alpha-free") }),
+        ),
+    ] {
+        let goal = serde_json::to_value(
+            service
+                .create_goal(serde_json::from_value(
+                    json!({ "title": title, "target": target }),
+                )?)
+                .await?,
+        )?;
+        bindings.push((
+            goal["attention"]["binding_id"]
+                .as_str()
+                .ok_or("a stored goal has a binding id")?
+                .to_string(),
+            goal["item"]["id"].clone(),
+        ));
+    }
+    // A binding id no binding holds: the first one's, with its last
+    // character changed.
+    let mut unknown_binding = bindings[0].0.clone();
+    let last = unknown_binding.pop();
+    unknown_binding.push(if last == Some('0') { '1' } else { '0' });
+
+    let no_entry = AccessController::audience_only();
+    let with_entry = AccessController::audience_only();
+    with_entry.record_agent_attributes(crate::access::AgentResourceAttributes {
+        identity: "alpha-side".to_string(),
+        agent_id: None,
+        role: Some("worker".to_string()),
+        labels: entry.labels.clone(),
+    });
+    let views = [
+        (
+            "another person, no entry",
+            BOB,
+            no_entry.view_for_caller(Some(BOB), Some("bob-key")),
+        ),
+        (
+            "the owner, no entry",
+            ALICE,
+            no_entry.view_for_caller(Some(ALICE), Some(&owner)),
+        ),
+        (
+            "another person, the entry held",
+            BOB,
+            with_entry.view_for_caller(Some(BOB), Some("bob-key")),
+        ),
+        (
+            "the owner, the entry held",
+            ALICE,
+            with_entry.view_for_caller(Some(ALICE), Some(&owner)),
+        ),
+    ];
+    assert!(
+        !views[0].2.knows_agent("alpha-side")
+            && !views[1].2.knows_agent("alpha-side")
+            && views[2].2.hides_agent("alpha-side")
+            && views[3].2.knows_agent("alpha-side")
+            && !views[3].2.hides_agent("alpha-side"),
+        "control: the first two views hold no entry of the member, the third hides it and the \
+         fourth shows it"
+    );
+
+    let lists = [
+        "meta/workgraph/attention/list",
+        "meta/workgraph/snapshot",
+        "meta/workgraph/list",
+        "meta/workgraph/ready",
+        "meta/workgraph/events",
+        "meta/workgraph/facts",
+    ];
+    // The lists in which the stored bindings stand.
+    let holding = [
+        "meta/workgraph/attention/list",
+        "meta/workgraph/snapshot",
+        "meta/workgraph/events",
+    ];
+    let names_the_member =
+        |text: &str| text.contains("agent/alpha-side") || text.contains(session.as_str());
+    let mut wrong = Vec::new();
+    let mut compared = 0usize;
+    let mut callers: Vec<(&str, WorkgraphSurface<'_>, bool)> = views
+        .iter()
+        .enumerate()
+        .map(|(index, (who, subject, view))| {
+            (
+                *who,
+                WorkgraphSurface::Console {
+                    authenticated_principal: Some(*subject),
+                    person: None,
+                    access: Some(view),
+                },
+                index < 3,
+            )
+        })
+        .collect();
+    callers.push((
+        "a console with no access view",
+        WorkgraphSurface::Console {
+            authenticated_principal: Some(ALICE),
+            person: None,
+            access: None,
+        },
+        false,
+    ));
+    callers.push(("the host's own surface", WorkgraphSurface::HostStdin, false));
+    for (who, surface, withheld) in callers {
+        for method in lists {
+            let answer =
+                handle_workgraph_method(Some(&service), &admission, surface, method, &json!({}))
+                    .await;
+            compared += 1;
+            let text = match &answer {
+                Ok(answer) => answer.to_string(),
+                Err(error) => {
+                    wrong.push(format!("{method}: {who} reads a refusal: {error:?}"));
+                    continue;
+                }
+            };
+            if withheld && names_the_member(&text) {
+                wrong.push(format!("{method}: {who} reads what names the member"));
+            }
+            if holding.contains(&method) {
+                if !text.contains("agent/alpha-free") {
+                    wrong.push(format!(
+                        "control, {method}: {who} does not read the binding onto a name no \
+                         member holds"
+                    ));
+                }
+                let names_both = text.contains("agent/alpha-side") && text.contains(&session);
+                if !(withheld || names_both) {
+                    wrong.push(format!(
+                        "control, {method}: {who} does not read both bindings that name the \
+                         member"
+                    ));
+                }
+            }
+        }
+        // The status of a binding whose target is the member, by its key
+        // and by its session, beside the status of a binding id no binding
+        // holds; and the status of the binding onto a name no member holds.
+        let status = async |binding: &str| {
+            handle_workgraph_method(
+                Some(&service),
+                &admission,
+                surface,
+                "meta/workgraph/goal/status",
+                &json!({ "binding_id": binding }),
+            )
+            .await
+        };
+        let unknown = format!("{:?}", status(&unknown_binding).await)
+            .replace(unknown_binding.as_str(), "<binding>");
+        if !unknown.starts_with("Err(") {
+            wrong.push(format!(
+                "control: {who} reads a binding no binding id holds: {unknown}"
+            ));
+        }
+        for (binding, _) in &bindings[..2] {
+            let answer = status(binding).await;
+            compared += 1;
+            let text = format!("{answer:?}").replace(binding.as_str(), "<binding>");
+            if withheld && text != unknown {
+                wrong.push(format!(
+                    "goal/status: {who} reads {text} where a binding that does not exist reads \
+                     {unknown}"
+                ));
+            }
+            if !withheld
+                && !answer
+                    .as_ref()
+                    .is_ok_and(|answer| names_the_member(&answer.to_string()))
+            {
+                wrong.push(format!(
+                    "control, goal/status: {who} does not read the binding that names the \
+                     member: {text}"
+                ));
+            }
+        }
+        let free = status(&bindings[2].0).await;
+        compared += 1;
+        if !free
+            .as_ref()
+            .is_ok_and(|answer| answer.to_string().contains("agent/alpha-free"))
+        {
+            wrong.push(format!(
+                "control, goal/status: {who} does not read the binding onto a name no member \
+                 holds: {free:?}"
+            ));
+        }
+        // An item names no member: every caller reads it.
+        let item = handle_workgraph_method(
+            Some(&service),
+            &admission,
+            surface,
+            "meta/workgraph/get",
+            &json!({ "id": bindings[0].1 }),
+        )
+        .await;
+        compared += 1;
+        if !item
+            .as_ref()
+            .is_ok_and(|answer| answer["item"]["id"] == bindings[0].1)
+        {
+            wrong.push(format!(
+                "control, get: {who} does not read the item: {item:?}"
+            ));
+        }
+    }
+    println!("ROW: {compared} answers compared, {} wrong", wrong.len());
+    for line in &wrong {
+        println!("ROW: {line}");
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
+
+/// On the console, a member private to a person that is built under a name
+/// a binding already names is named by no WorkGraph read of a caller it is
+/// hidden from: the lists are read without the binding and its events, and
+/// the binding's status is read as a refusal. The binding onto a name no
+/// member took is still read, and the member's owner reads the binding that
+/// names her member.
+#[tokio::test]
+async fn a_console_workgraph_read_names_a_member_built_under_a_bound_name_only_to_a_caller_it_is_shown_to()
+-> TestResult {
+    const MOB: &str = "private-workgraph-bound-name";
+    let (_state, runtime, app) = signed_in_unified_runtime(MOB).await?;
+    let alice = bearer(alice_claims());
+    let bob = bearer(bob_claims());
+    let mut goals = Vec::new();
+    for (title, name) in [
+        ("Bob's first goal", "alpha-side"),
+        ("Bob's second goal", "alpha-free"),
+    ] {
+        let created = console_rpc_as(
+            &app,
+            Some(&bob),
+            "meta/workgraph/goal/create",
+            json!({
+                "title": title,
+                "target": { "kind": "owner", "owner_key": agent_owner_key(MOB, name) },
+            }),
+        )
+        .await;
+        assert!(
+            created["error"].is_null(),
+            "fixture: a goal binds a name no member holds: {created:#}"
+        );
+        goals.push(created["result"].clone());
+    }
+    let reads = async |caller: &str| {
+        let mut answers = Vec::new();
+        for (method, params) in [
+            ("meta/workgraph/attention/list", json!({})),
+            ("meta/workgraph/snapshot", json!({})),
+            ("meta/workgraph/list", json!({})),
+            ("meta/workgraph/ready", json!({})),
+            ("meta/workgraph/events", json!({})),
+            ("meta/workgraph/facts", json!({})),
+            (
+                "meta/workgraph/get",
+                json!({ "id": goals[0]["item"]["id"] }),
+            ),
+            (
+                "meta/workgraph/goal/status",
+                json!({ "binding_id": goals[0]["attention"]["binding_id"] }),
+            ),
+        ] {
+            answers.push((
+                method,
+                console_rpc_as(&app, Some(caller), method, params).await,
+            ));
+        }
+        answers
+    };
+    let before = reads(&bob).await;
+    assert!(
+        before.iter().all(|(_, answer)| answer["error"].is_null())
+            && before[0].1.to_string().contains("agent/alpha-side"),
+        "fixture: before the member is built every read answers, and the attention list names \
+         the bound name: {before:#?}"
+    );
+
+    let forked = fork_on_console(&app, Some(&alice), "alpha", "alpha-side").await;
+    assert!(forked["error"].is_null(), "fixture: {forked:#}");
+    runtime
+        .mob_handle()
+        .ensure_member_live(&AgentIdentity::from("alpha-side"))
+        .await?;
+
+    let after = reads(&bob).await;
+    let naming: Vec<&str> = after
+        .iter()
+        .filter(|(_, answer)| answer.to_string().contains("agent/alpha-side"))
+        .map(|(method, _)| *method)
+        .collect();
+    println!(
+        "ROW: {} reads, {} name the member: {naming:?}",
+        after.len(),
+        naming.len()
+    );
+    assert!(
+        naming.is_empty(),
+        "the reads of a caller the member is hidden from name it: {naming:?}"
+    );
+    let status = &after[after.len() - 1].1;
+    assert!(
+        status["result"].is_null() && !status["error"].is_null(),
+        "the status of the binding is read as a refusal: {status:#}"
+    );
+    for index in [0, 1, 4] {
+        assert!(
+            after[index].1["error"].is_null()
+                && after[index].1.to_string().contains("agent/alpha-free"),
+            "control: {} still reads the binding onto the name no member took: {:#}",
+            after[index].0,
+            after[index].1
+        );
+    }
+    assert!(
+        after[6].1["result"]["item"]["id"] == goals[0]["item"]["id"],
+        "control: the item, which names no member, is still read: {:#}",
+        after[6].1
+    );
+    let owners = reads(&alice).await;
+    assert!(
+        owners[0].1.to_string().contains("agent/alpha-side")
+            && owners[owners.len() - 1].1["error"].is_null(),
+        "control: the member's owner reads the binding that names her member: {owners:#?}"
+    );
+    Ok(())
+}
+
+/// What the WorkGraph audience rows stand on: a mob with a shared member
+/// `alpha` and a member `alpha-side` private to a person, the mob's
+/// WorkGraph service and admission, and two access controllers: one that
+/// holds no entry of the private member and one that holds its entry.
+struct WorkgraphAudience {
+    _state: tempfile::TempDir,
+    _runtime: Arc<crate::UnifiedRuntime>,
+    app: Router,
+    service: meerkat::WorkGraphService,
+    admission: Arc<crate::workgraph_admission::WorkGraphAdmission>,
+    /// The private member's session.
+    session: String,
+    /// The private member's owner key.
+    owner: String,
+    /// The private member's roster labels.
+    labels: std::collections::BTreeMap<String, String>,
+    no_entry: AccessController,
+    with_entry: AccessController,
+}
+
+impl WorkgraphAudience {
+    async fn of(mob: &str) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        let (state, runtime, app) = signed_in_unified_runtime(mob).await?;
+        let forked =
+            fork_on_console(&app, Some(&bearer(alice_claims())), "alpha", "alpha-side").await;
+        if !forked["error"].is_null() {
+            return Err(format!("fixture: the fork answers {forked:#}").into());
+        }
+        let side = AgentIdentity::from("alpha-side");
+        runtime.mob_handle().ensure_member_live(&side).await?;
+        let entry = runtime
+            .mob_handle()
+            .get_member(&side)
+            .await?
+            .ok_or("the side chat is on the roster")?;
+        let session = entry
+            .bridge_session_id()
+            .cloned()
+            .ok_or("the side chat has a session")?
+            .to_string();
+        let owner = crate::access::private_owner(&entry.labels)
+            .ok_or("the side chat is private to a person")?
+            .to_string();
+        let service = runtime
+            .workgraph_service()
+            .ok_or("the runtime has a WorkGraph service")?;
+        let admission = runtime.mob_runtime().workgraph_admission();
+        let no_entry = AccessController::audience_only();
+        let with_entry = AccessController::audience_only();
+        with_entry.record_agent_attributes(crate::access::AgentResourceAttributes {
+            identity: "alpha-side".to_string(),
+            agent_id: None,
+            role: Some("worker".to_string()),
+            labels: entry.labels.clone(),
+        });
+        Ok(Self {
+            _state: state,
+            _runtime: runtime,
+            app,
+            service,
+            admission,
+            session,
+            owner,
+            labels: entry.labels,
+            no_entry,
+            with_entry,
+        })
+    }
+
+    /// A goal written to the WorkGraph directly, past the host's methods,
+    /// as a store of an earlier release may hold one: its answer.
+    async fn stored_goal(
+        &self,
+        target: Value,
+    ) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
+        Ok(serde_json::to_value(
+            self.service
+                .create_goal(serde_json::from_value(json!({
+                    "title": "A goal bound past the host's methods",
+                    "target": target,
+                }))?)
+                .await?,
+        )?)
+    }
+}
+
+/// A binding id no binding holds: `binding` with its last character changed.
+fn binding_id_no_binding_holds(binding: &str) -> String {
+    let mut unknown = binding.to_string();
+    let last = unknown.pop();
+    unknown.push(if last == Some('0') { '1' } else { '0' });
+    unknown
+}
+
+/// A WorkGraph read judges an owner key of the session kind as it judges a
+/// session target. A binding whose target is such a key for the session of
+/// a member private to a person is left out of the lists a caller reads who
+/// is not shown the member (a caller whose view hides it, and one whose
+/// view holds no entry of it), and its status is read by them as the status
+/// of a binding that does not exist. The owner whose view holds the entry
+/// and the host's own surface read it. A binding onto a name no member holds
+/// is read by every caller.
+#[tokio::test]
+async fn a_workgraph_read_judges_an_owner_key_of_the_session_kind_as_a_session_target() -> TestResult
+{
+    use crate::rpc::workgraph_methods::{WorkgraphSurface, handle_workgraph_method};
+    const MOB: &str = "private-workgraph-session-key";
+    const ALICE: &str = "alice@example.test";
+    let fixture = WorkgraphAudience::of(MOB).await?;
+    let goal = fixture
+        .stored_goal(json!({
+            "kind": "owner",
+            "owner_key": { "kind": "session", "id": fixture.session },
+        }))
+        .await?;
+    let binding = goal["attention"]["binding_id"]
+        .as_str()
+        .ok_or("the stored goal has a binding id")?
+        .to_string();
+    fixture
+        .stored_goal(json!({ "kind": "owner", "owner_key": agent_owner_key(MOB, "alpha-free") }))
+        .await?;
+    let unknown_binding = binding_id_no_binding_holds(&binding);
+    let views = [
+        fixture.no_entry.view_for_caller(Some(BOB), Some("bob-key")),
+        fixture
+            .with_entry
+            .view_for_caller(Some(BOB), Some("bob-key")),
+        fixture
+            .with_entry
+            .view_for_caller(Some(ALICE), Some(&fixture.owner)),
+    ];
+    assert!(
+        !views[0].knows_agent("alpha-side")
+            && views[1].hides_agent("alpha-side")
+            && views[2].knows_agent("alpha-side")
+            && !views[2].hides_agent("alpha-side"),
+        "control: the first view holds no entry of the member, the second hides it and the \
+         third shows it"
+    );
+    let callers = [
+        (
+            "another person, no entry",
+            WorkgraphSurface::Console {
+                authenticated_principal: Some(BOB),
+                person: None,
+                access: Some(&views[0]),
+            },
+            true,
+        ),
+        (
+            "another person, the entry held",
+            WorkgraphSurface::Console {
+                authenticated_principal: Some(BOB),
+                person: None,
+                access: Some(&views[1]),
+            },
+            true,
+        ),
+        (
+            "the owner, the entry held",
+            WorkgraphSurface::Console {
+                authenticated_principal: Some(ALICE),
+                person: None,
+                access: Some(&views[2]),
+            },
+            false,
+        ),
+        ("the host's own surface", WorkgraphSurface::HostStdin, false),
+    ];
+    let mut wrong = Vec::new();
+    let mut compared = 0usize;
+    for (who, surface, withheld) in callers {
+        for method in [
+            "meta/workgraph/attention/list",
+            "meta/workgraph/snapshot",
+            "meta/workgraph/events",
+        ] {
+            let answer = handle_workgraph_method(
+                Some(&fixture.service),
+                &fixture.admission,
+                surface,
+                method,
+                &json!({}),
+            )
+            .await;
+            compared += 1;
+            let text = match &answer {
+                Ok(answer) => answer.to_string(),
+                Err(error) => {
+                    wrong.push(format!("{method}: {who} reads a refusal: {error:?}"));
+                    continue;
+                }
+            };
+            if !text.contains("agent/alpha-free") {
+                wrong.push(format!(
+                    "control, {method}: {who} does not read the binding onto a name no member \
+                     holds"
+                ));
+            }
+            if text.contains(fixture.session.as_str()) == withheld {
+                wrong.push(format!(
+                    "{method}: {who} reads the session's binding: {}",
+                    !withheld
+                ));
+            }
+        }
+        let status = async |binding: &str| {
+            format!(
+                "{:?}",
+                handle_workgraph_method(
+                    Some(&fixture.service),
+                    &fixture.admission,
+                    surface,
+                    "meta/workgraph/goal/status",
+                    &json!({ "binding_id": binding }),
+                )
+                .await
+            )
+            .replace(binding, "<binding>")
+        };
+        let unknown = status(&unknown_binding).await;
+        let read = status(&binding).await;
+        compared += 1;
+        if !unknown.starts_with("Err(") {
+            wrong.push(format!(
+                "control: {who} reads a binding id no binding holds: {unknown}"
+            ));
+        }
+        if (read == unknown) != withheld {
+            wrong.push(format!(
+                "goal/status: {who} reads {read} where a binding that does not exist reads \
+                 {unknown}"
+            ));
+        }
+    }
+    println!("ROW: {compared} answers compared, {} wrong", wrong.len());
+    for line in &wrong {
+        println!("ROW: {line}");
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
+
+/// A write that names a binding is judged before it is taken, by the
+/// judgment the reads use. For a binding whose target is a member private
+/// to a person, a caller who is not shown the member (a caller whose view
+/// hides it, and one whose view holds no entry of it: another person and
+/// the owner alike) reads, for a pause, a pause with a deadline, a resume,
+/// a reassignment, a break-glass reassignment, a close request and an
+/// escalation through the binding, the answer the same request gives for a
+/// binding id no binding holds; a signed-in person the member is hidden
+/// from reads it for a confirmation on the console. Nothing is written:
+/// the host's own surface then reads the binding as it was stored.
+#[tokio::test]
+async fn a_workgraph_write_naming_a_binding_the_callers_reads_withhold_is_answered_as_for_no_binding()
+-> TestResult {
+    use crate::rpc::workgraph_methods::{WorkgraphSurface, handle_workgraph_method};
+    const MOB: &str = "private-workgraph-binding-writes";
+    const ALICE: &str = "alice@example.test";
+    let fixture = WorkgraphAudience::of(MOB).await?;
+    let goal = fixture
+        .stored_goal(json!({ "kind": "owner", "owner_key": agent_owner_key(MOB, "alpha-side") }))
+        .await?;
+    let binding = goal["attention"]["binding_id"]
+        .as_str()
+        .ok_or("the stored goal has a binding id")?
+        .to_string();
+    let revision = goal["attention"]["machine_state"]["revision"].clone();
+    let unknown_binding = binding_id_no_binding_holds(&binding);
+    let requests = |binding: &str| {
+        let moved = json!({ "kind": "identity", "identity": "alpha-free" });
+        vec![
+            (
+                "a pause",
+                "meta/workgraph/attention/pause",
+                json!({ "binding_id": binding, "expected_revision": revision }),
+            ),
+            (
+                "a pause with a deadline",
+                "meta/workgraph/attention/pause",
+                json!({
+                    "binding_id": binding,
+                    "expected_revision": revision,
+                    "until": "2099-01-01T00:00:00Z",
+                }),
+            ),
+            (
+                "a resume",
+                "meta/workgraph/attention/resume",
+                json!({ "binding_id": binding, "expected_revision": revision }),
+            ),
+            (
+                "a reassignment",
+                "meta/workgraph/attention/reassign",
+                json!({ "binding_id": binding, "expected_revision": revision, "target": moved }),
+            ),
+            (
+                "a break-glass reassignment",
+                "meta/workgraph/attention/break_glass_reassign",
+                json!({
+                    "binding_id": binding,
+                    "expected_revision": revision,
+                    "reason": "the member is wedged",
+                    "target": moved,
+                }),
+            ),
+            (
+                "a close request",
+                "meta/workgraph/goal/request_close",
+                json!({ "binding_id": binding, "expected_revision": revision }),
+            ),
+            (
+                "an escalation through the binding",
+                "meta/workgraph/policy/escalate",
+                json!({
+                    "binding_id": binding,
+                    "id": goal["item"]["id"],
+                    "expected_revision": goal["item"]["revision"],
+                    "completion_policy": { "kind": "host_confirmed" },
+                }),
+            ),
+        ]
+    };
+    let views = [
+        (
+            "another person, no entry",
+            BOB,
+            fixture.no_entry.view_for_caller(Some(BOB), Some("bob-key")),
+        ),
+        (
+            "the owner, no entry",
+            ALICE,
+            fixture
+                .no_entry
+                .view_for_caller(Some(ALICE), Some(&fixture.owner)),
+        ),
+        (
+            "another person, the entry held",
+            BOB,
+            fixture
+                .with_entry
+                .view_for_caller(Some(BOB), Some("bob-key")),
+        ),
+    ];
+    let mut wrong = Vec::new();
+    let mut compared = 0usize;
+    for (who, subject, view) in &views {
+        let surface = WorkgraphSurface::Console {
+            authenticated_principal: Some(*subject),
+            person: None,
+            access: Some(view),
+        };
+        for ((what, method, named), (_, _, absent)) in requests(&binding)
+            .into_iter()
+            .zip(requests(&unknown_binding))
+        {
+            let mut answers = Vec::new();
+            for (params, id) in [(&named, &binding), (&absent, &unknown_binding)] {
+                answers.push(
+                    format!(
+                        "{:?}",
+                        handle_workgraph_method(
+                            Some(&fixture.service),
+                            &fixture.admission,
+                            surface,
+                            method,
+                            params,
+                        )
+                        .await
+                    )
+                    .replace(id.as_str(), "<binding>"),
+                );
+            }
+            compared += 1;
+            if answers[0] != answers[1] || !answers[1].starts_with("Err(") {
+                wrong.push(format!(
+                    "{what}: {who} reads {} where a binding id no binding holds reads {}",
+                    answers[0], answers[1]
+                ));
+            }
+        }
+    }
+    // A confirmation, by a signed-in person the member is hidden from, on
+    // the console.
+    let bob = bearer(bob_claims());
+    let mut confirmations = Vec::new();
+    for id in [&binding, &unknown_binding] {
+        let answer = console_rpc_as(
+            &fixture.app,
+            Some(&bob),
+            "meta/workgraph/goal/confirm",
+            json!({ "binding_id": id, "expected_revision": revision }),
+        )
+        .await;
+        confirmations.push(
+            answer["error"]
+                .to_string()
+                .replace(id.as_str(), "<binding>"),
+        );
+    }
+    compared += 1;
+    println!(
+        "ROW: a confirmation of a binding id no binding holds reads {}",
+        confirmations[1]
+    );
+    if confirmations[0] != confirmations[1] || confirmations[1] == "null" {
+        wrong.push(format!(
+            "a confirmation: a person the member is hidden from reads {} where a binding id no \
+             binding holds reads {}",
+            confirmations[0], confirmations[1]
+        ));
+    }
+    println!("ROW: {compared} answers compared, {} wrong", wrong.len());
+    for line in &wrong {
+        println!("ROW: {line}");
+    }
+    // Nothing was written: the binding stands as it was stored.
+    let stands = handle_workgraph_method(
+        Some(&fixture.service),
+        &fixture.admission,
+        WorkgraphSurface::HostStdin,
+        "meta/workgraph/goal/status",
+        &json!({ "binding_id": binding }),
+    )
+    .await
+    .map_err(|error| format!("the host reads the binding: {error:?}"))?;
+    if stands["attention"]["machine_state"]["revision"] != revision
+        || stands["attention"]["status"]["state"] != json!("active")
+        || !stands.to_string().contains("agent/alpha-side")
+    {
+        wrong.push(format!(
+            "a request wrote something: the host reads {}",
+            stands["attention"]
+        ));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
+
+/// A binding whose target is a member private to a person is still moved
+/// off that member by the three callers that are shown it: the host's own
+/// surface, an access administrator, and the member's owner. Each reassigns
+/// such a binding onto a name no member holds and reads the moved binding.
+#[tokio::test]
+async fn the_host_an_access_administrator_and_the_owner_move_a_binding_off_a_private_member()
+-> TestResult {
+    use crate::rpc::workgraph_methods::{WorkgraphSurface, handle_workgraph_method};
+    const MOB: &str = "private-workgraph-binding-recovery";
+    const ALICE: &str = "alice@example.test";
+    const ROOT: &str = "root@example.test";
+    let fixture = WorkgraphAudience::of(MOB).await?;
+    let administrators = AccessController::new(crate::access::AccessControlConfig {
+        enabled: true,
+        admins: vec![ROOT.into()],
+        ..Default::default()
+    })?;
+    administrators.record_agent_attributes(crate::access::AgentResourceAttributes {
+        identity: "alpha-side".to_string(),
+        agent_id: None,
+        role: Some("worker".to_string()),
+        labels: fixture.labels.clone(),
+    });
+    let administrator = administrators.view_for_caller(Some(ROOT), Some("root-key"));
+    let owner = fixture
+        .with_entry
+        .view_for_caller(Some(ALICE), Some(&fixture.owner));
+    assert!(
+        administrator.knows_agent("alpha-side")
+            && !administrator.hides_agent("alpha-side")
+            && owner.knows_agent("alpha-side")
+            && !owner.hides_agent("alpha-side"),
+        "control: the administrator's view and the owner's view show the member"
+    );
+    let callers = [
+        ("the host's own surface", WorkgraphSurface::HostStdin),
+        (
+            "an access administrator",
+            WorkgraphSurface::Console {
+                authenticated_principal: Some(ROOT),
+                person: None,
+                access: Some(&administrator),
+            },
+        ),
+        (
+            "the member's owner",
+            WorkgraphSurface::Console {
+                authenticated_principal: Some(ALICE),
+                person: None,
+                access: Some(&owner),
+            },
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (index, (who, surface)) in callers.into_iter().enumerate() {
+        // A reassignment needs a binding in the coordinate mode.
+        let goal = serde_json::to_value(
+            fixture
+                .service
+                .create_goal(serde_json::from_value(json!({
+                    "title": "A goal bound past the host's methods, to be moved",
+                    "target": {
+                        "kind": "owner",
+                        "owner_key": agent_owner_key(MOB, "alpha-side"),
+                    },
+                    "mode": "coordinate",
+                }))?)
+                .await?,
+        )?;
+        let free = format!("alpha-free-{index}");
+        let moved = handle_workgraph_method(
+            Some(&fixture.service),
+            &fixture.admission,
+            surface,
+            "meta/workgraph/attention/reassign",
+            &json!({
+                "binding_id": goal["attention"]["binding_id"],
+                "expected_revision": goal["attention"]["machine_state"]["revision"],
+                "target": { "kind": "identity", "identity": free },
+            }),
+        )
+        .await;
+        // The answer holds the binding as it was, superseded, and the
+        // binding that took its place.
+        let done = moved.as_ref().is_ok_and(|moved| {
+            moved["previous"]["status"]["state"] == json!("superseded")
+                && moved["attention"]["target"]
+                    .to_string()
+                    .contains(&format!("agent/{free}"))
+        });
+        println!("ROW: {who}: moved {done}");
+        if !done {
+            wrong.push(match &moved {
+                Ok(moved) => format!("{who} reads {moved}"),
+                Err(error) => format!("{who} reads {error:?}"),
+            });
+            // The binding still holds the member: no further goal can be
+            // stored onto it.
+            break;
+        }
+    }
+    println!("ROW: 3 callers, {} wrong", wrong.len());
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
+
+/// A write that names an item by its id is judged where it first looks the
+/// item up, by the judgment the reads use. For an item that names a member
+/// private to a person (here: claimed under that member's key), a caller
+/// who is not shown the member reads the item as an id no item holds, and
+/// reads, for an update, a claim, a release, a release at a stale
+/// revision, a close, a block and an added evidence (a plain one, and the
+/// two kinds the service refuses before it looks the item up), the answer
+/// the same request gives for an id no item holds. The owner whose view
+/// holds the member's entry writes to the item. Nothing else is written:
+/// the host's own surface then reads the item as the owner left it.
+#[tokio::test]
+async fn a_workgraph_write_naming_an_item_the_callers_reads_withhold_is_answered_as_for_no_item()
+-> TestResult {
+    use crate::rpc::workgraph_methods::{WorkgraphSurface, handle_workgraph_method};
+    const MOB: &str = "private-workgraph-item-writes";
+    const ALICE: &str = "alice@example.test";
+    let fixture = WorkgraphAudience::of(MOB).await?;
+    let host = async |method: &str, params: Value| {
+        handle_workgraph_method(
+            Some(&fixture.service),
+            &fixture.admission,
+            WorkgraphSurface::HostStdin,
+            method,
+            &params,
+        )
+        .await
+        .map_err(|error| format!("the host's {method}: {error:?}"))
+    };
+    // An item, claimed under the private member's key.
+    let created = host("meta/workgraph/create", json!({ "title": "An item" })).await?;
+    let id = created["item"]["id"]
+        .as_str()
+        .ok_or("the created item has an id")?
+        .to_string();
+    let claimed = host(
+        "meta/workgraph/claim",
+        json!({
+            "id": id,
+            "expected_revision": created["item"]["revision"],
+            "owner": agent_owner_key(MOB, "alpha-side"),
+        }),
+    )
+    .await?;
+    assert!(
+        claimed.to_string().contains("agent/alpha-side"),
+        "control: the item names the member: {claimed}"
+    );
+    // The owner, whose view holds the member's entry, writes to the item.
+    let owners = fixture
+        .with_entry
+        .view_for_caller(Some(ALICE), Some(&fixture.owner));
+    let added = handle_workgraph_method(
+        Some(&fixture.service),
+        &fixture.admission,
+        WorkgraphSurface::Console {
+            authenticated_principal: Some(ALICE),
+            person: None,
+            access: Some(&owners),
+        },
+        "meta/workgraph/evidence/add",
+        &json!({
+            "id": id,
+            "expected_revision": claimed["item"]["revision"],
+            "evidence": { "kind": "note", "id": "the-owners-note" },
+        }),
+    )
+    .await;
+    println!(
+        "ROW: the owner adds evidence to the item: {}",
+        added.is_ok()
+    );
+    let added = added.map_err(|error| format!("the owner's write is refused: {error:?}"))?;
+    let revision = added["item"]["revision"]
+        .as_u64()
+        .ok_or("the item has a revision")?;
+    let unknown_id = binding_id_no_binding_holds(&id);
+    let requests = |id: &str| {
+        vec![
+            (
+                "an update",
+                "meta/workgraph/update",
+                json!({ "id": id, "expected_revision": revision, "title": "Another title" }),
+            ),
+            (
+                "a claim",
+                "meta/workgraph/claim",
+                json!({ "id": id, "expected_revision": revision }),
+            ),
+            (
+                "a release",
+                "meta/workgraph/release",
+                json!({ "id": id, "expected_revision": revision }),
+            ),
+            (
+                "a release at a stale revision",
+                "meta/workgraph/release",
+                json!({ "id": id, "expected_revision": revision + 7 }),
+            ),
+            (
+                "a block",
+                "meta/workgraph/block",
+                json!({ "id": id, "expected_revision": revision }),
+            ),
+            (
+                "an added evidence",
+                "meta/workgraph/evidence/add",
+                json!({
+                    "id": id,
+                    "expected_revision": revision,
+                    "evidence": { "kind": "note", "id": "another-note" },
+                }),
+            ),
+            // The two kinds of evidence the service refuses of the request
+            // itself, before it looks the item up.
+            (
+                "an added evidence that carries execution provenance",
+                "meta/workgraph/evidence/add",
+                json!({
+                    "id": id,
+                    "expected_revision": revision,
+                    "evidence": {
+                        "kind": "note",
+                        "id": "an-execution-note",
+                        "execution_binding_id": "execution_1",
+                    },
+                }),
+            ),
+            (
+                "an added evidence of a completion kind",
+                "meta/workgraph/evidence/add",
+                json!({
+                    "id": id,
+                    "expected_revision": revision,
+                    "evidence": { "kind": "host_confirmation", "id": "a-confirmation" },
+                }),
+            ),
+            (
+                "a close",
+                "meta/workgraph/close",
+                json!({ "id": id, "expected_revision": revision, "status": "cancelled" }),
+            ),
+        ]
+    };
+    let views = [
+        (
+            "another person, no entry",
+            BOB,
+            fixture.no_entry.view_for_caller(Some(BOB), Some("bob-key")),
+        ),
+        (
+            "the owner, no entry",
+            ALICE,
+            fixture
+                .no_entry
+                .view_for_caller(Some(ALICE), Some(&fixture.owner)),
+        ),
+        (
+            "another person, the entry held",
+            BOB,
+            fixture
+                .with_entry
+                .view_for_caller(Some(BOB), Some("bob-key")),
+        ),
+    ];
+    let mut wrong = Vec::new();
+    let mut compared = 0usize;
+    for (who, subject, view) in &views {
+        let surface = WorkgraphSurface::Console {
+            authenticated_principal: Some(*subject),
+            person: None,
+            access: Some(view),
+        };
+        let answer = async |method: &str, params: &Value, spelled: &str| {
+            format!(
+                "{:?}",
+                handle_workgraph_method(
+                    Some(&fixture.service),
+                    &fixture.admission,
+                    surface,
+                    method,
+                    params,
+                )
+                .await
+            )
+            .replace(spelled, "<item>")
+        };
+        // The rule's condition: the item is read as an id no item holds.
+        let read = answer("meta/workgraph/get", &json!({ "id": id }), &id).await;
+        let absent = answer(
+            "meta/workgraph/get",
+            &json!({ "id": unknown_id }),
+            &unknown_id,
+        )
+        .await;
+        if read != absent || !absent.starts_with("Err(") {
+            wrong.push(format!(
+                "control: {who} reads the item as {read} where an id no item holds reads {absent}"
+            ));
+        }
+        for ((what, method, named), (_, _, unheld)) in
+            requests(&id).into_iter().zip(requests(&unknown_id))
+        {
+            let named = answer(method, &named, &id).await;
+            let unheld = answer(method, &unheld, &unknown_id).await;
+            compared += 1;
+            if named != unheld || !unheld.starts_with("Err(") {
+                wrong.push(format!(
+                    "{what}: {who} reads {named} where an id no item holds reads {unheld}"
+                ));
+            }
+        }
+    }
+    println!("ROW: {compared} answers compared, {} wrong", wrong.len());
+    for line in &wrong {
+        println!("ROW: {line}");
+    }
+    // Nothing else was written: the item stands as the owner left it, its
+    // revision and its evidence included.
+    let stands = host("meta/workgraph/get", json!({ "id": id })).await?;
+    if stands["item"] != added["item"] || !stands.to_string().contains("agent/alpha-side") {
+        wrong.push(format!(
+            "a request wrote something: the host reads {} where the owner left {}",
+            stands["item"], added["item"]
+        ));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
+
+/// The warnings a request writes are those of a request naming no member:
+/// for every member method, the warning lines the console writes while it
+/// answers a request naming a member hidden from its caller equal, name for
+/// name, the lines it writes for a name no member holds, and at least one
+/// method writes one.
+#[tokio::test]
+async fn a_request_naming_a_hidden_member_writes_the_warnings_of_one_naming_no_member() -> TestResult
+{
+    let (_temp_dir, runtime) = runtime("hidden-warns-as-absent").await?;
+    seeded_member(&runtime, "worker", "alpha", &[]).await?;
+    runtime.console_schedules().attach(
+        meerkat::ScheduleService::new(Arc::new(meerkat::MemoryScheduleStore::default())),
+        crate::schedule_wiring::ScheduleFiringHostBinding::external_driver(),
+    );
+    let alice = bearer(alice_claims());
+    let bob = bearer(bob_claims());
+    let forking = console_json_router_with_state(enforced_console(&runtime, None));
+    let forked = fork_on_console(&forking, Some(&alice), "alpha", "alpha-side").await;
+    assert!(forked["error"].is_null(), "{forked:#}");
+    let memory_dir = tempfile::tempdir()?;
+    let app = console_json_router_with_state(
+        fully_composed_console(&runtime, "alpha-side", memory_dir.path()).await?,
+    );
+
+    let mut differing = Vec::new();
+    let mut methods = 0usize;
+    let mut writing = 0usize;
+    for ((method, hidden), (_, absent)) in member_requests("alpha-side")
+        .into_iter()
+        .zip(member_requests("alpha-gone"))
+    {
+        let (_, hidden_log) = crate::test_diagnostics::capture_warnings(console_rpc_as(
+            &app,
+            Some(&bob),
+            method,
+            hidden,
+        ))
+        .await;
+        let (_, absent_log) = crate::test_diagnostics::capture_warnings(console_rpc_as(
+            &app,
+            Some(&bob),
+            method,
+            absent,
+        ))
+        .await;
+        let hidden_log = hidden_log.replace("alpha-side", "<name>");
+        let absent_log = absent_log.replace("alpha-gone", "<name>");
+        methods += 1;
+        if !absent_log.is_empty() {
+            writing += 1;
+        }
+        let same = hidden_log == absent_log;
+        println!("ROW: {method}: {}", if same { "same" } else { "differs" });
+        if !same {
+            println!("ROW: {method}: hidden {hidden_log}");
+            println!("ROW: {method}: absent {absent_log}");
+            differing.push(method);
+        }
+    }
+    println!(
+        "ROW: {methods} methods, {writing} write a warning for a name no member holds, {} differ: \
+         {differing:?}",
+        differing.len()
+    );
+    assert!(
+        writing > 0,
+        "control: at least one method writes a warning for a name no member holds"
+    );
+    assert!(
+        differing.is_empty(),
+        "the warnings written for a hidden member differ from those for a name no member holds: \
+         {differing:?}"
+    );
+    Ok(())
+}
+
+/// The same refusal for a private side chat whose name is not its own
+/// member id (`team:alpha-side`, seated as `mk--team_calpha-side`): named
+/// in the identity form, it is refused to its owner on a goal, on a
+/// reassignment and on a break-glass reassignment (`-32602`,
+/// `private_member_workgraph_target`). The identity form takes a name: the
+/// member's encoded id in it is refused as invalid params on all three.
+/// Nothing is bound to the side chat, and the shared member's binding
+/// stays where it was.
+#[tokio::test]
+async fn a_workgraph_binding_on_a_private_side_chat_whose_name_is_not_its_member_id_is_refused()
+-> TestResult {
+    const MOB: &str = "private-workgraph-owner-member-id";
+    const SIDE: &str = "team:alpha-side";
+    const SIDE_MEMBER_ID: &str = "mk--team_calpha-side";
+    let (_state, runtime, app) = signed_in_unified_runtime(MOB).await?;
+    let alice = bearer(alice_claims());
+    let forked = fork_on_console(&app, Some(&alice), "alpha", SIDE).await;
+    assert!(forked["error"].is_null(), "{forked:#}");
+    assert!(
+        runtime
+            .mob_handle()
+            .get_member(&AgentIdentity::from(SIDE_MEMBER_ID))
+            .await?
+            .is_some(),
+        "the side chat is seated under its member id"
+    );
+
+    let shared = console_rpc_as(
+        &app,
+        Some(&alice),
+        "meta/workgraph/goal/create",
+        json!({
+            "title": "Alice's goal for the shared agent",
+            "target": { "kind": "identity", "identity": "alpha" },
+        }),
+    )
+    .await;
+    assert!(
+        shared["error"].is_null(),
+        "a shared member takes a goal: {shared:#}"
+    );
+    let binding_id = shared["result"]["attention"]["binding_id"].clone();
+    let revision = shared["result"]["item"]["revision"].clone();
+
+    let private_refusal = |answer: &Value| {
+        answer["error"]["code"] == json!(-32602)
+            && answer["error"]["data"]["kind"] == json!("private_member_workgraph_target")
+    };
+    let encoded_refusal = |answer: &Value| {
+        answer["error"]["code"] == json!(-32602)
+            && answer["error"]["data"].is_null()
+            && answer["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("reserved encoded roster-id namespace"))
+    };
+    // The side chat by its name, and by its encoded id.
+    for (identity, by_name) in [(SIDE, true), (SIDE_MEMBER_ID, false)] {
+        let refused = |answer: &Value| {
+            if by_name {
+                private_refusal(answer)
+            } else {
+                encoded_refusal(answer)
+            }
+        };
+        let target = json!({ "kind": "identity", "identity": identity });
+        let created = console_rpc_as(
+            &app,
+            Some(&alice),
+            "meta/workgraph/goal/create",
+            json!({ "title": "Alice's goal for their side chat", "target": target }),
+        )
+        .await;
+        assert!(
+            refused(&created),
+            "the owner's goal aimed at their private side chat as {identity} is refused: \
+             {created:#}"
+        );
+        let reassigned = console_rpc_as(
+            &app,
+            Some(&alice),
+            "meta/workgraph/attention/reassign",
+            json!({ "binding_id": binding_id, "expected_revision": revision, "target": target }),
+        )
+        .await;
+        assert!(
+            refused(&reassigned),
+            "the owner's reassignment onto their private side chat as {identity} is refused: \
+             {reassigned:#}"
+        );
+        let broken = console_rpc_as(
+            &app,
+            Some(&alice),
+            "meta/workgraph/attention/break_glass_reassign",
+            json!({
+                "binding_id": binding_id,
+                "expected_revision": revision,
+                "reason": "the shared agent is wedged",
+                "target": target,
+            }),
+        )
+        .await;
+        assert!(
+            refused(&broken),
+            "the owner's break-glass reassignment onto their private side chat as {identity} \
+             is refused: {broken:#}"
+        );
+    }
+
+    let listed = console_rpc_as(
+        &app,
+        Some(&alice),
+        "meta/workgraph/attention/list",
+        json!({}),
+    )
+    .await;
+    let bound = listed["result"]["attention"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(
+        bound.len(),
+        1,
+        "only the shared member is bound: {listed:#}"
+    );
+    assert_eq!(bound[0]["binding_id"], binding_id);
+    assert_eq!(bound[0]["target"], shared["result"]["attention"]["target"]);
     Ok(())
 }
 
@@ -7409,6 +10224,348 @@ async fn the_hosts_own_member_creation_takes_a_role_label() -> TestResult {
             .get("role"),
         Some(&"team".to_string()),
         "the SDK gateway's ensure_member seats the member with the host's label"
+    );
+    Ok(())
+}
+
+/// `meta/input_facts` reads the notice and acknowledgement facts of an input
+/// from one of the identity's own sessions, so it needs the per-agent view
+/// grant on that identity, exactly as `meta/send_status` does: an unmapped
+/// method would be exempt from the access gate and advertised to every
+/// caller.
+#[test]
+fn input_facts_is_gated_by_the_agent_view_grant_on_its_identity() {
+    let identity = "personal:alice";
+    let params = json!({
+        "identity": identity,
+        "session_id": "019a0000-0000-7000-8000-000000000000",
+        "input_id": "019a0000-0000-7000-8000-000000000001",
+    });
+    assert_eq!(
+        console_rpc_access_requirements("meta/input_facts", &params),
+        Some(vec![(
+            ACTION_AGENT_VIEW,
+            ConsoleRequirementTarget::from(identity)
+        )]),
+    );
+    assert_eq!(
+        console_rpc_access_requirements("meta/input_facts", &params),
+        console_rpc_access_requirements("meta/send_status", &params),
+        "input_facts and send_status must carry identical access requirements"
+    );
+}
+
+/// A caller a private member is hidden from is answered by
+/// `meta/input_facts` exactly as by `meta/send_status` for the same member
+/// and the same parameters: the two whole answers are equal with nothing
+/// replaced, so the read tells such a caller nothing the status read does
+/// not. The member's owner is answered by the read itself: for a session the
+/// member never had, with the status read's own refusal.
+#[tokio::test]
+async fn input_facts_answers_a_hidden_member_as_send_status_does() -> TestResult {
+    let (_temp_dir, runtime) = runtime("hidden-input-facts").await?;
+    seeded_member(&runtime, "worker", "alpha", &[]).await?;
+    let alice = bearer(alice_claims());
+    let bob = bearer(bob_claims());
+    let forking = console_json_router_with_state(enforced_console(&runtime, None));
+    let forked = fork_on_console(&forking, Some(&alice), "alpha", "alpha-side").await;
+    assert!(forked["error"].is_null(), "{forked:#}");
+    let memory_dir = tempfile::tempdir()?;
+    let app = console_json_router_with_state(
+        fully_composed_console(&runtime, "alpha-side", memory_dir.path()).await?,
+    );
+    let params = json!({
+        "identity": "alpha-side",
+        "session_id": "01a1b8c0-96e4-71d4-8671-d7a73527e863",
+        "input_id": "00000000-0000-4000-8000-000000000001",
+    });
+
+    let hidden_status = console_rpc_as(&app, Some(&bob), "meta/send_status", params.clone()).await;
+    let hidden_facts = console_rpc_as(&app, Some(&bob), "meta/input_facts", params.clone()).await;
+    assert!(
+        !hidden_status["error"].is_null(),
+        "control: the status read refuses a caller the member is hidden from: {hidden_status:#}"
+    );
+    assert_eq!(
+        hidden_facts.to_string(),
+        hidden_status.to_string(),
+        "meta/input_facts answers a caller the member is hidden from as meta/send_status does"
+    );
+
+    let owners_status =
+        console_rpc_as(&app, Some(&alice), "meta/send_status", params.clone()).await;
+    let owners_facts = console_rpc_as(&app, Some(&alice), "meta/input_facts", params).await;
+    assert_ne!(
+        owners_status.to_string(),
+        hidden_status.to_string(),
+        "control: the status read answers the member's owner for the member: {owners_status:#}"
+    );
+    assert!(
+        !owners_status["error"].is_null(),
+        "control: the member never had the session: {owners_status:#}"
+    );
+    assert_eq!(
+        owners_facts["error"], owners_status["error"],
+        "meta/input_facts refuses a session the member never had as meta/send_status does: \
+         {owners_facts:#}"
+    );
+    Ok(())
+}
+
+/// The console advertises `meta/input_facts` where it advertises
+/// `meta/send_status`: with an identity runtime, and not without one.
+#[tokio::test]
+async fn the_console_advertises_input_facts_where_it_advertises_send_status() -> TestResult {
+    let (_temp_dir, runtime) = runtime("advertised-input-facts").await?;
+    seeded_member(&runtime, "worker", "alpha", &[]).await?;
+    let alice = bearer(alice_claims());
+    let without_identities = console_json_router_with_state(enforced_console(&runtime, None));
+    let forked = fork_on_console(&without_identities, Some(&alice), "alpha", "alpha-side").await;
+    assert!(forked["error"].is_null(), "{forked:#}");
+    let memory_dir = tempfile::tempdir()?;
+    let with_identities = console_json_router_with_state(
+        fully_composed_console(&runtime, "alpha-side", memory_dir.path()).await?,
+    );
+    for (console, app, served) in [
+        ("with an identity runtime", &with_identities, true),
+        ("without an identity runtime", &without_identities, false),
+    ] {
+        let capabilities = console_rpc_as(app, Some(&alice), "meta/capabilities", json!({})).await;
+        let methods = capabilities["result"]["methods"]
+            .as_array()
+            .ok_or("the capabilities list the methods")?;
+        let advertised = |method: &str| methods.iter().any(|candidate| candidate == method);
+        assert_eq!(
+            advertised("meta/send_status"),
+            served,
+            "control: a console {console}: {methods:?}"
+        );
+        assert_eq!(
+            advertised("meta/input_facts"),
+            served,
+            "a console {console} advertises meta/input_facts as it does meta/send_status: \
+             {methods:?}"
+        );
+    }
+    Ok(())
+}
+
+/// A console schedule defines a later send, and a later send carries no
+/// urgent notice: a schedule created with `"notice": "urgent"` is refused as
+/// invalid params, naming the parameter, and no schedule is defined, so the
+/// content is never sent later as ordinary work.
+#[tokio::test]
+async fn a_console_schedule_refuses_a_notice_and_defines_nothing() -> TestResult {
+    let (_temp_dir, runtime) = runtime("schedule-refuses-a-notice").await?;
+    seeded_member(&runtime, "worker", "alpha", &[]).await?;
+    runtime.console_schedules().attach(
+        meerkat::ScheduleService::new(Arc::new(meerkat::MemoryScheduleStore::default())),
+        crate::schedule_wiring::ScheduleFiringHostBinding::external_driver(),
+    );
+    let alice = bearer(alice_claims());
+    let forking = console_json_router_with_state(enforced_console(&runtime, None));
+    let forked = fork_on_console(&forking, Some(&alice), "alpha", "alpha-side").await;
+    assert!(forked["error"].is_null(), "{forked:#}");
+    let memory_dir = tempfile::tempdir()?;
+    let app = console_json_router_with_state(
+        fully_composed_console(&runtime, "alpha-side", memory_dir.path()).await?,
+    );
+
+    let refused = console_rpc_as(
+        &app,
+        Some(&alice),
+        "meta/schedule/create",
+        json!({
+            "identity": "alpha-side",
+            "content": "Stop the rollout.",
+            "trigger": {
+                "type": "interval",
+                "start_at_utc": (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339(),
+                "every_seconds": 3600,
+            },
+            "name": "Urgent later",
+            "notice": "urgent",
+        }),
+    )
+    .await;
+    assert_eq!(
+        refused["error"]["code"],
+        json!(-32602),
+        "a schedule with a notice is refused: {refused:#}"
+    );
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("notice")),
+        "the refusal names the parameter: {refused:#}"
+    );
+    let listed = console_rpc_as(
+        &app,
+        Some(&alice),
+        "meta/schedule/list",
+        json!({ "identity": "alpha-side" }),
+    )
+    .await;
+    assert!(listed["error"].is_null(), "{listed:#}");
+    assert!(
+        !listed.to_string().contains("Urgent later"),
+        "the refused schedule is not defined: {listed:#}"
+    );
+    Ok(())
+}
+
+/// A change of a console schedule carries no urgent notice either: an update
+/// with `"notice": "urgent"` is refused as invalid params, naming the
+/// parameter, and the schedule keeps the content and the name it had. The
+/// same update without the parameter changes them.
+#[tokio::test]
+async fn a_console_schedule_update_refuses_a_notice_and_changes_nothing() -> TestResult {
+    let (_temp_dir, runtime) = runtime("schedule-update-refuses-a-notice").await?;
+    seeded_member(&runtime, "worker", "alpha", &[]).await?;
+    runtime.console_schedules().attach(
+        meerkat::ScheduleService::new(Arc::new(meerkat::MemoryScheduleStore::default())),
+        crate::schedule_wiring::ScheduleFiringHostBinding::external_driver(),
+    );
+    let alice = bearer(alice_claims());
+    let forking = console_json_router_with_state(enforced_console(&runtime, None));
+    let forked = fork_on_console(&forking, Some(&alice), "alpha", "alpha-side").await;
+    assert!(forked["error"].is_null(), "{forked:#}");
+    let memory_dir = tempfile::tempdir()?;
+    let app = console_json_router_with_state(
+        fully_composed_console(&runtime, "alpha-side", memory_dir.path()).await?,
+    );
+    let created = console_rpc_as(
+        &app,
+        Some(&alice),
+        "meta/schedule/create",
+        json!({
+            "identity": "alpha-side",
+            "content": "Post the morning summary.",
+            "trigger": {
+                "type": "interval",
+                "start_at_utc": (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339(),
+                "every_seconds": 3600,
+            },
+            "name": "Morning summary",
+        }),
+    )
+    .await;
+    assert!(created["error"].is_null(), "{created:#}");
+    let schedule_id = created["result"]["schedule_id"].clone();
+    assert!(schedule_id.is_string(), "{created:#}");
+    let listed = || async {
+        console_rpc_as(
+            &app,
+            Some(&alice),
+            "meta/schedule/list",
+            json!({ "identity": "alpha-side" }),
+        )
+        .await
+        .to_string()
+    };
+
+    let refused = console_rpc_as(
+        &app,
+        Some(&alice),
+        "meta/schedule/update",
+        json!({
+            "identity": "alpha-side",
+            "schedule_id": schedule_id,
+            "content": "Stop the rollout.",
+            "name": "Urgent later",
+            "notice": "urgent",
+        }),
+    )
+    .await;
+    assert_eq!(
+        refused["error"]["code"],
+        json!(-32602),
+        "an update with a notice is refused: {refused:#}"
+    );
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("notice")),
+        "the refusal names the parameter: {refused:#}"
+    );
+    let after_the_refusal = listed().await;
+    assert!(
+        after_the_refusal.contains("Morning summary")
+            && !after_the_refusal.contains("Urgent later"),
+        "the schedule is what it was: {after_the_refusal}"
+    );
+
+    let changed = console_rpc_as(
+        &app,
+        Some(&alice),
+        "meta/schedule/update",
+        json!({
+            "identity": "alpha-side",
+            "schedule_id": schedule_id,
+            "content": "Post the evening summary.",
+            "name": "Evening summary",
+        }),
+    )
+    .await;
+    assert!(
+        changed["error"].is_null(),
+        "control: the same update without the parameter is taken: {changed:#}"
+    );
+    assert!(
+        listed().await.contains("Evening summary"),
+        "control: the update changed the schedule"
+    );
+    Ok(())
+}
+
+/// A recovery of a Console send takes the send's identity, origin and key
+/// and nothing else: a recovery that carries `notice` is refused as invalid
+/// params, naming the field, where the same recovery without it is answered
+/// by the method (no send of the caller has the key). A recovery therefore
+/// never reads a notice mark, and none can be offered to it.
+#[tokio::test]
+async fn a_console_send_recovery_refuses_a_notice_field() -> TestResult {
+    let (_temp_dir, runtime) = runtime("recovery-refuses-a-notice").await?;
+    seeded_member(&runtime, "worker", "alpha", &[]).await?;
+    let alice = bearer(alice_claims());
+    let forking = console_json_router_with_state(enforced_console(&runtime, None));
+    let forked = fork_on_console(&forking, Some(&alice), "alpha", "alpha-side").await;
+    assert!(forked["error"].is_null(), "{forked:#}");
+    let memory_dir = tempfile::tempdir()?;
+    let app = console_json_router_with_state(
+        fully_composed_console(&runtime, "alpha-side", memory_dir.path()).await?,
+    );
+    let recovery = json!({
+        "identity": "alpha-side",
+        "origin": "console",
+        "idempotency_key": "never-sent",
+    });
+
+    let unmarked = console_rpc_as(
+        &app,
+        Some(&alice),
+        "meta/console/recover_send",
+        recovery.clone(),
+    )
+    .await;
+    assert_eq!(
+        unmarked["error"]["data"]["kind"],
+        json!("send_not_found"),
+        "control: the method answers a recovery without the field: {unmarked:#}"
+    );
+    let mut marked = recovery;
+    marked["notice"] = json!("urgent");
+    let refused = console_rpc_as(&app, Some(&alice), "meta/console/recover_send", marked).await;
+    assert_eq!(
+        refused["error"]["code"],
+        json!(-32602),
+        "a recovery with a notice field is refused: {refused:#}"
+    );
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("notice")),
+        "the refusal names the field: {refused:#}"
     );
     Ok(())
 }

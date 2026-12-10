@@ -48,7 +48,9 @@ use meerkat_mob::{EntryStanding, IdentityEntryRead, MobDefinition, ProfileName};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
-// This file uses the helper's check of a shutdown report only, not its wait.
+// This file uses the helper's check of a shutdown report, not its wait. One
+// reading of the lock table is taken only after the offline reset row's probe
+// has been refused, never before a probe.
 #[allow(dead_code)]
 #[path = "support/custody_wait.rs"]
 mod custody_wait;
@@ -1129,6 +1131,260 @@ async fn a_send_to_an_identity_created_at_runtime_awaiting_its_preparation_is_re
     rig.shutdown().await;
 }
 
+/// A created agent that awaits its host's preparation reads broken in the
+/// bootstrap status after a roster pass, with that cause: Core holds no
+/// member of it, and the pass does not end the wait. Once its host settles
+/// the preparation, Core seats the agent's member in a step of its own. The
+/// lifecycle projection reaches that seat in Core's journal, and the entry
+/// reads active with no further pass and no use of the agent.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_created_agent_reads_active_once_its_preparation_is_settled_with_no_pass_and_no_use() {
+    use meerkat_meta::identity_first::IdentityBootstrapState;
+
+    let temp = tempfile::tempdir().unwrap();
+    let rig = boot(temp.path(), &fresh_mob_id()).await;
+    rig.create_request(
+        meerkat_mob::CreatedIdentityRequest::new(created_spec(CREATED))
+            .with_preparation(meerkat_mob::IdentityPreparationMode::Required),
+        CREATED,
+    )
+    .await;
+    rig.roster_pass().await;
+    let identities = rig
+        .runtime
+        .identity_runtime()
+        .expect("identity runtime installed");
+    let met = identities.identity_bootstrap_status();
+    let entry = met
+        .identities
+        .get(&id(CREATED))
+        .unwrap_or_else(|| panic!("the pass tracks the created agent: {met:?}"));
+    assert_eq!(
+        entry.state,
+        IdentityBootstrapState::Broken,
+        "the pass settles the agent broken while it awaits its preparation: {met:?}"
+    );
+    assert!(
+        entry
+            .error
+            .as_deref()
+            .is_some_and(|cause| cause.contains("preparation")),
+        "the broken entry names the preparation the agent awaits: {met:?}"
+    );
+
+    // The host settles the preparation: Core's own step seats the member. No
+    // roster pass follows, and nothing is sent to the agent.
+    let settled = rig
+        .runtime
+        .mob_handle()
+        .settle_identity_preparation(
+            meerkat_mob::IdentityPreparationSettle::new(
+                operation(&format!("settle-{CREATED}")),
+                meerkat_mob::IdentityChangeRequesterInput::host_operator("console"),
+                CREATED,
+            ),
+            allow(),
+        )
+        .await
+        .map(|settled| settled.change);
+    assert!(
+        matches!(
+            settled,
+            Ok(meerkat_mob::IdentityChangeOutcome::Committed { .. })
+        ),
+        "the host settles the preparation: {settled:?}"
+    );
+
+    let healed = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let status = identities.identity_bootstrap_status();
+            if status
+                .identities
+                .get(&id(CREATED))
+                .is_some_and(|entry| entry.state == IdentityBootstrapState::Active)
+            {
+                return status;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "the agent's entry does not read active after its preparation was settled (Core \
+             holds its member seated: {}): {:?}",
+            rig.seated(CREATED),
+            identities.identity_bootstrap_status()
+        )
+    });
+    let entry = &healed.identities[&id(CREATED)];
+    assert_eq!(
+        (entry.error.as_deref(), healed.counts.broken),
+        (None, 0),
+        "the active entry carries no cause: {healed:?}"
+    );
+    rig.shutdown().await;
+}
+
+/// A host customizer that refuses every build of the agent `name` while
+/// `refusing` reads true, and changes no build.
+struct RefusingBuildsWhile {
+    name: &'static str,
+    refusing: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait]
+impl AgentCustomizer for RefusingBuildsWhile {
+    async fn customize_build(
+        &self,
+        _context: &AgentBuildContext,
+        spec: &DurableAgentSpec,
+        _draft: &mut AgentBuildDraft,
+    ) -> Result<(), CustomizerError> {
+        if spec.identity.as_str() == self.name && self.refusing.load(Ordering::SeqCst) {
+            return Err(CustomizerError::BuildFailed(
+                "the host refuses this build for now".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// A created agent whose first message did not start is owed its seat: its
+/// create commits, Core holds no member of it, and after a roster pass the
+/// bootstrap status reads it broken with that cause. Once the build can
+/// succeed, Core is asked to seat what it owes (the step every later change
+/// of the mob's identities drives, and a start runs) and seats the agent's
+/// member in a step of its own. The lifecycle projection reaches that seat
+/// in Core's journal, and the entry reads active with no further pass and no
+/// use of the agent by its host; the first message has run once when it is
+/// read again after a short quiet time.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_created_agent_reads_active_once_core_makes_the_seat_it_owed_with_no_pass_and_no_use() {
+    use meerkat_meta::identity_first::IdentityBootstrapState;
+
+    const KICKOFF: &str = "OWED-SEAT-KICKOFF";
+    let owed_seat = |rig: &Rig| {
+        matches!(
+            rig.runtime
+                .mob_handle()
+                .identity_entry(&meerkat_mob::AgentIdentity::from(CREATED)),
+            Ok(IdentityEntryRead::Entry(entry))
+                if entry.standing
+                    == EntryStanding::Unseated(meerkat_mob::UnseatedEntryCause::SeatOwed)
+        )
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let host = Arc::new(RefusingBuildsWhile {
+        name: CREATED,
+        refusing: std::sync::atomic::AtomicBool::new(true),
+    });
+    let mut rig = boot_with(
+        temp.path(),
+        &fresh_mob_id(),
+        Some(Arc::clone(&host) as Arc<dyn AgentCustomizer>),
+    )
+    .await;
+    // The host refuses the build of the agent's first message: the create
+    // commits, and the agent is owed its seat.
+    rig.create_request(
+        meerkat_mob::CreatedIdentityRequest::new(
+            created_spec(CREATED)
+                .with_initial_message(meerkat_core::ContentInput::Text(KICKOFF.to_string())),
+        ),
+        CREATED,
+    )
+    .await;
+    assert!(owed_seat(&rig), "the agent is owed its seat");
+
+    rig.roster_pass().await;
+    let identities = rig
+        .runtime
+        .identity_runtime()
+        .expect("identity runtime installed");
+    let met = identities.identity_bootstrap_status();
+    let entry = met
+        .identities
+        .get(&id(CREATED))
+        .unwrap_or_else(|| panic!("the pass tracks the created agent: {met:?}"));
+    assert_eq!(
+        entry.state,
+        IdentityBootstrapState::Broken,
+        "the pass settles the agent broken while Core owes it its seat: {met:?}"
+    );
+    assert!(
+        entry
+            .error
+            .as_deref()
+            .is_some_and(|cause| cause.contains("owes the identity its seat")),
+        "the broken entry names the seat Core owes the agent: {met:?}"
+    );
+    assert!(
+        owed_seat(&rig) && rig.request_with(KICKOFF).is_none(),
+        "the pass seated nothing and nothing was built"
+    );
+
+    // The build can succeed now, and Core is asked to seat what it owes: its
+    // own step seats the member. No roster pass follows, and the host uses
+    // no door of the agent.
+    host.refusing.store(false, Ordering::SeqCst);
+    let still_owed = rig
+        .runtime
+        .mob_handle()
+        .seat_owed_store_owned_identities()
+        .await;
+    assert!(
+        still_owed.is_empty(),
+        "Core seats the agent it owed a seat: {still_owed:?}"
+    );
+
+    let healed = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let status = identities.identity_bootstrap_status();
+            if status
+                .identities
+                .get(&id(CREATED))
+                .is_some_and(|entry| entry.state == IdentityBootstrapState::Active)
+            {
+                return status;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "the agent's entry does not read active after Core made the seat it owed (Core \
+             holds its member seated: {}): {:?}",
+            rig.seated(CREATED),
+            identities.identity_bootstrap_status()
+        )
+    });
+    let entry = &healed.identities[&id(CREATED)];
+    assert_eq!(
+        (entry.error.as_deref(), healed.counts.broken),
+        (None, 0),
+        "the active entry carries no cause: {healed:?}"
+    );
+    assert!(
+        rig.asked(KICKOFF).await,
+        "the seat Core made is embodied: the agent's first message runs"
+    );
+    // Read again after a short quiet time: a second run of the first message
+    // would have reached the model by then.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        rig.requests()
+            .iter()
+            .filter(|request| request.contains(KICKOFF))
+            .count(),
+        1,
+        "the first message has run once"
+    );
+    rig.shutdown().await;
+}
+
 /// The governed door (a trusted host's governed input, the door Connect's
 /// governed submit uses) registers an identity created at runtime from its
 /// row first, as the other delivery doors do: the input reaches the host's
@@ -1320,6 +1576,125 @@ async fn a_member_core_wakes_registers_its_identity_created_at_runtime_from_its_
     rig.shutdown().await;
 }
 
+/// One reading of the kernel's lock table for the execution custody of the
+/// runtime store in `state` (`support/custody_wait.rs`): `Some(true)` when
+/// the table names a holder, `Some(false)` when it names none, `None` when
+/// it could not be read.
+fn custody_snapshot(state: &Path) -> Option<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut custody = state
+            .join(meerkat_meta::storage_layout::RUNTIME_DB_FILE_NAME)
+            .into_os_string();
+        custody.push(".execution-custody");
+        custody_wait::custody_holder_named(Path::new(&custody))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = state;
+        None
+    }
+}
+
+/// A [`custody_snapshot`] in words. "Unavailable" is kept apart from "no
+/// holder observed". Neither says there was no holder: one reading can miss
+/// a held entry, and a table that cannot name the file reads as no holder.
+fn snapshot_words(snapshot: Option<bool>) -> &'static str {
+    match snapshot {
+        Some(true) => "a holder of the execution custody was named",
+        Some(false) => "no holder of the execution custody was observed",
+        None => "unavailable: the lock table could not be read",
+    }
+}
+
+/// The environment variable by which a hosted job names its summary file.
+const JOB_SUMMARY: &str = "GITHUB_STEP_SUMMARY";
+
+/// The line a refused offline reset leaves in a job summary: the row, that
+/// its reset made at once was refused, and the one snapshot of the lock
+/// table with the time from the drop of the runtime to it.
+fn refused_reset_line(row: &str, taken: Duration, snapshot: Option<bool>) -> String {
+    format!(
+        "- reopen diagnostic: `{row}`: the offline reset, made at once after the runtime was \
+         dropped, was refused; one snapshot of the lock table, taken {} ms after the drop: {}\n",
+        taken.as_millis(),
+        snapshot_words(snapshot)
+    )
+}
+
+fn append_line(file: &Path, line: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+
+    std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(file)?
+        .write_all(line.as_bytes())
+}
+
+/// What the offline reset row does when its reset, made at once, is refused:
+/// it takes one snapshot, and the row then fails with the text it always
+/// had, followed by it.
+///
+/// The snapshot is one reading of the kernel's lock table: whether it names
+/// a holder of the runtime's execution custody, without the holder's
+/// identity and without any line of the table. It is best effort: nothing
+/// waits, nothing is read a second time, and the reset is not tried again.
+/// Where the environment names a job summary file ([`JOB_SUMMARY`]) the
+/// line of [`refused_reset_line`] is appended to it; a line that cannot be
+/// written is said on stderr, and the row fails either way. Nothing here can
+/// make the row pass.
+///
+/// The snapshot says what the table showed at one moment after the refusal,
+/// and when that moment was. It does not say how long the custody was held,
+/// who held it, or why.
+fn observe_refused_reset(row: &str, state: &Path, dropped: std::time::Instant) -> String {
+    let snapshot = custody_snapshot(state);
+    let taken = dropped.elapsed();
+    if let Some(summary) = std::env::var_os(JOB_SUMMARY).filter(|path| !path.is_empty()) {
+        let line = refused_reset_line(row, taken, snapshot);
+        if let Err(error) = append_line(Path::new(&summary), &line) {
+            eprintln!("reopen diagnostic: the job summary did not take the line ({error}): {line}");
+        }
+    }
+    format!(
+        "\nreopen diagnostic: the offline reset, made at once, was refused; one snapshot of the \
+         kernel's lock table, taken {taken:?} after the runtime was dropped: {}",
+        snapshot_words(snapshot)
+    )
+}
+
+/// The line a refused offline reset leaves in a job summary
+/// ([`observe_refused_reset`]) is one line appended to the file: what the
+/// file holds already stays, and the line names the row, the refusal, the
+/// snapshot and the time from the drop to it. An unreadable table and a
+/// table that names no holder read differently.
+#[test]
+fn a_refused_offline_reset_appends_one_line_to_a_job_summary() {
+    let dir = tempfile::tempdir().unwrap();
+    let summary = dir.path().join("summary.md");
+    std::fs::write(&summary, "an earlier line\n").unwrap();
+    for snapshot in [Some(true), Some(false), None] {
+        append_line(
+            &summary,
+            &refused_reset_line("a_reset_row", Duration::from_millis(37), snapshot),
+        )
+        .unwrap();
+    }
+    let start = "- reopen diagnostic: `a_reset_row`: the offline reset, made at once after the \
+                 runtime was dropped, was refused; one snapshot of the lock table, taken 37 ms \
+                 after the drop: ";
+    assert_eq!(
+        std::fs::read_to_string(&summary).unwrap(),
+        format!(
+            "an earlier line\n\
+             {start}a holder of the execution custody was named\n\
+             {start}no holder of the execution custody was observed\n\
+             {start}unavailable: the lock table could not be read\n"
+        )
+    );
+}
+
 /// The offline identity reset (`meta_gateway identity-reset`) resets a
 /// store-owned identity as any identity: it leaves its row in the first-boot
 /// manifest, and the next start's roster pass carries it out. After that
@@ -1344,17 +1719,32 @@ async fn an_offline_identity_reset_gives_a_store_owned_identity_a_fresh_life_at_
     // member, dropping the runtime releases it at once. So the shutdown's
     // report is read first: a teardown that did not settle fails the row
     // there, before any probe.
+    //
+    // The probe stays at once: between the drop and the reset there is one
+    // clock reading and nothing else. Only when the reset is refused does the
+    // row take one snapshot of the lock table ([`observe_refused_reset`]); it
+    // then fails with the text below as before, followed by the snapshot.
     rig.shutdown_settled_for_reopen().await;
+    let dropped = std::time::Instant::now();
 
     let report = meerkat_meta::storage_migrate_native::reset_identity(
         &meerkat_meta::storage_migrate_native::IdentityResetRequest::new(temp.path(), CREATED)
             .with_apply(),
     )
     .await;
+    let observed = if report.refusal.is_some() {
+        observe_refused_reset(
+            "an_offline_identity_reset_gives_a_store_owned_identity_a_fresh_life_at_the_next_start",
+            temp.path(),
+            dropped,
+        )
+    } else {
+        String::new()
+    };
     assert!(
         report.refusal.is_none() && report.written,
         "the teardown reported settled and the runtime is dropped: the offline reset takes the \
-         store-owned identity and writes its row: {report:?}"
+         store-owned identity and writes its row: {report:?}{observed}"
     );
     let manifest = temp.path().join("storage-migrate-native.first-boot.json");
     assert!(manifest.exists(), "the first-boot manifest holds the row");
@@ -2833,6 +3223,9 @@ impl Rig {
             .unwrap_or_else(|| panic!("{name} is bound to a session"));
         let session_id =
             meerkat_core::types::SessionId::parse(&session).expect("the member's session id");
+        // The strict read below refuses while the turn's own run is not yet
+        // committed: wait for that turn first.
+        self.turn_settled(name, marker, &session_id).await;
         let stored = meerkat_mob::MobSessionService::load_persisted_session(
             &**self
                 .runtime
@@ -2865,6 +3258,125 @@ impl Rig {
             tool: offers_tool(&rendered),
         }
     }
+
+    /// Wait, bounded, until the turn `marker` of `name` settled in
+    /// `session`: its run's boundary commit applied. The wait is the one
+    /// `meta_instruction_append.rs` makes after each turn (`Rig::settled`
+    /// there), copied here because the two rigs share no module.
+    async fn turn_settled(
+        &self,
+        name: &str,
+        marker: &str,
+        session: &meerkat_core::types::SessionId,
+    ) {
+        let deadline = tokio::time::Instant::now() + TURN_BOUND;
+        loop {
+            let unsettled = match self.turn_committed(name, marker, session).await {
+                Ok(()) => return,
+                Err(unsettled) => unsettled,
+            };
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{name}: the wait for the turn {marker:?} to settle in the session {session} \
+                 ran out after {TURN_BOUND:?}: {unsettled}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Whether `session`'s committed transcript holds the row that carries
+    /// `marker`, whatever its role, and an assistant row after that row;
+    /// otherwise what it holds. A run's rows stand ahead of the committed
+    /// snapshot until its boundary commit, and this read serves only that
+    /// snapshot, so the answer to `marker` is in it once that turn's run
+    /// committed its boundary, and not before.
+    ///
+    /// Only this yes or no leaves the read: the session it reads is dropped
+    /// here, and no assertion of a row reads it.
+    ///
+    /// Three answers of the read are no answer about the transcript. The
+    /// typed transcript revision conflict is what this read answers when a
+    /// writer of the session commits between its store reads on every
+    /// attempt it makes: the turn is not settled yet, and the wait reads
+    /// again. Any other error fails the row at once, and so does a session
+    /// that is not stored: a created session's first boundary is stored
+    /// before its first turn can run.
+    async fn turn_committed(
+        &self,
+        name: &str,
+        marker: &str,
+        session: &meerkat_core::types::SessionId,
+    ) -> Result<(), String> {
+        let read = meerkat_mob::MobSessionService::load_persisted_session_tolerating_tail(
+            &**self
+                .runtime
+                .mob_runtime()
+                .session_service()
+                .expect("the runtime's session service"),
+            session,
+        )
+        .await;
+        let committed = match read {
+            Ok(Some(committed)) => committed,
+            Ok(None) => panic!(
+                "{name}: no committed session {session} is stored while the turn {marker:?} \
+                 settles"
+            ),
+            Err(error) if is_transcript_revision_conflict(&error) => {
+                return Err(format!(
+                    "the committed read met a writer of the session on every attempt: {error}"
+                ));
+            }
+            Err(error) => panic!(
+                "{name}: the committed session {session} does not read while the turn \
+                 {marker:?} settles: {error:?}"
+            ),
+        };
+        let rows = committed.messages();
+        let asked = rows
+            .iter()
+            .position(|row| {
+                serde_json::to_string(row)
+                    .expect("a transcript row renders")
+                    .contains(marker)
+            })
+            .ok_or_else(|| {
+                format!(
+                    "none of its {} committed rows carries the marker",
+                    rows.len()
+                )
+            })?;
+        if rows[asked + 1..]
+            .iter()
+            .any(|row| matches!(row, meerkat_core::types::Message::BlockAssistant(_)))
+        {
+            Ok(())
+        } else {
+            Err(format!(
+                "its committed row {asked} of {} carries the marker, and no assistant row \
+                 follows it",
+                rows.len()
+            ))
+        }
+    }
+}
+
+/// Whether `error` is the typed transcript revision conflict of the session
+/// store, as the session service itself tells it from its other store
+/// errors: by the type of the boxed source, never by its text.
+fn is_transcript_revision_conflict(error: &meerkat_core::SessionError) -> bool {
+    matches!(
+        error,
+        meerkat_core::SessionError::Store(source)
+            if source
+                .downcast_ref::<meerkat_core::SessionStoreError>()
+                .is_some_and(|source| {
+                    matches!(
+                        source,
+                        meerkat_core::SessionStoreError::TranscriptRevisionConflict { .. }
+                    )
+                })
+    )
 }
 
 /// Fail unless `inputs`, a build of `name`, took every input the host's

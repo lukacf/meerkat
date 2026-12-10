@@ -450,7 +450,10 @@ impl MessageRange {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum MemorySource {
     /// Content discarded during compaction, identified by the range of source
-    /// session-history message offsets it was derived from.
+    /// session-history message offsets it was derived from. The offsets
+    /// count in the transcript as it was at that compaction, which the next
+    /// compaction replaces: a range names one message only together with
+    /// the entry's [`MemoryMetadata::indexed_at`], the compaction's time.
     Compaction {
         /// Range of source message offsets this entry was derived from.
         source_range: MessageRange,
@@ -732,7 +735,10 @@ pub struct MemoryEnumerationRequest {
     /// Raw scope-row offset (durable-id order) to start scanning from.
     pub offset: usize,
     /// Admit only records whose typed source message range overlaps this
-    /// half-open range.
+    /// half-open range. A source range counts in the transcript as it was
+    /// at the compaction that indexed the record, so this filter alone
+    /// admits records of every compaction whose range overlaps; pair it
+    /// with `indexed_after` to select one compaction's records.
     pub source_overlap: Option<MessageRange>,
     /// Admit only records indexed strictly after this instant. Source-range
     /// offsets restart per compaction generation; scopes are append-only, so

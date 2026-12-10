@@ -40,6 +40,12 @@ struct Fixture {
 }
 
 async fn build_fixture() -> Fixture {
+    build_fixture_over(MobStorage::in_memory()).await
+}
+
+/// [`build_fixture`] over `storage`, for a row that needs the mob's journal
+/// in a store file.
+async fn build_fixture_over(storage: MobStorage) -> Fixture {
     let temp_dir = tempfile::tempdir().expect("temp dir");
     let session_path = temp_dir.path().join("sessions");
     std::fs::create_dir_all(&session_path).expect("session path");
@@ -74,12 +80,13 @@ message = "first"
     ))
     .expect("parse mob definition");
 
-    let mob_spec = MobBootstrapSpec::new(definition, MobStorage::in_memory(), session_service)
-        .with_options(MobBootstrapOptions {
+    let mob_spec = MobBootstrapSpec::new(definition, storage, session_service).with_options(
+        MobBootstrapOptions {
             allow_ephemeral_sessions: true,
             notify_orchestrator_on_resume: true,
             default_llm_client: Some(Arc::new(TestClient::default())),
-        });
+        },
+    );
     let module_config = MetaConfig {
         modules: vec![],
         discovery: DiscoverySpec {
@@ -496,5 +503,467 @@ async fn query_after_seq_zero_paginates_forward_from_start() {
         shutdown.mob_stop.is_ok(),
         "mob stop failed at teardown: {:?}",
         shutdown.mob_stop
+    );
+}
+
+/// Run the demo flow until the journal's latest cursor is at least
+/// `at_least`, each run to its end before the next run starts. Answers the
+/// latest cursor, with no run in flight.
+async fn drive_flows_until(
+    runtime: &UnifiedRuntime,
+    journal: &dyn meerkat_mob::MobEventStore,
+    at_least: u64,
+) -> u64 {
+    let deadline = tokio::time::Instant::now() + Duration::from_mins(2);
+    let (_, mut started) = journal_with_every_run_ended(journal, 0).await;
+    loop {
+        // Every run started so far, the one this loop drove included, is
+        // in the journal with its end.
+        let (latest, _) = journal_with_every_run_ended(journal, started).await;
+        if latest >= at_least {
+            return latest;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the journal reached cursor {latest}, not {at_least}, within the bound"
+        );
+        drive_a_flow(runtime).await;
+        started += 1;
+    }
+}
+
+/// Run the demo flow `runs` more times, each run to its end before the next
+/// starts. Answers the journal's latest cursor, with no run in flight. A
+/// wait by the count of runs, not by a cursor: a row that some other writer
+/// lands in the journal moves the cursor and is no run.
+async fn drive_runs_to_their_end(
+    runtime: &UnifiedRuntime,
+    journal: &dyn meerkat_mob::MobEventStore,
+    runs: usize,
+) -> u64 {
+    let (mut latest, mut started) = journal_with_every_run_ended(journal, 0).await;
+    for _ in 0..runs {
+        drive_a_flow(runtime).await;
+        started += 1;
+        // The run this loop drove is in the journal with its end.
+        (latest, _) = journal_with_every_run_ended(journal, started).await;
+    }
+    latest
+}
+
+/// The journal's latest cursor and its count of flow runs once no run is in
+/// flight: the journal holds the start of at least `runs` runs, every run it
+/// holds the start of has its end there (completed, failed or canceled), and
+/// its last event is such an end. The rows of this file write nothing else
+/// to the journal but a host's record. The wait does not prove that the
+/// journal then stands still: the mob crate writes a run's end row in the
+/// store step that makes the run terminal, and whether anything of an ended
+/// run can be journaled after that row is not something this helper knows.
+/// The rows therefore do not rest on it: where a still journal matters they
+/// assert it as a fact (the record takes the cursor after the last event
+/// read; the pages after it are empty), so an event that lands late fails
+/// the row and is never taken for a pass. A fact of the journal, read until
+/// it holds: no stretch of time without an event is taken for it. Bounded:
+/// when the facts do not arrive within two minutes it fails with what the
+/// journal held (the runs started, the runs ended, the last event).
+async fn journal_with_every_run_ended(
+    journal: &dyn meerkat_mob::MobEventStore,
+    runs: usize,
+) -> (u64, usize) {
+    use meerkat_mob::MobEventKind;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_mins(2);
+    loop {
+        let events = journal.replay_all().await.expect("the journal's events");
+        let mut started = Vec::new();
+        let mut ended = Vec::new();
+        for event in &events {
+            match &event.kind {
+                MobEventKind::FlowStarted { run_id, .. } => {
+                    started.push((event.cursor, run_id.clone()));
+                }
+                MobEventKind::FlowCompleted { run_id, .. }
+                | MobEventKind::FlowFailed { run_id, .. }
+                | MobEventKind::FlowCanceled { run_id, .. } => {
+                    ended.push((event.cursor, run_id.clone()));
+                }
+                _ => {}
+            }
+        }
+        let every_run_ended = started
+            .iter()
+            .all(|(_, run)| ended.iter().any(|(_, ended)| ended == run));
+        let last_is_an_end = events
+            .last()
+            .is_some_and(|last| ended.iter().any(|(cursor, _)| *cursor == last.cursor));
+        if started.len() >= runs && every_run_ended && (started.is_empty() || last_is_an_end) {
+            // Read after the events: a record a row wrote after the last
+            // event is the journal's latest cursor.
+            let latest = journal.latest_cursor().await.expect("the latest cursor");
+            return (latest, started.len());
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the flow runs did not end within the bound: {runs} driven; started (cursor, run): \
+             {started:?}; ended (cursor, run): {ended:?}; the journal's last event: {:?}",
+            events.last().map(|last| (last.cursor, &last.kind))
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+/// A page read backwards from the journal's end is read in windows of
+/// cursors. A journal row that is no event (a host's record takes a cursor
+/// and is not answered by the event reads) inside a window must not make
+/// the window's read reach into the window above it: no event is shown
+/// twice, and the cursors of the page ascend.
+#[tokio::test]
+async fn query_backwards_over_a_journal_row_that_is_no_event_shows_no_event_twice() {
+    // The scan's window, in cursors (`QUERY_BATCH_SIZE`).
+    const WINDOW: u64 = 128;
+
+    let store_dir = tempfile::tempdir().expect("temp dir");
+    let path = store_dir.path().join("mob.db");
+    let fixture =
+        build_fixture_over(MobStorage::persistent(&path).expect("persistent mob storage")).await;
+    let journal: Arc<dyn meerkat_mob::MobEventStore> = Arc::new(
+        meerkat_mob::SqliteMobStores::open(&path)
+            .expect("open the mob's store")
+            .event_store(),
+    );
+
+    // Some events, then the record, then enough events that the record's
+    // cursor lies in the second window from the journal's end.
+    drive_flows_until(&fixture.runtime, journal.as_ref(), 8).await;
+    let record = journal
+        .append_record(meerkat_mob::NewMobJournalRecord::for_test(
+            meerkat_mob::MobId::from(fixture.mob_id.as_str()),
+            meerkat_mob::MobJournalRecordKind::MobOwnerArchiveCleanupCleared,
+        ))
+        .await
+        .expect("append the record");
+    let latest = drive_flows_until(
+        &fixture.runtime,
+        journal.as_ref(),
+        record.cursor + WINDOW + 8,
+    )
+    .await;
+    assert!(
+        latest.saturating_sub(2 * WINDOW) < record.cursor && record.cursor <= latest - WINDOW,
+        "setup: the record at cursor {} lies in the second window from the end ({latest})",
+        record.cursor
+    );
+
+    let response = query(&fixture.runtime, json!({ "limit": 256 })).await;
+    assert!(
+        response.error.is_none(),
+        "the query must not error: {:?}",
+        response.error
+    );
+    let result = response.result.expect("query result");
+    let cursors: Vec<u64> = result
+        .get("events")
+        .and_then(Value::as_array)
+        .expect("events array")
+        .iter()
+        .filter_map(|event| event.get("cursor").and_then(Value::as_u64))
+        .collect();
+    let repeated: Vec<u64> = cursors
+        .windows(2)
+        .filter(|pair| pair[0] >= pair[1])
+        .map(|pair| pair[1])
+        .collect();
+    println!(
+        "journal: latest cursor {latest}, a record at cursor {}; a page of 256 read backwards: \
+         {} events, cursors {} to {}, cursors out of order or repeated: {repeated:?}",
+        record.cursor,
+        cursors.len(),
+        cursors.first().copied().unwrap_or(0),
+        cursors.last().copied().unwrap_or(0),
+    );
+    assert!(
+        cursors.len() as u64 > WINDOW,
+        "setup: the page spans more than one window ({} events)",
+        cursors.len()
+    );
+    assert_eq!(
+        repeated,
+        Vec::<u64>::new(),
+        "the page's cursors ascend: no event is shown twice"
+    );
+    assert!(
+        !cursors.contains(&record.cursor),
+        "the record is not shown as an event"
+    );
+
+    let shutdown = fixture.runtime.shutdown().await;
+    assert!(
+        shutdown.mob_stop.is_ok(),
+        "mob stop failed at teardown: {:?}",
+        shutdown.mob_stop
+    );
+}
+
+/// `meta/mob_events/subscribe` with `params`.
+async fn subscribe(runtime: &UnifiedRuntime, params: Value) -> JsonRpcResponse {
+    parse_json_rpc(
+        &handle_unified_rpc_json(
+            runtime,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": "subscribe",
+                "method": "meta/mob_events/subscribe",
+                "params": params
+            })
+            .to_string(),
+            Duration::from_secs(2),
+            None,
+            None,
+        )
+        .await,
+    )
+}
+
+/// The cursors of a query answer's events and its `next_after_seq`.
+fn page_of(response: JsonRpcResponse) -> (Vec<u64>, Option<u64>) {
+    assert!(
+        response.error.is_none(),
+        "the read must not error: {:?}",
+        response.error
+    );
+    let result = response.result.expect("a result");
+    let cursors = result
+        .get("events")
+        .and_then(Value::as_array)
+        .expect("events array")
+        .iter()
+        .filter_map(|event| event.get("cursor").and_then(Value::as_u64))
+        .collect();
+    (
+        cursors,
+        result.get("next_after_seq").and_then(Value::as_u64),
+    )
+}
+
+/// A host's record between two event reads. The journal's latest cursor can
+/// be a record's, and three answers give it to a client as the place to
+/// read on from: an empty page of `meta/mob_events/query` that has no other
+/// cursor to give, the stream handshake of `meta/mob_events/subscribe`, and
+/// the refusal of a cursor past the journal's end. A client that reads on
+/// from the record's cursor loses no event and sees none twice, and a cursor
+/// past the journal's last row, which is the record, is still refused.
+#[tokio::test]
+async fn a_host_record_between_two_event_reads_leaves_a_cursor_to_read_on_from() {
+    let store_dir = tempfile::tempdir().expect("temp dir");
+    let path = store_dir.path().join("mob.db");
+    let fixture =
+        build_fixture_over(MobStorage::persistent(&path).expect("persistent mob storage")).await;
+    let journal: Arc<dyn meerkat_mob::MobEventStore> = Arc::new(
+        meerkat_mob::SqliteMobStores::open(&path)
+            .expect("open the mob's store")
+            .event_store(),
+    );
+
+    // The first event read: every event so far, with one run driven to its
+    // end. The wait is by that run, not by a cursor.
+    let before = drive_runs_to_their_end(&fixture.runtime, journal.as_ref(), 1).await;
+    let (first, first_next) =
+        page_of(query(&fixture.runtime, json!({ "after_seq": 0, "limit": 256 })).await);
+    assert_eq!(first.last().copied(), Some(before));
+    assert_eq!(first_next, Some(before));
+
+    // The record, as the journal's last row.
+    let record = journal
+        .append_record(meerkat_mob::NewMobJournalRecord::for_test(
+            meerkat_mob::MobId::from(fixture.mob_id.as_str()),
+            meerkat_mob::MobJournalRecordKind::MobOwnerArchiveCleanupCleared,
+        ))
+        .await
+        .expect("append the record");
+    let kept = record.cursor;
+    assert_eq!(
+        kept,
+        before + 1,
+        "the record takes the journal's next cursor"
+    );
+
+    // Reading on from the last event: an empty page, the same cursor.
+    let (events, next) = page_of(
+        query(
+            &fixture.runtime,
+            json!({ "after_seq": before, "limit": 256 }),
+        )
+        .await,
+    );
+    assert!(events.is_empty(), "no event after the last one: {events:?}");
+    assert_eq!(next, Some(before));
+
+    // An empty page with no cursor of the caller's (a run no event is of)
+    // answers the journal's latest cursor: the record's.
+    let (events, fallback) = page_of(
+        query(
+            &fixture.runtime,
+            json!({ "run_id": "no-such-run-anywhere", "limit": 32 }),
+        )
+        .await,
+    );
+    assert!(events.is_empty(), "the filter matches no event: {events:?}");
+    assert_eq!(fallback, Some(kept));
+
+    // The stream handshake with an empty snapshot names the same cursor.
+    let handshake = subscribe(
+        &fixture.runtime,
+        json!({ "mob_id": fixture.mob_id, "run_id": "no-such-run-anywhere", "limit": 32 }),
+    )
+    .await;
+    assert!(
+        handshake.error.is_none(),
+        "the handshake must not error: {:?}",
+        handshake.error
+    );
+    let url = handshake
+        .result
+        .as_ref()
+        .and_then(|result| result.get("subscribe_url"))
+        .and_then(Value::as_str)
+        .expect("subscribe_url string")
+        .to_string();
+    assert!(
+        url.contains(&format!("after_seq={kept}&")),
+        "the stream reads on from the record's cursor: {url}"
+    );
+
+    // The record's cursor is one a client can read on from: not stale, and
+    // nothing yet.
+    let (events, next) =
+        page_of(query(&fixture.runtime, json!({ "after_seq": kept, "limit": 256 })).await);
+    assert!(
+        events.is_empty(),
+        "no event after the record yet: {events:?}"
+    );
+    assert_eq!(next, Some(kept));
+
+    // One past the journal's last row is refused as stale, and the refusal
+    // names the journal's last cursor.
+    let stale = query(
+        &fixture.runtime,
+        json!({ "after_seq": kept + 1, "limit": 1 }),
+    )
+    .await;
+    let error = stale
+        .error
+        .as_ref()
+        .expect("a cursor past the journal's end is refused");
+    assert_eq!(error.code, STALE_CURSOR_CODE);
+    let data = error
+        .data
+        .as_ref()
+        .expect("the refusal carries the cursors");
+    let refused = (
+        data.get("after_cursor").and_then(Value::as_u64),
+        data.get("latest_cursor").and_then(Value::as_u64),
+    );
+    assert_eq!(refused, (Some(kept + 1), Some(kept)));
+
+    // The second event read, after more events: from the record's cursor and
+    // from the last event before it, the same events, the first of them at
+    // the cursor after the record's.
+    let latest = drive_flows_until(&fixture.runtime, journal.as_ref(), kept + 4).await;
+    let (from_record, record_next) =
+        page_of(query(&fixture.runtime, json!({ "after_seq": kept, "limit": 256 })).await);
+    let (from_event, event_next) = page_of(
+        query(
+            &fixture.runtime,
+            json!({ "after_seq": before, "limit": 256 }),
+        )
+        .await,
+    );
+    assert_eq!(
+        from_record, from_event,
+        "the record hides no event and adds none"
+    );
+    assert_eq!(
+        from_record,
+        (kept + 1..=latest).collect::<Vec<u64>>(),
+        "every event after the record, once each, in order"
+    );
+    assert_eq!((record_next, event_next), (Some(latest), Some(latest)));
+    println!(
+        "first read: events to cursor {before}; the record at cursor {kept}; reading on from \
+         {before}: no event, next {before}; an empty page with no cursor of the caller's: next \
+         {kept}; the stream handshake: {url}; reading on from {kept}: no event, next {kept}; \
+         from {}: REFUSED code {} (requested {:?}, latest {:?}); after more events: from {kept} \
+         and from {before} the same {} events, cursors {} to {latest}",
+        kept + 1,
+        error.code,
+        refused.0,
+        refused.1,
+        from_record.len(),
+        kept + 1,
+    );
+
+    let shutdown = fixture.runtime.shutdown().await;
+    assert!(
+        shutdown.mob_stop.is_ok(),
+        "mob stop failed at teardown: {:?}",
+        shutdown.mob_stop
+    );
+}
+
+/// The first wait of the record row drives a run, whatever else moved the
+/// journal's cursor before it. A row that lands after the cursor a caller
+/// read (here a host's record) is no run and must not stand in for one: the
+/// wait is by the count of runs driven to their end, not by a cursor.
+///
+/// RED (when the first wait was "until the journal's latest cursor is past
+/// the one read before"): the record alone moved the cursor, the wait
+/// returned at once, and no run had been driven.
+#[tokio::test]
+async fn the_first_wait_drives_a_run_when_another_row_moved_the_journals_cursor() {
+    let store_dir = tempfile::tempdir().expect("temp dir");
+    let path = store_dir.path().join("mob.db");
+    let fixture =
+        build_fixture_over(MobStorage::persistent(&path).expect("persistent mob storage")).await;
+    let journal: Arc<dyn meerkat_mob::MobEventStore> = Arc::new(
+        meerkat_mob::SqliteMobStores::open(&path)
+            .expect("open the mob's store")
+            .event_store(),
+    );
+
+    let (start, runs_before) = journal_with_every_run_ended(journal.as_ref(), 0).await;
+    // A row lands after that cursor was read, and it is no run.
+    let record = journal
+        .append_record(meerkat_mob::NewMobJournalRecord::for_test(
+            meerkat_mob::MobId::from(fixture.mob_id.as_str()),
+            meerkat_mob::MobJournalRecordKind::MobOwnerArchiveCleanupCleared,
+        ))
+        .await
+        .expect("append the record");
+    assert!(record.cursor > start, "the record landed after the cursor");
+
+    let before = drive_runs_to_their_end(&fixture.runtime, journal.as_ref(), 1).await;
+    let (latest, runs_after) = journal_with_every_run_ended(journal.as_ref(), 0).await;
+    println!(
+        "the cursor read first: {start}, {runs_before} runs started; a record landed at cursor \
+         {}; the first wait answered cursor {before}; the journal then: latest cursor {latest}, \
+         {runs_after} runs started",
+        record.cursor
+    );
+
+    let shutdown = fixture.runtime.shutdown().await;
+    assert!(
+        shutdown.mob_stop.is_ok(),
+        "mob stop failed at teardown: {:?}",
+        shutdown.mob_stop
+    );
+    assert_eq!(
+        runs_after,
+        runs_before + 1,
+        "the first wait drove one run to its end"
+    );
+    assert_eq!(before, latest, "and answered the journal's latest cursor");
+    assert!(
+        before > record.cursor,
+        "the run's events lie after the record"
     );
 }

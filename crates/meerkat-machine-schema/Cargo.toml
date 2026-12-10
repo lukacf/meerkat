@@ -19,6 +19,13 @@ exclude = [
     "tests/docs_machine_authority_alignment.rs",
 ]
 
+[features]
+default = []
+transition-exclusivity-checks = ["meerkat-machine-dsl/transition-exclusivity-checks"]
+
+[package.metadata.meerkat.standalone-tests]
+features = ["transition-exclusivity-checks"]
+
 [dependencies]
 indexmap = { version = "2", default-features = false, features = ["std"] }
 meerkat-core = { workspace = true }

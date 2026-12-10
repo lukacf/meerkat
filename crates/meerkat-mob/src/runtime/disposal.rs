@@ -72,6 +72,10 @@ pub(super) struct DisposalContext {
     /// owner operation binding, so its archive projects into one only when
     /// one is bound.
     pub registration_refused: bool,
+    /// The instant a destroy's remote cleanup ends at, when this disposal is
+    /// one of its members. The wait for a placed member's host to quiesce it
+    /// takes no more than what is left until then.
+    pub destroy_remote_cleanup_ends_at: Option<Instant>,
 }
 
 // ---------------------------------------------------------------------------
@@ -188,6 +192,7 @@ mod tests {
             historical_trust_unwire_authorities_by_peer: BTreeMap::new(),
             retirement_deadline: None,
             registration_refused: false,
+            destroy_remote_cleanup_ends_at: None,
         }
     }
 

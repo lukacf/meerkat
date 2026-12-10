@@ -162,8 +162,13 @@ pub(crate) fn project_portable_profile(
             mob: profile.tools.mob,
             schedule: profile.tools.schedule,
             image_generation: profile.tools.image_generation,
+            web_search: profile.tools.web_search,
             read_only: profile.tools.read_only,
-            deny: profile.tools.deny.clone(),
+            // A portable profile names tools only. A council source
+            // restriction is read from the definition of the convener's own
+            // mob, which a portable profile leaves: one that still holds a
+            // restriction here carries the plain `council` deny instead.
+            deny: crate::council_restriction::deny_handed_out_of_definition(&profile.tools),
             mcp_servers,
             non_portable_disabled,
         },
@@ -308,8 +313,12 @@ pub(crate) fn rehydrate_portable_profile(portable: &PortableProfile) -> Result<P
             mob: portable.tools.mob,
             schedule: portable.tools.schedule,
             image_generation: portable.tools.image_generation,
+            web_search: portable.tools.web_search,
             read_only: portable.tools.read_only,
             deny: portable.tools.deny.clone(),
+            // The portable vocabulary carries no discovery choice: a profile
+            // that leaves its definition states none.
+            discovery: Default::default(),
             mcp: Vec::new(),
             mcp_servers,
             rust_bundles: Vec::new(),
@@ -418,8 +427,10 @@ mod tests {
                 mob: true,
                 schedule: false,
                 image_generation: true,
+                web_search: None,
                 read_only: false,
                 deny: vec!["mob_wire".to_string()],
+                discovery: Default::default(),
                 mcp: Vec::new(),
                 mcp_servers: vec![stdio, sse, selected.clone()],
                 rust_bundles: Vec::new(),
@@ -658,6 +669,43 @@ mod tests {
     /// transports with its raw tool-name mappings, and still refuses an
     /// operation outside it after rehydration. No ceiling stays no ceiling,
     /// and its absence is not serialized.
+    /// A portable profile names tools only: a council source restriction,
+    /// which is read from the definition the profile leaves, goes into it as
+    /// the plain `council` deny.
+    #[test]
+    fn a_council_source_restriction_leaves_as_the_plain_council_deny() {
+        let mut profile = access_profile(Vec::new());
+        profile.tools.deny = vec![
+            "shell".to_string(),
+            "council outside syn-a syn-b".to_string(),
+        ];
+        let portable = project(&profile).expect("forward projection");
+        assert_eq!(portable.tools.deny, ["shell", "council"]);
+        let rehydrated = rehydrate_portable_profile(&portable).expect("rehydrate");
+        assert_eq!(rehydrated.tools.deny, ["shell", "council"]);
+    }
+
+    /// The portable form of a profile carries no tool discovery choice: a
+    /// profile that states one is projected as the same profile without it,
+    /// and the profile rehydrated from that form states none.
+    #[test]
+    fn a_tool_discovery_choice_does_not_travel_in_the_portable_profile() {
+        let without = access_profile(Vec::new());
+        let mut with = without.clone();
+        with.tools.discovery = crate::profile::ToolDiscoveryConfig {
+            mode: Some(meerkat_core::ToolDiscoveryMode::Deferred),
+            inline: vec!["orders_lookup".to_string()],
+        };
+        let portable = project(&with).expect("a profile that states a choice is projected");
+        assert_eq!(
+            portable,
+            project(&without).expect("forward projection"),
+            "the choice is no part of the portable form"
+        );
+        let rehydrated = rehydrate_portable_profile(&portable).expect("rehydrate");
+        assert!(rehydrated.tools.discovery.is_unset());
+    }
+
     #[test]
     fn mcp_access_ceiling_round_trips_exactly() {
         let mut stdio = meerkat_core::mcp_config::McpServerConfig::stdio(

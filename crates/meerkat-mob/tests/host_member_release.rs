@@ -21,8 +21,9 @@ use meerkat_core::{CommsCommand, HandlingMode, PeerRoute};
 use meerkat_mob::AgentIdentity;
 use meerkat_mob::MobSessionService as _;
 use meerkat_mob::runtime::bridge_protocol::{
-    BridgeRejectionCause, BridgeReply, MemberSessionDisposal as WireMemberSessionDisposal,
-    RuntimeReleaseCause,
+    BridgeCommand, BridgeHostFeaturesPayload, BridgeMemberQuiesceOutcome, BridgeProtocolVersion,
+    BridgeQuiesceMemberPayload, BridgeRejectionCause, BridgeReply, HOST_FEATURE_RETIREMENT_QUIESCE,
+    MemberSessionDisposal as WireMemberSessionDisposal, RuntimeReleaseCause,
 };
 use support::{
     HostFixtureOptions, REAL_COMMS_TEST_LOCK, bind_then_materialize, create_controlling_mob,
@@ -302,6 +303,57 @@ async fn destroy_releases_placed_members_and_reports_clean() {
     scripted.shutdown();
 }
 
+/// A DESTROY OF A MOB WHOSE PLACED MEMBERS ARE WIRED TO EACH OTHER COMPLETES.
+/// The destroy disposes each placed member through its own steps, which
+/// clean the member's wiring before its host releases it. Both members are
+/// released once and none is left orphaned.
+#[tokio::test(flavor = "multi_thread")]
+async fn destroy_of_a_mob_whose_placed_members_are_wired_releases_both_and_orphans_none() {
+    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
+    let scripted = spawn_scripted_host_peer("rel-wired-destroy-scripted").await;
+    let b2 = Arc::new(spawn_peer_comms_endpoint("rel-wired-destroy-b2", true, None).await);
+    let c3 = Arc::new(spawn_peer_comms_endpoint("rel-wired-destroy-c3", true, None).await);
+    scripted.script_member_identity("b2", member_identity_of(&b2));
+    scripted.script_member_identity("c3", member_identity_of(&c3));
+    scripted.bind_member_endpoint("b2", Arc::clone(&b2));
+    scripted.bind_member_endpoint("c3", Arc::clone(&c3));
+    let _b2_responder = spawn_scripted_member_turn_responder(b2);
+    let _c3_responder = spawn_scripted_member_turn_responder(c3);
+    let controlling = create_controlling_mob("rel-wired-destroy").await;
+    let report = controlling.bind_scripted(&scripted).await;
+
+    controlling
+        .spawn_placed("worker", "b2", &report.host_id)
+        .await
+        .expect("b2 placed");
+    controlling
+        .spawn_placed("worker", "c3", &report.host_id)
+        .await
+        .expect("c3 placed");
+    controlling
+        .handle
+        .wire(AgentIdentity::from("b2"), AgentIdentity::from("c3"))
+        .await
+        .expect("the placed edge converges");
+
+    let destroy = controlling
+        .handle
+        .destroy()
+        .await
+        .expect("destroy with wired placed members completes");
+    assert!(
+        destroy.orphaned_remote_members.is_empty(),
+        "no placed member is left orphaned: {destroy:?}"
+    );
+    assert_eq!(
+        scripted.release_count(),
+        2,
+        "each placed member is released once"
+    );
+
+    scripted.shutdown();
+}
+
 // ===========================================================================
 // H T14 — host-side raw release: quiesce→archive order, registry removal,
 // row moves to the release region
@@ -452,6 +504,124 @@ async fn release_replay_and_fence_matrix() {
         replayed.disposal, first_released.disposal,
         "replay maps the RECORDED machine disposal through the same table"
     );
+
+    fixture.shutdown().await;
+}
+
+// ===========================================================================
+// The quiesce of a retiring member, host side: which residency it answers
+// for, and that it releases nothing.
+// ===========================================================================
+
+/// A HOST ANSWERS THE RETIREMENT QUIESCE FOR THE EXACT MATERIALIZED MEMBER
+/// AND RELEASES NOTHING. A member-build host lists the feature. A quiesce
+/// that names another incarnation of the materialized member is refused
+/// `StaleFence`; one for a member this host does not hold answers `NotLive`;
+/// one for the exact member answers `Settled`, with the residency echoed,
+/// and so does the same command sent again. The member's row stays
+/// materialized through all of them: the release that follows is admitted
+/// and archives, and a quiesce after it answers `NotLive`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_answers_the_retirement_quiesce_for_the_exact_member_and_releases_nothing() {
+    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
+    let fixture = spawn_host_daemon_fixture(
+        HostFixtureOptions::named("rel-quiesce-host").with_member_build(),
+    )
+    .await
+    .expect("member-build fixture");
+    let probe = spawn_peer_comms_endpoint("rel-quiesce-supervisor", true, None).await;
+    probe.trust(fixture.host_peer_descriptor()).await;
+    let mob_id = "mob-quiesce";
+    bind_then_materialize(&probe, &fixture, mob_id, "b2").await;
+
+    let send = |command: BridgeCommand| {
+        let probe = &probe;
+        let fixture = &fixture;
+        async move {
+            probe
+                .send_bridge_command_raw(&fixture.host_peer_descriptor(), &command, REPLY_TIMEOUT)
+                .await
+                .expect("typed reply")
+        }
+    };
+    let quiesce = |identity: &str, generation: u64, fence_token: u64| {
+        BridgeCommand::QuiesceMember(BridgeQuiesceMemberPayload::new(
+            support::supervisor_spec_for_endpoint(&probe, mob_id),
+            1,
+            1,
+            BridgeProtocolVersion::V7,
+            mob_id,
+            identity,
+            generation,
+            fence_token,
+        ))
+    };
+    let quiesced = |reply: &BridgeReply| match reply {
+        BridgeReply::MemberQuiesced(quiesced) => quiesced.clone(),
+        other => panic!("expected MemberQuiesced, got {other:?}"),
+    };
+
+    let features = send(BridgeCommand::HostFeatures(BridgeHostFeaturesPayload {
+        supervisor: support::supervisor_spec_for_endpoint(&probe, mob_id),
+        epoch: 1,
+        binding_generation: 1,
+        protocol_version: BridgeProtocolVersion::V7,
+        mob_id: mob_id.to_string(),
+    }))
+    .await;
+    assert!(
+        matches!(&features, BridgeReply::HostFeatures(features) if features.serves(HOST_FEATURE_RETIREMENT_QUIESCE)),
+        "{features:?}"
+    );
+
+    // Another incarnation of the materialized member (materialized at (1,1)).
+    for (generation, fence_token) in [(0, 1), (3, 9)] {
+        let reply = send(quiesce("b2", generation, fence_token)).await;
+        assert!(
+            matches!(
+                reply,
+                BridgeReply::Rejected {
+                    cause: BridgeRejectionCause::StaleFence,
+                    ..
+                }
+            ),
+            "expected StaleFence for ({generation},{fence_token}), got {reply:?}"
+        );
+    }
+
+    // A member this host does not hold.
+    let reply = quiesced(&send(quiesce("ghost", 1, 1)).await);
+    assert_eq!(reply.outcome, BridgeMemberQuiesceOutcome::NotLive);
+    assert_eq!(
+        (reply.agent_identity.as_str(), reply.generation),
+        ("ghost", 1)
+    );
+
+    // The exact member, twice.
+    for attempt in ["first", "second"] {
+        let reply = quiesced(&send(quiesce("b2", 1, 1)).await);
+        assert_eq!(
+            reply.outcome,
+            BridgeMemberQuiesceOutcome::Settled,
+            "the {attempt} quiesce"
+        );
+        assert_eq!((reply.agent_identity.as_str(), reply.generation), ("b2", 1));
+    }
+
+    // Nothing was released: the row is still materialized, and the release
+    // is admitted and archives.
+    let record = fixture.host_binding_record(mob_id).await;
+    assert!(record.materialized.contains_key("b2"));
+    assert!(!record.released.contains_key("b2"));
+    let release = send(raw_release_member_command(&probe, mob_id, 1, "b2", 1, 1)).await;
+    let BridgeReply::MemberReleased(released) = &release else {
+        panic!("expected MemberReleased, got {release:?}");
+    };
+    assert_eq!(released.disposal, WireMemberSessionDisposal::Archived);
+
+    // After the release this host holds no such member.
+    let reply = quiesced(&send(quiesce("b2", 1, 1)).await);
+    assert_eq!(reply.outcome, BridgeMemberQuiesceOutcome::NotLive);
 
     fixture.shutdown().await;
 }

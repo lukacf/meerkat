@@ -2568,3 +2568,351 @@ async fn a_level_the_route_stops_taking_is_refused_by_the_run() {
         }
     }
 }
+// ---------------------------------------------------------------------------
+// A device sign-in resolved through the real Copilot runtime (scripted HTTP)
+// ---------------------------------------------------------------------------
+
+/// The clock the resolver environment reads; a row moves it.
+#[derive(Clone)]
+struct RowClock {
+    base: chrono::DateTime<chrono::Utc>,
+    offset_seconds: Arc<std::sync::atomic::AtomicI64>,
+}
+
+impl RowClock {
+    fn new() -> Self {
+        Self {
+            base: chrono::Utc::now(),
+            offset_seconds: Arc::new(std::sync::atomic::AtomicI64::new(0)),
+        }
+    }
+
+    fn at(&self, seconds: i64) -> chrono::DateTime<chrono::Utc> {
+        self.base + chrono::Duration::seconds(seconds)
+    }
+
+    fn set(&self, seconds: i64) {
+        self.offset_seconds.store(seconds, Ordering::SeqCst);
+    }
+
+    fn now(&self) -> chrono::DateTime<chrono::Utc> {
+        self.at(self.offset_seconds.load(Ordering::SeqCst))
+    }
+}
+
+/// Let work the code under test started in the background run until `done`
+/// holds.
+async fn settle(done: impl Fn() -> bool) {
+    for _ in 0..10_000 {
+        if done() {
+            return;
+        }
+        tokio::task::yield_now().await;
+    }
+    panic!("the background work did not settle");
+}
+
+/// The whole data a caller receives when a strict level `high` is refused on
+/// `model` over a Copilot device sign-in that needs a new one: the kind, the
+/// advisory `retryable`, and the refusal with its cause. The one place the
+/// row below builds its expected document; it holds no member that names an
+/// account, a token or a time.
+fn told_to_sign_in_again_document(model: &str) -> Value {
+    json!({
+        "kind": "reasoning_effort_refused",
+        "retryable": false,
+        "reasoning_effort_refusal": {
+            "requested": "high",
+            "provider": "openai",
+            "model": model,
+            "route": {"backend": "copilot", "api": "responses"},
+            "reason": "supported_levels_unavailable",
+            "supported": null,
+            "facts": null,
+            "cause": "new_sign_in_required",
+        },
+    })
+}
+
+/// A live Copilot session on a device sign-in whose account never loaded its
+/// model list, and whose later listings ask for an account action: the
+/// sign-in then needs a new one while the account holds no list. A run that
+/// carries a strict level is refused as a list that is not loaded, and the
+/// refusal the caller receives names the cause, a new sign-in, with no time
+/// and `retryable` false.
+///
+/// Everything between the scripted HTTP answers and the refusal is the
+/// product's own: the Copilot runtime's resolution of the stored sign-in,
+/// its routed client, the adapter, the agent's run-start judgment and the
+/// session error's data. Nothing is sent to a provider.
+#[tokio::test]
+async fn a_live_session_on_an_account_without_a_list_is_told_to_sign_in_again() {
+    use meerkat_copilot::CopilotScriptedAnswer;
+    use meerkat_core::auth::{
+        PersistedAuthMode, PersistedTokens, ProviderAuthPersistence, TokenKey, TokenStore,
+    };
+    use meerkat_core::provider_matrix::openai::OpenAiAuthMethod;
+    use meerkat_llm_core::provider_runtime::binding::ResolvedTextTarget;
+    use meerkat_llm_core::provider_runtime::runtime::ProviderRuntime;
+    use meerkat_llm_core::provider_runtime::{ProviderRuntimeCatalog, ResolverEnvironment};
+
+    let clock = RowClock::new();
+    let token = |name: &str| CopilotScriptedAnswer {
+        status: 200,
+        body: json!({
+            "token": name,
+            "expires_at": clock.at(3600).timestamp(),
+            "refresh_in": 1800,
+            "endpoints": {"api": "https://copilot.example.test"}
+        }),
+    };
+    let unavailable = || CopilotScriptedAnswer {
+        status: 503,
+        body: json!({"message": "temporary"}),
+    };
+    let needs_an_account_action = || CopilotScriptedAnswer {
+        status: 403,
+        body: json!({
+            "message": "Copilot access needs an action on the account",
+            "error_details": {"notification_id": "copilot_account_action"}
+        }),
+    };
+    let (runtime, requests) =
+        meerkat_copilot::CopilotRuntime::with_scripted_answers_for_tests(vec![
+            token("derived-one"),
+            // The first listing fails, and so does its one immediate retry.
+            unavailable(),
+            unavailable(),
+            // The listing that is due 30 s later, and the next mint's.
+            needs_an_account_action(),
+            token("derived-two"),
+            needs_an_account_action(),
+        ]);
+    let runtime = Arc::new(runtime);
+
+    // The stored device sign-in, published to an auth lease.
+    let identity =
+        meerkat_core::AuthCredentialIdentity::Account(meerkat_core::CredentialAccountRef {
+            realm: meerkat_core::RealmId::global(),
+            account: meerkat_core::CredentialAccountId::parse("github_copilot_no_list")
+                .expect("valid account"),
+        });
+    let auth_binding = meerkat_core::AuthBindingRef {
+        realm: meerkat_core::RealmId::global(),
+        binding: meerkat_core::BindingId::parse("copilot_openai").expect("valid binding"),
+        profile: None,
+        origin: meerkat_core::BindingOrigin::Configured,
+    };
+    let backend = meerkat_core::BackendProfile {
+        id: "copilot".to_string(),
+        provider: Provider::OpenAI,
+        backend_kind: OpenAiBackendKind::Copilot.as_str().to_string(),
+        base_url: None,
+        options: Value::Null,
+        server: None,
+    };
+    let auth = meerkat_core::AuthProfile {
+        id: "copilot".to_string(),
+        provider: Provider::OpenAI,
+        auth_method: OpenAiAuthMethod::GitHubCopilotOauth.as_str().to_string(),
+        source: meerkat_core::CredentialSourceSpec::ManagedStore,
+        constraints: Default::default(),
+        metadata_defaults: Default::default(),
+    };
+    let binding = ProviderRuntimeCatalog::validate_binding_with_credential_identity(
+        &auth_binding,
+        identity.clone(),
+        &backend,
+        &auth,
+        &meerkat_core::BindingPolicy::default(),
+    )
+    .expect("a valid Copilot binding");
+    let machine = meerkat_runtime::MeerkatMachine::ephemeral();
+    let auth_lease = machine.generated_auth_lease_handle();
+    let store = Arc::new(meerkat_providers::auth_store::EphemeralTokenStore::new());
+    let persistence = ProviderAuthPersistence::new(
+        store.clone(),
+        Arc::new(meerkat_providers::auth_store::InMemoryCoordinator::new()),
+    );
+    let tokens = PersistedTokens {
+        auth_mode: PersistedAuthMode::GithubCopilotOauth,
+        primary_secret: Some(format!("{}-{}-{}", "stub", "source", "token")),
+        refresh_token: None,
+        id_token: None,
+        expires_at: None,
+        last_refresh: Some(chrono::Utc::now()),
+        scopes: vec!["read:user".to_string()],
+        account_id: None,
+        metadata: Value::Null,
+    };
+    let transition = meerkat_core::publish_token_lifecycle_acquired_for_identity(
+        &auth_lease,
+        &identity,
+        &tokens,
+    )
+    .expect("the sign-in is published to the lease");
+    let key = TokenKey::from_credential_identity(&identity);
+    let marked =
+        meerkat_core::mark_tokens_lifecycle_published_for_transition(&key, &tokens, &transition)
+            .expect("the stored sign-in carries its publication");
+    store
+        .save(&meerkat_core::AdmissionGuard::none(), &key, &marked)
+        .await
+        .expect("the sign-in is stored");
+    let mut env = ResolverEnvironment::testing()
+        .with_provider_auth_persistence(persistence)
+        .with_auth_lease_handle(auth_lease.clone());
+    let env_clock = clock.clone();
+    env.now = Arc::new(move || env_clock.now());
+    let phase = || {
+        auth_lease
+            .snapshot(&meerkat_core::handles::LeaseKey::from_credential_identity(
+                &identity,
+            ))
+            .phase
+    };
+
+    // The session's text client, resolved and built as an agent build does.
+    let config = Config::default();
+    let (model, _) = catalog_model(Provider::OpenAI, |_| true);
+    Param::CopilotResponses.report_cell(
+        "a_live_session_on_an_account_without_a_list_is_told_to_sign_in_again",
+        &model,
+        EffortLevel::High,
+    );
+    let provider_runtime =
+        meerkat_openai::OpenAiProviderRuntime::with_copilot(Arc::clone(&runtime));
+    let connection = provider_runtime
+        .resolve_binding(&binding, &env)
+        .await
+        .expect("the device sign-in resolves while its first listing fails");
+    assert_eq!(requests.count(), 3, "one mint, two failed listings");
+    let llm_identity = meerkat_core::SessionLlmIdentity {
+        model: model.clone(),
+        provider: Provider::OpenAI,
+        self_hosted_server_id: None,
+        provider_params: None,
+        auth_binding: Some(auth_binding.clone()),
+    };
+    let profile = meerkat_core::ModelRegistry::from_config(&config, meerkat_models::canonical())
+        .expect("registry")
+        .profile_witness_for_provider(Provider::OpenAI, &model)
+        .expect("the registry defines the model");
+    let target = ResolvedTextTarget::new(llm_identity, profile, connection)
+        .expect("the target names one provider");
+    let client = provider_runtime
+        .build_text_client(target)
+        .unwrap_or_else(|error| panic!("the session's text client builds: {error}"));
+    let stated_now = || client.reasoning_route().map(|observed| observed.account);
+    assert_eq!(
+        stated_now(),
+        Some(meerkat_core::AccountLevelStatement::ListUnavailable),
+        "the account serves on its token with no list"
+    );
+
+    // The listing is due again (30 s after it failed). Preparing the
+    // session's credential starts it off the request path; it asks for an
+    // account action, which refuses the token. The next preparation mints,
+    // and that mint's listing asks again: the sign-in needs a new one.
+    clock.set(31);
+    client
+        .prepare_controller_credential()
+        .await
+        .expect("the token is fresh");
+    settle(|| requests.count() >= 4).await;
+    let refused = client.prepare_controller_credential().await;
+    assert!(
+        refused.is_err(),
+        "the mint whose listing asks for an account action fails"
+    );
+    // The witnesses of the scene: the listing's own answers, not the row,
+    // marked the sign-in; the account still holds no list.
+    assert_eq!(
+        phase(),
+        Some(meerkat_core::handles::AuthLeasePhase::ReauthRequired)
+    );
+    assert_eq!(
+        requests.count(),
+        6,
+        "one more listing, one mint, its listing"
+    );
+    assert_eq!(
+        stated_now(),
+        Some(meerkat_core::AccountLevelStatement::ListUnavailable)
+    );
+
+    // A run of the session at a strict level.
+    let factory = AgentFactory::new(".rkat/sessions");
+    let llm = Arc::new(
+        factory
+            .build_llm_adapter_with_events(Arc::clone(&client), model.clone(), None)
+            .await,
+    );
+    let session_store = Arc::new(
+        factory
+            .build_store_adapter(Arc::new(TestSessionStore::new()))
+            .await,
+    );
+    let tools: Arc<dyn AgentToolDispatcher> = Arc::new(NoTools);
+    let built = AgentBuilder::new()
+        .with_config(config.clone())
+        .model(model.clone())
+        .max_tokens_per_turn(256)
+        .retry_policy(RetryPolicy {
+            max_retries: 2,
+            initial_delay: Duration::from_millis(1),
+            max_delay: Duration::from_millis(5),
+            ..RetryPolicy::default()
+        })
+        .provider_params(level_params(EffortLevel::High))
+        .build(llm, tools, session_store)
+        .await;
+    let refusal = match built {
+        Err(BuildAgentError::ReasoningEffortRefused(refusal)) => *refusal,
+        Err(other) => panic!("expected the typed refusal, got {other}"),
+        Ok(mut agent) => refused_run(&mut agent, "an account without a list").await,
+    };
+
+    // What the caller receives: the session error's data, as every door
+    // sends it.
+    let data = meerkat_core::SessionError::Agent(AgentError::ReasoningEffortRefused(Box::new(
+        refusal.clone(),
+    )))
+    .structured_data()
+    .expect("a refused level has structured data");
+    println!("data the caller receives: {data}");
+    assert_eq!(
+        refusal.reason,
+        ReasoningEffortRefusalReason::SupportedLevelsUnavailable
+    );
+    assert_eq!(
+        data["reasoning_effort_refusal"]["route"],
+        json!({"backend": "copilot", "api": "responses"})
+    );
+    assert_eq!(
+        data["reasoning_effort_refusal"]["cause"],
+        json!("new_sign_in_required"),
+        "the refusal names the new sign-in: {data}"
+    );
+    assert!(
+        data["reasoning_effort_refusal"].get("not_before").is_none(),
+        "a new sign-in has no time: {data}"
+    );
+    assert_eq!(
+        data["retryable"],
+        json!(false),
+        "asking again cannot succeed before a new sign-in: {data}"
+    );
+    // The whole document, member for member: a member the expected document
+    // lacks (an account identifier, a token, a time) fails here.
+    assert_eq!(
+        data,
+        told_to_sign_in_again_document(&model),
+        "the data the caller receives, whole"
+    );
+    assert_eq!(requests.count(), 6, "the judgment adds no request");
+    assert_eq!(
+        phase(),
+        Some(meerkat_core::handles::AuthLeasePhase::ReauthRequired)
+    );
+}

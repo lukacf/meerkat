@@ -39,7 +39,7 @@ use std::sync::Arc;
 use meerkat::{
     AttentionListRequest, AttentionPauseRequest, CloseWorkItemRequest, GoalAttentionTarget,
     GoalCreateRequest, WorkAttentionBinding, WorkAttentionStatus, WorkAttentionTarget,
-    WorkGraphError, WorkGraphService, WorkItem, WorkOwnerKey, WorkStatus,
+    WorkGraphError, WorkGraphService, WorkItem, WorkItemTargets, WorkOwnerKey, WorkStatus,
 };
 use serde::{Deserialize, Serialize};
 
@@ -204,6 +204,14 @@ const MIGRATION_TRACE_TARGET: &str = "meta::workgraph_realm_migration";
 /// a no-op. Edges of the original item are not carried (an attention overlay
 /// reads the goal and its binding, not the item's links).
 ///
+/// A binding of an item confidential to a named audience is left where it
+/// is: the migration reads through its own copy of `service`, as a reader
+/// of no audience whatever grant `service` states, so it does not list
+/// that binding, does not count or name it in the report, and completes.
+/// Moving it would re-create its goal in the mob's realm, and a goal is
+/// created with no audience, so every reader of that realm would be given
+/// it.
+///
 /// Never returns an error for a store or write failure: the failure is
 /// recorded in the report's outcome with everything completed before it, so
 /// bootstrap can proceed and the operator sees the state on `meta/capabilities`.
@@ -211,6 +219,9 @@ pub async fn migrate_member_bindings_to_mob_realms(
     service: &WorkGraphService,
     mode: WorkGraphRealmMigrationMode,
 ) -> WorkGraphRealmMigrationReport {
+    let service = &service
+        .clone()
+        .with_audience_grant(meerkat::WorkGraphAudienceGrant::outside_every_audience());
     let realm_id = service.default_realm_id().to_string();
     let mut report = WorkGraphRealmMigrationReport::empty(mode, &realm_id);
     if mode == WorkGraphRealmMigrationMode::Off {
@@ -268,9 +279,12 @@ async fn run_migration(
             report.skipped_terminal += 1;
             continue;
         }
-        let item = service
-            .get(None, None, binding.work_ref.item_id.clone())
-            .await?;
+        // The item with its targets, from one store read: what moves is
+        // what this read answered.
+        let (item, targets) = service
+            .get_view(None, None, binding.work_ref.item_id.clone())
+            .await?
+            .into_parts();
         if matches!(
             item.status,
             WorkStatus::Completed | WorkStatus::Cancelled | WorkStatus::Failed
@@ -290,8 +304,15 @@ async fn run_migration(
             new_item_id: None,
         };
         if mode == WorkGraphRealmMigrationMode::Apply {
-            let (new_item_id, new_binding_id) =
-                migrate_one(service, &required_realm_id, &item, &binding, owner_key).await?;
+            let (new_item_id, new_binding_id) = migrate_one(
+                service,
+                &required_realm_id,
+                &item,
+                targets,
+                &binding,
+                owner_key,
+            )
+            .await?;
             record.new_item_id = Some(new_item_id);
             record.new_binding_id = Some(new_binding_id);
             tracing::info!(
@@ -320,11 +341,13 @@ async fn run_migration(
 }
 
 /// Re-create `item` + `binding` in `target_realm_id` and cancel the original.
-/// Returns the new item and binding ids.
+/// `targets` are the item's, read with it in one store read: they move with
+/// it, in the new goal's own write. Returns the new item and binding ids.
 async fn migrate_one(
     service: &WorkGraphService,
     target_realm_id: &str,
     item: &WorkItem,
+    targets: WorkItemTargets,
     binding: &WorkAttentionBinding,
     owner_key: &WorkOwnerKey,
 ) -> Result<(String, String), WorkGraphError> {
@@ -339,30 +362,38 @@ async fn migrate_one(
         WorkStatus::Blocked => Some(WorkStatus::Blocked),
         _ => None,
     };
+    // The copy RE-CREATES the original, so it goes in through the entry for
+    // that: where the store keeps an attention weighing ledger, the copy's
+    // first record is unresolved, whatever the original's record said. A
+    // goal the migration moves never begins as one nobody had started a
+    // turn for. On a store with no ledger this is `create_goal_with_targets`.
     let created = sibling
-        .create_goal(GoalCreateRequest {
-            realm_id: None,
-            namespace: None,
-            title: item.title.clone(),
-            description: item.description.clone(),
-            target: GoalAttentionTarget::Owner {
-                owner_key: owner_key.clone(),
+        .recreate_goal_with_targets(
+            GoalCreateRequest {
+                realm_id: None,
+                namespace: None,
+                title: item.title.clone(),
+                description: item.description.clone(),
+                target: GoalAttentionTarget::Owner {
+                    owner_key: owner_key.clone(),
+                },
+                mode: binding.mode,
+                completion_policy: item.completion_policy.clone(),
+                failed_child_join_policy: item.failed_child_join_policy,
+                cancelled_child_join_policy: item.cancelled_child_join_policy,
+                priority: item.priority,
+                labels: item.labels.clone(),
+                due_at: item.due_at,
+                not_before: item.not_before,
+                snoozed_until: item.snoozed_until,
+                external_refs: item.external_refs.clone(),
+                evidence_refs: item.evidence_refs.clone(),
+                status,
+                delegated_authority: binding.delegated_authority,
+                projection_policy: binding.projection_policy.clone(),
             },
-            mode: binding.mode,
-            completion_policy: item.completion_policy.clone(),
-            failed_child_join_policy: item.failed_child_join_policy,
-            cancelled_child_join_policy: item.cancelled_child_join_policy,
-            priority: item.priority,
-            labels: item.labels.clone(),
-            due_at: item.due_at,
-            not_before: item.not_before,
-            snoozed_until: item.snoozed_until,
-            external_refs: item.external_refs.clone(),
-            evidence_refs: item.evidence_refs.clone(),
-            status,
-            delegated_authority: binding.delegated_authority,
-            projection_policy: binding.projection_policy.clone(),
-        })
+            targets,
+        )
         .await?;
     if let WorkAttentionStatus::Paused { until } = &binding.status {
         sibling
@@ -385,12 +416,13 @@ async fn migrate_one(
         })
         .await?;
     Ok((
-        created.item.id.to_string(),
+        created.item.item.id.to_string(),
         created.attention.binding_id.to_string(),
     ))
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::*;
@@ -551,7 +583,15 @@ mod tests {
         );
         let (_, attention) = service
             .store()
-            .insert_goal(item, item_event, attention, attention_event)
+            .insert_goal_with_targets(
+                item,
+                item_event,
+                attention,
+                attention_event,
+                meerkat::WorkItemTargets::with_finish_by(
+                    "2030-01-02T03:04:05Z".parse().expect("finish-by"),
+                ),
+            )
             .await
             .expect("seed legacy goal");
         attention
@@ -568,6 +608,115 @@ mod tests {
             .await
             .expect("list attention")
             .attention
+    }
+
+    /// A binding of an item confidential to a named audience is left where
+    /// it is. Two legacy bindings name members of another mob; the item of
+    /// one is given an audience. The migration moves the other, and of the
+    /// confidential one it counts nothing, names nothing in its report and
+    /// writes nothing: its goal stays in the parent realm with its audience
+    /// and its binding as they were, and no goal of it appears in the
+    /// child's realm, where it would have none. The migration is handed a
+    /// value that reads as the host, and reads as a reader of no audience
+    /// all the same: the grant it reads under is its own.
+    #[tokio::test]
+    async fn migration_leaves_a_binding_of_an_item_with_an_audience_where_it_is() {
+        let memory = MemoryWorkGraphStore::new();
+        memory
+            .opt_into_named_audiences()
+            .await
+            .expect("the host's opt-in");
+        let store: Arc<dyn WorkGraphStore> = Arc::new(memory);
+        let parent = WorkGraphService::with_scope(
+            Arc::clone(&store),
+            mob_realm("parent"),
+            WorkNamespace::default(),
+        );
+        let child = WorkGraphService::with_scope(
+            Arc::clone(&store),
+            mob_realm("child"),
+            WorkNamespace::default(),
+        );
+        let finance = meerkat::WorkAudience::new("finance").expect("an audience name");
+        let host = parent.clone().with_audience_grant(
+            meerkat::WorkGraphAudienceGrant::host().assigning([finance.clone()]),
+        );
+        let public = seed_legacy_binding(
+            &parent,
+            member_key("child", "reviewer"),
+            "child reviewer goal",
+            WorkAttentionStatus::Active,
+        )
+        .await;
+        let confidential = seed_legacy_binding(
+            &parent,
+            member_key("child", "writer"),
+            "child writer goal, confidential",
+            WorkAttentionStatus::Active,
+        )
+        .await;
+        let item = host
+            .get(None, None, confidential.work_ref.item_id.clone())
+            .await
+            .expect("the item to hide");
+        host.set_audience(
+            None,
+            None,
+            item.id.clone(),
+            item.revision,
+            Some(finance.clone()),
+        )
+        .await
+        .expect("the item, moved into the audience");
+
+        let applied =
+            migrate_member_bindings_to_mob_realms(&host, WorkGraphRealmMigrationMode::Apply).await;
+        assert_eq!(applied.outcome, WorkGraphRealmMigrationOutcome::Completed);
+        assert_eq!(
+            applied.scanned_bindings, 1,
+            "the confidential item's binding is not counted"
+        );
+        assert_eq!(applied.migrated.len(), 1, "{:?}", applied.migrated);
+        assert_eq!(
+            applied.migrated[0].binding_id,
+            public.binding_id.to_string()
+        );
+        let report = serde_json::to_string(&applied).expect("the report");
+        assert!(
+            !report.contains(&confidential.binding_id.to_string())
+                && !report.contains(&item.id.to_string())
+                && !report.contains("writer"),
+            "the report names the confidential item, its binding or its owner: {report}"
+        );
+
+        // As the host reads: the confidential goal and its binding are as
+        // they were, and the child's realm holds the one moved goal only.
+        let kept = host
+            .get(None, None, item.id.clone())
+            .await
+            .expect("the confidential item, still in the parent realm");
+        assert_eq!(kept.audience().expect("its audience"), Some(finance));
+        assert!(
+            bindings_in(&host)
+                .await
+                .iter()
+                .any(|binding| binding.binding_id == confidential.binding_id
+                    && matches!(binding.status, WorkAttentionStatus::Active)),
+            "the confidential item's binding is left active in the parent realm"
+        );
+        let moved = bindings_in(
+            &child
+                .clone()
+                .with_audience_grant(meerkat::WorkGraphAudienceGrant::host()),
+        )
+        .await;
+        assert_eq!(moved.len(), 1, "{moved:?}");
+        assert_eq!(
+            moved[0].target,
+            WorkAttentionTarget::LoweredOwner {
+                owner_key: member_key("child", "reviewer")
+            }
+        );
     }
 
     #[tokio::test]
@@ -658,12 +807,21 @@ mod tests {
             moved_active.delegated_authority,
             AttentionDelegatedAuthority::AddEvidence
         );
-        let moved_item = child
-            .get(None, None, moved_active.work_ref.item_id.clone())
+        let moved = child
+            .get_view(None, None, moved_active.work_ref.item_id.clone())
             .await
             .expect("moved item");
+        let moved_item = &moved.item;
         assert_eq!(moved_item.title, "child reviewer goal");
         assert_eq!(moved_item.description.as_deref(), Some("legacy"));
+        assert_eq!(
+            moved.targets.finish_by,
+            Some(
+                "2030-01-02T03:04:05Z"
+                    .parse()
+                    .expect("finish-by carries across realm migration")
+            )
+        );
         assert!(moved_item.labels.contains("legacy"));
         let moved_paused = child_bindings
             .iter()
@@ -713,6 +871,96 @@ mod tests {
         assert!(again.migrated.is_empty());
         assert_eq!(again.skipped_terminal, 2);
         assert_eq!(bindings_in(&child).await.len(), 2);
+    }
+
+    /// Every object of a store file and every row of its schema record.
+    fn file_schema(path: &std::path::Path) -> (Vec<String>, Vec<String>) {
+        let conn =
+            rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .expect("open the store file read-only");
+        let rows = |sql: &str| -> Vec<String> {
+            let mut statement = conn.prepare(sql).expect("prepare");
+            statement
+                .query_map([], |row| row.get::<_, String>(0))
+                .expect("query")
+                .collect::<Result<Vec<_>, _>>()
+                .expect("rows")
+        };
+        (
+            rows(
+                "SELECT type || ' ' || name || ' ' || COALESCE(sql, '') FROM sqlite_master \
+                 ORDER BY type, name",
+            ),
+            rows("SELECT domain || ' ' || version FROM meerkat_schema ORDER BY domain"),
+        )
+    }
+
+    /// ON A STORE WITH NO LEDGER THE MIGRATION IS TODAY'S. The copy goes in
+    /// through the entry for a re-created goal, and on a durable store that
+    /// holds no attention weighing ledger that entry is `create_goal`: the
+    /// binding is moved to the mob realm with what it carried, the original
+    /// is cancelled, a second run finds nothing, and the file holds exactly
+    /// the objects and the schema record of a plain store: nothing of the
+    /// ledger is created by a migration.
+    #[tokio::test]
+    async fn migration_on_a_durable_store_with_no_ledger_moves_the_binding_and_creates_no_ledger() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let plain_path = dir.path().join("plain.sqlite3");
+        meerkat::SqliteWorkGraphStore::open(&plain_path).expect("a plain store");
+        let plain = file_schema(&plain_path);
+
+        let path = dir.path().join("workgraph.sqlite3");
+        let store: Arc<dyn WorkGraphStore> =
+            Arc::new(meerkat::SqliteWorkGraphStore::open(&path).expect("open"));
+        let parent = WorkGraphService::with_scope(
+            Arc::clone(&store),
+            mob_realm("parent"),
+            WorkNamespace::default(),
+        );
+        let child = WorkGraphService::with_scope(
+            Arc::clone(&store),
+            mob_realm("child"),
+            WorkNamespace::default(),
+        );
+        let legacy = seed_legacy_binding(
+            &parent,
+            member_key("child", "worker"),
+            "moved to the child realm",
+            WorkAttentionStatus::Active,
+        )
+        .await;
+
+        let report =
+            migrate_member_bindings_to_mob_realms(&parent, WorkGraphRealmMigrationMode::Apply)
+                .await;
+        assert_eq!(
+            report.outcome,
+            WorkGraphRealmMigrationOutcome::Completed,
+            "{report:?}"
+        );
+        assert_eq!(report.migrated.len(), 1, "{report:?}");
+        let moved = bindings_in(&child).await;
+        assert_eq!(moved.len(), 1);
+        assert_eq!(moved[0].status, WorkAttentionStatus::Active);
+        assert_eq!(moved[0].mode, legacy.mode);
+        assert_eq!(moved[0].target, legacy.target);
+        let original = parent
+            .get(None, None, legacy.work_ref.item_id.clone())
+            .await
+            .expect("the original item");
+        assert_eq!(original.status, WorkStatus::Cancelled);
+
+        let again =
+            migrate_member_bindings_to_mob_realms(&parent, WorkGraphRealmMigrationMode::Apply)
+                .await;
+        assert!(again.migrated.is_empty(), "{again:?}");
+        assert_eq!(bindings_in(&child).await.len(), 1);
+
+        assert_eq!(
+            file_schema(&path),
+            plain,
+            "the migration created nothing of the ledger"
+        );
     }
 
     #[tokio::test]

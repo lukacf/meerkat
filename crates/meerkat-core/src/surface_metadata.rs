@@ -75,6 +75,7 @@ impl ReservedMetadataKey {
                 | "session_system_context_state"
                 | crate::session::SESSION_DEFERRED_TURN_STATE_KEY
                 | crate::session::SESSION_INSTRUCTION_STATE_KEY
+                | crate::session::SESSION_GUIDANCE_STATE_KEY
                 | crate::session::SESSION_RUN_CURSOR_KEY
                 | crate::session::SESSION_PENDING_CALLBACK_BATCH_KEY
                 | crate::session::SESSION_TOOL_VISIBILITY_STATE_KEY

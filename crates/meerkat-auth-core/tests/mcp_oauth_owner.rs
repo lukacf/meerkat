@@ -10681,8 +10681,9 @@ async fn log_in_again_in_another_process(
 /// lease publishes generation 1) and a call records that publication; then
 /// another process logs the target out and in again with another credential
 /// (its own generation 1). This process's next read adopts that credential
-/// into its lease at generation 1 again, and the publication the lease names
-/// now is not the recorded one.
+/// into its lease, which advances to generation 2 for the other
+/// publication, and the publication the lease names now is not the
+/// recorded one.
 #[tokio::test]
 async fn a_login_in_another_process_is_another_publication_at_the_same_generation() {
     let (base, state) = spawn_oauth_fixture().await;
@@ -10721,8 +10722,8 @@ async fn a_login_in_another_process_is_another_publication_at_the_same_generatio
         .expect("the lease holds the other login's credential");
     assert_eq!(
         current.generation(),
-        1,
-        "the adopted credential keeps the lease's generation"
+        2,
+        "another publication advances the lease's generation"
     );
     assert_ne!(
         current, recorded,
@@ -10733,8 +10734,8 @@ async fn a_login_in_another_process_is_another_publication_at_the_same_generatio
 /// The same for a lease ahead of the other process: this process logged in
 /// and published once more (generation 2) before another process logged the
 /// target out and in again (its generation 1). This process's next read
-/// adopts that publication into its lease, which keeps generation 2, and the
-/// publication the lease names is not the recorded one.
+/// adopts that publication into its lease, which advances to generation 3,
+/// and the publication the lease names is not the recorded one.
 #[tokio::test]
 async fn a_login_in_another_process_is_another_publication_to_a_lease_ahead_of_it() {
     let (base, state) = spawn_oauth_fixture().await;
@@ -10787,8 +10788,8 @@ async fn a_login_in_another_process_is_another_publication_to_a_lease_ahead_of_i
         .expect("the lease holds the other login's credential");
     assert_eq!(
         current.generation(),
-        2,
-        "the adopted publication keeps the lease's larger generation"
+        3,
+        "another publication advances the lease's larger generation"
     );
     assert_ne!(
         current, recorded,
@@ -10800,8 +10801,8 @@ async fn a_login_in_another_process_is_another_publication_to_a_lease_ahead_of_i
 /// This process logged in and published once more (generation 2) before
 /// another process logged the target out and in again (its generation 1).
 /// This process's next read adopts that publication and serves its
-/// credential, and so does every read after it, while the lease keeps its
-/// larger generation.
+/// credential, and so does every read after it; the lease advances once,
+/// to generation 3, on the read that adopts it.
 #[tokio::test]
 async fn a_lease_ahead_serves_a_login_from_another_process() {
     let (base, state) = spawn_oauth_fixture().await;
@@ -10844,8 +10845,8 @@ async fn a_lease_ahead_serves_a_login_from_another_process() {
         );
         assert_eq!(
             lease.snapshot(&lease_key).generation,
-            2,
-            "the lease generation never goes back"
+            3,
+            "the other login is another publication: the generation advances once, on the first read"
         );
     }
 }
@@ -11034,7 +11035,8 @@ async fn a_released_lease_serves_a_later_login_from_another_process() {
 /// and published once more (generation 2), found no credential after
 /// another process's logout, and then another process logged in (its
 /// generation 1). This process serves that login's credential, and its
-/// lease keeps generation 2.
+/// lease advances once, to generation 3: the login is another publication
+/// than the one it withdrew.
 #[tokio::test]
 async fn a_released_lease_ahead_serves_a_later_login_from_another_process() {
     let (base, state) = spawn_oauth_fixture().await;
@@ -11091,8 +11093,8 @@ async fn a_released_lease_ahead_serves_a_later_login_from_another_process() {
         );
         assert_eq!(
             lease.snapshot(&lease_key).generation,
-            2,
-            "the lease generation never goes back"
+            3,
+            "the later login is another publication: the generation advances once, on the first read"
         );
     }
 }

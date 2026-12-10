@@ -555,8 +555,16 @@ impl LlmClient for Probe {
                         "send_request",
                         "send_response",
                         "peers",
-                        // Meta's stock tool, offered to the members of a Meta runtime.
-                        "ask_user"
+                        "acknowledge_arrival",
+                        "send_status",
+                        // The compaction handover tool, offered to every
+                        // session that can be compacted whatever its
+                        // profile's memory switch says: the session's own
+                        // handover at compaction, with no store of its own.
+                        meerkat_core::COMPACTION_HANDOVER_TOOL_NAME,
+                        // Meta's stock tools, offered to the members of a Meta runtime.
+                        "ask_user",
+                        "alert_user",
                     ]
                     .contains(name),
                 "unexpected helper, provider or tool family: {name}"
@@ -739,8 +747,14 @@ impl LlmClient for RecipeProbe {
                         "send_request",
                         "send_response",
                         "peers",
-                        // Meta's stock tool, offered to the members of a Meta runtime.
+                        "acknowledge_arrival",
+                        "send_status",
+                        // The compaction handover tool, as for the setup
+                        // member above.
+                        meerkat_core::COMPACTION_HANDOVER_TOOL_NAME,
+                        // Meta's stock tools, offered to the members of a Meta runtime.
                         "ask_user",
+                        "alert_user",
                     ]
                     .contains(name),
                 "unexpected recipe-member tool: {name}"
@@ -1727,7 +1741,7 @@ const SEARCH_TEXT: &str = "BookStack organizes documentation into shelves, books
 const SEARCH_URL: &str = "https://www.bookstackapp.com/";
 // The hook allows native comms names, while the profile can further restrict visibility.
 const RESEARCH_VISIBLE_TOOLS: [&str; 3] = [RECIPE_TOOLS[0], RECIPE_TOOLS[1], "web_search"];
-const RESEARCH_INITIAL_FILTER: [&str; 7] = [
+const RESEARCH_INITIAL_FILTER: [&str; 8] = [
     RECIPE_TOOLS[0],
     RECIPE_TOOLS[1],
     "web_search",
@@ -1735,6 +1749,7 @@ const RESEARCH_INITIAL_FILTER: [&str; 7] = [
     "reply_to_peer",
     "send_request",
     "send_response",
+    "acknowledge_arrival",
 ];
 
 // Real service hook, not SessionHookCustomizerAdapter's synthetic request.

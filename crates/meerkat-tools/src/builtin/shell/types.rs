@@ -180,6 +180,59 @@ impl From<&JobStatus> for JobSummaryStatus {
     }
 }
 
+/// The scope whose limit on running shell processes holds a queued job back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum JobQueueScope {
+    /// The job's own session.
+    Session,
+    /// The mob whose member started the job.
+    Mob,
+    /// The realm.
+    Realm,
+}
+
+impl JobQueueScope {
+    fn noun(self) -> &'static str {
+        match self {
+            Self::Session => "session",
+            Self::Mob => "mob",
+            Self::Realm => "realm",
+        }
+    }
+}
+
+/// Why a queued job waits and where it stands: present on a job that a limit
+/// on running shell processes holds back, absent otherwise.
+///
+/// Non-exhaustive: the shell builds it; a reader names the members it reads.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct JobQueueFacts {
+    /// The scope whose limit had no room when the job was last judged.
+    pub scope: JobQueueScope,
+    /// That scope's limit on shell processes that run at once.
+    pub limit: u64,
+    /// The job's place among its own session's waiting jobs, by submission
+    /// order, from 1. It is an upper bound: a job of the session ahead of it
+    /// that is cancelled does not start first. Under a mob's or the realm's
+    /// limit, jobs of other sessions wait for the same slots; they are not
+    /// counted here, and no session reads another's.
+    pub position: u64,
+}
+
+impl JobQueueFacts {
+    pub(super) fn render_for_model(&self) -> String {
+        format!(
+            "position {} in this session's queue, waiting for a slot (limit {} per {})",
+            self.position,
+            self.limit,
+            self.scope.noun()
+        )
+    }
+}
+
 /// A background job in the job management system
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BackgroundJob {
@@ -203,7 +256,9 @@ pub struct BackgroundJob {
 impl BackgroundJob {
     /// The compact text `shell_job_status` returns to the model: the job id
     /// and its status, and for a completed job its exit status and output.
-    /// Placement paths, timeouts and timestamps stay in the typed value.
+    /// Placement paths, timeouts and timestamps stay in the typed value. For
+    /// a job that a limit holds back the tool adds why it waits
+    /// ([`JobQueueFacts`]), which is read beside this value.
     pub(super) fn render_for_model(&self) -> String {
         format!("job {} {}", self.id, self.status.render_for_model())
     }

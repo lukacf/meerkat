@@ -276,6 +276,9 @@ mod live_context_mirror_tests {
         recoveries: std::sync::Mutex<Vec<(String, String, u64)>>,
         fail_recovery: std::sync::atomic::AtomicBool,
         interrupt_on_close: bool,
+        /// Holds every append in flight until the row releases it, so a row
+        /// can act between an append's authorization and its resolution.
+        append_barrier: Option<Arc<MirrorAppendBarrier>>,
     }
 
     #[async_trait::async_trait]
@@ -445,6 +448,15 @@ mod live_context_mirror_tests {
                 .lock()
                 .map_err(|_| "append record lock poisoned".to_string())?
                 .push(authority.clone());
+            if let Some(barrier) = &self.append_barrier {
+                barrier.entered.notify_one();
+                barrier
+                    .release
+                    .acquire()
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .forget();
+            }
             Ok((
                 authority,
                 if self.interrupt_on_close {
@@ -1002,6 +1014,222 @@ mod live_context_mirror_tests {
                 .last()
                 .is_some_and(|record| record.1.contains("spoken while the summary was pending")),
             "{appends:?}"
+        );
+    }
+
+    /// One committed parent boundary: a row the summary's reserved prefix
+    /// covers, then one row typed during the call.
+    async fn commit_one_typed_row_after_the_reserved_prefix(
+        machine: &crate::MeerkatMachine,
+        session_id: &SessionId,
+        typed: &str,
+    ) {
+        let mut session = meerkat_core::Session::with_id(session_id.clone());
+        session.push(meerkat_core::Message::User(
+            meerkat_core::UserMessage::text("covered by the summary"),
+        ));
+        session.push(meerkat_core::Message::User(
+            meerkat_core::UserMessage::text(typed),
+        ));
+        let committed =
+            meerkat_core::lifecycle::core_executor::BoundSessionCommit::sealed(Arc::new(session))
+                .expect("committed session");
+        machine
+            .enqueue_committed_parent_session_boundary(session_id, &committed, "store-tail")
+            .await
+            .expect("queue the typed row");
+    }
+
+    /// A summary that fails for good settles the bootstrap. The result that
+    /// waited for it is released, the reserved history prefix is forgone,
+    /// and the row committed during the call reaches the provider without
+    /// any summary. Before, the failed state refused every result ("bootstrap
+    /// delivery barrier failed") and froze the context cursor at 0 for the
+    /// rest of the call: the delegated work ran, its answer reached the text
+    /// conversation, and the voice kept promising to report back.
+    #[tokio::test]
+    async fn a_failed_summary_releases_the_result_and_the_rows_queued_behind_it() {
+        use crate::live_execution::{LiveContextPreparationFailure, LiveContextPreparationStatus};
+        let (machine, session_id, channel_id) = prepared_experimental_live_machine().await;
+        stage_experimental_live_machine(&machine, &session_id, &channel_id, 0).await;
+        let lease = machine
+            .begin_live_context_preparation(&session_id, &channel_id, 1)
+            .await
+            .expect("reserve");
+        machine
+            .mark_live_context_preparation_generating(&lease)
+            .await
+            .expect("generate");
+        let host = Arc::new(RecordingMirrorHost {
+            runtime: Some(machine.clone()),
+            ..Default::default()
+        });
+        machine.set_live_context_mirror_host(host.clone());
+        bind_experimental_live_machine(&machine, &session_id, &channel_id, 0).await;
+        user_turn_completes_on(&machine, &session_id, &channel_id).await;
+        commit_one_typed_row_after_the_reserved_prefix(
+            &machine,
+            &session_id,
+            "typed during the call",
+        )
+        .await;
+        let mut result = spawn_result_waiting_behind_barrier(
+            &machine,
+            &session_id,
+            &channel_id,
+            host.events.clone(),
+        );
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(300), &mut result)
+                .await
+                .is_err(),
+            "the result waits while the summary is still being generated"
+        );
+        {
+            let state = machine.session_dsl_state(&session_id).await.expect("state");
+            assert_eq!(state.live_context_cursor_by_channel[channel_id.as_str()], 0);
+            assert_eq!(state.live_context_queued_append_by_cursor.len(), 1);
+        }
+        assert!(host.appends.lock().expect("records").is_empty());
+
+        machine
+            .fail_live_context_preparation(&lease, LiveContextPreparationFailure::Generation)
+            .await
+            .expect("the generation failure is recorded");
+
+        tokio::time::timeout(std::time::Duration::from_secs(10), result)
+            .await
+            .expect("a failed summary does not hold the result")
+            .expect("result task")
+            .expect("the barrier is settled");
+        assert_eq!(
+            machine
+                .live_context_preparation_status(&session_id, &channel_id)
+                .await
+                .expect("status"),
+            LiveContextPreparationStatus::Failed(LiveContextPreparationFailure::Generation),
+            "the failure stays visible: the call is degraded, not repaired"
+        );
+        machine
+            .drain_live_context_outbox(&session_id)
+            .await
+            .expect("the rows behind the forgone prefix drain");
+        {
+            let state = machine.session_dsl_state(&session_id).await.expect("state");
+            assert_eq!(
+                state.live_context_cursor_by_channel[channel_id.as_str()],
+                2,
+                "the cursor crossed the reserved prefix and the typed row"
+            );
+            assert!(state.live_context_queued_append_by_cursor.is_empty());
+        }
+        {
+            let records = host.appends.lock().expect("records");
+            assert_eq!(records.len(), 1, "{records:?}");
+            assert!(records[0].1.contains("typed during the call"));
+            assert!(!records[0].1.contains("covered by the summary"));
+        }
+        assert_eq!(
+            *host.append_kinds.lock().expect("append kinds"),
+            [crate::live_execution::LiveContextAppendKind::Ordinary],
+            "no history bootstrap was ever sent"
+        );
+        assert_eq!(
+            *host.events.lock().expect("events"),
+            vec!["result released"],
+            "no summary was acknowledged before the result"
+        );
+        // The channel keeps working: a later typed row is delivered too.
+        let mut session = meerkat_core::Session::with_id(session_id.clone());
+        for text in [
+            "covered by the summary",
+            "typed during the call",
+            "typed after the failure",
+        ] {
+            session.push(meerkat_core::Message::User(
+                meerkat_core::UserMessage::text(text),
+            ));
+        }
+        let committed =
+            meerkat_core::lifecycle::core_executor::BoundSessionCommit::sealed(Arc::new(session))
+                .expect("committed follow-up");
+        machine
+            .enqueue_committed_parent_session_boundary(&session_id, &committed, "store-tail")
+            .await
+            .expect("queue follow-up");
+        machine
+            .drain_live_context_outbox(&session_id)
+            .await
+            .expect("follow-up delivered");
+        assert!(
+            host.appends
+                .lock()
+                .expect("records")
+                .last()
+                .is_some_and(|record| record.1.contains("typed after the failure"))
+        );
+    }
+
+    /// The summary can fail before the channel is bound (its capture or its
+    /// generation ends while the offer is still being answered). The failed
+    /// bootstrap is then forgone by the first drain after the binding, so a
+    /// row committed during the call is delivered and a result is never
+    /// held.
+    #[tokio::test]
+    async fn a_summary_that_failed_before_the_channel_was_bound_is_forgone_once_it_is() {
+        use crate::live_execution::{LiveContextPreparationFailure, LiveContextPreparationStatus};
+        let (machine, session_id, channel_id) = prepared_experimental_live_machine().await;
+        stage_experimental_live_machine(&machine, &session_id, &channel_id, 0).await;
+        let lease = machine
+            .begin_live_context_preparation(&session_id, &channel_id, 1)
+            .await
+            .expect("reserve");
+        machine
+            .fail_live_context_preparation(&lease, LiveContextPreparationFailure::TimedOut)
+            .await
+            .expect("the capture failure is recorded before the channel is bound");
+        let host = Arc::new(RecordingMirrorHost {
+            runtime: Some(machine.clone()),
+            ..Default::default()
+        });
+        machine.set_live_context_mirror_host(host.clone());
+        bind_experimental_live_machine(&machine, &session_id, &channel_id, 0).await;
+        user_turn_completes_on(&machine, &session_id, &channel_id).await;
+        machine
+            .wait_live_context_ready_for_results(&session_id, &channel_id)
+            .await
+            .expect("a failed summary never holds a result");
+        commit_one_typed_row_after_the_reserved_prefix(
+            &machine,
+            &session_id,
+            "typed after an early failure",
+        )
+        .await;
+        machine
+            .drain_live_context_outbox(&session_id)
+            .await
+            .expect("the row drains behind the forgone prefix");
+        assert_eq!(
+            machine
+                .session_dsl_state(&session_id)
+                .await
+                .expect("state")
+                .live_context_cursor_by_channel[channel_id.as_str()],
+            2
+        );
+        assert!(
+            host.appends
+                .lock()
+                .expect("records")
+                .last()
+                .is_some_and(|record| record.1.contains("typed after an early failure"))
+        );
+        assert_eq!(
+            machine
+                .live_context_preparation_status(&session_id, &channel_id)
+                .await
+                .expect("status"),
+            LiveContextPreparationStatus::Failed(LiveContextPreparationFailure::TimedOut)
         );
     }
 
@@ -2288,8 +2516,11 @@ mod live_context_mirror_tests {
         assert!(appends[1].1.contains("new tail beyond capture"));
     }
 
+    /// An ambiguous summary append fails the preparation, and the call goes
+    /// on without relying on the summary: results are released and the
+    /// reserved prefix is forgone, exactly as for any other failure.
     #[tokio::test]
-    async fn bootstrap_owner_ambiguous_ack_is_failed_without_delivered_cursor() {
+    async fn bootstrap_owner_ambiguous_ack_is_failed_and_forgoes_the_reserved_prefix() {
         use crate::live_execution::{LiveContextPreparationFailure, LiveContextPreparationStatus};
         let (machine, session_id, channel_id) = prepared_experimental_live_machine().await;
         stage_experimental_live_machine(&machine, &session_id, &channel_id, 0).await;
@@ -2324,19 +2555,30 @@ mod live_context_mirror_tests {
                 .expect("status"),
             LiveContextPreparationStatus::Failed(LiveContextPreparationFailure::DeliveryAmbiguous)
         );
+        machine
+            .wait_live_context_ready_for_results(&session_id, &channel_id)
+            .await
+            .expect("an ambiguous summary does not hold results");
+        machine
+            .drain_live_context_outbox(&session_id)
+            .await
+            .expect("the failed bootstrap is forgone");
         assert_eq!(
             machine
                 .session_dsl_state(&session_id)
                 .await
                 .expect("state")
                 .live_context_cursor_by_channel[channel_id.as_str()],
-            0
+            4,
+            "the cursor crossed the reserved prefix without a delivered summary"
         );
-        assert!(
+        assert_eq!(
             machine
-                .wait_live_context_ready_for_results(&session_id, &channel_id)
+                .live_context_preparation_status(&session_id, &channel_id)
                 .await
-                .is_err()
+                .expect("status"),
+            LiveContextPreparationStatus::Failed(LiveContextPreparationFailure::DeliveryAmbiguous),
+            "forgoing the prefix does not rewrite the failure"
         );
     }
 
@@ -6710,6 +6952,258 @@ mod live_context_mirror_tests {
         );
     }
 
+    /// What a row holds once an append that was in flight has been answered
+    /// ambiguous and the close's quiesce step has joined the delivery.
+    struct AmbiguousAppendInFlight {
+        machine: crate::MeerkatMachine,
+        host: Arc<AmbiguousMirrorHost>,
+        session_id: SessionId,
+        channel_id: meerkat_live::LiveChannelId,
+        binding: crate::live_execution::LiveDelegationRuntimeBinding,
+        completion: crate::live_context_mirror::LiveContextDrainCompletion,
+    }
+
+    /// One row's append is held in flight and then answered ambiguous.
+    /// `summary_failed` takes the order of a history summary that failed
+    /// during the call: the reserved prefix is forgone and the row committed
+    /// during the call is appended at once. Otherwise the row is an ordinary
+    /// append on a channel that never had a summary. With `close_begins` the
+    /// channel's close custody is revoked while the append is in flight, as
+    /// the first step of an explicit close does. `recovery_fails` is the
+    /// host's answer to a replacement it is asked to realize.
+    async fn ambiguous_append_in_flight(
+        summary_failed: bool,
+        close_begins: bool,
+        recovery_fails: bool,
+    ) -> AmbiguousAppendInFlight {
+        let barrier = Arc::new(MirrorAppendBarrier {
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Semaphore::new(0),
+        });
+        let host = Arc::new(AmbiguousMirrorHost {
+            append_barrier: Some(Arc::clone(&barrier)),
+            ..Default::default()
+        });
+        host.fail_recovery
+            .store(recovery_fails, std::sync::atomic::Ordering::SeqCst);
+        let (machine, session_id, channel_id) = prepared_experimental_live_machine().await;
+        stage_experimental_live_machine(&machine, &session_id, &channel_id, 0).await;
+        if summary_failed {
+            let lease = machine
+                .begin_live_context_preparation(&session_id, &channel_id, 1)
+                .await
+                .expect("reserve");
+            machine
+                .mark_live_context_preparation_generating(&lease)
+                .await
+                .expect("generate");
+            machine.set_live_context_mirror_host(host.clone());
+            bind_experimental_live_machine(&machine, &session_id, &channel_id, 0).await;
+            user_turn_completes_on(&machine, &session_id, &channel_id).await;
+            commit_one_typed_row_after_the_reserved_prefix(
+                &machine,
+                &session_id,
+                "typed during the call",
+            )
+            .await;
+            assert!(
+                host.appends.lock().expect("append records").is_empty(),
+                "nothing is appended while the summary is being generated"
+            );
+            machine
+                .fail_live_context_preparation(
+                    &lease,
+                    crate::live_execution::LiveContextPreparationFailure::Generation,
+                )
+                .await
+                .expect("the generation failure is recorded");
+        } else {
+            machine.set_live_context_mirror_host(host.clone());
+            bind_experimental_live_machine(&machine, &session_id, &channel_id, 0).await;
+            machine
+                .enqueue_committed_parent_session_boundary(
+                    &session_id,
+                    &user_rows_commit(&session_id, &["typed during the call"]),
+                    "store-tail",
+                )
+                .await
+                .expect("queue the row");
+        }
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            barrier.entered.notified(),
+        )
+        .await
+        .expect("the row's append is in flight");
+        let binding = machine
+            .live_delegation_runtime_binding(&session_id, &channel_id)
+            .await
+            .expect("the channel's binding");
+        if close_begins {
+            machine
+                .revoke_bound_live_channel_close_custody(&session_id, &channel_id)
+                .await
+                .expect("the close revokes the channel's custody")
+                .expect("an experimental channel holds close custody");
+        }
+        barrier.release.add_permits(1);
+        let completion = machine
+            .quiesce_live_context_outbox_for_channel(&session_id, &channel_id)
+            .await;
+        AmbiguousAppendInFlight {
+            machine,
+            host,
+            session_id,
+            channel_id,
+            binding,
+            completion,
+        }
+    }
+
+    /// The append a close found in flight is spent and nothing more: no
+    /// replacement is asked of the host, the delivery did not fail, and the
+    /// close that follows leaves no recovery owed and no row behind.
+    async fn assert_a_close_spends_an_ambiguous_append_without_a_replacement(
+        case: AmbiguousAppendInFlight,
+        context: &str,
+    ) {
+        let AmbiguousAppendInFlight {
+            machine,
+            host,
+            session_id,
+            channel_id,
+            binding,
+            completion,
+        } = case;
+        let append_id = {
+            let appends = host.appends.lock().expect("append records");
+            assert_eq!(appends.len(), 1, "{context}: the row is appended once");
+            appends[0].append_id().to_string()
+        };
+        assert!(
+            host.recoveries.lock().expect("recovery records").is_empty(),
+            "{context}: the drain requests no replacement for a channel that is closing"
+        );
+        assert!(
+            matches!(
+                completion,
+                crate::live_context_mirror::LiveContextDrainCompletion::Succeeded
+            ),
+            "{context}: the close joins a delivery that did not fail: {completion:?}"
+        );
+        machine
+            .drain_live_context_outbox_for_channel(&session_id, &channel_id)
+            .await
+            .unwrap_or_else(|error| panic!("{context}: no failure is retained: {error}"));
+        let state = machine.session_dsl_state(&session_id).await.expect("state");
+        assert!(
+            state
+                .live_context_recovery_replacement_by_channel
+                .is_empty()
+                && state.live_context_recovery_source_by_replacement.is_empty(),
+            "{context}: no recovery is authorized"
+        );
+        assert!(
+            state.live_context_ambiguous_no_retry.contains(&append_id),
+            "{context}: the ambiguous append is spent"
+        );
+        assert!(
+            !state
+                .live_context_pending_append_by_channel
+                .contains_key(channel_id.as_str()),
+            "{context}: no append stays pending"
+        );
+        assert_eq!(
+            host.appends.lock().expect("append records").len(),
+            1,
+            "{context}: the spent append is never sent again"
+        );
+
+        machine
+            .__test_close_live_context_channel(&binding)
+            .await
+            .unwrap_or_else(|error| panic!("{context}: the close commits: {error}"));
+        let state = machine.session_dsl_state(&session_id).await.expect("state");
+        assert_live_context_outbox_is_empty(&machine, &state, &session_id, context);
+        assert!(
+            state
+                .live_context_recovery_replacement_by_channel
+                .is_empty(),
+            "{context}: the closed channel owes no replacement"
+        );
+        assert!(
+            host.recoveries.lock().expect("recovery records").is_empty(),
+            "{context}: no replacement was requested after the close"
+        );
+    }
+
+    /// A history summary fails during the call, the row committed during the
+    /// call is appended at once, and the caller hangs up while that append is
+    /// in flight. No later row changes the seed cursor. The recording host
+    /// would accept a recovery request, but the drain makes none.
+    #[tokio::test]
+    async fn an_ambiguous_append_in_flight_at_a_close_requests_no_replacement() {
+        assert_a_close_spends_an_ambiguous_append_without_a_replacement(
+            ambiguous_append_in_flight(true, true, false).await,
+            "after a failed summary",
+        )
+        .await;
+        assert_a_close_spends_an_ambiguous_append_without_a_replacement(
+            ambiguous_append_in_flight(false, true, false).await,
+            "on a channel without a summary",
+        )
+        .await;
+    }
+
+    /// Even when the recording host would refuse a recovery request, the
+    /// close makes no such request and retains no delivery failure.
+    #[tokio::test]
+    async fn an_ambiguous_append_in_flight_at_a_close_retains_no_delivery_failure() {
+        assert_a_close_spends_an_ambiguous_append_without_a_replacement(
+            ambiguous_append_in_flight(true, true, true).await,
+            "after a failed summary",
+        )
+        .await;
+    }
+
+    /// Control: without a close the same ambiguous append still authorizes
+    /// exactly one replacement, seeded at the row the append carried.
+    #[tokio::test]
+    async fn an_ambiguous_append_on_a_channel_that_is_not_closing_still_requests_its_replacement() {
+        for summary_failed in [true, false] {
+            let case = ambiguous_append_in_flight(summary_failed, false, false).await;
+            assert!(
+                matches!(
+                    case.completion,
+                    crate::live_context_mirror::LiveContextDrainCompletion::Succeeded
+                ),
+                "summary failed {summary_failed}: {:?}",
+                case.completion
+            );
+            let recoveries = case
+                .host
+                .recoveries
+                .lock()
+                .expect("recovery records")
+                .clone();
+            assert_eq!(recoveries.len(), 1, "summary failed {summary_failed}");
+            assert_eq!(recoveries[0].0, case.channel_id.to_string());
+            assert_ne!(recoveries[0].1, case.channel_id.to_string());
+            let state = case
+                .machine
+                .session_dsl_state(&case.session_id)
+                .await
+                .expect("state");
+            assert_eq!(
+                state
+                    .live_context_recovery_replacement_by_channel
+                    .get(case.channel_id.as_str()),
+                Some(&recoveries[0].1),
+                "summary failed {summary_failed}: the replacement is the one authorized"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn ambiguous_delivery_is_never_retried_and_rejects_a_late_old_ack() {
         let (machine, session_id, channel_id) = bound_experimental_live_machine(0).await;
@@ -6958,6 +7452,14 @@ type AcceptInputWithCompletionFuture<'a> = std::pin::Pin<
             > + 'a,
     >,
 >;
+
+#[cfg(not(target_arch = "wasm32"))]
+type AcceptCommandEndFuture<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = super::AcceptCommandEnd> + Send + 'a>>;
+
+#[cfg(target_arch = "wasm32")]
+type AcceptCommandEndFuture<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = super::AcceptCommandEnd> + 'a>>;
 
 #[cfg(feature = "live")]
 fn dsl_live_channel_status_from_observation(
@@ -13601,11 +14103,34 @@ impl MeerkatMachine {
             )? {
                 return Ok(());
             }
-            if state.live_context_preparation_phase_by_channel.contains_key(channel_id.as_str())
-                && state.live_context_preparation_phase_by_channel.get(channel_id.as_str())
-                    != Some(&crate::meerkat_machine::dsl::LiveContextPreparationPhase::ProviderAcknowledged)
+            match state
+                .live_context_preparation_phase_by_channel
+                .get(channel_id.as_str())
             {
-                return Ok(());
+                None
+                | Some(
+                    crate::meerkat_machine::dsl::LiveContextPreparationPhase::ProviderAcknowledged,
+                ) => {}
+                // A failed bootstrap settles the outbox too: its reserved
+                // history prefix is forgone first, then the rows queued
+                // during the call are delivered without the summary.
+                Some(crate::meerkat_machine::dsl::LiveContextPreparationPhase::Failed) => {
+                    if super::live_context_preparation::live_context_bootstrap_prefix_is_uncrossed(
+                        &state,
+                        channel_id.as_str(),
+                    ) {
+                        if !self
+                            .forgo_failed_live_context_bootstrap(session_id, &channel_id)
+                            .await?
+                        {
+                            // Nothing was crossed (the channel was revoked
+                            // meanwhile): its rows are not owed here.
+                            return Ok(());
+                        }
+                        continue;
+                    }
+                }
+                Some(_) => return Ok(()),
             }
             let binding = self
                 .live_delegation_runtime_binding(session_id, &channel_id)
@@ -14709,8 +15234,10 @@ impl MeerkatMachine {
     }
 
     /// Mint the distinct one-use provider-context delivery authority for an
-    /// exact released worker result. The result text is digest-bound here and
-    /// never enters the canonical SessionDocument cursor lifecycle.
+    /// exact released delegation result: the worker's answer, or the host
+    /// sentence that stands in for an answer the worker did not give. The
+    /// result text is digest-bound here and never enters the canonical
+    /// SessionDocument cursor lifecycle.
     pub async fn authorize_live_delegation_result_delivery(
         &self,
         release: &crate::live_execution::LiveDelegationResultReleaseAuthority,
@@ -15255,6 +15782,33 @@ impl MeerkatMachine {
         .await
     }
 
+    /// The one place this crate builds the live open admission and applies
+    /// it: through the session apply, the seam that counts an admitted open
+    /// for the quiescence read. The shipped admission calls it under the
+    /// session's mutation gate; the test-support door calls it bare.
+    #[cfg(any(feature = "live", test, feature = "test-support"))]
+    async fn apply_live_open_admission(
+        &self,
+        session_id: &SessionId,
+        channel_id: String,
+        llm_identity: crate::meerkat_machine::dsl::SessionLlmIdentity,
+        member_turn_reasoning: Option<crate::meerkat_machine::dsl::LiveMemberTurnReasoning>,
+    ) -> Result<DslTransitionEffects, String> {
+        let (_, effects) = self
+            .apply_session_dsl_input(
+                session_id,
+                crate::meerkat_machine::dsl::MeerkatMachineInput::ResolveLiveOpenAdmission {
+                    session_id: session_id.to_string(),
+                    channel_id,
+                    llm_identity,
+                    member_turn_reasoning,
+                },
+                "ResolveLiveOpenAdmission",
+            )
+            .await?;
+        Ok(effects)
+    }
+
     /// [`Self::resolve_live_open_admission`] sealing the reasoning-effort
     /// preference for the member turns this channel's delegations start
     /// (#1823). The machine keeps it on the admitted channel, keyed by its
@@ -15281,18 +15835,12 @@ impl MeerkatMachine {
             .lock_current_durability_ready_session_mutation_gate(session_id)
             .await?;
         let channel_id_string = channel_id.to_string();
-        let (_, effects) = self
-            .apply_session_dsl_input(
+        let effects = self
+            .apply_live_open_admission(
                 session_id,
-                crate::meerkat_machine::dsl::MeerkatMachineInput::ResolveLiveOpenAdmission {
-                    session_id: session_id.to_string(),
-                    channel_id: channel_id_string.clone(),
-                    llm_identity: crate::meerkat_machine::dsl::SessionLlmIdentity::from_domain(
-                        llm_identity,
-                    ),
-                    member_turn_reasoning,
-                },
-                "ResolveLiveOpenAdmission",
+                channel_id_string.clone(),
+                crate::meerkat_machine::dsl::SessionLlmIdentity::from_domain(llm_identity),
+                member_turn_reasoning,
             )
             .await
             .map_err(|reason| RuntimeDriverError::ValidationFailed { reason })?;
@@ -15485,6 +16033,333 @@ impl MeerkatMachine {
         self.persist_live_bridge_recovery_state(session_id, "ResolveLiveCloseSettlement")
             .await?;
         Ok(())
+    }
+
+    #[cfg(feature = "live")]
+    /// Record, before `channel_id`'s close is recorded, that the close's
+    /// host realization may replay deferred rows on this session after it,
+    /// and take the custody that reports the replay's end. Only a close of
+    /// a live channel calls this.
+    ///
+    /// The custody is counted for the session in this process first, before
+    /// the machine is asked, and stays counted until its end was reported:
+    /// from here on the quiescence read cannot answer quiet for the session
+    /// on this close's account, whatever the machine answers below.
+    ///
+    /// The machine then admits the begin only while the channel is still
+    /// bound to the session, so no instant shows the channel closed with a
+    /// replay to come and no record of it. A begin the machine refused (the
+    /// channel is not bound, a replay of it is already running, the session
+    /// is gone or its durability degraded) leaves the custody counted and
+    /// not recorded ([`LiveCloseReplayCustody::is_recorded`]): the session
+    /// reads a replay as running until that custody ends, and no outcome is
+    /// kept for it.
+    ///
+    /// Every close that can detach a replay takes one and ends it: at once
+    /// when the close detached nothing, at the replay's end otherwise.
+    ///
+    /// Provisional and hidden: a seam between the runtime and the close's
+    /// host realization, not a stable contract.
+    #[doc(hidden)]
+    pub async fn begin_live_close_replay(
+        &self,
+        session_id: &SessionId,
+        channel_id: &meerkat_live::LiveChannelId,
+    ) -> LiveCloseReplayCustody {
+        let outstanding = self.enter_live_close_replay_custody(session_id).await;
+        // The custody reports its end from its drop too, on the process's
+        // cleanup runtime. Without one a dropped custody stays counted.
+        let cleanup = match MachineCleanupTaskSpawner::acquire() {
+            Ok(cleanup) => Some(cleanup),
+            Err(error) => {
+                tracing::warn!(
+                    %session_id,
+                    %channel_id,
+                    %error,
+                    "no cleanup runtime for a live close's replay custody: if its holder drops it, the session keeps reading a replay as running"
+                );
+                None
+            }
+        };
+        let begun = async {
+            let _mutation_guard = self
+                .lock_current_durability_ready_session_mutation_gate(session_id)
+                .await?;
+            self.apply_session_dsl_input(
+                session_id,
+                crate::meerkat_machine::dsl::MeerkatMachineInput::BeginLiveCloseReplay {
+                    session_id: session_id.to_string(),
+                    channel_id: channel_id.to_string(),
+                },
+                "BeginLiveCloseReplay",
+            )
+            .await
+            .map_err(|reason| RuntimeDriverError::ValidationFailed { reason })
+        }
+        .await;
+        let recorded = match begun {
+            Ok(_) => true,
+            Err(error) => {
+                tracing::debug!(
+                    %session_id,
+                    %channel_id,
+                    %error,
+                    "the session machine did not record a live close's replay; its custody stays counted until it ends"
+                );
+                false
+            }
+        };
+        LiveCloseReplayCustody::begun(self, session_id, channel_id, outstanding, recorded, cleanup)
+    }
+
+    /// Enter one close replay custody of `session_id` into this process's
+    /// outstanding set. When the session has an entry the change is made
+    /// inside a hold of its authority's lock, with a bump of its quiescence
+    /// counter: a quiescence read samples the set and the counter under that
+    /// lock, so it never sees one without the other.
+    #[cfg(feature = "live")]
+    async fn enter_live_close_replay_custody(&self, session_id: &SessionId) -> u64 {
+        let sessions = self.sessions.read().await;
+        match sessions.get(session_id) {
+            Some(entry) => {
+                let _authority = entry
+                    .dsl_authority
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let custody = self.live_close_replay_custodies.enter(session_id);
+                entry.quiescence.bump();
+                custody
+            }
+            None => self.live_close_replay_custodies.enter(session_id),
+        }
+    }
+
+    /// Take one close replay custody of `session_id` out of this process's
+    /// outstanding set, as [`Self::enter_live_close_replay_custody`] put it
+    /// in. The entry the session has now is the one whose counter moves,
+    /// whichever entry the custody began under.
+    #[cfg(feature = "live")]
+    async fn leave_live_close_replay_custody(&self, session_id: &SessionId, custody: u64) {
+        let sessions = self.sessions.read().await;
+        match sessions.get(session_id) {
+            Some(entry) => {
+                let _authority = entry
+                    .dsl_authority
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                self.live_close_replay_custodies.leave(session_id, custody);
+                entry.quiescence.bump();
+            }
+            None => self.live_close_replay_custodies.leave(session_id, custody),
+        }
+    }
+
+    /// A custody that was never begun, for a row that drives a close's
+    /// deferred settlement on a fixture that closed its channel without the
+    /// shipped close (test support). It is counted nowhere and reports
+    /// nothing; no input is applied and no gate is taken to make it.
+    #[cfg(all(feature = "live", any(test, feature = "test-support")))]
+    #[doc(hidden)]
+    pub fn __unrecorded_live_close_replay_custody_for_test(
+        &self,
+        session_id: &SessionId,
+        channel_id: &meerkat_live::LiveChannelId,
+    ) -> LiveCloseReplayCustody {
+        LiveCloseReplayCustody::never_begun(self, session_id, channel_id)
+    }
+
+    #[cfg(feature = "live")]
+    /// The one end of a close replay's custody, called only by
+    /// [`LiveCloseReplayCustody`] (its report and its drop).
+    ///
+    /// When the machine recorded the begin, the end is reported to it first:
+    /// this is the one place that builds `EndLiveCloseReplay`. The channel
+    /// leaves the machine's set of running replays, and its outcome is kept
+    /// with the channel when the channel is gone. The machine refuses an end
+    /// for a channel whose replay is not running (a second report, or the
+    /// report of an earlier entry's replay to a new entry of the session).
+    /// Then the custody leaves this process's outstanding set, whatever the
+    /// machine answered: the replay has ended.
+    ///
+    /// An end that is refused is not retried, because no later report could
+    /// be accepted by the same authority. The session's mutation gate
+    /// refuses only an entry whose durability degraded, and such an entry
+    /// has no way back to ready: it keeps its authority, with the channel
+    /// still in the running set, until its registration is replaced by an
+    /// entry whose recovered authority holds no replay. Until then the read
+    /// answers it as degraded. The session apply refuses only an entry that
+    /// is draining for its unregister, and the machine only one that is
+    /// destroyed or holds no such replay.
+    pub(super) async fn end_live_close_replay(
+        &self,
+        session_id: &SessionId,
+        channel_id: &meerkat_core::LiveChannelId,
+        custody: u64,
+        recorded: bool,
+        outcome: crate::meerkat_machine::dsl::LiveCloseReplayOutcome,
+    ) {
+        if recorded {
+            let ended = async {
+                let _mutation_guard = self
+                    .lock_current_durability_ready_session_mutation_gate(session_id)
+                    .await?;
+                self.apply_session_dsl_input(
+                    session_id,
+                    crate::meerkat_machine::dsl::MeerkatMachineInput::EndLiveCloseReplay {
+                        session_id: session_id.to_string(),
+                        channel_id: channel_id.to_string(),
+                        outcome,
+                    },
+                    "EndLiveCloseReplay",
+                )
+                .await
+                .map_err(|reason| RuntimeDriverError::ValidationFailed { reason })
+            }
+            .await;
+            if let Err(error) = ended {
+                tracing::warn!(
+                    %session_id,
+                    %channel_id,
+                    ?outcome,
+                    %error,
+                    "the end of a live close's replay could not be recorded in the session machine"
+                );
+            }
+        }
+        self.leave_live_close_replay_custody(session_id, custody)
+            .await;
+    }
+
+    #[cfg(feature = "live")]
+    /// What the session shows of the replay a live channel's close detaches,
+    /// or `None` when the session has no runtime entry. The value
+    /// [`Self::session_quiescence`] answers as `live_close_replay`, for a
+    /// caller that may wait for the session map and holds no comms runtime
+    /// to pass. It changes nothing.
+    #[doc(hidden)]
+    pub async fn session_live_close_replay(
+        &self,
+        session_id: &SessionId,
+    ) -> Option<crate::session_quiescence::SessionLiveCloseReplay> {
+        let sessions = self.sessions.read().await;
+        let entry = sessions.get(session_id)?;
+        let authority = entry
+            .dsl_authority
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Some(crate::session_quiescence::SessionLiveCloseReplay::sample(
+            authority.state(),
+            &session_id.to_string(),
+            self.live_close_replay_custodies.any(session_id),
+        ))
+    }
+
+    /// Admit a live open of `channel_id` on `session_id` through the session
+    /// apply, as the shipped admission is applied, and answer whether the
+    /// machine admitted it (test support; needs no `live` feature). With the
+    /// three doors below it lets a row of another crate drive the machine
+    /// facts the quiescence read's `live_close_replay` is decided from. They
+    /// apply the machine's own inputs and write no state beside them; no
+    /// custody is taken, so the read follows the machine alone.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub async fn __admit_live_open_for_test(
+        &self,
+        session_id: &SessionId,
+        channel_id: &str,
+    ) -> Result<bool, String> {
+        let effects = self
+            .apply_live_open_admission(
+                session_id,
+                channel_id.to_string(),
+                crate::meerkat_machine::dsl::SessionLlmIdentity {
+                    model: "live-close-replay-row".to_string(),
+                    provider: crate::meerkat_machine::dsl::Provider::OpenAI,
+                    self_hosted_server_id: None,
+                    provider_params_repr: None,
+                    auth_binding: None,
+                },
+                None,
+            )
+            .await?;
+        Ok(effects.as_slice().iter().any(|effect| {
+            matches!(
+                effect,
+                crate::meerkat_machine::dsl::MeerkatMachineEffect::LiveOpenAdmissionResolved {
+                    admitted: true,
+                    ..
+                }
+            )
+        }))
+    }
+
+    /// Begin the replay of `channel_id`'s close in the session machine
+    /// (`BeginLiveCloseReplay`), as the shipped close does before it records
+    /// the close (test support; see [`Self::__admit_live_open_for_test`]).
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub async fn __begin_live_close_replay_for_test(
+        &self,
+        session_id: &SessionId,
+        channel_id: &str,
+    ) -> Result<(), String> {
+        self.apply_session_dsl_input(
+            session_id,
+            crate::meerkat_machine::dsl::MeerkatMachineInput::BeginLiveCloseReplay {
+                session_id: session_id.to_string(),
+                channel_id: channel_id.to_string(),
+            },
+            "BeginLiveCloseReplay",
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// Record the close of `channel_id` in the session machine
+    /// (`RecordLiveCloseClosed`), as the close result does (test support;
+    /// see [`Self::__admit_live_open_for_test`]).
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub async fn __record_live_close_for_test(
+        &self,
+        session_id: &SessionId,
+        channel_id: &str,
+    ) -> Result<(), String> {
+        self.apply_session_dsl_input(
+            session_id,
+            crate::meerkat_machine::dsl::MeerkatMachineInput::RecordLiveCloseClosed {
+                session_id: session_id.to_string(),
+                channel_id: channel_id.to_string(),
+                close_observation_sequence: 1,
+            },
+            "RecordLiveCloseClosed",
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// End the replay of `channel_id`'s close in the session machine with
+    /// `outcome` (`EndLiveCloseReplay`), as the replay's custody does (test
+    /// support; see [`Self::__admit_live_open_for_test`]).
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub async fn __end_live_close_replay_for_test(
+        &self,
+        session_id: &SessionId,
+        channel_id: &str,
+        outcome: crate::meerkat_machine::dsl::LiveCloseReplayOutcome,
+    ) -> Result<(), String> {
+        self.apply_session_dsl_input(
+            session_id,
+            crate::meerkat_machine::dsl::MeerkatMachineInput::EndLiveCloseReplay {
+                session_id: session_id.to_string(),
+                channel_id: channel_id.to_string(),
+                outcome,
+            },
+            "EndLiveCloseReplay",
+        )
+        .await
+        .map(|_| ())
     }
 
     #[cfg(feature = "live")]
@@ -16005,6 +16880,7 @@ impl MeerkatMachine {
         let rejection = crate::meerkat_machine::dsl::LiveCommandRejectionReason::ChannelNotFound;
         let effects = apply_dsl_transition_on_authority(
             &self.live_unbound_rejection_authority,
+            &self.live_unbound_rejection_quiescence,
             crate::meerkat_machine::dsl::MeerkatMachineInput::RecordLiveCommandRejected {
                 channel_id: channel_id.clone(),
                 command,
@@ -16127,6 +17003,7 @@ impl MeerkatMachine {
             crate::meerkat_machine::dsl::LiveChannelRequestRejectionReason::ChannelNotFound;
         let effects = apply_dsl_transition_on_authority(
             &self.live_unbound_rejection_authority,
+            &self.live_unbound_rejection_quiescence,
             crate::meerkat_machine::dsl::MeerkatMachineInput::RecordLiveChannelRequestRejected {
                 channel_id: channel_id.clone(),
                 request,
@@ -16614,6 +17491,7 @@ impl MeerkatMachine {
         let token = token.to_string();
         let effects = apply_dsl_transition_on_authority(
             &self.live_unbound_rejection_authority,
+            &self.live_unbound_rejection_quiescence,
             crate::meerkat_machine::dsl::MeerkatMachineInput::ResolveLiveWebsocketTokenAdmission {
                 session_id: String::new(),
                 channel_id: channel_id.clone(),
@@ -16965,7 +17843,7 @@ impl MeerkatMachine {
                     .await
                     .map_err(degraded_gate_wait_refusal)?,
             };
-            let captured_dsl_authority = {
+            let (captured_dsl_authority, captured_quiescence) = {
                 let sessions = self.sessions.read().await;
                 let Some(entry) = sessions.get(session_id) else {
                     return Err(if member_lease.is_some() {
@@ -16989,7 +17867,7 @@ impl MeerkatMachine {
                         reason: required.to_string(),
                     }
                 })?;
-                Arc::clone(&entry.dsl_authority)
+                (Arc::clone(&entry.dsl_authority), entry.quiescence.clone())
             };
             let state = self
                 .existing_session_runtime_state(session_id)
@@ -17035,6 +17913,7 @@ impl MeerkatMachine {
                 // ambient CancelAfterBoundary input in Retired.
                 Self::stage_dsl_transition_on_authority(
                     &captured_dsl_authority,
+                    &captured_quiescence,
                     crate::meerkat_machine::dsl::MeerkatMachineInput::CancelAfterBoundaryForRun {
                         run_id: crate::meerkat_machine::dsl::RunId::from_domain(requested_run_id),
                         reason: "boundary cancel".to_string(),
@@ -17373,6 +18252,76 @@ impl MeerkatMachine {
             .await
     }
 
+    /// [`Self::accept_input_with_completion`] for one external event on the
+    /// queue lane whose turn carries `turn_context` as request-only context
+    /// (a scheduled event's wake facts): the context is handed to the turn
+    /// that takes the event and never becomes session history.
+    ///
+    /// The context is no part of the event. It is kept on the event's
+    /// runtime row until the event is terminal, so it survives a restart
+    /// between the admission and the turn, and it enters no replay identity:
+    /// the same event admitted again under its idempotency key is a
+    /// duplicate whatever context it carries, and the first admission's
+    /// context stands. Events that share a turn each bring their context,
+    /// in admission order.
+    ///
+    /// Anything but an external event with queue handling is refused with
+    /// [`RuntimeDriverError::ValidationFailed`] and admits nothing: a prompt
+    /// carries its context in its own turn metadata, and a steer event joins
+    /// a running turn, where a row's context is not read.
+    pub async fn accept_queued_external_event_with_turn_context(
+        &self,
+        session_id: &SessionId,
+        input: Input,
+        turn_context: meerkat_core::lifecycle::run_primitive::TurnRequestContext,
+    ) -> Result<(AcceptOutcome, Option<crate::completion::CompletionHandle>), RuntimeDriverError>
+    {
+        Self::require_queued_external_event(&input)?;
+        match self
+            .execute_meerkat_machine_ingress_command_with_turn_context(
+                MeerkatMachineCommand::AcceptWithCompletion {
+                    session_id: session_id.clone(),
+                    input,
+                    register_completion: true,
+                    replay_policy: crate::accept::InputReplayPolicy::KeyOnly,
+                    admission_requirement: crate::accept::AdmissionRequirement::Any,
+                    member_residency: MemberResidencyExpectation::Unfenced,
+                    expected_attachment: None,
+                    // An external event is no peer message: it carries none.
+                    peer_message_marks: meerkat_core::comms::PeerMessageMarks::default(),
+                    operator_notice: None,
+                },
+                turn_context,
+            )
+            .await?
+        {
+            MeerkatMachineCommandResult::AcceptWithCompletion {
+                outcome,
+                handle,
+                admission_signal: _,
+            } => Ok((outcome, handle)),
+            other => Err(RuntimeDriverError::Internal(format!(
+                "unexpected accept result for a queued event with turn context: {other:?}"
+            ))),
+        }
+    }
+
+    /// The one input an admission beside a turn context takes: an external
+    /// event on the queue lane.
+    fn require_queued_external_event(input: &Input) -> Result<(), RuntimeDriverError> {
+        if matches!(
+            input,
+            Input::ExternalEvent(event)
+                if event.handling_mode == meerkat_core::types::HandlingMode::Queue
+        ) {
+            return Ok(());
+        }
+        Err(RuntimeDriverError::ValidationFailed {
+            reason: "an admission beside a turn context takes a queued external event only"
+                .to_string(),
+        })
+    }
+
     /// [`Self::accept_input_with_completion`] for a keyed prompt whose
     /// process-local resource owner (for example a trusted host's custody of
     /// the original the prompt binds) is settled by native admission, as
@@ -17387,6 +18336,78 @@ impl MeerkatMachine {
         &'a self,
         session_id: &'a SessionId,
         input: Input,
+        custody: Box<dyn crate::input_admission_custody::NativeInputAdmissionCustody>,
+    ) -> AcceptInputWithCompletionFuture<'a> {
+        self.accept_prompt_with_completion_and_custody(session_id, input, None, custody)
+    }
+
+    /// Admit `input` as an urgent operator notice carrying `mark`: the
+    /// member's next turn takes it before every other queued input, the
+    /// turn names it by its input id, and its stored row reads whether the
+    /// member was told of it and whether the member acknowledged it
+    /// ([`Self::acknowledge_input`]).
+    ///
+    /// The mark is this call's argument and no member of the input: only a
+    /// host that calls a notice entry can make a prompt a notice. The
+    /// entry refuses, with `ValidationFailed` and before anything is
+    /// admitted, an input that is not a prompt, a prompt whose origin is
+    /// neither the operator nor the system, a prompt with steer handling,
+    /// a prompt with a supersession key, and a prompt that is not durable.
+    /// A keyed notice replays as any
+    /// keyed input (key only here); the mark is part of an exact replay
+    /// ([`crate::verify_exact_operator_notice_replay`]).
+    pub async fn accept_operator_notice_with_completion(
+        &self,
+        session_id: &SessionId,
+        input: Input,
+        mark: crate::input::OperatorNoticeMark,
+    ) -> Result<(AcceptOutcome, Option<crate::completion::CompletionHandle>), RuntimeDriverError>
+    {
+        match self
+            .execute_meerkat_machine_ingress_command(MeerkatMachineCommand::AcceptWithCompletion {
+                session_id: session_id.clone(),
+                input,
+                register_completion: true,
+                replay_policy: crate::accept::InputReplayPolicy::KeyOnly,
+                admission_requirement: crate::accept::AdmissionRequirement::Any,
+                member_residency: MemberResidencyExpectation::Unfenced,
+                expected_attachment: None,
+                peer_message_marks: meerkat_core::comms::PeerMessageMarks::default(),
+                operator_notice: Some(mark),
+            })
+            .await?
+        {
+            MeerkatMachineCommandResult::AcceptWithCompletion {
+                outcome,
+                handle,
+                admission_signal: _,
+            } => Ok((outcome, handle)),
+            other => Err(RuntimeDriverError::Internal(format!(
+                "unexpected operator notice accept result: {other:?}"
+            ))),
+        }
+    }
+
+    /// [`Self::accept_input_with_completion_and_custody`] for an urgent
+    /// operator notice carrying `mark`
+    /// ([`Self::accept_operator_notice_with_completion`]). The replay
+    /// contract is `ExactPrompt`, and the mark is part of it: a duplicate is
+    /// the same prompt admitted as a notice with the same mark.
+    pub fn accept_operator_notice_with_completion_and_custody<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        input: Input,
+        mark: crate::input::OperatorNoticeMark,
+        custody: Box<dyn crate::input_admission_custody::NativeInputAdmissionCustody>,
+    ) -> AcceptInputWithCompletionFuture<'a> {
+        self.accept_prompt_with_completion_and_custody(session_id, input, Some(mark), custody)
+    }
+
+    fn accept_prompt_with_completion_and_custody<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        input: Input,
+        operator_notice: Option<crate::input::OperatorNoticeMark>,
         custody: Box<dyn crate::input_admission_custody::NativeInputAdmissionCustody>,
     ) -> AcceptInputWithCompletionFuture<'a> {
         // Construct before boxing: even a never-polled future owns its cleanup.
@@ -17409,6 +18430,8 @@ impl MeerkatMachine {
                         admission_requirement: crate::accept::AdmissionRequirement::Any,
                         member_residency: MemberResidencyExpectation::Unfenced,
                         expected_attachment: None,
+                        peer_message_marks: meerkat_core::comms::PeerMessageMarks::default(),
+                        operator_notice,
                     },
                     Some(custody),
                 )
@@ -17431,14 +18454,20 @@ impl MeerkatMachine {
         facts: meerkat_core::interaction::PeerIngressClaimCommitFacts,
         session_id: &SessionId,
         input: Input,
+        peer_message_marks: meerkat_core::comms::PeerMessageMarks,
     ) -> super::PeerIngressAcceptFinalization {
         let submitted_input_id = input.id().clone();
-        self.finalize_peer_ingress_accept(
-            facts,
-            submitted_input_id,
-            self.accept_input_with_completion_boxed(session_id, input)
-                .await,
-        )
+        let end = self
+            .accept_marked_peer_input_end(
+                session_id,
+                input,
+                MemberResidencyExpectation::Unfenced,
+                None,
+                peer_message_marks,
+            )
+            .await;
+        let end = self.read_stored_end_of_duplicate(session_id, end).await;
+        self.finalize_peer_ingress_accept(facts, submitted_input_id, end)
     }
 
     pub(crate) async fn accept_peer_ingress_with_completion_for_member_residency(
@@ -17449,23 +18478,41 @@ impl MeerkatMachine {
         expected_member: Option<
             &meerkat_contracts::wire::supervisor_bridge::BridgeMemberIncarnation,
         >,
+        peer_message_marks: meerkat_core::comms::PeerMessageMarks,
     ) -> super::PeerIngressAcceptFinalization {
         let submitted_input_id = input.id().clone();
-        let result = self
-            .accept_input_with_completion_for_member_residency(session_id, input, expected_member)
+        // The fence of `accept_input_with_completion_for_member_residency`:
+        // no expected member means true PeerOnly.
+        let member_residency = expected_member
+            .map_or(MemberResidencyExpectation::PeerOnly, |expected| {
+                MemberResidencyExpectation::Placed(expected.clone())
+            });
+        let end = self
+            .accept_marked_peer_input_end(
+                session_id,
+                input,
+                member_residency,
+                None,
+                peer_message_marks,
+            )
             .await;
         // An exact member-residency mismatch is an authoritative rejection of
         // this addressed delivery, not an uncertain transport failure.  The
         // runtime-owned peer-ingress seam therefore terminalizes the queue
         // claim as Rejected so the sender cannot mistake a definite fence
-        // refusal for ambiguous delivery.
-        let result = match result {
-            Err(RuntimeDriverError::StaleAuthority { reason }) => {
-                Err(RuntimeDriverError::ValidationFailed { reason })
+        // refusal for ambiguous delivery. The fence is judged before the
+        // admission write, so only a command that admitted nothing is read
+        // this way: a stale-authority error after the input stood admitted
+        // (the runtime attachment lost on the way to a boundary cancel) is
+        // finalized by the admission below.
+        let end = match end {
+            super::AcceptCommandEnd::Failed(RuntimeDriverError::StaleAuthority { reason }) => {
+                super::AcceptCommandEnd::Failed(RuntimeDriverError::ValidationFailed { reason })
             }
             other => other,
         };
-        self.finalize_peer_ingress_accept(facts, submitted_input_id, result)
+        let end = self.read_stored_end_of_duplicate(session_id, end).await;
+        self.finalize_peer_ingress_accept(facts, submitted_input_id, end)
     }
 
     /// Terminalize a peer-ingress claim the drain refused before admission as
@@ -17479,7 +18526,7 @@ impl MeerkatMachine {
         self.finalize_peer_ingress_accept(
             facts,
             meerkat_core::lifecycle::InputId::new(),
-            Err(RuntimeDriverError::ValidationFailed { reason }),
+            super::AcceptCommandEnd::Failed(RuntimeDriverError::ValidationFailed { reason }),
         )
     }
 
@@ -17487,7 +18534,29 @@ impl MeerkatMachine {
     /// (`NativeWorkAuthorizationHost::bind_peer_ingress`), under the same
     /// key-only replay contract and member-residency fence as the delivery's
     /// unbound path, with the host's custody of the original it enrolled
-    /// settled by native admission exactly once.
+    /// settled by native admission exactly once. Answers the command's end:
+    /// the drain reads the admission of a delivery whose input stood
+    /// admitted when a later step of the command failed.
+    pub(crate) async fn accept_governed_peer_input_end(
+        &self,
+        session_id: &SessionId,
+        input: Input,
+        member_residency: MemberResidencyExpectation,
+        custody: Option<crate::input_admission_custody::NativeInputAdmissionGuard>,
+    ) -> super::AcceptCommandEnd {
+        self.accept_marked_peer_input_end(
+            session_id,
+            input,
+            member_residency,
+            custody,
+            meerkat_core::comms::PeerMessageMarks::default(),
+        )
+        .await
+    }
+
+    /// [`Self::accept_governed_peer_input_end`] as the released accept
+    /// functions answer, for the rows that read it so.
+    #[cfg(test)]
     pub(crate) async fn accept_governed_peer_input(
         &self,
         session_id: &SessionId,
@@ -17496,30 +18565,113 @@ impl MeerkatMachine {
         custody: Option<crate::input_admission_custody::NativeInputAdmissionGuard>,
     ) -> Result<(AcceptOutcome, Option<crate::completion::CompletionHandle>), RuntimeDriverError>
     {
-        match self
-            .execute_meerkat_machine_ingress_command_with_custody(
+        self.accept_governed_peer_input_end(session_id, input, member_residency, custody)
+            .await
+            .into_released()
+    }
+
+    /// The command's end of [`Self::accept_input_with_completion`], for a
+    /// drain delivery that reads the admission of an input admitted before
+    /// a later step of the command failed. Boxed, as the other accepts a
+    /// drain awaits are.
+    pub(crate) fn accept_input_end<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        input: Input,
+    ) -> AcceptCommandEndFuture<'a> {
+        let session_id = session_id.clone();
+        Box::pin(async move {
+            self.accept_command_end(
                 MeerkatMachineCommand::AcceptWithCompletion {
-                    session_id: session_id.clone(),
+                    session_id,
+                    input,
+                    register_completion: true,
+                    replay_policy: crate::accept::InputReplayPolicy::KeyOnly,
+                    admission_requirement: crate::accept::AdmissionRequirement::Any,
+                    member_residency: MemberResidencyExpectation::Unfenced,
+                    expected_attachment: None,
+                    peer_message_marks: meerkat_core::comms::PeerMessageMarks::default(),
+                    operator_notice: None,
+                },
+                None,
+                "accept_input_with_completion",
+            )
+            .await
+        })
+    }
+
+    /// The command's end of
+    /// [`Self::accept_input_with_completion_for_member_residency`], for a
+    /// drain delivery, as [`Self::accept_input_end`] is.
+    pub(crate) fn accept_input_end_for_member_residency<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        input: Input,
+        expected_member: Option<
+            &meerkat_contracts::wire::supervisor_bridge::BridgeMemberIncarnation,
+        >,
+    ) -> AcceptCommandEndFuture<'a> {
+        let session_id = session_id.clone();
+        let member_residency = expected_member
+            .map_or(MemberResidencyExpectation::PeerOnly, |expected| {
+                MemberResidencyExpectation::Placed(expected.clone())
+            });
+        Box::pin(async move {
+            self.accept_command_end(
+                MeerkatMachineCommand::AcceptWithCompletion {
+                    session_id,
                     input,
                     register_completion: true,
                     replay_policy: crate::accept::InputReplayPolicy::KeyOnly,
                     admission_requirement: crate::accept::AdmissionRequirement::Any,
                     member_residency,
                     expected_attachment: None,
+                    peer_message_marks: meerkat_core::comms::PeerMessageMarks::default(),
+                    operator_notice: None,
+                },
+                None,
+                "fenced accept",
+            )
+            .await
+        })
+    }
+
+    /// Admit one peer delivery with the delivery marks its claim held: the
+    /// ordinary ingress command under the key-only replay contract, the
+    /// given member-residency fence and, for a governed delivery, the host's
+    /// custody of the original it enrolled. The accept keeps the marks on
+    /// the input's row; they decide nothing of the admission. The three
+    /// durable peer-ingress entries and the volatile governed one meet here.
+    /// Boxed, as the other accepts a drain awaits are. Answers the command's
+    /// end: a delivery whose input stood admitted when a later step of the
+    /// command failed keeps its admission and its completion.
+    fn accept_marked_peer_input_end<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        input: Input,
+        member_residency: MemberResidencyExpectation,
+        custody: Option<crate::input_admission_custody::NativeInputAdmissionGuard>,
+        peer_message_marks: meerkat_core::comms::PeerMessageMarks,
+    ) -> AcceptCommandEndFuture<'a> {
+        let session_id = session_id.clone();
+        Box::pin(async move {
+            self.accept_command_end(
+                MeerkatMachineCommand::AcceptWithCompletion {
+                    session_id,
+                    input,
+                    register_completion: true,
+                    replay_policy: crate::accept::InputReplayPolicy::KeyOnly,
+                    admission_requirement: crate::accept::AdmissionRequirement::Any,
+                    member_residency,
+                    expected_attachment: None,
+                    peer_message_marks,
+                    operator_notice: None,
                 },
                 custody,
+                "peer accept",
             )
-            .await?
-        {
-            MeerkatMachineCommandResult::AcceptWithCompletion {
-                outcome,
-                handle,
-                admission_signal: _,
-            } => Ok((outcome, handle)),
-            other => Err(RuntimeDriverError::Internal(format!(
-                "unexpected governed peer accept result: {other:?}"
-            ))),
-        }
+            .await
+        })
     }
 
     /// [`Self::accept_governed_peer_input`] for a durable peer-ingress claim,
@@ -17535,41 +18687,73 @@ impl MeerkatMachine {
         input: Input,
         member_residency: MemberResidencyExpectation,
         custody: Option<crate::input_admission_custody::NativeInputAdmissionGuard>,
+        peer_message_marks: meerkat_core::comms::PeerMessageMarks,
     ) -> super::PeerIngressAcceptFinalization {
         let submitted_input_id = input.id().clone();
         let fenced = matches!(member_residency, MemberResidencyExpectation::Placed(_));
-        let result = match self
-            .accept_governed_peer_input(session_id, input, member_residency, custody)
+        // Both refusals below admit nothing (the fence is judged before the
+        // admission write, and the replay conflict is the write's own
+        // refusal), so only a command that ended `Failed` is read as one.
+        let end = match self
+            .accept_marked_peer_input_end(
+                session_id,
+                input,
+                member_residency,
+                custody,
+                peer_message_marks,
+            )
             .await
         {
-            Err(RuntimeDriverError::InputIdempotencyConflict { existing_id }) => {
-                Err(RuntimeDriverError::ValidationFailed {
-                    reason: format!(
-                        "governed peer delivery replay conflict: input {existing_id} was \
+            super::AcceptCommandEnd::Failed(RuntimeDriverError::InputIdempotencyConflict {
+                existing_id,
+            }) => super::AcceptCommandEnd::Failed(RuntimeDriverError::ValidationFailed {
+                reason: format!(
+                    "governed peer delivery replay conflict: input {existing_id} was \
                          admitted for this delivery under another binding"
-                    ),
-                })
-            }
-            Err(RuntimeDriverError::StaleAuthority { reason }) if fenced => {
-                Err(RuntimeDriverError::ValidationFailed { reason })
+                ),
+            }),
+            super::AcceptCommandEnd::Failed(RuntimeDriverError::StaleAuthority { reason })
+                if fenced =>
+            {
+                super::AcceptCommandEnd::Failed(RuntimeDriverError::ValidationFailed { reason })
             }
             other => other,
         };
-        self.finalize_peer_ingress_accept(facts, submitted_input_id, result)
+        let end = self.read_stored_end_of_duplicate(session_id, end).await;
+        self.finalize_peer_ingress_accept(facts, submitted_input_id, end)
     }
 
     fn finalize_peer_ingress_accept(
         &self,
         facts: meerkat_core::interaction::PeerIngressClaimCommitFacts,
         submitted_input_id: meerkat_core::lifecycle::InputId,
-        result: Result<
-            (AcceptOutcome, Option<crate::completion::CompletionHandle>),
-            RuntimeDriverError,
-        >,
+        end: super::AcceptCommandEnd,
     ) -> super::PeerIngressAcceptFinalization {
         use meerkat_core::interaction::PeerIngressClaimTerminalOutcome as Terminal;
-        let (terminal, completion) = match result {
-            Ok((outcome, completion)) => {
+        // An input that stood admitted when a later step of its command
+        // failed finalizes the claim by its admission, like one whose
+        // command ran to its end: the receipt records what the store holds,
+        // and the delivery is not kept to be offered again as a duplicate.
+        let (admission, failed_after_admission, stored_end) = match end {
+            super::AcceptCommandEnd::Answered {
+                outcome,
+                completion,
+                stored_end,
+            } => (Some((outcome, completion)), None, stored_end),
+            super::AcceptCommandEnd::AdmittedThenFailed(failed) => (
+                Some((failed.outcome, failed.completion)),
+                Some(failed.error),
+                failed.stored_end,
+            ),
+            super::AcceptCommandEnd::Failed(RuntimeDriverError::ValidationFailed { .. }) => {
+                (None, None, None)
+            }
+            super::AcceptCommandEnd::Failed(error) => {
+                return super::PeerIngressAcceptFinalization::MechanismError(error);
+            }
+        };
+        let (terminal, completion) = match admission {
+            Some((outcome, completion)) => {
                 let terminal = match &outcome {
                     AcceptOutcome::Accepted { input_id, .. } => Terminal::RuntimeAccepted {
                         input_id: input_id.clone(),
@@ -17588,19 +18772,22 @@ impl MeerkatMachine {
                 };
                 (terminal, completion)
             }
-            Err(RuntimeDriverError::ValidationFailed { .. }) => (
+            None => (
                 Terminal::RuntimeRejected {
                     input_id: submitted_input_id,
                 },
                 None,
             ),
-            Err(error) => return super::PeerIngressAcceptFinalization::MechanismError(error),
         };
+        let admission_stands = !matches!(terminal, Terminal::RuntimeRejected { .. });
         super::PeerIngressAcceptFinalization::Finalized {
             receipt: Arc::new(super::DurablePeerIngressAdmissionReceipt::new(
                 facts, terminal,
             )),
             completion,
+            admission_stands,
+            failed_after_admission,
+            stored_end,
         }
     }
 
@@ -17632,8 +18819,14 @@ impl MeerkatMachine {
         replay_policy: crate::accept::InputReplayPolicy,
     ) -> Result<(AcceptOutcome, Option<crate::completion::CompletionHandle>), RuntimeDriverError>
     {
-        self.accept_input_for_attachment_with_optional_custody(witness, input, replay_policy, None)
-            .await
+        self.accept_input_for_attachment_with_optional_custody(
+            witness,
+            input,
+            replay_policy,
+            None,
+            None,
+        )
+        .await
     }
 
     /// Transfer an existing process-local input resource owner at the same
@@ -17658,6 +18851,34 @@ impl MeerkatMachine {
             input,
             replay_policy,
             Some(custody),
+            None,
+        ))
+    }
+
+    /// Exact-attachment ingress for an urgent operator notice carrying
+    /// `mark` ([`Self::accept_operator_notice_with_completion`]), with the
+    /// attachment fence of
+    /// [`Self::accept_input_with_completion_for_attachment_and_replay_policy`]
+    /// and, when `custody` is given, the custody transfer of
+    /// [`Self::accept_input_with_completion_for_attachment_and_replay_policy_with_custody`].
+    /// Under `ExactPrompt` the mark is part of the replay: a duplicate is
+    /// the same prompt admitted as a notice with the same mark.
+    pub fn accept_operator_notice_with_completion_for_attachment<'a>(
+        &'a self,
+        witness: &'a RuntimeExecutorAttachmentWitness,
+        input: Input,
+        mark: crate::input::OperatorNoticeMark,
+        replay_policy: crate::accept::InputReplayPolicy,
+        custody: Option<Box<dyn crate::input_admission_custody::NativeInputAdmissionCustody>>,
+    ) -> AcceptInputWithCompletionFuture<'a> {
+        // Construct before boxing: even a never-polled future owns its cleanup.
+        let custody = custody.map(crate::input_admission_custody::NativeInputAdmissionGuard::new);
+        Box::pin(self.accept_input_for_attachment_with_optional_custody(
+            witness,
+            input,
+            replay_policy,
+            custody,
+            Some(mark),
         ))
     }
 
@@ -17667,6 +18888,7 @@ impl MeerkatMachine {
         input: Input,
         replay_policy: crate::accept::InputReplayPolicy,
         admission_custody: Option<crate::input_admission_custody::NativeInputAdmissionGuard>,
+        operator_notice: Option<crate::input::OperatorNoticeMark>,
     ) -> Result<(AcceptOutcome, Option<crate::completion::CompletionHandle>), RuntimeDriverError>
     {
         if replay_policy == crate::accept::InputReplayPolicy::ExactPrompt
@@ -17692,6 +18914,8 @@ impl MeerkatMachine {
                     admission_requirement: crate::accept::AdmissionRequirement::Any,
                     member_residency: MemberResidencyExpectation::Unfenced,
                     expected_attachment: Some(witness.clone()),
+                    peer_message_marks: meerkat_core::comms::PeerMessageMarks::default(),
+                    operator_notice,
                 },
                 admission_custody,
             )
@@ -17729,6 +18953,59 @@ impl MeerkatMachine {
             crate::accept::AdmissionRequirement::Any,
         )
         .await
+    }
+
+    /// [`Self::accept_queued_external_event_with_turn_context`] under the
+    /// attachment and member-residency fences of
+    /// [`Self::accept_input_with_completion_for_attachment_and_member_residency`].
+    pub async fn accept_queued_external_event_with_turn_context_for_attachment_and_member_residency(
+        &self,
+        witness: &RuntimeExecutorAttachmentWitness,
+        input: Input,
+        expected_member: Option<
+            &meerkat_contracts::wire::supervisor_bridge::BridgeMemberIncarnation,
+        >,
+        turn_context: meerkat_core::lifecycle::run_primitive::TurnRequestContext,
+    ) -> Result<(AcceptOutcome, Option<crate::completion::CompletionHandle>), RuntimeDriverError>
+    {
+        Self::require_queued_external_event(&input)?;
+        if !witness.belongs_to(self) {
+            return Err(RuntimeDriverError::StaleAuthority {
+                reason: "input admission attachment witness belongs to another machine".to_string(),
+            });
+        }
+        let member_residency = expected_member
+            .map_or(MemberResidencyExpectation::PeerOnly, |expected| {
+                MemberResidencyExpectation::Placed(expected.clone())
+            });
+        match self
+            .execute_meerkat_machine_ingress_command_with_turn_context(
+                MeerkatMachineCommand::AcceptWithCompletion {
+                    session_id: witness.session_id().clone(),
+                    input,
+                    register_completion: true,
+                    replay_policy: crate::accept::InputReplayPolicy::KeyOnly,
+                    admission_requirement: crate::accept::AdmissionRequirement::Any,
+                    member_residency,
+                    expected_attachment: Some(witness.clone()),
+                    // An external event is no peer message: it carries none.
+                    peer_message_marks: meerkat_core::comms::PeerMessageMarks::default(),
+                    operator_notice: None,
+                },
+                turn_context,
+            )
+            .await?
+        {
+            MeerkatMachineCommandResult::AcceptWithCompletion {
+                outcome,
+                handle,
+                admission_signal: _,
+            } => Ok((outcome, handle)),
+            other => Err(RuntimeDriverError::Internal(format!(
+                "unexpected exact-attachment accept result for a queued event with turn \
+                 context: {other:?}"
+            ))),
+        }
     }
 
     /// The deduplicate-only admission of
@@ -17784,6 +19061,8 @@ impl MeerkatMachine {
                 admission_requirement,
                 member_residency,
                 expected_attachment: Some(witness.clone()),
+                peer_message_marks: meerkat_core::comms::PeerMessageMarks::default(),
+                operator_notice: None,
             })
             .await?
         {
@@ -17812,31 +19091,9 @@ impl MeerkatMachine {
         >,
     ) -> Result<(AcceptOutcome, Option<crate::completion::CompletionHandle>), RuntimeDriverError>
     {
-        let member_residency = expected_member
-            .map_or(MemberResidencyExpectation::PeerOnly, |expected| {
-                MemberResidencyExpectation::Placed(expected.clone())
-            });
-        match self
-            .execute_meerkat_machine_ingress_command(MeerkatMachineCommand::AcceptWithCompletion {
-                session_id: session_id.clone(),
-                input,
-                register_completion: true,
-                replay_policy: crate::accept::InputReplayPolicy::KeyOnly,
-                admission_requirement: crate::accept::AdmissionRequirement::Any,
-                member_residency,
-                expected_attachment: None,
-            })
-            .await?
-        {
-            MeerkatMachineCommandResult::AcceptWithCompletion {
-                outcome,
-                handle,
-                admission_signal: _,
-            } => Ok((outcome, handle)),
-            other => Err(RuntimeDriverError::Internal(format!(
-                "unexpected fenced accept result: {other:?}"
-            ))),
-        }
+        self.accept_input_end_for_member_residency(session_id, input, expected_member)
+            .await
+            .into_released()
     }
 
     /// The runtime row of the tracked delivery its payload input id names, as
@@ -18369,6 +19626,15 @@ impl MeerkatMachine {
                                 .transpose()?,
                         };
                     drop(authority);
+                    // The attempt that committed the carrier may have ended
+                    // before it sent the answer its abandonment made owed:
+                    // sent here as there, before the waiter is resolved.
+                    let deadline = deadline
+                        + self
+                            .send_owed_peer_end_answers_before_an_exact_cancel_resolves_its_waiter(
+                                session_id,
+                            )
+                            .await;
                     if let Some((result_rx, start_tx)) = dispatch {
                         if let Some(start_tx) = start_tx {
                             let _ = start_tx.send(());
@@ -18414,6 +19680,17 @@ impl MeerkatMachine {
                     // tell the host before publication, whose failure leaves
                     // it terminal all the same.
                     runless_terminal.release();
+                    // An accepted peer input ended here, and its answer is
+                    // owed from the abandonment. It is sent now, before the
+                    // publication resolves the input's waiter: a caller that
+                    // goes on to take the wire away must not race the
+                    // completion bridge that resolution wakes.
+                    let deadline = deadline
+                        + self
+                            .send_owed_peer_end_answers_before_an_exact_cancel_resolves_its_waiter(
+                                session_id,
+                            )
+                            .await;
                     let publication = if let Some((result_rx, start_tx)) = dispatch {
                         if let Some(start_tx) = start_tx {
                             let _ = start_tx.send(());
@@ -18583,6 +19860,8 @@ impl MeerkatMachine {
                         admission_requirement,
                         member_residency: MemberResidencyExpectation::Unfenced,
                         expected_attachment: None,
+                        peer_message_marks: meerkat_core::comms::PeerMessageMarks::default(),
+                        operator_notice: None,
                     },
                 )
                 .await?

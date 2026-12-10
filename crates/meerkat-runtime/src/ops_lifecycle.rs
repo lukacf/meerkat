@@ -172,6 +172,9 @@ impl PersistedOpsSnapshot {
             .agent_applied_cursor
             .max(self.cursors.runtime_observed_seq)
             .max(self.cursors.runtime_last_injected_seq);
+        // A feed row of an operation whose stored record the recovery
+        // discards (an ended operation a durable job record tells) is not
+        // restored, so it is no work a recovery would do.
         let completion_owed =
             self.authority_state
                 .completion_feed_entries
@@ -182,6 +185,24 @@ impl PersistedOpsSnapshot {
                             ShellState::operation_completion_wake_class(operation_id, entry.kind),
                             Ok(OperationCompletionWakeClass::Ignore)
                         )
+                        && !self
+                            .authority_state
+                            .operations
+                            .get(operation_id)
+                            .is_some_and(|operation| {
+                                matches!(
+                                    ShellState::recovered_operation_record_disposition(
+                                        operation_id,
+                                        operation.status,
+                                        operation.kind,
+                                        operation.terminal_outcome.is_some(),
+                                        operation.terminal_outcome.is_some(),
+                                        operation.completion_sequence.is_some(),
+                                        operation.operation_source.as_ref(),
+                                    ),
+                                    Ok(RecoveredOperationRecordDisposition::Discard)
+                                )
+                            })
                 });
         completion_owed
             || self
@@ -198,6 +219,7 @@ impl PersistedOpsSnapshot {
                                 false,
                                 false,
                                 operation.completion_sequence.is_some(),
+                                operation.operation_source.as_ref(),
                             ),
                             Ok(RecoveredOperationRecordDisposition::Discard)
                         )
@@ -211,6 +233,18 @@ impl PersistedOpsSnapshot {
 struct PersistedCompletionFeedRetention {
     dropped_through: CompletionSeq,
     dropped_count: u64,
+}
+
+/// Which operations a stored snapshot holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StoredForm {
+    /// Every operation inside the retention bound: the form every terminal
+    /// transition stores.
+    Whole,
+    /// The form a registration keeps across its end for an untold end: the
+    /// whole form without the operations whose end a durable job record
+    /// tells. Written once, at the registry's retirement.
+    KeptForAnUntoldEnd,
 }
 
 #[derive(Debug)]
@@ -227,6 +261,43 @@ impl OpsLifecyclePersistenceRequest {
     pub fn complete(self, result: Result<(), OpsLifecycleError>) {
         let _ = self.result_tx.send(result);
     }
+}
+
+/// A snapshot handed to the persistence worker, whose answer is still to
+/// come.
+#[derive(Debug)]
+struct PendingPersist {
+    result_rx: std::sync::mpsc::Receiver<Result<(), OpsLifecycleError>>,
+}
+
+impl PendingPersist {
+    /// Wait for the worker's durable-store result. Returning success only
+    /// means the snapshot write itself succeeded.
+    ///
+    /// The caller holds its turn among the registry's writers and has let
+    /// the registry's state go ([`StateWrite::into_turn`]): a reader is
+    /// answered during this wait, and no other writer changes the registry
+    /// meanwhile. The wait is made without keeping a runtime worker's queue
+    /// behind it ([`crate::worker_wait::wait_for_a_store_write`]).
+    fn wait(self) -> Result<(), OpsLifecycleError> {
+        crate::worker_wait::wait_for_a_store_write(|| self.result_rx.recv()).map_err(|_| {
+            OpsLifecycleError::Internal(
+                "ops lifecycle persistence worker dropped terminal snapshot before confirming durability"
+                    .into(),
+            )
+        })?
+    }
+}
+
+/// A terminal transition between its two holds of the registry's state: it
+/// was applied, its snapshot was captured and handed to the persistence
+/// worker, and the state was put back as it was before.
+struct StagedTerminalTransition {
+    /// The authority's state with the transition applied: the state the
+    /// snapshot handed to the worker was captured from. It becomes the
+    /// registry's once the store has answered for that snapshot.
+    applied: mm_dsl::MeerkatMachineAuthoritySnapshot,
+    pending: PendingPersist,
 }
 
 // ---------------------------------------------------------------------------
@@ -274,7 +345,7 @@ impl FeedBuffer {
         }
     }
 
-    fn push(&self, entry: CompletionEntry) {
+    fn push(&self, entry: CompletionEntry, kept: &[&OperationId]) {
         let mut inner = self
             .inner
             .write()
@@ -283,9 +354,21 @@ impl FeedBuffer {
         inner.entries.push_back(entry);
         inner.watermark = seq;
 
-        // Evict oldest if over capacity.
-        while inner.entries.len() > inner.max_retained {
-            if let Some(dropped) = inner.entries.pop_front() {
+        // Evict oldest if over capacity. The row of an operation the
+        // registry keeps past its own retention bound (`kept`) is passed
+        // over and does not count toward the capacity: the projection and
+        // the generated authority share one retention boundary.
+        let mut passed = 0;
+        while inner.entries.len() > inner.max_retained + passed {
+            if inner
+                .entries
+                .get(passed)
+                .is_some_and(|row| kept.contains(&&row.operation_id))
+            {
+                passed += 1;
+                continue;
+            }
+            if let Some(dropped) = inner.entries.remove(passed) {
                 inner.dropped_through = inner.dropped_through.max(dropped.seq);
                 inner.dropped_count = inner.dropped_count.saturating_add(1);
             }
@@ -355,6 +438,14 @@ impl CompletionFeed for RuntimeCompletionFeed {
             .collect();
         let watermark = inner.watermark;
         let dropped_count = inner.dropped_count;
+        // Rows the projection still holds at or below its dropped prefix:
+        // only a row kept with an operation past the retention bound can be
+        // there. It was not dropped, so it is no part of the gap.
+        let kept_below_dropped = inner
+            .entries
+            .iter()
+            .filter(|entry| entry.seq <= inner.dropped_through)
+            .count() as u64;
         let batch = CompletionBatch {
             entries,
             watermark,
@@ -378,10 +469,11 @@ impl CompletionFeed for RuntimeCompletionFeed {
             // reconstruct.
             return batch;
         };
-        let reconstructed_dropped_count = authority_entries
+        let reconstructed_dropped_count = (authority_entries
             .values()
             .filter(|entry| entry.seq <= batch.dropped_through)
-            .count() as u64;
+            .count() as u64)
+            .saturating_sub(kept_below_dropped);
         if reconstructed_dropped_count != dropped_count {
             // The public projection says more feed entries were evicted than
             // generated authority can reproduce. Keep the gap typed rather
@@ -573,6 +665,12 @@ struct ShellState {
     dsl: DslAuthority,
     /// Shell-owned per-operation records (specs, watchers, timestamps, peer handles).
     records: HashMap<OperationId, ShellRecord>,
+    /// The retained work of the run that started a starter job, by operation:
+    /// passive identity data kept beside the machine's starter fact
+    /// (`op_starter_work` is the fact; this is what it names). Process-only:
+    /// never persisted and never restored, like the fact. Read only when the
+    /// machine's classifier says a resume is admissible.
+    starter_retained_work: HashMap<OperationId, meerkat_core::retained_work::RetainedWorkIdentity>,
     /// Pending wait-all coordination (oneshot channel).
     pending_wait: Option<PendingWaitState>,
     /// FIFO ordering of completed operation IDs for bounded eviction.
@@ -603,6 +701,13 @@ struct ShellState {
     /// the shell admission door so detached callbacks that retained an Arc to
     /// the registry cannot create or mutate operations after unregister.
     owner_retired: bool,
+    /// Quiescence counter of the session entry that owns this registry (a
+    /// private one until [`RuntimeOpsLifecycleRegistry::bind_session_quiescence_counter`]
+    /// hands the entry's over, and for a registry no session owns).
+    /// Observation only. It lives under this state's lock, not the session
+    /// authority's, so a change of this registry's authority bumps it twice,
+    /// before and after.
+    quiescence: crate::session_quiescence::SessionQuiescenceCounter,
 }
 
 /// Wrapper around the DSL authority that provides `Debug` output.
@@ -654,6 +759,7 @@ impl ShellState {
         Self {
             dsl,
             records: HashMap::new(),
+            starter_retained_work: HashMap::new(),
             pending_wait: None,
             completed_order: VecDeque::new(),
             max_completed,
@@ -669,6 +775,7 @@ impl ShellState {
             persist_epoch_id: None,
             persist_cursor_state: None,
             owner_retired: false,
+            quiescence: crate::session_quiescence::SessionQuiescenceCounter::new(),
         }
     }
 
@@ -706,7 +813,12 @@ impl ShellState {
         &mut self,
         input: mm_dsl::MeerkatMachineInput,
     ) -> Result<(), mm_dsl::MeerkatMachineTransitionError> {
-        mm_dsl::MeerkatMachineMutator::apply(&mut *self.dsl.0, input).map(|_transition| ())
+        crate::session_quiescence::doors::counted_apply_under_other_lock(
+            &mut self.dsl.0,
+            &self.quiescence,
+            input,
+        )
+        .map(|_transition| ())
     }
 
     fn dsl_apply_with_effects(
@@ -714,12 +826,14 @@ impl ShellState {
         input: mm_dsl::MeerkatMachineInput,
         context: &str,
     ) -> Result<Vec<mm_dsl::MeerkatMachineEffect>, OpsLifecycleError> {
-        let transition =
-            mm_dsl::MeerkatMachineMutator::apply(&mut *self.dsl.0, input).map_err(|err| {
-                OpsLifecycleError::Internal(format!(
-                    "DSL rejected ops transition ({context}): {err:?}"
-                ))
-            })?;
+        let transition = crate::session_quiescence::doors::counted_apply_under_other_lock(
+            &mut self.dsl.0,
+            &self.quiescence,
+            input,
+        )
+        .map_err(|err| {
+            OpsLifecycleError::Internal(format!("DSL rejected ops transition ({context}): {err:?}"))
+        })?;
         Ok(transition.into_effects())
     }
 
@@ -1167,12 +1281,14 @@ impl ShellState {
 
         if Self::operation_durability_class(id, kind)? == mm_dsl::OperationDurabilityClass::Discard
         {
-            self.dsl_apply(
-                mm_dsl::MeerkatMachineInput::CollectCompletedOp {
-                    operation_id: mm_dsl::OperationId::from_domain(id).0,
-                },
-                "CollectCompletedOp",
-            )?;
+            // An operation of the discard class is never a starter job (the
+            // declaration is taken for a background tool operation only),
+            // so the machine cannot hold it; a held answer here is a fault.
+            if !self.collect_completed_unless_held(id)? {
+                return Err(OpsLifecycleError::Internal(format!(
+                    "generated authority held an operation of the discard class: {id}"
+                )));
+            }
             self.records.remove(id);
             self.completed_order.retain(|queued| queued != id);
             return Ok(None);
@@ -1224,17 +1340,25 @@ impl ShellState {
             });
         }
 
-        // FIFO retention + eviction.
+        // FIFO retention + eviction. The generated machine answers for each
+        // candidate, oldest first: evicted, or held because the resume of
+        // its starting run's retained work is still owed for its end (and
+        // the delivery owner has not refused it). A held operation is
+        // passed over with its record and its retained work, and does not
+        // count toward the bound: the registration's retained starter jobs
+        // whose end no turn has taken stay past it, and nothing else.
         self.completed_order.push_back(id.clone());
-        while self.completed_order.len() > self.max_completed {
-            if let Some(evicted) = self.completed_order.pop_front() {
-                self.dsl_apply(
-                    mm_dsl::MeerkatMachineInput::EvictCompletedOp {
-                        operation_id: mm_dsl::OperationId::from_domain(&evicted).0,
-                    },
-                    "EvictCompletedOp",
-                )?;
-                self.records.remove(&evicted);
+        let mut held = 0;
+        while self.completed_order.len() > self.max_completed + held {
+            let Some(candidate) = self.completed_order.get(held).cloned() else {
+                break;
+            };
+            if self.evict_completed_unless_held(&candidate)? {
+                self.completed_order.remove(held);
+                self.records.remove(&candidate);
+                self.starter_retained_work.remove(&candidate);
+            } else {
+                held += 1;
             }
         }
 
@@ -1246,9 +1370,99 @@ impl ShellState {
         Ok(completion_entry)
     }
 
+    /// The operations the registry keeps past its retention bound: the
+    /// oldest ended operations the last eviction passed over.
+    fn kept_past_retention_bound(&self) -> impl Iterator<Item = &OperationId> {
+        let over = self
+            .completed_order
+            .len()
+            .saturating_sub(self.max_completed);
+        self.completed_order.iter().take(over)
+    }
+
+    /// Ask the generated machine to evict the ended operation `id`. `true`
+    /// when it was evicted, `false` when the machine holds it (the resume of
+    /// its starting run's retained work is still owed for its end).
+    fn evict_completed_unless_held(&mut self, id: &OperationId) -> Result<bool, OpsLifecycleError> {
+        let operation_id_key = mm_dsl::OperationId::from_domain(id).0;
+        let effects = self.dsl_apply_with_effects(
+            mm_dsl::MeerkatMachineInput::EvictCompletedOp {
+                operation_id: operation_id_key.clone(),
+            },
+            "EvictCompletedOp",
+        )?;
+        let mut evicted = None;
+        for effect in effects {
+            match effect {
+                mm_dsl::MeerkatMachineEffect::EvictCompletedRecord { operation_id }
+                    if operation_id == operation_id_key =>
+                {
+                    evicted = Some(true);
+                }
+                mm_dsl::MeerkatMachineEffect::CompletedOpEvictionHeld { operation_id }
+                    if operation_id == operation_id_key =>
+                {
+                    evicted = Some(false);
+                }
+                other => {
+                    return Err(OpsLifecycleError::Internal(format!(
+                        "unexpected generated completed-operation eviction effect: {other:?}"
+                    )));
+                }
+            }
+        }
+        evicted.ok_or_else(|| {
+            OpsLifecycleError::Internal(format!(
+                "generated completed-operation eviction authority emitted no effect for {id}"
+            ))
+        })
+    }
+
+    /// Ask the generated machine to collect the ended operation `id`.
+    /// `true` when it was collected, `false` when the machine holds it (the
+    /// resume of its starting run's retained work is still owed for its
+    /// end, by the guards that hold it past the retention bound): a held
+    /// operation keeps its machine record, and the caller keeps its own.
+    fn collect_completed_unless_held(
+        &mut self,
+        id: &OperationId,
+    ) -> Result<bool, OpsLifecycleError> {
+        let operation_id_key = mm_dsl::OperationId::from_domain(id).0;
+        let effects = self.dsl_apply_with_effects(
+            mm_dsl::MeerkatMachineInput::CollectCompletedOp {
+                operation_id: operation_id_key.clone(),
+            },
+            "CollectCompletedOp",
+        )?;
+        let mut collected = None;
+        for effect in effects {
+            match effect {
+                mm_dsl::MeerkatMachineEffect::CollectCompletedResult => {
+                    collected = Some(true);
+                }
+                mm_dsl::MeerkatMachineEffect::CompletedOpEvictionHeld { operation_id }
+                    if operation_id == operation_id_key =>
+                {
+                    collected = Some(false);
+                }
+                other => {
+                    return Err(OpsLifecycleError::Internal(format!(
+                        "unexpected generated completed-operation collect effect: {other:?}"
+                    )));
+                }
+            }
+        }
+        collected.ok_or_else(|| {
+            OpsLifecycleError::Internal(format!(
+                "generated completed-operation collect authority emitted no effect for {id}"
+            ))
+        })
+    }
+
     fn publish_completion_entry(&self, entry: Option<CompletionEntry>) {
         if let Some(entry) = entry {
-            self.feed_buffer.push(entry);
+            let kept: Vec<&OperationId> = self.kept_past_retention_bound().collect();
+            self.feed_buffer.push(entry, &kept);
         }
     }
 
@@ -1486,8 +1700,9 @@ impl ShellState {
             ));
         };
         let dsl_operation_id_tokens = self.dsl.0.state().wait_operation_id_tokens.clone();
-        let transition = match mm_dsl::MeerkatMachineMutator::apply(
-            &mut *self.dsl.0,
+        let transition = match crate::session_quiescence::doors::counted_apply_under_other_lock(
+            &mut self.dsl.0,
+            &self.quiescence,
             mm_dsl::MeerkatMachineInput::SatisfyWaitAll {
                 wait_request_id: dsl_wait_request_id,
                 run_id: dsl_run_id,
@@ -1770,6 +1985,113 @@ impl ShellState {
         })
     }
 
+    /// Ask the generated classifier, on this registry's own instance, whether
+    /// this ended operation continues the agent that started it, and hand
+    /// back the job the starter fact names.
+    fn operation_starter_continuation(
+        &mut self,
+        operation_id: &OperationId,
+    ) -> Result<Option<meerkat_core::ops_lifecycle::OperationStarterJob>, OpsLifecycleError> {
+        let operation_id_key = mm_dsl::OperationId::from_domain(operation_id).0;
+        let effects = self.dsl_apply_with_effects(
+            mm_dsl::MeerkatMachineInput::ClassifyOperationStarterContinuation {
+                operation_id: operation_id_key.clone(),
+            },
+            "ClassifyOperationStarterContinuation",
+        )?;
+        let mut continues = None;
+        for effect in effects {
+            match effect {
+                mm_dsl::MeerkatMachineEffect::OperationStarterContinuationClassified {
+                    operation_id,
+                    continues: answer,
+                } if operation_id == operation_id_key => {
+                    continues = Some(answer);
+                }
+                other => {
+                    return Err(OpsLifecycleError::Internal(format!(
+                        "unexpected generated operation starter-continuation effect: {other:?}"
+                    )));
+                }
+            }
+        }
+        let continues = continues.ok_or_else(|| {
+            OpsLifecycleError::Internal(format!(
+                "generated operation starter-continuation authority emitted no effect for {operation_id}"
+            ))
+        })?;
+        if !continues {
+            return Ok(None);
+        }
+        // The classifier said yes only for an operation that holds the
+        // starter fact; hand back the job it names.
+        self.dsl
+            .0
+            .state()
+            .op_starter_jobs
+            .get(&operation_id_key)
+            .map(|job_id| meerkat_core::ops_lifecycle::OperationStarterJob {
+                job_id: job_id.clone(),
+            })
+            .map(Some)
+            .ok_or_else(|| {
+                OpsLifecycleError::Internal(format!(
+                    "generated starter-continuation authority accepted {operation_id} without a starter fact"
+                ))
+            })
+    }
+
+    /// Ask the generated classifier, on this registry's own instance, whether
+    /// the turn this ended starter job is owed may be asked as a resume of
+    /// the starting run's retained work, and hand back that work.
+    fn operation_starter_resume(
+        &mut self,
+        operation_id: &OperationId,
+    ) -> Result<Option<meerkat_core::retained_work::RetainedWorkIdentity>, OpsLifecycleError> {
+        let operation_id_key = mm_dsl::OperationId::from_domain(operation_id).0;
+        let effects = self.dsl_apply_with_effects(
+            mm_dsl::MeerkatMachineInput::ClassifyOperationStarterResume {
+                operation_id: operation_id_key.clone(),
+            },
+            "ClassifyOperationStarterResume",
+        )?;
+        let mut admissible = None;
+        for effect in effects {
+            match effect {
+                mm_dsl::MeerkatMachineEffect::OperationStarterResumeClassified {
+                    operation_id,
+                    admissible: answer,
+                } if operation_id == operation_id_key => {
+                    admissible = Some(answer);
+                }
+                other => {
+                    return Err(OpsLifecycleError::Internal(format!(
+                        "unexpected generated operation starter-resume effect: {other:?}"
+                    )));
+                }
+            }
+        }
+        let admissible = admissible.ok_or_else(|| {
+            OpsLifecycleError::Internal(format!(
+                "generated operation starter-resume authority emitted no effect for {operation_id}"
+            ))
+        })?;
+        if !admissible {
+            return Ok(None);
+        }
+        // The classifier said yes only for an operation whose fact names
+        // retained work; hand back the identity kept beside it.
+        self.starter_retained_work
+            .get(operation_id)
+            .cloned()
+            .map(Some)
+            .ok_or_else(|| {
+                OpsLifecycleError::Internal(format!(
+                    "generated starter-resume authority accepted {operation_id} without retained work"
+                ))
+            })
+    }
+
     fn operation_durability_class(
         operation_id: &OperationId,
         kind: OperationKind,
@@ -1813,6 +2135,7 @@ impl ShellState {
         terminal_outcome_present: bool,
         terminal_payload_present: bool,
         completion_sequence_present: bool,
+        source: Option<&OperationSource>,
     ) -> Result<RecoveredOperationRecordDisposition, OpsLifecycleError> {
         let operation_id_key = mm_dsl::OperationId::from_domain(operation_id).0;
         let effects = Self::apply_stateless_classifier(
@@ -1823,6 +2146,7 @@ impl ShellState {
                 terminal_outcome_present,
                 terminal_payload_present,
                 completion_sequence_present,
+                source: source.map(mm_dsl::OperationSource::from_domain),
             },
             "ClassifyRecoveredOperationRecord",
         )?;
@@ -1937,22 +2261,65 @@ impl ShellState {
         Ok(())
     }
 
-    /// Persist a terminal snapshot if a persistence channel is wired.
+    /// Put the authority's state back to `snapshot`: the state before a
+    /// transition that is waiting for, or was refused, its durable write, or
+    /// the state with a transition applied once the store has answered for
+    /// it. Counted on the session's quiescence counter.
+    fn restore_authority(&mut self, snapshot: mm_dsl::MeerkatMachineAuthoritySnapshot) {
+        crate::session_quiescence::doors::counted_restore_snapshot_under_other_lock(
+            &mut self.dsl.0,
+            &self.quiescence,
+            snapshot,
+        );
+    }
+
+    /// Whether an end is still untold, asked of the generated machine
+    /// (`ClassifyCompletionNoticeOwed`) under the lock the caller holds.
+    fn completion_notice_owed(&mut self) -> Result<bool, OpsLifecycleError> {
+        let effects = self.dsl_apply_with_effects(
+            mm_dsl::MeerkatMachineInput::ClassifyCompletionNoticeOwed,
+            "ClassifyCompletionNoticeOwed",
+        )?;
+        let mut owed = None;
+        for effect in effects {
+            match effect {
+                mm_dsl::MeerkatMachineEffect::CompletionNoticeOwedClassified { owed: answer } => {
+                    owed = Some(answer);
+                }
+                other => {
+                    return Err(OpsLifecycleError::Internal(format!(
+                        "unexpected generated completion-notice-owed effect: {other:?}"
+                    )));
+                }
+            }
+        }
+        owed.ok_or_else(|| {
+            OpsLifecycleError::Internal(
+                "generated completion-notice-owed authority emitted no effect".into(),
+            )
+        })
+    }
+
+    /// Hand a snapshot of the current state, in `form`, to the persistence
+    /// worker, if a persistence channel is wired: `None` when none is, and
+    /// nothing is written.
     ///
-    /// Called after terminal transitions. Captures authority + entries + cursors under the write
-    /// lock (caller already holds it), submits a persistence request, and waits for the worker's
-    /// durable-store result. Returning success only means the snapshot write itself succeeded.
-    fn maybe_persist(&self) -> Result<(), OpsLifecycleError> {
+    /// The snapshot (authority, entries and cursors) is captured under the
+    /// state's lock, which the caller holds. The caller then lets the state
+    /// go, keeps its turn among the registry's writers and waits for the
+    /// store's answer ([`PendingPersist::wait`]): the state's lock is never
+    /// held across that wait.
+    fn begin_persist(&self, form: StoredForm) -> Result<Option<PendingPersist>, OpsLifecycleError> {
         let (tx, epoch_id, cursor_state) = match (
             &self.persist_tx,
             &self.persist_epoch_id,
             &self.persist_cursor_state,
         ) {
             (Some(tx), Some(epoch_id), Some(cs)) => (tx, epoch_id, cs),
-            _ => return Ok(()),
+            _ => return Ok(None),
         };
 
-        let snapshot = self.capture_snapshot(epoch_id.clone(), cursor_state)?;
+        let snapshot = self.capture_snapshot(epoch_id.clone(), cursor_state, form)?;
         let (result_tx, result_rx) = std::sync::mpsc::sync_channel(1);
         let request = OpsLifecyclePersistenceRequest {
             snapshot,
@@ -1965,22 +2332,51 @@ impl ShellState {
                     .into(),
             )
         })?;
-        result_rx.recv().map_err(|_| {
-            OpsLifecycleError::Internal(
-                "ops lifecycle persistence worker dropped terminal snapshot before confirming durability"
-                    .into(),
-            )
-        })?
+        Ok(Some(PendingPersist { result_rx }))
     }
 
-    /// Capture the full persisted snapshot for the current state.
+    /// The operations the generated machine holds as told from a durable
+    /// job record (`op_end_told_from_record`). The machine keeps the set;
+    /// this only reads it.
+    fn operations_told_from_a_record(&self) -> Result<HashSet<OperationId>, OpsLifecycleError> {
+        let mut ids = BTreeSet::new();
+        Self::collect_operation_id_keys(
+            &mut ids,
+            "op_end_told_from_record",
+            self.dsl.0.state().op_end_told_from_record.iter(),
+        )?;
+        Ok(ids.into_iter().collect())
+    }
+
+    /// Capture the persisted snapshot for the current state, in `form`.
     fn capture_snapshot(
         &self,
         epoch_id: meerkat_core::RuntimeEpochId,
         _cursor_state: &meerkat_core::EpochCursorState,
+        form: StoredForm,
     ) -> Result<PersistedOpsSnapshot, OpsLifecycleError> {
+        // An operation kept past the retention bound (the resume of its
+        // starting run's retained work is still owed) is stored as evicted,
+        // and its feed
+        // row as dropped: a restart keeps no retained work, so the recovered
+        // registry would release it at once, and the stored form stays the
+        // one a registry with no such operation writes.
+        let past_bound: HashSet<OperationId> = self.kept_past_retention_bound().cloned().collect();
+        // The snapshot a registration keeps for an untold end holds no
+        // operation whose end a durable job record tells: that record
+        // tells the end to the session built again, and a still-running
+        // job's operation, which the teardown ended, would otherwise come
+        // back as an end of the job. Such an operation and its feed row
+        // are left out; they are not counted as dropped rows.
+        let left_out: HashSet<OperationId> = match form {
+            StoredForm::Whole => HashSet::new(),
+            StoredForm::KeptForAnUntoldEnd => self.operations_told_from_a_record()?,
+        };
         let mut operations: HashMap<OperationId, OperationCanonicalState> = HashMap::new();
         for op_id in self.operation_ids()? {
+            if past_bound.contains(&op_id) || left_out.contains(&op_id) {
+                continue;
+            }
             let status = self.require_status(&op_id)?;
             let kind = self.require_kind(&op_id)?;
             if Self::operation_durability_class(&op_id, kind)?
@@ -2052,7 +2448,10 @@ impl ShellState {
                 )
             })
             .count();
-        let authority_completion_entries = self.completion_feed_authority_entries()?;
+        let mut authority_completion_entries = self.completion_feed_authority_entries()?;
+        authority_completion_entries.retain(|operation_id, _| {
+            !past_bound.contains(operation_id) && !left_out.contains(operation_id)
+        });
         let (published_completion_entries_by_id, completion_feed_retention): (
             HashMap<OperationId, CompletionEntry>,
             PersistedCompletionFeedRetention,
@@ -2063,7 +2462,17 @@ impl ShellState {
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let mut entries = HashMap::new();
+            let mut dropped_through = inner.dropped_through;
+            let mut dropped_count = inner.dropped_count;
             for entry in &inner.entries {
+                if past_bound.contains(&entry.operation_id) {
+                    dropped_through = dropped_through.max(entry.seq);
+                    dropped_count = dropped_count.saturating_add(1);
+                    continue;
+                }
+                if left_out.contains(&entry.operation_id) {
+                    continue;
+                }
                 if !authority_completion_entries.contains_key(&entry.operation_id) {
                     return Err(OpsLifecycleError::Internal(format!(
                         "public completion feed projection for {} has no generated authority",
@@ -2083,8 +2492,8 @@ impl ShellState {
             (
                 entries,
                 PersistedCompletionFeedRetention {
-                    dropped_through: inner.dropped_through,
-                    dropped_count: inner.dropped_count,
+                    dropped_through,
+                    dropped_count,
                 },
             )
         };
@@ -2210,9 +2619,197 @@ impl Default for OpsLifecycleConfig {
 /// embedded in the shell. This struct manages I/O concerns: watcher
 /// channels, timestamps, peer handles, snapshot assembly, FIFO eviction,
 /// and the completion feed buffer.
+///
+/// TWO LOCKS. A call that changes the registry is a writer. Writers take
+/// turns: one runs at a time, for the whole of its call. Inside its turn a
+/// writer holds the state's lock only while it reads and changes the state.
+/// A write that waits for the store (the end of an operation, the two
+/// cursor writes) hands its snapshot to the persistence worker and waits
+/// for the store's answer with the state's lock let go and its turn kept.
+/// So a reader, which takes the state's lock alone, never waits for a store
+/// write: it is answered during the wait. What it is told depends on the
+/// write. An operation's end is shown to no reader before it is durable:
+/// until the store has answered, the registry is as it was before the end.
+/// A cursor write is applied before its snapshot is handed over and is
+/// shown at once, whatever the store answers later. A second writer waits
+/// for the first one's turn, as it would wait for its own write: the
+/// snapshots are whole images, written in the order of the turns, each
+/// holding everything the ones before it held. An export of the registry
+/// for persistence takes a turn too, so it is never older than a snapshot
+/// that is with the store.
 #[derive(Debug)]
 pub struct RuntimeOpsLifecycleRegistry {
     state: Arc<RwLock<ShellState>>,
+    /// The writers' turn. It guards no data: the state is under its own
+    /// lock, taken inside the turn.
+    writer_turn: std::sync::Mutex<()>,
+    job_end_delivery_ledger: InstalledJobEndDeliveryLedger,
+}
+
+/// A writer's turn among the registry's writers, with the state let go.
+struct WriterTurn<'a> {
+    /// Held for the length of the turn. It guards no data.
+    _held: std::sync::MutexGuard<'a, ()>,
+}
+
+/// A writer's hold of the registry: its turn and, inside it, the state
+/// locked for writing.
+struct StateWrite<'a> {
+    // Declared first, so let go first: the state before the turn.
+    state: RwLockWriteGuard<'a, ShellState>,
+    turn: WriterTurn<'a>,
+}
+
+impl<'a> StateWrite<'a> {
+    /// Let the state go and keep the turn: readers are answered, and no
+    /// other writer changes the registry.
+    fn into_turn(self) -> WriterTurn<'a> {
+        let Self { state, turn } = self;
+        drop(state);
+        turn
+    }
+}
+
+impl std::ops::Deref for StateWrite<'_> {
+    type Target = ShellState;
+
+    fn deref(&self) -> &ShellState {
+        &self.state
+    }
+}
+
+impl std::ops::DerefMut for StateWrite<'_> {
+    fn deref_mut(&mut self) -> &mut ShellState {
+        &mut self.state
+    }
+}
+
+/// The ledgers of job end delivery installed on a registry, one per record
+/// scope, in the order their scopes were first installed: handles to the
+/// owners of the durable job records, not facts of this registry. The facts
+/// they write are typed state of those records' own machine.
+#[derive(Default)]
+struct InstalledJobEndDeliveryLedger(
+    std::sync::Mutex<Vec<Arc<dyn meerkat_core::ops_lifecycle::JobEndDeliveryLedger>>>,
+);
+
+impl std::fmt::Debug for InstalledJobEndDeliveryLedger {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let installed = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len();
+        f.debug_struct("InstalledJobEndDeliveryLedger")
+            .field("installed", &installed)
+            .finish()
+    }
+}
+
+/// The ledgers of several record scopes installed on one registry, asked as
+/// one.
+///
+/// Two owners of durable job records can serve one session under different
+/// scopes: a host's own job route under the host's realm, the session's
+/// tools under the realm of the session's build. Each holds only the
+/// records of its scope, so a question is put to each in turn, and the one
+/// that holds a record of an operation answers for it. A ledger that holds
+/// none answers `NoRecord`, which decides nothing while another is still to
+/// be asked. A ledger that answers for fewer operations than it was asked
+/// said nothing of the rest: they read as `Unreadable` and are claimed as
+/// `Unknown`, never as `NoRecord`, unless another ledger holds their record.
+struct JobEndDeliveryLedgers(Vec<Arc<dyn meerkat_core::ops_lifecycle::JobEndDeliveryLedger>>);
+
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+impl meerkat_core::ops_lifecycle::JobEndDeliveryLedger for JobEndDeliveryLedgers {
+    async fn durable_jobs_behind(
+        &self,
+        operations: &[OperationId],
+    ) -> Vec<meerkat_core::ops_lifecycle::DurableJobBehind> {
+        use meerkat_core::ops_lifecycle::DurableJobBehind;
+        let mut answers = vec![DurableJobBehind::NoRecord; operations.len()];
+        for ledger in &self.0 {
+            // A ledger that could not read its records leaves the operation
+            // open: the record may stand in another scope.
+            let open: Vec<usize> = (0..operations.len())
+                .filter(|&index| {
+                    matches!(
+                        answers[index],
+                        DurableJobBehind::NoRecord | DurableJobBehind::Unreadable
+                    )
+                })
+                .collect();
+            if open.is_empty() {
+                break;
+            }
+            let asked: Vec<OperationId> = open
+                .iter()
+                .map(|&index| operations[index].clone())
+                .collect();
+            let mut answered = ledger.durable_jobs_behind(&asked).await.into_iter();
+            for index in open {
+                match answered.next() {
+                    Some(DurableJobBehind::NoRecord) => {}
+                    Some(answer) => answers[index] = answer,
+                    // The ledger answered for fewer operations than it was
+                    // asked: it said nothing of this one, which is not "no
+                    // record".
+                    None => answers[index] = DurableJobBehind::Unreadable,
+                }
+            }
+        }
+        answers
+    }
+
+    async fn claim_end_host_events(
+        &self,
+        operations: &[OperationId],
+    ) -> Vec<meerkat_core::ops_lifecycle::EndHostEventClaim> {
+        use meerkat_core::ops_lifecycle::EndHostEventClaim;
+        let mut claims = vec![EndHostEventClaim::NoRecord; operations.len()];
+        for ledger in &self.0 {
+            // An operation is claimed at the one ledger that holds its
+            // record. `Unknown` of one ledger (it could not read or write)
+            // leaves the operation open for the next, and stands when no
+            // other holds the record: no event is emitted on a guess.
+            let open: Vec<usize> = (0..operations.len())
+                .filter(|&index| {
+                    matches!(
+                        claims[index],
+                        EndHostEventClaim::NoRecord | EndHostEventClaim::Unknown
+                    )
+                })
+                .collect();
+            if open.is_empty() {
+                break;
+            }
+            let asked: Vec<OperationId> = open
+                .iter()
+                .map(|&index| operations[index].clone())
+                .collect();
+            let mut answered = ledger.claim_end_host_events(&asked).await.into_iter();
+            for index in open {
+                match answered.next() {
+                    Some(EndHostEventClaim::NoRecord) => {}
+                    Some(claim) => claims[index] = claim,
+                    // The ledger answered for fewer operations than it was
+                    // asked: nothing is known of this one's event, and
+                    // `NoRecord` would emit it.
+                    None => claims[index] = EndHostEventClaim::Unknown,
+                }
+            }
+        }
+        claims
+    }
+
+    async fn record_ends_taken(&self, operations: &[OperationId]) {
+        // Each ledger writes the take to the records it holds and nothing
+        // for an operation it holds no record of.
+        for ledger in &self.0 {
+            ledger.record_ends_taken(operations).await;
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -2230,6 +2827,8 @@ impl Default for RuntimeOpsLifecycleRegistry {
     fn default() -> Self {
         Self {
             state: Arc::new(RwLock::new(ShellState::default())),
+            writer_turn: std::sync::Mutex::new(()),
+            job_end_delivery_ledger: InstalledJobEndDeliveryLedger::default(),
         }
     }
 }
@@ -2243,6 +2842,7 @@ impl RuntimeOpsLifecycleRegistry {
             state: Arc::new(RwLock::new(ShellState {
                 dsl,
                 records: HashMap::new(),
+                starter_retained_work: HashMap::new(),
                 pending_wait: None,
                 completed_order: VecDeque::new(),
                 max_completed: DEFAULT_MAX_COMPLETED,
@@ -2254,7 +2854,10 @@ impl RuntimeOpsLifecycleRegistry {
                 persist_epoch_id: None,
                 persist_cursor_state: None,
                 owner_retired: false,
+                quiescence: crate::session_quiescence::SessionQuiescenceCounter::new(),
             })),
+            writer_turn: std::sync::Mutex::new(()),
+            job_end_delivery_ledger: InstalledJobEndDeliveryLedger::default(),
         }
     }
 
@@ -2264,6 +2867,8 @@ impl RuntimeOpsLifecycleRegistry {
                 config.max_completed,
                 config.max_concurrent,
             ))),
+            writer_turn: std::sync::Mutex::new(()),
+            job_end_delivery_ledger: InstalledJobEndDeliveryLedger::default(),
         }
     }
 
@@ -2319,6 +2924,107 @@ impl RuntimeOpsLifecycleRegistry {
         Ok(())
     }
 
+    /// Hand this registry the quiescence counter of the session entry that
+    /// owns it. Called once, where the entry is built, before the entry is
+    /// published; from then on every change of this registry's authority
+    /// moves the entry's counter. Observation only: no transition reads it.
+    pub(crate) fn bind_session_quiescence_counter(
+        &self,
+        counter: crate::session_quiescence::SessionQuiescenceCounter,
+    ) {
+        // A poisoned lock still binds: the counter is plain observation state
+        // and a registry left on its private counter would hide its changes
+        // from the entry's quiescence read.
+        let _turn = self.take_turn();
+        let mut state = self
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.quiescence = counter;
+    }
+
+    /// The open operations and the standing member operations of this
+    /// registry, from ONE hold of its lock taken without waiting: `None`
+    /// when the lock is write-held. A writer holds that lock while it
+    /// applies a transition and captures its snapshot, and again while it
+    /// commits; it does not hold it while the store writes. Everything is
+    /// read from the registry authority's own state (`op_statuses`,
+    /// `op_kinds`, `op_sources`). Observation only.
+    ///
+    /// OPEN: every operation whose status is `Provisioning`, `Running` or
+    /// `Retiring`, except an operation of kind `MobMemberChild` in `Running`.
+    /// IN TRANSIT, counted among the open ones: every operation of kind
+    /// `MobMemberChild` in `Provisioning` or `Retiring`, a member being
+    /// seated or retired under this registry's session. An operation in
+    /// one of those two statuses whose kind the authority does not hold is
+    /// open and not in transit.
+    /// STANDING: every operation of kind `MobMemberChild` in `Running`, a
+    /// member seated under this registry's session, by its id and its
+    /// source, in operation id order.
+    ///
+    /// Counted OPEN and never standing: an operation in `Running` whose kind
+    /// the authority does not hold (a recovered state can hold a status with
+    /// no kind), and one whose key is not an operation id, which has no
+    /// identity to return.
+    pub(crate) fn try_open_and_standing_member_operations(
+        &self,
+    ) -> Option<OpenAndStandingMemberOperations> {
+        let state = match self.state.try_read() {
+            Ok(state) => state,
+            // A poisoned registry is still read, as its diagnostic read does.
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        let machine = state.dsl.0.state();
+        let mut open = 0;
+        let mut members_in_transit = 0;
+        let mut standing_members = Vec::new();
+        for (key, status) in &machine.op_statuses {
+            match status {
+                mm_dsl::OperationStatus::Provisioning | mm_dsl::OperationStatus::Retiring => {
+                    open += 1;
+                    if matches!(
+                        machine.op_kinds.get(key),
+                        Some(mm_dsl::OperationKind::MobMemberChild)
+                    ) {
+                        members_in_transit += 1;
+                    }
+                }
+                mm_dsl::OperationStatus::Running => {
+                    let seated_member = matches!(
+                        machine.op_kinds.get(key),
+                        Some(mm_dsl::OperationKind::MobMemberChild)
+                    );
+                    match serde_json::from_str::<OperationId>(key) {
+                        Ok(operation_id) if seated_member => {
+                            standing_members.push(
+                                crate::session_quiescence::StandingMemberOperation {
+                                    operation_id,
+                                    // A source the authority holds and that
+                                    // does not read as one is returned as
+                                    // none: it matches nothing.
+                                    source: machine
+                                        .op_sources
+                                        .get(key)
+                                        .and_then(|source| source.to_domain().ok()),
+                                },
+                            );
+                        }
+                        // Another kind, no kind held, or no identity: open.
+                        _ => open += 1,
+                    }
+                }
+                _ => {}
+            }
+        }
+        standing_members.sort_by(|a, b| a.operation_id.cmp(&b.operation_id));
+        Some(OpenAndStandingMemberOperations {
+            open,
+            members_in_transit,
+            standing_members,
+        })
+    }
+
     /// Wire a persistence channel for durable snapshot writes.
     ///
     /// After this call, terminal transitions (complete/fail/cancel/abort)
@@ -2330,6 +3036,7 @@ impl RuntimeOpsLifecycleRegistry {
         epoch_id: meerkat_core::RuntimeEpochId,
         cursor_state: Arc<meerkat_core::EpochCursorState>,
     ) {
+        let _turn = self.take_turn();
         if let Ok(mut state) = self.state.write() {
             if state.owner_retired || state.persistence_sealed {
                 tracing::warn!(
@@ -2346,21 +3053,37 @@ impl RuntimeOpsLifecycleRegistry {
     /// Terminalize every live operation, persist those generated transitions,
     /// then close both lifecycle admission and the persistence producer.
     ///
-    /// The write lock excludes every callback that retained this registry.
-    /// Each terminal transition waits for its durable worker acknowledgement;
-    /// taking the sender afterward therefore leaves no queued write behind.
-    /// The unregister coordinator must join the owned worker before publishing
-    /// final lifecycle deletion in the RuntimeStore.
+    /// The writers' turn, held for the whole call, excludes every callback
+    /// that retained this registry and would change it; a reader is answered
+    /// between the transitions. Each terminal transition waits for its
+    /// durable worker acknowledgement; taking the sender afterward therefore
+    /// leaves no queued write behind. The unregister coordinator must join
+    /// the owned worker before publishing final lifecycle deletion in the
+    /// RuntimeStore.
     pub(crate) fn retire_owner_for_unregister(
         &self,
         reason: String,
     ) -> Result<(), OpsLifecycleError> {
         let closed_sender = {
-            let mut state = self.write_state()?;
+            let state = self.write_state()?;
             if state.owner_retired {
                 return Ok(());
             }
-            terminate_owner_locked(&mut state, &reason)?;
+            let mut state = self.terminate_owner_in_turn(state, &reason)?;
+            // An end is untold: the unregister's verdict will keep this
+            // registry's snapshot for the next registration. It is written
+            // once more here, while the persistence is still open, in the
+            // form that holds no operation whose end a durable job record
+            // tells. The machine answers whether an end is untold and holds
+            // the set of such operations; nothing is decided here. A
+            // registry with no untold end writes nothing more.
+            if state.completion_notice_owed()?
+                && let Some(pending) = state.begin_persist(StoredForm::KeptForAnUntoldEnd)?
+            {
+                let turn = state.into_turn();
+                pending.wait()?;
+                state = self.write_state_in(turn)?;
+            }
             state.owner_retired = true;
             state.persistence_sealed = true;
             state.persist_epoch_id = None;
@@ -2492,6 +3215,16 @@ impl RuntimeOpsLifecycleRegistry {
         // witnesses plus running DetachedJobWait records with their typed
         // source. Other non-terminal rows remain volatile.
         let mut retained_ids: HashSet<OperationId> = HashSet::new();
+        // The stored records the generated classification discards although
+        // they hold a completion sequence, so a feed row. Nothing of a
+        // discarded record is restored: its feed row and its projection row
+        // are left out below as well. Only an ended operation a durable job
+        // record tells is discarded with a sequence (a record discarded for
+        // not having ended has none, and a capacity slot has no feed row);
+        // its row is the end the teardown gave the operation, never the
+        // job's. A feed row of any other operation without its generated
+        // record still fails the recovery.
+        let mut discarded_ids: HashSet<OperationId> = HashSet::new();
         for (op_id, op_state) in authority_operations {
             let terminal_outcome = op_state
                 .terminal_outcome
@@ -2505,6 +3238,7 @@ impl RuntimeOpsLifecycleRegistry {
                 terminal_outcome.is_some(),
                 terminal_payload.is_some(),
                 op_state.completion_sequence.is_some(),
+                op_state.operation_source.as_ref(),
             )?;
             if disposition == RecoveredOperationRecordDisposition::Discard {
                 let preserve_exact_operation = preservation.is_some_and(|expected| {
@@ -2517,6 +3251,9 @@ impl RuntimeOpsLifecycleRegistry {
                 ) && op_state.terminal_outcome.is_none()
                     && op_state.completion_sequence.is_none();
                 if !preserve_exact_operation {
+                    if op_state.completion_sequence.is_some() {
+                        discarded_ids.insert(op_id);
+                    }
                     continue;
                 }
                 let spec = operation_specs.get(&op_id).ok_or_else(|| {
@@ -2617,15 +3354,19 @@ impl RuntimeOpsLifecycleRegistry {
 
         // Recover generated-owned feed authority for entries whose operation
         // record is no longer retained. Retained records already wrote their
-        // feed authority through RecoverOpRecord above.
+        // feed authority through RecoverOpRecord above. The feed row of a
+        // record the classification discarded is not recovered.
         for (operation_id, entry) in &authority_completion_entries {
-            if !retained_ids.contains(operation_id) {
+            if !retained_ids.contains(operation_id) && !discarded_ids.contains(operation_id) {
                 Self::recover_completion_feed_entry(&mut shell, operation_id, entry)?;
             }
         }
 
         let canonical_feed_entries = shell.completion_feed_authority_entries()?;
         for (operation_id, entry) in &authority_completion_entries {
+            if discarded_ids.contains(operation_id) {
+                continue;
+            }
             let Some(recovered_entry) = canonical_feed_entries.get(operation_id) else {
                 return Err(OpsLifecycleError::Internal(format!(
                     "persisted completion feed authority for {operation_id} was not recovered"
@@ -2643,6 +3384,9 @@ impl RuntimeOpsLifecycleRegistry {
         // terminal outcome. Any semantic drift fails closed.
         let mut projection_entries_by_id: HashMap<OperationId, CompletionEntry> = HashMap::new();
         for entry in completion_entries {
+            if discarded_ids.contains(&entry.operation_id) {
+                continue;
+            }
             let Some(authority_entry) = canonical_feed_entries.get(&entry.operation_id) else {
                 return Err(OpsLifecycleError::Internal(format!(
                     "persisted completion feed projection for {} has no generated feed authority",
@@ -2665,7 +3409,12 @@ impl RuntimeOpsLifecycleRegistry {
             canonical_feed_entries.into_iter().collect();
         recovered_entries.sort_by_key(|(_, entry)| entry.seq);
         if let Some(retention) = completion_feed_retention {
-            if retention.dropped_count > 0 && recovered_entries.is_empty() {
+            // A suffix that held only rows of discarded records recovers as
+            // empty: that is not a store without its retained suffix.
+            if retention.dropped_count > 0
+                && recovered_entries.is_empty()
+                && discarded_ids.is_empty()
+            {
                 return Err(OpsLifecycleError::Internal(
                     "persisted completion-feed retention has no retained public suffix".to_string(),
                 ));
@@ -2689,14 +3438,17 @@ impl RuntimeOpsLifecycleRegistry {
                 .or_else(|| projection.map(|entry| entry.display_name.clone()))
                 .unwrap_or_default();
             let completed_at_ms = projection.and_then(|entry| entry.completed_at_ms);
-            shell.feed_buffer.push(CompletionEntry {
-                seq: entry.seq,
-                operation_id,
-                kind: entry.kind,
-                display_name,
-                terminal_outcome: entry.terminal_outcome,
-                completed_at_ms,
-            });
+            shell.feed_buffer.push(
+                CompletionEntry {
+                    seq: entry.seq,
+                    operation_id,
+                    kind: entry.kind,
+                    display_name,
+                    terminal_outcome: entry.terminal_outcome,
+                    completed_at_ms,
+                },
+                &[],
+            );
         }
 
         // Rebuild shell records from specs (fresh timestamps, no watchers)
@@ -2726,6 +3478,8 @@ impl RuntimeOpsLifecycleRegistry {
 
         Ok(Self {
             state: Arc::new(RwLock::new(shell)),
+            writer_turn: std::sync::Mutex::new(()),
+            job_end_delivery_ledger: InstalledJobEndDeliveryLedger::default(),
         })
     }
 
@@ -2733,16 +3487,223 @@ impl RuntimeOpsLifecycleRegistry {
     ///
     /// Includes authority state, operation specs, completion entries, and
     /// generated completion-consumer cursor values.
+    ///
+    /// The export takes the writers' turn. While the snapshot of an
+    /// operation's end is with the store, the end is not in the state; an
+    /// export captured then, and written by its caller after that snapshot,
+    /// would take the end back out of the stored state. So an export is
+    /// never older than a snapshot already handed to the persistence worker.
     pub fn capture_persistence_snapshot(
         &self,
         epoch_id: meerkat_core::RuntimeEpochId,
         cursor_state: &meerkat_core::EpochCursorState,
     ) -> Result<PersistedOpsSnapshot, OpsLifecycleError> {
+        let _turn = self.take_turn();
         let state = self
             .state
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.capture_snapshot(epoch_id, cursor_state)
+        state.capture_snapshot(epoch_id, cursor_state, StoredForm::Whole)
+    }
+
+    /// Whether a job the session's own agent started is still owed its end's
+    /// turn, for the empty-resume verdict (`ResolveEmptyResumeRetirement`): a
+    /// registration that holds such a job is not retired by a notice-only
+    /// wake for something else.
+    ///
+    /// The rule is the machine's: for each operation that holds the starter
+    /// fact this asks `ClassifyOperationStarterOutstanding` on the registry's
+    /// own instance (not ended, or ended as completed, failed or cancelled
+    /// with a completion neither the wake nor the agent's boundary has
+    /// taken). The shell only walks the operations that hold the fact.
+    pub fn starter_job_outstanding(&self) -> Result<bool, OpsLifecycleError> {
+        let mut state = self.write_state()?;
+        let held: Vec<String> = state
+            .dsl
+            .0
+            .state()
+            .op_starter_jobs
+            .keys()
+            .cloned()
+            .collect();
+        for operation_id_key in held {
+            let effects = state.dsl_apply_with_effects(
+                mm_dsl::MeerkatMachineInput::ClassifyOperationStarterOutstanding {
+                    operation_id: operation_id_key.clone(),
+                },
+                "ClassifyOperationStarterOutstanding",
+            )?;
+            let mut outstanding = None;
+            for effect in effects {
+                match effect {
+                    mm_dsl::MeerkatMachineEffect::OperationStarterOutstandingClassified {
+                        operation_id,
+                        outstanding: answer,
+                    } if operation_id == operation_id_key => {
+                        outstanding = Some(answer);
+                    }
+                    other => {
+                        return Err(OpsLifecycleError::Internal(format!(
+                            "unexpected generated starter-outstanding effect: {other:?}"
+                        )));
+                    }
+                }
+            }
+            match outstanding {
+                Some(true) => return Ok(true),
+                Some(false) => {}
+                None => {
+                    return Err(OpsLifecycleError::Internal(format!(
+                        "generated starter-outstanding authority emitted no effect for {operation_id_key}"
+                    )));
+                }
+            }
+        }
+        // A starter whose run holds retained work is owed its turn until a
+        // turn of the agent has taken its end: its end is handed to the
+        // retained-work carrier, and the resume is admitted a moment later
+        // by the delivery owner. The machine's resume classifier answers.
+        let retained: Vec<OperationId> = state.starter_retained_work.keys().cloned().collect();
+        for operation_id in retained {
+            if state.operation_starter_resume(&operation_id)?.is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether a job end that a run of the agent carried is still taken by
+    /// no completed run, for the empty-resume verdict
+    /// (`ResolveEmptyResumeRetirement`): a registration that holds such an
+    /// end is not retired by a notice-only wake, because its unregister
+    /// deletes this registry's state, and with it the carry that tells the
+    /// end to the next run.
+    ///
+    /// The rule is the machine's: this asks
+    /// `ClassifyAgentCompletionCarryOutstanding` on the registry's own
+    /// instance and reads which arm answered.
+    pub fn carried_completion_outstanding(&self) -> Result<bool, OpsLifecycleError> {
+        let mut state = self.write_state()?;
+        let effects = state.dsl_apply_with_effects(
+            mm_dsl::MeerkatMachineInput::ClassifyAgentCompletionCarryOutstanding,
+            "ClassifyAgentCompletionCarryOutstanding",
+        )?;
+        let mut outstanding = None;
+        for effect in effects {
+            match effect {
+                mm_dsl::MeerkatMachineEffect::AgentCompletionCarryOutstandingClassified {
+                    outstanding: answer,
+                } if outstanding.is_none() => {
+                    outstanding = Some(answer);
+                }
+                other => {
+                    return Err(OpsLifecycleError::Internal(format!(
+                        "unexpected generated carry-outstanding effect: {other:?}"
+                    )));
+                }
+            }
+        }
+        outstanding.ok_or_else(|| {
+            OpsLifecycleError::Internal(
+                "generated carry-outstanding classification emitted no answer".into(),
+            )
+        })
+    }
+
+    /// Whether an end is still untold: a completion whose kind wakes stands
+    /// on this registration's feed above the agent's applied cursor, so no
+    /// model request of this registration has carried it.
+    ///
+    /// The rule is the machine's: this asks `ClassifyCompletionNoticeOwed`
+    /// on the registry's own instance, which is the one that holds the feed
+    /// and the cursors. The unregister of the session reads the answer for
+    /// the operations snapshot's durability verdict; it may ask a retired
+    /// registry, whose instance still answers.
+    pub fn completion_notice_owed(&self) -> Result<bool, OpsLifecycleError> {
+        self.write_state()?.completion_notice_owed()
+    }
+
+    /// The end of the starter job `job_id` as the retained-work carrier
+    /// delivers it, when this registration's generated resume classifier
+    /// says the job's turn may still be asked as a resume of the starting
+    /// run's retained work. The shell only finds the operation the fact
+    /// names for that job and builds the record; the machine decides.
+    pub fn starter_job_end_for_resume(
+        &self,
+        job_id: &str,
+    ) -> Result<Option<crate::starter_job_end::StarterJobEnd>, OpsLifecycleError> {
+        let (operation_id, retained_work) = {
+            let mut state = self.write_state()?;
+            let named: Option<OperationId> = {
+                let facts = &state.dsl.0.state().op_starter_jobs;
+                state
+                    .starter_retained_work
+                    .keys()
+                    .find(|operation_id| {
+                        facts
+                            .get(&mm_dsl::OperationId::from_domain(operation_id).0)
+                            .is_some_and(|named| named == job_id)
+                    })
+                    .cloned()
+            };
+            let Some(operation_id) = named else {
+                return Ok(None);
+            };
+            let Some(retained_work) = state.operation_starter_resume(&operation_id)? else {
+                return Ok(None);
+            };
+            (operation_id, retained_work)
+        };
+        // The stored end, from the registration's own completion feed.
+        let Some(entry) = self
+            .completion_feed_handle()
+            .list_since(0)
+            .entries
+            .into_iter()
+            .find(|entry| entry.operation_id == operation_id)
+        else {
+            return Ok(None);
+        };
+        let record = crate::runtime_loop::starter_job_record_for_entry(&entry, job_id.to_string());
+        let result_digest = crate::starter_job_end::starter_job_end_result_digest(&record)
+            .map_err(OpsLifecycleError::Internal)?;
+        Ok(Some(crate::starter_job_end::StarterJobEnd {
+            job_id: job_id.to_string(),
+            record,
+            retained_work,
+            result_digest,
+        }))
+    }
+
+    /// The delivery owner refused the committed delivery of the starter job
+    /// `job_id`'s end for good: no resume is owed for it any more, so the
+    /// bounded retention of ended operations takes the operation in its
+    /// turn. The registration's resume classifier is not touched. For a job
+    /// this registration holds no retained starter fact for, nothing is
+    /// done.
+    pub fn release_starter_job_end_delivery(&self, job_id: &str) -> Result<(), OpsLifecycleError> {
+        let mut state = self.write_state()?;
+        let named: Option<OperationId> = {
+            let facts = &state.dsl.0.state().op_starter_jobs;
+            state
+                .starter_retained_work
+                .keys()
+                .find(|operation_id| {
+                    facts
+                        .get(&mm_dsl::OperationId::from_domain(operation_id).0)
+                        .is_some_and(|named| named == job_id)
+                })
+                .cloned()
+        };
+        let Some(operation_id) = named else {
+            return Ok(());
+        };
+        state.dsl_apply(
+            mm_dsl::MeerkatMachineInput::ReleaseOperationStarterDelivery {
+                operation_id: mm_dsl::OperationId::from_domain(&operation_id).0,
+            },
+            "ReleaseOperationStarterDelivery",
+        )
     }
 
     /// Snapshot generated completion-consumer cursor state.
@@ -2764,6 +3725,19 @@ impl RuntimeOpsLifecycleRegistry {
             buffer: Arc::clone(&state.feed_buffer),
             authority: Arc::downgrade(&self.state),
         })
+    }
+
+    /// Run `body` while this registry's lock is write-held, as a writer
+    /// holds it while it applies or commits a transition. Test seam of the
+    /// quiescence read's rows.
+    #[cfg(test)]
+    pub(crate) fn with_write_lock_held_for_test<R>(&self, body: impl FnOnce() -> R) -> R {
+        let _turn = self.take_turn();
+        let _held = self
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        body()
     }
 
     /// Capture a stable diagnostic snapshot of the canonical ops lifecycle state.
@@ -2803,10 +3777,134 @@ impl RuntimeOpsLifecycleRegistry {
             .map_err(|_| OpsLifecycleError::Internal("ops lifecycle registry poisoned".into()))
     }
 
-    fn write_state(&self) -> Result<RwLockWriteGuard<'_, ShellState>, OpsLifecycleError> {
+    /// Take the writers' turn. A turn can last as long as a store write (a
+    /// writer keeps it while it waits for its durable write), so a turn
+    /// that is taken is waited for without keeping a runtime worker's queue
+    /// behind the wait.
+    fn take_turn(&self) -> WriterTurn<'_> {
+        let held = match self.writer_turn.try_lock() {
+            Ok(turn) => turn,
+            // The turn guards no data: a writer that panicked in its turn
+            // left nothing of the turn's behind.
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let turn = || {
+                    self.writer_turn
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                };
+                if self.turns_last_as_long_as_a_store_write() {
+                    crate::worker_wait::wait_for_a_store_write(turn)
+                } else {
+                    crate::worker_wait::wait_for_another_thread(turn)
+                }
+            }
+        };
+        WriterTurn { _held: held }
+    }
+
+    /// Whether a writer's turn in this registry can last as long as a store
+    /// write: whether the registry hands its snapshots to a persistence
+    /// worker now. Without one a turn is a section in memory, and the wait
+    /// for it is no wait for a store.
+    fn turns_last_as_long_as_a_store_write(&self) -> bool {
         self.state
+            .read()
+            .is_ok_and(|state| state.persist_tx.is_some())
+    }
+
+    /// Take the writers' turn and, inside it, the state for writing.
+    fn write_state(&self) -> Result<StateWrite<'_>, OpsLifecycleError> {
+        self.write_state_in(self.take_turn())
+    }
+
+    /// Take the state for writing inside a turn the caller holds: the turn
+    /// of a writer that let the state go while the store wrote its snapshot.
+    fn write_state_in<'a>(
+        &'a self,
+        turn: WriterTurn<'a>,
+    ) -> Result<StateWrite<'a>, OpsLifecycleError> {
+        let state = self
+            .state
             .write()
-            .map_err(|_| OpsLifecycleError::Internal("ops lifecycle registry poisoned".into()))
+            .map_err(|_| OpsLifecycleError::Internal("ops lifecycle registry poisoned".into()))?;
+        Ok(StateWrite { state, turn })
+    }
+
+    /// Apply the terminal transition `input` of operation `id` and answer
+    /// once it stands: at once when no persistence channel is wired,
+    /// otherwise once the store has answered for its snapshot. A transition
+    /// the machine refuses, or whose write fails, leaves the registry as it
+    /// was and is the error.
+    ///
+    /// The state is let go while the store writes, and the caller's turn
+    /// among the writers is kept: the state the transition was staged on is
+    /// the state it is committed on.
+    fn apply_terminal_op_transition_durably<'a>(
+        &'a self,
+        mut state: StateWrite<'a>,
+        id: &OperationId,
+        input: mm_dsl::MeerkatMachineInput,
+        action: mm_dsl::OpLifecycleActionKind,
+    ) -> Result<StateWrite<'a>, OpsLifecycleError> {
+        let Some(staged) = stage_terminal_op_transition(&mut state, id, input, action)? else {
+            return Ok(state);
+        };
+        let turn = state.into_turn();
+        staged.pending.wait()?;
+        let mut state = self.write_state_in(turn)?;
+        state.restore_authority(staged.applied);
+        Ok(state)
+    }
+
+    /// End operation `id` through the terminal transition `input`: the
+    /// transition, durable where persistence is wired, then the shell's
+    /// mechanics of an end (watchers, retention, the completion feed).
+    fn end_operation(
+        &self,
+        id: &OperationId,
+        input: mm_dsl::MeerkatMachineInput,
+        action: mm_dsl::OpLifecycleActionKind,
+    ) -> Result<(), OpsLifecycleError> {
+        let state = self.write_state()?;
+        let mut state = self.apply_terminal_op_transition_durably(state, id, input, action)?;
+        let completion_entry = state.finalize_terminal(id)?;
+        state.publish_completion_entry(completion_entry);
+        Ok(())
+    }
+
+    /// End every live operation of the owner, each in its own durable
+    /// write, inside the turn the caller holds.
+    fn terminate_owner_in_turn<'a>(
+        &'a self,
+        mut state: StateWrite<'a>,
+        reason: &str,
+    ) -> Result<StateWrite<'a>, OpsLifecycleError> {
+        state.ensure_owner_active()?;
+        let to_terminate = state.owner_termination_targets()?;
+
+        for (op_id, _status) in &to_terminate {
+            let terminal_outcome = OperationTerminalOutcome::Terminated {
+                reason: reason.to_owned(),
+            };
+            let outcome_kind = mm_dsl::OperationTerminalOutcomeKind::from(&terminal_outcome);
+
+            state = self.apply_terminal_op_transition_durably(
+                state,
+                op_id,
+                mm_dsl::MeerkatMachineInput::TerminateOp {
+                    operation_id: mm_dsl::OperationId::from_domain(op_id).0,
+                    outcome: outcome_kind,
+                    payload: terminal_outcome,
+                },
+                mm_dsl::OpLifecycleActionKind::Terminate,
+            )?;
+
+            if let Some(entry) = state.finalize_terminal(op_id)? {
+                state.publish_completion_entry(Some(entry));
+            }
+        }
+        Ok(state)
     }
 
     fn cancel_wait_all_internal(
@@ -3052,47 +4150,37 @@ fn apply_op_transition(
         .map_err(|err| classify_generated_op_rejection(state, err, id, action))
 }
 
-fn apply_terminal_op_transition_and_persist(
+/// Apply the terminal transition `input` under the state's lock and hand
+/// its snapshot to the persistence worker.
+///
+/// With no persistence channel wired the transition stands as applied, and
+/// `None` is answered. With one, the snapshot is captured from the state
+/// with the transition applied, and the state is put back as it was before:
+/// until the store has answered, a reader is told the registry without the
+/// transition. The caller lets the state go, waits for that answer, and
+/// either makes the transition stand ([`ShellState::restore_authority`] with
+/// the staged state) or leaves the registry as it is. A failed capture or
+/// hand-over leaves the registry as it was and is the error.
+fn stage_terminal_op_transition(
     state: &mut ShellState,
     id: &OperationId,
     input: mm_dsl::MeerkatMachineInput,
     action: mm_dsl::OpLifecycleActionKind,
-) -> Result<(), OpsLifecycleError> {
-    let previous_snapshot = state.dsl.0.snapshot();
+) -> Result<Option<StagedTerminalTransition>, OpsLifecycleError> {
+    let previous = state.dsl.0.snapshot();
     apply_op_transition(state, id, input, action)?;
-    if let Err(err) = state.maybe_persist() {
-        state.dsl.0.restore_snapshot(previous_snapshot);
-        return Err(err);
-    }
-    Ok(())
-}
-
-fn terminate_owner_locked(state: &mut ShellState, reason: &str) -> Result<(), OpsLifecycleError> {
-    state.ensure_owner_active()?;
-    let to_terminate = state.owner_termination_targets()?;
-
-    for (op_id, _status) in &to_terminate {
-        let terminal_outcome = OperationTerminalOutcome::Terminated {
-            reason: reason.to_owned(),
-        };
-        let outcome_kind = mm_dsl::OperationTerminalOutcomeKind::from(&terminal_outcome);
-
-        apply_terminal_op_transition_and_persist(
-            state,
-            op_id,
-            mm_dsl::MeerkatMachineInput::TerminateOp {
-                operation_id: mm_dsl::OperationId::from_domain(op_id).0,
-                outcome: outcome_kind,
-                payload: terminal_outcome,
-            },
-            mm_dsl::OpLifecycleActionKind::Terminate,
-        )?;
-
-        if let Some(entry) = state.finalize_terminal(op_id)? {
-            state.publish_completion_entry(Some(entry));
+    match state.begin_persist(StoredForm::Whole) {
+        Ok(None) => Ok(None),
+        Ok(Some(pending)) => {
+            let applied = state.dsl.0.snapshot();
+            state.restore_authority(previous);
+            Ok(Some(StagedTerminalTransition { applied, pending }))
+        }
+        Err(err) => {
+            state.restore_authority(previous);
+            Err(err)
         }
     }
-    Ok(())
 }
 
 fn op_registration_error_from_effects(
@@ -3234,13 +4322,10 @@ impl OpsLifecycleRegistry for RuntimeOpsLifecycleRegistry {
         id: &OperationId,
         error: String,
     ) -> Result<(), OpsLifecycleError> {
-        let mut state = self.write_state()?;
-
         let terminal_outcome = OperationTerminalOutcome::Failed { error };
         let outcome_kind = mm_dsl::OperationTerminalOutcomeKind::from(&terminal_outcome);
 
-        apply_terminal_op_transition_and_persist(
-            &mut state,
+        self.end_operation(
             id,
             mm_dsl::MeerkatMachineInput::FailOp {
                 operation_id: mm_dsl::OperationId::from_domain(id).0,
@@ -3248,11 +4333,7 @@ impl OpsLifecycleRegistry for RuntimeOpsLifecycleRegistry {
                 payload: terminal_outcome,
             },
             mm_dsl::OpLifecycleActionKind::Fail,
-        )?;
-
-        let completion_entry = state.finalize_terminal(id)?;
-        state.publish_completion_entry(completion_entry);
-        Ok(())
+        )
     }
 
     fn peer_ready(
@@ -3324,13 +4405,10 @@ impl OpsLifecycleRegistry for RuntimeOpsLifecycleRegistry {
         id: &OperationId,
         result: OperationResult,
     ) -> Result<(), OpsLifecycleError> {
-        let mut state = self.write_state()?;
-
         let terminal_outcome = OperationTerminalOutcome::Completed(result);
         let outcome_kind = mm_dsl::OperationTerminalOutcomeKind::from(&terminal_outcome);
 
-        apply_terminal_op_transition_and_persist(
-            &mut state,
+        self.end_operation(
             id,
             mm_dsl::MeerkatMachineInput::CompleteOp {
                 operation_id: mm_dsl::OperationId::from_domain(id).0,
@@ -3338,21 +4416,14 @@ impl OpsLifecycleRegistry for RuntimeOpsLifecycleRegistry {
                 payload: terminal_outcome,
             },
             mm_dsl::OpLifecycleActionKind::Complete,
-        )?;
-
-        let completion_entry = state.finalize_terminal(id)?;
-        state.publish_completion_entry(completion_entry);
-        Ok(())
+        )
     }
 
     fn fail_operation(&self, id: &OperationId, error: String) -> Result<(), OpsLifecycleError> {
-        let mut state = self.write_state()?;
-
         let terminal_outcome = OperationTerminalOutcome::Failed { error };
         let outcome_kind = mm_dsl::OperationTerminalOutcomeKind::from(&terminal_outcome);
 
-        apply_terminal_op_transition_and_persist(
-            &mut state,
+        self.end_operation(
             id,
             mm_dsl::MeerkatMachineInput::FailOp {
                 operation_id: mm_dsl::OperationId::from_domain(id).0,
@@ -3360,11 +4431,7 @@ impl OpsLifecycleRegistry for RuntimeOpsLifecycleRegistry {
                 payload: terminal_outcome,
             },
             mm_dsl::OpLifecycleActionKind::Fail,
-        )?;
-
-        let completion_entry = state.finalize_terminal(id)?;
-        state.publish_completion_entry(completion_entry);
-        Ok(())
+        )
     }
 
     fn abort_provisioning(
@@ -3372,13 +4439,10 @@ impl OpsLifecycleRegistry for RuntimeOpsLifecycleRegistry {
         id: &OperationId,
         reason: Option<String>,
     ) -> Result<(), OpsLifecycleError> {
-        let mut state = self.write_state()?;
-
         let terminal_outcome = OperationTerminalOutcome::Aborted { reason };
         let outcome_kind = mm_dsl::OperationTerminalOutcomeKind::from(&terminal_outcome);
 
-        apply_terminal_op_transition_and_persist(
-            &mut state,
+        self.end_operation(
             id,
             mm_dsl::MeerkatMachineInput::AbortOp {
                 operation_id: mm_dsl::OperationId::from_domain(id).0,
@@ -3386,11 +4450,7 @@ impl OpsLifecycleRegistry for RuntimeOpsLifecycleRegistry {
                 payload: terminal_outcome,
             },
             mm_dsl::OpLifecycleActionKind::Abort,
-        )?;
-
-        let completion_entry = state.finalize_terminal(id)?;
-        state.publish_completion_entry(completion_entry);
-        Ok(())
+        )
     }
 
     fn rollback_unreturned_operation(&self, id: &OperationId) -> Result<(), OpsLifecycleError> {
@@ -3416,6 +4476,7 @@ impl OpsLifecycleRegistry for RuntimeOpsLifecycleRegistry {
             )));
         }
         state.records.remove(id);
+        state.starter_retained_work.remove(id);
         state.completed_order.retain(|queued| queued != id);
         Ok(())
     }
@@ -3436,13 +4497,10 @@ impl OpsLifecycleRegistry for RuntimeOpsLifecycleRegistry {
         id: &OperationId,
         reason: Option<String>,
     ) -> Result<(), OpsLifecycleError> {
-        let mut state = self.write_state()?;
-
         let terminal_outcome = OperationTerminalOutcome::Cancelled { reason };
         let outcome_kind = mm_dsl::OperationTerminalOutcomeKind::from(&terminal_outcome);
 
-        apply_terminal_op_transition_and_persist(
-            &mut state,
+        self.end_operation(
             id,
             mm_dsl::MeerkatMachineInput::CancelOp {
                 operation_id: mm_dsl::OperationId::from_domain(id).0,
@@ -3450,11 +4508,7 @@ impl OpsLifecycleRegistry for RuntimeOpsLifecycleRegistry {
                 payload: terminal_outcome,
             },
             mm_dsl::OpLifecycleActionKind::Cancel,
-        )?;
-
-        let completion_entry = state.finalize_terminal(id)?;
-        state.publish_completion_entry(completion_entry);
-        Ok(())
+        )
     }
 
     fn request_retire(&self, id: &OperationId) -> Result<(), OpsLifecycleError> {
@@ -3472,13 +4526,10 @@ impl OpsLifecycleRegistry for RuntimeOpsLifecycleRegistry {
     }
 
     fn mark_retired(&self, id: &OperationId) -> Result<(), OpsLifecycleError> {
-        let mut state = self.write_state()?;
-
         let terminal_outcome = OperationTerminalOutcome::Retired;
         let outcome_kind = mm_dsl::OperationTerminalOutcomeKind::from(&terminal_outcome);
 
-        apply_terminal_op_transition_and_persist(
-            &mut state,
+        self.end_operation(
             id,
             mm_dsl::MeerkatMachineInput::RetireCompletedOp {
                 operation_id: mm_dsl::OperationId::from_domain(id).0,
@@ -3486,11 +4537,7 @@ impl OpsLifecycleRegistry for RuntimeOpsLifecycleRegistry {
                 payload: terminal_outcome,
             },
             mm_dsl::OpLifecycleActionKind::RetireCompleted,
-        )?;
-
-        let completion_entry = state.finalize_terminal(id)?;
-        state.publish_completion_entry(completion_entry);
-        Ok(())
+        )
     }
 
     fn snapshot(
@@ -3551,6 +4598,77 @@ impl OpsLifecycleRegistry for RuntimeOpsLifecycleRegistry {
         ShellState::operation_completion_wake_class(id, kind)
     }
 
+    fn declare_operation_starter_job(
+        &self,
+        id: &OperationId,
+        job_id: &str,
+    ) -> Result<(), OpsLifecycleError> {
+        let mut state = self.write_state()?;
+        state.ensure_owner_active()?;
+        state.dsl_apply(
+            mm_dsl::MeerkatMachineInput::DeclareOperationStarterJob {
+                operation_id: mm_dsl::OperationId::from_domain(id).0,
+                job_id: job_id.to_string(),
+                work: mm_dsl::StarterWorkKind::Unbound,
+            },
+            "DeclareOperationStarterJob",
+        )
+    }
+
+    fn declare_operation_starter_job_with_retained_work(
+        &self,
+        id: &OperationId,
+        job_id: &str,
+        retained_work: meerkat_core::retained_work::RetainedWorkIdentity,
+    ) -> Result<(), OpsLifecycleError> {
+        let mut state = self.write_state()?;
+        state.ensure_owner_active()?;
+        state.dsl_apply(
+            mm_dsl::MeerkatMachineInput::DeclareOperationStarterJob {
+                operation_id: mm_dsl::OperationId::from_domain(id).0,
+                job_id: job_id.to_string(),
+                work: mm_dsl::StarterWorkKind::Retained,
+            },
+            "DeclareOperationStarterJob",
+        )?;
+        state
+            .starter_retained_work
+            .insert(id.clone(), retained_work);
+        Ok(())
+    }
+
+    fn classify_operation_starter_resume(
+        &self,
+        id: &OperationId,
+    ) -> Result<Option<meerkat_core::retained_work::RetainedWorkIdentity>, OpsLifecycleError> {
+        self.write_state()?.operation_starter_resume(id)
+    }
+
+    fn settle_operation_starter_job(
+        &self,
+        id: &OperationId,
+        end_kind: meerkat_core::ops_lifecycle::StarterJobEndKind,
+        applied_by: meerkat_core::ops_lifecycle::StarterJobEndApplier,
+    ) -> Result<(), OpsLifecycleError> {
+        let mut state = self.write_state()?;
+        state.dsl_apply(
+            mm_dsl::MeerkatMachineInput::SettleOperationStarterJob {
+                operation_id: mm_dsl::OperationId::from_domain(id).0,
+                end_kind: mm_dsl::StarterJobEndKind::from(end_kind),
+                applied_by: mm_dsl::StarterJobEndApplier::from(applied_by),
+            },
+            "SettleOperationStarterJob",
+        )
+    }
+
+    fn classify_operation_starter_continuation(
+        &self,
+        id: &OperationId,
+    ) -> Result<Option<meerkat_core::ops_lifecycle::OperationStarterJob>, OpsLifecycleError> {
+        let mut state = self.write_state()?;
+        state.operation_starter_continuation(id)
+    }
+
     fn classify_operation_transition_idempotence(
         &self,
         id: &OperationId,
@@ -3572,11 +4690,12 @@ impl OpsLifecycleRegistry for RuntimeOpsLifecycleRegistry {
     }
 
     fn terminate_owner(&self, reason: String) -> Result<(), OpsLifecycleError> {
-        let mut state = self.write_state()?;
+        let state = self.write_state()?;
         if state.owner_retired {
             return Ok(());
         }
-        terminate_owner_locked(&mut state, &reason)
+        self.terminate_owner_in_turn(state, &reason)
+            .map(|_state| ())
     }
 
     fn collect_completed(
@@ -3589,19 +4708,59 @@ impl OpsLifecycleRegistry for RuntimeOpsLifecycleRegistry {
         let mut collected = Vec::with_capacity(ids.len());
         for id in ids {
             let outcome = state.terminal_outcome(&id)?;
-            state.dsl_apply(
-                mm_dsl::MeerkatMachineInput::CollectCompletedOp {
-                    operation_id: mm_dsl::OperationId::from_domain(&id).0,
-                },
-                "CollectCompletedOp",
-            )?;
+            // The machine answers for each ended operation: collected, or
+            // held because the resume of its starting run's retained work
+            // is still owed for its end. A held operation is left in place
+            // with its record and its retained work, and is not returned. A
+            // collected operation's retained work goes with its record, as
+            // the machine's starter entries do; its feed entry stays.
+            if !state.collect_completed_unless_held(&id)? {
+                continue;
+            }
             state.completed_order.retain(|queued| queued != &id);
             state.records.remove(&id);
+            state.starter_retained_work.remove(&id);
             if let Some(outcome) = outcome {
                 collected.push((id, outcome));
             }
         }
         Ok(collected)
+    }
+
+    fn install_job_end_delivery_ledger(
+        &self,
+        ledger: Arc<dyn meerkat_core::ops_lifecycle::JobEndDeliveryLedger>,
+    ) {
+        let mut installed = self
+            .job_end_delivery_ledger
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // One ledger per record scope: a rebuilt owner of a scope replaces
+        // its earlier ledger, and the ledger of another scope stays.
+        match installed
+            .iter_mut()
+            .find(|held| held.record_scope() == ledger.record_scope())
+        {
+            Some(held) => *held = ledger,
+            None => installed.push(ledger),
+        }
+    }
+
+    fn job_end_delivery_ledger(
+        &self,
+    ) -> Option<Arc<dyn meerkat_core::ops_lifecycle::JobEndDeliveryLedger>> {
+        let mut installed = self
+            .job_end_delivery_ledger
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        match installed.len() {
+            0 => None,
+            1 => installed.pop(),
+            _ => Some(Arc::new(JobEndDeliveryLedgers(installed))),
+        }
     }
 
     fn completion_feed(&self) -> Option<Arc<dyn CompletionFeed>> {
@@ -3679,9 +4838,17 @@ impl OpsLifecycleRegistry for RuntimeOpsLifecycleRegistry {
         // start: one extra wake and one repeated notice, never a loss. A
         // failed write leaves the stored cursor behind, which at worst wakes
         // the owner at its next start: it does not fail the advance.
-        if advanced > previous
-            && consumer == CompletionCursorConsumer::RuntimeInjected
-            && let Err(error) = state.maybe_persist()
+        let written =
+            if advanced > previous && consumer == CompletionCursorConsumer::RuntimeInjected {
+                state.begin_persist(StoredForm::Whole)
+            } else {
+                Ok(None)
+            };
+        // The advance stands whatever the store answers, so the state is let
+        // go before the wait for that answer. The turn is kept until it has
+        // come: the next writer's snapshot is written after this one.
+        let turn = state.into_turn();
+        if let Err(error) = written.and_then(|pending| pending.map_or(Ok(()), PendingPersist::wait))
         {
             tracing::warn!(
                 ?consumer,
@@ -3689,6 +4856,134 @@ impl OpsLifecycleRegistry for RuntimeOpsLifecycleRegistry {
                 "the advanced completion cursor was not persisted; the next start reads the completion as owed"
             );
         }
+        drop(turn);
+        Ok(advanced)
+    }
+
+    fn classify_completion_told_through(
+        &self,
+        run_id: &RunId,
+    ) -> Result<Option<meerkat_core::ops_lifecycle::CompletionToldThrough>, OpsLifecycleError> {
+        let mut state = self.write_state()?;
+        state.ensure_owner_active()?;
+        let effects = state.dsl_apply_with_effects(
+            mm_dsl::MeerkatMachineInput::ClassifyAgentCompletionToldThrough {
+                run_id: mm_dsl::RunId::from_domain(run_id),
+            },
+            "ClassifyAgentCompletionToldThrough",
+        )?;
+        let mut answer = None;
+        for effect in effects {
+            match effect {
+                mm_dsl::MeerkatMachineEffect::AgentCompletionToldThrough {
+                    cursor,
+                    first_told_after,
+                } if answer.is_none() => {
+                    answer = Some(meerkat_core::ops_lifecycle::CompletionToldThrough::new(
+                        cursor,
+                        first_told_after,
+                    ));
+                }
+                other => {
+                    return Err(OpsLifecycleError::Internal(format!(
+                        "unexpected generated told-through effect: {other:?}"
+                    )));
+                }
+            }
+        }
+        answer.map(Some).ok_or_else(|| {
+            OpsLifecycleError::Internal(
+                "generated told-through classification emitted no answer".into(),
+            )
+        })
+    }
+
+    fn carry_completion_cursor(
+        &self,
+        run_id: &RunId,
+        cursor: CompletionSeq,
+    ) -> Result<CompletionSeq, OpsLifecycleError> {
+        let mut state = self.write_state()?;
+        state.ensure_owner_active()?;
+        let effects = state.dsl_apply_with_effects(
+            mm_dsl::MeerkatMachineInput::CarryAgentCompletionCursor {
+                run_id: mm_dsl::RunId::from_domain(run_id),
+                cursor,
+            },
+            "CarryAgentCompletionCursor",
+        )?;
+        // Nothing is written: the carry is a fact of this process. A
+        // snapshot written while a run carries holds the agent-applied
+        // cursor, which completed runs alone have moved, so a restart reads
+        // an end a run in flight was told as not taken: it is told again,
+        // never lost.
+        effects
+            .into_iter()
+            .find_map(|effect| match effect {
+                mm_dsl::MeerkatMachineEffect::AgentCompletionCursorCarried { cursor } => {
+                    Some(cursor)
+                }
+                _ => None,
+            })
+            .ok_or_else(|| {
+                OpsLifecycleError::Internal(
+                    "generated completion carry emitted no carried cursor".into(),
+                )
+            })
+    }
+
+    fn commit_carried_completions(
+        &self,
+        run_id: &RunId,
+        projection: Option<&meerkat_core::EpochCursorState>,
+    ) -> Result<Option<CompletionSeq>, OpsLifecycleError> {
+        let mut state = self.write_state()?;
+        state.ensure_owner_active()?;
+        let effects = state.dsl_apply_with_effects(
+            mm_dsl::MeerkatMachineInput::CommitAgentCarriedCompletions {
+                run_id: mm_dsl::RunId::from_domain(run_id),
+            },
+            "CommitAgentCarriedCompletions",
+        )?;
+        // The arm that takes this run's carry emits the advanced cursor; the
+        // arm for a run that carries nothing emits none.
+        let advanced = effects.into_iter().find_map(|effect| match effect {
+            mm_dsl::MeerkatMachineEffect::AgentCompletionCursorAdvanced { cursor } => Some(cursor),
+            _ => None,
+        });
+        if let (Some(advanced), Some(projection)) = (advanced, projection) {
+            projection.project_authorized_completion_cursor(
+                CompletionCursorConsumer::AgentApplied,
+                advanced,
+            );
+        }
+        // The take is written with the snapshot. The run that told these
+        // ends has committed as completed, so the write can lose nothing: a
+        // host that stops before it reads the ends as not taken and tells
+        // them again, and a host that stops after it reads them as taken.
+        // Without the write the stored cursor would stay behind until a
+        // later operation ends, and a registration started from it would
+        // tell a settled end a second time. A commit that took nothing
+        // writes nothing. A failed write leaves the stored cursor behind,
+        // which at worst tells the ends once more at the next start: it does
+        // not fail the commit.
+        let written = if advanced.is_some() {
+            state.begin_persist(StoredForm::Whole)
+        } else {
+            Ok(None)
+        };
+        // The take stands whatever the store answers, so the state is let go
+        // before the wait for that answer. The turn is kept until it has
+        // come: the next writer's snapshot is written after this one.
+        let turn = state.into_turn();
+        if let Err(error) = written.and_then(|pending| pending.map_or(Ok(()), PendingPersist::wait))
+        {
+            tracing::warn!(
+                %error,
+                "the cursor a completed run's commit raised was not persisted; the next start tells the ends it took again"
+            );
+        }
+        drop(turn);
         Ok(advanced)
     }
 
@@ -3767,6 +5062,21 @@ impl OpsLifecycleRegistry for RuntimeOpsLifecycleRegistry {
     }
 }
 
+/// What a quiescence read takes from an operations registry in one hold of
+/// its lock (`try_open_and_standing_member_operations`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OpenAndStandingMemberOperations {
+    /// Operations in `Provisioning`, `Running` or `Retiring`, except a
+    /// `MobMemberChild` in `Running`.
+    pub(crate) open: usize,
+    /// Of `open`: the operations of kind `MobMemberChild` in `Provisioning`
+    /// or `Retiring`, a member being seated or retired under this
+    /// registry's session.
+    pub(crate) members_in_transit: usize,
+    /// Every `MobMemberChild` in `Running`, in operation id order.
+    pub(crate) standing_members: Vec<crate::session_quiescence::StandingMemberOperation>,
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::panic)]
 mod tests {
@@ -3793,6 +5103,1671 @@ mod tests {
             child_session_id: None,
             expect_peer_channel: false,
         }
+    }
+
+    fn starter_job(job_id: &str) -> Option<meerkat_core::ops_lifecycle::OperationStarterJob> {
+        Some(meerkat_core::ops_lifecycle::OperationStarterJob {
+            job_id: job_id.into(),
+        })
+    }
+
+    /// Registers a running background tool operation and declares `job_id`
+    /// as its starter job, as the session tool's own fresh start does.
+    fn started_by_the_agent(registry: &RuntimeOpsLifecycleRegistry, job_id: &str) -> OperationId {
+        let spec = background_spec(job_id);
+        let id = spec.id.clone();
+        registry.register_operation(spec).unwrap();
+        registry.provisioning_succeeded(&id).unwrap();
+        registry.declare_operation_starter_job(&id, job_id).unwrap();
+        id
+    }
+
+    use meerkat_core::ops_lifecycle::{
+        StarterJobEndApplier as Applier, StarterJobEndKind as EndKind,
+    };
+
+    /// The registry's answer whether a starter job is still owed its turn.
+    fn outstanding(registry: &RuntimeOpsLifecycleRegistry) -> bool {
+        registry
+            .starter_job_outstanding()
+            .expect("the registry answers whether a starter job is outstanding")
+    }
+
+    fn done(id: &OperationId) -> OperationResult {
+        OperationResult {
+            id: id.clone(),
+            content: "done".into(),
+            is_error: false,
+            duration_ms: 1,
+            tokens_used: 0,
+        }
+    }
+
+    /// The registry's answer whether an end is still untold.
+    fn notice_owed(registry: &RuntimeOpsLifecycleRegistry) -> bool {
+        registry
+            .completion_notice_owed()
+            .expect("the registry answers whether an end is untold")
+    }
+
+    /// Registers a running background operation that nothing declares.
+    fn running(registry: &RuntimeOpsLifecycleRegistry, name: &str) -> OperationId {
+        let spec = background_spec(name);
+        let id = spec.id.clone();
+        registry.register_operation(spec).unwrap();
+        registry.provisioning_succeeded(&id).unwrap();
+        id
+    }
+
+    /// An end is untold from the moment a background operation ends until
+    /// the agent's boundary has applied its completion. The runtime's own
+    /// cursors (its wake observed and injected the completion) tell the
+    /// agent nothing.
+    #[test]
+    fn an_end_is_untold_until_the_agents_boundary_applies_it() {
+        let registry = RuntimeOpsLifecycleRegistry::new();
+        assert!(!notice_owed(&registry), "an empty registry owes nothing");
+
+        let id = running(&registry, "ends-untold");
+        assert!(!notice_owed(&registry), "a running operation is no end");
+
+        registry.complete_operation(&id, done(&id)).unwrap();
+        assert!(notice_owed(&registry), "the end is untold");
+        let seq = registry.completion_feed_handle().list_since(0).entries[0].seq;
+
+        for consumer in [
+            CompletionCursorConsumer::RuntimeObserved,
+            CompletionCursorConsumer::RuntimeInjected,
+        ] {
+            registry
+                .advance_completion_cursor(consumer, seq, None)
+                .unwrap();
+            assert!(
+                notice_owed(&registry),
+                "{consumer:?} moved: the agent was still told nothing"
+            );
+        }
+
+        registry
+            .advance_completion_cursor(CompletionCursorConsumer::AgentApplied, seq, None)
+            .unwrap();
+        assert!(
+            !notice_owed(&registry),
+            "the agent's boundary applied the end: it is told"
+        );
+    }
+
+    /// An operation the teardown itself terminates is not an untold end: a
+    /// registration that ends with only live operations owes nothing. An
+    /// end from before the teardown stays owed across it, and the retired
+    /// registry still answers.
+    #[test]
+    fn an_operation_the_teardown_terminates_is_not_an_untold_end() {
+        let only_live = RuntimeOpsLifecycleRegistry::new();
+        let live = running(&only_live, "still-live");
+        only_live
+            .retire_owner_for_unregister("the registration ends".into())
+            .unwrap();
+        assert_eq!(
+            only_live.snapshot(&live).unwrap().unwrap().status,
+            OperationStatus::Terminated
+        );
+        assert!(
+            !notice_owed(&only_live),
+            "the teardown's own end was counted as untold"
+        );
+
+        let with_an_end = RuntimeOpsLifecycleRegistry::new();
+        let ended = running(&with_an_end, "ended-before");
+        with_an_end
+            .complete_operation(&ended, done(&ended))
+            .unwrap();
+        running(&with_an_end, "still-live");
+        with_an_end
+            .retire_owner_for_unregister("the registration ends".into())
+            .unwrap();
+        assert!(
+            notice_owed(&with_an_end),
+            "the end from before the teardown is no longer owed after it"
+        );
+    }
+
+    /// The answer survives a recovery: it is raised again from the records
+    /// the snapshot restores, for an untold end and not for an operation a
+    /// teardown terminated, and an end the agent's boundary had applied
+    /// comes back told.
+    #[test]
+    fn a_recovered_registry_answers_untold_as_the_one_that_wrote_the_snapshot() {
+        let recovered = |registry: &RuntimeOpsLifecycleRegistry| {
+            let cursor_state = meerkat_core::EpochCursorState::new();
+            let snapshot = registry
+                .capture_persistence_snapshot(meerkat_core::RuntimeEpochId::new(), &cursor_state)
+                .unwrap();
+            RuntimeOpsLifecycleRegistry::from_recovered(snapshot).unwrap()
+        };
+
+        let untold = RuntimeOpsLifecycleRegistry::new();
+        let ended = running(&untold, "ended-untold");
+        untold.complete_operation(&ended, done(&ended)).unwrap();
+        running(&untold, "still-live");
+        untold
+            .retire_owner_for_unregister("the registration ends".into())
+            .unwrap();
+        assert!(notice_owed(&recovered(&untold)), "the untold end was lost");
+
+        let only_live = RuntimeOpsLifecycleRegistry::new();
+        running(&only_live, "still-live");
+        only_live
+            .retire_owner_for_unregister("the registration ends".into())
+            .unwrap();
+        assert!(
+            !notice_owed(&recovered(&only_live)),
+            "a recovered teardown end was counted as untold"
+        );
+
+        let told = RuntimeOpsLifecycleRegistry::new();
+        let ended = running(&told, "ended-told");
+        told.complete_operation(&ended, done(&ended)).unwrap();
+        let seq = told.completion_feed_handle().list_since(0).entries[0].seq;
+        told.advance_completion_cursor(CompletionCursorConsumer::AgentApplied, seq, None)
+            .unwrap();
+        assert!(
+            !notice_owed(&recovered(&told)),
+            "an end the agent's boundary applied came back untold"
+        );
+    }
+
+    /// Registers a running background operation whose typed source is a
+    /// detached job, as the shell's job manager states it for a job of the
+    /// durable job store.
+    fn running_with_a_record(registry: &RuntimeOpsLifecycleRegistry, job_id: &str) -> OperationId {
+        let spec = OperationSpec {
+            operation_source: Some(OperationSource::detached_job("realm-a", job_id)),
+            ..background_spec(job_id)
+        };
+        let id = spec.id.clone();
+        registry.register_operation(spec).unwrap();
+        registry.provisioning_succeeded(&id).unwrap();
+        id
+    }
+
+    /// Registers a running wait on a detached job: the same typed source,
+    /// another kind.
+    fn waiting_on_a_job(registry: &RuntimeOpsLifecycleRegistry, job_id: &str) -> OperationId {
+        let spec = OperationSpec {
+            kind: OperationKind::DetachedJobWait,
+            operation_source: Some(OperationSource::detached_job("realm-a", job_id)),
+            ..background_spec(job_id)
+        };
+        let id = spec.id.clone();
+        registry.register_operation(spec).unwrap();
+        registry.provisioning_succeeded(&id).unwrap();
+        id
+    }
+
+    /// An end a durable job record tells is not an untold end of the
+    /// registry: a background tool operation whose typed source is a
+    /// detached job ends, by any of its ends, and nothing is owed. A wait on
+    /// the same job carries the same source and has no record of its own
+    /// end: that end is owed. The answer is the same after a recovery.
+    #[test]
+    fn an_end_a_durable_job_record_tells_is_not_an_untold_end() {
+        let recovered = |registry: &RuntimeOpsLifecycleRegistry| {
+            let cursor_state = meerkat_core::EpochCursorState::new();
+            let snapshot = registry
+                .capture_persistence_snapshot(meerkat_core::RuntimeEpochId::new(), &cursor_state)
+                .unwrap();
+            RuntimeOpsLifecycleRegistry::from_recovered(snapshot).unwrap()
+        };
+
+        let registry = RuntimeOpsLifecycleRegistry::new();
+        let completed = running_with_a_record(&registry, "job-completed");
+        registry
+            .complete_operation(&completed, done(&completed))
+            .unwrap();
+        let failed = running_with_a_record(&registry, "job-failed");
+        registry.fail_operation(&failed, "boom".into()).unwrap();
+        let cancelled = running_with_a_record(&registry, "job-cancelled");
+        registry
+            .cancel_operation(&cancelled, Some("stopped".into()))
+            .unwrap();
+        assert!(
+            !notice_owed(&registry),
+            "an end its job's record tells was counted as untold"
+        );
+        assert!(
+            !notice_owed(&recovered(&registry)),
+            "a recovered end its job's record tells was counted as untold"
+        );
+
+        let wait = waiting_on_a_job(&registry, "job-completed");
+        registry.complete_operation(&wait, done(&wait)).unwrap();
+        assert!(
+            notice_owed(&registry),
+            "a wait's end has no record of its own and was not counted"
+        );
+        assert!(
+            notice_owed(&recovered(&registry)),
+            "the wait's untold end was lost in a recovery"
+        );
+    }
+
+    /// The snapshot a registration keeps for an untold end is written once
+    /// more at the registry's retirement, without the operations whose end
+    /// a durable job record tells: a wait's untold end beside a shell job
+    /// that runs on leaves a kept snapshot that holds the wait's end only,
+    /// so the next registration is told that end and never that the job was
+    /// terminated. A registry that owes nothing writes its whole form, as
+    /// before.
+    #[test]
+    fn the_kept_snapshot_holds_no_operation_its_job_record_tells() {
+        let wired = || {
+            let registry = RuntimeOpsLifecycleRegistry::new();
+            let (tx, mut rx) = crate::tokio::sync::mpsc::unbounded_channel();
+            registry.set_persistence_channel(
+                tx,
+                meerkat_core::RuntimeEpochId::new(),
+                Arc::new(meerkat_core::EpochCursorState::new()),
+            );
+            let persisted = Arc::new(std::sync::Mutex::new(Vec::<PersistedOpsSnapshot>::new()));
+            let recorded = Arc::clone(&persisted);
+            // Answers every persistence request; it ends when the registry's
+            // sender is dropped.
+            std::thread::spawn(move || {
+                while let Some(request) = rx.blocking_recv() {
+                    recorded
+                        .lock()
+                        .expect("recorded snapshots")
+                        .push(request.snapshot().clone());
+                    request.complete(Ok(()));
+                }
+            });
+            (registry, persisted)
+        };
+        let last = |persisted: &Arc<std::sync::Mutex<Vec<PersistedOpsSnapshot>>>| {
+            persisted
+                .lock()
+                .expect("recorded snapshots")
+                .last()
+                .cloned()
+                .expect("a snapshot was written")
+        };
+
+        // A wait ends untold beside a shell job that runs on and a shell job
+        // that ended.
+        let (registry, persisted) = wired();
+        let wait = waiting_on_a_job(&registry, "job-awaited");
+        registry.complete_operation(&wait, done(&wait)).unwrap();
+        let ended_job = running_with_a_record(&registry, "job-ended");
+        registry
+            .complete_operation(&ended_job, done(&ended_job))
+            .unwrap();
+        let running_job = running_with_a_record(&registry, "job-running-on");
+        registry
+            .retire_owner_for_unregister("the registration ends".into())
+            .unwrap();
+        assert_eq!(
+            registry.snapshot(&running_job).unwrap().unwrap().status,
+            OperationStatus::Terminated,
+            "the teardown ends the live operation in the retired registry"
+        );
+
+        let kept = last(&persisted);
+        let stored: HashSet<OperationId> =
+            kept.authority_state.operations.keys().cloned().collect();
+        assert_eq!(
+            stored,
+            HashSet::from([wait.clone()]),
+            "the kept snapshot holds an operation its job's record tells"
+        );
+        let stored_feed: Vec<OperationId> = kept
+            .completion_entries
+            .iter()
+            .map(|entry| entry.operation_id.clone())
+            .collect();
+        assert_eq!(
+            stored_feed,
+            vec![wait.clone()],
+            "the kept snapshot's feed holds an end its job's record tells"
+        );
+        assert_eq!(
+            kept.authority_state
+                .completion_feed_entries
+                .keys()
+                .cloned()
+                .collect::<HashSet<_>>(),
+            HashSet::from([wait.clone()]),
+        );
+
+        // The next registration recovers the wait's end, untold, and no
+        // state of either shell job.
+        let next = RuntimeOpsLifecycleRegistry::from_recovered(kept).unwrap();
+        assert!(notice_owed(&next), "the wait's untold end was lost");
+        let told: Vec<(OperationId, OperationTerminalOutcome)> = next
+            .completion_feed_handle()
+            .list_since(0)
+            .entries
+            .into_iter()
+            .map(|entry| (entry.operation_id, entry.terminal_outcome))
+            .collect();
+        assert_eq!(told.len(), 1, "the recovered feed holds more than the wait");
+        assert_eq!(told[0].0, wait);
+        assert!(
+            matches!(told[0].1, OperationTerminalOutcome::Completed(_)),
+            "the wait's end came back as another end: {:?}",
+            told[0].1
+        );
+        for job in [&ended_job, &running_job] {
+            assert!(
+                next.snapshot(job).unwrap().is_none(),
+                "the next registration holds state of a shell job's operation"
+            );
+        }
+
+        // Only shell jobs: nothing is owed, and the retirement writes the
+        // whole form, the teardown's own end in it.
+        let (only_jobs, persisted) = wired();
+        let running_job = running_with_a_record(&only_jobs, "job-running-on");
+        only_jobs
+            .retire_owner_for_unregister("the registration ends".into())
+            .unwrap();
+        assert!(!notice_owed(&only_jobs));
+        assert!(
+            last(&persisted)
+                .authority_state
+                .operations
+                .contains_key(&running_job),
+            "a registry that owes nothing wrote the kept form"
+        );
+    }
+
+    /// The whole form of a stored snapshot, as a registry that owes nothing
+    /// leaves it at its retirement, holds the end the teardown gave a shell
+    /// job's operation while the job ran on. Whatever verdict keeps that
+    /// snapshot, its recovery restores nothing of an ended operation its
+    /// job's record tells: no record and no feed row, for the end of the
+    /// teardown and for an end of the job alike. A background operation
+    /// with no such source that ended beside them comes back with its feed
+    /// row, and so does a wait on a job.
+    #[test]
+    fn a_recovery_restores_nothing_of_an_ended_operation_its_job_record_tells() {
+        let registry = RuntimeOpsLifecycleRegistry::new();
+        let plain = running(&registry, "plain-ended");
+        registry.complete_operation(&plain, done(&plain)).unwrap();
+        let wait = waiting_on_a_job(&registry, "job-awaited");
+        registry.complete_operation(&wait, done(&wait)).unwrap();
+        let ended_job = running_with_a_record(&registry, "job-ended");
+        registry
+            .complete_operation(&ended_job, done(&ended_job))
+            .unwrap();
+        let running_job = running_with_a_record(&registry, "job-running-on");
+        registry
+            .retire_owner_for_unregister("the registration ends".into())
+            .unwrap();
+        assert_eq!(
+            registry.snapshot(&running_job).unwrap().unwrap().status,
+            OperationStatus::Terminated,
+            "staging: the teardown ends the live operation in the retired registry"
+        );
+
+        // The whole form, with the teardown's end of the running job in it.
+        let cursor_state = meerkat_core::EpochCursorState::new();
+        let whole = registry
+            .capture_persistence_snapshot(meerkat_core::RuntimeEpochId::new(), &cursor_state)
+            .unwrap();
+        for job in [&ended_job, &running_job] {
+            assert!(
+                whole.authority_state.operations.contains_key(job),
+                "staging: the whole form holds the shell job's operation"
+            );
+        }
+
+        let next = RuntimeOpsLifecycleRegistry::from_recovered(whole).unwrap();
+        for job in [&ended_job, &running_job] {
+            assert!(
+                next.snapshot(job).unwrap().is_none(),
+                "the recovery restored the record of an operation its job's record tells"
+            );
+        }
+        let told: HashSet<OperationId> = next
+            .completion_feed_handle()
+            .list_since(0)
+            .entries
+            .into_iter()
+            .map(|entry| entry.operation_id)
+            .collect();
+        assert_eq!(
+            told,
+            HashSet::from([plain.clone(), wait.clone()]),
+            "the recovered feed holds another set of ends than the two with no job record"
+        );
+        for kept in [&plain, &wait] {
+            assert!(
+                next.snapshot(kept).unwrap().is_some(),
+                "the recovery dropped an ended operation that has no job record"
+            );
+        }
+
+        // A stored whole form that holds only the teardown's end of a shell
+        // job's operation holds no work for a recovery.
+        let only_job = RuntimeOpsLifecycleRegistry::new();
+        running_with_a_record(&only_job, "job-running-on");
+        only_job
+            .retire_owner_for_unregister("the registration ends".into())
+            .unwrap();
+        let stored = only_job
+            .capture_persistence_snapshot(meerkat_core::RuntimeEpochId::new(), &cursor_state)
+            .unwrap();
+        assert!(
+            !stored.holds_recovery_work(),
+            "the teardown's end of a shell job's operation was counted as recovery work"
+        );
+    }
+
+    /// The operations whose typed source the generated machine holds.
+    fn operations_with_a_source(registry: &RuntimeOpsLifecycleRegistry) -> HashSet<OperationId> {
+        let state = registry.read_state().unwrap();
+        let mut ids = BTreeSet::new();
+        ShellState::collect_operation_id_keys(
+            &mut ids,
+            "op_sources",
+            state.dsl.0.state().op_sources.keys(),
+        )
+        .unwrap();
+        ids.into_iter().collect()
+    }
+
+    /// A registry that keeps one ended operation, with its persistence
+    /// wired to a recorder of the snapshots it stores.
+    fn keeping_one_ended_operation() -> (
+        RuntimeOpsLifecycleRegistry,
+        Arc<std::sync::Mutex<Vec<PersistedOpsSnapshot>>>,
+    ) {
+        let registry = RuntimeOpsLifecycleRegistry::with_config(OpsLifecycleConfig {
+            max_completed: 1,
+            max_concurrent: None,
+        });
+        let (tx, mut rx) = crate::tokio::sync::mpsc::unbounded_channel();
+        registry.set_persistence_channel(
+            tx,
+            meerkat_core::RuntimeEpochId::new(),
+            Arc::new(meerkat_core::EpochCursorState::new()),
+        );
+        let persisted = Arc::new(std::sync::Mutex::new(Vec::<PersistedOpsSnapshot>::new()));
+        let recorded = Arc::clone(&persisted);
+        // Answers every persistence request; it ends when the registry's
+        // sender is dropped.
+        std::thread::spawn(move || {
+            while let Some(request) = rx.blocking_recv() {
+                recorded
+                    .lock()
+                    .expect("recorded snapshots")
+                    .push(request.snapshot().clone());
+                request.complete(Ok(()));
+            }
+        });
+        (registry, persisted)
+    }
+
+    /// The bounded retention drops an ended operation whole: the generated
+    /// machine keeps no fact of it, its typed source included. The registry
+    /// then answers the dropped operation as one it does not hold and lists
+    /// the operations it does hold, and a later registration under the same
+    /// id has the source its own spec states. Two shell jobs end in a
+    /// registry that keeps one ended operation, so the first is dropped.
+    #[test]
+    fn an_operation_the_retention_drops_leaves_no_fact_behind() {
+        let registry = RuntimeOpsLifecycleRegistry::with_config(OpsLifecycleConfig {
+            max_completed: 1,
+            max_concurrent: None,
+        });
+        let dropped = running_with_a_record(&registry, "job-first");
+        registry
+            .complete_operation(&dropped, done(&dropped))
+            .unwrap();
+        let kept = running_with_a_record(&registry, "job-second");
+        registry.complete_operation(&kept, done(&kept)).unwrap();
+
+        let mut faults = Vec::new();
+        let sourced = operations_with_a_source(&registry);
+        if sourced != HashSet::from([kept.clone()]) {
+            faults.push(format!(
+                "the machine holds a typed source for {} operations, the dropped one among them: {}",
+                sourced.len(),
+                sourced.contains(&dropped)
+            ));
+        }
+        match registry.snapshot(&dropped) {
+            Ok(None) => {}
+            other => faults.push(format!(
+                "the dropped operation is not answered as one the registry does not hold: {:?}",
+                other.map(|operation| operation.map(|operation| operation.status))
+            )),
+        }
+        match registry.list_operations() {
+            Ok(listed) if listed.len() == 1 && listed[0].id == kept => {}
+            other => faults.push(format!(
+                "the registry does not list the one operation it holds: {:?}",
+                other.map(|listed| listed.len())
+            )),
+        }
+
+        // A later registration under the dropped id that states no source.
+        registry
+            .register_operation(OperationSpec {
+                id: dropped.clone(),
+                ..background_spec("job-first-again")
+            })
+            .unwrap();
+        match registry.snapshot(&dropped) {
+            Ok(Some(registered)) if registered.operation_source.is_none() => {}
+            other => faults.push(format!(
+                "a registration that states no source has one: {:?}",
+                other.map(|operation| operation.map(|operation| operation.operation_source))
+            )),
+        }
+        assert!(faults.is_empty(), "{faults:#?}");
+    }
+
+    /// A registry that dropped an ended operation goes on as before: with
+    /// its persistence wired, the next operation ends and is stored, and the
+    /// registry retires, ending what still runs.
+    #[test]
+    fn a_registry_that_dropped_an_operation_still_ends_operations_and_retires() {
+        let (registry, persisted) = keeping_one_ended_operation();
+        let dropped = running_with_a_record(&registry, "job-first");
+        registry
+            .complete_operation(&dropped, done(&dropped))
+            .unwrap();
+        let second = running_with_a_record(&registry, "job-second");
+        registry.complete_operation(&second, done(&second)).unwrap();
+        assert!(
+            !registry
+                .read_state()
+                .unwrap()
+                .records
+                .contains_key(&dropped),
+            "staging: the retention dropped the first operation"
+        );
+        let third = running_with_a_record(&registry, "job-third");
+        let still_running = running(&registry, "still-running");
+
+        let mut faults = Vec::new();
+        match registry.complete_operation(&third, done(&third)) {
+            Ok(()) => {
+                let stored = persisted
+                    .lock()
+                    .expect("recorded snapshots")
+                    .last()
+                    .cloned()
+                    .expect("a snapshot was written");
+                if !stored.authority_state.operations.contains_key(&third)
+                    || stored.authority_state.operations.contains_key(&dropped)
+                {
+                    faults.push(
+                        "the stored snapshot does not hold the ended operation without the dropped one"
+                            .to_string(),
+                    );
+                }
+            }
+            Err(error) => faults.push(format!(
+                "an operation could not end after the retention dropped another: {error}"
+            )),
+        }
+        match registry.retire_owner_for_unregister("the registration ends".into()) {
+            Ok(()) => {
+                let ended = registry
+                    .snapshot(&still_running)
+                    .map(|operation| operation.map(|operation| operation.status));
+                if !matches!(ended, Ok(Some(OperationStatus::Terminated))) {
+                    faults.push(format!(
+                        "the retirement did not end the running operation: {ended:?}"
+                    ));
+                }
+            }
+            Err(error) => faults.push(format!(
+                "the registry could not retire after the retention dropped an operation: {error}"
+            )),
+        }
+        assert!(faults.is_empty(), "{faults:#?}");
+    }
+
+    /// A drain of the ended operations takes an operation's typed source
+    /// with its record, as the retention does: the registry answers a
+    /// drained operation as one it does not hold and lists what it holds.
+    #[test]
+    fn an_operation_a_drain_collects_leaves_no_source_behind() {
+        let registry = RuntimeOpsLifecycleRegistry::new();
+        let drained = running_with_a_record(&registry, "job-drained");
+        registry
+            .complete_operation(&drained, done(&drained))
+            .unwrap();
+        let running_on = running_with_a_record(&registry, "job-running-on");
+        let collected = registry.collect_completed().unwrap();
+        assert_eq!(
+            collected.len(),
+            1,
+            "staging: the drain collects the ended one"
+        );
+
+        let mut faults = Vec::new();
+        let sourced = operations_with_a_source(&registry);
+        if sourced != HashSet::from([running_on.clone()]) {
+            faults.push(format!(
+                "the machine holds a typed source for {} operations, the drained one among them: {}",
+                sourced.len(),
+                sourced.contains(&drained)
+            ));
+        }
+        match registry.snapshot(&drained) {
+            Ok(None) => {}
+            other => faults.push(format!(
+                "the drained operation is not answered as one the registry does not hold: {:?}",
+                other.map(|operation| operation.map(|operation| operation.status))
+            )),
+        }
+        match registry.list_operations() {
+            Ok(listed) if listed.len() == 1 && listed[0].id == running_on => {}
+            other => faults.push(format!(
+                "the registry does not list the one operation it holds: {:?}",
+                other.map(|listed| listed.len())
+            )),
+        }
+        assert!(faults.is_empty(), "{faults:#?}");
+    }
+
+    #[test]
+    fn an_end_its_live_attempt_observed_continues_the_starter_of_a_declared_operation() {
+        let registry = RuntimeOpsLifecycleRegistry::new();
+        let classify = |id: &OperationId| {
+            registry
+                .classify_operation_starter_continuation(id)
+                .unwrap()
+        };
+
+        // Still running: no end, nothing to continue.
+        let running = started_by_the_agent(&registry, "job-running");
+        assert_eq!(classify(&running), None);
+
+        let completed = started_by_the_agent(&registry, "job-completed");
+        registry
+            .complete_operation(&completed, done(&completed))
+            .unwrap();
+        assert_eq!(classify(&completed), starter_job("job-completed"));
+
+        let failed = started_by_the_agent(&registry, "job-failed");
+        registry.fail_operation(&failed, "boom".into()).unwrap();
+        assert_eq!(classify(&failed), starter_job("job-failed"));
+
+        let cancelled = started_by_the_agent(&registry, "job-cancelled");
+        registry
+            .cancel_operation(&cancelled, Some("cancelled by caller".into()))
+            .unwrap();
+        assert_eq!(classify(&cancelled), starter_job("job-cancelled"));
+
+        // The same end without the declaration (the host's start, a monitor,
+        // a recovery registration): nothing.
+        let undeclared_spec = background_spec("job-undeclared");
+        let undeclared = undeclared_spec.id.clone();
+        registry.register_operation(undeclared_spec).unwrap();
+        registry.provisioning_succeeded(&undeclared).unwrap();
+        registry.fail_operation(&undeclared, "boom".into()).unwrap();
+        assert_eq!(classify(&undeclared), None);
+
+        // An operation the registry never held: nothing.
+        assert_eq!(classify(&OperationId::new()), None);
+
+        // An end the registry made itself: the owner is terminated while the
+        // declared operation still runs.
+        registry.terminate_owner("owner stopped".into()).unwrap();
+        assert_eq!(
+            registry.snapshot(&running).unwrap().map(|op| op.status),
+            Some(OperationStatus::Terminated)
+        );
+        assert_eq!(classify(&running), None);
+    }
+
+    /// The fact is declared only for a registered background tool operation
+    /// that has not ended.
+    #[test]
+    fn the_starter_fact_is_refused_for_another_kind_an_ended_or_an_unknown_operation() {
+        let registry = RuntimeOpsLifecycleRegistry::new();
+
+        let wait_spec = OperationSpec {
+            kind: OperationKind::DetachedJobWait,
+            operation_source: Some(OperationSource::detached_job("realm-a", "job-awaited")),
+            ..background_spec("job-awaited")
+        };
+        let wait = wait_spec.id.clone();
+        registry.register_operation(wait_spec).unwrap();
+        registry.provisioning_succeeded(&wait).unwrap();
+        assert!(
+            registry
+                .declare_operation_starter_job(&wait, "job-awaited")
+                .is_err(),
+            "an await binding is not a background tool operation"
+        );
+
+        let ended_spec = background_spec("job-ended");
+        let ended = ended_spec.id.clone();
+        registry.register_operation(ended_spec).unwrap();
+        registry.provisioning_succeeded(&ended).unwrap();
+        registry.fail_operation(&ended, "boom".into()).unwrap();
+        assert!(
+            registry
+                .declare_operation_starter_job(&ended, "job-ended")
+                .is_err(),
+            "an ended operation takes no starter fact"
+        );
+        assert_eq!(
+            registry
+                .classify_operation_starter_continuation(&ended)
+                .unwrap(),
+            None
+        );
+
+        assert!(
+            registry
+                .declare_operation_starter_job(&OperationId::new(), "job-unknown")
+                .is_err()
+        );
+        let unnamed = started_by_the_agent(&registry, "job-named");
+        assert!(
+            registry
+                .declare_operation_starter_job(&unnamed, "")
+                .is_err(),
+            "the fact names a job"
+        );
+    }
+
+    /// Who applied the end: the producer withdraws the fact before it applies
+    /// an end its live attempt did not observe, and that end continues
+    /// nothing. A withdrawal after the end changes nothing.
+    #[test]
+    fn a_withdrawn_starter_fact_continues_nothing_and_a_late_withdrawal_changes_nothing() {
+        let registry = RuntimeOpsLifecycleRegistry::new();
+        let classify = |id: &OperationId| {
+            registry
+                .classify_operation_starter_continuation(id)
+                .unwrap()
+        };
+
+        // A recovery pass finds the worker lost: it withdraws, then fails
+        // the operation the registry still holds from the agent's start.
+        let lost = started_by_the_agent(&registry, "job-lost");
+        registry
+            .settle_operation_starter_job(&lost, EndKind::WorkerLost, Applier::RecoveryPass)
+            .unwrap();
+        registry
+            .fail_operation(&lost, "non-resumable shell worker was lost".into())
+            .unwrap();
+        assert_eq!(
+            registry.snapshot(&lost).unwrap().map(|op| op.status),
+            Some(OperationStatus::Failed)
+        );
+        assert_eq!(classify(&lost), None, "a lost worker continues nothing");
+
+        // The live attempt's own end, then a late withdrawal (a second cancel
+        // call, a pass that runs after the end): the answer stands.
+        let observed = started_by_the_agent(&registry, "job-observed");
+        registry
+            .cancel_operation(&observed, Some("cancelled by caller".into()))
+            .unwrap();
+        registry
+            .settle_operation_starter_job(&observed, EndKind::Cancelled, Applier::CancelEntry)
+            .unwrap();
+        assert_eq!(classify(&observed), starter_job("job-observed"));
+
+        // Settling what was never declared, or never registered, is not an
+        // error.
+        registry
+            .settle_operation_starter_job(
+                &OperationId::new(),
+                EndKind::WorkerLost,
+                Applier::RecoveryPass,
+            )
+            .unwrap();
+    }
+
+    /// Which end keeps the starter fact, read on the registry's machine for
+    /// every kind of end and every applier: a completed or failed end applied
+    /// by the attempt or by a recovery pass, and a cancellation applied by
+    /// the attempt. Every other pair withdraws the fact of a running job.
+    #[test]
+    fn only_an_end_the_jobs_own_attempt_observed_keeps_the_starter_fact() {
+        let kinds = [
+            EndKind::Completed,
+            EndKind::Failed,
+            EndKind::Cancelled,
+            EndKind::WorkerLost,
+            EndKind::NeedsAttention,
+        ];
+        let appliers = [
+            Applier::LiveAttempt,
+            Applier::RecoveryPass,
+            Applier::CancelEntry,
+            Applier::StartCall,
+        ];
+        let mut kept = Vec::new();
+        for kind in kinds {
+            for applier in appliers {
+                let registry = RuntimeOpsLifecycleRegistry::new();
+                let id = started_by_the_agent(&registry, "job-settled");
+                registry
+                    .settle_operation_starter_job(&id, kind, applier)
+                    .unwrap_or_else(|error| {
+                        panic!("{kind:?} applied by {applier:?} was refused: {error}")
+                    });
+                if outstanding(&registry) {
+                    kept.push((kind, applier));
+                }
+            }
+        }
+        assert_eq!(
+            kept,
+            vec![
+                (EndKind::Completed, Applier::LiveAttempt),
+                (EndKind::Completed, Applier::RecoveryPass),
+                (EndKind::Failed, Applier::LiveAttempt),
+                (EndKind::Failed, Applier::RecoveryPass),
+                (EndKind::Cancelled, Applier::LiveAttempt),
+            ]
+        );
+    }
+
+    /// A starter job is owed its turn from its declaration until its end is
+    /// taken by the wake or by the agent's own boundary; a withdrawn fact and
+    /// an end the registry made itself owe nothing.
+    #[test]
+    fn a_starter_job_is_outstanding_until_its_end_is_taken() {
+        let registry = RuntimeOpsLifecycleRegistry::new();
+        assert!(!outstanding(&registry));
+
+        // The host's job owes nothing.
+        let hosts_spec = background_spec("job-of-the-host");
+        let hosts = hosts_spec.id.clone();
+        registry.register_operation(hosts_spec).unwrap();
+        registry.provisioning_succeeded(&hosts).unwrap();
+        assert!(!outstanding(&registry));
+
+        // The agent's own running job does.
+        let own = started_by_the_agent(&registry, "job-own");
+        assert!(outstanding(&registry));
+
+        // Still owed after it ended, until the wake takes the completion.
+        registry.complete_operation(&own, done(&own)).unwrap();
+        assert!(outstanding(&registry));
+        let cursor_state = meerkat_core::EpochCursorState::new();
+        let watermark = registry.completion_feed_handle().watermark();
+        registry
+            .advance_completion_cursor(
+                CompletionCursorConsumer::RuntimeInjected,
+                watermark,
+                Some(&cursor_state),
+            )
+            .unwrap();
+        assert!(
+            !outstanding(&registry),
+            "the wake took the end: nothing is owed"
+        );
+
+        // A job whose fact was withdrawn owes nothing, running or ended.
+        let lost = started_by_the_agent(&registry, "job-lost");
+        registry
+            .settle_operation_starter_job(&lost, EndKind::WorkerLost, Applier::RecoveryPass)
+            .unwrap();
+        assert!(!outstanding(&registry));
+
+        // A declared job the registry ends itself owes nothing either.
+        let running = started_by_the_agent(&registry, "job-terminated");
+        assert!(outstanding(&registry));
+        registry.terminate_owner("owner stopped".into()).unwrap();
+        assert_eq!(
+            registry.snapshot(&running).unwrap().map(|op| op.status),
+            Some(OperationStatus::Terminated)
+        );
+        assert!(!outstanding(&registry));
+    }
+
+    fn retained_work(run: &str) -> meerkat_core::retained_work::RetainedWorkIdentity {
+        meerkat_core::retained_work::RetainedWorkIdentity::new(
+            format!("rt:session:{run}"),
+            RunId::new(),
+            Vec::new(),
+            BTreeMap::new(),
+            None,
+        )
+    }
+
+    /// A background job the agent started in a run that holds retained work.
+    fn started_with_retained_work(
+        registry: &RuntimeOpsLifecycleRegistry,
+        job_id: &str,
+    ) -> (
+        OperationId,
+        meerkat_core::retained_work::RetainedWorkIdentity,
+    ) {
+        let spec = background_spec(job_id);
+        let id = spec.id.clone();
+        let work = retained_work(job_id);
+        registry.register_operation(spec).unwrap();
+        registry.provisioning_succeeded(&id).unwrap();
+        registry
+            .declare_operation_starter_job_with_retained_work(&id, job_id, work.clone())
+            .unwrap();
+        (id, work)
+    }
+
+    /// The turn an ended starter job is owed may be asked as a resume of the
+    /// starting run's retained work only on the registration that holds the
+    /// fact with that work, for an end the job's own attempt observed, and
+    /// until a turn of the agent has taken the end. The lookup the delivery
+    /// owner confirms a committed row with answers the same.
+    #[test]
+    fn a_retained_starters_resume_is_admissible_only_for_an_observed_end_no_turn_has_taken() {
+        let registry = RuntimeOpsLifecycleRegistry::new();
+        let resume = |id: &OperationId| registry.classify_operation_starter_resume(id).unwrap();
+        let by_job = |job_id: &str| registry.starter_job_end_for_resume(job_id).unwrap();
+
+        // Still running: nothing to resume yet.
+        let (own, work) = started_with_retained_work(&registry, "job-retained");
+        assert_eq!(resume(&own), None);
+        assert_eq!(by_job("job-retained"), None);
+
+        // Ended by its own attempt: the resume names the starting run's work,
+        // and the lookup by job hands back the record a job-end turn carries.
+        registry.complete_operation(&own, done(&own)).unwrap();
+        assert_eq!(resume(&own), Some(work.clone()));
+        let end = by_job("job-retained").expect("the registration owes the end");
+        assert_eq!(end.job_id, "job-retained");
+        assert_eq!(end.retained_work, work);
+        assert_eq!(
+            end.record.persisted_background_job_id(),
+            Some("job-retained")
+        );
+        assert_eq!(
+            end.result_digest,
+            crate::starter_job_end::starter_job_end_result_digest(&end.record).unwrap()
+        );
+        // The digest names the job's result, not the moment a record value
+        // was built: the wake and the delivery owner's confirmation build
+        // the record at different times and must agree.
+        let mut built_later = end.record.clone();
+        built_later.created_at = meerkat_core::types::MessageTimestamp::UNIX_EPOCH;
+        assert_ne!(built_later.created_at, end.record.created_at);
+        assert_eq!(
+            crate::starter_job_end::starter_job_end_result_digest(&built_later).unwrap(),
+            end.result_digest
+        );
+        // Asked again, the registration builds the record again and names
+        // the same result.
+        let again = by_job("job-retained").expect("the registration still owes the end");
+        assert_eq!(again.result_digest, end.result_digest);
+        assert_eq!(again.retained_work, end.retained_work);
+        assert_eq!(by_job("another-job"), None);
+
+        // The wake's own cursor does not take the end: the registration is
+        // still owed the turn while the delivery owner admits the resume.
+        let cursor_state = meerkat_core::EpochCursorState::new();
+        let watermark = registry.completion_feed_handle().watermark();
+        registry
+            .advance_completion_cursor(
+                CompletionCursorConsumer::RuntimeInjected,
+                watermark,
+                Some(&cursor_state),
+            )
+            .unwrap();
+        assert_eq!(resume(&own), Some(work));
+        assert!(
+            outstanding(&registry),
+            "a retained starter is owed until a turn takes its end"
+        );
+
+        // A turn of the agent took the end: nothing is left to resume.
+        registry
+            .advance_completion_cursor(
+                CompletionCursorConsumer::AgentApplied,
+                watermark,
+                Some(&cursor_state),
+            )
+            .unwrap();
+        assert_eq!(resume(&own), None);
+        assert_eq!(by_job("job-retained"), None);
+        assert!(!outstanding(&registry));
+
+        // A starter whose run holds no retained work has nothing to resume:
+        // its turn is the job-end continuation.
+        let unbound = started_by_the_agent(&registry, "job-unbound");
+        registry
+            .complete_operation(&unbound, done(&unbound))
+            .unwrap();
+        assert_eq!(resume(&unbound), None);
+        assert_eq!(by_job("job-unbound"), None);
+
+        // An end the attempt did not observe withdraws the fact, retained
+        // work included.
+        let (lost, _) = started_with_retained_work(&registry, "job-lost");
+        registry
+            .settle_operation_starter_job(&lost, EndKind::WorkerLost, Applier::RecoveryPass)
+            .unwrap();
+        registry
+            .fail_operation(&lost, "non-resumable shell worker was lost".into())
+            .unwrap();
+        assert_eq!(resume(&lost), None);
+        assert_eq!(by_job("job-lost"), None);
+    }
+
+    /// The bounded retention of ended operations does not take the end of a
+    /// starter job while the resume of its starting run's retained work is
+    /// still owed. From the end on, with no hand-over yet, the registration
+    /// keeps the fact, the work, the record and the completion entry
+    /// together, and the lookup the delivery owner confirms a committed row
+    /// with answers the same end. Once a turn of the agent has taken the
+    /// end, the next eviction releases the operation. Controls: a starter
+    /// whose fact was withdrawn before its end, and a starter with no
+    /// retained work, leave with the retention as before.
+    #[test]
+    fn retention_keeps_a_starter_end_whose_delivery_is_held_until_a_turn_takes_it() {
+        let registry = RuntimeOpsLifecycleRegistry::with_config(OpsLifecycleConfig {
+            max_completed: 1,
+            max_concurrent: None,
+        });
+        let by_job = |job_id: &str| registry.starter_job_end_for_resume(job_id).unwrap();
+        // One more operation that ends: the retention limit is one.
+        let another_ends = |name: &str| {
+            let spec = background_spec(name);
+            let id = spec.id.clone();
+            registry.register_operation(spec).unwrap();
+            registry.provisioning_succeeded(&id).unwrap();
+            registry.complete_operation(&id, done(&id)).unwrap();
+        };
+
+        let (own, work) = started_with_retained_work(&registry, "job-held");
+        registry.complete_operation(&own, done(&own)).unwrap();
+        let end = by_job("job-held").expect("the registration owes the end");
+
+        another_ends("another-1");
+        let kept = by_job("job-held").expect("the held end outlives the retention count");
+        assert_eq!(kept.retained_work, work);
+        assert_eq!(kept.result_digest, end.result_digest);
+        assert!(
+            registry.snapshot(&own).unwrap().is_some(),
+            "the record is kept with the fact"
+        );
+
+        // A turn of the agent takes the end: the next eviction releases the
+        // operation, record and fact together.
+        let cursor_state = meerkat_core::EpochCursorState::new();
+        let watermark = registry.completion_feed_handle().watermark();
+        for consumer in [
+            CompletionCursorConsumer::RuntimeInjected,
+            CompletionCursorConsumer::AgentApplied,
+        ] {
+            registry
+                .advance_completion_cursor(consumer, watermark, Some(&cursor_state))
+                .unwrap();
+        }
+        another_ends("another-2");
+        assert_eq!(by_job("job-held"), None);
+        assert!(
+            registry.snapshot(&own).unwrap().is_none(),
+            "the record is gone once a turn took the end"
+        );
+
+        // Control: a fact that was withdrawn before the retention turned
+        // over is not kept.
+        let (lost, _) = started_with_retained_work(&registry, "job-withdrawn");
+        registry
+            .settle_operation_starter_job(&lost, EndKind::WorkerLost, Applier::RecoveryPass)
+            .unwrap();
+        registry
+            .fail_operation(&lost, "non-resumable shell worker was lost".into())
+            .unwrap();
+        another_ends("another-3");
+        assert_eq!(by_job("job-withdrawn"), None);
+        assert!(registry.snapshot(&lost).unwrap().is_none());
+
+        // Control: a starter whose run holds no retained work is owed no
+        // resume and is not kept.
+        let unbound = background_spec("job-unbound");
+        let unbound_id = unbound.id.clone();
+        registry.register_operation(unbound).unwrap();
+        registry.provisioning_succeeded(&unbound_id).unwrap();
+        registry
+            .declare_operation_starter_job(&unbound_id, "job-unbound")
+            .unwrap();
+        registry
+            .complete_operation(&unbound_id, done(&unbound_id))
+            .unwrap();
+        another_ends("another-4");
+        assert!(registry.snapshot(&unbound_id).unwrap().is_none());
+    }
+
+    /// A registry with a retention limit of one, and one more operation
+    /// that ends on it.
+    fn retention_of_one() -> RuntimeOpsLifecycleRegistry {
+        RuntimeOpsLifecycleRegistry::with_config(OpsLifecycleConfig {
+            max_completed: 1,
+            max_concurrent: None,
+        })
+    }
+
+    fn another_ends(registry: &RuntimeOpsLifecycleRegistry, name: &str) -> OperationId {
+        let spec = background_spec(name);
+        let id = spec.id.clone();
+        registry.register_operation(spec).unwrap();
+        registry.provisioning_succeeded(&id).unwrap();
+        registry.complete_operation(&id, done(&id)).unwrap();
+        id
+    }
+
+    /// Every owed end is held from its end, not from a hand-over, and each
+    /// leaves at its own end of entitlement. Three starter jobs of a governed
+    /// run end and none is handed over: the retention (a limit of one) keeps
+    /// all three and nothing else. The delivery owner's refusal releases one,
+    /// for good and however often it is said; a turn that takes the ends
+    /// releases the rest in one pass.
+    #[test]
+    fn the_retention_holds_every_owed_starter_end_from_its_end_and_releases_each_at_its_own() {
+        let registry = retention_of_one();
+        let kept = |id: &OperationId| registry.snapshot(id).unwrap().is_some();
+        let owed = |job_id: &str| {
+            registry
+                .starter_job_end_for_resume(job_id)
+                .unwrap()
+                .is_some()
+        };
+        let (first, _) = started_with_retained_work(&registry, "job-first");
+        let (second, _) = started_with_retained_work(&registry, "job-second");
+        let (third, _) = started_with_retained_work(&registry, "job-third");
+        // A refusal said before the job has ended names no delivery and
+        // marks nothing: the third end is held below like the others.
+        registry
+            .release_starter_job_end_delivery("job-third")
+            .unwrap();
+        for id in [&first, &second, &third] {
+            registry.complete_operation(id, done(id)).unwrap();
+        }
+        let plain = another_ends(&registry, "plain");
+        let newest = another_ends(&registry, "newest");
+        assert!(kept(&first) && kept(&second) && kept(&third));
+        assert!(!kept(&plain) && kept(&newest));
+        assert!(owed("job-first") && owed("job-second") && owed("job-third"));
+
+        // The delivery owner refuses the second end's delivery for good. A
+        // refusal for a job this registration does not know does nothing.
+        registry
+            .release_starter_job_end_delivery("job-unknown")
+            .unwrap();
+        registry
+            .release_starter_job_end_delivery("job-second")
+            .unwrap();
+        registry
+            .release_starter_job_end_delivery("job-second")
+            .unwrap();
+        let fourth = another_ends(&registry, "fourth");
+        assert!(kept(&first) && !kept(&second) && kept(&third));
+        assert!(!kept(&newest) && kept(&fourth));
+        assert!(owed("job-first") && !owed("job-second") && owed("job-third"));
+
+        // A turn takes the ends: the next eviction releases every operation
+        // that was held, in one pass.
+        let cursor_state = meerkat_core::EpochCursorState::new();
+        registry
+            .advance_completion_cursor(
+                CompletionCursorConsumer::AgentApplied,
+                registry.completion_feed_handle().watermark(),
+                Some(&cursor_state),
+            )
+            .unwrap();
+        let fifth = another_ends(&registry, "fifth");
+        assert!(!kept(&first) && !kept(&third) && !kept(&fourth) && kept(&fifth));
+    }
+
+    /// A host's drain of the ended operations does not take the end of a
+    /// starter job while the resume of its starting run's retained work is
+    /// still owed. The drain returns the other ended operations and leaves
+    /// the owed one in place and out of its answer: the record, the fact and
+    /// the retained work stay together, and the lookup the delivery owner
+    /// confirms a committed row with answers the same end. A second drain
+    /// changes nothing. Once a turn of the agent has taken the end, the next
+    /// drain returns the operation. Controls in the same drain: an ended
+    /// operation nobody declared, and a starter end whose delivery was
+    /// refused, are drained at once.
+    #[test]
+    fn a_drain_leaves_a_starter_end_whose_resume_is_owed_and_takes_it_once_a_turn_did() {
+        let registry = RuntimeOpsLifecycleRegistry::with_config(OpsLifecycleConfig {
+            max_completed: 8,
+            max_concurrent: None,
+        });
+        let by_job = |job_id: &str| registry.starter_job_end_for_resume(job_id).unwrap();
+        let drain = || -> Vec<OperationId> {
+            registry
+                .collect_completed()
+                .unwrap()
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect()
+        };
+
+        let (own, work) = started_with_retained_work(&registry, "job-held");
+        registry.complete_operation(&own, done(&own)).unwrap();
+        let end = by_job("job-held").expect("the registration owes the end");
+        let other = another_ends(&registry, "another");
+        let (refused, _) = started_with_retained_work(&registry, "job-refused");
+        registry
+            .complete_operation(&refused, done(&refused))
+            .unwrap();
+        registry
+            .release_starter_job_end_delivery("job-refused")
+            .unwrap();
+
+        let drained = drain();
+        assert!(
+            drained.contains(&other) && drained.contains(&refused),
+            "the drain left an operation nothing holds: {drained:?}"
+        );
+        assert!(
+            !drained.contains(&own),
+            "the drain took an end whose resume is owed"
+        );
+        let kept = by_job("job-held").expect("the owed end outlives the drain");
+        assert_eq!(kept.retained_work, work);
+        assert_eq!(kept.result_digest, end.result_digest);
+        assert!(
+            registry.snapshot(&own).unwrap().is_some(),
+            "the record is kept with the fact"
+        );
+        assert!(
+            registry.snapshot(&other).unwrap().is_none()
+                && registry.snapshot(&refused).unwrap().is_none(),
+            "a drained operation kept its record"
+        );
+
+        // A second drain finds only the held operation and leaves it.
+        assert!(drain().is_empty(), "a second drain took the owed end");
+        assert!(by_job("job-held").is_some());
+
+        // A turn of the agent takes the end: the next drain returns it.
+        let cursor_state = meerkat_core::EpochCursorState::new();
+        let watermark = registry.completion_feed_handle().watermark();
+        for consumer in [
+            CompletionCursorConsumer::RuntimeInjected,
+            CompletionCursorConsumer::AgentApplied,
+        ] {
+            registry
+                .advance_completion_cursor(consumer, watermark, Some(&cursor_state))
+                .unwrap();
+        }
+        assert_eq!(drain(), std::slice::from_ref(&own));
+        assert!(
+            registry.snapshot(&own).unwrap().is_none(),
+            "the record is gone once a turn took the end and a drain collected it"
+        );
+    }
+
+    /// A host's drain of the ended operations takes a starter job's entries
+    /// with its record. Three jobs the agent started have ended: one whose
+    /// work the registration retains and one whose work it does not, both
+    /// taken by a turn of the agent, and one whose delivery was refused.
+    /// The drain returns all three, and afterwards the machine holds for
+    /// none of them a starter fact (`op_starter_jobs`), a work kind
+    /// (`op_starter_work`) or a refused mark (`op_starter_delivery_refused`),
+    /// and the registry no retained work (`starter_retained_work`).
+    ///
+    /// Their completion-feed entries stay, as a drain leaves them for every
+    /// kind of operation: the public feed still lists the three rows, and
+    /// the snapshot capture, which refuses a public row that has no machine
+    /// entry, still answers.
+    ///
+    /// What a drain costs: an end that is not held (its work is not
+    /// retained, or its delivery was refused) and that the runtime's wake
+    /// has not yet taken loses its fact at the drain, so the wake classifies
+    /// it as no continuation and it is told as a notice only
+    /// (`the_starter_fact_goes_with_collection_and_is_not_restored_by_recovery`
+    /// shows that case). An end whose resume is owed is not drained at all
+    /// (the row above).
+    #[test]
+    fn a_drain_takes_a_collected_starter_jobs_entries_and_leaves_its_feed_entry() {
+        let registry = RuntimeOpsLifecycleRegistry::with_config(OpsLifecycleConfig {
+            max_completed: 8,
+            max_concurrent: None,
+        });
+        // What the machine and the registry still hold for one operation, by
+        // the name of the map.
+        let held = |id: &OperationId| -> Vec<&'static str> {
+            let state = registry.read_state().unwrap();
+            let machine = state.dsl.0.state();
+            let key = mm_dsl::OperationId::from_domain(id).0;
+            let mut names = Vec::new();
+            if machine.op_starter_jobs.contains_key(&key) {
+                names.push("op_starter_jobs");
+            }
+            if machine.op_starter_work.contains_key(&key) {
+                names.push("op_starter_work");
+            }
+            if machine.op_starter_delivery_refused.contains(&key) {
+                names.push("op_starter_delivery_refused");
+            }
+            if state.starter_retained_work.contains_key(id) {
+                names.push("starter_retained_work");
+            }
+            if machine.completion_feed_sequences.contains_key(&key) {
+                names.push("completion_feed_sequences");
+            }
+            names
+        };
+
+        let (retained, _) = started_with_retained_work(&registry, "job-retained");
+        let unbound = started_by_the_agent(&registry, "job-unbound");
+        let (refused, _) = started_with_retained_work(&registry, "job-refused");
+        for id in [&retained, &unbound, &refused] {
+            registry.complete_operation(id, done(id)).unwrap();
+        }
+        registry
+            .release_starter_job_end_delivery("job-refused")
+            .unwrap();
+        // A turn of the agent takes the ends.
+        let cursor_state = meerkat_core::EpochCursorState::new();
+        let watermark = registry.completion_feed_handle().watermark();
+        for consumer in [
+            CompletionCursorConsumer::RuntimeInjected,
+            CompletionCursorConsumer::AgentApplied,
+        ] {
+            registry
+                .advance_completion_cursor(consumer, watermark, Some(&cursor_state))
+                .unwrap();
+        }
+        assert_eq!(
+            held(&retained),
+            [
+                "op_starter_jobs",
+                "op_starter_work",
+                "starter_retained_work",
+                "completion_feed_sequences"
+            ],
+            "what an ended starter job with retained work holds before a drain"
+        );
+        assert_eq!(
+            held(&unbound),
+            [
+                "op_starter_jobs",
+                "op_starter_work",
+                "completion_feed_sequences"
+            ],
+            "what an ended starter job without retained work holds before a drain"
+        );
+        assert_eq!(
+            held(&refused),
+            [
+                "op_starter_jobs",
+                "op_starter_work",
+                "op_starter_delivery_refused",
+                "starter_retained_work",
+                "completion_feed_sequences"
+            ],
+            "what a refused starter end holds before a drain"
+        );
+
+        let drained: Vec<OperationId> = registry
+            .collect_completed()
+            .unwrap()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        for id in [&retained, &unbound, &refused] {
+            assert!(drained.contains(id), "the drain left {id}: {drained:?}");
+            assert!(registry.snapshot(id).unwrap().is_none());
+            assert_eq!(
+                held(id),
+                ["completion_feed_sequences"],
+                "a drained starter job left more than its feed entry"
+            );
+        }
+
+        // The feed entries stay: the public feed lists the rows, and the
+        // snapshot capture still answers.
+        let listed: Vec<OperationId> = registry
+            .completion_feed_handle()
+            .list_since(0)
+            .entries
+            .into_iter()
+            .map(|entry| entry.operation_id)
+            .collect();
+        for id in [&retained, &unbound, &refused] {
+            assert!(
+                listed.contains(id),
+                "the public feed lost a drained row: {listed:?}"
+            );
+        }
+        let snapshot = registry
+            .capture_persistence_snapshot(meerkat_core::RuntimeEpochId::new(), &cursor_state);
+        assert!(
+            snapshot.is_ok(),
+            "the snapshot capture refused the drained state: {:?}",
+            snapshot.err()
+        );
+    }
+
+    /// The feed keeps the row of an operation kept past the bound, so a turn
+    /// that reaches its boundary before the resume still tells that end, and
+    /// it still types the gap the rows dropped beside it left: a kept row is
+    /// not counted as a dropped one that the generated authority gave back.
+    #[test]
+    fn the_feed_keeps_the_row_of_an_operation_kept_past_the_bound_and_types_the_gap_beside_it() {
+        let registry = retention_of_one();
+        let feed = registry.completion_feed_handle();
+        let (own, _) = started_with_retained_work(&registry, "job-held");
+        registry.complete_operation(&own, done(&own)).unwrap();
+        let rows = |batch: &meerkat_core::completion_feed::CompletionBatch| {
+            batch
+                .entries
+                .iter()
+                .map(|entry| entry.operation_id.clone())
+                .collect::<Vec<_>>()
+        };
+
+        // One more end: both rows are there and nothing was dropped.
+        let first = another_ends(&registry, "another-1");
+        let batch = feed.list_since(0);
+        assert_eq!(rows(&batch), [own.clone(), first.clone()]);
+        assert_eq!(batch.gap_after(0), None);
+
+        // A second one: the first one's row is dropped, the kept row stays,
+        // and the gap is typed for a reader behind it.
+        let second = another_ends(&registry, "another-2");
+        let batch = feed.list_since(0);
+        assert_eq!(rows(&batch), [own.clone(), second.clone()]);
+        let gap = batch
+            .gap_after(0)
+            .expect("the dropped row leaves a typed gap");
+        assert_eq!(gap.dropped_through, 2);
+
+        // A turn takes the end: the next eviction releases the operation
+        // and its row together.
+        let cursor_state = meerkat_core::EpochCursorState::new();
+        registry
+            .advance_completion_cursor(
+                CompletionCursorConsumer::AgentApplied,
+                feed.watermark(),
+                Some(&cursor_state),
+            )
+            .unwrap();
+        let third = another_ends(&registry, "another-3");
+        assert_eq!(rows(&feed.list_since(0)), [third]);
+        assert!(registry.snapshot(&own).unwrap().is_none());
+    }
+
+    /// The persisted snapshot stores an operation kept past the bound as
+    /// evicted and its feed row as dropped: a restart keeps no retained
+    /// work, and the stored form is the one a registry with no such
+    /// operation writes, so it recovers as before.
+    #[test]
+    fn a_persisted_snapshot_stores_an_operation_kept_past_the_bound_as_evicted() {
+        let registry = retention_of_one();
+        let (own, _) = started_with_retained_work(&registry, "job-held");
+        registry.complete_operation(&own, done(&own)).unwrap();
+        another_ends(&registry, "another-1");
+        let last = another_ends(&registry, "another-2");
+        assert!(registry.snapshot(&own).unwrap().is_some());
+
+        let cursor_state = meerkat_core::EpochCursorState::new();
+        let snapshot = registry
+            .capture_persistence_snapshot(meerkat_core::RuntimeEpochId::new(), &cursor_state)
+            .unwrap();
+        let recovered = RuntimeOpsLifecycleRegistry::from_recovered(snapshot).unwrap();
+        assert!(recovered.snapshot(&own).unwrap().is_none());
+        assert!(recovered.snapshot(&last).unwrap().is_some());
+        let batch = recovered.completion_feed_handle().list_since(0);
+        assert_eq!(
+            batch
+                .entries
+                .iter()
+                .map(|entry| entry.operation_id.clone())
+                .collect::<Vec<_>>(),
+            [last]
+        );
+        assert_eq!(
+            batch.gap_after(0).map(|gap| gap.dropped_through),
+            Some(2),
+            "the kept row is stored as dropped with the row beside it"
+        );
+    }
+
+    /// A restart keeps no retained work: the record read back names no
+    /// starter, so its end can never be asked as a resume, and the lookup by
+    /// job answers none. The delivery owner then refuses a row committed
+    /// before the restart for good.
+    #[test]
+    fn a_recovered_registration_owes_no_resume_for_a_job_started_before_the_restart() {
+        let registry = RuntimeOpsLifecycleRegistry::new();
+        let (id, work) = started_with_retained_work(&registry, "job-before-restart");
+        registry.complete_operation(&id, done(&id)).unwrap();
+        assert_eq!(
+            registry.classify_operation_starter_resume(&id).unwrap(),
+            Some(work)
+        );
+
+        let cursor_state = meerkat_core::EpochCursorState::new();
+        let snapshot = registry
+            .capture_persistence_snapshot(meerkat_core::RuntimeEpochId::new(), &cursor_state)
+            .unwrap();
+        let recovered = RuntimeOpsLifecycleRegistry::from_recovered(snapshot).unwrap();
+        assert_eq!(
+            recovered.classify_operation_starter_resume(&id).unwrap(),
+            None
+        );
+        assert_eq!(
+            recovered
+                .starter_job_end_for_resume("job-before-restart")
+                .unwrap(),
+            None
+        );
+        assert!(!outstanding(&recovered));
+    }
+
+    /// A start that is rolled back takes its fact with it: nothing is owed,
+    /// and an operation registered again under the same id begins without a
+    /// fact, so its end continues nothing unless it is declared again.
+    #[test]
+    fn a_rolled_back_start_leaves_no_starter_fact_for_a_later_registration() {
+        let registry = RuntimeOpsLifecycleRegistry::new();
+        let spec = background_spec("job-rolled-back");
+        let id = spec.id.clone();
+        registry.register_operation(spec.clone()).unwrap();
+        registry.provisioning_succeeded(&id).unwrap();
+        registry
+            .declare_operation_starter_job(&id, "job-rolled-back")
+            .unwrap();
+        assert!(outstanding(&registry));
+
+        registry.rollback_unreturned_operation(&id).unwrap();
+        assert!(!outstanding(&registry), "a rolled-back start owes no turn");
+        assert!(registry.snapshot(&id).unwrap().is_none());
+
+        // The same id, registered again by a start that declares nothing.
+        registry.register_operation(spec).unwrap();
+        registry.provisioning_succeeded(&id).unwrap();
+        assert!(!outstanding(&registry));
+        registry.complete_operation(&id, done(&id)).unwrap();
+        assert_eq!(
+            registry
+                .classify_operation_starter_continuation(&id)
+                .unwrap(),
+            None,
+            "the later registration begins without the earlier fact"
+        );
+        assert!(!outstanding(&registry));
+    }
+
+    /// The fact goes with the operation's record: a restart does not restore
+    /// it, and collecting the completed operation removes it. The end here
+    /// is one the runtime's wake has not taken and whose work is not
+    /// retained, so nothing holds it against a drain: the drain costs it its
+    /// continuation, and it is told as a notice only.
+    #[test]
+    fn the_starter_fact_goes_with_collection_and_is_not_restored_by_recovery() {
+        let registry = RuntimeOpsLifecycleRegistry::new();
+        let id = started_by_the_agent(&registry, "job-before-restart");
+        registry.fail_operation(&id, "boom".into()).unwrap();
+        assert_eq!(
+            registry
+                .classify_operation_starter_continuation(&id)
+                .unwrap(),
+            starter_job("job-before-restart"),
+            "the live registration continues its starter"
+        );
+
+        let cursor_state = meerkat_core::EpochCursorState::new();
+        let snapshot = registry
+            .capture_persistence_snapshot(meerkat_core::RuntimeEpochId::new(), &cursor_state)
+            .unwrap();
+        let recovered = RuntimeOpsLifecycleRegistry::from_recovered(snapshot).unwrap();
+        let read_back = recovered
+            .snapshot(&id)
+            .unwrap()
+            .expect("the terminal record survives the restart");
+        assert_eq!(read_back.status, OperationStatus::Failed);
+        assert_eq!(
+            recovered
+                .classify_operation_starter_continuation(&id)
+                .unwrap(),
+            None,
+            "a record read back after a restart names no starter"
+        );
+        assert!(
+            recovered
+                .declare_operation_starter_job(&id, "job-before-restart")
+                .is_err(),
+            "and none can be declared for its ended operation"
+        );
+
+        assert!(
+            outstanding(&registry),
+            "the end is not taken yet: the job is still owed its turn"
+        );
+        assert!(
+            !outstanding(&recovered),
+            "a recovered registry holds no starter job"
+        );
+
+        // Collection removes the operation's own maps and its starter
+        // entries and keeps the feed entry: the end no longer continues its
+        // starter, and no turn is owed for it.
+        let collected = registry.collect_completed().unwrap();
+        assert_eq!(collected.len(), 1);
+        assert!(registry.snapshot(&id).unwrap().is_none());
+        assert_eq!(
+            registry
+                .classify_operation_starter_continuation(&id)
+                .unwrap(),
+            None,
+            "the fact went with the collected record"
+        );
+        assert!(
+            !outstanding(&registry),
+            "a drained end owes no turn of its own"
+        );
     }
 
     #[tokio::test]
@@ -4425,6 +7400,1195 @@ mod tests {
         );
     }
 
+    /// How long a row waits for an answer that must come at once.
+    const ROW_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
+
+    /// A persistence worker a row answers for: it takes each snapshot the
+    /// registry hands over, tells the row which one it holds, and answers it
+    /// with what the row sends. A row that ends without sending an answer (a
+    /// failed assertion) has every held and later snapshot answered as
+    /// written, so no thread of the row stays behind.
+    struct HeldPersistence {
+        took: std::sync::mpsc::Receiver<PersistedOpsSnapshot>,
+        answers: std::sync::mpsc::Sender<Result<(), OpsLifecycleError>>,
+    }
+
+    impl HeldPersistence {
+        fn wire(registry: &RuntimeOpsLifecycleRegistry) -> Self {
+            let (tx, mut rx) =
+                crate::tokio::sync::mpsc::unbounded_channel::<OpsLifecyclePersistenceRequest>();
+            registry.set_persistence_channel(
+                tx,
+                meerkat_core::RuntimeEpochId::new(),
+                Arc::new(meerkat_core::EpochCursorState::new()),
+            );
+            let (took_tx, took) = std::sync::mpsc::channel();
+            let (answers, answered) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                while let Some(request) = rx.blocking_recv() {
+                    let _ = took_tx.send(request.snapshot().clone());
+                    request.complete(answered.recv().unwrap_or(Ok(())));
+                }
+            });
+            Self { took, answers }
+        }
+
+        /// The snapshot the worker holds, once it holds one.
+        fn held(&self) -> PersistedOpsSnapshot {
+            self.took
+                .recv_timeout(ROW_BOUND)
+                .expect("the persistence worker takes the snapshot handed to it")
+        }
+
+        /// Answer the snapshot the worker holds, or the next one it takes.
+        fn answer(&self, result: Result<(), OpsLifecycleError>) {
+            let _ = self.answers.send(result);
+        }
+
+        /// Run a transition of the row's setup: its one snapshot is answered
+        /// as written.
+        fn written<R>(&self, transition: impl FnOnce() -> R) -> R {
+            self.answer(Ok(()));
+            let result = transition();
+            self.held();
+            result
+        }
+    }
+
+    /// Run `transition` on a thread of its own and answer once the
+    /// persistence worker holds its snapshot: the transition is then waiting
+    /// for its durable write.
+    fn waiting_for_its_durable_write<R: Send + 'static>(
+        held: &HeldPersistence,
+        transition: impl FnOnce() -> R + Send + 'static,
+    ) -> (std::thread::JoinHandle<R>, PersistedOpsSnapshot) {
+        let waiting = std::thread::spawn(transition);
+        let snapshot = held.held();
+        (waiting, snapshot)
+    }
+
+    /// How long a row gives a writer's thread to reach the writers' turn
+    /// that another writer holds.
+    const TURN_REACH: std::time::Duration = std::time::Duration::from_millis(200);
+
+    /// Run `transition` on a thread of its own and answer once it has had
+    /// time to reach the writers' turn, which the caller's first writer
+    /// holds: its thread has started and [`TURN_REACH`] has passed. A row
+    /// that answers the first writer's store write at once could see the
+    /// second writer start only after the first had ended, and would then
+    /// say nothing about the turn.
+    fn waiting_for_its_turn<R: Send + 'static>(
+        transition: impl FnOnce() -> R + Send + 'static,
+    ) -> std::thread::JoinHandle<R> {
+        let (asking_tx, asking_rx) = std::sync::mpsc::channel();
+        let waiting = std::thread::spawn(move || {
+            let _ = asking_tx.send(());
+            transition()
+        });
+        asking_rx
+            .recv_timeout(ROW_BOUND)
+            .expect("the writer's thread starts");
+        std::thread::sleep(TURN_REACH);
+        waiting
+    }
+
+    /// Run `reads` on a thread of its own and take its answer within the
+    /// row's bound. A read that waits for a store write does not answer.
+    fn read_within_the_bound<R: Send + 'static>(
+        what: &str,
+        reads: impl FnOnce() -> R + Send + 'static,
+    ) -> R {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(reads());
+        });
+        rx.recv_timeout(ROW_BOUND).unwrap_or_else(|_| {
+            panic!(
+                "{what} did not answer within {ROW_BOUND:?}: it waited for the store's answer to another caller's write"
+            )
+        })
+    }
+
+    /// What a reader of the registry is told.
+    #[derive(Debug, PartialEq)]
+    struct Read {
+        /// The status of every operation, in display name order.
+        listed: Vec<OperationStatus>,
+        admission: OpsOwnerAdmission,
+        feed_rows: usize,
+        /// The open operations, as the quiescence read takes them.
+        open: Option<usize>,
+        agent_applied: Option<CompletionSeq>,
+        runtime_injected: Option<CompletionSeq>,
+    }
+
+    fn read(registry: &RuntimeOpsLifecycleRegistry) -> Read {
+        let cursor = |consumer| {
+            registry
+                .completion_cursor(consumer)
+                .expect("the registry answers a completion cursor")
+        };
+        Read {
+            listed: registry
+                .list_operations()
+                .expect("the registry lists its operations")
+                .into_iter()
+                .map(|operation| operation.status)
+                .collect(),
+            admission: registry
+                .owner_admission()
+                .expect("the registry answers its owner admission"),
+            feed_rows: registry
+                .completion_feed_handle()
+                .list_since(0)
+                .entries
+                .len(),
+            open: registry
+                .try_open_and_standing_member_operations()
+                .map(|operations| operations.open),
+            agent_applied: cursor(CompletionCursorConsumer::AgentApplied),
+            runtime_injected: cursor(CompletionCursorConsumer::RuntimeInjected),
+        }
+    }
+
+    /// The read of a registry shared with the thread that reads it.
+    fn read_of(registry: &Arc<RuntimeOpsLifecycleRegistry>) -> impl FnOnce() -> Read + use<> {
+        let registry = Arc::clone(registry);
+        move || read(&registry)
+    }
+
+    /// An operation's end waits for the store's answer to its snapshot. A
+    /// reader that asks meanwhile is answered at once, with the registry as
+    /// it was before the end: the end is shown to no reader until it is
+    /// durable. Once the store has answered, the end is there, with its feed
+    /// row.
+    #[test]
+    fn a_read_answers_while_an_operations_end_waits_for_its_durable_write() {
+        let registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+        let held = HeldPersistence::wire(&registry);
+        let op_id = running(&registry, "ends-while-read");
+        let before = read(&registry);
+        assert_eq!(before.listed, vec![OperationStatus::Running]);
+
+        let (ending, snapshot) = waiting_for_its_durable_write(&held, {
+            let registry = Arc::clone(&registry);
+            let op_id = op_id.clone();
+            move || registry.complete_operation(&op_id, done(&op_id))
+        });
+        assert_eq!(
+            snapshot
+                .authority_state
+                .operations
+                .get(&op_id)
+                .map(|operation| operation.status),
+            Some(OperationStatus::Completed),
+            "the snapshot handed to the store holds the end"
+        );
+
+        let during = read_within_the_bound(
+            "a read of the registry while an operation's end waits for its durable write",
+            read_of(&registry),
+        );
+        assert_eq!(
+            during, before,
+            "until the store has answered, a reader is told the registry as it was"
+        );
+
+        held.answer(Ok(()));
+        ending
+            .join()
+            .expect("the ending thread")
+            .expect("the end is durable");
+        let after = read(&registry);
+        assert_eq!(after.listed, vec![OperationStatus::Completed]);
+        assert_eq!(after.feed_rows, 1);
+        assert_eq!(after.open, Some(0));
+    }
+
+    /// An end whose durable write fails is refused, as before, and no reader
+    /// was told it at any time: not while its write was in flight, and not
+    /// after.
+    #[test]
+    fn an_end_whose_durable_write_fails_is_shown_to_no_reader() {
+        let registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+        let held = HeldPersistence::wire(&registry);
+        let op_id = running(&registry, "end-not-written");
+        let before = read(&registry);
+
+        let (ending, _) = waiting_for_its_durable_write(&held, {
+            let registry = Arc::clone(&registry);
+            let op_id = op_id.clone();
+            move || registry.fail_operation(&op_id, "the row ends it".into())
+        });
+        let during = read_within_the_bound(
+            "a read of the registry while an operation's end waits for a write that will fail",
+            read_of(&registry),
+        );
+        assert_eq!(during, before);
+
+        held.answer(Err(OpsLifecycleError::Internal(
+            "injected persistence failure".into(),
+        )));
+        let refused = ending
+            .join()
+            .expect("the ending thread")
+            .expect_err("the failed write refuses the end");
+        assert!(
+            matches!(&refused, OpsLifecycleError::Internal(message) if message.contains("injected persistence failure")),
+            "unexpected refusal: {refused:?}"
+        );
+        assert_eq!(read(&registry), before);
+    }
+
+    /// The advance of the runtime-injected completion cursor writes a
+    /// snapshot and waits for the store's answer. A reader that asks
+    /// meanwhile is answered at once. The advance stands whatever the store
+    /// answers, so the reader is told the advanced cursor.
+    #[test]
+    fn a_read_answers_while_the_injected_cursor_waits_for_its_durable_write() {
+        let registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+        let held = HeldPersistence::wire(&registry);
+        let op_id = running(&registry, "injected");
+        held.written(|| registry.complete_operation(&op_id, done(&op_id)))
+            .expect("the end is durable");
+        let seq = registry.completion_feed_handle().list_since(0).entries[0].seq;
+
+        let (advancing, snapshot) = waiting_for_its_durable_write(&held, {
+            let registry = Arc::clone(&registry);
+            move || {
+                registry.advance_completion_cursor(
+                    CompletionCursorConsumer::RuntimeInjected,
+                    seq,
+                    None,
+                )
+            }
+        });
+        assert_eq!(snapshot.cursors.runtime_last_injected_seq, seq);
+
+        let during = read_within_the_bound(
+            "a read of the registry while the injected cursor waits for its durable write",
+            read_of(&registry),
+        );
+        assert_eq!(during.listed, vec![OperationStatus::Completed]);
+        assert_eq!(during.runtime_injected, Some(seq));
+
+        held.answer(Ok(()));
+        assert_eq!(
+            advancing.join().expect("the advancing thread"),
+            Ok(seq),
+            "the advance answers the cursor it reached"
+        );
+    }
+
+    /// A completed run's commit takes the ends the run carried, writes a
+    /// snapshot and waits for the store's answer (the runtime loop's commit
+    /// of a completed run does this for every run that was told an end). A
+    /// reader that asks meanwhile, as a mob does for the operations of the
+    /// members that report to that session, is answered at once.
+    #[test]
+    fn a_read_answers_while_a_completed_runs_carried_ends_wait_for_their_durable_write() {
+        let registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+        let held = HeldPersistence::wire(&registry);
+        let op_id = running(&registry, "told-in-the-run");
+        held.written(|| registry.complete_operation(&op_id, done(&op_id)))
+            .expect("the end is durable");
+        let told = registry.completion_feed_handle().list_since(0).entries[0].seq;
+        let run = RunId::new();
+        registry
+            .carry_completion_cursor(&run, told)
+            .expect("the run's boundary carries the end");
+
+        let (committing, snapshot) = waiting_for_its_durable_write(&held, {
+            let registry = Arc::clone(&registry);
+            let run = run.clone();
+            move || registry.commit_carried_completions(&run, None)
+        });
+        assert_eq!(snapshot.cursors.agent_applied_cursor, told);
+
+        let during = read_within_the_bound(
+            "a read of the registry while a completed run's carried ends wait for their durable write",
+            read_of(&registry),
+        );
+        assert_eq!(during.listed, vec![OperationStatus::Completed]);
+        assert_eq!(during.agent_applied, Some(told));
+
+        held.answer(Ok(()));
+        assert_eq!(
+            committing.join().expect("the committing thread"),
+            Ok(Some(told)),
+            "the commit answers the cursor it raised"
+        );
+    }
+
+    /// The two cursor writes answer their caller only once the store has
+    /// answered for their snapshot, although the cursor itself is shown at
+    /// once. Their caller relies on that order: it writes its own record of
+    /// the job ends a completed run took after the registry's commit has
+    /// answered. Each write here is held at the store, and its call has not
+    /// answered when [`TURN_REACH`] has passed; it answers when the store
+    /// does.
+    #[test]
+    fn a_cursor_write_answers_only_after_its_durable_write() {
+        let registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+        let held = HeldPersistence::wire(&registry);
+        let op_id = running(&registry, "told");
+        held.written(|| registry.complete_operation(&op_id, done(&op_id)))
+            .expect("the end is durable");
+        let seq = registry.completion_feed_handle().list_since(0).entries[0].seq;
+
+        let (advancing, _) = waiting_for_its_durable_write(&held, {
+            let registry = Arc::clone(&registry);
+            move || {
+                registry.advance_completion_cursor(
+                    CompletionCursorConsumer::RuntimeInjected,
+                    seq,
+                    None,
+                )
+            }
+        });
+        std::thread::sleep(TURN_REACH);
+        assert!(
+            !advancing.is_finished(),
+            "the advance of the injected cursor answered before the store answered for its snapshot"
+        );
+        held.answer(Ok(()));
+        assert_eq!(advancing.join().expect("the advancing thread"), Ok(seq));
+
+        let run = RunId::new();
+        registry
+            .carry_completion_cursor(&run, seq)
+            .expect("the run's boundary carries the end");
+        let (committing, _) = waiting_for_its_durable_write(&held, {
+            let registry = Arc::clone(&registry);
+            let run = run.clone();
+            move || registry.commit_carried_completions(&run, None)
+        });
+        std::thread::sleep(TURN_REACH);
+        assert!(
+            !committing.is_finished(),
+            "the commit of a completed run's carried ends answered before the store answered for its snapshot"
+        );
+        held.answer(Ok(()));
+        assert_eq!(
+            committing.join().expect("the committing thread"),
+            Ok(Some(seq))
+        );
+    }
+
+    /// An owner's teardown ends each live operation in its own durable
+    /// write. A reader is answered while each of them is in flight, and is
+    /// told the operations whose end the store has answered for as ended and
+    /// the others as they were.
+    #[test]
+    fn a_read_answers_between_the_durable_writes_of_an_owners_teardown() {
+        let registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+        let held = HeldPersistence::wire(&registry);
+        running(&registry, "a-first");
+        running(&registry, "b-second");
+        let ended = |read: &Read| {
+            read.listed
+                .iter()
+                .filter(|status| **status == OperationStatus::Terminated)
+                .count()
+        };
+
+        let (ending, _) = waiting_for_its_durable_write(&held, {
+            let registry = Arc::clone(&registry);
+            move || registry.terminate_owner("the owner ends".into())
+        });
+        let during_the_first = read_within_the_bound(
+            "a read of the registry during the first write of an owner's teardown",
+            read_of(&registry),
+        );
+        assert_eq!(ended(&during_the_first), 0);
+        assert_eq!(during_the_first.open, Some(2));
+
+        held.answer(Ok(()));
+        held.held();
+        let during_the_second = read_within_the_bound(
+            "a read of the registry during the second write of an owner's teardown",
+            read_of(&registry),
+        );
+        assert_eq!(ended(&during_the_second), 1);
+        assert_eq!(during_the_second.open, Some(1));
+
+        held.answer(Ok(()));
+        ending
+            .join()
+            .expect("the ending thread")
+            .expect("the teardown ends both operations");
+        let after = read(&registry);
+        assert_eq!(ended(&after), 2);
+        assert_eq!(after.feed_rows, 2);
+    }
+
+    /// Two ends of one registry are written one after the other: the second
+    /// one's snapshot is taken once the first is durable and holds it, so no
+    /// snapshot written later lacks an end answered for earlier. The second
+    /// end has reached the writers' turn before the first one's write is
+    /// answered: a second end that did not wait for its turn would be staged
+    /// on the registry as it was before the first, and its snapshot would
+    /// lack the first end.
+    #[test]
+    fn an_end_that_follows_another_is_written_after_it_and_holds_it() {
+        let registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+        let held = HeldPersistence::wire(&registry);
+        let first = running(&registry, "a-first");
+        let second = running(&registry, "b-second");
+        let end = |op_id: &OperationId| {
+            let registry = Arc::clone(&registry);
+            let op_id = op_id.clone();
+            move || registry.complete_operation(&op_id, done(&op_id))
+        };
+        let status_in = |snapshot: &PersistedOpsSnapshot, op_id: &OperationId| {
+            snapshot
+                .authority_state
+                .operations
+                .get(op_id)
+                .map(|operation| operation.status)
+        };
+
+        let (ending_first, first_snapshot) = waiting_for_its_durable_write(&held, end(&first));
+        assert_eq!(
+            status_in(&first_snapshot, &second),
+            Some(OperationStatus::Running)
+        );
+        let ending_second = waiting_for_its_turn(end(&second));
+
+        held.answer(Ok(()));
+        let second_snapshot = held.held();
+        assert_eq!(
+            status_in(&second_snapshot, &first),
+            Some(OperationStatus::Completed),
+            "the second end's snapshot holds the first end"
+        );
+        assert_eq!(
+            status_in(&second_snapshot, &second),
+            Some(OperationStatus::Completed)
+        );
+        held.answer(Ok(()));
+        for ending in [ending_first, ending_second] {
+            ending
+                .join()
+                .expect("the ending thread")
+                .expect("the end is durable");
+        }
+        assert_eq!(read(&registry).feed_rows, 2);
+    }
+
+    /// An end whose write the store refuses is put back, and the end that
+    /// waited for its turn behind it is written without it: a refused end
+    /// does not become durable through a later snapshot.
+    #[test]
+    fn an_end_that_follows_a_refused_one_is_written_without_it() {
+        let registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+        let held = HeldPersistence::wire(&registry);
+        let first = running(&registry, "a-first");
+        let second = running(&registry, "b-second");
+        let end = |op_id: &OperationId| {
+            let registry = Arc::clone(&registry);
+            let op_id = op_id.clone();
+            move || registry.complete_operation(&op_id, done(&op_id))
+        };
+        let status_in = |snapshot: &PersistedOpsSnapshot, op_id: &OperationId| {
+            snapshot
+                .authority_state
+                .operations
+                .get(op_id)
+                .map(|operation| operation.status)
+        };
+
+        let (ending_first, _) = waiting_for_its_durable_write(&held, end(&first));
+        let ending_second = waiting_for_its_turn(end(&second));
+
+        held.answer(Err(OpsLifecycleError::Internal(
+            "injected persistence failure".into(),
+        )));
+        let second_snapshot = held.held();
+        assert_eq!(
+            status_in(&second_snapshot, &first),
+            Some(OperationStatus::Running),
+            "the second end's snapshot does not hold the refused end"
+        );
+        assert_eq!(
+            status_in(&second_snapshot, &second),
+            Some(OperationStatus::Completed)
+        );
+        held.answer(Ok(()));
+        ending_first
+            .join()
+            .expect("the ending thread")
+            .expect_err("the refused write refuses the first end");
+        ending_second
+            .join()
+            .expect("the ending thread")
+            .expect("the second end is durable");
+        let after = read(&registry);
+        assert_eq!(
+            after.listed,
+            vec![OperationStatus::Running, OperationStatus::Completed]
+        );
+        assert_eq!(after.feed_rows, 1);
+    }
+
+    /// An export of the registry for persistence takes the writers' turn:
+    /// it is not answered while an end waits for its durable write, and once
+    /// that write is answered it holds the end. An export captured in
+    /// between, and written by its caller after the end's snapshot, would
+    /// take the end back out of the stored state.
+    #[test]
+    fn an_export_for_persistence_waits_for_the_write_in_flight() {
+        let registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+        let held = HeldPersistence::wire(&registry);
+        let op_id = running(&registry, "ends-before-the-export");
+        let (ending, _) = waiting_for_its_durable_write(&held, {
+            let registry = Arc::clone(&registry);
+            let op_id = op_id.clone();
+            move || registry.complete_operation(&op_id, done(&op_id))
+        });
+
+        let (asking_tx, asking_rx) = std::sync::mpsc::channel();
+        let (exported_tx, exported_rx) = std::sync::mpsc::channel();
+        let exporting = std::thread::spawn({
+            let registry = Arc::clone(&registry);
+            move || {
+                let _ = asking_tx.send(());
+                let _ = exported_tx.send(registry.capture_persistence_snapshot(
+                    meerkat_core::RuntimeEpochId::new(),
+                    &meerkat_core::EpochCursorState::new(),
+                ));
+            }
+        });
+        asking_rx
+            .recv_timeout(ROW_BOUND)
+            .expect("the exporting thread asks");
+        assert!(
+            exported_rx
+                .recv_timeout(std::time::Duration::from_millis(200))
+                .is_err(),
+            "the export must wait for the end whose write is in flight"
+        );
+
+        held.answer(Ok(()));
+        ending
+            .join()
+            .expect("the ending thread")
+            .expect("the end is durable");
+        let exported = exported_rx
+            .recv_timeout(ROW_BOUND)
+            .expect("the export answers once the write is answered")
+            .expect("the export");
+        exporting.join().expect("the exporting thread");
+        assert_eq!(
+            exported
+                .authority_state
+                .operations
+                .get(&op_id)
+                .map(|operation| operation.status),
+            Some(OperationStatus::Completed),
+            "the export holds the end whose write was in flight"
+        );
+    }
+
+    /// A persistence worker that goes away while an end waits for it: it
+    /// took the end's snapshot and ended without an answer. The end is
+    /// refused and the registry is as it was. So is an end asked for after
+    /// the worker is gone, whose snapshot cannot be handed over at all. The
+    /// writers' turn is free after each: the next writer is not kept
+    /// waiting.
+    #[test]
+    fn an_end_whose_persistence_worker_goes_away_is_refused_and_frees_the_turn() {
+        let registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+        let (tx, mut rx) =
+            crate::tokio::sync::mpsc::unbounded_channel::<OpsLifecyclePersistenceRequest>();
+        registry.set_persistence_channel(
+            tx,
+            meerkat_core::RuntimeEpochId::new(),
+            Arc::new(meerkat_core::EpochCursorState::new()),
+        );
+        let op_id = running(&registry, "its-worker-goes");
+        let before = read(&registry);
+        let worker = std::thread::spawn(move || {
+            // The end's snapshot, the only one that waits for an answer:
+            // taken and let go unanswered, and the channel with it.
+            let unanswered = loop {
+                let request = rx.blocking_recv().expect("the end's snapshot");
+                let ends = request
+                    .snapshot()
+                    .authority_state
+                    .operations
+                    .values()
+                    .any(|operation| operation.status == OperationStatus::Completed);
+                if ends {
+                    break request;
+                }
+                request.complete(Ok(()));
+            };
+            drop(unanswered);
+        });
+
+        let refused = registry
+            .complete_operation(&op_id, done(&op_id))
+            .expect_err("an end whose snapshot is never answered is refused");
+        worker.join().expect("the worker");
+        assert!(
+            matches!(&refused, OpsLifecycleError::Internal(message) if message.contains("dropped terminal snapshot")),
+            "{refused:?}"
+        );
+        assert_eq!(read(&registry), before, "the registry is as it was");
+
+        let refused = registry
+            .complete_operation(&op_id, done(&op_id))
+            .expect_err("an end whose snapshot cannot be handed over is refused");
+        assert!(
+            matches!(&refused, OpsLifecycleError::Internal(message) if message.contains("channel closed")),
+            "{refused:?}"
+        );
+        assert_eq!(read(&registry), before, "the registry is as it was");
+
+        let after_a_later_writer = read_within_the_bound("a writer that follows both refusals", {
+            let registry = Arc::clone(&registry);
+            move || {
+                running(&registry, "registered-after");
+                read(&registry)
+            }
+        });
+        assert_eq!(
+            after_a_later_writer.listed.len(),
+            2,
+            "the writers' turn is free: a later writer registered its operation"
+        );
+    }
+
+    /// A transition that waits for its durable write on a worker of a
+    /// multi-thread runtime must not keep, behind that worker, the task the
+    /// store's answer waits for.
+    ///
+    /// The store is the host store adapter. Its snapshot write takes the
+    /// runtime's scope, as every call of that runtime does, and a scope is
+    /// handed to the call that queued for it at the moment its holder lets
+    /// go. Here the task that ends the operation lets go of the scope as its
+    /// last act before the end (its own store call of the runtime ends), and
+    /// another store call of the same runtime, made from a task of the same
+    /// tokio runtime, was queued for it. That task is woken on the worker
+    /// that then waits for the durable write. A task woken on a worker goes
+    /// to that worker's LIFO slot, which no other worker takes from: with the
+    /// worker held by the wait, the scope's new holder never runs, the
+    /// persistence worker waits for the scope, and the wait never ends,
+    /// while the runtime's other worker is idle.
+    #[test]
+    fn a_durable_write_waited_for_on_a_runtime_worker_lets_the_queued_store_call_run() {
+        use crate::store::RuntimeStore;
+        use crate::store::spi::{
+            RUNTIME_FAMILY, ScopeId, SpiRealm, SpiRealmConfig, SpiRuntimeStore,
+        };
+
+        let runtime = crate::tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("caller runtime");
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        runtime.spawn(async move {
+            let host = Arc::new(crate::store::spi::test_host::TestHost::new());
+            let realm = SpiRealm::open(Arc::clone(&host) as _, SpiRealmConfig::default())
+                .await
+                .expect("realm opens");
+            let store = Arc::new(
+                SpiRuntimeStore::open(Arc::clone(&realm))
+                    .await
+                    .expect("store opens"),
+            );
+            let runtime_id = crate::identifiers::LogicalRuntimeId::for_session(&SessionId::new());
+
+            // The registry and its persistence worker, as production wires
+            // them: the worker on a thread and a runtime of its own, writing
+            // every snapshot through the store.
+            let registry = RuntimeOpsLifecycleRegistry::new();
+            let (tx, mut rx) =
+                crate::tokio::sync::mpsc::unbounded_channel::<OpsLifecyclePersistenceRequest>();
+            registry.set_persistence_channel(
+                tx,
+                meerkat_core::RuntimeEpochId::new(),
+                Arc::new(meerkat_core::EpochCursorState::new()),
+            );
+            std::thread::spawn({
+                let store = Arc::clone(&store);
+                let runtime_id = runtime_id.clone();
+                move || {
+                    let worker = crate::tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .expect("worker runtime");
+                    worker.block_on(async move {
+                        while let Some(request) = rx.recv().await {
+                            let result = RuntimeStore::persist_ops_lifecycle(
+                                store.as_ref(),
+                                &runtime_id,
+                                request.snapshot(),
+                            )
+                            .await
+                            .map_err(|error| OpsLifecycleError::Internal(error.to_string()));
+                            request.complete(result);
+                        }
+                    });
+                }
+            });
+            let op_id = running(&registry, "ends-behind-a-queued-store-call");
+
+            // From a poll of its own, whatever the setup above did: a worker
+            // stops using its LIFO slot after a few tasks in a row from it,
+            // and a task that yields is polled next from the run queue.
+            crate::tokio::task::yield_now().await;
+
+            // This task's own store call of the runtime, about to end: it
+            // holds the runtime's scope.
+            let scope = ScopeId::new(RUNTIME_FAMILY, runtime_id.0.clone());
+            let own_call = realm.lock_scopes(std::slice::from_ref(&scope)).await;
+            // Another store call of the same runtime, from a task of this
+            // tokio runtime. It tells this task that it started and, in the
+            // same poll, queues for the scope: when this task runs again,
+            // the call is queued.
+            let record = crate::input_state::InputStatePersistenceRecord::from_machine_snapshot(
+                crate::input_state::StoredInputState::new_accepted(
+                    meerkat_core::lifecycle::InputId::new(),
+                ),
+            )
+            .expect("machine snapshot");
+            let (started_tx, started_rx) = crate::tokio::sync::oneshot::channel();
+            let queued = crate::tokio::spawn({
+                let store = Arc::clone(&store);
+                let runtime_id = runtime_id.clone();
+                async move {
+                    let _ = started_tx.send(());
+                    RuntimeStore::persist_input_state(store.as_ref(), &runtime_id, &record).await
+                }
+            });
+            started_rx.await.expect("the queued store call starts");
+
+            // The own call ends: the scope is handed to the queued call and
+            // its task is woken on this worker. This task goes on to the
+            // operation's end without yielding.
+            drop(own_call);
+            registry
+                .complete_operation(&op_id, done(&op_id))
+                .expect("the end is durable");
+            queued
+                .await
+                .expect("the queued store call's task")
+                .expect("the queued store call lands");
+            let _ = done_tx.send(());
+        });
+        let ended = done_rx.recv_timeout(ROW_BOUND);
+        // A worker still held by the wait would hold a plain drop for good.
+        runtime.shutdown_background();
+        ended.expect(
+            "the operation's end must not wait for a store call whose task is queued behind the worker that waits",
+        );
+    }
+
+    /// A writer that finds the writers' turn taken waits for it as it would
+    /// wait for its own write: on a worker of a runtime this crate builds
+    /// the worker is handed back. Here the turn is held by an end that
+    /// waits for its durable write, and the store's answers come from a
+    /// task of the waiting writer's own runtime, which has one worker.
+    #[test]
+    fn a_writer_that_waits_for_its_turn_on_a_runtime_worker_hands_the_worker_back() {
+        let registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+        let held = HeldPersistence::wire(&registry);
+        let first = running(&registry, "holds-the-turn");
+        let second = running(&registry, "waits-for-the-turn");
+        let (ending_first, _) = waiting_for_its_durable_write(&held, {
+            let registry = Arc::clone(&registry);
+            let first = first.clone();
+            move || registry.complete_operation(&first, done(&first))
+        });
+
+        let runtime = crate::tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .on_thread_start(crate::worker_wait::mark_own_runtime_thread)
+            .enable_all()
+            .build()
+            .expect("caller runtime");
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        runtime.spawn({
+            let registry = Arc::clone(&registry);
+            async move {
+                // The store's answers to both writes. This task runs only
+                // once the task below has let the runtime's one worker go.
+                drop(crate::tokio::spawn(async move {
+                    held.answer(Ok(()));
+                    held.answer(Ok(()));
+                }));
+                let _ = done_tx.send(registry.complete_operation(&second, done(&second)));
+            }
+        });
+        let ended = done_rx.recv_timeout(ROW_BOUND);
+        // A worker still held by the wait would hold a plain drop for good.
+        runtime.shutdown_background();
+        ended
+            .expect("a writer that waits for its turn must not keep its runtime's worker")
+            .expect("the second end is durable");
+        ending_first
+            .join()
+            .expect("the ending thread")
+            .expect("the first end is durable");
+        assert_eq!(read(&registry).feed_rows, 2);
+    }
+
+    /// The same wait on a runtime whose threads carry no mark, with a task
+    /// in the waiting worker's slot. An operation's end holds the writers'
+    /// turn while it waits for its durable write. A task wakes another task
+    /// on its own worker, which puts that task in the worker's slot, and
+    /// goes on in the same poll to advance the agent-applied cursor, as an
+    /// agent does at a model-call boundary: it waits for its turn on the
+    /// worker. The task in the slot runs meanwhile, on the runtime's other
+    /// worker, before the turn is given.
+    #[test]
+    fn a_cursor_advance_that_waits_for_its_turn_on_an_unmarked_worker_lets_the_slots_task_run() {
+        let registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+        let held = HeldPersistence::wire(&registry);
+        // An end that is durable already: what the cursor advances to.
+        let told = running(&registry, "told");
+        held.written(|| registry.complete_operation(&told, done(&told)))
+            .expect("the end is durable");
+        let seq = registry.completion_feed_handle().list_since(0).entries[0].seq;
+        // The end that holds the turn.
+        let holds = running(&registry, "holds-the-turn");
+        let (ending, _) = waiting_for_its_durable_write(&held, {
+            let registry = Arc::clone(&registry);
+            let holds = holds.clone();
+            move || registry.complete_operation(&holds, done(&holds))
+        });
+
+        let runtime = crate::tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("caller runtime");
+        let (slot_ran_tx, slot_ran) = std::sync::mpsc::channel();
+        let (advanced_tx, advanced) = std::sync::mpsc::channel();
+        runtime.spawn({
+            let registry = Arc::clone(&registry);
+            async move {
+                // From a poll of its own: a task that yields is polled next
+                // from the run queue, and its worker uses its slot again.
+                crate::tokio::task::yield_now().await;
+                // Woken on this worker: it takes this worker's slot.
+                drop(crate::tokio::spawn(async move {
+                    let _ = slot_ran_tx.send(());
+                }));
+                // The same poll goes on to the cursor. The turn is taken.
+                let _ = advanced_tx.send(registry.advance_completion_cursor(
+                    CompletionCursorConsumer::AgentApplied,
+                    seq,
+                    None,
+                ));
+            }
+        });
+        let slots_task = slot_ran.recv_timeout(ROW_BOUND);
+        let advanced_meanwhile = advanced.try_recv().is_ok();
+        held.answer(Ok(()));
+        let advance = advanced.recv_timeout(ROW_BOUND);
+        // A worker still held by the wait would hold a plain drop for good.
+        runtime.shutdown_background();
+        slots_task.expect(
+            "the task in the slot of a worker that waits for the writers' turn must run while it waits",
+        );
+        assert!(
+            !advanced_meanwhile,
+            "the advance was given the turn while the end in front of it waited for the store"
+        );
+        assert_eq!(
+            advance.expect("the advance answers once the turn is free"),
+            Ok(seq)
+        );
+        ending
+            .join()
+            .expect("the ending thread")
+            .expect("the end is durable");
+    }
+
+    /// A writer's turn lasts as long as a store write only in a registry
+    /// that hands its snapshots to a persistence worker: from the moment a
+    /// channel is installed until the owner's retirement takes it away. A
+    /// wait for the turn of a registry without one is a wait for a section
+    /// in memory, and is not told as a wait for a store write on a runtime
+    /// that cannot hand a worker back.
+    #[test]
+    fn a_turn_lasts_as_long_as_a_store_write_only_while_the_registry_persists() {
+        let registry = RuntimeOpsLifecycleRegistry::new();
+        assert!(!registry.turns_last_as_long_as_a_store_write());
+
+        let _held = HeldPersistence::wire(&registry);
+        assert!(registry.turns_last_as_long_as_a_store_write());
+
+        // No operation is live, so the retirement writes nothing.
+        registry
+            .retire_owner_for_unregister("the owner unregisters".into())
+            .expect("the owner retires");
+        assert!(!registry.turns_last_as_long_as_a_store_write());
+    }
+
+    /// A host that builds its own multi-thread runtime passes
+    /// `host_stack::mark_runtime_thread` as the runtime's thread-start hook,
+    /// and a wait on that runtime then hands its worker back as on a runtime
+    /// of this crate. The runtime here has one worker, and the store's
+    /// answer comes from a task of that runtime: without the mark the wait
+    /// keeps the one worker and the answer never comes.
+    #[test]
+    fn an_end_made_on_a_host_built_runtime_with_the_exported_mark_hands_the_worker_back() {
+        let registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+        let held = HeldPersistence::wire(&registry);
+        let op_id = running(&registry, "ends-on-a-host-runtime");
+
+        let runtime = crate::tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .on_thread_start(crate::host_stack::mark_runtime_thread)
+            .enable_all()
+            .build()
+            .expect("host runtime");
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        runtime.spawn({
+            let registry = Arc::clone(&registry);
+            async move {
+                // The store's answer. This task runs only once the task
+                // below has let the runtime's one worker go.
+                drop(crate::tokio::spawn(async move {
+                    held.answer(Ok(()));
+                }));
+                let _ = done_tx.send(registry.complete_operation(&op_id, done(&op_id)));
+            }
+        });
+        let ended = done_rx.recv_timeout(ROW_BOUND);
+        // A worker still held by the wait would hold a plain drop for good.
+        runtime.shutdown_background();
+        ended
+            .expect("an end made on a marked host runtime must not keep that runtime's worker")
+            .expect("the end is durable");
+        assert_eq!(read(&registry).feed_rows, 1);
+    }
+
+    /// The same on a host-built runtime with ONE worker and the real host
+    /// store adapter: a host with one CPU that builds its own runtime. One
+    /// durable wait is made on the worker, and what the snapshot write waits
+    /// for is the runtime's scope, held by a store call that a task of this
+    /// runtime made and that is handed the scope as the waiting task lets go
+    /// of it. Only this runtime can run that store call's tasks. With the
+    /// exported mark the wait hands the worker back and they run; without it
+    /// the one worker stays in the wait and the store never answers.
+    #[test]
+    fn a_durable_write_waited_for_on_a_one_worker_host_runtime_lets_its_store_task_complete() {
+        use crate::store::RuntimeStore;
+        use crate::store::spi::{
+            RUNTIME_FAMILY, ScopeId, SpiRealm, SpiRealmConfig, SpiRuntimeStore,
+        };
+
+        let runtime = crate::tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .on_thread_start(crate::host_stack::mark_runtime_thread)
+            .enable_all()
+            .build()
+            .expect("host runtime");
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        runtime.spawn(async move {
+            let host = Arc::new(crate::store::spi::test_host::TestHost::new());
+            let realm = SpiRealm::open(Arc::clone(&host) as _, SpiRealmConfig::default())
+                .await
+                .expect("realm opens");
+            let store = Arc::new(
+                SpiRuntimeStore::open(Arc::clone(&realm))
+                    .await
+                    .expect("store opens"),
+            );
+            let runtime_id = crate::identifiers::LogicalRuntimeId::for_session(&SessionId::new());
+
+            // The registry and its persistence worker, as production wires
+            // them: the worker on a thread and a runtime of its own, writing
+            // every snapshot through the store.
+            let registry = RuntimeOpsLifecycleRegistry::new();
+            let (tx, mut rx) =
+                crate::tokio::sync::mpsc::unbounded_channel::<OpsLifecyclePersistenceRequest>();
+            registry.set_persistence_channel(
+                tx,
+                meerkat_core::RuntimeEpochId::new(),
+                Arc::new(meerkat_core::EpochCursorState::new()),
+            );
+            std::thread::spawn({
+                let store = Arc::clone(&store);
+                let runtime_id = runtime_id.clone();
+                move || {
+                    let worker = crate::tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .expect("worker runtime");
+                    worker.block_on(async move {
+                        while let Some(request) = rx.recv().await {
+                            let result = RuntimeStore::persist_ops_lifecycle(
+                                store.as_ref(),
+                                &runtime_id,
+                                request.snapshot(),
+                            )
+                            .await
+                            .map_err(|error| OpsLifecycleError::Internal(error.to_string()));
+                            request.complete(result);
+                        }
+                    });
+                }
+            });
+            let op_id = running(&registry, "ends-on-a-one-worker-host-runtime");
+
+            // This task's own store call of the runtime, about to end: it
+            // holds the runtime's scope. Another store call of the same
+            // runtime, from a task of this runtime, queues for it.
+            let scope = ScopeId::new(RUNTIME_FAMILY, runtime_id.0.clone());
+            let own_call = realm.lock_scopes(std::slice::from_ref(&scope)).await;
+            let record = crate::input_state::InputStatePersistenceRecord::from_machine_snapshot(
+                crate::input_state::StoredInputState::new_accepted(
+                    meerkat_core::lifecycle::InputId::new(),
+                ),
+            )
+            .expect("machine snapshot");
+            let (started_tx, started_rx) = crate::tokio::sync::oneshot::channel();
+            let queued = crate::tokio::spawn({
+                let store = Arc::clone(&store);
+                let runtime_id = runtime_id.clone();
+                async move {
+                    let _ = started_tx.send(());
+                    RuntimeStore::persist_input_state(store.as_ref(), &runtime_id, &record).await
+                }
+            });
+            started_rx.await.expect("the queued store call starts");
+
+            // The own call ends: the scope is handed to the queued call.
+            // This task goes on to the operation's end without yielding.
+            drop(own_call);
+            registry
+                .complete_operation(&op_id, done(&op_id))
+                .expect("the end is durable");
+            queued
+                .await
+                .expect("the queued store call's task")
+                .expect("the queued store call lands");
+            let _ = done_tx.send(());
+        });
+        let ended = done_rx.recv_timeout(ROW_BOUND);
+        // A worker still held by the wait would hold a plain drop for good.
+        runtime.shutdown_background();
+        ended.expect(
+            "a durable wait on a one-worker host runtime that carries the mark must let that runtime's store task complete",
+        );
+    }
+
+    /// How long a terminal transition takes, measured: the transition's own
+    /// duration, with a persistence worker on its own thread writing every
+    /// snapshot through `store`, as in production. The transition takes the
+    /// registry's lock, captures the snapshot and hands it to the worker,
+    /// lets the lock go while it waits for the store's answer, and takes
+    /// the lock again to commit. The snapshot grows with every round (ended
+    /// operations are kept), so the later rounds are the longer ones.
+    ///
+    /// The quiescence read waits for the registry's lock up to a bound
+    /// (`OPERATIONS_REGISTRY_READ_WAIT`); the figures printed here, which
+    /// include the store's write, are what that bound was chosen from.
+    /// Nothing is asserted on them: a slow host makes a read answer "could
+    /// not be read", never a wrong word.
+    fn measure_terminal_persist_hold<S>(label: &str, make_store: impl FnOnce() -> S)
+    where
+        S: crate::store::RuntimeStore + 'static,
+    {
+        const ROUNDS: usize = 200;
+        let store = Arc::new(make_store());
+        let registry = RuntimeOpsLifecycleRegistry::new();
+        let (tx, mut rx) =
+            crate::tokio::sync::mpsc::unbounded_channel::<OpsLifecyclePersistenceRequest>();
+        registry.set_persistence_channel(
+            tx,
+            meerkat_core::RuntimeEpochId::new(),
+            Arc::new(meerkat_core::EpochCursorState::new()),
+        );
+        let runtime_id = crate::identifiers::LogicalRuntimeId::for_session(&SessionId::new());
+        let worker = std::thread::spawn(move || {
+            let worker = crate::tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("worker runtime");
+            worker.block_on(async move {
+                while let Some(request) = rx.recv().await {
+                    let result = crate::store::RuntimeStore::persist_ops_lifecycle(
+                        store.as_ref(),
+                        &runtime_id,
+                        request.snapshot(),
+                    )
+                    .await
+                    .map_err(|error| OpsLifecycleError::Internal(error.to_string()));
+                    request.complete(result);
+                }
+            });
+        });
+
+        let mut holds = Vec::with_capacity(ROUNDS);
+        for round in 0..ROUNDS {
+            let spec = background_spec(&format!("measured-{round}"));
+            let op_id = spec.id.clone();
+            registry.register_operation(spec).unwrap();
+            registry.provisioning_succeeded(&op_id).unwrap();
+            let started = std::time::Instant::now();
+            registry
+                .complete_operation(
+                    &op_id,
+                    OperationResult {
+                        id: op_id.clone(),
+                        content: "done".into(),
+                        is_error: false,
+                        duration_ms: 1,
+                        tokens_used: 0,
+                    },
+                )
+                .expect("durable terminal transition");
+            holds.push(started.elapsed());
+        }
+        drop(registry);
+        worker.join().expect("persistence worker");
+
+        // The snapshot holds every operation kept so far, so the first
+        // rounds (a registry with few operations) and the last ones (about
+        // two hundred) are told apart.
+        fn median_and_longest(
+            holds: &[std::time::Duration],
+        ) -> (std::time::Duration, std::time::Duration) {
+            let mut sorted = holds.to_vec();
+            sorted.sort_unstable();
+            (
+                sorted.get(sorted.len() / 2).copied().unwrap_or_default(),
+                sorted.last().copied().unwrap_or_default(),
+            )
+        }
+        let (first_median, first_longest) = median_and_longest(holds.get(..20).unwrap_or_default());
+        let (last_median, last_longest) =
+            median_and_longest(holds.get(ROUNDS - 20..).unwrap_or_default());
+        let (median, longest) = median_and_longest(&holds);
+        eprintln!(
+            "ROW the hold of a terminal persist, {label}: transitions 1 to 20: median {first_median:?}, longest {first_longest:?}; transitions {} to {ROUNDS}: median {last_median:?}, longest {last_longest:?}; all {ROUNDS}: median {median:?}, longest {longest:?}",
+            ROUNDS - 19,
+        );
+    }
+
+    #[test]
+    fn the_hold_of_a_terminal_persist_is_measured_on_the_in_memory_store() {
+        measure_terminal_persist_hold("in-memory store", crate::store::InMemoryRuntimeStore::new);
+    }
+
+    #[cfg(feature = "sqlite-store")]
+    #[test]
+    fn the_hold_of_a_terminal_persist_is_measured_on_the_sqlite_store() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("runtime.sqlite3");
+        measure_terminal_persist_hold("SQLite store", move || {
+            crate::store::SqliteRuntimeStore::new(path).expect("sqlite runtime store")
+        });
+    }
+
     #[tokio::test]
     async fn terminal_transition_rolls_back_publication_when_persistence_fails() {
         let registry = RuntimeOpsLifecycleRegistry::new();
@@ -4590,25 +8754,936 @@ mod tests {
         );
     }
 
+    /// A snapshot is written at every operation's end, also while a run is
+    /// in flight. An end a boundary of that run placed in a request is
+    /// carried, not taken: the snapshot holds the agent-applied cursor as
+    /// completed runs left it, so a host that stops before the run commits
+    /// reads the end as not taken and tells it again. Once the carrying run
+    /// has committed as completed, the next snapshot holds the end as taken.
+    #[tokio::test]
+    async fn a_snapshot_taken_while_a_run_carries_holds_the_committed_cursor_only() {
+        let registry = RuntimeOpsLifecycleRegistry::new();
+        let (tx, mut rx) = crate::tokio::sync::mpsc::unbounded_channel();
+        registry.set_persistence_channel(
+            tx,
+            meerkat_core::RuntimeEpochId::new(),
+            Arc::new(meerkat_core::EpochCursorState::new()),
+        );
+        let persisted = Arc::new(std::sync::Mutex::new(Vec::<PersistedOpsSnapshot>::new()));
+        let recorded = Arc::clone(&persisted);
+        // Answers every persistence request; it ends when the registry's
+        // sender is dropped.
+        std::thread::spawn(move || {
+            while let Some(request) = rx.blocking_recv() {
+                recorded
+                    .lock()
+                    .expect("recorded snapshots")
+                    .push(request.snapshot().clone());
+                request.complete(Ok(()));
+            }
+        });
+        // One background operation ends: its completion's feed sequence.
+        let end_one = |name: &str| {
+            let spec = background_spec(name);
+            let op_id = spec.id.clone();
+            registry.register_operation(spec).unwrap();
+            registry.provisioning_succeeded(&op_id).unwrap();
+            registry
+                .complete_operation(
+                    &op_id,
+                    OperationResult {
+                        id: op_id.clone(),
+                        content: "done".into(),
+                        is_error: false,
+                        duration_ms: 1,
+                        tokens_used: 0,
+                    },
+                )
+                .expect("the completion is durable");
+            registry
+                .completion_feed_handle()
+                .list_since(0)
+                .entries
+                .iter()
+                .find(|entry| entry.operation_id == op_id)
+                .map(|entry| entry.seq)
+                .expect("the completion is in the feed")
+        };
+        let last_written_agent_cursor = || {
+            persisted
+                .lock()
+                .expect("recorded snapshots")
+                .last()
+                .map(|snapshot| snapshot.cursors.agent_applied_cursor)
+        };
+
+        let told = end_one("told-in-the-running-turn");
+        let run = RunId::new();
+        // The running turn's boundary places the end in a request.
+        registry
+            .carry_completion_cursor(&run, told)
+            .expect("the boundary carries the end");
+
+        // Another operation ends while that run is in flight: its terminal
+        // transition writes a snapshot.
+        let later = end_one("ends-while-the-run-is-in-flight");
+        assert!(later > told);
+        assert_eq!(
+            last_written_agent_cursor(),
+            Some(0),
+            "a snapshot written while the run carries holds no end as taken"
+        );
+
+        // The run commits as completed: the end it carried is taken, and
+        // the next snapshot says so.
+        assert_eq!(
+            registry
+                .commit_carried_completions(&run, None)
+                .expect("the commit is answered"),
+            Some(told)
+        );
+        end_one("ends-after-the-commit");
+        assert_eq!(
+            last_written_agent_cursor(),
+            Some(told),
+            "the snapshot after the commit holds the committed telling"
+        );
+    }
+
+    /// A host that stops while a run carries an end starts again from the
+    /// snapshot the row above shows. The registry recovered from it answers
+    /// the first run after the start that nothing above the committed
+    /// cursor is taken, and its feed lists the end to that run: the end is
+    /// told again. The carry itself is not stored; it is one process's fact.
+    #[tokio::test]
+    async fn a_registry_recovered_from_a_snapshot_taken_while_a_run_carried_lists_the_end_again() {
+        let registry = RuntimeOpsLifecycleRegistry::new();
+        let (tx, mut rx) = crate::tokio::sync::mpsc::unbounded_channel();
+        registry.set_persistence_channel(
+            tx,
+            meerkat_core::RuntimeEpochId::new(),
+            Arc::new(meerkat_core::EpochCursorState::new()),
+        );
+        let persisted = Arc::new(std::sync::Mutex::new(Vec::<PersistedOpsSnapshot>::new()));
+        let recorded = Arc::clone(&persisted);
+        std::thread::spawn(move || {
+            while let Some(request) = rx.blocking_recv() {
+                recorded
+                    .lock()
+                    .expect("recorded snapshots")
+                    .push(request.snapshot().clone());
+                request.complete(Ok(()));
+            }
+        });
+        let end_one = |name: &str| {
+            let spec = background_spec(name);
+            let op_id = spec.id.clone();
+            registry.register_operation(spec).unwrap();
+            registry.provisioning_succeeded(&op_id).unwrap();
+            registry
+                .complete_operation(
+                    &op_id,
+                    OperationResult {
+                        id: op_id.clone(),
+                        content: "done".into(),
+                        is_error: false,
+                        duration_ms: 1,
+                        tokens_used: 0,
+                    },
+                )
+                .expect("the completion is durable");
+            registry
+                .completion_feed_handle()
+                .list_since(0)
+                .entries
+                .iter()
+                .find(|entry| entry.operation_id == op_id)
+                .map(|entry| entry.seq)
+                .expect("the completion is in the feed")
+        };
+
+        let told = end_one("told-in-the-running-turn");
+        let run = RunId::new();
+        registry
+            .carry_completion_cursor(&run, told)
+            .expect("the boundary carries the end");
+        // Another operation ends while that run is in flight: the snapshot
+        // its terminal transition writes is the last one before the stop.
+        let later = end_one("ends-while-the-run-is-in-flight");
+        let at_the_stop = persisted
+            .lock()
+            .expect("recorded snapshots")
+            .last()
+            .cloned()
+            .expect("a snapshot was written while the run carried");
+
+        let recovered = RuntimeOpsLifecycleRegistry::from_recovered(at_the_stop)
+            .expect("the registry recovers from the snapshot");
+        let first_run_after_the_start = RunId::new();
+        let answer = recovered
+            .classify_completion_told_through(&first_run_after_the_start)
+            .expect("the recovered registry answers")
+            .expect("the recovered registry holds cursor authority");
+        assert_eq!(
+            answer.cursor, 0,
+            "the recovered registry holds an end as taken that no completed run took"
+        );
+        // The carry is not stored, so the recovered registry holds no fact
+        // that the end was told before the stop: the first run is told it as
+        // for the first time, and the boundary, which emits a host event for
+        // every end above `first_told_after`, emits this end's event again.
+        assert_eq!(
+            answer.first_told_after, 0,
+            "the recovered registry holds a telling that only the stopped process knew"
+        );
+        let listed: Vec<_> = recovered
+            .completion_feed_handle()
+            .list_since(answer.cursor)
+            .entries
+            .iter()
+            .map(|entry| entry.seq)
+            .collect();
+        assert!(
+            listed.contains(&told),
+            "the first run after the start is not listed the end the stopped run carried: {listed:?}"
+        );
+        assert!(
+            listed.contains(&later),
+            "the end that came while the run was in flight is not listed: {listed:?}"
+        );
+    }
+
+    /// What a settled end leaves behind. The commit of the run that carried
+    /// an end writes the cursor it raised: the stored state holds the end as
+    /// taken at once, not only when a later operation ends and writes the
+    /// next snapshot. A host that stops right after the commit starts again
+    /// from that state, and the registry recovered from it lists the settled
+    /// end to no run: nothing of it is left for the next registration to
+    /// tell again. A commit that takes nothing writes nothing.
+    #[tokio::test]
+    async fn a_completed_commit_writes_the_cursor_so_the_settled_end_is_told_to_no_later_registration()
+     {
+        let registry = RuntimeOpsLifecycleRegistry::new();
+        let (tx, mut rx) = crate::tokio::sync::mpsc::unbounded_channel();
+        registry.set_persistence_channel(
+            tx,
+            meerkat_core::RuntimeEpochId::new(),
+            Arc::new(meerkat_core::EpochCursorState::new()),
+        );
+        let persisted = Arc::new(std::sync::Mutex::new(Vec::<PersistedOpsSnapshot>::new()));
+        let recorded = Arc::clone(&persisted);
+        std::thread::spawn(move || {
+            while let Some(request) = rx.blocking_recv() {
+                recorded
+                    .lock()
+                    .expect("recorded snapshots")
+                    .push(request.snapshot().clone());
+                request.complete(Ok(()));
+            }
+        });
+        let end_one = |name: &str| {
+            let spec = background_spec(name);
+            let op_id = spec.id.clone();
+            registry.register_operation(spec).unwrap();
+            registry.provisioning_succeeded(&op_id).unwrap();
+            registry
+                .complete_operation(
+                    &op_id,
+                    OperationResult {
+                        id: op_id.clone(),
+                        content: "done".into(),
+                        is_error: false,
+                        duration_ms: 1,
+                        tokens_used: 0,
+                    },
+                )
+                .expect("the completion is durable");
+            registry
+                .completion_feed_handle()
+                .list_since(0)
+                .entries
+                .iter()
+                .find(|entry| entry.operation_id == op_id)
+                .map(|entry| entry.seq)
+                .expect("the completion is in the feed")
+        };
+        let written = || persisted.lock().expect("recorded snapshots").len();
+
+        // Two ends overlap: both are in the feed before any run takes one.
+        let first = end_one("the-first-end");
+        let second = end_one("the-second-end");
+        assert!(second > first);
+        let run = RunId::new();
+        registry
+            .carry_completion_cursor(&run, second)
+            .expect("the boundary carries both ends");
+        let before_commit = written();
+
+        // A commit of a run that carries nothing takes nothing and writes
+        // nothing.
+        assert_eq!(
+            registry
+                .commit_carried_completions(&RunId::new(), None)
+                .expect("the commit is answered"),
+            None
+        );
+        assert_eq!(
+            written(),
+            before_commit,
+            "a commit that took nothing wrote a snapshot"
+        );
+
+        // The carrying run commits as completed: both ends are taken, and
+        // the stored state says so at once.
+        assert_eq!(
+            registry
+                .commit_carried_completions(&run, None)
+                .expect("the commit is answered"),
+            Some(second)
+        );
+        let at_the_commit = persisted
+            .lock()
+            .expect("recorded snapshots")
+            .last()
+            .cloned()
+            .expect("a snapshot was written");
+        assert_eq!(
+            at_the_commit.cursors.agent_applied_cursor, second,
+            "the stored cursor does not hold the ends the completed run took"
+        );
+        assert_eq!(
+            written(),
+            before_commit + 1,
+            "the taking commit wrote one snapshot"
+        );
+
+        // A registration that starts from that state tells neither end.
+        let recovered = RuntimeOpsLifecycleRegistry::from_recovered(at_the_commit)
+            .expect("the registry recovers from the snapshot");
+        let answer = recovered
+            .classify_completion_told_through(&RunId::new())
+            .expect("the recovered registry answers")
+            .expect("the recovered registry holds cursor authority");
+        assert_eq!(answer.cursor, second);
+        let listed: Vec<_> = recovered
+            .completion_feed_handle()
+            .list_since(answer.cursor)
+            .entries
+            .iter()
+            .map(|entry| entry.seq)
+            .collect();
+        assert!(
+            listed.is_empty(),
+            "the recovered registration lists a settled end again: {listed:?}"
+        );
+        assert!(
+            !recovered
+                .carried_completion_outstanding()
+                .expect("the recovered registry answers"),
+            "the recovered registration holds a settled end as owed"
+        );
+    }
+
+    /// The registry's answer to the empty-resume verdict: an end a run
+    /// carried is outstanding until that run commits as completed. Another
+    /// run's commit takes nothing.
+    #[test]
+    fn the_registry_answers_a_carried_end_as_outstanding_until_its_run_commits() {
+        let registry = RuntimeOpsLifecycleRegistry::new();
+        let outstanding = || {
+            registry
+                .carried_completion_outstanding()
+                .expect("the registry answers whether a carried end is outstanding")
+        };
+        assert!(!outstanding(), "nothing carried owes nothing");
+
+        let carrying = RunId::new();
+        registry
+            .carry_completion_cursor(&carrying, 3)
+            .expect("the boundary carries the end");
+        assert!(outstanding(), "an end carried and not taken is owed");
+
+        assert_eq!(
+            registry
+                .commit_carried_completions(&RunId::new(), None)
+                .expect("the commit is answered"),
+            None
+        );
+        assert!(outstanding(), "another run's commit takes nothing");
+
+        assert_eq!(
+            registry
+                .commit_carried_completions(&carrying, None)
+                .expect("the commit is answered"),
+            Some(3)
+        );
+        assert!(!outstanding(), "the carrying run's commit settles the end");
+    }
+
+    /// How a [`ScopedJobEndLedger`] answers what it is asked.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum LedgerAnswers {
+        /// One answer per operation, from its table of records.
+        FromItsRecords,
+        /// It cannot read its records: `Unreadable` to the read, `Unknown`
+        /// to the claim, and no take is written.
+        CannotRead,
+        /// From its records, but one answer fewer than it was asked.
+        OneShort,
+    }
+
+    /// A ledger of job end delivery over a table of records under one
+    /// record scope. It keeps what it was asked, claimed and told.
+    struct ScopedJobEndLedger {
+        scope: &'static str,
+        /// The job id it answers for every operation it holds a record of.
+        job: &'static str,
+        records: Vec<OperationId>,
+        answers: LedgerAnswers,
+        asked: std::sync::Mutex<Vec<Vec<OperationId>>>,
+        claimed: std::sync::Mutex<Vec<OperationId>>,
+        taken: std::sync::Mutex<Vec<OperationId>>,
+    }
+
+    impl ScopedJobEndLedger {
+        fn new(scope: &'static str, job: &'static str, records: &[OperationId]) -> Arc<Self> {
+            Self::answering(scope, job, records, LedgerAnswers::FromItsRecords)
+        }
+
+        fn answering(
+            scope: &'static str,
+            job: &'static str,
+            records: &[OperationId],
+            answers: LedgerAnswers,
+        ) -> Arc<Self> {
+            Arc::new(Self {
+                scope,
+                job,
+                records: records.to_vec(),
+                answers,
+                asked: std::sync::Mutex::new(Vec::new()),
+                claimed: std::sync::Mutex::new(Vec::new()),
+                taken: std::sync::Mutex::new(Vec::new()),
+            })
+        }
+
+        fn asked(&self) -> Vec<Vec<OperationId>> {
+            self.asked
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        }
+
+        fn taken(&self) -> Vec<OperationId> {
+            self.taken
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl meerkat_core::ops_lifecycle::JobEndDeliveryLedger for ScopedJobEndLedger {
+        async fn durable_jobs_behind(
+            &self,
+            operations: &[OperationId],
+        ) -> Vec<meerkat_core::ops_lifecycle::DurableJobBehind> {
+            use meerkat_core::ops_lifecycle::DurableJobBehind;
+            self.asked
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(operations.to_vec());
+            let mut answers: Vec<DurableJobBehind> = operations
+                .iter()
+                .map(|operation| {
+                    if self.answers == LedgerAnswers::CannotRead {
+                        DurableJobBehind::Unreadable
+                    } else if self.records.contains(operation) {
+                        DurableJobBehind::Job(self.job.to_string())
+                    } else {
+                        DurableJobBehind::NoRecord
+                    }
+                })
+                .collect();
+            if self.answers == LedgerAnswers::OneShort {
+                answers.pop();
+            }
+            answers
+        }
+
+        async fn claim_end_host_events(
+            &self,
+            operations: &[OperationId],
+        ) -> Vec<meerkat_core::ops_lifecycle::EndHostEventClaim> {
+            use meerkat_core::ops_lifecycle::EndHostEventClaim;
+            let mut claimed = self
+                .claimed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut claims: Vec<EndHostEventClaim> = operations
+                .iter()
+                .map(|operation| {
+                    if self.answers == LedgerAnswers::CannotRead {
+                        EndHostEventClaim::Unknown
+                    } else if !self.records.contains(operation) {
+                        EndHostEventClaim::NoRecord
+                    } else if claimed.contains(operation) {
+                        EndHostEventClaim::RecordedBefore
+                    } else {
+                        claimed.push(operation.clone());
+                        EndHostEventClaim::RecordedNow
+                    }
+                })
+                .collect();
+            if self.answers == LedgerAnswers::OneShort {
+                claims.pop();
+            }
+            claims
+        }
+
+        async fn record_ends_taken(&self, operations: &[OperationId]) {
+            if self.answers == LedgerAnswers::CannotRead {
+                return;
+            }
+            self.taken
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extend(
+                    operations
+                        .iter()
+                        .filter(|operation| self.records.contains(operation))
+                        .cloned(),
+                );
+        }
+
+        fn record_scope(&self) -> String {
+            self.scope.to_string()
+        }
+    }
+
+    /// Two owners of durable job records serve one session under different
+    /// record scopes: the session's tools under the realm of the session's
+    /// build, a host's own job route under the host's realm. Both install a
+    /// ledger on the session's registry, the route's after the session's.
+    /// The registry keeps both and asks both. An end is answered by the
+    /// ledger that holds its record, whichever was installed later; its host
+    /// event is claimed there, once; the take of a completed run is written
+    /// there; an operation neither holds has no record.
+    #[tokio::test]
+    async fn ledgers_of_two_record_scopes_are_both_kept_and_the_one_holding_the_record_answers() {
+        use meerkat_core::ops_lifecycle::{DurableJobBehind, EndHostEventClaim};
+        let registry = RuntimeOpsLifecycleRegistry::new();
+        let of_session = OperationId::new();
+        let of_route = OperationId::new();
+        let of_neither = OperationId::new();
+        let session = ScopedJobEndLedger::new(
+            "member-realm",
+            "session-job",
+            std::slice::from_ref(&of_session),
+        );
+        let route =
+            ScopedJobEndLedger::new("host-realm", "route-job", std::slice::from_ref(&of_route));
+        registry.install_job_end_delivery_ledger(session.clone());
+        registry.install_job_end_delivery_ledger(route.clone());
+        let ledger = registry
+            .job_end_delivery_ledger()
+            .expect("the registry holds the installed ledgers");
+        let operations = [of_session.clone(), of_route.clone(), of_neither];
+
+        assert_eq!(
+            ledger.durable_jobs_behind(&operations).await,
+            vec![
+                DurableJobBehind::Job("session-job".to_string()),
+                DurableJobBehind::Job("route-job".to_string()),
+                DurableJobBehind::NoRecord,
+            ],
+            "each end is answered by the ledger that holds its record, and an operation neither holds by no record"
+        );
+        assert_eq!(
+            ledger.claim_end_host_events(&operations).await,
+            vec![
+                EndHostEventClaim::RecordedNow,
+                EndHostEventClaim::RecordedNow,
+                EndHostEventClaim::NoRecord,
+            ],
+            "each end's host event is claimed at the ledger that holds its record"
+        );
+        assert_eq!(
+            ledger.claim_end_host_events(&operations).await,
+            vec![
+                EndHostEventClaim::RecordedBefore,
+                EndHostEventClaim::RecordedBefore,
+                EndHostEventClaim::NoRecord,
+            ],
+            "a second claim finds each event recorded before"
+        );
+        ledger.record_ends_taken(&operations).await;
+        assert_eq!(
+            session.taken(),
+            vec![of_session],
+            "the take of the session's end is written by the session's ledger"
+        );
+        assert_eq!(
+            route.taken(),
+            vec![of_route],
+            "the take of the route's end is written by the route's ledger"
+        );
+    }
+
+    /// A later build of the session's tools installs its ledger under the
+    /// record scope an earlier build used. The registry keeps one ledger of
+    /// that scope, the last: the earlier one is asked nothing more. The
+    /// ledger of another scope stays installed through it.
+    #[tokio::test]
+    async fn a_ledger_installed_under_a_record_scope_replaces_the_one_installed_under_it_before() {
+        use meerkat_core::ops_lifecycle::DurableJobBehind;
+        let registry = RuntimeOpsLifecycleRegistry::new();
+        let of_session = OperationId::new();
+        let of_route = OperationId::new();
+        let earlier = ScopedJobEndLedger::new(
+            "member-realm",
+            "earlier-build",
+            std::slice::from_ref(&of_session),
+        );
+        let later = ScopedJobEndLedger::new(
+            "member-realm",
+            "later-build",
+            std::slice::from_ref(&of_session),
+        );
+        registry.install_job_end_delivery_ledger(earlier.clone());
+        registry.install_job_end_delivery_ledger(later.clone());
+        let ledger = registry
+            .job_end_delivery_ledger()
+            .expect("the registry holds a ledger");
+        assert_eq!(
+            ledger
+                .durable_jobs_behind(std::slice::from_ref(&of_session))
+                .await,
+            vec![DurableJobBehind::Job("later-build".to_string())],
+            "the ledger installed last under the scope answers"
+        );
+        assert!(
+            earlier.asked().is_empty(),
+            "the ledger the later one replaced was asked: {:?}",
+            earlier.asked()
+        );
+
+        let route =
+            ScopedJobEndLedger::new("host-realm", "route-job", std::slice::from_ref(&of_route));
+        registry.install_job_end_delivery_ledger(route.clone());
+        let rebuilt =
+            ScopedJobEndLedger::new("member-realm", "rebuilt", std::slice::from_ref(&of_session));
+        registry.install_job_end_delivery_ledger(rebuilt.clone());
+        let ledger = registry
+            .job_end_delivery_ledger()
+            .expect("the registry holds the installed ledgers");
+        assert_eq!(
+            ledger
+                .durable_jobs_behind(&[of_session.clone(), of_route.clone()])
+                .await,
+            vec![
+                DurableJobBehind::Job("rebuilt".to_string()),
+                DurableJobBehind::Job("route-job".to_string()),
+            ],
+            "the scope's last ledger answers its end, and the other scope's ledger still answers its own"
+        );
+        assert_eq!(
+            later.asked().len(),
+            1,
+            "the ledger that was replaced was asked again: {:?}",
+            later.asked()
+        );
+        assert!(earlier.asked().is_empty());
+    }
+
+    /// One of two ledgers on a registry cannot read its records. An end
+    /// whose record the other holds is still answered, claimed and taken
+    /// there, whichever of the two is asked first; and the holder, asked
+    /// first, leaves the other unasked. An end neither can show to hold
+    /// (the readable one holds no record of it, the other cannot say) reads
+    /// as unreadable and is claimed as unknown: its event is not emitted on
+    /// a guess, and no take is written for it.
+    #[tokio::test]
+    async fn a_ledger_that_cannot_read_leaves_an_end_to_the_ledger_that_holds_its_record() {
+        use meerkat_core::ops_lifecycle::{DurableJobBehind, EndHostEventClaim};
+        let held = OperationId::new();
+        let held_by_none = OperationId::new();
+        let operations = [held.clone(), held_by_none];
+
+        // The ledger that cannot read is asked first.
+        let registry = RuntimeOpsLifecycleRegistry::new();
+        let blind = ScopedJobEndLedger::answering(
+            "member-realm",
+            "session-job",
+            &[],
+            LedgerAnswers::CannotRead,
+        );
+        let route = ScopedJobEndLedger::new("host-realm", "route-job", std::slice::from_ref(&held));
+        registry.install_job_end_delivery_ledger(blind.clone());
+        registry.install_job_end_delivery_ledger(route.clone());
+        let ledger = registry
+            .job_end_delivery_ledger()
+            .expect("the registry holds the installed ledgers");
+        assert_eq!(
+            ledger.durable_jobs_behind(&operations).await,
+            vec![
+                DurableJobBehind::Job("route-job".to_string()),
+                DurableJobBehind::Unreadable,
+            ],
+            "the holder answers its end after a ledger that could not read; an end no ledger shows to hold stays unreadable"
+        );
+        let claims = ledger.claim_end_host_events(&operations).await;
+        assert_eq!(
+            claims,
+            vec![EndHostEventClaim::RecordedNow, EndHostEventClaim::Unknown],
+            "the holder claims its end's event after a ledger that could not read; the other end's event stays unknown"
+        );
+        assert!(
+            !claims[1].emits(),
+            "an event no ledger could account for would be emitted on a guess"
+        );
+        ledger.record_ends_taken(&operations).await;
+        assert_eq!(route.taken(), vec![held.clone()]);
+        assert!(
+            blind.taken().is_empty(),
+            "a ledger that cannot read wrote a take"
+        );
+
+        // The holder is asked first: the other is not asked for its end.
+        let registry = RuntimeOpsLifecycleRegistry::new();
+        let route = ScopedJobEndLedger::new("host-realm", "route-job", std::slice::from_ref(&held));
+        let blind = ScopedJobEndLedger::answering(
+            "member-realm",
+            "session-job",
+            &[],
+            LedgerAnswers::CannotRead,
+        );
+        registry.install_job_end_delivery_ledger(route.clone());
+        registry.install_job_end_delivery_ledger(blind.clone());
+        let ledger = registry
+            .job_end_delivery_ledger()
+            .expect("the registry holds the installed ledgers");
+        assert_eq!(
+            ledger
+                .durable_jobs_behind(std::slice::from_ref(&held))
+                .await,
+            vec![DurableJobBehind::Job("route-job".to_string())]
+        );
+        assert!(
+            blind.asked().is_empty(),
+            "an end its holder answered was put to a second ledger: {:?}",
+            blind.asked()
+        );
+    }
+
+    /// A ledger answers for one operation fewer than it was asked. The
+    /// combined ledger does not read the missing answer as "no record",
+    /// which would emit the end's event: the end reads as unreadable and
+    /// its event is claimed as unknown. The operations it did answer for
+    /// keep their answers.
+    #[tokio::test]
+    async fn a_ledger_that_answers_for_fewer_operations_than_asked_is_not_read_as_no_record() {
+        use meerkat_core::ops_lifecycle::{DurableJobBehind, EndHostEventClaim};
+        let answered = OperationId::new();
+        let unanswered = OperationId::new();
+        let operations = [answered.clone(), unanswered.clone()];
+        let registry = RuntimeOpsLifecycleRegistry::new();
+        let short = ScopedJobEndLedger::answering(
+            "member-realm",
+            "session-job",
+            &operations,
+            LedgerAnswers::OneShort,
+        );
+        let route = ScopedJobEndLedger::new("host-realm", "route-job", &[]);
+        registry.install_job_end_delivery_ledger(short);
+        registry.install_job_end_delivery_ledger(route);
+        let ledger = registry
+            .job_end_delivery_ledger()
+            .expect("the registry holds the installed ledgers");
+        assert_eq!(
+            ledger.durable_jobs_behind(&operations).await,
+            vec![
+                DurableJobBehind::Job("session-job".to_string()),
+                DurableJobBehind::Unreadable,
+            ],
+            "an operation a ledger gave no answer for was read as holding no record"
+        );
+        let claims = ledger.claim_end_host_events(&operations).await;
+        assert_eq!(
+            claims,
+            vec![EndHostEventClaim::RecordedNow, EndHostEventClaim::Unknown],
+            "an operation a ledger gave no claim for was claimed as holding no record"
+        );
+        assert!(
+            !claims[1].emits(),
+            "the event of an end a ledger said nothing of would be emitted"
+        );
+    }
+
+    /// A ledger of job end delivery that records what it is told was taken.
+    #[derive(Default)]
+    struct RecordingJobEndLedger {
+        taken: std::sync::Mutex<Vec<OperationId>>,
+    }
+
+    #[async_trait::async_trait]
+    impl meerkat_core::ops_lifecycle::JobEndDeliveryLedger for RecordingJobEndLedger {
+        async fn durable_jobs_behind(
+            &self,
+            operations: &[OperationId],
+        ) -> Vec<meerkat_core::ops_lifecycle::DurableJobBehind> {
+            operations
+                .iter()
+                .map(|_| meerkat_core::ops_lifecycle::DurableJobBehind::NoRecord)
+                .collect()
+        }
+
+        async fn claim_end_host_events(
+            &self,
+            operations: &[OperationId],
+        ) -> Vec<meerkat_core::ops_lifecycle::EndHostEventClaim> {
+            operations
+                .iter()
+                .map(|_| meerkat_core::ops_lifecycle::EndHostEventClaim::RecordedNow)
+                .collect()
+        }
+
+        async fn record_ends_taken(&self, operations: &[OperationId]) {
+            self.taken
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extend(operations.iter().cloned());
+        }
+    }
+
+    /// The take names the ends a completed run took from the completion
+    /// feed, between the cursor before the commit and the cursor after it.
+    /// An end the feed's bounded window dropped between the two can no longer
+    /// be named. The registry's commit still takes it, so this registration
+    /// tells it to no later run; the ledger is not told that it was taken, so
+    /// its durable record keeps it as taken by no completed run. What a
+    /// registration built later does with such a record is the composition
+    /// rows' rule (an end no record holds as taken is told again, with no
+    /// second host event); this row holds the registry's and the ledger's
+    /// side of it.
+    #[tokio::test]
+    async fn an_end_the_feed_window_dropped_before_the_commit_is_not_recorded_as_taken() {
+        let registry = RuntimeOpsLifecycleRegistry::with_config(OpsLifecycleConfig {
+            max_completed: 1,
+            max_concurrent: None,
+        });
+        let ledger = Arc::new(RecordingJobEndLedger::default());
+        registry.install_job_end_delivery_ledger(ledger.clone());
+        let end_one = |label: &str| {
+            let spec = background_spec(label);
+            let operation_id = spec.id.clone();
+            registry.register_operation(spec).unwrap();
+            registry.provisioning_succeeded(&operation_id).unwrap();
+            registry
+                .complete_operation(
+                    &operation_id,
+                    OperationResult {
+                        id: operation_id.clone(),
+                        content: "done".into(),
+                        is_error: false,
+                        duration_ms: 1,
+                        tokens_used: 0,
+                    },
+                )
+                .unwrap();
+            let seq = registry
+                .completion_feed_handle()
+                .list_since(0)
+                .entries
+                .iter()
+                .find(|entry| entry.operation_id == operation_id)
+                .map(|entry| entry.seq)
+                .expect("the completion is in the feed");
+            (operation_id, seq)
+        };
+
+        // A run's boundary tells the first end and carries it.
+        let run = RunId::new();
+        let (first_operation, first) = end_one("the-first-end");
+        registry
+            .carry_completion_cursor(&run, first)
+            .expect("the boundary carries the first end");
+
+        // The second end pushes the first out of the feed's window before
+        // the run commits; the run's next boundary carries the second too.
+        let (second_operation, second) = end_one("the-second-end");
+        assert!(second > first);
+        let window = registry.completion_feed_handle().list_since(0);
+        assert_eq!(
+            window.gap_after(0).map(|gap| gap.dropped_through),
+            Some(first),
+            "the first end is still in the feed's window"
+        );
+        registry
+            .carry_completion_cursor(&run, second)
+            .expect("the boundary carries the second end");
+
+        // The run commits as completed.
+        let taken_through =
+            meerkat_core::ops_lifecycle::take_carried_completions(&registry, &run, None)
+                .await
+                .expect("the take is answered");
+        assert_eq!(
+            taken_through,
+            Some(second),
+            "the registry's commit takes both ends"
+        );
+        let recorded = ledger
+            .taken
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert_eq!(
+            recorded,
+            vec![second_operation],
+            "the ledger was told of an end the take could not name, or not of the end it could"
+        );
+        assert!(
+            !recorded.contains(&first_operation),
+            "the dropped end was recorded as taken"
+        );
+
+        // This registration tells neither end to a later run.
+        let answer = registry
+            .classify_completion_told_through(&RunId::new())
+            .expect("the registry answers")
+            .expect("the registry holds cursor authority");
+        assert_eq!(answer.cursor, second);
+        assert!(
+            !registry
+                .carried_completion_outstanding()
+                .expect("the registry answers"),
+            "the registration holds a taken end as owed"
+        );
+    }
+
     #[test]
     fn bounded_completion_feed_reports_exact_evicted_cursor_gap() {
         let buffer = Arc::new(FeedBuffer::new(1));
         for seq in 1..=2 {
             let operation_id = OperationId::new();
-            buffer.push(CompletionEntry {
-                seq,
-                operation_id: operation_id.clone(),
-                kind: OperationKind::BackgroundToolOp,
-                display_name: format!("completion-{seq}"),
-                terminal_outcome: OperationTerminalOutcome::Completed(OperationResult {
-                    id: operation_id,
-                    content: "done".into(),
-                    is_error: false,
-                    duration_ms: 1,
-                    tokens_used: 0,
-                }),
-                completed_at_ms: None,
-            });
+            buffer.push(
+                CompletionEntry {
+                    seq,
+                    operation_id: operation_id.clone(),
+                    kind: OperationKind::BackgroundToolOp,
+                    display_name: format!("completion-{seq}"),
+                    terminal_outcome: OperationTerminalOutcome::Completed(OperationResult {
+                        id: operation_id,
+                        content: "done".into(),
+                        is_error: false,
+                        duration_ms: 1,
+                        tokens_used: 0,
+                    }),
+                    completed_at_ms: None,
+                },
+                &[],
+            );
         }
         let feed = RuntimeCompletionFeed {
             buffer,
@@ -6104,20 +11179,23 @@ mod tests {
         let phantom_id = OperationId::new();
         {
             let state = registry.read_state().unwrap();
-            state.feed_buffer.push(CompletionEntry {
-                seq: 1,
-                operation_id: phantom_id.clone(),
-                kind: OperationKind::BackgroundToolOp,
-                display_name: "phantom".into(),
-                terminal_outcome: OperationTerminalOutcome::Completed(OperationResult {
-                    id: phantom_id,
-                    content: "phantom".into(),
-                    is_error: false,
-                    duration_ms: 1,
-                    tokens_used: 0,
-                }),
-                completed_at_ms: None,
-            });
+            state.feed_buffer.push(
+                CompletionEntry {
+                    seq: 1,
+                    operation_id: phantom_id.clone(),
+                    kind: OperationKind::BackgroundToolOp,
+                    display_name: "phantom".into(),
+                    terminal_outcome: OperationTerminalOutcome::Completed(OperationResult {
+                        id: phantom_id,
+                        content: "phantom".into(),
+                        is_error: false,
+                        duration_ms: 1,
+                        tokens_used: 0,
+                    }),
+                    completed_at_ms: None,
+                },
+                &[],
+            );
         }
 
         let cursor_state = meerkat_core::EpochCursorState::new();
@@ -6359,6 +11437,270 @@ mod tests {
         assert_eq!(
             snap2.peer_handle.as_ref().unwrap().peer_name.as_str(),
             "member-x"
+        );
+    }
+
+    /// The quiescence counter at the registry's restore
+    /// (`stage_terminal_op_transition`): a terminal transition whose
+    /// snapshot is handed to the persistence worker puts the registry's
+    /// authority back until the store has answered, and a refused write
+    /// leaves it there. The registry's authority is under the registry's own
+    /// lock, so the apply and the restore each bump before and after.
+    #[tokio::test]
+    async fn the_quiescence_counter_moves_twice_at_the_restore_after_a_failed_persist() {
+        let registry = RuntimeOpsLifecycleRegistry::new();
+        let counter = crate::session_quiescence::SessionQuiescenceCounter::new();
+        registry.bind_session_quiescence_counter(counter.clone());
+        let (tx, mut rx) = crate::tokio::sync::mpsc::unbounded_channel();
+        registry.set_persistence_channel(
+            tx,
+            meerkat_core::RuntimeEpochId::new(),
+            Arc::new(meerkat_core::EpochCursorState::new()),
+        );
+        let worker = std::thread::spawn(move || {
+            let request = rx.blocking_recv().expect("persistence request");
+            let _ = request.result_tx.send(Err(OpsLifecycleError::Internal(
+                "injected persistence failure".to_string(),
+            )));
+        });
+
+        let spec = background_spec("restored-after-persist");
+        let op_id = spec.id.clone();
+        registry.register_operation(spec).unwrap();
+        registry.provisioning_succeeded(&op_id).unwrap();
+        let open = |registry: &RuntimeOpsLifecycleRegistry| {
+            registry
+                .try_open_and_standing_member_operations()
+                .map(|operations| operations.open)
+        };
+        assert_eq!(open(&registry), Some(1));
+
+        let before = counter.load();
+        let err = registry
+            .fail_operation(&op_id, "the row ends it".into())
+            .expect_err("the failed persist fails the terminal transition");
+        assert!(
+            matches!(&err, OpsLifecycleError::Internal(message) if message.contains("injected persistence failure")),
+            "unexpected persistence error: {err:?}"
+        );
+        worker.join().expect("persistence worker");
+        assert_eq!(
+            counter.load(),
+            before + 4,
+            "the terminal apply bumps twice and the restore bumps twice"
+        );
+        assert_eq!(
+            open(&registry),
+            Some(1),
+            "the restore put the running operation back"
+        );
+    }
+
+    /// The quiescence counter at `try_satisfy_wait_all_authority`, the
+    /// SatisfyWaitAll apply: a terminal transition that satisfies an active
+    /// wait counts two more than the same transition with no wait.
+    #[tokio::test]
+    async fn the_quiescence_counter_moves_twice_at_the_satisfied_wait_all() {
+        let terminal_bumps = |with_wait: bool| async move {
+            let registry = RuntimeOpsLifecycleRegistry::new();
+            let counter = crate::session_quiescence::SessionQuiescenceCounter::new();
+            registry.bind_session_quiescence_counter(counter.clone());
+            let spec = background_spec("awaited");
+            let op_id = spec.id.clone();
+            registry.register_operation(spec).unwrap();
+            registry.provisioning_succeeded(&op_id).unwrap();
+            // The wait is admitted when `wait_all` is called, not when its
+            // future is first polled.
+            let run_id = test_run_id();
+            let wait = with_wait.then(|| registry.wait_all(&run_id, std::slice::from_ref(&op_id)));
+            let before = counter.load();
+            registry
+                .fail_operation(&op_id, "the row ends it".into())
+                .unwrap();
+            let moved = counter.load() - before;
+            if let Some(wait) = wait {
+                let waited = tokio::time::timeout(std::time::Duration::from_secs(10), wait)
+                    .await
+                    .expect("the satisfied wait resolves")
+                    .expect("the wait answers");
+                assert_eq!(waited.outcomes.len(), 1);
+            }
+            moved
+        };
+        let without_wait = terminal_bumps(false).await;
+        let with_wait = terminal_bumps(true).await;
+        assert_eq!(
+            without_wait, 2,
+            "the terminal apply alone bumps before and after"
+        );
+        assert_eq!(
+            with_wait,
+            without_wait + 2,
+            "the SatisfyWaitAll apply bumps before and after"
+        );
+    }
+
+    fn member_spec(name: &str) -> (OperationSpec, OperationSource) {
+        let child_session_id = SessionId::new();
+        let source = OperationSource::session_child(child_session_id.clone());
+        (
+            OperationSpec {
+                id: OperationId::new(),
+                kind: OperationKind::MobMemberChild,
+                owner_session_id: SessionId::new(),
+                display_name: name.into(),
+                source_label: "test".into(),
+                operation_source: Some(source.clone()),
+                child_session_id: Some(child_session_id),
+                expect_peer_channel: true,
+            },
+            source,
+        )
+    }
+
+    fn standing(
+        id: &OperationId,
+        source: &OperationSource,
+    ) -> crate::session_quiescence::StandingMemberOperation {
+        crate::session_quiescence::StandingMemberOperation {
+            operation_id: id.clone(),
+            source: Some(source.clone()),
+        }
+    }
+
+    /// A seated member (a `MobMemberChild` in `Running`) is standing, not
+    /// open, and is returned by its id and its source. In `Provisioning` and
+    /// in `Retiring` it is open. Every other kind is open as before. Each of
+    /// these registry transitions bumps the quiescence counter twice.
+    #[test]
+    fn a_seated_member_operation_is_standing_not_open_and_is_returned_by_identity() {
+        let registry = RuntimeOpsLifecycleRegistry::new();
+        let counter = crate::session_quiescence::SessionQuiescenceCounter::new();
+        registry.bind_session_quiescence_counter(counter.clone());
+        let read = |registry: &RuntimeOpsLifecycleRegistry| {
+            let operations = registry
+                .try_open_and_standing_member_operations()
+                .expect("the registry's lock is free");
+            (operations.open, operations.standing_members)
+        };
+        assert_eq!(read(&registry), (0, vec![]), "an empty registry");
+
+        // Provisioning: a spawn in flight is open.
+        let (spec, source) = member_spec("member");
+        let member = spec.id.clone();
+        let at = counter.load();
+        registry.register_operation(spec).unwrap();
+        assert_eq!(counter.load() - at, 2, "the registration bumps twice");
+        assert_eq!(
+            read(&registry),
+            (1, vec![]),
+            "Provisioning: open, not standing"
+        );
+
+        // Running: the member is seated.
+        let at = counter.load();
+        registry.provisioning_succeeded(&member).unwrap();
+        assert_eq!(counter.load() - at, 2, "the seating bumps twice");
+        assert_eq!(
+            read(&registry),
+            (0, vec![standing(&member, &source)]),
+            "Running: standing with its session-child source, not open"
+        );
+
+        // A background operation beside it is open; the member stays standing.
+        let background = background_spec("beside the member");
+        let background_id = background.id.clone();
+        let at = counter.load();
+        registry.register_operation(background).unwrap();
+        assert_eq!(counter.load() - at, 2);
+        assert_eq!(read(&registry), (1, vec![standing(&member, &source)]));
+        let at = counter.load();
+        registry.provisioning_succeeded(&background_id).unwrap();
+        assert_eq!(counter.load() - at, 2);
+        assert_eq!(
+            read(&registry),
+            (1, vec![standing(&member, &source)]),
+            "a running background operation is open; the standing list is unchanged"
+        );
+
+        // Two members: both, in operation id order.
+        let (second_spec, second_source) = member_spec("second member");
+        let second = second_spec.id.clone();
+        registry.register_operation(second_spec).unwrap();
+        registry.provisioning_succeeded(&second).unwrap();
+        let mut both = vec![
+            standing(&member, &source),
+            standing(&second, &second_source),
+        ];
+        both.sort_by(|a, b| a.operation_id.cmp(&b.operation_id));
+        assert_eq!(read(&registry), (1, both), "two members, in id order");
+
+        // The background operation and the second member end.
+        let at = counter.load();
+        registry
+            .fail_operation(&background_id, "the row ends it".into())
+            .unwrap();
+        assert_eq!(counter.load() - at, 2);
+        registry.mark_retired(&second).unwrap();
+        assert_eq!(read(&registry), (0, vec![standing(&member, &source)]));
+
+        // Retiring: a retirement in flight is open and no longer standing.
+        let at = counter.load();
+        registry.request_retire(&member).unwrap();
+        assert_eq!(counter.load() - at, 2, "the retirement's start bumps twice");
+        assert_eq!(read(&registry), (1, vec![]), "Retiring: open, not standing");
+
+        // Terminal: neither.
+        let at = counter.load();
+        registry.mark_retired(&member).unwrap();
+        assert_eq!(counter.load() - at, 2, "the retirement's end bumps twice");
+        assert_eq!(read(&registry), (0, vec![]), "terminal: neither");
+    }
+
+    /// What is counted open and never standing, and what a standing member
+    /// without a readable source looks like: an operation in `Running` whose
+    /// kind the authority does not hold is open; a member whose source the
+    /// authority does not hold is standing with no source.
+    #[test]
+    fn a_running_operation_without_a_kind_is_open_and_a_member_without_a_source_has_none() {
+        let registry = RuntimeOpsLifecycleRegistry::new();
+        let (kindless_spec, _) = member_spec("kind removed");
+        let kindless = kindless_spec.id.clone();
+        registry.register_operation(kindless_spec).unwrap();
+        registry.provisioning_succeeded(&kindless).unwrap();
+        let (sourceless_spec, _) = member_spec("source removed");
+        let sourceless = sourceless_spec.id.clone();
+        registry.register_operation(sourceless_spec).unwrap();
+        registry.provisioning_succeeded(&sourceless).unwrap();
+        {
+            // A recovered state can hold a status with no kind, or with no
+            // source: the generated invariants admit both.
+            let mut state = registry.write_state().unwrap();
+            let mut machine_state = state.dsl.0.state().clone();
+            machine_state
+                .op_kinds
+                .remove(&mm_dsl::OperationId::from_domain(&kindless).0);
+            machine_state
+                .op_sources
+                .remove(&mm_dsl::OperationId::from_domain(&sourceless).0);
+            state.dsl = DslAuthority(Box::new(
+                mm_dsl::MeerkatMachineAuthority::recover_from_state(machine_state).unwrap(),
+            ));
+        }
+        let operations = registry
+            .try_open_and_standing_member_operations()
+            .expect("the registry's lock is free");
+        assert_eq!(
+            operations.open, 1,
+            "the running operation whose kind is not held is open"
+        );
+        assert_eq!(
+            operations.standing_members,
+            vec![crate::session_quiescence::StandingMemberOperation {
+                operation_id: sourceless,
+                source: None,
+            }],
+            "the member whose source is not held is standing, with no source"
         );
     }
 }

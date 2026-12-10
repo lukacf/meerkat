@@ -35,8 +35,18 @@ if TYPE_CHECKING:
 
 _log = logging.getLogger("meerkat_meta")
 
+# The wake contact a gateway's ``meta/cross_mob/peer_info`` gives with a
+# socket member's endpoint: four text values, present together or not at
+# all. ``meta/cross_mob/wire_local`` takes them with a ``remote_`` prefix.
+_WAKE_CONTACT_KEYS = (
+    "wake_contact_name",
+    "wake_contact_peer_id",
+    "wake_contact_address",
+    "wake_contact_pubkey_b64",
+)
+
 from .agent_builder import CallbackDispatcher, SessionAgentBuilder
-from .decisions import DecisionAttestation, _refuse_inside_tool_callback
+from .decisions import DecisionAttestation, DecisionPresentation, _refuse_inside_tool_callback
 from .errors import (
     CAPABILITY_UNAVAILABLE_CODE,
     CompletionCursorUnavailableError,
@@ -54,6 +64,7 @@ from .errors import (
     SYSTEM_ROW_PRUNE_REFUSED_KIND,
     TRANSCRIPT_REVISION_CONFLICT_KIND,
     TOOL_GRANT_REQUEST_REFUSED_KIND,
+    MOB_HOST_OUTCOME_UNCERTAIN_KIND,
     REALM_MCP_OUTCOME_UNKNOWN_KIND,
     REALM_MCP_REFUSED_KIND,
     REALM_MCP_UNAVAILABLE_KIND,
@@ -79,6 +90,8 @@ from .errors import (
     SystemRowPruneRefusedError,
     TranscriptRevisionConflictError,
     ToolGrantRequestRefusedError,
+    DecisionFieldInvalidError,
+    MobHostOutcomeUncertainError,
     RealmMcpOutcomeUnknownError,
     RealmMcpRefusedError,
     RealmMcpUnavailableError,
@@ -104,7 +117,12 @@ from .errors import (
     IdentityWakeHeldError,
     WorkGraphConflictError,
     WorkGraphUnavailableError,
+    WORK_ORDER_EXCHANGE_REFUSED_CODE,
+    WORK_ORDER_REFUSED_CODE,
+    WorkOrderRefusal,
+    WorkOrderRefusedError,
     announcement_error_from_rpc,
+    work_order_exchange_error_from_rpc,
 )
 from .events import AgentEvent, MobEvent
 from .identities import (
@@ -114,6 +132,7 @@ from .identities import (
     AgentRef,
     AgentSet,
     AgentSpec,
+    AgentToolsPage,
     CreateAgents,
     IdentityChangePlan,
     IdentityChangeRequest,
@@ -123,11 +142,13 @@ from .identities import (
     IdentityOperationUnknown,
     IdentityRefused,
     IdentityWithdrawn,
+    LaunchPreview,
     SourceEvidence,
     UpdateAgent,
     _operation_ref,
     _plan_params,
     _settle_preparation_params,
+    _tools_read_params,
     identity_outcome_from_dict,
 )
 from .identity_first_models import (
@@ -165,11 +186,14 @@ from .models import DiscoverySpec
 from .types import (
     MemberRunStopReceipt,
     AgentMemoryForgetResult,
+    AgentMemoryKeepResult,
     AgentMemoryManifestResult,
+    AgentMemoryPurgeResult,
     AgentMemoryRecallResult,
     AgentMemoryRecord,
     AgentMemoryRecordMeta,
     AgentMemoryUpdateResult,
+    AgentMemoryVerdictsPage,
     CallToolResult,
     CapabilitiesResult,
     FLOW_ROLE_TARGETS,
@@ -177,11 +201,18 @@ from .types import (
     HOSTED_MOBS,
     HostedMob,
     MOB_ADDRESSING,
+    MOB_STANDING,
+    MobBindHostResult,
     MobDestroyResult,
+    MobHostStatus,
     MobLifecycleResult,
     MobRedefineResult,
+    MobRevokeHostResult,
+    MobStanding,
     DeliveryHistoryResult,
     DeliveryResult,
+    GatingAlert,
+    GatingAlertResult,
     GatingAuditEntry,
     GatingDecisionResult,
     GatingEvaluateResult,
@@ -191,6 +222,7 @@ from .types import (
     GatingQuestionSetResult,
     GatingWithdrawResult,
     MemberHealth,
+    MemberReleaseResult,
     MemberReloadResult,
     MemberSnapshot,
     MemoryIndexResult,
@@ -215,6 +247,8 @@ from .types import (
     MobpackValidationResult,
     MobStructuralEvent,
     ModelsCatalogResult,
+    PendingMemoryPromotion,
+    PendingMemoryPromotionsResult,
     ReconcileEdgesReport,
     ReconcileResult,
     RediscoverReport,
@@ -252,14 +286,36 @@ from .types import (
     AnnouncementDeclarationsView,
     AnnouncementRoleSelector,
     AnnouncementRoleTemplate,
+    mob_hosts_from_dict,
     supports_flow_role_targets,
     supports_flow_run_idempotency_key,
+)
+
+from .work_orders import (
+    WorkOrderExchange,
+    WorkOrderFollowedPair,
+    WorkOrderOffer,
+    WorkOrderOutcome,
+    WorkOrderPage,
+    WorkOrderRead,
+    _work_order_operation_key,
+    work_order_filter_params,
+    work_order_followed_pairs,
+    work_order_input_params,
+    work_order_offer_params,
 )
 
 from ._client import _build_request as _rpc_request
 
 _request_counter = itertools.count(1)
 _IDENTITY_BOOTSTRAP_WAIT_TRANSPORT_HEADROOM_SECONDS = 5.0
+# A bind or a revoke of a member host has the gateway wait for the host's
+# answer before it answers: up to a minute for a bind, and up to two for a
+# revoke, which has the host end the members placed on it first. The
+# transport is told to wait at least this long for the answer: a caller that
+# gives up first cannot tell a change that committed from one that did not.
+_MOB_HOST_BIND_TRANSPORT_FLOOR_SECONDS = 90.0
+_MOB_HOST_REVOKE_TRANSPORT_FLOOR_SECONDS = 150.0
 # JSON-RPC 2.0 "method not found": an older gateway without the method.
 _JSONRPC_METHOD_NOT_FOUND = -32601
 # The feature capability of a keyed ``meta/send`` that takes ``handling_mode``.
@@ -347,6 +403,48 @@ def _durable_member_alias(member: str) -> str:
     return member
 
 
+def _verify_finish_by(requested: Any, returned_item: Any, *, update: bool = False) -> None:
+    """Confirm, by presence and type alone, that the gateway applied a finish-by request.
+
+    A gateway that knows the field returns the target it stored; an older
+    one returns none. The target's text is the gateway's: it is not read
+    here, and no instant is compared.
+    """
+    if update and requested is None:
+        return  # null is Keep, not Clear.
+    item = returned_item if isinstance(returned_item, dict) else {}
+    returned = item.get("finish_by")
+    item_id, revision = item.get("id"), item.get("revision")
+    # Keep only an intact, exact identity pair; never turn malformed response
+    # data into an id/revision that a caller might use for recovery.
+    context = (
+        {"returned_item_id": item_id, "returned_item_revision": revision}
+        if isinstance(item_id, str) and item_id.strip()
+        and type(revision) is int and 0 <= revision <= 2**64 - 1
+        else {}
+    )
+    expected = requested
+    if update:
+        if isinstance(requested, dict) and requested == {"op": "clear"}:
+            expected = None
+        elif isinstance(requested, dict) and set(requested) == {"op", "value"} and requested.get("op") == "set":
+            expected = requested["value"]
+        else:
+            raise ContractMismatchError(
+                "WorkGraph finish_by response cannot confirm the requested operation; "
+                "the operation may already have committed", **context
+            )
+    if expected is None:
+        matches = returned is None
+    else:
+        matches = isinstance(expected, str) and isinstance(returned, str)
+    if not matches:
+        raise ContractMismatchError(
+            "WorkGraph finish_by was not confirmed by the gateway response; "
+            "the operation may already have committed", **context
+        )
+
+
 def _role_targets_request(role_targets: Mapping[str, Sequence[str]]) -> dict[str, list[str]]:
     """The ``role_targets`` parameter: each role with its member ids."""
     request: dict[str, list[str]] = {}
@@ -400,6 +498,13 @@ def _rpc_error_from_payload(
         )
     if code == -32602 and data_kind == REALM_MCP_REFUSED_KIND:
         return RealmMcpRefusedError(
+            message,
+            request_id=request_id,
+            method=method,
+            data=data,
+        )
+    if code == -32602 and data_kind == MOB_HOST_OUTCOME_UNCERTAIN_KIND:
+        return MobHostOutcomeUncertainError(
             message,
             request_id=request_id,
             method=method,
@@ -518,6 +623,22 @@ def _rpc_error_from_payload(
                 method=method,
                 data=data,
             )
+    if code == WORK_ORDER_REFUSED_CODE:
+        order_refusal = WorkOrderRefusal.from_dict(data)
+        if order_refusal is not None:
+            return WorkOrderRefusedError(
+                message,
+                refusal=order_refusal,
+                request_id=request_id,
+                method=method,
+                data=data,
+            )
+    if code == WORK_ORDER_EXCHANGE_REFUSED_CODE:
+        exchange_error = work_order_exchange_error_from_rpc(
+            message, request_id=request_id, method=method, data=data
+        )
+        if exchange_error is not None:
+            return exchange_error
     announcement_error = announcement_error_from_rpc(
         code, message, request_id=request_id, method=method, data=data
     )
@@ -607,6 +728,10 @@ def _rpc_error_from_payload(
         method=method,
         data=data,
     )
+    # A field or a rule this SDK does not list stays the plain error.
+    field_invalid = DecisionFieldInvalidError.from_rpc_error(base)
+    if field_invalid is not None:
+        return field_invalid
     if code == MOB_EVENTS_STALE_CURSOR_CODE:
         return MobEventsStaleError.from_rpc_error(base)
     return base
@@ -767,8 +892,9 @@ class MobsHandle:
     """The mobs of the host this runtime talks to (``meta/mobs/*``).
 
     ``create`` adds a mob to the host, ``list`` and ``get`` read what the
-    host has, ``lifecycle`` stops or resumes one, ``redefine`` replaces its
-    definition and ``destroy`` removes it. Each call asks the gateway:
+    host has, ``standing`` says whether one is idle, ``lifecycle`` stops or
+    resumes one, ``redefine`` replaces its definition and ``destroy`` removes
+    it. Each call asks the gateway:
     nothing is kept between calls, so an entry is what the gateway said when
     it was asked. To work with one of the mobs, name it:
     ``runtime.mob(entry.mob_id)``.
@@ -827,6 +953,54 @@ class MobsHandle:
             raise TypeError("mob_id must be a string")
         raw = await self._call("meta/mobs/get", {"mob_id": mob_id})
         return HostedMob.from_dict(raw.get("mob") if isinstance(raw, dict) else None)
+
+    async def standing(self, mob_id: str) -> MobStanding:
+        """Where one mob of the host stands (``meta/mobs/standing``): idle,
+        busy, or not known to be either, as Meerkat itself answers it for
+        the mob.
+
+        ``result.is_idle`` is true only for the word ``idle``: nothing is in
+        flight in the mob and every piece of evidence of that was read.
+        ``busy`` is a mob with work in flight or owed. ``unknown`` is a mob
+        with nothing counted in flight whose evidence was not all read:
+        ``result.causes`` names each piece that was missing, and it is never
+        empty for an ``unknown``. A mob that is not loaded is answered from
+        the host's records (``dormant``, ``stopped``, ``quarantined``,
+        ``held``) without counts, and nothing is loaded for the call.
+
+        A loaded mob's actor is asked on its own loop, and the gateway
+        bounds the wait for the answer. A mob whose members own no mob with
+        members is asked once: the call costs that mob one command. A mob
+        whose members do is read together with the loaded mobs they own,
+        each asked once or twice, under the same bound, and the answer may
+        then carry ``composed``. The call speaks to
+        the stdio gateway as its host, which reads Meerkat's verdict. A
+        Console answers a caller who is no administrator of its access
+        configuration ``members_not_visible`` for a loaded mob, without
+        asking the mob, and beside it the standing of the members that
+        caller's rules show it by the roster's own record
+        (:attr:`MobStanding.members_standing`).
+
+        The gateway must advertise the ``mob_standing`` feature capability
+        beside ``hosted_mobs``; without it the call raises
+        :class:`CapabilityUnavailableError` and sends nothing. A mob the
+        host does not have raises :class:`RpcError` (data ``kind``
+        ``foreign_mob_target``).
+        """
+        if not isinstance(mob_id, str):
+            raise TypeError("mob_id must be a string")
+        method = "meta/mobs/standing"
+        await self._runtime._require_feature(
+            HOSTED_MOBS,
+            method=method,
+            without="this gateway does not serve the mobs of a host (meta/mobs/*)",
+        )
+        await self._runtime._require_feature(
+            MOB_STANDING,
+            method=method,
+            without="this gateway does not answer a mob's standing (meta/mobs/standing)",
+        )
+        return MobStanding.from_dict(await self._runtime._rpc(method, {"mob_id": mob_id}))
 
     async def lifecycle(self, mob_id: str, action: str) -> MobLifecycleResult:
         """Stop or resume a mob of the host (``meta/mobs/lifecycle``).
@@ -1048,8 +1222,11 @@ class IdentitiesHandle:
         """Stop a long-term agent and keep it: its name, record,
         conversation and memory stay, messages to it are refused, and
         :meth:`unarchive` brings it back. An agent that still owns mobs it
-        created is not archived: the call is refused ``owns_mobs``
-        (``details["count"]``, and ``details["mobs"]`` for the host), and
+        created (a mob a member release recorded as kept does not count)
+        is not archived: the call is refused ``owns_mobs``
+        (``details["count"]``, and ``details["mobs"]`` for the host, or
+        ``details["may_be_incomplete"]`` for a caller that is not given the
+        mobs), and
         nothing is changed; have the agent destroy its mobs first, or keep
         the agent. Like any agent that leaves, it is
         owed the harvest and distillation of its last conversation, an exit
@@ -1285,6 +1462,57 @@ class IdentitiesHandle:
         params = _plan_params(change, request)
         return IdentityChangePlan.from_dict(
             await self._runtime._rpc("meta/identity/plan", params)
+        )
+
+    async def tools(
+        self, name: str | None = None, *, profile: str | None = None
+    ) -> AgentToolsPage:
+        """The tools of one agent, or of a profile alone: every tool family
+        with what is stored for it, what the agent's next build mounts, what
+        its member has mounted now and whether that can be used, and each
+        family's tools (``entries``) with what the profile gives, what the
+        agent's record adds, and whether the caller may add a tool or hand
+        it back (:class:`~meerkat_meta.identities.AgentToolsPage`).
+
+        Name the agent (``name``), a profile of the mob alone (``profile``:
+        what a new agent of it would get), or both (the agent as it would
+        stand on that profile). Refused ``identity_unknown`` for a name no
+        agent holds and ``profile_unknown`` for a profile the mob lacks. It
+        wakes no agent, builds nothing and writes nothing.
+
+        This is a read. The SDK sends no choice of tools: :meth:`create`
+        and :meth:`update` never name an agent's stored tools, so an update
+        leaves them as they are.
+        """
+        params = _tools_read_params(name, profile)
+        return AgentToolsPage.from_dict(
+            await self._runtime._rpc("meta/identity/tools", params)
+        )
+
+    async def launch_preview(self) -> LaunchPreview:
+        """What the next start of the mob would do with each of its agents,
+        read without starting anything
+        (:class:`~meerkat_meta.identities.LaunchPreview`).
+
+        The preview promises nothing about a later start, which decides
+        again on the state it finds. It previews the roster this launch was
+        given (the call takes no roster) over the mob as it is stored, and
+        names the agents that roster lists only: a stored agent the roster
+        no longer lists is not in it. For each agent it says whether the
+        start would ``create`` it, ``keep`` it or ``change_role``, or that
+        the start would refuse it or cannot tell yet, with the reason; and
+        whether its session looks ``resumable``, ``fresh``, ``unrestorable``
+        or ``unknown_until_launch``, with the reason.
+
+        A mob that is stopped is previewed as after its resume and stays
+        stopped. A candidate launch
+        (``mob_composition.authority = "candidate"``) answers it too, which
+        is how a host reads what an authoritative launch of the same roster
+        would do before it starts one. It wakes no agent, builds nothing and
+        writes nothing.
+        """
+        return LaunchPreview.from_dict(
+            await self._runtime._rpc("meta/identity/launch_preview", {})
         )
 
 
@@ -1872,6 +2100,10 @@ class MetaRuntime:
             runtime_options["console_list_nested_mobs"] = (
                 self._config.console_list_nested_mobs
             )
+        if self._config.console_log_retention_ms is not None:
+            runtime_options["console_log"] = {
+                "retention_ms": self._config.console_log_retention_ms
+            }
         if self._config.console_fetch_timeout_ms is not None:
             runtime_options["console_fetch_timeout_ms"] = (
                 self._config.console_fetch_timeout_ms
@@ -2065,11 +2297,25 @@ class MetaRuntime:
         return MobsHandle(self)
 
     def on_decision_notice(self, handler: Callable[[dict[str, Any]], Any]) -> None:
-        """Receive each ``meta/decisions/notice`` the stdio gateway writes:
-        one open durable decision, noticed once per connection when the host
-        lists it. ``event`` is ``held`` (nothing of its content shown) or
-        ``presented`` (shown to the stdio operator, with the rendering). The
-        handler may be a coroutine function."""
+        """Receive each ``meta/decisions/notice`` the stdio gateway writes
+        for an open durable decision: once when the gateway's runtime opens
+        it, or once when the connection starts for a decision already open,
+        and once at the host's first list of it. A question set a member
+        asked (``kind`` ``ask_user.questions``) arrives this way with no
+        list call: read it with :meth:`MobHandle.gating_questions`. That
+        read returns it on a launch with a roster only: on a launch without
+        one a set the store already holds is still noticed and the read
+        returns none, so such a notice is not a readable question.
+        ``event`` is ``held`` (nothing of its content shown) or ``presented``
+        (shown to the stdio operator at a list, with the rendering). A
+        ``held`` notice that arrived before a handler was registered is kept
+        (one per decision, the newest 1024 decisions) and handed to the
+        handler when it registers; an older one comes again at the host's
+        own list, so a host that registers late, never lists and had more
+        than 1024 decisions open before can miss the oldest. Register the
+        handler from the runtime's running event loop: registered where no
+        loop runs, it receives the kept notices only before the next notice
+        that arrives. The handler may be a coroutine function."""
         self._dispatcher.register_decision_notice_handler(handler)
 
     def sse_bridge(self) -> SseBridge:
@@ -2130,6 +2376,7 @@ class MetaRuntime:
         expected_spec_digest: str | None = None,
         idempotency_key: str | None = None,
         handling_mode: str | None = None,
+        notice: str | None = None,
     ) -> Any:
         """Send conversational content to an addressable identity.
 
@@ -2168,8 +2415,28 @@ class MetaRuntime:
         ``keyed_send_handling_mode`` feature capability would ignore the mode
         and queue, so a keyed steer is refused there with
         :class:`CapabilityUnavailableError` before anything is sent.
+
+        ``notice="urgent"`` makes a keyed send the operator's urgent
+        notice: the member's next turn takes it before every other queued
+        input and names it, and :meth:`input_facts` reads whether the
+        member was told of it and whether the member acknowledged it. A
+        notice needs a key and never steers; both are refused before any
+        call. The gateway refuses a notice for an identity that is
+        externally bound or placed on another host, and commits nothing.
+        A gateway that does not advertise ``meta/input_facts`` would
+        ignore the notice and send ordinary work, so the notice is
+        refused there with :class:`CapabilityUnavailableError` before
+        anything is sent.
         """
         from .identity_first_models import KeyedSendResult, SendResult
+        if notice is not None:
+            if idempotency_key is None:
+                raise ValueError("notice needs idempotency_key: an urgent notice is a keyed send")
+            if handling_mode == "steer":
+                raise ValueError(
+                    'notice does not combine with handling_mode "steer": an urgent '
+                    "notice is delivered at the member's next turn"
+                )
         if idempotency_key is not None and (track_turn or expected_spec_digest is not None):
             combined = "track_turn" if track_turn else "expected_spec_digest"
             raise ValueError(f"idempotency_key does not combine with {combined}")
@@ -2186,10 +2453,14 @@ class MetaRuntime:
             wire_content = [b.to_dict() for b in content]
         params: dict[str, Any] = {"identity": identity, "content": wire_content}
         if idempotency_key is not None:
-            await self._require_keyed_send(steer=handling_mode == "steer")
+            await self._require_keyed_send(
+                steer=handling_mode == "steer", notice=notice is not None
+            )
             params["idempotency_key"] = idempotency_key
             if handling_mode is not None:
                 params["handling_mode"] = handling_mode
+            if notice is not None:
+                params["notice"] = notice
             raw = await self._rpc("meta/send", params)
             if not isinstance(raw, dict):
                 raise ValueError("meta/send returned a non-object keyed result")
@@ -2201,13 +2472,15 @@ class MetaRuntime:
         raw = await self._rpc("meta/send", params)
         return SendResult.from_dict(raw) if isinstance(raw, dict) else raw
 
-    async def _require_keyed_send(self, *, steer: bool = False) -> None:
+    async def _require_keyed_send(self, *, steer: bool = False, notice: bool = False) -> None:
         """Refuse a keyed send, typed, on a gateway that does not serve it:
         such a gateway ignores ``idempotency_key`` and would send unkeyed.
         Keyed sends ship with ``meta/send_status``, so its advertisement is
         the gate. A keyed steer also needs the ``keyed_send_handling_mode``
         feature capability: a gateway without it ignores the mode and
-        queues."""
+        queues. A keyed notice needs ``meta/input_facts``, which ships with
+        it: a gateway without it ignores the notice and sends ordinary
+        work."""
         raw = await self._rpc("meta/capabilities")
         methods = raw.get("methods") if isinstance(raw, dict) else None
         if not isinstance(methods, list) or "meta/send_status" not in methods:
@@ -2216,6 +2489,13 @@ class MetaRuntime:
                 "idempotency_key and send unkeyed",
                 method="meta/send",
                 data={"requires": "meta/send_status"},
+            )
+        if notice and "meta/input_facts" not in methods:
+            raise CapabilityUnavailableError(
+                "this gateway does not serve urgent notices: it would ignore "
+                "notice and send ordinary work",
+                method="meta/send",
+                data={"requires": "meta/input_facts"},
             )
         if steer:
             features = raw.get("feature_capabilities") if isinstance(raw, dict) else None
@@ -2246,6 +2526,28 @@ class MetaRuntime:
         if not isinstance(raw, dict):
             raise ValueError("meta/send_status returned a non-object result")
         return SendStatusResult.from_dict(raw)
+
+    async def input_facts(self, identity: str, session_id: str, input_id: str) -> Any:
+        """The facts of an input in a session ``identity`` has had
+        (``meta/input_facts``): whether it is an urgent operator notice and
+        whether the member was told of it, and whether the member
+        acknowledged it. Name the input as for :meth:`send_status`: a keyed
+        send's ``admitted`` status carries its ``session_id`` and
+        ``input_id``.
+
+        Returns an :class:`InputFactsResult` whose ``facts`` is ``None``
+        when the session holds no such input. It is refused exactly as
+        :meth:`send_status` is. A fact reads ``not_known`` when the runtime
+        withheld it from the read.
+        """
+        from .identity_first_models import InputFactsResult
+        raw = await self._rpc(
+            "meta/input_facts",
+            {"identity": identity, "session_id": session_id, "input_id": input_id},
+        )
+        if not isinstance(raw, dict):
+            raise ValueError("meta/input_facts returned a non-object result")
+        return InputFactsResult.from_dict(raw)
 
     async def dispatch(
         self,
@@ -2780,10 +3082,12 @@ class MetaRuntime:
         destroy a mob it created before the call if it must not be
         left running unmanaged. Call it against a 0.9.15 gateway: on 0.9.9
         through 0.9.14 a call that fails leaves the agent with the call's
-        low compaction threshold. A changed instruction that waits for a
-        compaction takes effect with it: an update answered
-        ``applies_after_compaction`` because the member's model takes a
-        system instruction only ahead of the conversation.
+        low compaction threshold. Against an earlier gateway a
+        changed instruction that waits for a compaction takes effect with
+        it: an update answered ``applies_after_compaction`` because the
+        member's model takes a system instruction only ahead of the
+        conversation. The gateway now applies such a change at the member's
+        next run and needs no compaction for it.
 
         ``floor_tokens`` is the member's compaction threshold for that one
         turn, in tokens (gateway default 1024, a positive integer). A
@@ -3268,6 +3572,20 @@ class MetaRuntime:
         """
         return getattr(self._transport, "advertised_shutdown_horizon_ms", None)
 
+    @property
+    def host_tool_call_time_limit_ms(self) -> int | None:
+        """How long this runtime's gateway waits for the answer to one host
+        tool call, as it advertised it.
+
+        Milliseconds: 120000 with the stock gateway. A tool handler that
+        outlasts it is cut: the agent is given a tool timeout and the
+        handler's task is cancelled (see :class:`HostToolCall`). One call
+        can have less, for one under a shorter ``tools.tool_timeouts`` entry;
+        :attr:`HostToolCall.time_limit_ms` is what that call has. ``None``
+        without a running gateway or when the gateway advertised none.
+        """
+        return getattr(self._transport, "advertised_host_tool_call_time_limit_ms", None)
+
     async def wait_gateway_ended(
         self, timeout: float | None = None
     ) -> GatewayChildEndedError | None:
@@ -3385,9 +3703,19 @@ class IdentityAgentHandle:
         expected_spec_digest: str | None = None,
         idempotency_key: str | None = None,
         handling_mode: str | None = None,
+        notice: str | None = None,
     ) -> Any:
-        """Send conversational content (Addressable only; ``idempotency_key``
-        and ``handling_mode`` as for :meth:`MetaRuntime.send`)."""
+        """Send conversational content (Addressable only; ``idempotency_key``,
+        ``handling_mode`` and ``notice`` as for :meth:`MetaRuntime.send`)."""
+        if notice is None:
+            return await self._runtime.send(
+                self._identity,
+                content,
+                track_turn=track_turn,
+                expected_spec_digest=expected_spec_digest,
+                idempotency_key=idempotency_key,
+                handling_mode=handling_mode,
+            )
         return await self._runtime.send(
             self._identity,
             content,
@@ -3395,12 +3723,18 @@ class IdentityAgentHandle:
             expected_spec_digest=expected_spec_digest,
             idempotency_key=idempotency_key,
             handling_mode=handling_mode,
+            notice=notice,
         )
 
     async def send_status(self, session_id: str, input_id: str) -> Any:
         """An input's state in a session this identity has had (see
         :meth:`MetaRuntime.send_status`)."""
         return await self._runtime.send_status(self._identity, session_id, input_id)
+
+    async def input_facts(self, session_id: str, input_id: str) -> Any:
+        """The facts of an input in a session this identity has had (see
+        :meth:`MetaRuntime.input_facts`)."""
+        return await self._runtime.input_facts(self._identity, session_id, input_id)
 
     async def registered_spec(self) -> RegisteredSpec:
         """This identity's registered row (see :meth:`MetaRuntime.registered_spec`)."""
@@ -4448,8 +4782,19 @@ class MobHandle:
         body: str,
         tags: list[str] | None = None,
         realm: str | None = None,
+        review_by_ms: int | None = None,
     ) -> AgentMemoryRecord:
-        """Persist a durable memory record for an identity-scoped agent."""
+        """Persist a durable memory record for an identity-scoped agent.
+
+        ``review_by_ms`` gives the record a review-by time, in milliseconds
+        since the Unix epoch: the time after which the record is due for a
+        second look. A record past its time is still recalled and listed,
+        after the records that are not past theirs. The record is written
+        first and its time second: the result's ``review_by_ms`` is the time
+        the record holds then, and where the time could not be stored the
+        record is written all the same and ``review_by_not_stored`` says why
+        (``review_by_not_stored_kind`` is the reason as a token).
+        """
         params: dict[str, Any] = {
             "identity": identity,
             "title": title,
@@ -4459,6 +4804,8 @@ class MobHandle:
             params["realm"] = realm
         if tags is not None:
             params["tags"] = list(tags)
+        if review_by_ms is not None:
+            params["review_by_ms"] = review_by_ms
         raw = await self._runtime._rpc("meta/agent_memory/remember", params)
         return AgentMemoryRecord.from_dict(raw)
 
@@ -4471,9 +4818,19 @@ class MobHandle:
         query_text: str | None = None,
         query_terms: list[str] | None = None,
         max_entries: int | None = None,
+        record_id: str | None = None,
     ) -> list[AgentMemoryRecord]:
-        """Recall durable memory records for an identity-scoped agent."""
+        """Recall durable memory records for an identity-scoped agent.
+
+        With ``record_id``, read the one record that id names (its active
+        version, or nothing when it has none); the selection, the query and
+        ``max_entries`` are then not consulted. A record that holds a
+        review-by time carries it as ``review_by_ms``, and the records past
+        their time come after the others.
+        """
         params: dict[str, Any] = {"identity": identity}
+        if record_id is not None:
+            params["record_id"] = record_id
         if realm is not None:
             params["realm"] = realm
         if selection is not None:
@@ -4490,42 +4847,222 @@ class MobHandle:
     async def forget_agent_memory(
         self,
         identity: str,
-        memory_id: str,
+        memory_id: str | None,
         *,
         realm: str | None = None,
+        record_id: str | None = None,
     ) -> AgentMemoryForgetResult:
-        """Delete a durable memory record for an identity-scoped agent."""
-        params: dict[str, Any] = {"identity": identity, "memory_id": memory_id}
+        """Withdraw a record from future recall. SQLite retains its text until purge.
+
+        ``memory_id`` names one version: a version an update replaced is
+        withdrawn alone and the record stays recalled. ``record_id`` names
+        the record: its active version is withdrawn. If both IDs are given,
+        they must belong to the same record. Pass ``None`` as ``memory_id``
+        to name the record by ``record_id`` alone.
+
+        With bundled SQLite, keep the ``memory_id`` from the successful
+        reply for purge: it names the revision actually withdrawn. A retry
+        that says ``deleted=False`` does not recover a lost receipt. With a
+        custom provider that does not return the retired revision from its
+        write, confirm that revision before purging.
+        """
+        if memory_id is None and record_id is None:
+            raise ValueError("forget_agent_memory needs a memory_id or a record_id")
+        params: dict[str, Any] = {"identity": identity}
+        if memory_id is not None:
+            params["memory_id"] = memory_id
+        if record_id is not None:
+            params["record_id"] = record_id
         if realm is not None:
             params["realm"] = realm
         raw = await self._runtime._rpc("meta/agent_memory/forget", params)
         return AgentMemoryForgetResult.from_dict(raw)
 
+    async def forget_agent_memory_in_scope(
+        self,
+        scope_kind: str,
+        memory_id: str,
+        *,
+        scope_key: str | None = None,
+        realm: str | None = None,
+    ) -> AgentMemoryForgetResult:
+        """Retire a memory record of a shared scope.
+
+        ``scope_kind`` is ``"mob"`` (``scope_key`` is the mob id) or
+        ``"realm"`` (no key). The record is tombstoned: no longer recalled,
+        injected or listed to agents; its text stays in the store until it
+        is purged. ``deleted`` is false for an unknown id, a record of
+        another scope, or a record already tombstoned. An identity's own
+        records are retired with :meth:`forget_agent_memory`.
+        """
+        scope: dict[str, Any] = {"kind": scope_kind}
+        if scope_key is not None:
+            scope["key"] = scope_key
+        params: dict[str, Any] = {"scope": scope, "memory_id": memory_id}
+        if realm is not None:
+            params["realm"] = realm
+        raw = await self._runtime._rpc("meta/agent_memory/forget_in_scope", params)
+        return AgentMemoryForgetResult.from_dict(raw)
+
+    async def purge_agent_memory(
+        self,
+        scope_kind: str,
+        memory_id: str,
+        *,
+        scope_key: str | None = None,
+        realm: str | None = None,
+    ) -> AgentMemoryPurgeResult:
+        """Blank the content of a tombstoned memory record, for good.
+
+        ``scope_kind`` is ``"identity"`` (``scope_key`` is the identity),
+        ``"mob"`` (the mob id) or ``"realm"`` (no key). The record must be
+        tombstoned first (forget it); a record in any other state is
+        refused. Its title, description, body and tags are blanked, and so
+        are the earlier versions it replaced; the rows stay, tombstoned.
+        Copies made from the record (a promotion, a derived record), any
+        proposal made from it and session transcripts are not touched.
+        """
+        params: dict[str, Any] = {"memory_id": memory_id}
+        if scope_kind == "identity":
+            # An identity's record is named as forget names it.
+            params["identity"] = scope_key
+        else:
+            scope: dict[str, Any] = {"kind": scope_kind}
+            if scope_key is not None:
+                scope["key"] = scope_key
+            params["scope"] = scope
+        if realm is not None:
+            params["realm"] = realm
+        raw = await self._runtime._rpc("meta/agent_memory/purge", params)
+        return AgentMemoryPurgeResult.from_dict(raw)
+
+    async def list_agent_memory_verdicts(
+        self,
+        identity: str,
+        *,
+        realm: str | None = None,
+        cursor: str | None = None,
+        limit: int | None = None,
+    ) -> AgentMemoryVerdictsPage:
+        """List an identity's records under an open usage-audit verdict.
+
+        The memory steward's usage audit queues a ``dead_weight`` verdict on
+        a record that was put into turns while no reply depended on it. A
+        page holds at most ``limit`` records (1 to 32, 16 by default), the
+        one that has waited longest first; pass a page's ``next_cursor``
+        back as ``cursor`` to read on. Each record is whole, with its usage
+        figures and its open verdicts.
+
+        A verdict's ``rationale`` is model-written text over transcripts
+        that can include untrusted content: treat it as untrusted where it
+        is shown to an agent.
+        """
+        params: dict[str, Any] = {"identity": identity}
+        if realm is not None:
+            params["realm"] = realm
+        if cursor is not None:
+            params["cursor"] = cursor
+        if limit is not None:
+            params["limit"] = limit
+        raw = await self._runtime._rpc("meta/agent_memory/verdicts", params)
+        return AgentMemoryVerdictsPage.from_dict(raw)
+
+    async def keep_agent_memory(
+        self,
+        identity: str,
+        record_id: str,
+        *,
+        reason: str,
+        resolver: str | None = None,
+        realm: str | None = None,
+    ) -> AgentMemoryKeepResult:
+        """Answer that an identity's record is kept, and say why.
+
+        Every open ``dead_weight`` verdict on the record's current version
+        is settled with ``reason`` (at most 400 bytes). ``record_id`` names
+        the record; any of its versions' ids names it. ``resolver`` says
+        who is recorded as having answered: ``"application"`` (the default)
+        or ``"member"``, the agent ``identity`` names. ``kept`` is false
+        when the id names no record of the identity with a current version.
+        A keep recorded as the member's is not applied while what that
+        identity writes is held for review: ``kept`` is false, nothing is
+        settled and ``not_applied`` says why. The application's keep is
+        always applied.
+        An update or a forget of the record settles its verdicts too.
+        """
+        params: dict[str, Any] = {
+            "identity": identity,
+            "record_id": record_id,
+            "reason": reason,
+        }
+        if resolver is not None:
+            params["resolver"] = resolver
+        if realm is not None:
+            params["realm"] = realm
+        raw = await self._runtime._rpc("meta/agent_memory/keep", params)
+        return AgentMemoryKeepResult.from_dict(raw)
+
     async def update_agent_memory(
         self,
         identity: str,
-        memory_id: str,
+        memory_id: str | None,
         *,
         title: str,
         body: str,
         tags: list[str] | None = None,
         realm: str | None = None,
+        record_id: str | None = None,
+        review_by_ms: int | None = None,
+        clear_review_by: bool = False,
     ) -> AgentMemoryUpdateResult:
         """Supersede a durable memory record within its lineage.
 
         The new title/body/tags become the active record; the prior record
-        stays retrievable with provenance and is no longer recalled.
+        stays retrievable with provenance and is no longer recalled. With
+        the bundled store the new record keeps what the call cannot name: the
+        kind and the description of the one it replaces, the tag that records
+        how an agent learned the fact, and, while the body is unchanged, the
+        evidence and the verification claim that back it.
+
+        ``memory_id`` names the active version to replace. ``record_id``
+        names the record: its active version is edited, whichever version's
+        id is given. Name the record by one of them; pass ``None`` as
+        ``memory_id`` to name it by ``record_id`` alone. The result's
+        ``memory_id`` is the new version's id and its ``record_id`` the
+        record's, which stays the same across updates.
+
+        The record's review-by time stays as it is unless the call names
+        it: ``review_by_ms`` sets or moves it (milliseconds since the Unix
+        epoch) and ``clear_review_by=True`` clears it; naming both is
+        refused before anything is sent. The record is updated first and its
+        time second: the result's ``review_by_ms`` is the time the record
+        holds after a call that set or moved it, and where the time could
+        not be stored the update stands and ``review_by_not_stored`` says
+        why (``review_by_not_stored_kind`` is the reason as a token).
         """
+        if memory_id is None and record_id is None:
+            raise ValueError("update_agent_memory needs a memory_id or a record_id")
+        if review_by_ms is not None and clear_review_by:
+            raise ValueError(
+                "update_agent_memory takes a review_by_ms or clear_review_by, not both"
+            )
         params: dict[str, Any] = {
             "identity": identity,
-            "memory_id": memory_id,
             "title": title,
             "body": body,
         }
+        if memory_id is not None:
+            params["memory_id"] = memory_id
+        if record_id is not None:
+            params["record_id"] = record_id
         if realm is not None:
             params["realm"] = realm
         if tags is not None:
             params["tags"] = list(tags)
+        if review_by_ms is not None:
+            params["review_by_ms"] = review_by_ms
+        elif clear_review_by:
+            params["review_by_ms"] = None
         raw = await self._runtime._rpc("meta/agent_memory/update", params)
         return AgentMemoryUpdateResult.from_dict(raw)
 
@@ -4542,6 +5079,9 @@ class MobHandle:
 
         ``tier`` is ``"working_set"`` (default; top-K ranked plus the
         recent/unranked slice) or ``"full"``; ``k`` bounds the working set.
+        A row of a record that holds a review-by time carries it as
+        ``review_by_ms``, and the rows of records past their time come after
+        the others.
         """
         params: dict[str, Any] = {"identity": identity}
         if realm is not None:
@@ -4552,6 +5092,30 @@ class MobHandle:
             params["k"] = k
         raw = await self._runtime._rpc("meta/agent_memory/manifest", params)
         return list(AgentMemoryManifestResult.from_dict(raw).records)
+
+    async def pending_agent_memory_promotions(
+        self,
+        *,
+        realm: str | None = None,
+    ) -> list[PendingMemoryPromotion]:
+        """List the promotions into shared memory that wait on a gate.
+
+        A steward dream that judges a note fit for a mob's shared memory
+        raises a gate; the promotion is committed only when the gate is
+        approved (:meth:`gating_decide`, as the approver the gate names
+        where it names one). Each entry carries the gate's id, the approver
+        it names and its deadline, the steward's rationale and the source
+        whole, oldest first. A timeout approves nothing.
+
+        The sources and rationales are content agents wrote, possibly from
+        sessions that read untrusted material: show them as data, and do
+        not paste them into an agent's ordinary input.
+        """
+        params: dict[str, Any] = {}
+        if realm is not None:
+            params["realm"] = realm
+        raw = await self._runtime._rpc("meta/agent_memory/pending_promotions", params)
+        return list(PendingMemoryPromotionsResult.from_dict(raw).promotions)
 
     async def call_tool(
         self, module_id: str, tool: str, arguments: dict[str, Any] | None = None
@@ -4886,23 +5450,18 @@ class MobHandle:
         return RediscoverReport.from_dict(raw)
 
     async def reconcile_edges(self) -> ReconcileEdgesReport:
-        """Converge the definition's declared peer wiring on the live roster.
+        """Reconcile dynamic peer wiring and report the targeted pairs and changes.
 
-        The desired edges come from mob.toml's ``[wiring]`` block
-        (``auto_wire_orchestrator`` and ``role_wiring``), which the gateway
-        installs by itself; there is no builder knob to set. Wire and unwire
-        operations are applied so the live topology matches it, and the report
-        names them.
-
-        When it is needed: after ``runtime.reconcile()`` or an identity-first
-        boot, and only when the definition declares ``auto_wire_orchestrator``
-        or ``role_wiring``. Those restore paths embody identities concurrently
-        and do not converge the declared edges themselves, so the wiring is
-        otherwise bring-up-order dependent. ``ensure_member`` already runs this
-        after every successful materialization, so it is redundant there. With
-        no declared wiring the report is empty. Host ``topology_provider``
-        edges are converged by the identity plane on every restore and are not
-        this call's concern.
+        ``desired_edges`` is not a list of all live connections. On a classic
+        gateway, each successful worker-plane ensure reconciles declared wiring
+        regardless of spawn order. The definition policy unwires only edges it
+        wired itself; it does not claim a pair already wired by the host.
+        On an identity-first gateway, the dynamic input comes from the host
+        topology provider (or the identity runtime’s current desired edges)
+        together with operator topology changes. It can be empty even when
+        members are connected by ``role_wiring``. Read ``wired_to`` from
+        the member snapshot returned by ``await handle.get_member(member_id)``
+        for the recorded peers.
         """
         raw = await self._runtime._rpc("meta/reconcile_edges")
         return ReconcileEdgesReport.from_dict(raw)
@@ -4915,11 +5474,19 @@ class MobHandle:
         content: list[dict[str, Any]] | None = None,
         attachments: list[Any] | None = None,
         handling_mode: str | None = None,
+        member_mob_id: str | None = None,
     ) -> SendMessageResult:
         """Send a message to a mob member and return the accepting session.
 
         Args:
             member_id: Target member ID.
+            member_mob_id: The mob the member sits in, when that is a mob a
+                member of this mob made with its own tools (``mob_create``):
+                the members such tools seat sit there. A mob no member of
+                this mob made is refused (``foreign_mob_target``). It does
+                not combine with ``attachments``: the upload door takes
+                no member's mob, so the two together raise ``ValueError``
+                before anything is sent.
             message: Plain text message (simple path).
             content: Multimodal content blocks, e.g.
                 ``[{"type": "text", "text": "describe this"},
@@ -4930,7 +5497,14 @@ class MobHandle:
         ``content`` takes precedence so multimodal callers are not shadowed by
         stale text.
         """
+        if member_mob_id is not None and attachments:
+            raise ValueError(
+                "attachments and member_mob_id cannot be sent together: "
+                "the upload door takes no member's mob"
+            )
         params: dict[str, Any] = {"member_id": member_id}
+        if member_mob_id is not None:
+            params["member_mob_id"] = member_mob_id
         if handling_mode is not None:
             params["handling_mode"] = handling_mode
         uploads = [_normalize_upload_item(item, idx) for idx, item in enumerate(attachments or [])]
@@ -5229,6 +5803,52 @@ class MobHandle:
         """Retire a member (transition to retiring state)."""
         await self._runtime._rpc("meta/retire_member", {"member_id": member_id})
 
+    async def release_member(
+        self,
+        member_id: str,
+        *,
+        member_mob_id: str | None = None,
+        expected_session_id: str | None = None,
+    ) -> MemberReleaseResult:
+        """Release a plain mob member (``meta/release_member``).
+
+        The host closes the member's live session while it is idle. The
+        member stays seated on the same session at the same generation, and
+        its next delivery wakes it there with its history. This is how a host
+        recovers a member whose sends are refused because the member that
+        seated it was retired or released (``RpcError.data["kind"] ==
+        "member_operation_owner_ended"``): release it, then send its work
+        again.
+
+        A refusal is an :class:`RpcError` that keeps the host's typed
+        ``data``: ``mob_lifecycle_operation_pending`` with ``retryable`` and
+        ``authority_retained`` true while the member has work in flight (call
+        again when it is idle), and ``release_member_long_term_agent`` for a
+        long-term agent, which is released by ``retire``.
+
+        ``member_mob_id`` names the mob the member sits in when that is a mob
+        a member of this mob made with its own tools (``mob_create``): the
+        members such tools seat sit there, and no request reaches them by
+        ``mob_id``. A mob no member of this mob made is refused
+        (``foreign_mob_target``).
+
+        ``expected_session_id`` makes the release conditional: the member is
+        released only while it is on exactly that session. When it is not
+        (another member holds the name now, or nobody does), the call
+        releases nobody and does nothing else, and answers ``release ==
+        "stale"``. A match is a release in its own right, not evidence of an
+        earlier one. A refusal of such a release is never a reason to ask
+        again without ``expected_session_id``: that would release whoever
+        holds the name.
+        """
+        params: dict[str, Any] = {"member_id": member_id}
+        if member_mob_id is not None:
+            params["member_mob_id"] = member_mob_id
+        if expected_session_id is not None:
+            params["expected_session_id"] = expected_session_id
+        raw = await self._runtime._rpc("meta/release_member", params)
+        return MemberReleaseResult.from_dict(raw if isinstance(raw, dict) else {})
+
     async def respawn_member(self, member_id: str) -> None:
         """Respawn a member (replace with fresh instance).
 
@@ -5345,7 +5965,13 @@ class MobHandle:
         approver_id: str,
         **kwargs: Any,
     ) -> GatingDecisionResult:
-        """Approve or reject a pending gating action."""
+        """Approve or reject a pending gating action.
+
+        A request that names an approver takes that approver's decision
+        only. A decision made as another id is refused with an
+        :class:`RpcError` whose ``data`` is ``{"kind": "approver_mismatch"}``:
+        tell the refusal apart by that kind, not by the message.
+        """
         params: dict[str, Any] = {
             "pending_id": pending_id,
             "decision": decision,
@@ -5406,8 +6032,12 @@ class MobHandle:
         holds one entry per answered question, a :class:`GatingQuestionAnswer`
         or its wire form ``{"question_id", "answer"}``; at least one is
         needed, and a question left out reaches the agent as ``unanswered``.
-        The gateway refuses an invalid answer set and a set that is no longer
-        open as invalid params.
+        The gateway refuses a set that is no longer open as invalid params.
+        A request for an open set that is at fault in one field raises
+        :class:`DecisionFieldInvalidError`, which names the field (for one
+        answer, the question it answers) and the rule it breaks: nothing
+        was decided, and the same ``pending_id`` takes the corrected
+        request.
         """
         wire_answers = [
             answer.to_wire() if isinstance(answer, GatingQuestionAnswer) else dict(answer)
@@ -5450,6 +6080,48 @@ class MobHandle:
         )
         return GatingQuestionSetResult.from_dict(raw)
 
+    async def gating_alerts(self) -> list[GatingAlert]:
+        """List the open alerts agents raised with ``alert_user``
+        (``meta/gating/alerts``).
+
+        An alert is not part of :meth:`gating_pending` and not part of
+        :meth:`gating_questions`. Acknowledge one with
+        :meth:`gating_acknowledge`; an alert nobody acknowledges ends
+        ``timed_out`` at its deadline. A gateway older than alerts answers
+        method not found.
+        """
+        raw = await self._runtime._rpc("meta/gating/alerts")
+        entries = raw.get("alerts", []) if isinstance(raw, dict) else []
+        return [GatingAlert.from_dict(e) for e in entries]
+
+    async def gating_acknowledge(
+        self,
+        pending_id: str,
+        *,
+        approver_id: str,
+        presented_digest: str,
+    ) -> GatingAlertResult:
+        """Acknowledge an open alert (``meta/gating/decide`` with
+        ``approve`` and nothing to answer): the agent that raised it is then
+        told once that the alert was acknowledged and when, never by whom.
+
+        ``presented_digest`` is the alert's ``subject_digest``. An alert
+        takes no other decision: there is no call that rejects one. The
+        gateway refuses an alert that is no longer open as invalid params,
+        and a request for an open alert that is at fault in one field with
+        :class:`DecisionFieldInvalidError`.
+        """
+        raw = await self._runtime._rpc(
+            "meta/gating/decide",
+            {
+                "pending_id": pending_id,
+                "decision": "approve",
+                "approver_id": approver_id,
+                "presented_digest": presented_digest,
+            },
+        )
+        return GatingAlertResult.from_dict(raw)
+
     async def gating_audit(self, limit: int = 100) -> list[GatingAuditEntry]:
         """Query the gating audit log."""
         raw = await self._runtime._rpc("meta/gating/audit", {"limit": limit})
@@ -5473,8 +6145,8 @@ class MobHandle:
         """One page of durable decisions, in decision id order.
 
         Before the gateway answers, it writes one ``meta/decisions/notice``
-        for each open decision of the page it has not noticed on this
-        connection (see :meth:`MetaRuntime.on_decision_notice`), and presents
+        for each open decision of the page that no list on this connection
+        has noticed yet (see :meth:`MetaRuntime.on_decision_notice`), and presents
         to the stdio operator those the approver map lets it decide. The
         answer carries ``decisions``, ``statuses``, ``unreadable`` and
         ``next_after``.
@@ -5513,14 +6185,25 @@ class MobHandle:
         return await self._runtime._rpc("meta/decisions/rendering", params)
 
     async def decisions_present(
-        self, decision_id: str, presentation: Mapping[str, Any]
+        self, decision_id: str, presentation: DecisionPresentation | Mapping[str, Any]
     ) -> dict[str, Any]:
         """Record what the host presenter showed on its channel: the
         audience, the subject digest, the parts shown, the channel and
-        message references, and the host clock reading ``at_ms``."""
+        message references, and the host clock reading ``at_ms``.
+
+        ``presentation`` is a :class:`DecisionPresentation`, which was
+        checked when it was built, or a mapping in the gateway's own request
+        shape, which is sent as it is and read by the gateway alone."""
         return await self._runtime._rpc(
             "meta/decisions/present",
-            {"decision_id": decision_id, "presentation": dict(presentation)},
+            {
+                "decision_id": decision_id,
+                "presentation": (
+                    presentation.to_dict()
+                    if isinstance(presentation, DecisionPresentation)
+                    else dict(presentation)
+                ),
+            },
         )
 
     async def decisions_withdraw(self, decision_id: str) -> dict[str, Any]:
@@ -5635,16 +6318,34 @@ class MobHandle:
         return WorkGraphGoalResult.from_dict(raw)
 
     async def workgraph_create(self, title: str, **kwargs: Any) -> WorkGraphItem:
-        """Create a new WorkGraph item."""
+        """Create a new WorkGraph item.
+
+        On a finish-by ``ContractMismatchError``, use ``returned_item_id``
+        with ``workgraph_get`` to inspect the possibly committed item instead
+        of repeating create. The error preserves a valid returned revision too.
+        """
         params: dict[str, Any] = {"title": title, **kwargs}
         raw = await self._runtime._rpc("meta/workgraph/create", params)
         item_data = raw.get("item", raw) if isinstance(raw, dict) else raw
+        if "finish_by" in params:
+            _verify_finish_by(params["finish_by"], item_data)
         return WorkGraphItem.from_dict(item_data)
 
     async def workgraph_update(
         self, id: str, expected_revision: int, **kwargs: Any
     ) -> WorkGraphItem:
-        """Update a WorkGraph item's mutable fields (CAS via ``expected_revision``)."""
+        """Update a WorkGraph item's mutable fields (CAS via ``expected_revision``).
+
+        ``finish_by`` omitted or None keeps it. Use
+        ``{"op": "set", "value": "<RFC3339>"}`` to set the nonoperative
+        target, or ``{"op": "clear"}`` to clear it. The helper checks only
+        that the returned item carries a target after a set and none after a
+        clear (it reads no timestamp), and raises ``ContractMismatchError`` if
+        the gateway did not apply it. The mutation may already have committed;
+        it is not retried.
+        Read the error's ``returned_item_id`` with ``workgraph_get`` when present.
+        Terminal items are refused by the gateway before this check.
+        """
         params: dict[str, Any] = {
             "id": id,
             "expected_revision": expected_revision,
@@ -5652,6 +6353,8 @@ class MobHandle:
         }
         raw = await self._runtime._rpc("meta/workgraph/update", params)
         item_data = raw.get("item", raw) if isinstance(raw, dict) else raw
+        if "finish_by" in params:
+            _verify_finish_by(params["finish_by"], item_data, update=True)
         return WorkGraphItem.from_dict(item_data)
 
     async def workgraph_claim(
@@ -5669,8 +6372,7 @@ class MobHandle:
             **kwargs,
         }
         raw = await self._runtime._rpc("meta/workgraph/claim", params)
-        item_data = raw.get("item", raw) if isinstance(raw, dict) else raw
-        return WorkGraphItem.from_dict(item_data)
+        return WorkGraphItem.written(raw)
 
     async def workgraph_release(
         self, id: str, expected_revision: int, **kwargs: Any
@@ -5682,8 +6384,7 @@ class MobHandle:
             **kwargs,
         }
         raw = await self._runtime._rpc("meta/workgraph/release", params)
-        item_data = raw.get("item", raw) if isinstance(raw, dict) else raw
-        return WorkGraphItem.from_dict(item_data)
+        return WorkGraphItem.written(raw)
 
     async def workgraph_close(
         self, id: str, expected_revision: int, **kwargs: Any
@@ -5695,8 +6396,7 @@ class MobHandle:
             **kwargs,
         }
         raw = await self._runtime._rpc("meta/workgraph/close", params)
-        item_data = raw.get("item", raw) if isinstance(raw, dict) else raw
-        return WorkGraphItem.from_dict(item_data)
+        return WorkGraphItem.written(raw)
 
     async def workgraph_block(
         self, id: str, expected_revision: int, **kwargs: Any
@@ -5708,8 +6408,7 @@ class MobHandle:
             **kwargs,
         }
         raw = await self._runtime._rpc("meta/workgraph/block", params)
-        item_data = raw.get("item", raw) if isinstance(raw, dict) else raw
-        return WorkGraphItem.from_dict(item_data)
+        return WorkGraphItem.written(raw)
 
     async def workgraph_link(
         self, kind: str, from_id: str, to_id: str, **kwargs: Any
@@ -5740,8 +6439,7 @@ class MobHandle:
             **kwargs,
         }
         raw = await self._runtime._rpc("meta/workgraph/evidence/add", params)
-        item_data = raw.get("item", raw) if isinstance(raw, dict) else raw
-        return WorkGraphItem.from_dict(item_data)
+        return WorkGraphItem.written(raw)
 
     async def workgraph_escalate_policy(
         self,
@@ -5764,21 +6462,34 @@ class MobHandle:
             **kwargs,
         }
         raw = await self._runtime._rpc("meta/workgraph/policy/escalate", params)
-        item_data = raw.get("item", raw) if isinstance(raw, dict) else raw
-        return WorkGraphItem.from_dict(item_data)
+        return WorkGraphItem.written(raw)
 
     async def workgraph_goal_create(
         self, title: str, target: dict[str, Any], **kwargs: Any
     ) -> WorkGraphGoalResult:
         """Create a goal work item plus its attention binding.
 
-        ``target`` is ``{"kind": "session", "session_id": ...}``,
-        ``{"kind": "identity", "identity": ...}`` (lowered server-side to an
-        owner key against the runtime's mob id), or
-        ``{"kind": "owner", "owner_key": {"kind": ..., "id": ...}}``.
+        ``target`` is one of three forms, each naming something different.
+        ``{"kind": "identity", "identity": name}`` takes an identity's name
+        and names the member seated for it in the runtime's mob (the gateway
+        stores that member's owner key; a name beginning with ``mk--`` is
+        refused). ``{"kind": "session", "session_id": ...}`` takes a session
+        id. ``{"kind": "owner", "owner_key": {"kind": ..., "id": ...}}``
+        takes an owner key and stores it as written; a member's key is
+        ``mob/<mob_id>/agent/<member_id>``. Read the stored target from the
+        result's ``attention.target``. The refusal of a target that is a
+        member private to a person names the member by its member id
+        (``data.member``, the encoded form ``mk--...`` for a name that is
+        not a valid member id as written), not by the name sent.
+        On a finish-by ``ContractMismatchError``, read ``returned_item_id``
+        with ``workgraph_get`` when present instead of repeating goal creation;
+        the item and its attention binding may already have committed.
         """
         params: dict[str, Any] = {"title": title, "target": target, **kwargs}
         raw = await self._runtime._rpc("meta/workgraph/goal/create", params)
+        if "finish_by" in params:
+            item_data = raw.get("item") if isinstance(raw, dict) else None
+            _verify_finish_by(params["finish_by"], item_data)
         return WorkGraphGoalResult.from_dict(raw)
 
     async def workgraph_goal_confirm(
@@ -5868,6 +6579,428 @@ class MobHandle:
         raw = await self._runtime._rpc("meta/workgraph/attention/prune", params)
         pruned = raw.get("pruned", 0) if isinstance(raw, dict) else 0
         return int(pruned)
+
+    # -----------------------------------------------------------------
+    # Work orders: meta/workgraph/orders/* and meta/workgraph/exchanges/*
+    # -----------------------------------------------------------------
+
+    async def workgraph_orders_offer(
+        self,
+        operation_key: str,
+        offer: WorkOrderOffer | Mapping[str, Any],
+    ) -> WorkOrderOutcome:
+        """Offer a work order as the host, exactly once under
+        ``operation_key`` (``meta/workgraph/orders/offer``).
+
+        ``offer`` is a :class:`~meerkat_meta.work_orders.WorkOrderOffer`
+        (``WorkOrderOffer.transfer(...)``, ``WorkOrderOffer.assign(...)``)
+        or Core's offer request as a mapping. Its acceptor is a member of
+        this handle's mob by name, or Core's designation of another owner
+        of this graph.
+
+        ``operation_key`` is yours and required: the SDK never makes one.
+        The same key and offer again answer ``replayed`` with the first
+        receipt and write nothing, so a retry after a lost answer passes
+        the key of the first attempt; the same key with another offer
+        answers ``conflict``. A refused offer writes nothing and records no
+        key: the same key is a new attempt later.
+
+        Raises :class:`~meerkat_meta.errors.WorkOrderRefusedError` for a
+        refusal. Every failure on the acceptor's side is the one refusal
+        ``authority_not_live``.
+        """
+        params = work_order_offer_params(offer)
+        params["operation_key"] = _work_order_operation_key(operation_key)
+        raw = await self._runtime._rpc("meta/workgraph/orders/offer", params)
+        return WorkOrderOutcome.from_dict(raw)
+
+    async def _workgraph_order_input(
+        self,
+        method: str,
+        operation_key: str,
+        order_id: str,
+        expected_version: int,
+        members: dict[str, Any],
+    ) -> WorkOrderOutcome:
+        """One keyed input on an order that exists. The method names the
+        input's kind; ``members`` are the input's own, beside the key, the
+        order and the version that was read."""
+        key = _work_order_operation_key(operation_key)
+        if not isinstance(order_id, str):
+            raise TypeError("order_id must be a string")
+        if isinstance(expected_version, bool) or not isinstance(expected_version, int):
+            raise TypeError("expected_version must be an integer")
+        if expected_version < 0:
+            raise ValueError("expected_version must not be negative")
+        params: dict[str, Any] = {
+            "operation_key": key,
+            "order_id": order_id,
+            "expected_version": expected_version,
+            **members,
+        }
+        raw = await self._runtime._rpc(method, params)
+        return WorkOrderOutcome.from_dict(raw)
+
+    async def workgraph_orders_withdraw(
+        self,
+        operation_key: str,
+        order_id: str,
+        expected_version: int,
+        *,
+        reason: str | Mapping[str, Any] | None = None,
+        extra: Mapping[str, Any] | None = None,
+    ) -> WorkOrderOutcome:
+        """Withdraw an order the host offered, exactly once under
+        ``operation_key`` (``meta/workgraph/orders/withdraw``).
+
+        ``expected_version`` is the order's ``version`` as it was read: an
+        order that moved since refuses ``stale_order_version``, whose
+        details carry ``current``. ``reason`` says why, if stated: a note,
+        or a reason object
+        (:func:`~meerkat_meta.work_orders.work_order_reason`).
+        ``operation_key`` is yours and required, as for
+        :meth:`workgraph_orders_offer`. Only the order's offerer withdraws
+        it: its acceptor is refused ``not_offerer``, and a caller that is
+        no party of the order ``order_not_found``.
+        """
+        return await self._workgraph_order_input(
+            "meta/workgraph/orders/withdraw",
+            operation_key,
+            order_id,
+            expected_version,
+            work_order_input_params(reason=reason, extra=extra),
+        )
+
+    async def workgraph_orders_accept(
+        self,
+        operation_key: str,
+        order_id: str,
+        expected_version: int,
+        *,
+        extra: Mapping[str, Any] | None = None,
+    ) -> WorkOrderOutcome:
+        """Accept an order offered to the host, exactly once under
+        ``operation_key`` (``meta/workgraph/orders/accept``).
+
+        The caller must be the order's intended acceptor: find such orders
+        with ``workgraph_orders_pending("acceptor")``. The order's offerer
+        is refused ``not_intended_acceptor``, and a caller that is no
+        party of the order ``order_not_found``. The acceptance of a
+        transfer moves the whole item to the acceptor; of an assign it
+        creates the proposed item with the acceptor's claim. An offer that
+        has run out refuses ``offer_expired``, and an item that moved past
+        the offered revision ``item_revision_moved``.
+
+        This call accepts for the host as a principal. A mob member accepts
+        its own orders through its tools, bound to its seat: no call speaks
+        for a member.
+        """
+        return await self._workgraph_order_input(
+            "meta/workgraph/orders/accept",
+            operation_key,
+            order_id,
+            expected_version,
+            work_order_input_params(extra=extra),
+        )
+
+    async def workgraph_orders_decline(
+        self,
+        operation_key: str,
+        order_id: str,
+        expected_version: int,
+        reason: str | Mapping[str, Any],
+        *,
+        extra: Mapping[str, Any] | None = None,
+    ) -> WorkOrderOutcome:
+        """Decline an order offered to the host, exactly once under
+        ``operation_key`` (``meta/workgraph/orders/decline``).
+
+        ``reason`` says why: a note for the offerer, or a reason object
+        (:func:`~meerkat_meta.work_orders.work_order_reason`; an empty one
+        states nothing). The caller must be the order's intended acceptor,
+        as for :meth:`workgraph_orders_accept`.
+        """
+        if reason is None:
+            raise TypeError("reason is required: a note or a reason object")
+        return await self._workgraph_order_input(
+            "meta/workgraph/orders/decline",
+            operation_key,
+            order_id,
+            expected_version,
+            work_order_input_params(reason=reason, extra=extra),
+        )
+
+    async def workgraph_orders_close(
+        self,
+        operation_key: str,
+        order_id: str,
+        expected_version: int,
+        outcome: str,
+        *,
+        evidence: Sequence[str | Mapping[str, Any]] | None = None,
+        reason: str | Mapping[str, Any] | None = None,
+        result: str | None = None,
+        extra: Mapping[str, Any] | None = None,
+    ) -> WorkOrderOutcome:
+        """Close an accepted order the host holds, exactly once under
+        ``operation_key`` (``meta/workgraph/orders/close``).
+
+        ``outcome`` is ``completed``, ``failed`` or ``cancelled``
+        (``handed_over`` cannot be requested: a successor order's
+        acceptance records it). ``completed`` needs ``evidence``
+        (``evidence_required`` otherwise): each entry is the id of evidence
+        already recorded on the subject item, or an evidence object; an id
+        the item does not hold refuses ``evidence_unknown``. ``reason``
+        says why, for an unsuccessful closure. ``result`` is a text for
+        the other party, read as the closure's ``result``: Core takes it
+        only with the outcome ``completed``, and answers invalid input
+        otherwise; it is sent only when given, and one that is empty is
+        refused here. It is part of what the key stands for. The caller
+        must be the order's holder: the acceptor of an accepted order.
+        """
+        if not isinstance(outcome, str):
+            raise TypeError("outcome must be a string")
+        return await self._workgraph_order_input(
+            "meta/workgraph/orders/close",
+            operation_key,
+            order_id,
+            expected_version,
+            work_order_input_params(
+                outcome=outcome, evidence=evidence, reason=reason, result=result, extra=extra
+            ),
+        )
+
+    async def workgraph_orders_sever(
+        self,
+        operation_key: str,
+        order_id: str,
+        expected_version: int,
+        *,
+        reason: str | Mapping[str, Any] | None = None,
+        extra: Mapping[str, Any] | None = None,
+    ) -> WorkOrderOutcome:
+        """End an accepted order whose holder is gone, exactly once under
+        ``operation_key`` (``meta/workgraph/orders/sever``).
+
+        It ends nothing a live holder holds: while the holder sits in the
+        seat the order pinned and holds the item, the sever refuses
+        ``order_state_mismatch`` and writes nothing. It commits once the
+        host knows that seat has ended (the member was reset, respawned or
+        retired) or the holder's claim on the item is gone. What the commit
+        records follows from what it finds, never from the request: the
+        receipt's ``input`` is ``sever`` or ``lapse``, and the order's
+        state ``severed`` or ``lapsed``.
+
+        The order's offerer may ask it, and so may an operator of the host:
+        the host's own connection, which this call uses, is one (read the
+        order's version with :meth:`workgraph_orders_get` first). Without
+        that standing a caller that is no party of the order is answered
+        ``order_not_found``, as for an order that does not exist.
+        """
+        return await self._workgraph_order_input(
+            "meta/workgraph/orders/sever",
+            operation_key,
+            order_id,
+            expected_version,
+            work_order_input_params(reason=reason, extra=extra),
+        )
+
+    async def workgraph_orders_get(
+        self, order_id: str, *, exchange: str | None = None
+    ) -> WorkOrderRead:
+        """Read one order by its id (``meta/workgraph/orders/get``).
+
+        An order the caller is no party of answers exactly like one that
+        does not exist (the refusal ``order_not_found``), except for an
+        operator of the host, which reads any one order of the mob by its
+        id. The host's own connection, which this call uses, is one: that
+        is how the host reads the version a sever states for an order it
+        is no party of. The exception is this call's alone:
+        :meth:`workgraph_orders_list` and :meth:`workgraph_orders_pending`
+        list only the orders the caller is a party of. The key and digest
+        of an input are in the read's decisions only where the reader made
+        the input.
+
+        ``exchange`` names a pair the caller follows (see
+        :meth:`workgraph_orders_pairs`), at the handle of the pair's
+        offering mob: the read is then of an order that mob sent under
+        the pair, reduced to what the other side of the pair is told, and
+        it says ``not_yet_carried`` where the host has not carried the
+        offer yet. It is sent only when given. A pair the caller does not
+        follow here is answered exactly as a pair that does not exist.
+        """
+        if not isinstance(order_id, str):
+            raise TypeError("order_id must be a string")
+        params: dict[str, Any] = {"order_id": order_id}
+        if exchange is not None:
+            if not isinstance(exchange, str):
+                raise TypeError("exchange must be a string: a pair's id")
+            params["exchange"] = exchange
+        raw = await self._runtime._rpc("meta/workgraph/orders/get", params)
+        return WorkOrderRead.from_dict(raw)
+
+    async def workgraph_orders_list(
+        self,
+        *,
+        namespace: str | None = None,
+        mine: str | None = None,
+        acceptor: Mapping[str, Any] | None = None,
+        offerer: Mapping[str, Any] | None = None,
+        item_id: str | None = None,
+        parent_item_id: str | None = None,
+        exchange: str | None = None,
+        counterpart_order: str | None = None,
+        states: Sequence[str] | None = None,
+        limit: int | None = None,
+        cursor: str | None = None,
+        extra: Mapping[str, Any] | None = None,
+    ) -> WorkOrderPage:
+        """List the host's orders through Core's filter
+        (``meta/workgraph/orders/list``).
+
+        ``mine`` selects the orders in which the caller itself plays that
+        part (``offerer``, ``acceptor``, ``holder``); ``acceptor`` and
+        ``offerer`` select by designation; ``states`` by stored state
+        (every state when absent). ``cursor`` continues after an earlier
+        page's ``next_cursor``. ``extra`` holds any further member of
+        Core's filter. The realm is the runtime's own: a filter that names
+        ``realm_id`` raises ``ValueError`` and sends nothing.
+
+        ``exchange`` names a pair. At the handle of the pair's offering
+        mob, a list that names a pair the caller follows (see
+        :meth:`workgraph_orders_pairs`) and selects by nothing else lists
+        the orders that mob sent under the pair, each reduced to what the
+        other side of the pair is told; the page's ``not_yet_carried``
+        then names those among them the host has not carried yet. A
+        filter that selects by anything else beside the pair is served as
+        the caller's own list.
+        """
+        params = work_order_filter_params(
+            namespace=namespace,
+            mine=mine,
+            acceptor=acceptor,
+            offerer=offerer,
+            item_id=item_id,
+            parent_item_id=parent_item_id,
+            exchange=exchange,
+            counterpart_order=counterpart_order,
+            states=states,
+            limit=limit,
+            cursor=cursor,
+            extra=extra,
+        )
+        raw = await self._runtime._rpc("meta/workgraph/orders/list", params)
+        return WorkOrderPage.from_dict(raw)
+
+    async def workgraph_orders_pending(
+        self,
+        role: str | None = None,
+        *,
+        namespace: str | None = None,
+        acceptor: Mapping[str, Any] | None = None,
+        offerer: Mapping[str, Any] | None = None,
+        item_id: str | None = None,
+        parent_item_id: str | None = None,
+        exchange: str | None = None,
+        counterpart_order: str | None = None,
+        limit: int | None = None,
+        cursor: str | None = None,
+        extra: Mapping[str, Any] | None = None,
+    ) -> WorkOrderPage:
+        """List the host's orders that are still offered
+        (``meta/workgraph/orders/pending``).
+
+        ``role`` is the part the caller plays in them: ``offerer`` (offered
+        by it) or ``acceptor`` (offered to it: the orders it may accept or
+        decline). It is sent only when given; the gateway reads
+        ``offerer`` otherwise. The other arguments narrow the read as for
+        :meth:`workgraph_orders_list`; the gateway sets the part and the
+        state itself. An order listed here can have run out: read each
+        order's ``standing``.
+        """
+        params = work_order_filter_params(
+            namespace=namespace,
+            acceptor=acceptor,
+            offerer=offerer,
+            item_id=item_id,
+            parent_item_id=parent_item_id,
+            exchange=exchange,
+            counterpart_order=counterpart_order,
+            limit=limit,
+            cursor=cursor,
+            extra=extra,
+        )
+        if role is not None:
+            if not isinstance(role, str):
+                raise TypeError("role must be a string")
+            params["role"] = role
+        raw = await self._runtime._rpc("meta/workgraph/orders/pending", params)
+        return WorkOrderPage.from_dict(raw)
+
+    async def workgraph_orders_pairs(self) -> tuple[WorkOrderFollowedPair, ...]:
+        """List the pairs of the host's exchange in force that name this
+        handle's mob and that the caller follows
+        (``meta/workgraph/orders/pairs``).
+
+        A caller follows a pair where it may view both of its mobs; the
+        host's own connection, which this call uses, follows every pair.
+        Each pair comes with its id, the host's label for it, its two
+        mobs and the side this mob is on. The id is what
+        :meth:`workgraph_orders_list` and :meth:`workgraph_orders_get`
+        take as ``exchange``, at the handle of the pair's offering mob.
+        A caller that follows none reads an empty tuple, as on a host
+        that declared no pair. The call sends no params and writes
+        nothing.
+        """
+        raw = await self._runtime._rpc("meta/workgraph/orders/pairs", {})
+        return work_order_followed_pairs(raw)
+
+    async def workgraph_exchanges_get(self) -> WorkOrderExchange:
+        """Read the host's applied exchange declaration
+        (``meta/workgraph/exchanges/get``): its rows, and for each member a
+        row names as its acceptor whether an apply made in this load of its
+        mob pinned its seat, and why not otherwise.
+
+        The exchange is the host's own, one for all its mobs: every handle
+        reads the same one.
+        """
+        raw = await self._runtime._rpc("meta/workgraph/exchanges/get", {})
+        return WorkOrderExchange.from_dict(raw)
+
+    async def workgraph_exchanges_apply(
+        self,
+        declaration: str,
+        *,
+        revision: int | None = None,
+    ) -> WorkOrderExchange:
+        """Apply an exchange declaration and pin, for this load of its mob,
+        the seat each member a row names has now, as its acceptor or as
+        one that may offer under it (``meta/workgraph/exchanges/apply``).
+
+        ``declaration`` is the declaration as TOML text. ``revision``, when
+        given, must be the declaration's own revision: a guard against
+        applying another text than the one meant. The answer is the applied
+        declaration with ``outcome`` ``applied``, or ``unchanged`` for the
+        declaration that was applied already; either way its members are
+        pinned again, which is how a member seated after an apply, or a
+        mob loaded again, is reached.
+
+        Host call only: the gateway serves it on the host's connection and
+        on no other surface. Raises
+        :class:`~meerkat_meta.errors.WorkOrderExchangeError`: an older
+        revision or other content under the applied revision is
+        :class:`~meerkat_meta.errors.WorkOrderExchangeApplyRefusedError`,
+        and nothing changed.
+        """
+        if not isinstance(declaration, str):
+            raise TypeError("declaration must be the exchange declaration as TOML text")
+        params: dict[str, Any] = {"declaration": declaration}
+        if revision is not None:
+            if isinstance(revision, bool) or not isinstance(revision, int):
+                raise TypeError("revision must be an integer")
+            params["revision"] = revision
+        raw = await self._runtime._rpc("meta/workgraph/exchanges/apply", params)
+        return WorkOrderExchange.from_dict(raw)
 
     # -----------------------------------------------------------------
     # Mob announcements: meta/mob_announcements/*
@@ -7081,6 +8214,14 @@ class MobHandle:
                 )
             return info["comms_name"], info["peer_id"], info["address"], None
 
+        def wake_contact_of(info: dict[str, str]) -> dict[str, str] | None:
+            # The wake contact a gateway gives with a socket member's
+            # endpoint: four values, present together or not at all (an
+            # older gateway gives none, and none is passed on).
+            if by_socket and all(info.get(name) for name in _WAKE_CONTACT_KEYS):
+                return {name: info[name] for name in _WAKE_CONTACT_KEYS}
+            return None
+
         remote_name, remote_peer_id, remote_address, remote_key = describe(remote_info)
         local_name, local_peer_id, local_address, local_key = describe(local_info)
         # A side that is wired to this peer already is not this call's to
@@ -7092,6 +8233,7 @@ class MobHandle:
             remote_peer_id,
             remote_address,
             remote_pubkey_b64=remote_key,
+            remote_wake_contact=wake_contact_of(remote_info),
         )
         try:
             await remote_handle.wire_local(
@@ -7100,6 +8242,7 @@ class MobHandle:
                 local_peer_id,
                 local_address,
                 remote_pubkey_b64=local_key,
+                remote_wake_contact=wake_contact_of(local_info),
             )
         except Exception:
             if wired_before:
@@ -7196,6 +8339,7 @@ class MobHandle:
         remote_address: str,
         *,
         remote_pubkey_b64: str | None = None,
+        remote_wake_contact: Mapping[str, str] | None = None,
     ) -> None:
         """Wire a local member to a remote peer (local side only).
 
@@ -7232,6 +8376,13 @@ class MobHandle:
         well: the wire then needs no running member and starts none. Once
         both mobs hold the edge, a peer message to a member that is not
         running is handed to that member's own mob, which starts it.
+
+        ``remote_wake_contact`` is the peer mob's wake contact, for a peer
+        with a socket endpoint: the four ``wake_contact_*`` values of its
+        ``peer_info`` answer, passed on as they were given (all four, or
+        leave it out). With it, a message to that peer while it is not
+        built asks the contact once and the peer's mob builds it. The
+        contact gets no trust.
         """
         params: dict[str, str] = {
             "local_member_id": local_member_id,
@@ -7241,6 +8392,11 @@ class MobHandle:
         }
         if remote_pubkey_b64 is not None:
             params["remote_pubkey_b64"] = remote_pubkey_b64
+        if remote_wake_contact is not None:
+            # The four ``wake_contact_*`` values of the peer's ``peer_info``,
+            # passed on as they were given.
+            for name in _WAKE_CONTACT_KEYS:
+                params[f"remote_{name}"] = remote_wake_contact[name]
         await self._runtime._rpc("meta/cross_mob/wire_local", params)
 
     async def unwire_local(
@@ -7685,6 +8841,150 @@ class MobHandle:
         await self._runtime._rpc("meta/run_labels/delete", {"run_id": run_id})
 
     # -----------------------------------------------------------------
+    # Member hosts: bind, list and revoke on the running mob
+    # -----------------------------------------------------------------
+
+    def _host_answer_transport_timeout(self, floor: float) -> float:
+        """How long the transport waits for the answer of a bind or a
+        revoke: its own request timeout, and never less than ``floor``, the
+        time the gateway may wait for the member host and a margin."""
+        configured = getattr(self._runtime._transport, "request_timeout", None)
+        if (
+            isinstance(configured, (int, float))
+            and not isinstance(configured, bool)
+            and configured > floor
+        ):
+            return float(configured)
+        return floor
+
+    async def hosts(self) -> list[MobHostStatus]:
+        """List the member hosts this mob tracks (``meta/mob_hosts/list``).
+
+        One :class:`MobHostStatus` for each host a bind was started for: a
+        bound host with its endpoint, authority epoch and declared
+        capabilities, and a host whose bind is open, was refused or is
+        unfinished (``bind_phase == "requested"``) with none of them. The
+        read asks no host anything, changes nothing, and is served by a
+        candidate launch. A mob no host was bound to answers an empty list.
+        """
+        raw = await self._runtime._rpc("meta/mob_hosts/list", {})
+        return mob_hosts_from_dict(raw)
+
+    async def bind_host(self, descriptor: Mapping[str, Any]) -> MobBindHostResult:
+        """Bind a member host to this running mob (``meta/mob_hosts/bind``).
+
+        ``descriptor`` is the binding descriptor the member host wrote when
+        it started (``rkat mob host --descriptor-out``), as the object its
+        JSON holds: ``kind`` (``"host"``), ``address``, ``identity``,
+        ``bootstrap_token`` and, for a host that serves live channels,
+        ``live_endpoint``. The mob and its members are left as they are:
+        nothing is stopped, recreated or built again. The answer's
+        ``host_id`` is the ``placement`` of an agent to be placed on the
+        host, and what :meth:`revoke_host` takes.
+
+        The descriptor holds the host's one-time bootstrap token. It is
+        sent once, in this request, and nothing of it is kept: no
+        attribute, no cache, no log record. Read it from the host's file
+        when you call this and do not store it elsewhere.
+
+        The call reaches what the gateway's own connection may do and no
+        more. What the mob answers is raised as the
+        :class:`~meerkat_meta.errors.RpcError` the gateway answered, with
+        the mob's code, data and message. A candidate launch refuses every
+        bind (``-32047``, ``kind`` ``candidate_launch``).
+
+        A refusal binds nothing, and the mob keeps running. ``-32026`` with
+        ``data == {"host": host_id}``: the bind made no connection to the
+        descriptor's address and nothing was sent. ``-32602`` with no data:
+        the host rejected it (a token that is not the host's or that an
+        earlier bind used, or a host another mob of the same id holds).
+        ``-32028``: the host has since ended the binding the mob's entry was
+        made against. After each the host is listed as ``requested``, and
+        :meth:`revoke_host` clears it. The host writes a new descriptor once
+        a bind has used its token, so read the file again for a bind after
+        a revoke. Binding a host that is already bound to this mob answers
+        the same binding.
+
+        An outcome that is not known is not a refusal: when the host's
+        address took the bind and no usable answer came, this raises
+        :class:`~meerkat_meta.errors.MobHostOutcomeUncertainError`, the
+        mob's actor has stopped, and the gateway has to be started again
+        before the mob takes any work. A bind of the same host at the same
+        address then settles it.
+
+        The gateway waits for the member host before it answers, so the
+        transport waits at least 90 seconds for this answer. A caller
+        whose wait ends first reads :meth:`hosts` to learn what the mob
+        holds.
+        """
+        if not isinstance(descriptor, Mapping):
+            # Nothing of the argument is quoted: a caller may have passed
+            # the descriptor's text, which holds the token.
+            raise TypeError(
+                "descriptor must be the object of a member host's binding descriptor "
+                "(parse the file's JSON first)"
+            )
+        raw = await self._runtime._rpc(
+            "meta/mob_hosts/bind",
+            {"descriptor": dict(descriptor)},
+            transport_timeout=self._host_answer_transport_timeout(
+                _MOB_HOST_BIND_TRANSPORT_FLOOR_SECONDS
+            ),
+        )
+        return MobBindHostResult.from_dict(raw)
+
+    async def revoke_host(self, host_id: str) -> MobRevokeHostResult:
+        """Revoke a member host of this running mob
+        (``meta/mob_hosts/revoke``).
+
+        ``host_id`` is the host's id, as :meth:`bind_host` and
+        :meth:`hosts` answer it. A bound host is told first and ends the
+        members the mob placed on it; the answer names them
+        (``released_members``). Their placement stays recorded: the mob
+        does not move them to another host. A host that is only
+        ``requested`` is cleared without a word to any host. The mob's
+        other members are left as they are.
+
+        A candidate launch refuses every revoke (``-32047``, ``kind``
+        ``candidate_launch``), and what the mob answers is raised as the
+        :class:`~meerkat_meta.errors.RpcError` the gateway answered.
+
+        A bound host that is down cannot be revoked: the mob ends a binding
+        only with the host's answer. The revoke is refused ``-32026`` with
+        ``data == {"host": host_id}``, nothing was sent, the host stays
+        ``bound`` and the mob keeps running. The revoke is then owed: a bind
+        of that host is refused until it has gone through. Call this again
+        once the host serves at its address again. A gateway that is started
+        again sends the owed revoke itself, and tries again while nothing
+        takes a connection at the host's address: started while the host is
+        down, it still lists the host as bound, and the revoke is still
+        owed.
+
+        When the host's address took the revoke and no usable answer came,
+        the outcome is not known and this raises
+        :class:`~meerkat_meta.errors.MobHostOutcomeUncertainError`: the
+        mob's actor has stopped. The gateway that is started again sends
+        the revoke again itself, and the mob runs once the host answers it
+        or nothing listens at the host's address. While the host takes
+        connections and does not answer, the mob does not run.
+
+        The gateway waits for a bound host to end its members before it
+        answers, so the transport waits at least 150 seconds for this
+        answer. A caller whose wait ends first reads :meth:`hosts` to
+        learn whether the mob still tracks the host.
+        """
+        if not isinstance(host_id, str) or host_id == "":
+            raise TypeError("host_id must be a non-empty string: a host's id")
+        raw = await self._runtime._rpc(
+            "meta/mob_hosts/revoke",
+            {"host_id": host_id},
+            transport_timeout=self._host_answer_transport_timeout(
+                _MOB_HOST_REVOKE_TRANSPORT_FLOOR_SECONDS
+            ),
+        )
+        return MobRevokeHostResult.from_dict(raw)
+
+    # -----------------------------------------------------------------
     # Batch
     # -----------------------------------------------------------------
 
@@ -7815,6 +9115,10 @@ class MobHandle:
     async def send_status(self, identity: str, session_id: str, input_id: str) -> Any:
         """:meth:`MetaRuntime.send_status` for this handle's mob."""
         return await self._runtime.send_status(identity, session_id, input_id)
+
+    async def input_facts(self, identity: str, session_id: str, input_id: str) -> Any:
+        """:meth:`MetaRuntime.input_facts` for this handle's mob."""
+        return await self._runtime.input_facts(identity, session_id, input_id)
 
     async def dispatch(
         self,
@@ -8103,6 +9407,7 @@ class MobHandle:
         expected_spec_digest: str | None = None,
         idempotency_key: str | None = None,
         handling_mode: str | None = None,
+        notice: str | None = None,
     ) -> Any:
         """Send to an identity of this handle's mob: :meth:`MetaRuntime.send`
         (``meta/send``).
@@ -8110,6 +9415,15 @@ class MobHandle:
         The handle's own :meth:`send` is the mob-member send
         (``meta/send_message``), so the runtime's call has this name here.
         """
+        if notice is None:
+            return await self._runtime.send(
+                identity,
+                content,
+                track_turn=track_turn,
+                expected_spec_digest=expected_spec_digest,
+                idempotency_key=idempotency_key,
+                handling_mode=handling_mode,
+            )
         return await self._runtime.send(
             identity,
             content,
@@ -8117,6 +9431,7 @@ class MobHandle:
             expected_spec_digest=expected_spec_digest,
             idempotency_key=idempotency_key,
             handling_mode=handling_mode,
+            notice=notice,
         )
 
     async def status_identity(self, identity: str) -> Any:

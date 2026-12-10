@@ -85,21 +85,55 @@ mod tests {
         }
     }
 
-    fn capture_error_logs() -> (Arc<Mutex<Vec<u8>>>, tracing::subscriber::DefaultGuard) {
+    fn capture_error_logs() -> (
+        Arc<Mutex<Vec<u8>>>,
+        (tracing::subscriber::DefaultGuard, tracing::Dispatch),
+    ) {
         let buf = Arc::new(Mutex::new(Vec::new()));
-        let writer_buf = SharedBuf(Arc::clone(&buf));
-        let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::ERROR)
-            .with_ansi(false)
-            .with_writer(move || writer_buf.clone())
-            .finish();
-        let guard = tracing::subscriber::set_default(subscriber);
-        (buf, guard)
+        let subscriber = |writer_buf: SharedBuf| {
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::ERROR)
+                .with_ansi(false)
+                .with_writer(move || writer_buf.clone())
+                .finish()
+        };
+        // The anchor and capture share a subscriber type, with separate buffers.
+        // An unsubscribed thread registering first cannot silence the capture.
+        let anchor =
+            tracing::Dispatch::new(subscriber(SharedBuf(Arc::new(Mutex::new(Vec::new())))));
+        let guard = tracing::subscriber::set_default(subscriber(SharedBuf(Arc::clone(&buf))));
+        (buf, (guard, anchor))
     }
 
     fn captured(buf: &Arc<Mutex<Vec<u8>>>) -> String {
         String::from_utf8(buf.lock().expect("log buffer lock").clone())
             .expect("captured logs should be utf8")
+    }
+
+    #[test]
+    fn error_capture_survives_registration_on_an_unsubscribed_thread() {
+        fn emit(origin: &str) {
+            tracing::error!(origin, "panic boundary capture control");
+        }
+
+        let (buf, _capture) = capture_error_logs();
+        std::thread::spawn(|| {
+            tracing::dispatcher::with_default(&tracing::Dispatch::none(), || {
+                emit("outside capture");
+                tracing::callsite::rebuild_interest_cache();
+            });
+        })
+        .join()
+        .expect("the unsubscribed emitter ends");
+        emit("inside capture");
+        let logged = captured(&buf);
+        assert_eq!(
+            logged.matches("panic boundary capture control").count(),
+            1,
+            "{logged}"
+        );
+        assert!(logged.contains("inside capture"), "{logged}");
+        assert!(!logged.contains("outside capture"), "{logged}");
     }
 
     #[test]

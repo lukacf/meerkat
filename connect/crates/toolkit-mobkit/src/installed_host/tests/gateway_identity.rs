@@ -163,6 +163,93 @@ impl GatewayHostComposition for ObservedHost {
         }
         Ok(result)
     }
+
+    // Every other hook of the trait is handed to the same Toolkit host too,
+    // unobserved, so native is answered by the product host and not by the
+    // trait's default: the hooks it overrides today (the stop of admission,
+    // the agent customizer, the host routes) and the ones it may override
+    // later.
+    fn provider_auth_persistence(
+        &self,
+    ) -> Result<Option<meerkat::ProviderAuthPersistence>, GatewayHostError> {
+        self.inner.provider_auth_persistence()
+    }
+    fn compose_agent_customizer(
+        &self,
+        customizer: Option<Arc<dyn meerkat_mobkit::identity_first::AgentCustomizer>>,
+    ) -> Result<Option<Arc<dyn meerkat_mobkit::identity_first::AgentCustomizer>>, GatewayHostError>
+    {
+        self.inner.compose_agent_customizer(customizer)
+    }
+    fn host_runnables(
+        &self,
+    ) -> Result<meerkat_mobkit::schedule_wiring::HostRunnables, GatewayHostError> {
+        self.inner.host_runnables()
+    }
+    fn identity_bootstrap_hold(&self) -> Option<Duration> {
+        self.inner.identity_bootstrap_hold()
+    }
+    async fn complete_held_identity_members(
+        &self,
+        members: Vec<meerkat_mobkit::identity_first::HeldIdentityMember>,
+        completion: meerkat_mobkit::identity_first::HeldCompletion,
+    ) -> Result<(), GatewayHostError> {
+        self.inner
+            .complete_held_identity_members(members, completion)
+            .await
+    }
+    async fn identity_member_retired(
+        &self,
+        retired: &meerkat_mobkit::identity_first::RetiredIdentityMember,
+    ) -> Result<(), GatewayHostError> {
+        self.inner.identity_member_retired(retired).await
+    }
+    fn stop_admitting(&self, reason: GatewayHostCloseReason) -> Result<(), GatewayHostError> {
+        self.inner.stop_admitting(reason)
+    }
+    fn host_app_routes(
+        &self,
+        viewer: meerkat_mobkit::http_console::ConsoleViewerResolver,
+    ) -> Result<Option<axum::Router>, GatewayHostError> {
+        self.inner.host_app_routes(viewer)
+    }
+    fn host_app_routes_with_send_precheck(
+        &self,
+        viewer: meerkat_mobkit::http_console::ConsoleViewerResolver,
+        send_precheck: meerkat_mobkit::http_console::ConsoleSendPrecheck,
+    ) -> Result<Option<axum::Router>, GatewayHostError> {
+        self.inner
+            .host_app_routes_with_send_precheck(viewer, send_precheck)
+    }
+    fn operation_refusal_observer(
+        &self,
+        construction: &GatewayFactoryConstruction<'_>,
+    ) -> Result<Option<Arc<dyn meerkat_core::OperationRefusalObserver>>, GatewayHostError> {
+        self.inner.operation_refusal_observer(construction)
+    }
+    fn identity_creation_policy(
+        &self,
+    ) -> Result<
+        Option<meerkat_mobkit::identity_creation::IdentityCreationPolicy>,
+        meerkat_mobkit::identity_creation::PolicyRefusal,
+    > {
+        self.inner.identity_creation_policy()
+    }
+    fn validate_identity_request(
+        &self,
+        request: &meerkat_mobkit::identity_creation::IdentityRequest,
+    ) -> Result<(), meerkat_mobkit::identity_creation::ValidationRefusal> {
+        self.inner.validate_identity_request(request)
+    }
+    fn identity_consequences(
+        &self,
+        request: &meerkat_mobkit::identity_creation::IdentityRequest,
+    ) -> Result<
+        Vec<meerkat_mobkit::identity_creation::ConsequenceLine>,
+        meerkat_mobkit::identity_creation::HookRefusal,
+    > {
+        self.inner.identity_consequences(request)
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug)]

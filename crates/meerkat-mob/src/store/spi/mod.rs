@@ -358,6 +358,16 @@ fn encode_event(event: &MobEvent) -> Result<EntryBytes, MobStoreError> {
     encode_single(&stored)
 }
 
+/// A host's record in the journal is an entry of the event group under its
+/// own cursor, in the stored row codec's form, as the SQLite mob store
+/// keeps it in the journal's table.
+fn encode_record(record: &crate::event::MobJournalRecord) -> Result<EntryBytes, MobStoreError> {
+    let stored = crate::event::encode_stored_mob_journal_record(record).map_err(serialization)?;
+    let stored: Box<serde_json::value::RawValue> =
+        serde_json::from_slice(&stored).map_err(serialization)?;
+    encode_single(&stored)
+}
+
 /// The stored event codec's form carries a schema version; the public event
 /// form, which builds before this release's storage wrote, does not.
 #[derive(Deserialize)]
@@ -366,10 +376,14 @@ struct StoredEventSchema {
     schema_version: Option<serde_json::Value>,
 }
 
-/// Decode the event entry `name`. An entry in the public event form was
-/// written by a pre-release build of this storage and lacks the fields a
-/// restart needs: it is refused as such, never read without them.
-fn decode_event(name: &str, bytes: &[u8]) -> Result<MobEvent, MobStoreError> {
+/// Decode the journal entry `name`: an event or a host's record. An entry
+/// in the public event form was written by a pre-release build of this
+/// storage and lacks the fields a restart needs: it is refused as such,
+/// never read without them.
+fn decode_journal_entry(
+    name: &str,
+    bytes: &[u8],
+) -> Result<crate::event::StoredJournalRow, MobStoreError> {
     let stored: Box<serde_json::value::RawValue> = decode_single(bytes)?;
     let schema: StoredEventSchema = serde_json::from_str(stored.get()).map_err(serialization)?;
     if schema.schema_version.is_none() {
@@ -378,7 +392,7 @@ fn decode_event(name: &str, bytes: &[u8]) -> Result<MobEvent, MobStoreError> {
              this release does not read: recreate the mob"
         )));
     }
-    crate::event::decode_stored_mob_event(stored.get().as_bytes()).map_err(serialization)
+    crate::event::decode_stored_journal_row(stored.get().as_bytes()).map_err(serialization)
 }
 
 /// Every `(name, bytes)` of a keyed map, named by [`hashed_name`].
@@ -830,8 +844,8 @@ impl Bundle {
             let mut out = {
                 let aggregate = self.events.aggregate.read().await;
                 vec![
-                    aggregate.events.last().map_or(0, |event| event.cursor),
-                    len(aggregate.events.len()),
+                    aggregate.journal_head(),
+                    len(aggregate.events.len() + aggregate.records.len()),
                     len(aggregate.external_deliveries.len()),
                     u64::from(aggregate.creation.is_some()),
                     u64::from(
@@ -943,20 +957,24 @@ impl Bundle {
 
     /// Run a read under the locks of the scopes it reads, so it never
     /// observes a change whose batch has not committed.
+    ///
+    /// The scopes are held as a write holds them and never armed: however
+    /// the read ends (answered, refused, dropped), they are let go through
+    /// the realm, which lets a scope with a call queued for it go where
+    /// that call can run.
     async fn read<T, F>(&self, locks: Locks, read: F) -> Result<T, MobStoreError>
     where
         F: Future<Output = Result<T, MobStoreError>>,
     {
-        let mut guards = self.realm.lock_scopes(&self.scope_ids(locks)).await;
-        for guard in &guards {
+        let guards = self.realm.lock_scopes(&self.scope_ids(locks)).await;
+        let mut scopes = ArmedScopes::new(Arc::clone(&self.realm), guards);
+        for guard in scopes.guards() {
             self.realm.check_scope(guard).map_err(read_error)?;
         }
-        self.check_witnesses(&mut guards)
+        self.check_witnesses(scopes.guards_mut())
             .await
             .map_err(read_error)?;
-        let out = read.await;
-        drop(guards);
-        out
+        read.await
     }
 
     /// Run a write: self-fence, lock the touched scopes, self-fence again
@@ -1100,7 +1118,9 @@ impl Bundle {
     async fn publish_committed_events(&self) {
         let aggregate = self.events.aggregate.read().await;
         let mut cursor = lock_std(&self.committed_cursor);
-        let last = aggregate.events.last().map_or(0, |event| event.cursor);
+        // The committed cursor is the journal's: a host's record takes one
+        // and is not sent, so the cursor moves past it with nothing to send.
+        let last = aggregate.journal_head();
         if last < *cursor {
             // The log was cleared or pruned below the last sent cursor.
             *cursor = last;
@@ -1139,15 +1159,27 @@ impl Bundle {
         let aggregate = self.events.aggregate.read().await;
         // The log is in cursor order, so the events after `after` start at
         // a binary search: an append exports its own events without walking
-        // the whole log.
+        // the whole log. The journal's host records are entries of the same
+        // group under their own cursors, so the entries after `after` are
+        // the events and the records after it.
         let start = after.map_or(0, |after| {
             aggregate
                 .events
                 .partition_point(|event| event.cursor <= after)
         });
+        let records_start = after.map_or(0, |after| {
+            aggregate
+                .records
+                .partition_point(|record| record.cursor <= after)
+        });
         aggregate.events[start..]
             .iter()
             .map(|event| Ok((event_name(event.cursor), encode_event(event)?)))
+            .chain(
+                aggregate.records[records_start..]
+                    .iter()
+                    .map(|record| Ok((event_name(record.cursor), encode_record(record)?))),
+            )
             .collect()
     }
 
@@ -1289,7 +1321,7 @@ impl Bundle {
                 let committed = *lock_std(&self.committed_cursor);
                 let last = {
                     let aggregate = self.events.aggregate.read().await;
-                    aggregate.events.last().map_or(0, |event| event.cursor)
+                    aggregate.journal_head()
                 };
                 if last < committed {
                     // Not an append after all: diff the whole log.
@@ -1635,14 +1667,7 @@ impl Bundle {
             // next open loads every scope again.
             guard.mark_loaded();
         }
-        let last = self
-            .events
-            .aggregate
-            .read()
-            .await
-            .events
-            .last()
-            .map_or(0, |event| event.cursor);
+        let last = self.events.aggregate.read().await.journal_head();
         *lock_std(&self.committed_cursor) = last;
         for family in FAMILIES {
             self.record_witness(family.tag).await;
@@ -1652,22 +1677,29 @@ impl Bundle {
 
     async fn import_mob(&self, body: &BTreeMap<String, EntryBytes>) -> Result<(), MobStoreError> {
         let mut events = Vec::new();
+        let mut records = Vec::new();
+        // The journal's rows share one cursor sequence, events and host
+        // records alike: every entry's cursor is its name and is past the
+        // entry before it.
+        let mut last_cursor: Option<u64> = None;
         let prefix = format!("{G_EVENT}/");
         for (name, bytes) in entries_with_prefix(body, &prefix) {
-            let event = decode_event(name, bytes)?;
-            if event_name(event.cursor) != *name {
-                return Err(corrupt(format!(
-                    "event entry {name} holds cursor {}",
-                    event.cursor
-                )));
+            let row = decode_journal_entry(name, bytes)?;
+            let cursor = match &row {
+                crate::event::StoredJournalRow::Event(event) => event.cursor,
+                crate::event::StoredJournalRow::Record(record) => record.cursor,
+            };
+            if event_name(cursor) != *name {
+                return Err(corrupt(format!("event entry {name} holds cursor {cursor}")));
             }
-            if events
-                .last()
-                .is_some_and(|last: &MobEvent| last.cursor >= event.cursor)
-            {
+            if last_cursor.is_some_and(|last| last >= cursor) {
                 return Err(corrupt("event cursors do not increase"));
             }
-            events.push(event);
+            last_cursor = Some(cursor);
+            match row {
+                crate::event::StoredJournalRow::Event(event) => events.push(event),
+                crate::event::StoredJournalRow::Record(record) => records.push(record),
+            }
         }
         let creation = body
             .get(G_CREATION)
@@ -1680,6 +1712,7 @@ impl Bundle {
         {
             let mut aggregate = self.events.aggregate.write().await;
             aggregate.events = events;
+            aggregate.records = records;
             aggregate.creation = creation;
             aggregate.external_deliveries = deliveries.into_iter().collect();
         }

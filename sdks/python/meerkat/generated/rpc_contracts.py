@@ -190,6 +190,10 @@ from .types import (
     MobListResult,
     MobMemberHistoryParams,
     MobMemberHistoryResult,
+    MobMemberInboxParams,
+    MobMemberInboxResult,
+    MobMemberJobParams,
+    MobMemberJobResult,
     MobMemberLiveChannelParams,
     MobMemberLiveControlParams,
     MobMemberLiveOpenParams,
@@ -210,6 +214,8 @@ from .types import (
     MobProfileUpdateParams,
     MobReconcileParams,
     MobReconcileResult,
+    MobReleaseMemberParams,
+    MobReleaseMemberResult,
     MobResolveIdentityConvergenceBlockParams,
     MobResolveIdentityConvergenceBlockResult,
     MobRespawnParams,
@@ -233,6 +239,7 @@ from .types import (
     MobSpawnManyResult,
     MobSpawnParams,
     MobSpawnResult,
+    MobStandingResult,
     MobStatusResult,
     MobStopMemberRunParams,
     MobStopMemberRunResult,
@@ -284,11 +291,15 @@ from .types import (
     ServerCapabilities,
     SessionExternalEventParams,
     SessionForkResult,
+    SessionGuidanceStatusParams,
+    SessionGuidanceStatusResult,
     SessionInputStateParams,
     SessionInputStateResult,
     SessionInstructionStatusParams,
     SessionInstructionStatusResult,
     SessionInstructionWriteResult,
+    SessionNoActionRecordParams,
+    SessionNoActionRecordResult,
     SessionPeerResponseTerminalParams,
     SessionStreamCloseParams,
     SessionStreamCloseResult,
@@ -333,6 +344,14 @@ from .types import (
     WorkItem,
     WorkItemFilter,
     WorkItemsResult,
+    WorkOrderFilter,
+    WorkOrderIdParams,
+    WorkOrderRead,
+    WorkOrdersResult,
+    WorkRegisterReadParams,
+    WorkRegisterReadback,
+    WorkWaitStatusPage,
+    WorkWaitStatusRequest,
 )
 
 
@@ -1912,3 +1931,83 @@ class RpcRequest(Protocol):
         params: CommsPeersParams,
         /,
     ) -> Awaitable[CommsPeersResult]: ...
+
+    @overload
+    def __call__(
+        self,
+        method: Literal["mob/member_inbox"],
+        params: MobMemberInboxParams,
+        /,
+    ) -> Awaitable[MobMemberInboxResult]: ...
+
+    @overload
+    def __call__(
+        self,
+        method: Literal["session/no_action_record"],
+        params: SessionNoActionRecordParams,
+        /,
+    ) -> Awaitable[SessionNoActionRecordResult]: ...
+
+    @overload
+    def __call__(
+        self,
+        method: Literal["mob/standing"],
+        params: MobIdParams,
+        /,
+    ) -> Awaitable[MobStandingResult]: ...
+
+    @overload
+    def __call__(
+        self,
+        method: Literal["mob/member_job"],
+        params: MobMemberJobParams,
+        /,
+    ) -> Awaitable[MobMemberJobResult]: ...
+
+    @overload
+    def __call__(
+        self,
+        method: Literal["workgraph/waits"],
+        params: WorkWaitStatusRequest,
+        /,
+    ) -> Awaitable[WorkWaitStatusPage]: ...
+
+    @overload
+    def __call__(
+        self,
+        method: Literal["mob/release_member"],
+        params: MobReleaseMemberParams,
+        /,
+    ) -> Awaitable[MobReleaseMemberResult]: ...
+
+    @overload
+    def __call__(
+        self,
+        method: Literal["workgraph/orders/get"],
+        params: WorkOrderIdParams,
+        /,
+    ) -> Awaitable[WorkOrderRead]: ...
+
+    @overload
+    def __call__(
+        self,
+        method: Literal["workgraph/orders/list"],
+        params: WorkOrderFilter,
+        /,
+    ) -> Awaitable[WorkOrdersResult]: ...
+
+    @overload
+    def __call__(
+        self,
+        method: Literal["workgraph/register/read"],
+        params: WorkRegisterReadParams,
+        /,
+    ) -> Awaitable[WorkRegisterReadback]: ...
+
+    @overload
+    def __call__(
+        self,
+        method: Literal["session/guidance_status"],
+        params: SessionGuidanceStatusParams,
+        /,
+    ) -> Awaitable[SessionGuidanceStatusResult]: ...

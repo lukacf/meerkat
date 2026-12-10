@@ -24,15 +24,21 @@ use crate::runtime::{
 };
 use crate::unified_runtime::{EventQuery, MobEntryRef, UnifiedRuntime};
 
+pub(crate) mod alert_methods;
 mod console_ingress;
+pub(crate) mod forget_methods;
 mod gating_methods;
 pub(crate) mod identity_methods;
 pub(crate) mod memory_methods;
+pub(crate) mod memory_scope_methods;
 pub(crate) mod mob_addressing;
+pub(crate) mod mob_host_methods;
 pub(crate) mod mob_hosting;
 pub(crate) mod mob_methods;
 pub(crate) mod operator_methods;
 pub(crate) mod params;
+pub(crate) mod pending_promotion_methods;
+pub(crate) mod purge_methods;
 pub(crate) mod question_set_methods;
 pub(crate) mod realm_mcp_methods;
 mod routing_delivery_methods;
@@ -42,6 +48,10 @@ pub(crate) mod storage_methods;
 mod subscribe_methods;
 pub(crate) mod tool_grant_methods;
 pub(crate) mod topology_methods;
+pub(crate) mod verdict_methods;
+pub(crate) mod work_order_exchange_methods;
+pub(crate) mod work_order_methods;
+pub(crate) mod work_register_methods;
 pub(crate) mod workgraph_methods;
 
 pub use console_ingress::handle_console_ingress_json;
@@ -54,10 +64,13 @@ use gating_methods::{
 };
 pub(crate) use gating_methods::{gating_ids_unavailable_rpc_error, parse_gating_audit_cursor};
 use memory_methods::{
-    MemoryParamsError, parse_agent_memory_forget_params, parse_agent_memory_manifest_params,
-    parse_agent_memory_recall_params, parse_agent_memory_remember_params,
-    parse_agent_memory_update_params, parse_memory_index_params, parse_memory_query_params,
-    parse_memory_stores_params,
+    MemoryParamsError, agent_memory_forget_answer, agent_memory_manifest_answer,
+    agent_memory_recall_answer, agent_memory_remember_answer, agent_memory_target_rpc_error,
+    agent_memory_update_answer, parse_agent_memory_forget_params,
+    parse_agent_memory_manifest_params, parse_agent_memory_recall_params,
+    parse_agent_memory_remember_params, parse_agent_memory_update_params,
+    parse_memory_index_params, parse_memory_query_params, parse_memory_stores_params,
+    with_review_by_applied,
 };
 use routing_delivery_methods::{
     RoutingDeliveryParamsError, parse_delivery_history_params, parse_delivery_send_params,
@@ -675,6 +688,15 @@ pub fn handle_meta_rpc_json(
     request_json: &str,
     timeout: Duration,
 ) -> String {
+    // The request is walked as the text it is, in front of its first parse,
+    // as the unified dispatch walks it (`handle_unified_rpc_json_inner`): a
+    // caller of this function passes no door of a gateway.
+    if let Some(refused) = meerkat::surface::RefusedJsonRpcLine::of(request_json) {
+        return match refused.kind() {
+            meerkat::surface::RefusedJsonRpcLineKind::Notification => String::new(),
+            _ => crate::reserved_json_keys::json_rpc_refusal(&refused).to_string(),
+        };
+    }
     let raw_request: Value = match serde_json::from_str(request_json) {
         Ok(raw_request) => raw_request,
         Err(_) => {
@@ -818,6 +840,9 @@ pub fn handle_meta_rpc_json(
                 storage_methods::STORAGE_DOCTOR_METHOD,
             ];
             methods.extend_from_slice(MOBPACK_AUTHORING_METHODS);
+            // The alerts members raise to a person: named last, after
+            // every method an earlier release named.
+            methods.push("meta/gating/alerts");
             JsonRpcResponse {
                 jsonrpc: JSONRPC_VERSION.to_string(),
                 id: response_id,
@@ -1315,6 +1340,10 @@ pub fn handle_meta_rpc_json(
         // question set (`crate::ask_user`).
         "meta/gating/questions" => {
             question_set_methods::gating_questions_response(None, &request.params, response_id)
+        }
+        // Nor an alert (`crate::ask_user::alerts`).
+        "meta/gating/alerts" => {
+            alert_methods::gating_alerts_response(None, &request.params, response_id)
         }
         "meta/gating/withdraw" => {
             // The RPC caller is the embedding host: it withdraws requests it
@@ -2153,6 +2182,30 @@ fn console_read_timeout_response(
     }
 }
 
+/// The methods of this dispatch that take `member_mob_id`, the mob a member
+/// sits in when that is a mob a member of the served mob made: the member
+/// release and the host's dispatch to a member. Sorted.
+const STDIO_METHODS_TAKING_MEMBER_MOB_ID: &[&str] = &["meta/release_member", "meta/send_message"];
+
+/// The refusal of a request that carries `member_mob_id` on a method that
+/// does not take it: invalid params, naming the field and the method, with
+/// no kind. Such a request is never read for the served mob's member of
+/// the name it carries, which is another member than the one it names.
+/// `null`, or no such member of params: not given.
+fn member_mob_id_not_taken(method: &str, params: &Value) -> Option<JsonRpcError> {
+    if STDIO_METHODS_TAKING_MEMBER_MOB_ID.contains(&method) {
+        return None;
+    }
+    match params.get("member_mob_id") {
+        None | Some(Value::Null) => None,
+        Some(_) => Some(JsonRpcError {
+            code: -32602,
+            message: format!("Invalid params: {method} does not take member_mob_id"),
+            data: None,
+        }),
+    }
+}
+
 /// The methods a candidate launch
 /// (`runtime_options.mob_composition.authority = "candidate"`) refuses with
 /// `-32047` `candidate_launch`, on every RPC surface that serves them. Each
@@ -2160,7 +2213,10 @@ fn console_read_timeout_response(
 /// rewires members, which is the authoritative launch's to change; decides a
 /// pending gate, whose decision resumes the authoritative launch's work, or
 /// withdraws one, which settles a request the authoritative launch raised
-/// and still waits on;
+/// and still waits on; evaluates a gating action, in any risk tier (an
+/// evaluation is an answer the gating owner records, and may hold for a
+/// decision: the record is the authoritative launch's to make, and a
+/// candidate can decide nothing it holds);
 /// creates a session (a spawn, an ensure, a helper, a fork or an attach),
 /// which nothing holds and whose turns could reach a held member through
 /// peer comms; or admits input to a member or acts on its runs and session. A member input
@@ -2178,6 +2234,7 @@ pub(crate) const CANDIDATE_LAUNCH_REFUSED_METHODS: &[&str] = &[
     "meta/retire",
     "meta/identity/warm",
     "meta/retire_member",
+    "meta/release_member",
     "meta/respawn",
     "meta/respawn_member",
     "meta/reset",
@@ -2192,6 +2249,7 @@ pub(crate) const CANDIDATE_LAUNCH_REFUSED_METHODS: &[&str] = &[
     "meta/topology/apply",
     "meta/gating/decide",
     "meta/gating/withdraw",
+    "meta/gating/evaluate",
     "meta/spawn_member",
     "meta/ensure_member",
     "meta/spawn_helper",
@@ -2232,11 +2290,17 @@ pub(crate) const CANDIDATE_LAUNCH_REFUSED_METHODS: &[&str] = &[
     "meta/call_tool",
     "meta/routing/routes/add",
     "meta/routing/routes/delete",
+    // A resolution is one call to the host's router module, which is the
+    // host's own program and can act.
+    "meta/routing/resolve",
     "meta/memory/index",
     "meta/memory/quarantine/decide",
+    "meta/agent_memory/purge",
     "meta/agent_memory/remember",
     "meta/agent_memory/update",
     "meta/agent_memory/forget",
+    "meta/agent_memory/forget_in_scope",
+    "meta/agent_memory/keep",
     "meta/mob_labels/set",
     "meta/mob_labels/delete",
     "meta/run_labels/set",
@@ -2286,16 +2350,24 @@ pub(crate) const CANDIDATE_LAUNCH_REFUSED_METHODS: &[&str] = &[
 /// mob's long-term agents
 /// ([`identity_methods::is_identity_family_mutating_method`]), which writes
 /// the mob's identity store, its seats and its held decisions; a WorkGraph
-/// write ([`workgraph_methods::is_workgraph_mutating_method`]); the
+/// write ([`workgraph_methods::is_workgraph_mutating_method`]); a change of
+/// what the host declared for the responsibility register
+/// ([`work_register_methods::is_work_register_host_mutating_method`]), which
+/// only the launch that speaks for its composition records; the
 /// host-executing or externally writing arm of a method a candidate
 /// otherwise serves ([`candidate_launch_refuses_host_execution`]); or a
 /// Flow Editor change ([`candidate_launch_refuses_mobpack_change`]); or a
 /// change of the mobs of the host
 /// ([`mob_hosting::is_mob_hosting_mutating_method`]): a create, a stop, a
-/// resume or a destroy of a mob is the authoritative launch's. Reads
+/// resume or a destroy of a mob is the authoritative launch's; or a change
+/// of a mob's member hosts
+/// ([`mob_host_methods::is_mob_host_mutating_method`]): a bind and a revoke
+/// write the mob's journal and its host authority record, and a revoke ends
+/// the materializations a host holds. Reads
 /// still answer: the declaration read, the grant reads, the WorkGraph reads,
 /// the draft reads, a deploy plan, a structural validation, a BigQuery
-/// read and the list of the host's mobs among them.
+/// read, the list of the host's mobs and the list of a mob's member hosts
+/// among them.
 pub(crate) fn candidate_launch_refuses(
     method: &str,
     params: &Value,
@@ -2307,7 +2379,9 @@ pub(crate) fn candidate_launch_refuses(
         || realm_mcp_methods::is_realm_mcp_mutating_method(method)
         || identity_methods::is_identity_family_mutating_method(method)
         || workgraph_methods::is_workgraph_mutating_method(method)
+        || work_register_methods::is_work_register_host_mutating_method(method)
         || mob_hosting::is_mob_hosting_mutating_method(method)
+        || mob_host_methods::is_mob_host_mutating_method(method)
         || candidate_launch_refuses_host_execution(method, params)
         || candidate_launch_refuses_mobpack_change(method, params, state_dir)
 }
@@ -2445,19 +2519,10 @@ fn resolved_host_path(path: &std::path::Path) -> std::path::PathBuf {
 /// The arms of methods a candidate otherwise serves that run something on
 /// the host or write outside it, other than the Flow Editor's changes
 /// ([`candidate_launch_refuses_mobpack_change`]):
-/// `meta/session_store/bigquery`'s row insert, and a `meta/gating/evaluate`
-/// of an R3 action that names an approval route (`approval_recipient` and
-/// `approval_channel`), which sends the approval request through the
-/// delivery module. Each is decided on the request as its handler parses
-/// it.
+/// `meta/session_store/bigquery`'s row insert. It is decided on the request
+/// as its handler parses it.
 fn candidate_launch_refuses_host_execution(method: &str, params: &Value) -> bool {
     match method {
-        "meta/gating/evaluate" => parse_gating_evaluate_params(params).is_ok_and(|request| {
-            let named = |field: Option<&str>| field.is_some_and(|value| !value.trim().is_empty());
-            request.risk_tier == GatingRiskTier::R3
-                && named(request.approval_recipient.as_deref())
-                && named(request.approval_channel.as_deref())
-        }),
         "meta/session_store/bigquery" => matches!(
             parse_bigquery_session_store_operation(params),
             Ok(BigQuerySessionStoreOperation::StreamInsert)
@@ -2600,6 +2665,20 @@ async fn handle_unified_rpc_json_inner(
     launch_identity_ctx: Option<&IdentityFirstContext>,
     live: Option<&crate::live_wiring::LiveRpcHandler>,
 ) -> String {
+    // Every method enters here, whatever door handed the request over:
+    // the stdio reader, the Console's HTTP door, or a host in process.
+    // The request is walked as the text it is, in front of its first
+    // parse. One that uses a key the JSON layer reserves for itself, or
+    // nests deeper than a value is kept, is refused as an invalid
+    // request under its own id: a value in it would be written into a
+    // store of Meta's and could not be read back. A notification gets
+    // no answer, as any notification.
+    if let Some(refused) = meerkat::surface::RefusedJsonRpcLine::of(request_json) {
+        return match refused.kind() {
+            meerkat::surface::RefusedJsonRpcLineKind::Notification => String::new(),
+            _ => crate::reserved_json_keys::json_rpc_refusal(&refused).to_string(),
+        };
+    }
     let raw_request: Value = match serde_json::from_str(request_json) {
         Ok(raw_request) => raw_request,
         Err(_) => {
@@ -2744,6 +2823,20 @@ async fn handle_unified_rpc_json_inner(
     // the mob: the id was judged above, and that judgement loads nothing.
     let stored_mob = (!for_the_launch_mob).then(|| served_mob.clone());
 
+    // The refusal of a `member_mob_id` that names a mob no member of the
+    // mob the request is served for made: the typed refusal of a mob id,
+    // with the mob the field named and the launch mob, and a sentence that
+    // names the field (the named mob can be the launch mob itself, on the
+    // door of another mob this host serves).
+    let member_mob_not_served = |member_mob: &str| {
+        let mut error = mob_addressing::foreign_mob_target(member_mob, launch_mob.as_str());
+        error.message = format!(
+            "member_mob_id names mob '{member_mob}', which no member of the mob this request \
+             is served for made"
+        );
+        error
+    };
+
     // The refusal of a request for another mob this host serves that the
     // dispatch does not serve for that mob. It is the typed refusal of a
     // mob id with both ids, and it says that the host has the mob: `hosted`
@@ -2796,7 +2889,8 @@ async fn handle_unified_rpc_json_inner(
     // methods of `identity_methods::IDENTITY_FAMILY_METHODS`) is not such
     // a method: each mob has the family of its own agents, and its arm
     // takes the family of the mob the request names.
-    // `meta/identity/warm`, `meta/identity/resolved_tools` and
+    // `meta/identity/warm`, `meta/identity/guidance_status`,
+    // `meta/identity/launch_preview`, `meta/identity/resolved_tools` and
     // `meta/identity/routing_status` are not of the family and are served
     // for the mob a request names too.
     // A request that names no mob, or the launch mob, never meets this.
@@ -2840,6 +2934,18 @@ async fn handle_unified_rpc_json_inner(
             String::new()
         } else {
             serialize_response(&response)
+        };
+    }
+    if let Some(error) = member_mob_id_not_taken(request.method.as_str(), &request.params) {
+        return if is_notification {
+            String::new()
+        } else {
+            serialize_response(&JsonRpcResponse {
+                jsonrpc: JSONRPC_VERSION.to_string(),
+                id: response_id.clone(),
+                result: None,
+                error: Some(error),
+            })
         };
     }
 
@@ -3021,6 +3127,27 @@ async fn handle_unified_rpc_json_inner(
                 result["broken_members"] =
                     crate::unified_runtime::http::broken_members_json(&broken_members);
             }
+            // The agents whose stored record this build cannot read: Core
+            // holds each name reserved and nothing acts on it. Present only
+            // when there is one; a list Core refused is said to be unknown,
+            // never read as empty.
+            match crate::mob_handle_runtime::unreadable_identities_of(&mob.mob_handle()).await {
+                Ok(unreadable) if unreadable.is_empty() => {}
+                Ok(unreadable) => {
+                    result["unreadable_identities"] =
+                        crate::unified_runtime::http::unreadable_identities_json(&unreadable);
+                }
+                Err(error) => {
+                    result["unreadable_identities_error"] = Value::String(error.to_string());
+                }
+            }
+            // The trust the gateway's start found missing, as its init
+            // result carried it: present only when the start had an entry
+            // to report, and absent on a runtime no gateway start reported
+            // for.
+            if let Some(missing_trust) = runtime.start_missing_trust() {
+                missing_trust.write_into(&mut result);
+            }
             // Persisted child mobs whose stores did not restore: hosted
             // here, kept quarantined, not running. A restore that failed as
             // a whole is named instead of an empty list.
@@ -3133,6 +3260,7 @@ async fn handle_unified_rpc_json_inner(
                 "meta/get_member",
                 "meta/member_health",
                 "meta/retire_member",
+                "meta/release_member",
                 "meta/respawn_member",
                 "meta/reload_member",
                 "meta/reconcile_edges",
@@ -3145,6 +3273,7 @@ async fn handle_unified_rpc_json_inner(
                 "meta/cross_mob/unwire_local",
                 "meta/peer_pubkey",
                 "meta/member_status",
+                "meta/identity/guidance_status",
                 "meta/identity/resolved_tools",
                 "meta/identity/routing_status",
                 "meta/force_cancel_member",
@@ -3179,6 +3308,11 @@ async fn handle_unified_rpc_json_inner(
             // it cannot SERVE these. Advertising what a surface cannot serve is the
             // same defect as serving what it does not advertise.
             methods.extend_from_slice(mob_methods::MEMBER_DECLARATION_METHODS);
+            // A mob's member hosts, derived from the family's registry: the
+            // stdio dispatch serves them on the handle of the mob a request
+            // names, as it serves the declaration family, and no other
+            // surface does.
+            methods.extend_from_slice(mob_host_methods::MOB_HOST_METHODS);
             // The scoped tool grant family, derived from its registry: a grant
             // names an identity the identity runtime serves, so the family is
             // served and advertised with it.
@@ -3208,6 +3342,19 @@ async fn handle_unified_rpc_json_inner(
             if workgraph_configured {
                 methods.extend_from_slice(workgraph_methods::WORKGRAPH_READ_METHODS);
                 methods.extend_from_slice(workgraph_methods::WORKGRAPH_MUTATE_METHODS);
+                // The host's declarations for the responsibility register,
+                // which is kept in the same WorkGraph, on this door alone.
+                methods.extend_from_slice(work_register_methods::WORK_REGISTER_HOST_READ_METHODS);
+                methods.extend_from_slice(work_register_methods::WORK_REGISTER_HOST_MUTATE_METHODS);
+                // The work order doors act through the same service; the
+                // host's exchange declaration is applied and read beside
+                // them, on this door.
+                methods.extend_from_slice(work_order_methods::WORK_ORDER_READ_METHODS);
+                methods.extend_from_slice(work_order_methods::WORK_ORDER_MUTATE_METHODS);
+                methods.extend_from_slice(&[
+                    work_order_exchange_methods::EXCHANGES_GET_METHOD,
+                    work_order_exchange_methods::EXCHANGES_APPLY_METHOD,
+                ]);
             }
             // Mob announcement methods are advertised only when the host
             // enabled them.
@@ -3244,6 +3391,7 @@ async fn handle_unified_rpc_json_inner(
                 methods.extend_from_slice(&[
                     "meta/send",
                     "meta/send_status",
+                    "meta/input_facts",
                     "meta/registered_spec",
                     "meta/interact",
                     "meta/dispatch",
@@ -3271,6 +3419,7 @@ async fn handle_unified_rpc_json_inner(
                     "meta/status_identity_bootstrap",
                     "meta/wait_identity_bootstrap",
                     "meta/identity/warm",
+                    "meta/identity/launch_preview",
                 ]);
             }
             if identity_ctx
@@ -3290,6 +3439,14 @@ async fn handle_unified_rpc_json_inner(
                 {
                     methods.push("meta/agent_memory/forget");
                 }
+                // A record of a shared scope is retired through the
+                // provider's authored forget.
+                if identity_ctx
+                    .and_then(|ctx| ctx.agent_memory_provider.as_ref())
+                    .is_some_and(|provider| provider.supports_authored_writes())
+                {
+                    methods.push(memory_scope_methods::FORGET_IN_SCOPE_METHOD);
+                }
                 if identity_ctx
                     .and_then(|ctx| ctx.agent_memory_provider.as_ref())
                     .is_some_and(|provider| provider.supports_supersede())
@@ -3301,6 +3458,12 @@ async fn handle_unified_rpc_json_inner(
                     .is_some_and(|provider| provider.supports_manifest())
                 {
                     methods.push("meta/agent_memory/manifest");
+                }
+                if identity_ctx
+                    .and_then(|ctx| ctx.agent_memory_provider.as_ref())
+                    .is_some_and(|provider| provider.supports_purge())
+                {
+                    methods.push(purge_methods::PURGE_METHOD);
                 }
             }
             // Cross-mob directory always advertised when configured
@@ -3356,6 +3519,32 @@ async fn handle_unified_rpc_json_inner(
                 methods.retain(|method| {
                     !mob_addressing::stdio_method_serves_the_launch_mob_only(method)
                 });
+            }
+            // The alerts members raise to a person, read as their question
+            // sets are (the process's, whatever mob a request names): named
+            // last, after every method an earlier release named.
+            methods.push("meta/gating/alerts");
+            // The open usage-audit verdicts on an identity's records and the
+            // answer that a record is kept: listed wherever the provider
+            // keeps such verdicts, with or without a steward (an empty page
+            // is a truthful answer), and named after every method an earlier
+            // release named.
+            if identity_ctx
+                .and_then(|ctx| ctx.agent_memory_provider.as_ref())
+                .is_some_and(|provider| provider.supports_verdict_review())
+            {
+                methods.push(verdict_methods::VERDICTS_METHOD);
+                methods.push(verdict_methods::KEEP_METHOD);
+            }
+            // The promotions a steward staged behind a gate, read by the
+            // host with their sources: served where the memory provider has
+            // the steward's surface, which keeps them. Named after every
+            // method an earlier release named.
+            if identity_ctx
+                .and_then(|ctx| ctx.agent_memory_provider.as_ref())
+                .is_some_and(|provider| provider.as_steward_store().is_some())
+            {
+                methods.push(pending_promotion_methods::PENDING_PROMOTIONS_METHOD);
             }
             // H1/H2 storage durability resolution — same object as
             // `meta/status`; `null` when the spec was composed externally
@@ -3437,6 +3626,31 @@ async fn handle_unified_rpc_json_inner(
                     "mob addressing feature capability refused"
                 ),
             }
+            // The gateway serves work orders for this mob (it has a
+            // WorkGraph), and says whether its launch carries the applied
+            // exchange declaration. A client checks for the first before it
+            // shows work orders. This door's caller is the host, an
+            // operator of itself: the door lists it every order of the mob,
+            // and names that too.
+            if methods.contains(&"meta/workgraph/orders/list") {
+                let mut names = vec![
+                    work_order_methods::WORK_ORDERS_FEATURE,
+                    work_order_methods::WORK_ORDERS_ALL_FEATURE,
+                ];
+                if work_order_exchange_methods::launch_declaration_stands(runtime.work_order_host())
+                    .await
+                {
+                    names.push(work_order_exchange_methods::WORK_ORDER_LAUNCH_DECLARATION_FEATURE);
+                }
+                for name in names {
+                    match crate::live_contracts::FeatureCapability::new(name) {
+                        Ok(capability) => feature_capabilities.push(capability),
+                        Err(error) => {
+                            tracing::error!(error, name, "work order feature capability refused");
+                        }
+                    }
+                }
+            }
             // The gateway serves the methods over the mobs of its host
             // (`meta/mobs/*`): it lists them, and names the feature a
             // client checks for before it calls one.
@@ -3445,15 +3659,20 @@ async fn handle_unified_rpc_json_inner(
                 runtime.mob_resolver().resolves_host_mobs(),
             ) {
                 methods.extend_from_slice(mob_hosting::MOB_HOSTING_METHODS);
-                match crate::live_contracts::FeatureCapability::new(
+                // The family, and that it has `meta/mobs/standing`: a
+                // client checks for the second before it asks a mob's
+                // standing, as a gateway that serves the family without it
+                // does not know the method.
+                for name in [
                     mob_hosting::HOSTED_MOBS_FEATURE,
-                ) {
-                    Ok(capability) => feature_capabilities.push(capability),
-                    Err(error) => tracing::error!(
-                        error,
-                        name = mob_hosting::HOSTED_MOBS_FEATURE,
-                        "hosted mobs feature capability refused"
-                    ),
+                    mob_hosting::MOB_STANDING_FEATURE,
+                ] {
+                    match crate::live_contracts::FeatureCapability::new(name) {
+                        Ok(capability) => feature_capabilities.push(capability),
+                        Err(error) => {
+                            tracing::error!(error, name, "hosted mobs feature capability refused");
+                        }
+                    }
                 }
             }
             let announcement_capabilities = crate::mob_announcements::rpc::capabilities_projection(
@@ -3490,6 +3709,13 @@ async fn handle_unified_rpc_json_inner(
                     // into their mob realm (null without a WorkGraph service).
                     "workgraph_realm_migration": mob.workgraph_realm_migration()
                         .map(|report| serde_json::to_value(report.as_ref()).unwrap_or(Value::Null))
+                        .unwrap_or(Value::Null),
+                    // How this mob's start left the attention ledger of its
+                    // WorkGraph store, tagged by `outcome`: set once at the
+                    // start (null without a WorkGraph service, and for a
+                    // launch that ran no start steps).
+                    "workgraph_attention_ledger_start": mob.workgraph_attention_ledger_start()
+                        .map(|start| serde_json::to_value(start).unwrap_or(Value::Null))
                         .unwrap_or(Value::Null),
                     "detached_jobs": job_health
                         .as_ref()
@@ -3530,7 +3756,6 @@ async fn handle_unified_rpc_json_inner(
                 None,
                 Some("local-host"),
                 &crate::topology_control::TopologyApplyScope::LocalHost,
-                None,
             )
             .await
         }
@@ -4193,7 +4418,23 @@ async fn handle_unified_rpc_json_inner(
                     Ok(record) => JsonRpcResponse {
                         jsonrpc: JSONRPC_VERSION.to_string(),
                         id: response_id,
-                        result: Some(serde_json::to_value(record).unwrap_or(Value::Null)),
+                        result: Some(
+                            with_review_by_applied(
+                                identity_runtime,
+                                &remember_request.realm,
+                                &remember_request.identity,
+                                &record.memory_id,
+                                remember_request.review_by,
+                                crate::memory::records::MemoryAuthor::Application,
+                                agent_memory_remember_answer(
+                                    identity_runtime,
+                                    &remember_request.realm,
+                                    &record,
+                                )
+                                .await,
+                            )
+                            .await,
+                        ),
                         error: None,
                     },
                     Err(err) => JsonRpcResponse {
@@ -4232,27 +4473,24 @@ async fn handle_unified_rpc_json_inner(
                 agent_memory_params_for(for_the_launch_mob, identity_runtime, &request.params)
                     .await;
             match parse_agent_memory_forget_params(&params) {
-                Ok(forget_request) => match identity_runtime
-                    .forget_agent_memory(
-                        &forget_request.realm,
-                        &forget_request.identity,
-                        &forget_request.memory_id,
-                    )
-                    .await
-                {
-                    Ok(result) => JsonRpcResponse {
-                        jsonrpc: JSONRPC_VERSION.to_string(),
-                        id: response_id,
-                        result: Some(serde_json::to_value(result).unwrap_or(Value::Null)),
-                        error: None,
-                    },
-                    Err(err) => JsonRpcResponse {
-                        jsonrpc: JSONRPC_VERSION.to_string(),
-                        id: response_id,
-                        result: None,
-                        error: Some(agent_memory_rpc_error("forget", err)),
-                    },
-                },
+                Ok(forget_request) => {
+                    match forget_methods::forget_as_the_host(identity_runtime, &forget_request)
+                        .await
+                    {
+                        Ok(forgotten) => JsonRpcResponse {
+                            jsonrpc: JSONRPC_VERSION.to_string(),
+                            id: response_id,
+                            result: Some(agent_memory_forget_answer(&forgotten)),
+                            error: None,
+                        },
+                        Err(err) => JsonRpcResponse {
+                            jsonrpc: JSONRPC_VERSION.to_string(),
+                            id: response_id,
+                            result: None,
+                            error: Some(agent_memory_target_rpc_error("forget", err)),
+                        },
+                    }
+                }
                 Err(err) => JsonRpcResponse {
                     jsonrpc: JSONRPC_VERSION.to_string(),
                     id: response_id,
@@ -4264,6 +4502,25 @@ async fn handle_unified_rpc_json_inner(
                     }),
                 },
             }
+        }
+        "meta/agent_memory/forget_in_scope" => {
+            let identity_ctx = request_identity!();
+            let identity_runtime = match identity_ctx.map(|ctx| &*ctx.runtime) {
+                Some(identity_runtime) => identity_runtime,
+                None => {
+                    return maybe_error_response(
+                        is_notification,
+                        response_id,
+                        -32601,
+                        "agent memory is not configured".to_string(),
+                    );
+                }
+            };
+            let params =
+                agent_memory_params_for(for_the_launch_mob, identity_runtime, &request.params)
+                    .await;
+            memory_scope_methods::handle_forget_in_scope(identity_runtime, &params, response_id)
+                .await
         }
         "meta/agent_memory/recall" => {
             let identity_ctx = request_identity!();
@@ -4283,14 +4540,11 @@ async fn handle_unified_rpc_json_inner(
                     .await;
             match parse_agent_memory_recall_params(&params) {
                 Ok(recall_request) => {
-                    match identity_runtime
-                        .recall_agent_memory(recall_request.request)
-                        .await
-                    {
-                        Ok(records) => JsonRpcResponse {
+                    match agent_memory_recall_answer(identity_runtime, recall_request).await {
+                        Ok(answer) => JsonRpcResponse {
                             jsonrpc: JSONRPC_VERSION.to_string(),
                             id: response_id,
-                            result: Some(serde_json::json!({ "records": records })),
+                            result: Some(answer),
                             error: None,
                         },
                         Err(err) => JsonRpcResponse {
@@ -4331,28 +4585,37 @@ async fn handle_unified_rpc_json_inner(
                     .await;
             match parse_agent_memory_update_params(&params) {
                 Ok(update_request) => match identity_runtime
-                    .update_agent_memory(
+                    .revise_agent_memory_by(
                         &update_request.realm,
                         &update_request.identity,
-                        &update_request.memory_id,
+                        &update_request.target,
                         update_request.memory,
+                        crate::memory::records::MemoryAuthor::Application,
                     )
                     .await
                 {
-                    Ok(new_id) => JsonRpcResponse {
+                    Ok(revised) => JsonRpcResponse {
                         jsonrpc: JSONRPC_VERSION.to_string(),
                         id: response_id,
-                        result: Some(serde_json::json!({
-                            "memory_id": new_id,
-                            "supersedes": update_request.memory_id,
-                        })),
+                        result: Some(
+                            with_review_by_applied(
+                                identity_runtime,
+                                &update_request.realm,
+                                &update_request.identity,
+                                &revised.memory_id,
+                                update_request.review_by,
+                                crate::memory::records::MemoryAuthor::Application,
+                                agent_memory_update_answer(&revised),
+                            )
+                            .await,
+                        ),
                         error: None,
                     },
                     Err(err) => JsonRpcResponse {
                         jsonrpc: JSONRPC_VERSION.to_string(),
                         id: response_id,
                         result: None,
-                        error: Some(agent_memory_rpc_error("update", err)),
+                        error: Some(agent_memory_target_rpc_error("update", err)),
                     },
                 },
                 Err(err) => JsonRpcResponse {
@@ -4366,6 +4629,84 @@ async fn handle_unified_rpc_json_inner(
                     }),
                 },
             }
+        }
+        "meta/agent_memory/purge" => {
+            let identity_ctx = request_identity!();
+            let identity_runtime = match identity_ctx.map(|ctx| &*ctx.runtime) {
+                Some(identity_runtime) => identity_runtime,
+                None => {
+                    return maybe_error_response(
+                        is_notification,
+                        response_id,
+                        -32601,
+                        "agent memory is not configured".to_string(),
+                    );
+                }
+            };
+            let params =
+                agent_memory_params_for(for_the_launch_mob, identity_runtime, &request.params)
+                    .await;
+            purge_methods::handle_purge(identity_runtime, &params, response_id).await
+        }
+        "meta/agent_memory/pending_promotions" => {
+            let identity_ctx = request_identity!();
+            let identity_runtime = match identity_ctx.map(|ctx| &*ctx.runtime) {
+                Some(identity_runtime) => identity_runtime,
+                None => {
+                    return maybe_error_response(
+                        is_notification,
+                        response_id,
+                        -32601,
+                        "agent memory is not configured".to_string(),
+                    );
+                }
+            };
+            let params =
+                agent_memory_params_for(for_the_launch_mob, identity_runtime, &request.params)
+                    .await;
+            pending_promotion_methods::handle_pending_promotions(
+                runtime,
+                identity_runtime,
+                &params,
+                response_id,
+            )
+            .await
+        }
+        "meta/agent_memory/verdicts" => {
+            let identity_ctx = request_identity!();
+            let identity_runtime = match identity_ctx.map(|ctx| &*ctx.runtime) {
+                Some(identity_runtime) => identity_runtime,
+                None => {
+                    return maybe_error_response(
+                        is_notification,
+                        response_id,
+                        -32601,
+                        "agent memory is not configured".to_string(),
+                    );
+                }
+            };
+            let params =
+                agent_memory_params_for(for_the_launch_mob, identity_runtime, &request.params)
+                    .await;
+            verdict_methods::handle_verdicts(identity_runtime, &params, response_id).await
+        }
+        "meta/agent_memory/keep" => {
+            let identity_ctx = request_identity!();
+            let identity_runtime = match identity_ctx.map(|ctx| &*ctx.runtime) {
+                Some(identity_runtime) => identity_runtime,
+                None => {
+                    return maybe_error_response(
+                        is_notification,
+                        response_id,
+                        -32601,
+                        "agent memory is not configured".to_string(),
+                    );
+                }
+            };
+            let params =
+                agent_memory_params_for(for_the_launch_mob, identity_runtime, &request.params)
+                    .await;
+            verdict_methods::handle_keep(identity_runtime, &params, response_id).await
         }
         "meta/agent_memory/manifest" => {
             let identity_ctx = request_identity!();
@@ -4384,27 +4725,22 @@ async fn handle_unified_rpc_json_inner(
                 agent_memory_params_for(for_the_launch_mob, identity_runtime, &request.params)
                     .await;
             match parse_agent_memory_manifest_params(&params) {
-                Ok(manifest_request) => match identity_runtime
-                    .manifest_agent_memory(
-                        &manifest_request.realm,
-                        &manifest_request.identity,
-                        manifest_request.tier,
-                    )
-                    .await
-                {
-                    Ok(records) => JsonRpcResponse {
-                        jsonrpc: JSONRPC_VERSION.to_string(),
-                        id: response_id,
-                        result: Some(serde_json::json!({ "records": records })),
-                        error: None,
-                    },
-                    Err(err) => JsonRpcResponse {
-                        jsonrpc: JSONRPC_VERSION.to_string(),
-                        id: response_id,
-                        result: None,
-                        error: Some(agent_memory_rpc_error("manifest", err)),
-                    },
-                },
+                Ok(manifest_request) => {
+                    match agent_memory_manifest_answer(identity_runtime, manifest_request).await {
+                        Ok(answer) => JsonRpcResponse {
+                            jsonrpc: JSONRPC_VERSION.to_string(),
+                            id: response_id,
+                            result: Some(answer),
+                            error: None,
+                        },
+                        Err(err) => JsonRpcResponse {
+                            jsonrpc: JSONRPC_VERSION.to_string(),
+                            id: response_id,
+                            result: None,
+                            error: Some(agent_memory_rpc_error("manifest", err)),
+                        },
+                    }
+                }
                 Err(err) => JsonRpcResponse {
                     jsonrpc: JSONRPC_VERSION.to_string(),
                     id: response_id,
@@ -4517,6 +4853,27 @@ async fn handle_unified_rpc_json_inner(
             ) =>
         {
             question_set_methods::gating_decide_question_set(
+                runtime.ask_user_slot(),
+                &request.params,
+                response_id,
+            )
+        }
+        // The open alerts the runtime's members raised
+        // (`crate::ask_user::alerts`): the host reads them all.
+        "meta/gating/alerts" => alert_methods::gating_alerts_response(
+            runtime.ask_user_slot().decisions().as_ref(),
+            &request.params,
+            response_id,
+        ),
+        // A pending id that names an alert is acknowledged through the
+        // decision owner, on a branch of its own.
+        "meta/gating/decide"
+            if alert_methods::gating_decide_names_alert(
+                runtime.ask_user_slot(),
+                &request.params,
+            ) =>
+        {
+            alert_methods::gating_decide_alert(
                 runtime.ask_user_slot(),
                 &request.params,
                 response_id,
@@ -4786,6 +5143,38 @@ async fn handle_unified_rpc_json_inner(
                 },
             }
         }
+        // ONE arm for a mob's member hosts, from the family's registry: each
+        // method is one call of the handle of the mob the request names.
+        // The stdio host is the mob's operator, which runs the mob's other
+        // host verbs through that handle; the Console serves none of these.
+        method if mob_host_methods::is_mob_host_method(method) => {
+            let mob = request_mob!();
+            let handle = mob.mob_handle();
+            match mob_host_methods::handle_mob_host_rpc(
+                &handle,
+                method,
+                response_id.clone(),
+                &request.params,
+            )
+            .await
+            {
+                Some(response) => response,
+                // Unreachable while the guard and the handler read the same
+                // registry; a divergence answers a method error.
+                None => JsonRpcResponse {
+                    jsonrpc: JSONRPC_VERSION.to_string(),
+                    id: response_id,
+                    result: None,
+                    error: Some(JsonRpcError {
+                        code: -32601,
+                        message: format!(
+                            "{method} is registered in the member host family but has no dispatcher arm"
+                        ),
+                        data: None,
+                    }),
+                },
+            }
+        }
         // ONE arm for the scoped tool grant family, from its registry, served
         // with the identity runtime as the capabilities advertise it. The
         // stdio host is the operator: no caller and no access view.
@@ -4886,6 +5275,13 @@ async fn handle_unified_rpc_json_inner(
                         family: family.as_ref(),
                         requester: identity_methods::stdio_requester(),
                         access: None,
+                        // The stdio host's change is refused before the
+                        // family only on a candidate launch.
+                        tools_change_refused: (!speaks_for_composition)
+                            .then_some(identity_methods::TOOLS_CHANGE_CANDIDATE_LAUNCH),
+                        // The stdio host is the operator: its tool
+                        // overrides are the family's to judge.
+                        tools: identity_methods::SurfaceTools::Left,
                     };
                     identity_methods::handle_identity_family_rpc(
                         &surface,
@@ -4944,6 +5340,14 @@ async fn handle_unified_rpc_json_inner(
             })
         }
         "meta/send_message" => {
+            // The method carries no urgent notice: one is refused before
+            // anything else, so its content is never sent as ordinary work.
+            if let Some(message) = crate::operator_notice::refusal_on_method_without_notice(
+                "meta/send_message",
+                &request.params,
+            ) {
+                return maybe_error_response(is_notification, response_id, -32602, message);
+            }
             let mob = request_mob!();
             let identity_ctx = request_identity!();
             // Pass the identity runtime so bare durable identities resolve
@@ -4951,11 +5355,15 @@ async fn handle_unified_rpc_json_inner(
             // that same path, whatever its status view, so Meta's admission
             // guards and delivery preparation are not bypassed; raw roster
             // rows preserve mob-plane semantics.
-            Box::pin(mob_methods::handle_send_message(
+            // A `member_mob_id` that names a mob the launch's members did
+            // not make is refused as a mob this gateway does not serve, in
+            // the form this dispatch answers its host.
+            Box::pin(mob_methods::handle_host_send_message(
                 &mob,
                 identity_ctx.map(|ctx| ctx.runtime.runtime()),
                 response_id,
                 &request.params,
+                &member_mob_not_served,
             ))
             .await
         }
@@ -5026,6 +5434,18 @@ async fn handle_unified_rpc_json_inner(
                 response_id,
                 &request.params,
             )
+            .await
+        }
+        "meta/release_member" => {
+            let mob = request_mob!();
+            let identity_ctx = request_identity!();
+            Box::pin(mob_methods::handle_release_member(
+                &mob,
+                identity_ctx.map(|ctx| ctx.runtime.runtime()),
+                response_id,
+                &request.params,
+                &member_mob_not_served,
+            ))
             .await
         }
         "meta/respawn_member" => {
@@ -5102,6 +5522,14 @@ async fn handle_unified_rpc_json_inner(
             .await
         }
         "meta/cross_mob/send" => {
+            // The method carries no urgent notice: one is refused before
+            // anything else, so its content is never sent as ordinary work.
+            if let Some(message) = crate::operator_notice::refusal_on_method_without_notice(
+                "meta/cross_mob/send",
+                &request.params,
+            ) {
+                return maybe_error_response(is_notification, response_id, -32602, message);
+            }
             let mob = request_mob!();
             let identity_ctx = request_identity_if_any!();
             mob_methods::handle_cross_mob_send(
@@ -5169,6 +5597,26 @@ async fn handle_unified_rpc_json_inner(
                 "the identity status read and the session tool-scope snapshot",
                 response_id.clone(),
                 mob_methods::handle_identity_resolved_tools(
+                    &mob,
+                    identity_ctx.map(|ctx| ctx.runtime.runtime()),
+                    response_id,
+                    &request.params,
+                ),
+            )
+            .await
+        }
+        // The read of where a member's current session stands with each
+        // guidance the product gives it. Same deadline posture: it crosses
+        // the identity-runtime status read, then reads the session's
+        // committed document, and wakes nothing.
+        "meta/identity/guidance_status" => {
+            let mob = request_mob!();
+            let identity_ctx = request_identity!();
+            with_read_deadline(
+                "meta/identity/guidance_status",
+                "the identity status read and the session's committed guidance state",
+                response_id.clone(),
+                mob_methods::handle_identity_guidance_status(
                     &mob,
                     identity_ctx.map(|ctx| ctx.runtime.runtime()),
                     response_id,
@@ -5439,6 +5887,29 @@ async fn handle_unified_rpc_json_inner(
                     );
                 }
             };
+            // `notice` ("urgent") makes a keyed send the operator's urgent
+            // notice: committed with the content under the key, and taken
+            // by the member's next turn before every other queued input.
+            // A value that is no notice mark is refused, and so is a
+            // notice that steers: nothing is committed.
+            let operator_notice = match crate::operator_notice::mark_of_param(
+                request.params.get(crate::operator_notice::NOTICE_PARAM),
+            ) {
+                Ok(mark) => mark,
+                Err(message) => {
+                    return maybe_error_response(is_notification, response_id, -32602, message);
+                }
+            };
+            if operator_notice.is_some()
+                && matches!(handling_mode, meerkat_core::types::HandlingMode::Steer)
+            {
+                return maybe_error_response(
+                    is_notification,
+                    response_id,
+                    -32602,
+                    crate::operator_notice::STEER_REFUSAL.to_string(),
+                );
+            }
             match request.params.get("idempotency_key") {
                 None | Some(Value::Null) => {}
                 Some(Value::String(idempotency_key)) => {
@@ -5460,17 +5931,32 @@ async fn handle_unified_rpc_json_inner(
                             format!("idempotency_key does not combine with {field}"),
                         );
                     }
-                    let response = match ctx
-                        .runtime
-                        .send_keyed_with_handling_mode(
-                            &identity,
-                            expected_alias,
-                            &content,
-                            handling_mode,
-                            idempotency_key,
-                        )
-                        .await
-                    {
+                    let asked_notice = operator_notice.is_some();
+                    let sent = match operator_notice {
+                        Some(mark) => {
+                            ctx.runtime
+                                .send_keyed_operator_notice(
+                                    &identity,
+                                    expected_alias,
+                                    &content,
+                                    mark,
+                                    idempotency_key,
+                                )
+                                .await
+                        }
+                        None => {
+                            ctx.runtime
+                                .send_keyed_with_handling_mode(
+                                    &identity,
+                                    expected_alias,
+                                    &content,
+                                    handling_mode,
+                                    idempotency_key,
+                                )
+                                .await
+                        }
+                    };
+                    let response = match sent {
                         Ok(receipt) => match serde_json::to_value(&receipt) {
                             Ok(continuation) => JsonRpcResponse {
                                 jsonrpc: JSONRPC_VERSION.to_string(),
@@ -5487,7 +5973,12 @@ async fn handle_unified_rpc_json_inner(
                                 );
                             }
                         },
-                        Err(error) => identity_error_response(response_id, &error),
+                        Err(error) => JsonRpcResponse {
+                            jsonrpc: JSONRPC_VERSION.to_string(),
+                            id: response_id,
+                            result: None,
+                            error: Some(keyed_send_refusal(&error, asked_notice)),
+                        },
                     };
                     return if is_notification {
                         String::new()
@@ -5503,6 +5994,17 @@ async fn handle_unified_rpc_json_inner(
                         "invalid idempotency_key: expected a string".to_string(),
                     );
                 }
+            }
+            // A notice is a keyed send's: an unkeyed send with one is
+            // refused, never delivered as ordinary work.
+            if operator_notice.is_some() {
+                return maybe_error_response(
+                    is_notification,
+                    response_id,
+                    -32602,
+                    "notice needs idempotency_key: an urgent notice is a keyed meta/send"
+                        .to_string(),
+                );
             }
             // An unkeyed send queues: a steer without a key is refused, never
             // queued unseen.
@@ -5655,6 +6157,89 @@ async fn handle_unified_rpc_json_inner(
                 Err(error) => identity_error_response(response_id, &error),
             }
         }
+        "meta/input_facts" => {
+            let mob = request_mob!();
+            let identity_ctx = request_identity!();
+            let Some(ctx) = identity_ctx else {
+                return maybe_identity_not_configured(is_notification, response_id);
+            };
+            let identity_rt = ctx.runtime.runtime();
+            let identity_str = request
+                .params
+                .get("identity")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            // meta/send_status's checks, in its order: the two reads refuse
+            // alike. The identity's addressability and its hold on the
+            // session are the runtime's.
+            let target =
+                match resolve_rpc_identity_control_target(&mob, identity_rt, identity_str).await {
+                    Ok(target) => target,
+                    Err(error) => {
+                        return identity_target_error_response(is_notification, response_id, error);
+                    }
+                };
+            let identity = target.identity.clone();
+            if let Some(response) =
+                rpc_stale_live_alias_error_response(identity_rt, &target, response_id.clone()).await
+            {
+                return if is_notification {
+                    String::new()
+                } else {
+                    serialize_response(&response)
+                };
+            }
+            let Some(session_id) = request
+                .params
+                .get("session_id")
+                .and_then(Value::as_str)
+                .and_then(|raw| meerkat_core::types::SessionId::parse(raw).ok())
+            else {
+                return maybe_error_response(
+                    is_notification,
+                    response_id,
+                    -32602,
+                    "invalid session_id: expected a session id".to_string(),
+                );
+            };
+            let Some(input_id) = request
+                .params
+                .get("input_id")
+                .and_then(Value::as_str)
+                .and_then(|raw| uuid::Uuid::parse_str(raw).ok())
+                .map(meerkat_core::lifecycle::InputId::from_uuid)
+            else {
+                return maybe_error_response(
+                    is_notification,
+                    response_id,
+                    -32602,
+                    "invalid input_id: expected an input id".to_string(),
+                );
+            };
+            match ctx
+                .runtime
+                .input_facts(&identity, &session_id, &input_id)
+                .await
+            {
+                Ok(read) => match serde_json::to_value(&read) {
+                    Ok(result) => JsonRpcResponse {
+                        jsonrpc: JSONRPC_VERSION.to_string(),
+                        id: response_id,
+                        result: Some(result),
+                        error: None,
+                    },
+                    Err(error) => {
+                        return maybe_error_response(
+                            is_notification,
+                            response_id,
+                            -32603,
+                            format!("input facts serialization failed: {error}"),
+                        );
+                    }
+                },
+                Err(error) => identity_error_response(response_id, &error),
+            }
+        }
         "meta/registered_spec" => {
             let identity_ctx = request_identity!();
             let identity_rt = match identity_ctx {
@@ -5701,6 +6286,14 @@ async fn handle_unified_rpc_json_inner(
             }
         }
         "meta/interact" => {
+            // The method carries no urgent notice: one is refused before
+            // anything else, so its content is never sent as ordinary work.
+            if let Some(message) = crate::operator_notice::refusal_on_method_without_notice(
+                "meta/interact",
+                &request.params,
+            ) {
+                return maybe_error_response(is_notification, response_id, -32602, message);
+            }
             let mob = request_mob!();
             let identity_ctx = request_identity!();
             let identity_rt = match identity_ctx {
@@ -5897,6 +6490,14 @@ async fn handle_unified_rpc_json_inner(
             }
         }
         "meta/dispatch" => {
+            // The method carries no urgent notice: one is refused before
+            // anything else, so its content is never sent as ordinary work.
+            if let Some(message) = crate::operator_notice::refusal_on_method_without_notice(
+                "meta/dispatch",
+                &request.params,
+            ) {
+                return maybe_error_response(is_notification, response_id, -32602, message);
+            }
             let mob = request_mob!();
             let identity_ctx = request_identity!();
             let identity_rt = match identity_ctx {
@@ -6272,6 +6873,32 @@ async fn handle_unified_rpc_json_inner(
                 },
                 Err(e) => identity_error_response(response_id, &e),
             }
+        }
+        // What the next start of the mob would do with each agent this
+        // launch registered, and where each one's session stands: a read of
+        // the mob's identity runtime and of Core's records, served by a
+        // candidate launch too. It writes nothing and wakes no agent, and
+        // its answer promises nothing about a later start.
+        "meta/identity/launch_preview" => {
+            let mob = request_mob!();
+            let identity_ctx = request_identity!();
+            let identity_rt = match identity_ctx {
+                Some(ctx) => ctx.runtime.runtime(),
+                None => return maybe_identity_not_configured(is_notification, response_id),
+            };
+            with_read_deadline(
+                "meta/identity/launch_preview",
+                "Core's preview of the launch's roster and its records of the agents' sessions",
+                response_id.clone(),
+                identity_methods::handle_identity_launch_preview(
+                    &mob.mob_handle(),
+                    identity_rt,
+                    identity_methods::LaunchPreviewCaller::Host,
+                    response_id,
+                    &request.params,
+                ),
+            )
+            .await
         }
         "meta/status_identity_bootstrap" => {
             let identity_ctx = request_identity!();
@@ -7381,13 +8008,14 @@ async fn handle_unified_rpc_json_inner(
             let reconciled = match mob.refresh_desired_topology().await {
                 Ok(Some(result)) => Ok(result),
                 Ok(None) => {
-                    let roster_specs = match ctx
-                        .roster_provider
-                        .roster(&crate::identity_first::RosterContext {
+                    let roster_specs = match crate::identity_first::contracts::taken_roster(
+                        ctx.roster_provider.as_ref(),
+                        &crate::identity_first::RosterContext {
                             mob_definition: ctx.mob_definition.clone(),
                             previous_identities: Vec::new(),
-                        })
-                        .await
+                        },
+                    )
+                    .await
                     {
                         Ok(specs) => specs,
                         Err(e) => {
@@ -7769,6 +8397,99 @@ async fn handle_unified_rpc_json_inner(
                 },
             }
         }
+        // The host's declarations of the register's host facts act on the
+        // mob the request names, through the host's one record of them. The
+        // register is kept in the mob's WorkGraph: where the mob has none,
+        // these methods answer as the WorkGraph's own do.
+        method if work_register_methods::is_work_register_host_method(method) => {
+            let mob = request_mob!();
+            let served = if mob.workgraph_service().is_some() {
+                work_register_methods::handle_work_register_host_method(
+                    &runtime.work_register_declarations(),
+                    &mob.mob_handle(),
+                    method,
+                    &request.params,
+                )
+                .await
+            } else {
+                Err(workgraph_methods::workgraph_unavailable_error())
+            };
+            match served {
+                Ok(result) => JsonRpcResponse {
+                    jsonrpc: JSONRPC_VERSION.to_string(),
+                    id: response_id,
+                    result: Some(result),
+                    error: None,
+                },
+                Err(error) => JsonRpcResponse {
+                    jsonrpc: JSONRPC_VERSION.to_string(),
+                    id: response_id,
+                    result: None,
+                    error: Some(error),
+                },
+            }
+        }
+        // The exchange is the host's own, one for all its mobs: its doors
+        // address no mob, and this is the host's door.
+        method if work_order_exchange_methods::is_exchange_method(method) => {
+            match work_order_exchange_methods::handle_exchange_method(
+                runtime.work_order_host(),
+                true,
+                method,
+                &request.params,
+            )
+            .await
+            {
+                Ok(result) => JsonRpcResponse {
+                    jsonrpc: JSONRPC_VERSION.to_string(),
+                    id: response_id,
+                    result: Some(result),
+                    error: None,
+                },
+                Err(error) => JsonRpcResponse {
+                    jsonrpc: JSONRPC_VERSION.to_string(),
+                    id: response_id,
+                    result: None,
+                    error: Some(error),
+                },
+            }
+        }
+        // The order doors act on the mob the request names, as the caller,
+        // with the host's answers about an offer's acceptor.
+        method if work_order_methods::is_work_order_method(method) => {
+            let mob = request_mob!();
+            let service = mob.workgraph_service();
+            let admission = mob.workgraph_admission();
+            let facts = runtime.work_order_host_facts(mob.mob_handle());
+            match work_order_methods::handle_work_order_method(
+                service.as_ref(),
+                &admission,
+                Some(facts),
+                Some(runtime.work_order_host()),
+                workgraph_methods::WorkgraphSurface::HostStdin,
+                method,
+                &request.params,
+            )
+            .await
+            {
+                Ok(result) => JsonRpcResponse {
+                    jsonrpc: JSONRPC_VERSION.to_string(),
+                    id: response_id,
+                    result: Some(result),
+                    error: None,
+                },
+                Err(error) => JsonRpcResponse {
+                    jsonrpc: JSONRPC_VERSION.to_string(),
+                    id: response_id,
+                    result: None,
+                    error: Some(error),
+                },
+            }
+        }
+        // This arm stays after the arms of the register's host methods, the
+        // exchange and the order doors: the WorkGraph family is told by the
+        // prefix `meta/workgraph/`, which their names share, so an arm of
+        // theirs placed after this one would never be reached.
         method if workgraph_methods::is_workgraph_method(method) => {
             let mob = request_mob!();
             let service = mob.workgraph_service();
@@ -8828,6 +9549,7 @@ fn scoped_recovery_json(recovery: &crate::identity_first::ScopedRecovery) -> Val
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 mod scoped_delivery_json_tests {
     use super::scoped_recovery_json;
     use crate::identity_first::{ScopedRecovery, ScopedRecoveryUnresolved, TurnOutput};
@@ -8978,6 +9700,84 @@ pub(crate) fn identity_json_rpc_error(
         code: identity_error_code(err),
         message,
         data: err.structured_data(),
+    }
+}
+
+/// The JSON-RPC error a keyed `meta/send` answers a refusal of the identity
+/// runtime with. A notice for an identity whose session this host does not
+/// serve (externally bound, or placed on another host) is a notice the keyed
+/// send cannot carry: invalid params (`-32602`) with the refusal's own
+/// words, as its other notice refusals. That refusal of a send that asked no
+/// notice, and every other refusal, keep the identity runtime's own class.
+fn keyed_send_refusal(
+    err: &crate::identity_first::IdentityRuntimeError,
+    asked_notice: bool,
+) -> JsonRpcError {
+    use crate::identity_first::IdentityRuntimeError;
+    use crate::identity_first::bridge::HostHumanInputError;
+    match err {
+        IdentityRuntimeError::HostHumanInput(HostHumanInputError::Unsupported(detail))
+            if asked_notice =>
+        {
+            JsonRpcError {
+                code: -32602,
+                message: detail.clone(),
+                data: None,
+            }
+        }
+        _ => identity_json_rpc_error(err),
+    }
+}
+
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
+#[allow(clippy::expect_used)]
+mod keyed_send_refusal_tests {
+    use super::{identity_json_rpc_error, keyed_send_refusal};
+    use crate::identity_first::bridge::HostHumanInputError;
+    use crate::identity_first::{AgentIdentity, IdentityRuntimeError};
+
+    /// The identity runtime's refusal of a notice for an identity whose
+    /// session this host does not serve.
+    fn not_served_here() -> IdentityRuntimeError {
+        IdentityRuntimeError::HostHumanInput(HostHumanInputError::Unsupported(
+            crate::operator_notice::LANE_REFUSAL.to_string(),
+        ))
+    }
+
+    /// A keyed notice for an identity that is externally bound or placed on
+    /// another host is answered invalid params, with the refusal's own words
+    /// and no data. The same refusal of a send that asked no notice keeps
+    /// the identity runtime's class, and so does another refusal of a
+    /// notice.
+    #[test]
+    fn a_notice_the_keyed_send_cannot_carry_is_invalid_params() {
+        let refused = keyed_send_refusal(&not_served_here(), true);
+        assert_eq!(
+            (
+                refused.code,
+                refused.message.as_str(),
+                refused.data.is_none()
+            ),
+            (-32602, crate::operator_notice::LANE_REFUSAL, true),
+            "a notice the keyed send cannot carry is invalid params"
+        );
+
+        let without_a_notice = keyed_send_refusal(&not_served_here(), false);
+        let the_runtimes_own = identity_json_rpc_error(&not_served_here());
+        assert_eq!(
+            (without_a_notice.code, without_a_notice.message),
+            (the_runtimes_own.code, the_runtimes_own.message),
+            "the refusal of a send that asked no notice keeps its class"
+        );
+        assert_eq!(the_runtimes_own.code, -32603);
+
+        let nobody = AgentIdentity::parse("personal:nobody").expect("an identity");
+        assert_eq!(
+            keyed_send_refusal(&IdentityRuntimeError::UnknownIdentity(nobody), true).code,
+            -32001,
+            "another refusal of a notice keeps its class"
+        );
     }
 }
 
@@ -9359,6 +10159,7 @@ fn serialize_response(response: &JsonRpcResponse) -> String {
 /// Gateway RPC waits over a scripted ticket bridge; in-crate because they
 /// use pub(crate) view constructors (D67).
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 #[allow(
     dead_code,
     reason = "shared fixtures moved with the turn-ticket RPC tests; not every test uses every helper"
@@ -9368,19 +10169,28 @@ mod turn_ticket_rpc_tests;
 /// Rows for the addressing id of a request (`mob_id`), over the method
 /// table of both dispatchers and the event stream routes.
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 mod mob_addressing_tests;
 
 /// Source guard for the handlers below the addressing seam.
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 mod mob_addressing_guard_tests;
 
 /// Rows of the methods over the mobs of a host (`meta/mobs/*`).
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 pub(crate) mod mob_hosting_tests;
 
 /// Rows for the delivery methods on a host that serves more than one mob.
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 mod hosted_delivery_tests;
+
+/// Rows for a review-by time through the host's agent memory methods.
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
+mod memory_review_by_tests;
 
 /// Test-only: the identity-first member fixtures of this module's tests, for
 /// the live rows that drive a stdio live method through the gateway's
@@ -9425,6 +10235,8 @@ mod tests {
     use std::collections::BTreeMap;
     use std::sync::Arc;
     use std::time::Duration;
+
+    mod scoped_memory;
 
     /// A candidate launch refuses each roster change, each member input and
     /// each operator mutation typed, with the refusal a candidate answers
@@ -9530,40 +10342,6 @@ mod tests {
                 json!({ "operation": "stream_insert\t" }),
                 json!({ "operation": "stream_insert_rows_later" }),
             ),
-            (
-                "meta/gating/evaluate",
-                json!({
-                    "action": "deploy",
-                    "actor_id": "ops",
-                    "risk_tier": "r3",
-                    "approval_recipient": " lead@example.test ",
-                    "approval_channel": "email",
-                }),
-                json!({
-                    "action": "deploy",
-                    "actor_id": "ops",
-                    "risk_tier": "R3",
-                    "approval_recipient": "lead@example.test",
-                    "approval_channel": "  ",
-                }),
-            ),
-            (
-                "meta/gating/evaluate",
-                json!({
-                    "action": "deploy",
-                    "actor_id": "ops",
-                    "risk_tier": "R3",
-                    "approval_recipient": "lead@example.test",
-                    "approval_channel": "email",
-                }),
-                json!({
-                    "action": "deploy",
-                    "actor_id": "ops",
-                    "risk_tier": "R2",
-                    "approval_recipient": "lead@example.test",
-                    "approval_channel": "email",
-                }),
-            ),
         ] {
             assert_eq!(
                 (
@@ -9573,6 +10351,33 @@ mod tests {
                 (candidate_launch.clone(), None),
                 "{method}: refused with {refused}, served with {served}"
             );
+        }
+        // A gating evaluation is refused in every tier, with an approval
+        // route or without one, and before its params are read: a candidate
+        // records no evaluation, so it gives none.
+        for risk_tier in ["r0", "R1", "r2", "R3"] {
+            let unrouted = json!({ "action": "deploy", "actor_id": "ops", "risk_tier": risk_tier });
+            let mut routed = unrouted.clone();
+            routed["approval_recipient"] = json!("lead@example.test");
+            routed["approval_channel"] = json!("email");
+            for params in [&unrouted, &routed, &no_params] {
+                assert_eq!(
+                    refused_kind("meta/gating/evaluate", params),
+                    candidate_launch,
+                    "a candidate refuses an evaluation with {params}"
+                );
+                assert!(
+                    super::candidate_launch_refusal(
+                        true,
+                        None,
+                        "meta/gating/evaluate",
+                        params,
+                        json!(7)
+                    )
+                    .is_none(),
+                    "an authoritative launch serves an evaluation with {params}"
+                );
+            }
         }
         for method in [
             "meta/status",
@@ -9705,6 +10510,26 @@ mod tests {
             assert!(
                 super::candidate_launch_refusal(true, None, method, params, json!(7)).is_none(),
                 "an authoritative launch serves {method}"
+            );
+        }
+    }
+
+    /// The guidance read changes nothing and wakes nothing: a candidate
+    /// launch answers it, as an authoritative launch does.
+    #[test]
+    fn a_candidate_launch_answers_the_guidance_read() {
+        let read = json!({ "identity": "review:singleton" });
+        for authoritative in [false, true] {
+            assert!(
+                super::candidate_launch_refusal(
+                    authoritative,
+                    None,
+                    "meta/identity/guidance_status",
+                    &read,
+                    json!(7)
+                )
+                .is_none(),
+                "authoritative {authoritative}: the launch serves meta/identity/guidance_status"
             );
         }
     }
@@ -10276,6 +11101,10 @@ mod tests {
         }
     }
 
+    mod forget_owner_kept;
+    mod purge;
+    mod set_aside_reach;
+
     #[derive(Debug, Default)]
     struct EmptyRosterProvider;
 
@@ -10610,6 +11439,9 @@ mod tests {
             NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         )
     }
+
+    mod forget_in_scope_realm;
+    mod purge_realm;
 
     pub(super) fn rpc_test_mob_spec(
         temp_dir: &tempfile::TempDir,
@@ -13841,6 +14673,1517 @@ shell = true
         Ok(())
     }
 
+    /// One stdio call of `method` with `params`: the whole response.
+    pub(super) async fn agent_memory_call(
+        runtime: &UnifiedRuntime,
+        identity_ctx: &IdentityFirstContext,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
+        Ok(serde_json::from_str(
+            &handle_unified_rpc_json(
+                runtime,
+                &json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).to_string(),
+                Duration::from_secs(1),
+                None,
+                Some(identity_ctx),
+            )
+            .await,
+        )?)
+    }
+
+    /// A runtime that serves the agent memory methods over a SQLite store
+    /// under `temp_dir`, with `identity` registered: the runtime, the identity
+    /// context of its stdio calls, and the store as the provider it was given.
+    pub(super) async fn agent_memory_rig(
+        temp_dir: &tempfile::TempDir,
+        namespace: &str,
+        identity: &str,
+    ) -> Result<
+        (
+            UnifiedRuntime,
+            IdentityFirstContext,
+            Arc<dyn crate::identity_first::AgentMemoryProvider>,
+        ),
+        Box<dyn std::error::Error + Send + Sync>,
+    > {
+        agent_memory_rig_over(temp_dir, namespace, identity, |store| store).await
+    }
+
+    /// [`agent_memory_rig`] whose runtime is given `provider_over(store)` as
+    /// its memory provider, the SQLite store behind whatever the caller puts
+    /// in front of it.
+    async fn agent_memory_rig_over(
+        temp_dir: &tempfile::TempDir,
+        namespace: &str,
+        identity: &str,
+        provider_over: impl FnOnce(
+            Arc<dyn crate::identity_first::AgentMemoryProvider>,
+        ) -> Arc<dyn crate::identity_first::AgentMemoryProvider>,
+    ) -> Result<
+        (
+            UnifiedRuntime,
+            IdentityFirstContext,
+            Arc<dyn crate::identity_first::AgentMemoryProvider>,
+        ),
+        Box<dyn std::error::Error + Send + Sync>,
+    > {
+        let runtime = Box::pin(
+            UnifiedRuntime::builder()
+                .mob_spec(rpc_test_mob_spec(temp_dir)?)
+                .module_config(MetaConfig {
+                    modules: Vec::new(),
+                    discovery: DiscoverySpec {
+                        namespace: namespace.to_string(),
+                        modules: Vec::new(),
+                    },
+                    pre_spawn: Vec::new(),
+                })
+                .timeout(Duration::from_secs(1))
+                .build(),
+        )
+        .await?;
+        let identity_rt = IdentityRuntime::new(IdentityRuntimeConfig {
+            continuity_store: Arc::new(LocalContinuityStore::in_memory()?),
+            lease_provider: Arc::new(LocalLeaseProvider::new()),
+            runtime_instance_id: namespace.to_string(),
+            has_runtime_store: true,
+            durability_policy: DurabilityPolicy::SyncWriteThrough,
+            bridge: None,
+            default_timeout: None,
+        });
+        let store: Arc<dyn crate::identity_first::AgentMemoryProvider> = Arc::new(
+            crate::memory::SqliteAgentMemoryStore::open(temp_dir.path().join("agent-memory"))?,
+        );
+        let provider = provider_over(store);
+        identity_rt
+            .set_agent_memory(Some(
+                crate::identity_first::AgentMemoryRuntimeInjector::new(
+                    provider.clone(),
+                    crate::identity_first::AgentMemoryConfig::default(),
+                ),
+            ))
+            .await;
+        identity_rt
+            .register(DurableAgentSpec {
+                identity: AgentIdentity::parse(identity)?,
+                profile: meerkat_mob::ProfileName::from("worker"),
+                addressability: AgentAddressability::Addressable,
+                display_name: None,
+                labels: Default::default(),
+                context: None,
+                additional_instructions: Vec::new(),
+                initial_message: None,
+                runtime_mode_override: None,
+                backend: None,
+                binding: None,
+                placement: None,
+            })
+            .await
+            .expect("the identity registers");
+        let identity_ctx = IdentityFirstContext {
+            runtime: crate::identity_first::PublicIdentityRuntime::new(
+                Arc::new(identity_rt),
+                runtime.mob_runtime().clone(),
+            ),
+            roster_provider: Arc::new(EmptyRosterProvider),
+            topology_provider: None,
+            customizer: None,
+            agent_memory_provider: Some(provider.clone()),
+            mob_definition: None,
+            transcript_edit_service: None,
+            compaction_floors: None,
+        };
+        Ok((runtime, identity_ctx, provider))
+    }
+
+    /// `answer` without the member `record_id`, in itself and in each of its
+    /// `records`: the members an answer held before `record_id` was added.
+    fn without_record_id(mut answer: Value) -> Value {
+        if let Some(members) = answer.as_object_mut() {
+            members.remove("record_id");
+            if let Some(records) = members.get_mut("records").and_then(Value::as_array_mut) {
+                for record in records {
+                    if let Some(members) = record.as_object_mut() {
+                        members.remove("record_id");
+                    }
+                }
+            }
+        }
+        answer
+    }
+
+    /// The names of the members of `answer`, sorted.
+    fn member_names(answer: &Value) -> Vec<&str> {
+        let mut names: Vec<&str> = answer
+            .as_object()
+            .map(|members| members.keys().map(String::as_str).collect())
+            .unwrap_or_default();
+        names.sort_unstable();
+        names
+    }
+
+    /// A whole replacement of the revision `prior` in the store, keeping the
+    /// kind `preference` and `description`: the id of the new revision, the
+    /// id an update over stdio answers as `memory_id`.
+    async fn replaced_in_the_store(
+        provider: &Arc<dyn crate::identity_first::AgentMemoryProvider>,
+        realm: &str,
+        identity: &str,
+        prior: &str,
+        (title, description, body): (&str, &str, &str),
+    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+        Ok(provider
+            .supersede(
+                &crate::memory::records::MemoryScope::Identity {
+                    realm: realm.to_string(),
+                    identity: identity.to_string(),
+                },
+                prior,
+                crate::memory::records::NewMemoryRecord {
+                    kind: crate::memory::records::MemoryKind::Preference,
+                    title: title.to_string(),
+                    description: description.to_string(),
+                    body: body.to_string(),
+                    tags: Vec::new(),
+                    evidence: Vec::new(),
+                    verification: None,
+                },
+            )
+            .await?)
+    }
+
+    /// A record as the agent's own tool writes it, with the kind `preference`
+    /// and `description`: the id of its first revision, which is the record's
+    /// id.
+    async fn written_by_its_agent(
+        provider: &Arc<dyn crate::identity_first::AgentMemoryProvider>,
+        realm: &str,
+        identity: &str,
+        (title, description, body): (&str, &str, &str),
+    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+        Ok(provider
+            .remember_authored(
+                &crate::memory::records::MemoryScope::Identity {
+                    realm: realm.to_string(),
+                    identity: identity.to_string(),
+                },
+                crate::memory::records::NewMemoryRecord {
+                    kind: crate::memory::records::MemoryKind::Preference,
+                    title: title.to_string(),
+                    description: description.to_string(),
+                    body: body.to_string(),
+                    tags: Vec::new(),
+                    evidence: Vec::new(),
+                    verification: None,
+                },
+                crate::memory::records::MemoryAuthor::Agent {
+                    identity: identity.to_string(),
+                },
+            )
+            .await?
+            .memory_id)
+    }
+
+    /// `meta/agent_memory/*` over stdio reach a record by its `record_id`,
+    /// the id that stays the same across updates, and answer it beside
+    /// `memory_id`. An update by `record_id` edits the record's active
+    /// revision, whichever revision's id the request holds, and answers the
+    /// new revision as `memory_id`, the replaced one as `supersedes` and the
+    /// record as `record_id`; a recall by `record_id` reads that one record;
+    /// a forget by `record_id` forgets the record. A request whose
+    /// `memory_id` and `record_id` name different records is refused, typed,
+    /// and changes nothing. Every unmet fact is reported, so one run shows
+    /// all of them.
+    ///
+    /// The Console's arms build their answers with the same functions
+    /// (`rpc/memory_methods.rs`, the answers of the agent memory methods)
+    /// over the same runtime functions (`identity_first/runtime.rs`
+    /// `revise_agent_memory_by`, `forget_agent_memory_target_by`,
+    /// `recall_agent_memory_record`, `agent_memory_record_ids`).
+    #[tokio::test]
+    async fn unified_rpc_agent_memory_reaches_a_record_by_its_record_id()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        const IDENTITY: &str = "identity:desk";
+        const REALM: &str = "team";
+        const TITLE: &str = "Standup time";
+        const EDITED_TITLE: &str = "Daily standup time";
+        const DESCRIPTION: &str = "when the daily standup starts";
+        const THIRD_BODY: &str = "Standup is at ten.";
+
+        let temp_dir = tempfile::tempdir()?;
+        let (runtime, identity_ctx, provider) =
+            agent_memory_rig(&temp_dir, "rpc-agent-memory-record-id-test", IDENTITY).await?;
+        let scoped = |extra: Value| {
+            let mut params = json!({"identity": IDENTITY, "realm": REALM});
+            if let (Some(params), Some(extra)) = (params.as_object_mut(), extra.as_object()) {
+                params.extend(extra.clone());
+            }
+            params
+        };
+
+        let record_id = written_by_its_agent(
+            &provider,
+            REALM,
+            IDENTITY,
+            (TITLE, DESCRIPTION, "Standup is at nine."),
+        )
+        .await?;
+        // `second` is the record's active revision; `record_id`, its first
+        // revision, is superseded.
+        let second = replaced_in_the_store(
+            &provider,
+            REALM,
+            IDENTITY,
+            &record_id,
+            (TITLE, DESCRIPTION, "Standup is at half past nine."),
+        )
+        .await?;
+        assert_ne!(second, record_id);
+        // Another record, for the request that names two records.
+        let other = agent_memory_call(
+            &runtime,
+            &identity_ctx,
+            "meta/agent_memory/remember",
+            scoped(json!({"title": "Retro time", "body": "The retro is on Fridays."})),
+        )
+        .await?;
+        let other_id = other["result"]["memory_id"]
+            .as_str()
+            .ok_or_else(|| format!("the remember answers an id: {other:#?}"))?
+            .to_string();
+
+        let mut unmet: Vec<String> = Vec::new();
+
+        // An update by the record's id edits the active revision.
+        let updated = agent_memory_call(
+            &runtime,
+            &identity_ctx,
+            "meta/agent_memory/update",
+            scoped(json!({"record_id": record_id, "title": EDITED_TITLE, "body": THIRD_BODY})),
+        )
+        .await?;
+        let third = updated["result"]["memory_id"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        if updated["error"].is_null() {
+            if third.is_empty() || third == record_id || third == second {
+                unmet.push(format!(
+                    "the update's `memory_id` is not a new revision's id: {updated}"
+                ));
+            }
+            if updated["result"]["supersedes"] != json!(second) {
+                unmet.push(format!(
+                    "the update does not name the active revision {second} as superseded: {updated}"
+                ));
+            }
+            if updated["result"]["record_id"] != json!(record_id) {
+                unmet.push(format!(
+                    "the update does not answer the record's id {record_id}: {updated}"
+                ));
+            }
+        } else {
+            unmet.push(format!(
+                "an update by `record_id` is refused: {}",
+                updated["error"]
+            ));
+        }
+
+        // A recall by the record's id reads that one record.
+        let read = agent_memory_call(
+            &runtime,
+            &identity_ctx,
+            "meta/agent_memory/recall",
+            scoped(json!({"record_id": record_id})),
+        )
+        .await?;
+        match read["result"]["records"].as_array().map(Vec::as_slice) {
+            Some([record]) => {
+                if record["record_id"] != json!(record_id) {
+                    unmet.push(format!(
+                        "a recall by `record_id` does not answer the record's id: {record}"
+                    ));
+                }
+                if record["body"] != json!(THIRD_BODY) || record["memory_id"] != json!(third) {
+                    unmet.push(format!(
+                        "a recall by `record_id` does not read the active revision: {record}"
+                    ));
+                }
+            }
+            _ => unmet.push(format!(
+                "a recall by `record_id` does not answer the one record: {read}"
+            )),
+        }
+
+        // The manifest names the record beside the revision, and the update
+        // kept the kind and the description the record held.
+        let listed = agent_memory_call(
+            &runtime,
+            &identity_ctx,
+            "meta/agent_memory/manifest",
+            scoped(json!({"tier": "full"})),
+        )
+        .await?;
+        let row = listed["result"]["records"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|row| row["title"] == json!(EDITED_TITLE)));
+        match row {
+            Some(row) => {
+                if row["record_id"] != json!(record_id) {
+                    unmet.push(format!(
+                        "the manifest does not name the record's id beside the row: {row}"
+                    ));
+                }
+                for (field, kept) in [("kind", "preference"), ("description", DESCRIPTION)] {
+                    if row[field] != json!(kept) {
+                        unmet.push(format!(
+                            "the update did not keep the record's `{field}`: {}",
+                            row[field]
+                        ));
+                    }
+                }
+            }
+            None => unmet.push(format!(
+                "the manifest lists no row with the edited title: {listed}"
+            )),
+        }
+
+        // Remembering content the record holds answers its record id too.
+        let remembered = agent_memory_call(
+            &runtime,
+            &identity_ctx,
+            "meta/agent_memory/remember",
+            scoped(json!({"title": EDITED_TITLE, "body": THIRD_BODY})),
+        )
+        .await?;
+        if remembered["result"]["record_id"] != json!(record_id) {
+            unmet.push(format!(
+                "remembering content the record holds does not answer its record id: {remembered}"
+            ));
+        }
+
+        // A request that names two records is refused, typed, and changes
+        // nothing.
+        for (method, extra) in [
+            (
+                "meta/agent_memory/update",
+                json!({"title": "Refused", "body": "This update names two records."}),
+            ),
+            ("meta/agent_memory/forget", json!({})),
+        ] {
+            let mut params = scoped(json!({"memory_id": other_id, "record_id": record_id}));
+            if let (Some(params), Some(extra)) = (params.as_object_mut(), extra.as_object()) {
+                params.extend(extra.clone());
+            }
+            let refused = agent_memory_call(&runtime, &identity_ctx, method, params).await?;
+            if refused["error"]["code"] != json!(-32602)
+                || refused["error"]["data"]["kind"] != json!("memory_target_mismatch")
+            {
+                unmet.push(format!(
+                    "{method} with a `memory_id` and a `record_id` of different records is not \
+                     refused typed: {refused}"
+                ));
+            }
+        }
+        let both = agent_memory_call(
+            &runtime,
+            &identity_ctx,
+            "meta/agent_memory/recall",
+            scoped(json!({"selection": "always"})),
+        )
+        .await?;
+        if both["result"]["records"].as_array().map(Vec::len) != Some(2) {
+            unmet.push(format!(
+                "after the refused requests the two records are not both recalled: {both}"
+            ));
+        }
+
+        // A forget by `record_id` forgets the record, whichever revision's id
+        // the request holds: here an earlier one.
+        let forgotten = agent_memory_call(
+            &runtime,
+            &identity_ctx,
+            "meta/agent_memory/forget",
+            scoped(json!({"record_id": second})),
+        )
+        .await?;
+        if forgotten["result"]["deleted"] != json!(true)
+            || forgotten["result"]["record_id"] != json!(record_id)
+            || forgotten["result"]["memory_id"] != json!(third)
+        {
+            unmet.push(format!(
+                "a forget by `record_id` does not answer the record forgotten: {forgotten}"
+            ));
+        }
+        let left = agent_memory_call(
+            &runtime,
+            &identity_ctx,
+            "meta/agent_memory/recall",
+            scoped(json!({"selection": "always"})),
+        )
+        .await?;
+        let titles: Vec<&str> = left["result"]["records"]
+            .as_array()
+            .map(|records| {
+                records
+                    .iter()
+                    .filter_map(|record| record["title"].as_str())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if titles != ["Retro time"] {
+            unmet.push(format!(
+                "after the forget by `record_id` the recall answers {titles:?}"
+            ));
+        }
+
+        assert!(unmet.is_empty(), "{unmet:#?}");
+        Ok(())
+    }
+
+    /// A request as a caller of the released methods sends it, with
+    /// `memory_id` alone, is answered as released in every member the answer
+    /// had; `record_id` is the one member added. An update answers a new
+    /// revision's id as `memory_id` and the id the request named as
+    /// `supersedes`; recall and manifest name that revision; an update that
+    /// names a revision a later one superseded is refused invalid params
+    /// with the same message; a forget of such a revision answers
+    /// `deleted: true` and leaves the record recalled; a forget of the
+    /// active revision forgets the record. An update by an id the caller's
+    /// scope holds no record of is refused as an id no record has, and a
+    /// forget by it withdraws nothing. Every unmet fact is reported.
+    #[tokio::test]
+    async fn unified_rpc_agent_memory_answers_a_released_request_as_released()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        const IDENTITY: &str = "identity:desk";
+        const REALM: &str = "team";
+        const TITLE: &str = "Standup time";
+        const RECORD_MEMBERS: [&str; 6] = [
+            "body",
+            "created_at_ms",
+            "memory_id",
+            "tags",
+            "title",
+            "updated_at_ms",
+        ];
+
+        let temp_dir = tempfile::tempdir()?;
+        let (runtime, identity_ctx, provider) =
+            agent_memory_rig(&temp_dir, "rpc-agent-memory-released-test", IDENTITY).await?;
+        let recall = || json!({"identity": IDENTITY, "realm": REALM, "selection": "always"});
+        let update = |memory_id: &str, body: &str| {
+            json!({
+                "identity": IDENTITY,
+                "realm": REALM,
+                "memory_id": memory_id,
+                "title": TITLE,
+                "body": body,
+                "tags": ["team"],
+            })
+        };
+        let forget =
+            |memory_id: &str| json!({"identity": IDENTITY, "realm": REALM, "memory_id": memory_id});
+
+        let mut unmet: Vec<String> = Vec::new();
+
+        let remembered = agent_memory_call(
+            &runtime,
+            &identity_ctx,
+            "meta/agent_memory/remember",
+            json!({
+                "identity": IDENTITY,
+                "realm": REALM,
+                "title": TITLE,
+                "body": "Standup is at nine.",
+                "tags": ["team"],
+            }),
+        )
+        .await?;
+        let first = remembered["result"]["memory_id"]
+            .as_str()
+            .ok_or_else(|| format!("the remember answers an id: {remembered:#?}"))?
+            .to_string();
+        let as_released = without_record_id(remembered["result"].clone());
+        if member_names(&as_released) != RECORD_MEMBERS
+            || as_released["title"] != json!(TITLE)
+            || as_released["body"] != json!("Standup is at nine.")
+            || as_released["tags"] != json!(["team"])
+        {
+            unmet.push(format!(
+                "the remember's answer is not the released record: {remembered}"
+            ));
+        }
+
+        let updated = agent_memory_call(
+            &runtime,
+            &identity_ctx,
+            "meta/agent_memory/update",
+            update(&first, "Standup is at half past nine."),
+        )
+        .await?;
+        let second = updated["result"]["memory_id"]
+            .as_str()
+            .ok_or_else(|| format!("the update answers an id: {updated:#?}"))?
+            .to_string();
+        if second == first
+            || without_record_id(updated["result"].clone())
+                != json!({"memory_id": second, "supersedes": first})
+        {
+            unmet.push(format!(
+                "the update's answer is not a new `memory_id` and the named `supersedes`: {updated}"
+            ));
+        }
+
+        let recalled = agent_memory_call(
+            &runtime,
+            &identity_ctx,
+            "meta/agent_memory/recall",
+            recall(),
+        )
+        .await?;
+        match without_record_id(recalled["result"].clone())["records"]
+            .as_array()
+            .map(Vec::as_slice)
+        {
+            Some([record])
+                if member_names(record) == RECORD_MEMBERS
+                    && record["memory_id"] == json!(second) => {}
+            _ => unmet.push(format!(
+                "the recall does not answer the one record under the new revision's id: {recalled}"
+            )),
+        }
+        let listed = agent_memory_call(
+            &runtime,
+            &identity_ctx,
+            "meta/agent_memory/manifest",
+            json!({"identity": IDENTITY, "realm": REALM, "tier": "full"}),
+        )
+        .await?;
+        match without_record_id(listed["result"].clone())["records"]
+            .as_array()
+            .map(Vec::as_slice)
+        {
+            Some([row])
+                if member_names(row) == ["age_days", "description", "id", "kind", "title"]
+                    && row["id"] == json!(second) => {}
+            _ => unmet.push(format!(
+                "the manifest does not list the one row under the new revision's id: {listed}"
+            )),
+        }
+
+        // `first` now names a revision that `second` superseded.
+        let refused = agent_memory_call(
+            &runtime,
+            &identity_ctx,
+            "meta/agent_memory/update",
+            update(&first, "Standup is at ten."),
+        )
+        .await?;
+        if refused["error"]
+            != json!({
+                "code": -32602,
+                "message": format!(
+                    "agent memory update failed: invalid agent memory record: op 0: record \
+                     '{first}' is not active"
+                ),
+            })
+        {
+            unmet.push(format!(
+                "an update that names a superseded revision is not refused as released: {refused}"
+            ));
+        }
+        let of_the_earlier = agent_memory_call(
+            &runtime,
+            &identity_ctx,
+            "meta/agent_memory/forget",
+            forget(&first),
+        )
+        .await?;
+        if without_record_id(of_the_earlier["result"].clone())
+            != json!({"memory_id": first, "deleted": true})
+        {
+            unmet.push(format!(
+                "a forget of a superseded revision does not answer as released: {of_the_earlier}"
+            ));
+        }
+        let recalled = agent_memory_call(
+            &runtime,
+            &identity_ctx,
+            "meta/agent_memory/recall",
+            recall(),
+        )
+        .await?;
+        if recalled["result"]["records"][0]["memory_id"] != json!(second) {
+            unmet.push(format!(
+                "after a forget of a superseded revision the record is not recalled: {recalled}"
+            ));
+        }
+
+        let of_the_active = agent_memory_call(
+            &runtime,
+            &identity_ctx,
+            "meta/agent_memory/forget",
+            forget(&second),
+        )
+        .await?;
+        if without_record_id(of_the_active["result"].clone())
+            != json!({"memory_id": second, "deleted": true})
+        {
+            unmet.push(format!(
+                "a forget of the active revision does not answer as released: {of_the_active}"
+            ));
+        }
+        let recalled = agent_memory_call(
+            &runtime,
+            &identity_ctx,
+            "meta/agent_memory/recall",
+            recall(),
+        )
+        .await?;
+        if recalled["result"] != json!({"records": []}) {
+            unmet.push(format!(
+                "after a forget of the active revision the recall is not empty: {recalled}"
+            ));
+        }
+        let again = agent_memory_call(
+            &runtime,
+            &identity_ctx,
+            "meta/agent_memory/forget",
+            forget(&second),
+        )
+        .await?;
+        if again["result"] != json!({"memory_id": second, "deleted": false}) {
+            unmet.push(format!(
+                "a forget of a forgotten revision does not answer as released: {again}"
+            ));
+        }
+
+        // An id no record has, and the id of another identity's record: the
+        // update is refused in one and the same words, as an id no record
+        // has, and the forget withdraws nothing.
+        let of_another_identity = written_as(
+            &provider,
+            REALM,
+            "identity:other-desk",
+            crate::memory::records::NewMemoryRecord {
+                kind: crate::memory::records::MemoryKind::Fact,
+                title: "Retro time".to_string(),
+                description: String::new(),
+                body: "The retro is on Fridays.".to_string(),
+                tags: Vec::new(),
+                evidence: Vec::new(),
+                verification: None,
+            },
+        )
+        .await?;
+        for memory_id in ["mem-no-such-record".to_string(), of_another_identity] {
+            let refused = agent_memory_call(
+                &runtime,
+                &identity_ctx,
+                "meta/agent_memory/update",
+                update(&memory_id, "Standup is at ten."),
+            )
+            .await?;
+            if refused["error"]
+                != json!({
+                    "code": -32602,
+                    "message": format!(
+                        "agent memory update failed: invalid agent memory record: record \
+                         '{memory_id}' does not exist"
+                    ),
+                })
+            {
+                unmet.push(format!(
+                    "an update by an id the scope holds no record of is not refused as an id \
+                     no record has: {refused}"
+                ));
+            }
+            let nothing = agent_memory_call(
+                &runtime,
+                &identity_ctx,
+                "meta/agent_memory/forget",
+                forget(&memory_id),
+            )
+            .await?;
+            if nothing["result"] != json!({"memory_id": memory_id, "deleted": false}) {
+                unmet.push(format!(
+                    "a forget by an id the scope holds no record of withdraws something: \
+                     {nothing}"
+                ));
+            }
+        }
+
+        assert!(unmet.is_empty(), "{unmet:#?}");
+        Ok(())
+    }
+
+    /// An update keeps what the request cannot name: the kind and the
+    /// description of the record it edits. It wrote the kind `fact` and no
+    /// description, whatever the record held.
+    #[tokio::test]
+    async fn unified_rpc_agent_memory_update_keeps_the_kind_and_the_description()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        const IDENTITY: &str = "identity:desk";
+        const REALM: &str = "team";
+        const DESCRIPTION: &str = "when the daily standup starts";
+
+        let temp_dir = tempfile::tempdir()?;
+        let (runtime, identity_ctx, provider) =
+            agent_memory_rig(&temp_dir, "rpc-agent-memory-kept-fields-test", IDENTITY).await?;
+        let memory_id = written_by_its_agent(
+            &provider,
+            REALM,
+            IDENTITY,
+            ("Standup time", DESCRIPTION, "Standup is at nine."),
+        )
+        .await?;
+
+        let updated = agent_memory_call(
+            &runtime,
+            &identity_ctx,
+            "meta/agent_memory/update",
+            json!({
+                "identity": IDENTITY,
+                "realm": REALM,
+                "memory_id": memory_id,
+                "title": "Daily standup time",
+                "body": "Standup is at nine.",
+            }),
+        )
+        .await?;
+        assert!(updated["error"].is_null(), "{updated:#?}");
+        let listed = agent_memory_call(
+            &runtime,
+            &identity_ctx,
+            "meta/agent_memory/manifest",
+            json!({"identity": IDENTITY, "realm": REALM, "tier": "full"}),
+        )
+        .await?;
+        let rows = listed["result"]["records"]
+            .as_array()
+            .ok_or_else(|| format!("the manifest answers rows: {listed:#?}"))?;
+        assert_eq!(rows.len(), 1, "{listed:#?}");
+        assert_eq!(rows[0]["title"], json!("Daily standup time"), "{listed:#?}");
+        assert_eq!(rows[0]["kind"], json!("preference"), "{listed:#?}");
+        assert_eq!(rows[0]["description"], json!(DESCRIPTION), "{listed:#?}");
+        Ok(())
+    }
+
+    /// The record `record` as an agent's own tool writes it into the memory
+    /// of `identity`: the id of its first revision, which is the record's id.
+    async fn written_as(
+        provider: &Arc<dyn crate::identity_first::AgentMemoryProvider>,
+        realm: &str,
+        identity: &str,
+        record: crate::memory::records::NewMemoryRecord,
+    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+        Ok(provider
+            .remember_authored(
+                &crate::memory::records::MemoryScope::Identity {
+                    realm: realm.to_string(),
+                    identity: identity.to_string(),
+                },
+                record,
+                crate::memory::records::MemoryAuthor::Agent {
+                    identity: identity.to_string(),
+                },
+            )
+            .await?
+            .memory_id)
+    }
+
+    /// The stored revision `memory_id` of `realm`, as the store's panel
+    /// reads it.
+    async fn stored_revision(
+        provider: &Arc<dyn crate::identity_first::AgentMemoryProvider>,
+        realm: &str,
+        memory_id: &str,
+    ) -> Result<crate::memory::records::MemoryRecord, Box<dyn std::error::Error + Send + Sync>>
+    {
+        Ok(provider
+            .as_memory_panel_store()
+            .ok_or("the store reads its revisions")?
+            .record_by_id(realm, memory_id)
+            .await?
+            .ok_or_else(|| format!("no stored revision {memory_id}"))?)
+    }
+
+    /// An update keeps how a fact was learned. The tag that records it
+    /// (`epistemic:...`) stays when the request names other tags, and does
+    /// not count against the request's limit of tags; the evidence and the
+    /// verification claim stay while the body is unchanged and go when the
+    /// request names another body. Every unmet fact is reported, so one run
+    /// shows all of them.
+    #[tokio::test]
+    async fn unified_rpc_agent_memory_update_keeps_how_a_fact_was_learned()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        const IDENTITY: &str = "identity:desk";
+        const REALM: &str = "team";
+        const BODY: &str = "Standup is at nine.";
+        const LEARNED: &str = "epistemic:operator_said";
+
+        let temp_dir = tempfile::tempdir()?;
+        let (runtime, identity_ctx, provider) =
+            agent_memory_rig(&temp_dir, "rpc-agent-memory-learned-test", IDENTITY).await?;
+        let evidence = crate::memory::records::EvidenceRef {
+            session_id: "session-1".to_string(),
+            generation: 1,
+            revision: None,
+            range: None,
+        };
+        let claim = crate::memory::records::VerificationClaim {
+            checked: "read the team calendar".to_string(),
+            evidence: vec![evidence.clone()],
+        };
+        let first = written_as(
+            &provider,
+            REALM,
+            IDENTITY,
+            crate::memory::records::NewMemoryRecord {
+                kind: crate::memory::records::MemoryKind::Fact,
+                title: "Standup time".to_string(),
+                description: String::new(),
+                body: BODY.to_string(),
+                tags: vec![LEARNED.to_string(), "standup".to_string()],
+                evidence: vec![evidence.clone()],
+                verification: Some(claim.clone()),
+            },
+        )
+        .await?;
+        let update = |memory_id: &str, body: &str, tags: Value| {
+            json!({
+                "identity": IDENTITY,
+                "realm": REALM,
+                "memory_id": memory_id,
+                "title": "Daily standup time",
+                "body": body,
+                "tags": tags,
+            })
+        };
+        let recalled_tags = || async {
+            let recalled = agent_memory_call(
+                &runtime,
+                &identity_ctx,
+                "meta/agent_memory/recall",
+                json!({"identity": IDENTITY, "realm": REALM, "selection": "always"}),
+            )
+            .await?;
+            Ok::<Value, Box<dyn std::error::Error + Send + Sync>>(
+                recalled["result"]["records"][0]["tags"].clone(),
+            )
+        };
+
+        let mut unmet: Vec<String> = Vec::new();
+
+        // The request names another tag and keeps the body.
+        let updated = agent_memory_call(
+            &runtime,
+            &identity_ctx,
+            "meta/agent_memory/update",
+            update(&first, BODY, json!(["team"])),
+        )
+        .await?;
+        let second = updated["result"]["memory_id"]
+            .as_str()
+            .ok_or_else(|| format!("the update answers an id: {updated:#?}"))?
+            .to_string();
+        let tags = recalled_tags().await?;
+        if tags != json!([LEARNED, "team"]) {
+            unmet.push(format!(
+                "after an update that names the tag `team` the record's tags are {tags}"
+            ));
+        }
+        let revision = stored_revision(&provider, REALM, &second).await?;
+        if revision.provenance.evidence != [evidence.clone()]
+            || revision.provenance.verification.as_ref() != Some(&claim)
+        {
+            unmet.push(format!(
+                "an update that keeps the body did not keep what backs it: {:?}",
+                revision.provenance
+            ));
+        }
+
+        // A request at the limit of tags is taken as before: the kept tag is
+        // not one of the request's.
+        let at_the_limit: Vec<String> = (1..=32).map(|n| format!("tag-{n:02}")).collect();
+        let updated = agent_memory_call(
+            &runtime,
+            &identity_ctx,
+            "meta/agent_memory/update",
+            update(&second, BODY, json!(at_the_limit)),
+        )
+        .await?;
+        let third = match updated["result"]["memory_id"].as_str() {
+            Some(third) => third.to_string(),
+            None => {
+                unmet.push(format!(
+                    "an update that names 32 tags is refused: {}",
+                    updated["error"]
+                ));
+                second.clone()
+            }
+        };
+        if updated["error"].is_null() {
+            let tags = recalled_tags().await?;
+            if tags.as_array().map(Vec::len) != Some(33)
+                || !tags
+                    .as_array()
+                    .is_some_and(|tags| tags.contains(&json!(LEARNED)))
+            {
+                unmet.push(format!(
+                    "after an update that names 32 tags the record's tags are {tags}"
+                ));
+            }
+        }
+
+        // The request names another body: what backed the earlier one goes,
+        // the way the fact was learned stays.
+        let updated = agent_memory_call(
+            &runtime,
+            &identity_ctx,
+            "meta/agent_memory/update",
+            update(&third, "Standup is at ten.", json!(["team"])),
+        )
+        .await?;
+        let fourth = updated["result"]["memory_id"]
+            .as_str()
+            .ok_or_else(|| format!("the update answers an id: {updated:#?}"))?
+            .to_string();
+        let revision = stored_revision(&provider, REALM, &fourth).await?;
+        if !revision.provenance.evidence.is_empty() || revision.provenance.verification.is_some() {
+            unmet.push(format!(
+                "an update that names another body kept what backed the earlier one: {:?}",
+                revision.provenance
+            ));
+        }
+        let tags = recalled_tags().await?;
+        if tags != json!([LEARNED, "team"]) {
+            unmet.push(format!(
+                "after an update that names another body the record's tags are {tags}"
+            ));
+        }
+
+        assert!(unmet.is_empty(), "{unmet:#?}");
+        Ok(())
+    }
+
+    /// A request names no record of another identity. Two ids of one record
+    /// in another identity's memory are answered as two ids no record has:
+    /// the same bytes, for an update, a forget and a recall, by `memory_id`
+    /// and `record_id` together and by `record_id` alone; and the other
+    /// identity's record is left as it was. A recall by the `record_id` of a
+    /// record that is held for review answers as one by an id no record has.
+    #[tokio::test]
+    async fn unified_rpc_agent_memory_names_no_record_of_another_identity()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        const IDENTITY: &str = "identity:desk";
+        const OTHER: &str = "identity:other-desk";
+        const REALM: &str = "team";
+
+        let record = || crate::memory::records::NewMemoryRecord {
+            kind: crate::memory::records::MemoryKind::Fact,
+            title: "Retro time".to_string(),
+            description: String::new(),
+            body: "The retro is on Fridays.".to_string(),
+            tags: Vec::new(),
+            evidence: Vec::new(),
+            verification: None,
+        };
+        let requests = |first: &str, second: &str| {
+            let scoped = |extra: Value| {
+                let mut params = json!({"identity": IDENTITY, "realm": REALM});
+                if let (Some(params), Some(extra)) = (params.as_object_mut(), extra.as_object()) {
+                    params.extend(extra.clone());
+                }
+                params
+            };
+            vec![
+                (
+                    "meta/agent_memory/update",
+                    scoped(json!({
+                        "memory_id": first,
+                        "record_id": second,
+                        "title": "Taken",
+                        "body": "Another identity's record.",
+                    })),
+                ),
+                (
+                    "meta/agent_memory/forget",
+                    scoped(json!({"memory_id": first, "record_id": second})),
+                ),
+                (
+                    "meta/agent_memory/forget",
+                    scoped(json!({"memory_id": second, "record_id": first})),
+                ),
+                (
+                    "meta/agent_memory/update",
+                    scoped(json!({
+                        "record_id": second,
+                        "title": "Taken",
+                        "body": "Another identity's record.",
+                    })),
+                ),
+                (
+                    "meta/agent_memory/forget",
+                    scoped(json!({"record_id": second})),
+                ),
+                (
+                    "meta/agent_memory/recall",
+                    scoped(json!({"record_id": second})),
+                ),
+            ]
+        };
+
+        // The other identity's record, with two revisions.
+        let with_dir = tempfile::tempdir()?;
+        let (with_runtime, with_ctx, with_provider) =
+            agent_memory_rig(&with_dir, "rpc-agent-memory-other-identity-test", IDENTITY).await?;
+        let first = written_as(&with_provider, REALM, OTHER, record()).await?;
+        let second = with_provider
+            .supersede(
+                &crate::memory::records::MemoryScope::Identity {
+                    realm: REALM.to_string(),
+                    identity: OTHER.to_string(),
+                },
+                &first,
+                crate::memory::records::NewMemoryRecord {
+                    body: "The retro is on Thursdays.".to_string(),
+                    ..record()
+                },
+            )
+            .await?;
+        // A store that holds neither id.
+        let without_dir = tempfile::tempdir()?;
+        let (without_runtime, without_ctx, _without_provider) =
+            agent_memory_rig(&without_dir, "rpc-agent-memory-no-such-ids-test", IDENTITY).await?;
+
+        let mut differing: Vec<String> = Vec::new();
+        for (method, params) in requests(&first, &second) {
+            let with_the_record =
+                agent_memory_call(&with_runtime, &with_ctx, method, params.clone()).await?;
+            let without_it =
+                agent_memory_call(&without_runtime, &without_ctx, method, params.clone()).await?;
+            if with_the_record != without_it {
+                differing.push(format!(
+                    "{method} {params}: {with_the_record} where two ids no record has answer \
+                     {without_it}"
+                ));
+            }
+        }
+        let left = stored_revision(&with_provider, REALM, &second).await?;
+        if left.status != crate::memory::records::RecordStatus::Active
+            || left.body != "The retro is on Thursdays."
+        {
+            differing.push(format!("the other identity's record was changed: {left:?}"));
+        }
+
+        // A held record of the asking identity is read as no record is.
+        with_provider
+            .as_taintable()
+            .ok_or("the store takes a write gate")?
+            .set_llm_write_gate(Arc::new(crate::memory::taint::TaintLlmWriteGate::new(
+                None,
+                crate::identity_first::AgentMemoryLlmWrites::Quarantined,
+            )));
+        let held = written_as(&with_provider, REALM, IDENTITY, record()).await?;
+        let recall =
+            |record_id: &str| json!({"identity": IDENTITY, "realm": REALM, "record_id": record_id});
+        let of_the_held = agent_memory_call(
+            &with_runtime,
+            &with_ctx,
+            "meta/agent_memory/recall",
+            recall(&held),
+        )
+        .await?;
+        let of_no_record = agent_memory_call(
+            &with_runtime,
+            &with_ctx,
+            "meta/agent_memory/recall",
+            recall("mem-no-such-record"),
+        )
+        .await?;
+        if of_the_held != of_no_record || of_no_record["result"] != json!({"records": []}) {
+            differing.push(format!(
+                "a recall by a held record's id answers {of_the_held}, by an id no record has \
+                 {of_no_record}"
+            ));
+        }
+
+        assert!(differing.is_empty(), "{differing:#?}");
+        Ok(())
+    }
+
+    /// A request names no record of another identity, whatever that record's
+    /// stored rows hold. Both revisions of a record in another identity's
+    /// memory are given a trust tier word this build does not know; an
+    /// update and a forget by both ids (either way round), by `memory_id`
+    /// alone and by `record_id` alone, and a recall by `record_id`, are
+    /// answered with the same bytes as by two ids no record has, and no
+    /// answer holds the word. Every id and word here is made up for this
+    /// row, in stores of its own.
+    #[tokio::test]
+    async fn unified_rpc_agent_memory_names_no_record_of_another_identity_whose_rows_do_not_read()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        const IDENTITY: &str = "identity:desk";
+        const OTHER: &str = "identity:other-desk";
+        const REALM: &str = "team";
+        const UNREAD: &str = "tier-of-a-later-build";
+
+        let record = || crate::memory::records::NewMemoryRecord {
+            kind: crate::memory::records::MemoryKind::Fact,
+            title: "Retro time".to_string(),
+            description: String::new(),
+            body: "The retro is on Fridays.".to_string(),
+            tags: Vec::new(),
+            evidence: Vec::new(),
+            verification: None,
+        };
+        let requests = |first: &str, second: &str| {
+            let scoped = |extra: Value| {
+                let mut params = json!({"identity": IDENTITY, "realm": REALM});
+                if let (Some(params), Some(extra)) = (params.as_object_mut(), extra.as_object()) {
+                    params.extend(extra.clone());
+                }
+                params
+            };
+            let taken = |ids: Value| {
+                let mut params = scoped(ids);
+                if let Some(params) = params.as_object_mut() {
+                    params.insert("title".to_string(), json!("Taken"));
+                    params.insert("body".to_string(), json!("Another identity's record."));
+                }
+                params
+            };
+            vec![
+                (
+                    "meta/agent_memory/update",
+                    taken(json!({"memory_id": first, "record_id": second})),
+                ),
+                (
+                    "meta/agent_memory/update",
+                    taken(json!({"memory_id": second, "record_id": first})),
+                ),
+                (
+                    "meta/agent_memory/forget",
+                    scoped(json!({"memory_id": first, "record_id": second})),
+                ),
+                (
+                    "meta/agent_memory/forget",
+                    scoped(json!({"memory_id": second, "record_id": first})),
+                ),
+                (
+                    "meta/agent_memory/update",
+                    taken(json!({"memory_id": second})),
+                ),
+                (
+                    "meta/agent_memory/forget",
+                    scoped(json!({"memory_id": second})),
+                ),
+                (
+                    "meta/agent_memory/update",
+                    taken(json!({"record_id": second})),
+                ),
+                (
+                    "meta/agent_memory/forget",
+                    scoped(json!({"record_id": second})),
+                ),
+                (
+                    "meta/agent_memory/recall",
+                    scoped(json!({"record_id": second})),
+                ),
+            ]
+        };
+
+        // The other identity's record, with two revisions; then both stored
+        // rows hold the unread word.
+        let with_dir = tempfile::tempdir()?;
+        let (with_runtime, with_ctx, with_provider) =
+            agent_memory_rig(&with_dir, "rpc-agent-memory-unread-rows-test", IDENTITY).await?;
+        let first = written_as(&with_provider, REALM, OTHER, record()).await?;
+        let second = with_provider
+            .supersede(
+                &crate::memory::records::MemoryScope::Identity {
+                    realm: REALM.to_string(),
+                    identity: OTHER.to_string(),
+                },
+                &first,
+                crate::memory::records::NewMemoryRecord {
+                    body: "The retro is on Thursdays.".to_string(),
+                    ..record()
+                },
+            )
+            .await?;
+        let store = with_provider
+            .as_bundled_store()
+            .ok_or("the rig's provider is the bundled store")?;
+        for id in [&first, &second] {
+            assert_eq!(
+                store.store_trust_word_for_test(REALM, id, UNREAD)?,
+                1,
+                "the row of {id} holds the unread word"
+            );
+        }
+        // A store that holds neither id.
+        let without_dir = tempfile::tempdir()?;
+        let (without_runtime, without_ctx, _without_provider) =
+            agent_memory_rig(&without_dir, "rpc-agent-memory-no-such-rows-test", IDENTITY).await?;
+
+        let mut differing: Vec<String> = Vec::new();
+        for (method, params) in requests(&first, &second) {
+            let with_the_rows =
+                agent_memory_call(&with_runtime, &with_ctx, method, params.clone()).await?;
+            let without_them =
+                agent_memory_call(&without_runtime, &without_ctx, method, params.clone()).await?;
+            if with_the_rows != without_them {
+                differing.push(format!(
+                    "{method} {params}: {with_the_rows} where ids no record has answer \
+                     {without_them}"
+                ));
+            }
+            if with_the_rows.to_string().contains(UNREAD) {
+                differing.push(format!(
+                    "{method} {params}: the answer holds the row's word"
+                ));
+            }
+        }
+        assert!(differing.is_empty(), "{differing:#?}");
+        Ok(())
+    }
+
+    /// A request that names a `memory_id` and a `record_id` of ONE record is
+    /// served as its `memory_id` alone is: a forget that names a superseded
+    /// revision withdraws that revision only, and an update that names the
+    /// active revision replaces it.
+    #[tokio::test]
+    async fn unified_rpc_agent_memory_serves_two_ids_of_one_record_by_its_memory_id()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        const IDENTITY: &str = "identity:desk";
+        const REALM: &str = "team";
+
+        let temp_dir = tempfile::tempdir()?;
+        let (runtime, identity_ctx, _provider) =
+            agent_memory_rig(&temp_dir, "rpc-agent-memory-two-ids-test", IDENTITY).await?;
+        let call = |method: &'static str, extra: Value| {
+            let mut params = json!({"identity": IDENTITY, "realm": REALM});
+            if let (Some(params), Some(extra)) = (params.as_object_mut(), extra.as_object()) {
+                params.extend(extra.clone());
+            }
+            agent_memory_call(&runtime, &identity_ctx, method, params)
+        };
+
+        let remembered = call(
+            "meta/agent_memory/remember",
+            json!({"title": "Standup time", "body": "Standup is at nine."}),
+        )
+        .await?;
+        let first = remembered["result"]["memory_id"]
+            .as_str()
+            .ok_or_else(|| format!("the remember answers an id: {remembered:#?}"))?
+            .to_string();
+        let updated = call(
+            "meta/agent_memory/update",
+            json!({"memory_id": first, "title": "Standup time", "body": "Standup is at ten."}),
+        )
+        .await?;
+        let second = updated["result"]["memory_id"]
+            .as_str()
+            .ok_or_else(|| format!("the update answers an id: {updated:#?}"))?
+            .to_string();
+
+        // `first` is superseded: the forget withdraws that revision only.
+        let forgotten = call(
+            "meta/agent_memory/forget",
+            json!({"memory_id": first, "record_id": second}),
+        )
+        .await?;
+        assert_eq!(
+            forgotten["result"],
+            json!({"memory_id": first, "deleted": true, "record_id": first}),
+            "{forgotten:#?}"
+        );
+        let recalled = call("meta/agent_memory/recall", json!({"selection": "always"})).await?;
+        assert_eq!(
+            recalled["result"]["records"][0]["memory_id"],
+            json!(second),
+            "{recalled:#?}"
+        );
+
+        // `second` is the active revision: the update replaces it.
+        let updated = call(
+            "meta/agent_memory/update",
+            json!({
+                "memory_id": second,
+                "record_id": first,
+                "title": "Standup time",
+                "body": "Standup is at eleven.",
+            }),
+        )
+        .await?;
+        assert!(updated["error"].is_null(), "{updated:#?}");
+        assert_eq!(
+            updated["result"]["supersedes"],
+            json!(second),
+            "{updated:#?}"
+        );
+        assert_eq!(updated["result"]["record_id"], json!(first), "{updated:#?}");
+        assert_ne!(
+            updated["result"]["memory_id"],
+            json!(second),
+            "{updated:#?}"
+        );
+        Ok(())
+    }
+
+    /// A memory provider that keeps no record ids: every operation is the
+    /// SQLite store's, but for the whole-record surface, which it does not
+    /// claim.
+    struct NoRecordIds(Arc<dyn crate::identity_first::AgentMemoryProvider>);
+
+    #[async_trait::async_trait]
+    impl crate::identity_first::AgentMemoryProvider for NoRecordIds {
+        async fn recall(
+            &self,
+            request: crate::identity_first::AgentMemoryRecallRequest,
+        ) -> Result<
+            Vec<crate::identity_first::AgentMemoryRecord>,
+            crate::identity_first::AgentMemoryError,
+        > {
+            self.0.recall(request).await
+        }
+
+        async fn remember_by(
+            &self,
+            realm: &str,
+            identity: &AgentIdentity,
+            memory: crate::identity_first::NewAgentMemory,
+            author: crate::memory::records::MemoryAuthor,
+        ) -> Result<crate::identity_first::AgentMemoryRecord, crate::identity_first::AgentMemoryError>
+        {
+            self.0.remember_by(realm, identity, memory, author).await
+        }
+
+        fn supports_remember(&self) -> bool {
+            true
+        }
+
+        async fn forget_by(
+            &self,
+            realm: &str,
+            identity: &AgentIdentity,
+            memory_id: &str,
+            author: crate::memory::records::MemoryAuthor,
+        ) -> Result<
+            crate::identity_first::AgentMemoryForgetResult,
+            crate::identity_first::AgentMemoryError,
+        > {
+            self.0.forget_by(realm, identity, memory_id, author).await
+        }
+
+        fn supports_forget(&self) -> bool {
+            true
+        }
+
+        async fn supersede_by(
+            &self,
+            scope: &crate::memory::records::MemoryScope,
+            prior: &str,
+            record: crate::memory::records::NewMemoryRecord,
+            author: crate::memory::records::MemoryAuthor,
+        ) -> Result<crate::memory::records::MemoryId, crate::identity_first::AgentMemoryError>
+        {
+            self.0.supersede_by(scope, prior, record, author).await
+        }
+
+        fn supports_supersede(&self) -> bool {
+            true
+        }
+    }
+
+    /// With a provider that keeps no record ids, a request by `record_id` is
+    /// refused as unsupported and changes nothing, and an answer holds no
+    /// `record_id`: the released members alone.
+    #[tokio::test]
+    async fn unified_rpc_agent_memory_refuses_a_record_id_where_no_record_ids_are_kept()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        const IDENTITY: &str = "identity:desk";
+        const REALM: &str = "team";
+
+        let temp_dir = tempfile::tempdir()?;
+        let (runtime, identity_ctx, _provider) = agent_memory_rig_over(
+            &temp_dir,
+            "rpc-agent-memory-no-record-ids-test",
+            IDENTITY,
+            |store| Arc::new(NoRecordIds(store)),
+        )
+        .await?;
+        let call = |method: &'static str, extra: Value| {
+            let mut params = json!({"identity": IDENTITY, "realm": REALM});
+            if let (Some(params), Some(extra)) = (params.as_object_mut(), extra.as_object()) {
+                params.extend(extra.clone());
+            }
+            agent_memory_call(&runtime, &identity_ctx, method, params)
+        };
+
+        let remembered = call(
+            "meta/agent_memory/remember",
+            json!({"title": "Standup time", "body": "Standup is at nine."}),
+        )
+        .await?;
+        let first = remembered["result"]["memory_id"]
+            .as_str()
+            .ok_or_else(|| format!("the remember answers an id: {remembered:#?}"))?
+            .to_string();
+        assert!(
+            remembered["result"].get("record_id").is_none(),
+            "{remembered:#?}"
+        );
+
+        for (method, extra) in [
+            (
+                "meta/agent_memory/update",
+                json!({"record_id": first, "title": "Standup time", "body": "Standup is at ten."}),
+            ),
+            ("meta/agent_memory/forget", json!({"record_id": first})),
+            ("meta/agent_memory/recall", json!({"record_id": first})),
+            (
+                "meta/agent_memory/forget",
+                json!({"memory_id": first, "record_id": first}),
+            ),
+        ] {
+            let refused = call(method, extra).await?;
+            assert_eq!(
+                refused["error"]["code"],
+                json!(-32601),
+                "{method}: {refused:#?}"
+            );
+        }
+
+        // The record is as it was, and a request by `memory_id` is served
+        // with the released members alone.
+        let updated = call(
+            "meta/agent_memory/update",
+            json!({"memory_id": first, "title": "Standup time", "body": "Standup is at ten."}),
+        )
+        .await?;
+        let second = updated["result"]["memory_id"]
+            .as_str()
+            .ok_or_else(|| format!("the update answers an id: {updated:#?}"))?
+            .to_string();
+        assert_eq!(
+            updated["result"],
+            json!({"memory_id": second, "supersedes": first}),
+            "{updated:#?}"
+        );
+        let forgotten = call("meta/agent_memory/forget", json!({"memory_id": second})).await?;
+        assert_eq!(
+            forgotten["result"],
+            json!({"memory_id": second, "deleted": true}),
+            "{forgotten:#?}"
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn unified_rpc_agent_memory_capabilities_do_not_advertise_read_only_writes()
     -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -14501,6 +16844,7 @@ shell = true
             "meta/delete_identity",
             "meta/send",
             "meta/send_status",
+            "meta/input_facts",
             "meta/interact",
             "meta/dispatch",
             "meta/recover_delivery",
@@ -18223,5 +20567,316 @@ comms = true
             .resolve_mob(None)
             .await
             .expect("the default mob resolves")
+    }
+}
+
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
+#[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+mod memory_operator_contract {
+    //! The Console contract for retiring and purging shared memory. Only setup and
+    //! readback use the store directly; every operation under test is an HTTP RPC.
+
+    use std::sync::Arc;
+
+    use axum::Router;
+    use axum::body::{Body, to_bytes};
+    use axum::http::{Request, StatusCode, header};
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    use jsonwebtoken::{EncodingKey, Header, encode, get_current_timestamp};
+    use meerkat_mob::MobDefinition;
+    use ring::rand::{SecureRandom, SystemRandom};
+    use serde::de::DeserializeOwned;
+    use serde_json::{Value, json};
+    use tower::ServiceExt;
+
+    use crate::access::{AccessControlConfig, AccessController, AccessRule};
+    use crate::console_auth_config::parse_console_auth_config;
+    use crate::identity_first::{
+        AgentMemoryConfig, AgentMemoryForgetResult, AgentMemoryProvider, AgentMemoryPurgeResult,
+        MutableRosterProvider,
+    };
+    use crate::memory::{
+        MemoryAuthor, MemoryKind, MemoryPanelStore, MemoryRecord, MemoryScope, NewMemoryRecord,
+        RecordStatus, SqliteAgentMemoryStore,
+    };
+    use crate::rpc::{JsonRpcError, JsonRpcResponse};
+    use crate::{RuntimeDecisionState, UnifiedRuntime};
+
+    const REALM: &str = "default";
+    const RETIRER: &str = "retirer@example.invalid";
+    const PURGER: &str = "purger@example.invalid";
+    const ISSUER: &str = "http://127.0.0.1/memory-contract";
+    const AUDIENCE: &str = "console-memory-contract";
+
+    fn access_controller() -> AccessController {
+        let allow = |id: &str, subject: &str, action: &str| AccessRule {
+            id: id.into(),
+            subjects: vec![subject.into()],
+            actions: vec![action.into()],
+            ..Default::default()
+        };
+        AccessController::new(AccessControlConfig {
+            enabled: true,
+            // Neither caller is an access administrator.
+            admins: vec!["access-owner@example.invalid".into()],
+            rules: vec![
+                allow("retire-mob-records", RETIRER, "mob.memory.delete"),
+                AccessRule {
+                    agents: vec!["*".into()],
+                    ..allow("purge-agent-records", RETIRER, "agent.memory.admin")
+                },
+                allow("purge-shared-records", PURGER, "agent.memory.admin"),
+            ],
+            ..Default::default()
+        })
+        .expect("valid access rules")
+    }
+
+    fn console_logins() -> (RuntimeDecisionState, String, String) {
+        let mut bytes = [0; 32];
+        SystemRandom::new().fill(&mut bytes).expect("test entropy");
+        let secret = URL_SAFE_NO_PAD.encode(bytes);
+        let decisions = parse_console_auth_config(&json!({
+            "provider": "jwt", "accounts": "personal", "shared_secret": secret,
+            "issuer": ISSUER, "audience": AUDIENCE, "email_allowlist": [RETIRER, PURGER],
+        }))
+        .expect("configure the in-process test issuer");
+        let sign = |subject: &str| {
+            let now = get_current_timestamp();
+            encode(
+                &Header::default(),
+                &json!({"iss": ISSUER, "aud": AUDIENCE, "sub": subject, "email": subject,
+                    "iat": now, "exp": now + 3600}),
+                &EncodingKey::from_secret(secret.as_bytes()),
+            )
+            .expect("sign the test caller's token")
+        };
+        (decisions, sign(RETIRER), sign(PURGER))
+    }
+
+    struct Operator<'a> {
+        router: &'a Router,
+        token: String,
+    }
+
+    impl Operator<'_> {
+        async fn rpc<R: DeserializeOwned>(
+            &self,
+            method: &str,
+            params: &Value,
+        ) -> Result<R, JsonRpcError> {
+            let request = Request::post("/console/rpc")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, format!("Bearer {}", self.token))
+                .body(Body::from(
+                    json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
+                        .to_string(),
+                ))
+                .expect("build the Console request");
+            let response = self
+                .router
+                .clone()
+                .oneshot(request)
+                .await
+                .expect("serve RPC");
+            assert_eq!(response.status(), StatusCode::OK, "{method}");
+            let body = to_bytes(response.into_body(), 64 * 1024)
+                .await
+                .expect("read bounded reply");
+            let reply: JsonRpcResponse = serde_json::from_slice(&body).expect("JSON-RPC reply");
+            assert_eq!(reply.jsonrpc, "2.0");
+            assert_eq!(reply.id, 1);
+            match (reply.result, reply.error) {
+                (Some(result), None) => {
+                    Ok(serde_json::from_value(result).expect("typed memory receipt"))
+                }
+                (None, Some(error)) => Err(error),
+                other => panic!("expected exactly one result or error for {method}, got {other:?}"),
+            }
+        }
+
+        async fn forget(&self, params: &Value) -> Result<AgentMemoryForgetResult, JsonRpcError> {
+            self.rpc("meta/agent_memory/forget_in_scope", params).await
+        }
+
+        async fn purge(&self, params: &Value) -> Result<AgentMemoryPurgeResult, JsonRpcError> {
+            self.rpc("meta/agent_memory/purge", params).await
+        }
+    }
+
+    fn assert_denied(error: JsonRpcError, action: &str) {
+        assert_eq!(error.code, -32030, "{error:?}");
+        let data = error.data.expect("structured access refusal");
+        assert_eq!(data["kind"], "access_denied");
+        assert_eq!(data["action"], action);
+    }
+
+    async fn seed(store: &SqliteAgentMemoryStore, scope: &MemoryScope, title: &str) -> String {
+        let receipt = store
+            .remember_authored(
+                scope,
+                NewMemoryRecord {
+                    kind: MemoryKind::Fact,
+                    title: title.into(),
+                    description: format!("Description of {title}"),
+                    body: format!("Body of {title}"),
+                    tags: vec!["contract".into()],
+                    evidence: vec![],
+                    verification: None,
+                },
+                MemoryAuthor::Application,
+            )
+            .await
+            .expect("seed a shared record");
+        assert_eq!(receipt.status, RecordStatus::Active);
+        receipt.memory_id
+    }
+
+    async fn read_record(store: &SqliteAgentMemoryStore, id: &str) -> MemoryRecord {
+        store
+            .record_by_id(REALM, id)
+            .await
+            .expect("read SQLite")
+            .expect("record must still exist")
+    }
+
+    #[tokio::test]
+    async fn console_shared_memory_forget_and_purge_enforce_distinct_grants_and_exact_scope() {
+        let dir = tempfile::tempdir().expect("disposable state");
+        let memory_root = dir.path().join("memory");
+        let store =
+            Arc::new(SqliteAgentMemoryStore::open(&memory_root).expect("open runtime store"));
+        let observer =
+            SqliteAgentMemoryStore::open(&memory_root).expect("independent SQLite handle");
+        let definition = MobDefinition::from_toml(
+            r#"
+        [mob]
+        id = "memory-contract"
+        [profiles.worker]
+        model = "gpt-5.5"
+        runtime_mode = "turn_driven"
+    "#,
+        )
+        .expect("turn-driven profile");
+        let mob = MemoryScope::Mob {
+            realm: REALM.into(),
+            mob: definition.id.to_string(),
+        };
+        let realm = MemoryScope::Realm {
+            realm: REALM.into(),
+        };
+        let mob_id = seed(&store, &mob, "Mob note").await;
+        let realm_id = seed(&store, &realm, "Realm note").await;
+        let original = read_record(&observer, &mob_id).await;
+        let sentinel = read_record(&observer, &realm_id).await;
+        assert_eq!(original.scope, mob);
+        assert_eq!(sentinel.scope, realm);
+        assert_eq!(original.body, "Body of Mob note");
+
+        let runtime = Box::pin(
+            UnifiedRuntime::builder()
+                .definition(definition)
+                .persistent_state(dir.path().join("runtime"))
+                .roster_provider(Arc::new(MutableRosterProvider::new(vec![])))
+                .agent_memory(store, AgentMemoryConfig::default())
+                .access_controller(access_controller())
+                .build(),
+        )
+        .await
+        .expect("build the idle identity runtime");
+        let (decisions, retire_token, purge_token) = console_logins();
+        let router = runtime.build_console_json_router(decisions);
+        let retirer = Operator {
+            router: &router,
+            token: retire_token,
+        };
+        let purger = Operator {
+            router: &router,
+            token: purge_token,
+        };
+        let in_mob =
+            |id: &str| json!({"scope": {"kind": "mob", "key": mob.key()}, "memory_id": id});
+        let in_realm = |id: &str| json!({"scope": {"kind": "realm"}, "memory_id": id});
+
+        // Same caller and same live realm record: a mob grant permits the call in
+        // mob scope but not a realm mutation. Neither outcome retires the record.
+        let miss = retirer
+            .forget(&in_mob(&realm_id))
+            .await
+            .expect("allowed mob forget");
+        assert_eq!(miss.memory_id, realm_id);
+        assert!(!miss.deleted);
+        assert_eq!(read_record(&observer, &realm_id).await, sentinel);
+        assert_denied(
+            retirer.forget(&in_realm(&realm_id)).await.unwrap_err(),
+            "agent.memory.delete",
+        );
+        assert_eq!(read_record(&observer, &realm_id).await, sentinel);
+
+        let active_error = purger.purge(&in_mob(&mob_id)).await.unwrap_err();
+        assert_eq!(active_error.code, -32602);
+        let data = active_error.data.expect("typed active-record refusal");
+        assert_eq!(data["kind"], "record_not_tombstoned");
+        assert_eq!(data["memory_id"], mob_id);
+        assert_eq!(data["status"], "active");
+        assert_eq!(read_record(&observer, &mob_id).await, original);
+
+        let forgotten = retirer
+            .forget(&in_mob(&mob_id))
+            .await
+            .expect("mob delete grant");
+        assert!(forgotten.deleted);
+        assert_eq!(forgotten.memory_id, mob_id);
+        let revision = &forgotten.memory_id;
+        let retired = read_record(&observer, revision).await;
+        assert_eq!(retired.id, original.id);
+        assert_eq!(retired.status, RecordStatus::Tombstoned);
+        assert_eq!(retired.title, original.title);
+        assert_eq!(retired.description, original.description);
+        assert_eq!(retired.body, original.body);
+        assert_eq!(retired.tags, original.tags);
+        assert_eq!(retired.provenance, original.provenance);
+        let retry = retirer
+            .forget(&in_mob(revision))
+            .await
+            .expect("forget retry");
+        assert!(!retry.deleted);
+
+        // The caller holds agent.memory.admin on agents, not on shared records.
+        assert_denied(
+            retirer.purge(&in_mob(revision)).await.unwrap_err(),
+            "agent.memory.admin",
+        );
+        assert_eq!(read_record(&observer, revision).await, retired);
+        let wrong_scope = purger
+            .purge(&in_realm(revision))
+            .await
+            .expect("allowed realm purge");
+        assert_eq!(wrong_scope.memory_id, *revision);
+        assert!(!wrong_scope.purged);
+        assert!(wrong_scope.purged_ids.is_empty());
+        assert_eq!(read_record(&observer, revision).await, retired);
+
+        let purged = purger
+            .purge(&in_mob(revision))
+            .await
+            .expect("unscoped memory admin grant");
+        assert!(purged.purged);
+        assert_eq!(purged.memory_id, *revision);
+        assert_eq!(purged.purged_ids.as_slice(), std::slice::from_ref(revision));
+        let blank = read_record(&observer, revision).await;
+        assert_eq!(blank.id, retired.id);
+        assert_eq!(blank.scope, mob);
+        assert_eq!(blank.status, RecordStatus::Tombstoned);
+        assert!(blank.title.is_empty());
+        assert!(blank.description.is_empty());
+        assert!(blank.body.is_empty());
+        assert!(blank.tags.is_empty());
+        assert_eq!(read_record(&observer, &realm_id).await, sentinel);
+
+        drop(router);
+        let report = runtime.shutdown().await;
+        assert!(report.cleanup_completed(), "{report:?}");
     }
 }

@@ -259,6 +259,55 @@ fn test_workgraph_tools() -> Arc<dyn AgentToolDispatcher> {
     ))
 }
 
+/// A timer a test lends to a WorkGraph store, as a host that fires wait
+/// deadlines lends its own. It arms nothing.
+struct TestWaitTimer;
+
+#[async_trait]
+impl meerkat_workgraph::WorkWaitTimer for TestWaitTimer {
+    async fn arm(
+        &self,
+        _request: &meerkat_workgraph::WorkWaitTimerRequest,
+    ) -> Result<meerkat_workgraph::WorkWaitTimerArmed, meerkat_workgraph::WorkWaitTimerError> {
+        Ok(meerkat_workgraph::WorkWaitTimerArmed::new(
+            "test-timer",
+            meerkat_workgraph::WorkWaitWakeDelivery::Delivered,
+            vec![meerkat_workgraph::WorkWaitWakeTargetKind::Session],
+        ))
+    }
+
+    fn wakes_may_be_owed(&self) {}
+}
+
+/// WorkGraph tools over a store of their own, with the slot that store
+/// keeps for the timer of the host that serves its waits.
+fn test_workgraph_tools_and_timer_slot() -> (
+    Arc<dyn AgentToolDispatcher>,
+    meerkat_workgraph::WorkWaitTimerSlot,
+) {
+    let store: Arc<dyn meerkat_workgraph::WorkGraphStore> =
+        Arc::new(meerkat::MemoryWorkGraphStore::new());
+    let slot = store
+        .wait_timer_slot()
+        .expect("the store keeps a timer slot")
+        .clone();
+    let tools: Arc<dyn AgentToolDispatcher> = Arc::new(meerkat::WorkGraphToolSurface::new(
+        meerkat::WorkGraphService::new(store),
+    ));
+    (tools, slot)
+}
+
+fn workgraph_build_config(tools: Arc<dyn AgentToolDispatcher>) -> AgentBuildConfig {
+    AgentBuildConfig {
+        workgraph_tools: Some(tools),
+        workgraph_namespace_grant: Some(
+            meerkat::WorkGraphNamespaceGrant::new("dev", "default").unwrap(),
+        ),
+        realm_id: Some(meerkat_core::RealmId::parse("dev").expect("valid realm")),
+        ..AgentBuildConfig::new("claude-sonnet-4-5")
+    }
+}
+
 #[cfg(feature = "comms")]
 async fn add_trusted_peer_with_generated_authority(
     runtime: Arc<CommsRuntime>,
@@ -1741,6 +1790,126 @@ async fn build_agent_with_scheduler_has_tools_when_enabled_and_injected() {
             .iter()
             .any(|value| value.as_str() == Some("current_session")),
         "agent-facing schedule tools should expose current_session"
+    );
+}
+
+/// The WorkGraph tools an agent is built with are bound to the session being
+/// built: the wait it is offered takes no waiter, because the waiter is that
+/// session and no name the agent supplies. The wait is offered because a
+/// host has lent its timer to the store.
+#[tokio::test]
+async fn build_agent_workgraph_wait_is_bound_to_the_building_session() {
+    let (raw_tools, slot) = test_workgraph_tools_and_timer_slot();
+    slot.install(Arc::new(TestWaitTimer));
+    let raw_wait = raw_tools
+        .tools()
+        .iter()
+        .find(|tool| tool.name == "workgraph_wait")
+        .map(|tool| tool.input_schema.clone())
+        .expect("the raw WorkGraph tools define workgraph_wait");
+    assert!(
+        raw_wait["properties"].get("waiter").is_some(),
+        "the raw WorkGraph wait takes the waiter as an argument: {raw_wait}"
+    );
+
+    let temp = tempfile::tempdir().unwrap();
+    let factory = temp_factory(&temp).workgraph(true);
+    let tool_defs = run_and_capture_tool_defs(factory, workgraph_build_config(raw_tools)).await;
+
+    let wait = tool_defs
+        .iter()
+        .find(|tool| tool.name == "workgraph_wait")
+        .expect("an agent built with WorkGraph tools is offered workgraph_wait");
+    assert!(
+        wait.input_schema["properties"].get("waiter").is_none(),
+        "the agent must not be offered a waiter argument: {}",
+        wait.input_schema
+    );
+    let required = wait.input_schema["required"]
+        .as_array()
+        .expect("required arguments of workgraph_wait");
+    assert!(
+        !required.iter().any(|name| name == "waiter"),
+        "the agent must not be required to name a waiter: {}",
+        wait.input_schema
+    );
+    for argument in ["id", "until", "deadline_at"] {
+        assert!(
+            required.iter().any(|name| name == argument),
+            "workgraph_wait still requires `{argument}`: {}",
+            wait.input_schema
+        );
+    }
+}
+
+/// Nothing fires, nothing is offered: an agent built over a store that no
+/// host has lent a timer to gets the WorkGraph tools without the wait.
+#[tokio::test]
+async fn build_agent_over_a_store_without_a_timer_is_not_offered_workgraph_wait() {
+    let (tools, _slot) = test_workgraph_tools_and_timer_slot();
+    let temp = tempfile::tempdir().unwrap();
+    let factory = temp_factory(&temp).workgraph(true);
+    let tool_names = run_and_capture_tool_names(factory, workgraph_build_config(tools)).await;
+
+    assert!(
+        tool_names.iter().any(|name| name == "workgraph_create"),
+        "the agent has the WorkGraph tools: {tool_names:?}"
+    );
+    assert!(
+        !tool_names.iter().any(|name| name == "workgraph_wait"),
+        "no host fires a deadline for this store, so no wait is offered: {tool_names:?}"
+    );
+}
+
+/// An agent built before a host lends its timer is offered the wait from
+/// the next turn after the timer is installed, and no longer once the host
+/// has taken the timer back: the tools of a turn are listed for that turn.
+#[tokio::test]
+async fn an_agent_built_before_the_timer_is_installed_is_offered_the_wait_while_it_is() {
+    let (tools, slot) = test_workgraph_tools_and_timer_slot();
+    let temp = tempfile::tempdir().unwrap();
+    let factory = temp_factory(&temp).workgraph(true);
+    let capture: Arc<CaptureClient> = Arc::new(CaptureClient::default());
+    let mut build_config = workgraph_build_config(tools);
+    build_config.llm_client_override = Some(capture.clone());
+    let mut agent = factory
+        .build_agent(build_config, &Config::default())
+        .await
+        .unwrap();
+    let offered = |capture: &CaptureClient| {
+        capture
+            .tool_names()
+            .iter()
+            .any(|name| name == "workgraph_wait")
+    };
+
+    agent
+        .run("a turn before any host".to_string().into())
+        .await
+        .unwrap();
+    assert!(!offered(&capture), "{:?}", capture.tool_names());
+
+    let timer: Arc<dyn meerkat_workgraph::WorkWaitTimer> = Arc::new(TestWaitTimer);
+    slot.install(Arc::clone(&timer));
+    agent
+        .run("a turn while a host serves".to_string().into())
+        .await
+        .unwrap();
+    assert!(
+        offered(&capture),
+        "the wait is offered once a timer is installed: {:?}",
+        capture.tool_names()
+    );
+
+    assert!(slot.clear_if(&timer));
+    agent
+        .run("a turn after the host stopped".to_string().into())
+        .await
+        .unwrap();
+    assert!(
+        !offered(&capture),
+        "the wait is no longer offered once the timer is gone: {:?}",
+        capture.tool_names()
     );
 }
 
@@ -5777,12 +5946,16 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogSink {
 #[tokio::test]
 async fn declared_deny_defers_unknown_names_while_a_declared_mcp_server_maps_no_tools() {
     let sink = LogSink::default();
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(sink.clone())
-        .with_ansi(false)
-        .with_max_level(tracing::Level::INFO)
-        .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let make_subscriber = |sink: LogSink| {
+        tracing_subscriber::fmt()
+            .with_writer(sink)
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .finish()
+    };
+    // Register both dispatchers through the same concrete subscriber factory.
+    let _anchor = tracing::Dispatch::new(make_subscriber(LogSink::default()));
+    let _guard = tracing::subscriber::set_default(make_subscriber(sink.clone()));
 
     let temp = tempfile::tempdir().unwrap();
     let dispatched = Arc::new(Mutex::new(Vec::new()));
@@ -5815,6 +5988,30 @@ async fn declared_deny_defers_unknown_names_while_a_declared_mcp_server_maps_no_
     assert!(!gate_admits(&mut agent, "raw_lookup").await);
     assert!(gate_admits(&mut agent, "echo").await);
     assert_eq!(*dispatched.lock().unwrap(), ["echo"]);
+
+    // A callsite first reached on an unsubscribed thread must still be
+    // visible to this capture on its own thread.
+    fn capture_probe() {
+        tracing::info!(
+            "facade capture probe: declared_deny_defers_unknown_names_while_a_declared_mcp_server_maps_no_tools"
+        );
+    }
+    std::thread::spawn(capture_probe)
+        .join()
+        .expect("unsubscribed capture probe");
+    capture_probe();
+    let captured = String::from_utf8(
+        sink.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone(),
+    )
+    .expect("capture probe is text");
+    assert_eq!(
+        captured.matches("facade capture probe: declared_deny_defers_unknown_names_while_a_declared_mcp_server_maps_no_tools").count(),
+        1,
+        "the capture sees the probe exactly once: {captured}"
+    );
 }
 
 /// External tools outside every vocabulary (a host's undeclared MCP or
@@ -6308,6 +6505,200 @@ mod scoped_tool_grants {
         }
     }
 
+    /// A host's tools with an exact catalog, for the discovery rows below:
+    /// each may wait behind the deferred catalog, or none does.
+    struct DeskTools {
+        tools: Arc<[Arc<ToolDef>]>,
+        may_wait: bool,
+    }
+
+    impl DeskTools {
+        fn source() -> meerkat_core::types::ToolProvenance {
+            meerkat_core::types::ToolProvenance {
+                kind: meerkat_core::types::ToolSourceKind::Callback,
+                source_id: "order-desk-host".into(),
+                artifact: None,
+            }
+        }
+
+        fn of(names: &[&str], may_wait: bool) -> Arc<dyn AgentToolDispatcher> {
+            Arc::new(Self {
+                tools: names
+                    .iter()
+                    .map(|name| {
+                        let mut tool = ToolDef::new(
+                            *name,
+                            format!("{name} of the order desk"),
+                            json!({"type": "object"}),
+                        );
+                        tool.provenance = Some(Self::source());
+                        Arc::new(tool)
+                    })
+                    .collect::<Vec<_>>()
+                    .into(),
+                may_wait,
+            })
+        }
+    }
+
+    #[async_trait]
+    impl AgentToolDispatcher for DeskTools {
+        fn tools(&self) -> Arc<[Arc<ToolDef>]> {
+            Arc::clone(&self.tools)
+        }
+
+        fn tool_catalog_capabilities(&self) -> meerkat_core::ToolCatalogCapabilities {
+            meerkat_core::ToolCatalogCapabilities {
+                exact_catalog: true,
+                may_require_catalog_control_plane: false,
+            }
+        }
+
+        fn tool_catalog(&self) -> Arc<[meerkat_core::ToolCatalogEntry]> {
+            self.tools
+                .iter()
+                .map(|tool| {
+                    if self.may_wait {
+                        meerkat_core::ToolCatalogEntry::session_deferred(
+                            Arc::clone(tool),
+                            true,
+                            Self::source(),
+                        )
+                    } else {
+                        meerkat_core::ToolCatalogEntry::session_inline(Arc::clone(tool), true)
+                    }
+                })
+                .collect::<Vec<_>>()
+                .into()
+        }
+
+        async fn dispatch(&self, call: ToolCallView<'_>) -> Result<ToolDispatchOutcome, ToolError> {
+            Err(ToolError::not_found(call.name))
+        }
+    }
+
+    const GATED: &str = "orders_refund";
+
+    /// A runtime-backed build whose gate names one of a host's four
+    /// deferrable tools and whose host states `discovery`. Before a grant,
+    /// the tools in `beside` are offered (the choice is in force), those in
+    /// `waiting` are not, and the gated tool is not offered either: the
+    /// session's filters hide a gated name before they look at whether it
+    /// may wait. A grant then opens it, and it is offered without a load.
+    async fn a_gated_tool_is_offered_only_once_a_grant_opens_it(
+        label: &str,
+        discovery: meerkat_core::ToolDiscovery,
+        beside: &[&str],
+        waiting: &[&str],
+    ) {
+        let temp = tempfile::tempdir().unwrap();
+        let machine = Arc::new(MeerkatMachine::ephemeral());
+        let session = Session::new();
+        let session_id = session.id().clone();
+        let mut build = gated_runtime_build(
+            &machine,
+            session,
+            meerkat_core::SessionBuildIntent::Mint,
+            Some(GrantGatedTools::default().with_tool(GATED)),
+        )
+        .await;
+        // One external tool that never waits gives the build a base with an
+        // exact catalog; the four that may wait are the host's own. Four, so
+        // that two are left behind the catalog when two are pinned: the
+        // catalog does not defer a single small tool.
+        build.external_tools = Some(DeskTools::of(&["desk_status"], false));
+        build.host_tools = Some(DeskTools::of(
+            &["orders_lookup", GATED, "stock_count", "stock_reserve"],
+            true,
+        ));
+        build.tool_discovery = discovery;
+        let RuntimeBuildModeGrants(grants) = RuntimeBuildModeGrants::of(&build);
+        let agent = temp_factory(&temp)
+            .build_agent(build, &Config::default())
+            .await
+            .expect("a gated build with a discovery choice builds");
+
+        let (base, visible) = names(&agent);
+        assert!(
+            base.iter().any(|name| name == GATED),
+            "{label}: the gated tool is mounted: {base:?}"
+        );
+        for name in beside {
+            assert!(
+                visible.contains(*name),
+                "{label}: {name} is offered, so the choice is in force: {visible:?}"
+            );
+        }
+        for name in waiting {
+            assert!(
+                !visible.contains(*name),
+                "{label}: {name} waits: {visible:?}"
+            );
+        }
+        assert!(
+            !visible.contains(GATED),
+            "{label}: the gated tool is not offered while its gate is closed: {visible:?}"
+        );
+
+        machine
+            .grant_tool(
+                ToolGrantRequest {
+                    subject: ToolGrantSubject::session(session_id),
+                    target: ToolGrantTarget::Tool {
+                        name: ToolName::from(GATED),
+                    },
+                    issuer: ToolGrantIssuer::operator(),
+                    reason: None,
+                    window: ToolGrantWindow::For(std::time::Duration::from_mins(10)),
+                    run_scope: None,
+                },
+                None,
+            )
+            .await
+            .expect("grant");
+        let view = GatedToolView::new(BTreeSet::from([ToolName::from(GATED)]), BTreeMap::new());
+        let open = grants.open_names(&view, None).await.expect("grants read");
+        agent
+            .tool_scope()
+            .apply_tool_grant_open_set(open.into_inner().into_iter().collect())
+            .expect("the open set applies");
+        let (_, visible) = names(&agent);
+        assert!(
+            visible.contains(GATED),
+            "{label}: the grant opens it, and it is offered without a load: {visible:?}"
+        );
+    }
+
+    /// Tool discovery opens no gate: a gated tool that the build's host pins
+    /// inline is offered only once a grant opens it, while the pinned tool
+    /// beside it that has no gate is offered from the start.
+    #[tokio::test]
+    async fn a_pinned_gated_tool_is_offered_only_once_a_grant_opens_it() {
+        let mut pinned = meerkat_core::ToolDiscovery::default();
+        pinned.inline.insert(GATED);
+        pinned.inline.insert("orders_lookup");
+        a_gated_tool_is_offered_only_once_a_grant_opens_it(
+            "pinned",
+            pinned,
+            &["orders_lookup"],
+            &["stock_count", "stock_reserve"],
+        )
+        .await;
+    }
+
+    /// The same under mode `inline`: every tool that has no gate is offered
+    /// from the start, and the gated tool only once a grant opens it.
+    #[tokio::test]
+    async fn a_gated_tool_under_mode_inline_is_offered_only_once_a_grant_opens_it() {
+        a_gated_tool_is_offered_only_once_a_grant_opens_it(
+            "mode inline",
+            meerkat_core::ToolDiscovery::with_mode(Some(meerkat_core::ToolDiscoveryMode::Inline)),
+            &["orders_lookup", "stock_count", "stock_reserve"],
+            &[],
+        )
+        .await;
+    }
+
     #[tokio::test]
     async fn explicit_disable_and_grant_gate_conflict_fails_typed() {
         let temp = tempfile::tempdir().unwrap();
@@ -6530,6 +6921,39 @@ mod scoped_tool_grants {
     }
 
     #[tokio::test]
+    async fn a_gate_that_does_not_cover_web_search_leaves_an_enabled_search_ungoverned() {
+        // claude-sonnet-4-5 serves web search natively. A gate that covers
+        // something else leaves the provider's own tools on, so an explicit
+        // enable keeps the provider's own search and no ordinary
+        // `web_search` tool is added, exactly as without a gate.
+        for gate in [
+            None,
+            Some(GrantGatedTools::default().with_mcp_server("later")),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let machine = Arc::new(MeerkatMachine::ephemeral());
+            let mut build = gated_runtime_build(
+                &machine,
+                Session::new(),
+                meerkat_core::SessionBuildIntent::Mint,
+                gate.clone(),
+            )
+            .await;
+            build.override_web_search = meerkat_core::ToolCategoryOverride::Enable;
+            build.web_search_executor_override = Some(Arc::new(NoopWebSearchExecutor));
+            let agent = temp_factory(&temp)
+                .build_agent(build, &Config::default())
+                .await
+                .expect("an enabled web search builds on a native-search model");
+            let (base, _visible) = names(&agent);
+            assert!(
+                !base.iter().any(|name| name == WEB_SEARCH_TOOL_NAME),
+                "{gate:?}: the provider's own search serves the enable: {base:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn standalone_build_without_grant_service_refuses_a_grant_gate() {
         let temp = tempfile::tempdir().unwrap();
         let err = temp_factory(&temp)
@@ -6703,6 +7127,637 @@ mod scoped_tool_grants {
         assert!(
             matches!(&err, BuildAgentError::DeclaredToolUnknown(unknown) if unknown.tool == "open_ticket"),
             "got: {err:?}"
+        );
+    }
+}
+
+/// Named secret slots through the factory: the host's policy names a
+/// session's slots at every build, the session's shell commands launch with
+/// the values its realm's credential custody holds, and nothing of either is
+/// stored with the session.
+#[cfg(unix)]
+mod shell_secret_slots {
+    use super::*;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::Mutex;
+
+    use meerkat_core::auth::{
+        ShellSecretSlotCustody, ShellSecretSlotGrant, ShellSecretSlotName, ShellSecretSlotPolicy,
+        ShellSecretSlotRefusal, ShellSecretSlotSubject, ShellSecretSlotValues,
+    };
+
+    /// A synthetic value the rows keep in the host's store.
+    const CANARY: &str = "facade-slot-canary-4a1d";
+    const REALM: &str = "slot-realm";
+    const SHOW_SLOT: &str = "printf 'len:%s out:%s:end\\n' \"${#ROW_SLOT}\" \"$ROW_SLOT\"";
+    const SHOW_HOME: &str = "printf 'home:%s\\n' \"${HOME+set}\"";
+
+    fn slot(name: &str) -> ShellSecretSlotName {
+        ShellSecretSlotName::parse(name).expect("slot name")
+    }
+
+    fn realm() -> meerkat_core::RealmId {
+        meerkat_core::RealmId::parse(REALM).expect("realm id")
+    }
+
+    /// A host configuration whose shell is `sh`, unrestricted.
+    fn sh_host_config() -> Config {
+        let mut config = Config::default();
+        config.shell.program = "sh".to_string();
+        config.shell.security_mode = meerkat_core::types::SecurityMode::Unrestricted;
+        config
+    }
+
+    /// The host's own secret store, for the rows: each value under a
+    /// reference only this store knows. It is the custody a grant names, and
+    /// it records the slot names it was asked for.
+    #[derive(Default)]
+    struct HostStore {
+        values: Mutex<BTreeMap<String, String>>,
+        asked: Mutex<Vec<Vec<String>>>,
+    }
+
+    impl HostStore {
+        /// Where this store keeps a slot's value: its own knowledge.
+        fn reference(slot: &str) -> String {
+            format!("host-store/shell/{slot}")
+        }
+
+        fn put(&self, slot: &str, value: &str) {
+            self.values
+                .lock()
+                .expect("the store")
+                .insert(Self::reference(slot), value.to_owned());
+        }
+
+        fn asked(&self) -> Vec<Vec<String>> {
+            self.asked.lock().expect("the record").clone()
+        }
+    }
+
+    #[async_trait]
+    impl ShellSecretSlotCustody for HostStore {
+        async fn resolve(
+            &self,
+            slots: &BTreeSet<ShellSecretSlotName>,
+        ) -> Result<ShellSecretSlotValues, ShellSecretSlotRefusal> {
+            self.asked
+                .lock()
+                .expect("the record")
+                .push(slots.iter().map(|slot| slot.as_str().to_owned()).collect());
+            let stored = self.values.lock().expect("the store");
+            let mut values = ShellSecretSlotValues::new();
+            for slot in slots {
+                match stored.get(&Self::reference(slot.as_str())) {
+                    Some(value) => values.insert(slot, value.clone()),
+                    None => return Err(ShellSecretSlotRefusal::NotStored { slot: slot.clone() }),
+                }
+            }
+            Ok(values)
+        }
+    }
+
+    /// The grant of `ROW_SLOT` over the host's store.
+    fn row_grant(store: &Arc<HostStore>) -> ShellSecretSlotGrant {
+        ShellSecretSlotGrant::new(BTreeSet::from([slot("ROW_SLOT")]), store.clone())
+    }
+
+    /// The rows' host policy: `ROW_SLOT`, from the host's store, for a
+    /// session of the rows' realm (and, with `without_a_realm`, for a
+    /// session that has none), no grant for any other session. It records
+    /// who it was asked about.
+    struct RowPolicy {
+        store: Arc<HostStore>,
+        without_a_realm: bool,
+        asked: Mutex<Vec<(Option<meerkat_core::RealmId>, meerkat_core::SessionId)>>,
+    }
+
+    impl RowPolicy {
+        fn over(store: &Arc<HostStore>) -> Self {
+            Self {
+                store: store.clone(),
+                without_a_realm: false,
+                asked: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn asked(&self) -> Vec<(Option<meerkat_core::RealmId>, meerkat_core::SessionId)> {
+            self.asked.lock().expect("the record").clone()
+        }
+    }
+
+    impl ShellSecretSlotPolicy for RowPolicy {
+        fn grant_for(
+            &self,
+            subject: &ShellSecretSlotSubject<'_>,
+        ) -> Result<Option<ShellSecretSlotGrant>, ShellSecretSlotRefusal> {
+            self.asked
+                .lock()
+                .expect("the record")
+                .push((subject.realm.cloned(), subject.session_id.clone()));
+            let granted = match subject.realm {
+                Some(asked) => asked == &realm(),
+                None => self.without_a_realm,
+            };
+            Ok(granted.then(|| row_grant(&self.store)))
+        }
+    }
+
+    /// A host policy that cannot decide.
+    struct UndecidedPolicy;
+
+    impl ShellSecretSlotPolicy for UndecidedPolicy {
+        fn grant_for(
+            &self,
+            _subject: &ShellSecretSlotSubject<'_>,
+        ) -> Result<Option<ShellSecretSlotGrant>, ShellSecretSlotRefusal> {
+            Err(ShellSecretSlotRefusal::Unavailable)
+        }
+    }
+
+    /// A factory as a stock host makes it: no secret slot policy.
+    fn stock_factory(temp: &tempfile::TempDir) -> AgentFactory {
+        temp_factory(temp).project_root(temp.path())
+    }
+
+    /// A build with the shell on, in `realm`. It names no slot: no build
+    /// input can.
+    fn build_in(realm: Option<meerkat_core::RealmId>, resume: Option<Session>) -> AgentBuildConfig {
+        AgentBuildConfig {
+            llm_client_override: Some(Arc::new(MockLlmClient)),
+            override_shell: ToolCategoryOverride::Enable,
+            realm_id: realm,
+            resume_session: resume,
+            ..AgentBuildConfig::new("claude-sonnet-4-5")
+        }
+    }
+
+    /// One shell call through the agent's own dispatcher: whether it is an
+    /// error result, and the text the model reads.
+    async fn shell_call(agent: &mut meerkat::DynAgent, command: &str) -> (bool, String) {
+        let outcome = agent
+            .dispatch_external_tool_call(meerkat_core::ToolCall::new(
+                "call-shell".to_string(),
+                "shell".to_string(),
+                json!({ "command": command }),
+            ))
+            .await
+            .expect("a shell call answers with a tool result");
+        (outcome.result.is_error, outcome.result.text_content())
+    }
+
+    #[tokio::test]
+    async fn a_session_the_hosts_policy_grants_launches_with_values_from_the_hosts_custody() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Arc::new(HostStore::default());
+        let policy = Arc::new(RowPolicy::over(&store));
+        let factory = stock_factory(&temp).with_shell_secret_slot_policy(policy.clone());
+        store.put("ROW_SLOT", CANARY);
+
+        let mut agent = factory
+            .build_agent(build_in(Some(realm()), None), &sh_host_config())
+            .await
+            .expect("the session builds");
+        assert_eq!(
+            policy.asked(),
+            [(Some(realm()), agent.session().id().clone())],
+            "the policy was asked once, about this session in its realm"
+        );
+        assert!(
+            store.asked().is_empty(),
+            "a build reads no value: the custody is asked at a launch"
+        );
+        let (is_error, text) = shell_call(&mut agent, SHOW_SLOT).await;
+        assert!(!is_error, "the command ran: {text}");
+        assert!(
+            text.contains(&format!("len:{} out:[REDACTED]:end", CANARY.len())),
+            "the command received the slot's value from the host's custody, hidden: {text}"
+        );
+        assert!(!text.contains(CANARY), "the result holds the slot's value");
+        assert_eq!(
+            store.asked(),
+            [vec!["ROW_SLOT".to_owned()]],
+            "the launch asked the host's custody once, by the slot's name alone"
+        );
+
+        // Nothing of the slot is stored with the session: not its value and
+        // not its name.
+        let stored = serde_json::to_string(agent.session()).expect("the session's document");
+        assert!(
+            !stored.contains(CANARY) && !stored.contains("ROW_SLOT"),
+            "the stored session holds the slot's value or its name"
+        );
+
+        // A rebuild of the session asks the policy again and reads the value
+        // the host's store holds then.
+        store.put("ROW_SLOT", &format!("{CANARY}-rotated"));
+        let session = agent.session().clone();
+        let session_id = session.id().clone();
+        let mut resumed = factory
+            .build_agent(build_in(Some(realm()), Some(session)), &sh_host_config())
+            .await
+            .expect("the session resumes");
+        let (is_error, text) = shell_call(&mut resumed, SHOW_SLOT).await;
+        assert!(!is_error, "the command ran: {text}");
+        assert!(
+            text.contains(&format!(
+                "len:{} out:[REDACTED]:end",
+                CANARY.len() + "-rotated".len()
+            )),
+            "the rebuilt session receives the slot again and reads its current value: {text}"
+        );
+        assert!(!text.contains(CANARY), "the result holds the slot's value");
+        assert_eq!(
+            policy.asked(),
+            [
+                (Some(realm()), session_id.clone()),
+                (Some(realm()), session_id),
+            ],
+            "the rebuild asked the policy again about the same session"
+        );
+
+        // A session the policy grants nothing launches as one without
+        // slots: it inherits the host's environment and receives no slot.
+        let other = meerkat_core::RealmId::parse("other-realm").expect("realm id");
+        let mut ungranted = factory
+            .build_agent(build_in(Some(other), None), &sh_host_config())
+            .await
+            .expect("the session builds");
+        let (is_error, text) = shell_call(&mut ungranted, SHOW_HOME).await;
+        assert!(!is_error, "the command ran: {text}");
+        assert!(
+            text.contains("home:set"),
+            "a session with no slot inherits the host's environment: {text}"
+        );
+        let (is_error, text) = shell_call(&mut ungranted, SHOW_SLOT).await;
+        assert!(!is_error, "the command ran: {text}");
+        assert!(
+            text.contains("len:0 out::end"),
+            "a session the policy grants nothing receives no slot: {text}"
+        );
+
+        // The host stamps who a session is, with or without a realm: a
+        // session without a realm that the policy grants is served by the
+        // custody its grant names.
+        let realmless = stock_factory(&temp).with_shell_secret_slot_policy(Arc::new(RowPolicy {
+            without_a_realm: true,
+            ..RowPolicy::over(&store)
+        }));
+        let mut served = realmless
+            .build_agent(build_in(None, None), &sh_host_config())
+            .await
+            .expect("the session builds");
+        let (is_error, text) = shell_call(&mut served, SHOW_SLOT).await;
+        assert!(!is_error, "the command ran: {text}");
+        assert!(
+            text.contains(&format!(
+                "len:{} out:[REDACTED]:end",
+                CANARY.len() + "-rotated".len()
+            )),
+            "a granted session without a realm is served by its grant's custody: {text}"
+        );
+    }
+
+    /// A host policy that grants `ROW_SLOT` to the sessions it was told,
+    /// and records which sessions it was asked about.
+    struct NamedSessionsPolicy {
+        store: Arc<HostStore>,
+        named: Mutex<BTreeSet<String>>,
+        asked: Mutex<Vec<String>>,
+    }
+
+    impl NamedSessionsPolicy {
+        fn over(store: &Arc<HostStore>) -> Self {
+            Self {
+                store: store.clone(),
+                named: Mutex::new(BTreeSet::new()),
+                asked: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl ShellSecretSlotPolicy for NamedSessionsPolicy {
+        fn grant_for(
+            &self,
+            subject: &ShellSecretSlotSubject<'_>,
+        ) -> Result<Option<ShellSecretSlotGrant>, ShellSecretSlotRefusal> {
+            let session = subject.session_id.to_string();
+            let named = self.named.lock().expect("the list").contains(&session);
+            self.asked.lock().expect("the record").push(session);
+            Ok(named.then(|| row_grant(&self.store)))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_fork_child_is_judged_by_the_policy_for_itself() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Arc::new(HostStore::default());
+        let policy = Arc::new(NamedSessionsPolicy::over(&store));
+        let factory = stock_factory(&temp).with_shell_secret_slot_policy(policy.clone());
+        store.put("ROW_SLOT", CANARY);
+
+        // The source session, first built before the host named it.
+        let source = factory
+            .build_agent(build_in(Some(realm()), None), &sh_host_config())
+            .await
+            .expect("the source builds");
+        let source_session = source.session().clone();
+        let source_id = source_session.id().to_string();
+        drop(source);
+        policy
+            .named
+            .lock()
+            .expect("the list")
+            .insert(source_id.clone());
+
+        // The host names the source: its rebuild receives the slot.
+        let mut source = factory
+            .build_agent(
+                build_in(Some(realm()), Some(source_session.clone())),
+                &sh_host_config(),
+            )
+            .await
+            .expect("the source rebuilds");
+        let (is_error, text) = shell_call(&mut source, SHOW_SLOT).await;
+        assert!(!is_error, "the command ran: {text}");
+        assert!(
+            text.contains(&format!("len:{} out:[REDACTED]:end", CANARY.len())),
+            "the session the host names receives the slot: {text}"
+        );
+
+        // A fork child of that session is another session: the policy is
+        // asked about the child, and what the source receives is not handed
+        // down to it. The child is seated as a durable fork seats it: its
+        // own id over its source's session metadata.
+        let mut child_session = source_session.fork();
+        child_session
+            .set_session_metadata(
+                source_session
+                    .session_metadata()
+                    .expect("the source holds its session metadata"),
+            )
+            .expect("the child takes its source's session metadata");
+        let child_id = child_session.id().to_string();
+        assert_ne!(child_id, source_id, "a fork child has its own id");
+        let mut child = factory
+            .build_agent(
+                build_in(Some(realm()), Some(child_session)),
+                &sh_host_config(),
+            )
+            .await
+            .expect("the child builds");
+        assert_eq!(
+            *policy.asked.lock().expect("the record"),
+            [source_id.clone(), source_id, child_id],
+            "the policy was asked about the source twice and then about the child itself"
+        );
+        let (is_error, text) = shell_call(&mut child, SHOW_SLOT).await;
+        assert!(!is_error, "the command ran: {text}");
+        assert!(
+            text.contains("len:0 out::end"),
+            "a fork child the host does not name receives no slot of its source: {text}"
+        );
+    }
+
+    /// A host policy that grants `ROW_SLOT` whenever it can find its word in
+    /// anything the subject shows of itself: the row's stand-in for every
+    /// way a policy could read a name out of its subject.
+    struct GrantsWhereItFinds(&'static str, Arc<HostStore>);
+
+    impl ShellSecretSlotPolicy for GrantsWhereItFinds {
+        fn grant_for(
+            &self,
+            subject: &ShellSecretSlotSubject<'_>,
+        ) -> Result<Option<ShellSecretSlotGrant>, ShellSecretSlotRefusal> {
+            Ok(format!("{subject:?}")
+                .contains(self.0)
+                .then(|| row_grant(&self.1)))
+        }
+    }
+
+    /// The build of a spawned mob member as the mob runtime makes it: the
+    /// binding names the mob, the profile, and the identity name the spawn
+    /// request gave. (The row judges that build; it runs no spawn through a
+    /// live mob.)
+    fn spawned_member_build() -> AgentBuildConfig {
+        let mut build = build_in(Some(realm()), None);
+        build.mob_member_binding = Some(meerkat_core::MobMemberBinding {
+            mob_id: "home".to_owned(),
+            role: "worker".to_owned(),
+            member: "payments-1".to_owned(),
+        });
+        build
+    }
+
+    #[tokio::test]
+    async fn no_name_of_a_spawned_members_binding_can_key_a_grant() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Arc::new(HostStore::default());
+        store.put("ROW_SLOT", CANARY);
+
+        // The identity name a spawn supplied, the profile and the mob id: a
+        // policy keyed by any of them finds it nowhere in its subject, and
+        // the member launches as a session without slots.
+        for word in ["payments-1", "worker", "home"] {
+            let by_name = stock_factory(&temp)
+                .with_shell_secret_slot_policy(Arc::new(GrantsWhereItFinds(word, store.clone())));
+            let mut member = by_name
+                .build_agent(spawned_member_build(), &sh_host_config())
+                .await
+                .expect("the member builds");
+            let (is_error, text) = shell_call(&mut member, SHOW_SLOT).await;
+            assert!(!is_error, "the command ran: {text}");
+            assert!(
+                text.contains("len:0 out::end"),
+                "a member received a slot granted by `{word}`, a name of its binding: {text}"
+            );
+        }
+        assert!(
+            store.asked().is_empty(),
+            "the host's custody was asked for a session the policy granted nothing"
+        );
+
+        // The realm is what the host stamped: a policy keyed by it grants
+        // the same member its slot.
+        let by_realm = stock_factory(&temp)
+            .with_shell_secret_slot_policy(Arc::new(GrantsWhereItFinds(REALM, store.clone())));
+        let mut member = by_realm
+            .build_agent(spawned_member_build(), &sh_host_config())
+            .await
+            .expect("the member builds");
+        let (is_error, text) = shell_call(&mut member, SHOW_SLOT).await;
+        assert!(!is_error, "the command ran: {text}");
+        assert!(
+            text.contains(&format!("len:{} out:[REDACTED]:end", CANARY.len())),
+            "a policy keyed by the realm grants the member its slot: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_granted_slot_without_a_value_is_refused_and_an_undecided_policy_refuses_the_build() {
+        let temp = tempfile::tempdir().unwrap();
+
+        // The host's store holds no value for the granted slot: the call is
+        // refused by slot name, and nothing is launched.
+        let store = Arc::new(HostStore::default());
+        let factory =
+            stock_factory(&temp).with_shell_secret_slot_policy(Arc::new(RowPolicy::over(&store)));
+        let mut unstored = factory
+            .build_agent(build_in(Some(realm()), None), &sh_host_config())
+            .await
+            .expect("the session builds");
+        let (is_error, text) = shell_call(&mut unstored, "printf ran > ran").await;
+        assert!(is_error, "a slot with no value refuses the call: {text}");
+        assert!(
+            text.contains("shell_secret_slot_refused") && text.contains("not_stored"),
+            "the refusal is typed and names its kind: {text}"
+        );
+        assert!(
+            text.contains("ROW_SLOT"),
+            "the refusal names the slot: {text}"
+        );
+        assert!(
+            !temp.path().join("ran").exists(),
+            "a refused call ran its command"
+        );
+
+        // A policy that cannot decide refuses the build of that session, and
+        // the build's error is the refusal's kind and nothing after it.
+        let undecided =
+            stock_factory(&temp).with_shell_secret_slot_policy(Arc::new(UndecidedPolicy));
+        match undecided
+            .build_agent(build_in(Some(realm()), None), &sh_host_config())
+            .await
+        {
+            Ok(_) => panic!("a session the policy does not answer for was built"),
+            Err(error) => assert_eq!(
+                error.to_string(),
+                "Config error: the shell secret slot policy refused this session: unavailable",
+                "the build is refused by the refusal's kind alone"
+            ),
+        }
+    }
+
+    /// Default deny. A host that installs no policy, as every stock host
+    /// does, grants no slot: neither a stored name nor a restored session is
+    /// a grant, whatever a host's store holds. A session's record that names
+    /// a slot (in its build state and as a metadata record of its own) is
+    /// restored from that record while the host's store holds the slot's
+    /// value: on a factory with no policy, and on one whose policy does not
+    /// name the session, it launches as a session without slots, and the
+    /// host's custody is never asked. Only a policy's grant at that build
+    /// gives it the slot.
+    #[tokio::test]
+    async fn a_restored_session_whose_record_names_a_slot_receives_none_without_the_policy() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Arc::new(HostStore::default());
+        store.put("ROW_SLOT", CANARY);
+
+        // A stock host's own session: no slot, the host's environment, and
+        // nothing about slots in its record.
+        let stock = stock_factory(&temp);
+        let mut plain = stock
+            .build_agent(build_in(Some(realm()), None), &sh_host_config())
+            .await
+            .expect("the session builds");
+        let (is_error, text) = shell_call(&mut plain, SHOW_HOME).await;
+        assert!(!is_error, "the command ran: {text}");
+        assert!(
+            text.contains("home:set"),
+            "a session with no slot inherits the host's environment: {text}"
+        );
+        let (is_error, text) = shell_call(&mut plain, SHOW_SLOT).await;
+        assert!(!is_error, "the command ran: {text}");
+        assert!(
+            text.contains("len:0 out::end"),
+            "a stock host's session received a slot: {text}"
+        );
+        let stored = serde_json::to_string(plain.session()).expect("the session's document");
+        assert!(
+            !stored.contains("secret_slot"),
+            "a session with no slot stores something about slots"
+        );
+
+        // The session, first built while a host's policy granted it.
+        let granting =
+            stock_factory(&temp).with_shell_secret_slot_policy(Arc::new(RowPolicy::over(&store)));
+        let mut agent = granting
+            .build_agent(build_in(Some(realm()), None), &sh_host_config())
+            .await
+            .expect("the session builds");
+        let (is_error, text) = shell_call(&mut agent, SHOW_SLOT).await;
+        assert!(!is_error, "the command ran: {text}");
+        assert!(
+            text.contains(&format!("len:{} out:[REDACTED]:end", CANARY.len())),
+            "the session the policy grants receives the slot: {text}"
+        );
+        let asked_while_granted = store.asked();
+
+        // Its stored record, with the slot's name written into it twice: as
+        // a member of the build state and as a metadata record of its own.
+        let mut document = serde_json::to_value(agent.session()).expect("the session's document");
+        assert!(
+            document["metadata"]["session_build_state"].is_object(),
+            "the row writes into the session's own build state"
+        );
+        document["metadata"]["session_build_state"]["shell_secret_slots"] = json!(["ROW_SLOT"]);
+        document["metadata"]["shell_secret_slots"] = json!(["ROW_SLOT"]);
+        let restored: Session =
+            serde_json::from_value(document).expect("the record is read as a session");
+        assert!(
+            serde_json::to_string(&restored)
+                .expect("the restored session's document")
+                .contains("ROW_SLOT"),
+            "the restored session's record names the slot"
+        );
+
+        // Restored on a stock host: no slot, the host's environment.
+        let mut unpoliced = stock
+            .build_agent(
+                build_in(Some(realm()), Some(restored.clone())),
+                &sh_host_config(),
+            )
+            .await
+            .expect("the session is restored");
+        let (is_error, text) = shell_call(&mut unpoliced, SHOW_SLOT).await;
+        assert!(!is_error, "the command ran: {text}");
+        assert!(
+            text.contains("len:0 out::end"),
+            "a restored session received a slot its record names, with no policy: {text}"
+        );
+        assert!(!text.contains(CANARY), "the result holds the slot's value");
+        let (is_error, text) = shell_call(&mut unpoliced, SHOW_HOME).await;
+        assert!(!is_error, "the command ran: {text}");
+        assert!(
+            text.contains("home:set"),
+            "it launches as a session without slots: {text}"
+        );
+
+        // Restored on a host whose policy does not name it: no slot either.
+        let unnaming = Arc::new(NamedSessionsPolicy::over(&store));
+        let unnaming_factory = stock_factory(&temp).with_shell_secret_slot_policy(unnaming.clone());
+        let mut unnamed = unnaming_factory
+            .build_agent(
+                build_in(Some(realm()), Some(restored.clone())),
+                &sh_host_config(),
+            )
+            .await
+            .expect("the session is restored");
+        assert_eq!(
+            *unnaming.asked.lock().expect("the record"),
+            [restored.id().to_string()],
+            "the policy was asked about the restored session"
+        );
+        let (is_error, text) = shell_call(&mut unnamed, SHOW_SLOT).await;
+        assert!(!is_error, "the command ran: {text}");
+        assert!(
+            text.contains("len:0 out::end"),
+            "a restored session received a slot its record names, against the policy: {text}"
+        );
+        assert_eq!(
+            store.asked(),
+            asked_while_granted,
+            "the host's custody was asked for a session nothing granted"
         );
     }
 }

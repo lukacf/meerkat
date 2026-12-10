@@ -9,6 +9,7 @@ pub mod tokio {
 #[cfg(not(target_arch = "wasm32"))]
 pub use ::tokio;
 
+mod condition;
 mod driver;
 mod error;
 mod lifecycle;
@@ -16,12 +17,19 @@ pub(crate) mod machines;
 mod runnable;
 mod service;
 mod store;
+mod succession;
 mod surface;
 mod tool_surface;
 mod tools;
 mod trigger;
 mod types;
+mod wake;
+mod wake_read;
 
+pub use condition::{
+    SCHEDULE_CONDITION_NAME_MAX_BYTES, ScheduleConditionChange, ScheduleConditionHost,
+    ScheduleConditionName, ScheduleConditionVerdict,
+};
 pub use driver::{
     DeliveryCompletion, DeliveryDispatch, DeliveryTerminal, ExistingDelivery,
     ExistingDeliveryAnswer, IdentityTargetDeliverability, ScheduleDeliveryIdentity, ScheduleDriver,
@@ -45,17 +53,21 @@ pub use runnable::{
     HostRunnable, HostRunnableError, HostRunnableInvocation, HostRunnableOutcome,
     HostRunnableRegistry, HostRunnableRegistryError, RunnableProbe, ScheduleRunnableHost,
 };
-pub use service::ScheduleService;
+pub use service::{
+    ReservedHostRunnable, ScheduleService, WORKGRAPH_WAIT_CARRIER_RUNNABLE, WORKGRAPH_WAIT_RUNNABLE,
+};
 pub use store::{
     AcquireScheduleExecutorLeaseOutcome, AcquireScheduleExecutorLeaseRequest,
     ActiveScheduleExecutor, ClaimDueRequest, ClaimDueResult, DisabledScheduleStore,
-    MemoryScheduleStore, OccurrenceFilter, PendingSupersession, RenewOccurrenceLeaseOutcome,
-    RenewOccurrenceLeaseRequest, RenewOccurrenceLeaseResult, RenewScheduleExecutorLeaseOutcome,
-    RenewScheduleExecutorLeaseRequest, ScheduleExecutorLease, ScheduleExecutorLeaseObservation,
-    ScheduleFilter, ScheduleMutationCommit, ScheduleRefillBatch, ScheduleRefillCandidate,
-    ScheduleStore, ScheduleStoreActionTime, ScheduleStoreKind, ScheduleStoreRowFault,
-    ScheduleStoreRowFaultKind, ScheduleStoreWakeMode, apply_supersession_feedback,
+    LaterDueOccurrence, MemoryScheduleStore, NewestDueIndex, OccurrenceFilter, PendingSupersession,
+    RenewOccurrenceLeaseOutcome, RenewOccurrenceLeaseRequest, RenewOccurrenceLeaseResult,
+    RenewScheduleExecutorLeaseOutcome, RenewScheduleExecutorLeaseRequest, ScheduleExecutorLease,
+    ScheduleExecutorLeaseObservation, ScheduleFilter, ScheduleMutationCommit, ScheduleRefillBatch,
+    ScheduleRefillCandidate, ScheduleStore, ScheduleStoreActionTime, ScheduleStoreKind,
+    ScheduleStoreRowFault, ScheduleStoreRowFaultKind, ScheduleStoreWakeMode,
+    apply_supersession_feedback, older_never_claimed, replaced_due_times,
 };
+pub use succession::{ScheduleExpiryHost, ScheduleExpiryNotTold, ScheduleSuccessorChange};
 pub use surface::wire_schedule_tools;
 pub use tool_surface::ScheduleToolSurface;
 pub use tools::{
@@ -76,12 +88,19 @@ pub use types::{
     HostRunnableNameError, HostRunnableParams, HostRunnableParamsError, HostRunnableTargetBinding,
     IdentityTargetBinding, IntervalTriggerSpec, MOB_MEMBER_IDENTITY_TARGET_PREFIX, MisfirePolicy,
     MissingTargetPolicy, MobTargetBinding, Occurrence, OccurrenceFailureClass, OccurrenceId,
-    OccurrenceOrdinal, OccurrencePhase, OccurrenceTargetProbeOutcome, OverlapPolicy,
-    ResolvedSpawnSnapshot, RuntimeCompletionOutcome, RuntimeDeliveryOutcome, Schedule,
-    ScheduleConfig, ScheduleId, SchedulePhase, ScheduleRevision, ScheduleSpawnTooling,
+    OccurrenceOrdinal, OccurrencePhase, OccurrenceTargetProbeOutcome, OverdueCatchUp,
+    OverlapPolicy, ResolvedSpawnSnapshot, RuntimeCompletionOutcome, RuntimeDeliveryOutcome,
+    Schedule, ScheduleConfig, ScheduleDefinitionOptions, ScheduleEndReason, ScheduleEnded,
+    ScheduleExpiryChange, ScheduleId, SchedulePhase, ScheduleRevision, ScheduleSpawnTooling,
     ScheduledMobAction, ScheduledMobBackendKind, ScheduledMobRuntimeMode, ScheduledSessionAction,
     SessionMaterializationSpec, SessionTargetBinding, TargetBinding, TriggerSpec,
     UpdateScheduleRequest, direct_reasoning_effort_refusal,
+};
+pub use wake::ScheduleWake;
+pub use wake_read::{
+    SCHEDULE_READ_AT_WAKE_MAX_REFERENCES, SCHEDULE_WAKE_FILE_PATH_MAX_BYTES,
+    SCHEDULE_WAKE_READ_TEXT_MAX_BYTES, SCHEDULE_WAKE_WORK_ITEM_ID_MAX_BYTES, ScheduleWakeAnswer,
+    ScheduleWakeRead, ScheduleWakeReader, ScheduleWakeReference, UnknownScheduleWakeReference,
 };
 
 pub const SCHEDULE_CAPABILITY_DISABLED_DESCRIPTION: &str = "config.tools.schedule_enabled is false";

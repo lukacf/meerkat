@@ -233,6 +233,7 @@ pub fn parse_cross_mob_address<'a>(
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;

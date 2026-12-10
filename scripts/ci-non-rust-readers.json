@@ -90,10 +90,12 @@
           "crates/xtask/src/bridge_classifier.rs",
           "crates/xtask/src/effect_authority.rs",
           "crates/xtask/src/machines.rs",
+          "crates/xtask/src/machines/exclusivity_groups.rs",
           "crates/xtask/src/ownership_ledger.rs",
           "crates/xtask/src/rmat_audit.rs",
           "crates/xtask/src/runtime_authority_bypass.rs",
-          "crates/xtask/src/storage_ambient_gate.rs"
+          "crates/xtask/src/storage_ambient_gate.rs",
+          "crates/xtask/src/wrapper_forwarding.rs"
         ]
       },
       {
@@ -542,6 +544,19 @@
         ]
       }
     ],
+    ".github/workflows/nightly.yml": [
+      {
+        "package": "xtask",
+        "target": "lib",
+        "scope": "package",
+        "features": [
+          "machine-authority"
+        ],
+        "sources": [
+          "crates/xtask/src/machines/exclusivity_groups.rs"
+        ]
+      }
+    ],
     "BUILD.bazel": [
       {
         "package": "xtask",
@@ -628,6 +643,17 @@
         "sources": [
           "crates/xtask/tests/rmat_audit.rs"
         ]
+      },
+      {
+        "package": "xtask",
+        "target": "test:ci_gate_requires_rmat",
+        "scope": "target",
+        "tests": [
+          "exclusivity_make_executes_controls_once_and_preserves_failures"
+        ],
+        "sources": [
+          "crates/xtask/tests/ci_gate_requires_rmat.rs"
+        ]
       }
     ],
     "artifacts/": [
@@ -663,6 +689,17 @@
         ],
         "sources": [
           "crates/xtask/tests/buildbuddy_static_lanes.rs"
+        ]
+      },
+      {
+        "package": "xtask",
+        "target": "test:ci_gate_requires_rmat",
+        "scope": "target",
+        "tests": [
+          "only_a_release_candidate_starts_ci_and_meta_ci"
+        ],
+        "sources": [
+          "crates/xtask/tests/ci_gate_requires_rmat.rs"
         ]
       }
     ],
@@ -1376,6 +1413,14 @@
         "sources": [
           "tests/integration/tests/e2e_fast_lane.rs"
         ]
+      },
+      {
+        "package": "meerkat-integration-tests",
+        "target": "test:host_council_ceiling",
+        "scope": "target",
+        "sources": [
+          "tests/integration/tests/host_council_ceiling.rs"
+        ]
       }
     ],
     "crates/meerkat-mob/src/": [
@@ -1417,6 +1462,16 @@
         ]
       }
     ],
+    "crates/meerkat-mob/tests/forked_participant_host_ceiling.rs": [
+      {
+        "package": "meerkat-integration-tests",
+        "target": "test:host_council_ceiling",
+        "scope": "target",
+        "sources": [
+          "tests/integration/tests/host_council_ceiling.rs"
+        ]
+      }
+    ],
     "crates/meerkat-mob/tests/support/live_plane.rs": [
       {
         "package": "meerkat-integration-tests",
@@ -1434,6 +1489,14 @@
         "scope": "target",
         "sources": [
           "tests/integration/tests/e2e_fast_lane.rs"
+        ]
+      },
+      {
+        "package": "meerkat-integration-tests",
+        "target": "test:host_council_ceiling",
+        "scope": "target",
+        "sources": [
+          "crates/meerkat-mob/tests/forked_participant_host_ceiling.rs"
         ]
       }
     ],
@@ -1456,6 +1519,14 @@
       {
         "package": "meerkat-integration-tests",
         "target": "test:e2e_fast_lane",
+        "scope": "target",
+        "sources": [
+          "crates/meerkat-mob/tests/support/shared.rs"
+        ]
+      },
+      {
+        "package": "meerkat-integration-tests",
+        "target": "test:host_council_ceiling",
         "scope": "target",
         "sources": [
           "crates/meerkat-mob/tests/support/shared.rs"
@@ -1647,6 +1718,16 @@
         ]
       }
     ],
+    "crates/meerkat-workgraph/skills/work-orders/SKILL.md": [
+      {
+        "package": "meerkat-workgraph",
+        "target": "lib",
+        "scope": "package",
+        "sources": [
+          "crates/meerkat-workgraph/src/guidance.rs"
+        ]
+      }
+    ],
     "crates/meerkat-workgraph/skills/workgraph-workflow/SKILL.md": [
       {
         "package": "meerkat-workgraph",
@@ -1693,6 +1774,16 @@
         ],
         "sources": [
           "crates/meerkat-runtime/tests/core_apply_terminal_truth.rs"
+        ]
+      }
+    ],
+    "crates/meerkat/src/surface/schedule_host.rs": [
+      {
+        "package": "meerkat-meta",
+        "target": "test:capability_invariant_choke",
+        "scope": "target",
+        "sources": [
+          "meta/crates/meerkat-meta/tests/capability_invariant_choke.rs"
         ]
       }
     ],
@@ -2237,6 +2328,19 @@
         ]
       }
     ],
+    "meta/sdk/typescript/": [
+      {
+        "package": "meerkat-meta",
+        "target": "test:sdk_productization",
+        "scope": "target",
+        "tests": [
+          "phase_g_req_g_001_req_g_002_sdk_productization_contracts"
+        ],
+        "sources": [
+          "meta/crates/meerkat-meta/tests/sdk_productization.rs"
+        ]
+      }
+    ],
     "meta/tests/memory-evals/profiles/distiller-v0.toml": [
       {
         "package": "meerkat-meta",
@@ -2689,6 +2793,20 @@
           "crates/xtask/src/machines.rs",
           "crates/xtask/src/machines_test_support.rs"
         ]
+      },
+      {
+        "package": "xtask",
+        "target": "test:machines_contracts",
+        "scope": "target",
+        "features": [
+          "machine-authority"
+        ],
+        "tests": [
+          "bundled_verification_outputs_match_committed_canonical_artifacts"
+        ],
+        "sources": [
+          "crates/xtask/tests/machines_contracts.rs"
+        ]
       }
     ],
     "specs/machines/README.md": [
@@ -2698,6 +2816,73 @@
         "scope": "package",
         "sources": [
           "crates/xtask/src/authority_language.rs"
+        ]
+      }
+    ],
+    "specs/machines/detached_job/": [
+      {
+        "package": "xtask",
+        "target": "lib",
+        "scope": "target",
+        "features": [
+          "machine-authority"
+        ],
+        "sources": [
+          "crates/xtask/src/machines/detached_delivery.rs"
+        ]
+      }
+    ],
+    "specs/machines/detached_job/exclusivity-ci.cfg": [
+      {
+        "package": "xtask",
+        "target": "lib",
+        "scope": "target",
+        "features": [
+          "machine-authority"
+        ],
+        "tests": [
+          "detached_delivery_profile_preserves_every_other_config_line",
+          "detached_delivery_tlc_detects_overlap_that_parent_profile_misses"
+        ],
+        "sources": [
+          "crates/xtask/src/machines/detached_delivery.rs"
+        ]
+      }
+    ],
+    "specs/machines/meerkat_machine/": [
+      {
+        "package": "xtask",
+        "target": "lib",
+        "scope": "target",
+        "tests": [
+          "live_context_deferral_profile_preserves_model_and_invariants",
+          "live_context_deferral_tlc_detects_close_replay_overlap",
+          "live_context_deferral_tlc_detects_missing_conversation_start",
+          "live_context_deferral_tlc_detects_playback_overlap",
+          "live_context_deferral_tlc_detects_unscoped_binding",
+          "live_context_deferral_tlc_requires_delivered_replay",
+          "live_context_deferral_tlc_requires_every_phase",
+          "live_context_deferral_tlc_requires_playback_replay",
+          "image_terminal_profile_preserves_model_and_requires_all_classifications",
+          "image_terminal_tlc_controls",
+          "recovery_cancellation_profile_preserves_model_and_requires_scenario_successors",
+          "recovery_cancellation_tlc_controls",
+          "image_admission_profile_preserves_model_and_requires_all_admissions",
+          "image_admission_tlc_controls",
+          "live_token_profile_preserves_model_and_requires_all_admissions",
+          "live_token_tlc_controls"
+        ],
+        "features": [
+          "machine-authority"
+        ],
+        "sources": [
+          "crates/xtask/src/machines/live_context_deferral.rs",
+          "crates/xtask/src/machines/image_terminal.rs",
+          "crates/xtask/src/machines/run_start_release.rs",
+          "crates/xtask/src/machines/routing_handoff.rs",
+          "crates/xtask/src/machines/recovery_cancellation.rs",
+          "crates/xtask/src/machines/image_admission.rs",
+          "crates/xtask/src/machines/live_token.rs"
         ]
       }
     ],
@@ -2711,6 +2896,80 @@
         ],
         "sources": [
           "crates/meerkat-runtime/tests/core_apply_terminal_truth.rs"
+        ]
+      }
+    ],
+    "specs/machines/meerkat_machine/exclusivity-ci.cfg": [
+      {
+        "package": "xtask",
+        "target": "lib",
+        "scope": "target",
+        "tests": [
+          "live_context_deferral_profile_preserves_model_and_invariants",
+          "live_context_deferral_tlc_detects_close_replay_overlap",
+          "live_context_deferral_tlc_detects_missing_conversation_start",
+          "live_context_deferral_tlc_detects_playback_overlap",
+          "live_context_deferral_tlc_detects_unscoped_binding",
+          "live_context_deferral_tlc_requires_delivered_replay",
+          "live_context_deferral_tlc_requires_every_phase",
+          "live_context_deferral_tlc_requires_playback_replay",
+          "image_terminal_profile_preserves_model_and_requires_all_classifications",
+          "image_terminal_tlc_controls",
+          "recovery_cancellation_profile_preserves_model_and_requires_scenario_successors",
+          "recovery_cancellation_tlc_controls",
+          "image_admission_profile_preserves_model_and_requires_all_admissions",
+          "image_admission_tlc_controls",
+          "live_token_profile_preserves_model_and_requires_all_admissions",
+          "live_token_tlc_controls"
+        ],
+        "features": [
+          "machine-authority"
+        ],
+        "sources": [
+          "crates/xtask/src/machines/live_context_deferral.rs",
+          "crates/xtask/src/machines/image_terminal.rs",
+          "crates/xtask/src/machines/run_start_release.rs",
+          "crates/xtask/src/machines/routing_handoff.rs",
+          "crates/xtask/src/machines/recovery_cancellation.rs",
+          "crates/xtask/src/machines/image_admission.rs",
+          "crates/xtask/src/machines/live_token.rs"
+        ]
+      }
+    ],
+    "specs/machines/meerkat_machine/exclusivity.tla": [
+      {
+        "package": "xtask",
+        "target": "lib",
+        "scope": "target",
+        "tests": [
+          "live_context_deferral_profile_preserves_model_and_invariants",
+          "live_context_deferral_tlc_detects_close_replay_overlap",
+          "live_context_deferral_tlc_detects_missing_conversation_start",
+          "live_context_deferral_tlc_detects_playback_overlap",
+          "live_context_deferral_tlc_detects_unscoped_binding",
+          "live_context_deferral_tlc_requires_delivered_replay",
+          "live_context_deferral_tlc_requires_every_phase",
+          "live_context_deferral_tlc_requires_playback_replay",
+          "image_terminal_profile_preserves_model_and_requires_all_classifications",
+          "image_terminal_tlc_controls",
+          "recovery_cancellation_profile_preserves_model_and_requires_scenario_successors",
+          "recovery_cancellation_tlc_controls",
+          "image_admission_profile_preserves_model_and_requires_all_admissions",
+          "image_admission_tlc_controls",
+          "live_token_profile_preserves_model_and_requires_all_admissions",
+          "live_token_tlc_controls"
+        ],
+        "features": [
+          "machine-authority"
+        ],
+        "sources": [
+          "crates/xtask/src/machines/live_context_deferral.rs",
+          "crates/xtask/src/machines/image_terminal.rs",
+          "crates/xtask/src/machines/run_start_release.rs",
+          "crates/xtask/src/machines/routing_handoff.rs",
+          "crates/xtask/src/machines/recovery_cancellation.rs",
+          "crates/xtask/src/machines/image_admission.rs",
+          "crates/xtask/src/machines/live_token.rs"
         ]
       }
     ],
@@ -2731,10 +2990,177 @@
         "target": "lib",
         "scope": "target",
         "tests": [
-          "output_paths_land_under_canonical_specs_dirs"
+          "live_context_deferral_profile_preserves_model_and_invariants",
+          "live_context_deferral_tlc_detects_close_replay_overlap",
+          "live_context_deferral_tlc_detects_missing_conversation_start",
+          "live_context_deferral_tlc_detects_playback_overlap",
+          "live_context_deferral_tlc_detects_unscoped_binding",
+          "live_context_deferral_tlc_requires_delivered_replay",
+          "live_context_deferral_tlc_requires_every_phase",
+          "live_context_deferral_tlc_requires_playback_replay",
+          "output_paths_land_under_canonical_specs_dirs",
+          "image_terminal_profile_preserves_model_and_requires_all_classifications",
+          "image_terminal_tlc_controls",
+          "recovery_cancellation_profile_preserves_model_and_requires_scenario_successors",
+          "recovery_cancellation_tlc_controls",
+          "image_admission_profile_preserves_model_and_requires_all_admissions",
+          "image_admission_tlc_controls",
+          "live_token_profile_preserves_model_and_requires_all_admissions",
+          "live_token_tlc_controls"
         ],
         "sources": [
-          "crates/xtask/src/machines_tests.rs"
+          "crates/xtask/src/machines/live_context_deferral.rs",
+          "crates/xtask/src/machines/image_terminal.rs",
+          "crates/xtask/src/machines/run_start_release.rs",
+          "crates/xtask/src/machines/routing_handoff.rs",
+          "crates/xtask/src/machines/recovery_cancellation.rs",
+          "crates/xtask/src/machines_tests.rs",
+          "crates/xtask/src/machines/image_admission.rs",
+          "crates/xtask/src/machines/live_token.rs"
+        ],
+        "features": [
+          "machine-authority"
+        ]
+      }
+    ],
+    "specs/machines/mob_machine/": [
+      {
+        "package": "xtask",
+        "target": "lib",
+        "scope": "target",
+        "tests": [
+          "mob_generation_recovery_tlc_accepts_both_durable_source_orders",
+          "mob_generation_recovery_tlc_rejects_refusal_and_regression_mutants",
+          "mob_member_removal_profile_preserves_authority_and_requires_scenario_successors",
+          "mob_member_removal_tlc_controls",
+          "mob_placed_completion_custody_profile_preserves_authority_and_requires_successors",
+          "mob_placed_completion_custody_tlc_covers_every_required_action",
+          "mob_placed_completion_custody_tlc_detects_pending_replay_overlap",
+          "mob_placed_completion_custody_tlc_requires_cancel_replay",
+          "mob_placed_completion_custody_tlc_requires_partition_preservation",
+          "mob_placed_completion_custody_tlc_requires_sequence_preservation",
+          "mob_placed_completion_custody_tlc_requires_terminal_recovery",
+          "mob_placed_kickoff_custody_profile_preserves_authority_and_requires_successors",
+          "mob_placed_kickoff_custody_tlc_covers_every_required_action",
+          "mob_placed_kickoff_custody_tlc_detects_cancelled_starting_overlap",
+          "mob_placed_kickoff_custody_tlc_detects_weakened_cancellation_guard",
+          "mob_placed_kickoff_custody_tlc_replays_host_outcomes_after_cancellation",
+          "mob_placed_kickoff_custody_tlc_requires_after_cancellation_replay",
+          "mob_placed_kickoff_custody_tlc_requires_partition_preservation",
+          "mob_placed_kickoff_custody_tlc_requires_retained_input_binding",
+          "mob_remote_turn_custody_profile_preserves_authority_and_requires_successors",
+          "mob_remote_turn_custody_tlc_covers_every_required_action",
+          "mob_remote_turn_custody_tlc_detects_pending_replay_overlap",
+          "mob_remote_turn_custody_tlc_replays_both_committed_and_resolved",
+          "mob_remote_turn_custody_tlc_requires_partition_preservation",
+          "mob_remote_turn_custody_tlc_requires_resolve_replay",
+          "submit_rejection_profile_preserves_model_and_requires_all_classifications",
+          "submit_rejection_tlc_controls"
+        ],
+        "features": [
+          "machine-authority"
+        ],
+        "sources": [
+          "crates/xtask/src/machines/mob_member_removal.rs",
+          "crates/xtask/src/machines/mob_remote_turn_custody.rs",
+          "crates/xtask/src/machines/submit_rejection.rs",
+          "crates/xtask/src/machines/mob_placed_completion_custody.rs",
+          "crates/xtask/src/machines/mob_placed_kickoff_custody.rs",
+          "crates/xtask/src/machines/mob_generation_recovery.rs"
+        ]
+      }
+    ],
+    "specs/machines/mob_machine/exclusivity-ci.cfg": [
+      {
+        "package": "xtask",
+        "target": "lib",
+        "scope": "target",
+        "tests": [
+          "mob_generation_recovery_tlc_accepts_both_durable_source_orders",
+          "mob_generation_recovery_tlc_rejects_refusal_and_regression_mutants",
+          "mob_member_removal_profile_preserves_authority_and_requires_scenario_successors",
+          "mob_member_removal_tlc_controls",
+          "mob_placed_completion_custody_profile_preserves_authority_and_requires_successors",
+          "mob_placed_completion_custody_tlc_covers_every_required_action",
+          "mob_placed_completion_custody_tlc_detects_pending_replay_overlap",
+          "mob_placed_completion_custody_tlc_requires_cancel_replay",
+          "mob_placed_completion_custody_tlc_requires_partition_preservation",
+          "mob_placed_completion_custody_tlc_requires_sequence_preservation",
+          "mob_placed_completion_custody_tlc_requires_terminal_recovery",
+          "mob_placed_kickoff_custody_profile_preserves_authority_and_requires_successors",
+          "mob_placed_kickoff_custody_tlc_covers_every_required_action",
+          "mob_placed_kickoff_custody_tlc_detects_cancelled_starting_overlap",
+          "mob_placed_kickoff_custody_tlc_detects_weakened_cancellation_guard",
+          "mob_placed_kickoff_custody_tlc_replays_host_outcomes_after_cancellation",
+          "mob_placed_kickoff_custody_tlc_requires_after_cancellation_replay",
+          "mob_placed_kickoff_custody_tlc_requires_partition_preservation",
+          "mob_placed_kickoff_custody_tlc_requires_retained_input_binding",
+          "mob_remote_turn_custody_profile_preserves_authority_and_requires_successors",
+          "mob_remote_turn_custody_tlc_covers_every_required_action",
+          "mob_remote_turn_custody_tlc_detects_pending_replay_overlap",
+          "mob_remote_turn_custody_tlc_replays_both_committed_and_resolved",
+          "mob_remote_turn_custody_tlc_requires_partition_preservation",
+          "mob_remote_turn_custody_tlc_requires_resolve_replay",
+          "submit_rejection_profile_preserves_model_and_requires_all_classifications",
+          "submit_rejection_tlc_controls"
+        ],
+        "features": [
+          "machine-authority"
+        ],
+        "sources": [
+          "crates/xtask/src/machines/mob_member_removal.rs",
+          "crates/xtask/src/machines/mob_remote_turn_custody.rs",
+          "crates/xtask/src/machines/submit_rejection.rs",
+          "crates/xtask/src/machines/mob_placed_completion_custody.rs",
+          "crates/xtask/src/machines/mob_placed_kickoff_custody.rs",
+          "crates/xtask/src/machines/mob_generation_recovery.rs"
+        ]
+      }
+    ],
+    "specs/machines/mob_machine/exclusivity.tla": [
+      {
+        "package": "xtask",
+        "target": "lib",
+        "scope": "target",
+        "tests": [
+          "mob_generation_recovery_tlc_accepts_both_durable_source_orders",
+          "mob_generation_recovery_tlc_rejects_refusal_and_regression_mutants",
+          "mob_member_removal_profile_preserves_authority_and_requires_scenario_successors",
+          "mob_member_removal_tlc_controls",
+          "mob_placed_completion_custody_profile_preserves_authority_and_requires_successors",
+          "mob_placed_completion_custody_tlc_covers_every_required_action",
+          "mob_placed_completion_custody_tlc_detects_pending_replay_overlap",
+          "mob_placed_completion_custody_tlc_requires_cancel_replay",
+          "mob_placed_completion_custody_tlc_requires_partition_preservation",
+          "mob_placed_completion_custody_tlc_requires_sequence_preservation",
+          "mob_placed_completion_custody_tlc_requires_terminal_recovery",
+          "mob_placed_kickoff_custody_profile_preserves_authority_and_requires_successors",
+          "mob_placed_kickoff_custody_tlc_covers_every_required_action",
+          "mob_placed_kickoff_custody_tlc_detects_cancelled_starting_overlap",
+          "mob_placed_kickoff_custody_tlc_detects_weakened_cancellation_guard",
+          "mob_placed_kickoff_custody_tlc_replays_host_outcomes_after_cancellation",
+          "mob_placed_kickoff_custody_tlc_requires_after_cancellation_replay",
+          "mob_placed_kickoff_custody_tlc_requires_partition_preservation",
+          "mob_placed_kickoff_custody_tlc_requires_retained_input_binding",
+          "mob_remote_turn_custody_profile_preserves_authority_and_requires_successors",
+          "mob_remote_turn_custody_tlc_covers_every_required_action",
+          "mob_remote_turn_custody_tlc_detects_pending_replay_overlap",
+          "mob_remote_turn_custody_tlc_replays_both_committed_and_resolved",
+          "mob_remote_turn_custody_tlc_requires_partition_preservation",
+          "mob_remote_turn_custody_tlc_requires_resolve_replay",
+          "submit_rejection_profile_preserves_model_and_requires_all_classifications",
+          "submit_rejection_tlc_controls"
+        ],
+        "features": [
+          "machine-authority"
+        ],
+        "sources": [
+          "crates/xtask/src/machines/mob_member_removal.rs",
+          "crates/xtask/src/machines/mob_remote_turn_custody.rs",
+          "crates/xtask/src/machines/submit_rejection.rs",
+          "crates/xtask/src/machines/mob_placed_completion_custody.rs",
+          "crates/xtask/src/machines/mob_placed_kickoff_custody.rs",
+          "crates/xtask/src/machines/mob_generation_recovery.rs"
         ]
       }
     ],
@@ -2748,6 +3174,51 @@
         ],
         "sources": [
           "crates/meerkat-machine-codegen/tests/runtime_schema_parity.rs"
+        ]
+      },
+      {
+        "package": "xtask",
+        "target": "lib",
+        "scope": "target",
+        "tests": [
+          "mob_generation_recovery_tlc_accepts_both_durable_source_orders",
+          "mob_generation_recovery_tlc_rejects_refusal_and_regression_mutants",
+          "mob_member_removal_profile_preserves_authority_and_requires_scenario_successors",
+          "mob_member_removal_tlc_controls",
+          "mob_placed_completion_custody_profile_preserves_authority_and_requires_successors",
+          "mob_placed_completion_custody_tlc_covers_every_required_action",
+          "mob_placed_completion_custody_tlc_detects_pending_replay_overlap",
+          "mob_placed_completion_custody_tlc_requires_cancel_replay",
+          "mob_placed_completion_custody_tlc_requires_partition_preservation",
+          "mob_placed_completion_custody_tlc_requires_sequence_preservation",
+          "mob_placed_completion_custody_tlc_requires_terminal_recovery",
+          "mob_placed_kickoff_custody_profile_preserves_authority_and_requires_successors",
+          "mob_placed_kickoff_custody_tlc_covers_every_required_action",
+          "mob_placed_kickoff_custody_tlc_detects_cancelled_starting_overlap",
+          "mob_placed_kickoff_custody_tlc_detects_weakened_cancellation_guard",
+          "mob_placed_kickoff_custody_tlc_replays_host_outcomes_after_cancellation",
+          "mob_placed_kickoff_custody_tlc_requires_after_cancellation_replay",
+          "mob_placed_kickoff_custody_tlc_requires_partition_preservation",
+          "mob_placed_kickoff_custody_tlc_requires_retained_input_binding",
+          "mob_remote_turn_custody_profile_preserves_authority_and_requires_successors",
+          "mob_remote_turn_custody_tlc_covers_every_required_action",
+          "mob_remote_turn_custody_tlc_detects_pending_replay_overlap",
+          "mob_remote_turn_custody_tlc_replays_both_committed_and_resolved",
+          "mob_remote_turn_custody_tlc_requires_partition_preservation",
+          "mob_remote_turn_custody_tlc_requires_resolve_replay",
+          "submit_rejection_profile_preserves_model_and_requires_all_classifications",
+          "submit_rejection_tlc_controls"
+        ],
+        "features": [
+          "machine-authority"
+        ],
+        "sources": [
+          "crates/xtask/src/machines/mob_member_removal.rs",
+          "crates/xtask/src/machines/mob_remote_turn_custody.rs",
+          "crates/xtask/src/machines/submit_rejection.rs",
+          "crates/xtask/src/machines/mob_placed_completion_custody.rs",
+          "crates/xtask/src/machines/mob_placed_kickoff_custody.rs",
+          "crates/xtask/src/machines/mob_generation_recovery.rs"
         ]
       }
     ],
@@ -2821,6 +3292,17 @@
         ],
         "sources": [
           "crates/meerkat-cli/tests/slim_feature_graph.rs"
+        ]
+      },
+      {
+        "package": "xtask",
+        "target": "lib",
+        "scope": "target",
+        "tests": [
+          "cargo_backed_steps_pass_each_packages_test_features"
+        ],
+        "sources": [
+          "crates/xtask/src/machines_tests.rs"
         ]
       }
     ],
@@ -3018,14 +3500,44 @@
       "why": "The schema emitter (make regen-schemas) writes artifacts/schemas; no test reads it through this binary."
     },
     {
+      "source": "crates/meerkat-mcp-server/src/tests/skill_resources_config_tests.rs",
+      "literal": "docs",
+      "why": "The documents directory of a plugin fixture that Plugin::new builds below a tempdir; the skill resource rows write and read only that fixture, not the repository's docs."
+    },
+    {
+      "source": "crates/meerkat-rest/src/tests/skill_resources_config_tests.rs",
+      "literal": "docs",
+      "why": "The documents directory of a plugin fixture that Plugin::new builds below a tempdir; the skill resource rows write and read only that fixture, not the repository's docs."
+    },
+    {
+      "source": "crates/meerkat-rpc/src/router.rs",
+      "literal": "docs",
+      "why": "The documents directory of a plugin fixture that SkillResourcePlugin::new builds below a tempdir in the router's skill resource rows; they write and read only that fixture, not the repository's docs."
+    },
+    {
+      "source": "crates/meerkat-workgraph/src/store/attention_weighing/witness.rs",
+      "literal": "../x/..",
+      "why": "A store label handed to the witness location, chosen because it is no file name: the row asserts that it still names one file inside the witness directory. Nothing is read through it."
+    },
+    {
       "source": "crates/meerkat/src/host_confinement.rs",
       "literal": "lower_workspace(workspace_root)",
       "why": "Lowers the configured workspace confinement for the host's runtime workspace; reads nothing in the checkout."
     },
     {
-      "source": "crates/xtask/src/protocol_codegen.rs",
-      "literal": "write_protocol_files(emitted)",
-      "why": "Writes the generated protocol files; the drift check that reads them is listed under their paths."
+      "source": "crates/xtask/src/machines_tests.rs",
+      "literal": "specs/machines/grant_authority",
+      "why": "Constructs a disposable fixture below a tempdir in companion_profiles_are_known_but_unknown_configs_still_fail; creates and scans only that fixture, not repository files."
+    },
+    {
+      "source": "crates/xtask/tests/ci_gate_requires_rmat.rs",
+      "literal": "scripts/install-actionlint.sh",
+      "why": "Compared with the `run:` value of a ci.yml step; the test reads ci.yml, not the installer."
+    },
+    {
+      "source": "crates/xtask/tests/ci_gate_requires_rmat.rs",
+      "literal": "./.github/actions/setup-cargo-tool-ci",
+      "why": "Compared with the `uses:` value of a nightly.yml step; the test reads nightly.yml, not the setup action contents."
     },
     {
       "source": "crates/xtask/tests/ci_gate_requires_rmat.rs",
@@ -3036,6 +3548,21 @@
       "source": "crates/xtask/tests/ci_gate_requires_rmat.rs",
       "literal": "./.github/workflows/mob-dense-topology.yml",
       "why": "Compared with the `uses:` value of a nightly.yml job; the test reads nightly.yml, not the called workflow."
+    },
+    {
+      "source": "crates/xtask/tests/ci_gate_requires_rmat.rs",
+      "literal": "scripts",
+      "why": "Creates a scripts directory only inside a temporary Make fixture; no directory in the checkout is read."
+    },
+    {
+      "source": "crates/xtask/tests/ci_gate_requires_rmat.rs",
+      "literal": "scripts/repo-cargo",
+      "why": "Writes a fake Cargo executable inside the temporary Make fixture; the repository executable is not read or invoked."
+    },
+    {
+      "source": "crates/xtask/tests/ci_gate_requires_rmat.rs",
+      "literal": "scripts/core-workspace-args.mjs",
+      "why": "Writes a fake argument helper inside the temporary Make fixture; the repository helper is not read or invoked."
     }
   ]
 }

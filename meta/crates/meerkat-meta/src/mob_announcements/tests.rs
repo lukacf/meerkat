@@ -11985,6 +11985,51 @@ fn a_version_two_store_unlike_the_frozen_one_is_refused() {
     );
 }
 
+/// A candidate launch makes no mob announcement store. Over a state
+/// directory that holds none it is given a store in memory, which answers
+/// as an empty store and leaves the directory as it was. The launch that
+/// speaks for its composition makes the database there, and a candidate
+/// then opens that database as every launch does.
+#[tokio::test]
+async fn a_candidate_launch_makes_no_announcement_store_where_the_directory_holds_none() {
+    use super::storage::{StateDirectoryStore, open_state_directory_store};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mob_announcements.sqlite3");
+    let names_in_the_directory = || -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    };
+
+    let (candidate, kept) = open_state_directory_store(path.clone(), false).unwrap();
+    assert_eq!(kept, StateDirectoryStore::InMemoryOfACandidate);
+    assert!(candidate.known_mobs().await.unwrap().is_empty());
+    assert!(candidate.lineage().await.unwrap().is_empty());
+    assert!(candidate.backlogs(16).await.unwrap().is_empty());
+    drop(candidate);
+    assert_eq!(
+        names_in_the_directory(),
+        Vec::<String>::new(),
+        "a candidate launch made nothing in the directory"
+    );
+
+    // The control: the launch that speaks for its composition makes the
+    // database.
+    let (speaking, kept) = open_state_directory_store(path.clone(), true).unwrap();
+    assert_eq!(kept, StateDirectoryStore::Database);
+    drop(speaking);
+    assert!(path.exists(), "the launch that speaks made the database");
+
+    // A candidate opens a database that is there.
+    let (candidate, kept) = open_state_directory_store(path, false).unwrap();
+    assert_eq!(kept, StateDirectoryStore::Database);
+    assert!(candidate.known_mobs().await.unwrap().is_empty());
+}
+
 // ---------------------------------------------------------------------------
 // Announcement sources through the store and the service.
 // ---------------------------------------------------------------------------
@@ -12905,6 +12950,7 @@ async fn cursor_tokens_principals_and_failure_details_never_reach_logs_lists_sta
         .with_max_level(tracing::Level::TRACE)
         .with_writer(move || writer.clone())
         .finish();
+    let _anchor = crate::test_diagnostics::capture_anchor();
     let _logging = tracing::subscriber::set_default(subscriber);
 
     const SUBJECT: &str = "subject-secret-7f3a";
@@ -12990,7 +13036,11 @@ async fn cursor_tokens_principals_and_failure_details_never_reach_logs_lists_sta
         .map(|(delivery, _, _)| delivery.clone())
         .collect();
     assert_eq!(delivered.len(), 1, "the item was delivered");
+    // An empty capture must not satisfy the secret-absence assertions.
+    const CAPTURE_PROBE: &str = "source secret-absence capture probe";
+    tracing::trace!("{CAPTURE_PROBE}");
     let logged = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    assert_eq!(logged.matches(CAPTURE_PROBE).count(), 1, "{logged}");
     let seen = [
         ("the list", listed.to_string()),
         ("a refusal message", refused.message.clone()),
@@ -17804,6 +17854,234 @@ async fn a_held_cause_or_the_hold_policy_keeps_items_owed_and_escalates() {
         batches_of_a(service).await.len(),
         1,
         "held, not redelivered"
+    );
+}
+
+/// An input Abandoned for `reason` whose run left the receipt `completion`.
+fn abandoned_with_receipt(reason: &str, completion: &str) -> serde_json::Value {
+    input_reading(
+        "abandoned",
+        serde_json::json!({ "outcome_type": "abandoned", "reason": reason }),
+        serde_json::json!(completion),
+    )
+}
+
+/// A source item whose input's run failed when it was resumed is held for
+/// an operator under the default source policy, with the run's failure
+/// receipt present: the batch reads unhandled with the receipt's cause, its
+/// item is held and not redelivered, and it escalates. A later, distinct
+/// item of the same source is then delivered once, in a batch that carries
+/// no redelivery of the held one.
+#[tokio::test]
+async fn a_failed_resumed_run_holds_its_item_with_the_receipt_present_under_the_default_policy() {
+    let harness = harness_with(ScriptedNative::new());
+    let service = &harness.service;
+    let first = a_is_delivered_an_inbox_item(
+        &harness,
+        abandoned_with_receipt("resumed_run_failed", "abandoned_with_error"),
+    )
+    .await;
+    let handling = handling_of(service, &first).await;
+    assert_eq!(
+        handling["state"],
+        serde_json::json!("unhandled"),
+        "{handling}"
+    );
+    assert_eq!(
+        handling["cause"],
+        serde_json::json!("abandoned_with_error"),
+        "the run's failure stays the cause: {handling}"
+    );
+    assert_eq!(
+        handling["held"],
+        serde_json::json!(1),
+        "held with the receipt present: {handling}"
+    );
+    assert_eq!(handling["redelivered"], serde_json::json!(0), "{handling}");
+    let unhandled = open_escalations_of(service, "unhandled").await;
+    assert_eq!(unhandled.len(), 1, "{unhandled:?}");
+
+    // Later work of the same source, whose turn completes: delivered once,
+    // and the held item is not offered with it.
+    *harness.native.input_default.lock().unwrap() = Some(consumed_with("completed"));
+    try_host_call(
+        service,
+        SOURCES_ADVANCE,
+        with_items(
+            advance_params("inbox:v2", 1, 2, "c3"),
+            &[upsert("m-2", "v1", "second mail")],
+        ),
+    )
+    .await
+    .unwrap();
+    service.run_round().await.unwrap();
+    for _ in 0..3 {
+        harness.round_after_pause().await;
+    }
+    let batches = batches_of_a(service).await;
+    assert_eq!(
+        batches.len(),
+        2,
+        "the held batch and the later item's: {batches:?}"
+    );
+    let later = &batches[1];
+    assert_eq!(later.items.len(), 1, "{later:?}");
+    assert_ne!(later.items[0].source_key, first.items[0].source_key);
+    assert!(later.body.contains("second mail"), "{}", later.body);
+    assert!(!later.body.contains("first mail"), "{}", later.body);
+    assert!(
+        !later.body.contains("These redeliver announcements"),
+        "{}",
+        later.body
+    );
+    assert_eq!(
+        handling_of(service, later).await["state"],
+        serde_json::json!("handled")
+    );
+    assert_eq!(
+        handling_of(service, &first).await["held"],
+        serde_json::json!(1),
+        "the first item is still held"
+    );
+}
+
+/// The control beside it: the same failure receipt without that reason, on
+/// an input its run consumed, under the same default source policy. The
+/// item is owed again and the member's next batch carries it under the
+/// notice.
+#[tokio::test]
+async fn an_ordinary_failed_receipt_is_redelivered_under_the_default_policy() {
+    let harness = harness_with(ScriptedNative::new());
+    let service = &harness.service;
+    let first = a_is_delivered_an_inbox_item(&harness, consumed_with("abandoned_with_error")).await;
+    let handling = handling_of(service, &first).await;
+    assert_eq!(
+        handling["state"],
+        serde_json::json!("unhandled"),
+        "{handling}"
+    );
+    assert_eq!(
+        handling["cause"],
+        serde_json::json!("abandoned_with_error"),
+        "{handling}"
+    );
+    assert_eq!(handling["held"], serde_json::json!(0), "{handling}");
+    assert_eq!(handling["redelivered"], serde_json::json!(1), "{handling}");
+    harness.round_after_pause().await;
+    let batches = batches_of_a(service).await;
+    assert_eq!(batches.len(), 2, "{batches:?}");
+    assert_eq!(batches[1].items[0].source_key, first.items[0].source_key);
+    assert!(
+        batches[1].body.contains(&format!(
+            "These redeliver announcements of batch {}",
+            first.id
+        )),
+        "{}",
+        batches[1].body
+    );
+}
+
+/// The same failed resumed run whose input carries no receipt: the reason
+/// alone holds the item, named by the reason.
+#[tokio::test]
+async fn a_failed_resumed_run_without_a_receipt_holds_its_item_under_the_default_policy() {
+    let harness = harness_with(ScriptedNative::new());
+    let service = &harness.service;
+    let first = a_is_delivered_an_inbox_item(
+        &harness,
+        abandoned_for(serde_json::json!("resumed_run_failed")),
+    )
+    .await;
+    let handling = handling_of(service, &first).await;
+    assert_eq!(
+        handling["state"],
+        serde_json::json!("unhandled"),
+        "{handling}"
+    );
+    assert_eq!(
+        handling["cause"],
+        serde_json::json!("resumed_run_failed"),
+        "{handling}"
+    );
+    assert_eq!(handling["held"], serde_json::json!(1), "{handling}");
+    for _ in 0..3 {
+        harness.round_after_pause().await;
+    }
+    assert_eq!(
+        batches_of_a(service).await.len(),
+        1,
+        "held, not redelivered"
+    );
+}
+
+/// A receipt that says the run's outcome is unknown holds its item for an
+/// operator whatever the abandon reason beside it, a reason this Meta does
+/// not know included: the hold comes from the receipt, the item escalates
+/// and it is not redelivered.
+#[tokio::test]
+async fn an_unknown_outcome_holds_its_item_beside_an_abandon_reason_this_meta_does_not_know() {
+    let harness = harness_with(ScriptedNative::new());
+    let service = &harness.service;
+    let first = a_is_delivered_an_inbox_item(
+        &harness,
+        abandoned_with_receipt("a_reason_of_a_later_runtime", "outcome_unknown"),
+    )
+    .await;
+    let handling = handling_of(service, &first).await;
+    assert_eq!(
+        handling["state"],
+        serde_json::json!("unhandled"),
+        "{handling}"
+    );
+    assert_eq!(
+        handling["cause"],
+        serde_json::json!("outcome_unknown"),
+        "{handling}"
+    );
+    assert_eq!(handling["held"], serde_json::json!(1), "{handling}");
+    assert_eq!(handling["redelivered"], serde_json::json!(0), "{handling}");
+    let unhandled = open_escalations_of(service, "unhandled").await;
+    assert_eq!(unhandled.len(), 1, "{unhandled:?}");
+    for _ in 0..3 {
+        harness.round_after_pause().await;
+    }
+    assert_eq!(
+        batches_of_a(service).await.len(),
+        1,
+        "held, not redelivered"
+    );
+}
+
+/// An input abandoned for a reason this Meta does not know, beside a
+/// receipt that says the turn completed, leaves its batch `unknown` under
+/// the default source policy: its item is neither held nor redelivered, it
+/// escalates nothing, and it is not read as handled.
+#[tokio::test]
+async fn an_abandon_reason_this_meta_does_not_know_leaves_its_batch_unknown() {
+    let harness = harness_with(ScriptedNative::new());
+    let service = &harness.service;
+    let first = a_is_delivered_an_inbox_item(
+        &harness,
+        abandoned_with_receipt("a_reason_of_a_later_runtime", "completed"),
+    )
+    .await;
+    let handling = handling_of(service, &first).await;
+    assert_eq!(
+        handling["state"],
+        serde_json::json!("unknown"),
+        "{handling}"
+    );
+    assert_eq!(handling["held"], serde_json::json!(0), "{handling}");
+    assert_eq!(handling["redelivered"], serde_json::json!(0), "{handling}");
+    let unhandled = open_escalations_of(service, "unhandled").await;
+    assert!(unhandled.is_empty(), "{unhandled:?}");
+    for _ in 0..3 {
+        harness.round_after_pause().await;
+    }
+    assert_eq!(
+        batches_of_a(service).await.len(),
+        1,
+        "neither held nor redelivered"
     );
 }
 

@@ -31,7 +31,9 @@ use meerkat_mob::runtime::bridge_protocol::BridgeRejectionCause;
 use meerkat_mob::{AgentIdentity, MobEventKind, SpawnMemberSpec};
 use support::{
     ControllingMob, HostFixtureOptions, PeerCommsEndpoint, REAL_COMMS_TEST_LOCK, ScriptedHostPeer,
-    create_controlling_mob, member_identity_of, send_peer_text, spawn_host_daemon_fixture,
+    StallGate, create_controlling_mob, member_client_replying_from_file, member_identity_of,
+    member_realm, scripted_member_client_calling_tool_then_completing,
+    scripted_member_client_stalling, send_peer_text, spawn_host_daemon_fixture,
     spawn_peer_comms_endpoint, spawn_scripted_host_peer, spawn_scripted_member_turn_responder,
 };
 
@@ -454,6 +456,297 @@ async fn host_restart_reinstalls_wired_peer_trust_without_manual_drive() {
             meerkat_core::comms::PeerDeliveryOutcome::Acked
         ),
         "post-restart delivery must be receiver-acked, got {receipt:?}"
+    );
+
+    fixture.shutdown().await;
+}
+
+// ==========================================================================
+// A placed member's reply after its host was stopped and came back on the
+// same binding carries what the host holds at that turn
+// ==========================================================================
+
+/// The rows of `member`'s transcript that follow its input row containing
+/// `prompt`, as wire JSON, read through the controlling handle's member
+/// history. `None` until an assistant row follows that input row.
+async fn reply_rows_after(
+    controlling: &ControllingMob,
+    member: &str,
+    prompt: &str,
+) -> Option<Vec<String>> {
+    let page = controlling
+        .handle
+        .member_history(
+            meerkat_mob::MobControlPrincipal::Owner,
+            identity(member),
+            None,
+            None,
+        )
+        .await
+        .ok()?;
+    let rows: Vec<serde_json::Value> = page
+        .page
+        .messages
+        .iter()
+        .filter_map(|row| serde_json::to_value(row).ok())
+        .collect();
+    let input = rows
+        .iter()
+        .position(|row| row["role"] != "block_assistant" && row.to_string().contains(prompt))?;
+    let after = &rows[input + 1..];
+    after
+        .iter()
+        .any(|row| row["role"] == "block_assistant")
+        .then(|| after.iter().map(ToString::to_string).collect())
+}
+
+/// [`reply_rows_after`], once the reply is there.
+async fn reply_rows(controlling: &ControllingMob, member: &str, prompt: &str) -> Vec<String> {
+    tokio::time::timeout(WAIT, async {
+        loop {
+            if let Some(rows) = reply_rows_after(controlling, member, prompt).await {
+                return rows;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {member}'s reply to {prompt}"))
+}
+
+/// The controlling mob's roster row of the host `host_id`: its id, bind
+/// phase and authority epoch.
+fn bound_host_row(
+    controlling: &ControllingMob,
+    host_id: &str,
+) -> (
+    String,
+    meerkat_contracts::wire::WireHostBindPhase,
+    Option<u64>,
+) {
+    let hosts = controlling.handle.hosts().expect("host roster projection");
+    let row = hosts
+        .hosts
+        .iter()
+        .find(|row| row.host_id.0 == host_id)
+        .unwrap_or_else(|| panic!("no roster row for host {host_id}: {hosts:?}"));
+    (row.host_id.0.clone(), row.bind_phase, row.authority_epoch)
+}
+
+/// A value only the member host holds reaches the controlling mob through
+/// the placed member's ordinary reply, and after the host was stopped and
+/// came back on the same binding the next reply carries the value the host
+/// holds at that turn.
+///
+/// The value is a file on the host's side. The member's model stand-in reads
+/// it again for every turn and keeps no copy; the controlling mob is never
+/// handed it. The value changes twice: while the host is down, and again
+/// once the host is back and the member is ready, before the second turn.
+/// The second turn's reply carries the last value and neither earlier one,
+/// so a value read once when the host came back and kept would fail it.
+///
+/// The stop is the fixture's partition: the host daemon is fully quiesced
+/// and keeps its identity, address, binding rows and member realm, and the
+/// restore boots it over them. No bind follows the first one: the
+/// controlling roster's row of the host and the host's own binding record,
+/// read again after the second turn, are the same as before the stop, and
+/// the member keeps its session.
+#[tokio::test(flavor = "multi_thread")]
+async fn placed_member_reply_after_host_restart_carries_what_the_host_holds_then() {
+    const BEFORE: &str = "host-only-value-alpha-7f3a";
+    const WHILE_DOWN: &str = "host-only-value-bravo-91c2";
+    const LATEST: &str = "host-only-value-charlie-5d8e";
+    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
+
+    let host_side = tempfile::tempdir().expect("host-side directory");
+    let value_file = host_side.path().join("value");
+    std::fs::write(&value_file, BEFORE).expect("write the host's value");
+    // One client for both incarnations of the host daemon: what it answers
+    // is what the file holds when a turn asks.
+    let member_client = member_client_replying_from_file(&value_file);
+
+    let mut opts = HostFixtureOptions::named("xhw-fresh-host-b").with_member_build();
+    opts.member_llm_client = Some(Arc::clone(&member_client));
+    let fixture = spawn_host_daemon_fixture(opts)
+        .await
+        .expect("spawn member-build host fixture");
+    let controlling = create_controlling_mob("xhw-fresh").await;
+    let report = controlling.bind_fixture(&fixture).await;
+    let mob_id = controlling.mob_id.to_string();
+    controlling
+        .spawn_placed("worker", "b2", &report.host_id)
+        .await
+        .expect("b2 materializes on host B");
+
+    let b2_before = fixture
+        .host_binding_record(&mob_id)
+        .await
+        .materialized
+        .get("b2")
+        .cloned()
+        .expect("b2 materialized row before the stop");
+    // The public placed-member event subscription is the consumer that makes
+    // readiness observable; it is held across the stop.
+    let b2_events = controlling
+        .handle
+        .subscribe_agent_events(&identity("b2"))
+        .await
+        .expect("subscribe to b2 events through the public API");
+    wait_until("initial public remote-member readiness", || async {
+        public_remote_member_ready(
+            &controlling,
+            "b2",
+            &report.host_id,
+            &b2_before.session_id,
+            &b2_events,
+        )
+        .await
+    })
+    .await;
+
+    let roster_before = bound_host_row(&controlling, &report.host_id);
+    assert_eq!(
+        roster_before,
+        (
+            report.host_id.clone(),
+            meerkat_contracts::wire::WireHostBindPhase::Bound,
+            Some(report.epoch),
+        ),
+        "the host is bound at the bind's epoch before the stop"
+    );
+    let binding_before = fixture.host_binding_record(&mob_id).await;
+
+    // Turn one: the reply carries the value the host holds.
+    controlling
+        .handle
+        .member(&identity("b2"))
+        .await
+        .expect("b2 handle")
+        .send("restart-row-turn-one", HandlingMode::Queue)
+        .await
+        .expect("turn one admits");
+    let first = reply_rows(&controlling, "b2", "restart-row-turn-one").await;
+    assert!(
+        first.iter().any(|row| row.contains(BEFORE)),
+        "turn one's reply carries the host's value: {first:?}"
+    );
+    assert!(
+        !first
+            .iter()
+            .any(|row| row.contains(WHILE_DOWN) || row.contains(LATEST)),
+        "turn one's reply cannot carry a value the host did not hold yet: {first:?}"
+    );
+
+    // The stop. The host's value changes while the host is down.
+    let partitioned = fixture.partition().await;
+    wait_until("public reachability to observe the host outage", || async {
+        let Ok(snapshot) = controlling.handle.member_status(&identity("b2")).await else {
+            return false;
+        };
+        snapshot.control_reachability != Some(meerkat_contracts::wire::WireReachability::Reachable)
+            || snapshot.comms_reachability
+                != Some(meerkat_contracts::wire::WireReachability::Reachable)
+    })
+    .await;
+    std::fs::write(&value_file, WHILE_DOWN).expect("change the host's value while it is down");
+    let fixture = partitioned
+        .restore_with_member_llm_client(member_client)
+        .await;
+
+    // The same binding: no bind followed the first one.
+    let binding_after = fixture.host_binding_record(&mob_id).await;
+    assert_eq!(
+        (
+            &binding_after.supervisor_peer_id,
+            binding_after.epoch,
+            binding_after.binding_generation,
+        ),
+        (
+            &binding_before.supervisor_peer_id,
+            binding_before.epoch,
+            binding_before.binding_generation,
+        ),
+        "the host's binding record is the one from before the stop"
+    );
+    let b2_after = binding_after
+        .materialized
+        .get("b2")
+        .cloned()
+        .expect("b2 materialized row survives the stop");
+    assert_eq!(
+        b2_after.session_id, b2_before.session_id,
+        "the member keeps its session across the stop"
+    );
+    wait_until("public remote-member readiness after the stop", || async {
+        public_remote_member_ready(
+            &controlling,
+            "b2",
+            &report.host_id,
+            &b2_after.session_id,
+            &b2_events,
+        )
+        .await
+    })
+    .await;
+    assert_eq!(
+        bound_host_row(&controlling, &report.host_id),
+        roster_before,
+        "the controlling roster's row of the host is the one from before the stop"
+    );
+
+    // The host's value changes again, now that the host is back and the
+    // member is ready: a value read once when the host came back, and kept,
+    // is not this one.
+    std::fs::write(&value_file, LATEST).expect("change the host's value once it is back");
+
+    // Turn two: the reply carries the value the host holds now.
+    controlling
+        .handle
+        .member(&identity("b2"))
+        .await
+        .expect("b2 handle after the stop")
+        .send("restart-row-turn-two", HandlingMode::Queue)
+        .await
+        .expect("turn two admits");
+    let second = reply_rows(&controlling, "b2", "restart-row-turn-two").await;
+    assert!(
+        second.iter().any(|row| row.contains(LATEST)),
+        "turn two's reply carries the value the host holds at that turn: {second:?}"
+    );
+    assert!(
+        !second
+            .iter()
+            .any(|row| row.contains(BEFORE) || row.contains(WHILE_DOWN)),
+        "turn two's reply carries no earlier value: {second:?}"
+    );
+
+    // Still the same binding after the turn: nothing bound again on the way.
+    let binding_at_the_end = fixture.host_binding_record(&mob_id).await;
+    assert_eq!(
+        (
+            &binding_at_the_end.supervisor_peer_id,
+            binding_at_the_end.epoch,
+            binding_at_the_end.binding_generation,
+        ),
+        (
+            &binding_before.supervisor_peer_id,
+            binding_before.epoch,
+            binding_before.binding_generation,
+        ),
+        "the host's binding record after turn two is the one from before the stop"
+    );
+    assert_eq!(
+        binding_at_the_end
+            .materialized
+            .get("b2")
+            .map(|row| row.session_id.clone()),
+        Some(b2_before.session_id.clone()),
+        "the member's session after turn two is the one from before the stop"
+    );
+    assert_eq!(
+        bound_host_row(&controlling, &report.host_id),
+        roster_before,
+        "the controlling roster's row of the host after turn two is the one from before the stop"
     );
 
     fixture.shutdown().await;
@@ -2007,6 +2300,362 @@ async fn placed_member_external_edge_is_reestablished_after_member_host_restart(
     scenario.fixture.shutdown().await;
 }
 
+/// Base64 text of the eight bytes of the file the attachment rows store.
+const ATTACHED_FILE_DATA: &str = "iVBORw0KGgo=";
+
+/// A member client that makes the member's own `send_message` call to the
+/// peer `to` with one attachment, the stored blob `blob_id`, as a reference
+/// or, with `inline`, carried in the message, and then completes.
+/// `requests` holds what the model was asked, call by call.
+fn member_client_sending_one_attachment(
+    to: &str,
+    blob_id: &meerkat_core::BlobId,
+    inline: bool,
+    requests: Arc<std::sync::Mutex<Vec<Vec<meerkat_core::Message>>>>,
+) -> Arc<dyn meerkat_client::LlmClient> {
+    let entry = if inline {
+        serde_json::json!({ "blob_id": blob_id.as_str(), "name": "chart.png", "inline": true })
+    } else {
+        serde_json::json!({ "blob_id": blob_id.as_str(), "name": "chart.png" })
+    };
+    scripted_member_client_calling_tool_then_completing(
+        "send_message",
+        serde_json::json!({
+            "peer_id": to,
+            "body": "the chart is attached",
+            "handling_mode": "queue",
+            "attachments": [entry],
+        }),
+        "attachment-sent",
+        requests,
+    )
+}
+
+/// The result of the one tool call a member's turn made, as its model was
+/// shown it in the request that followed: whether it is an error, and its
+/// text. The request holds the session's whole transcript, so the turn's
+/// results are the last results message of it.
+async fn the_tool_result_the_member_was_shown(
+    requests: &Arc<std::sync::Mutex<Vec<Vec<meerkat_core::Message>>>>,
+) -> (bool, String) {
+    wait_until("the member's model to be shown its tool result", || async {
+        requests.lock().expect("member request log").len() >= 2
+    })
+    .await;
+    let requests = requests.lock().expect("member request log");
+    let results = requests[1]
+        .iter()
+        .rev()
+        .find_map(|message| match message {
+            meerkat_core::Message::ToolResults { results, .. } => Some(results),
+            _ => None,
+        })
+        .expect("the request after the tool call holds its results");
+    assert_eq!(results.len(), 1, "the turn made exactly one tool call");
+    (results[0].is_error, results[0].text_content())
+}
+
+/// A placed member's own `send_message` with one attachment was made, not
+/// refused: `sent` is the result the member's model was shown. Returns the
+/// send tool's result.
+fn assert_the_send_was_made(sent: &(bool, String), when: &str) -> serde_json::Value {
+    let (is_error, text) = sent;
+    assert!(
+        !is_error,
+        "{when}: a placed member's send with an attachment is not refused: {text}"
+    );
+    let result: serde_json::Value =
+        serde_json::from_str(text).expect("the send tool's result is JSON");
+    assert_eq!(result["status"], "sent", "{when}: {result}");
+    result
+}
+
+/// A placed member's own `send_message` with one attachment is sent, and
+/// the receiving peer's queue entry holds the reference: `sent` is the
+/// result the member's model was shown, `taken` the marks the peer has
+/// taken so far, of which this message's are entry `nth` (from one).
+fn assert_the_attachment_reached_the_peer(
+    sent: &(bool, String),
+    taken: &[meerkat_core::comms::PeerMessageMarks],
+    nth: usize,
+    blob_id: &meerkat_core::BlobId,
+    when: &str,
+) {
+    assert_the_send_was_made(sent, when);
+    assert_eq!(
+        taken.len(),
+        nth,
+        "{when}: the peer took one marked message per send: {taken:?}"
+    );
+    assert_eq!(
+        taken[nth - 1].attachments,
+        Some(vec![meerkat_core::comms::PeerAttachment::blob(
+            Some("chart.png".to_string()),
+            "image/png",
+            8,
+            blob_id.clone(),
+        )]),
+        "{when}: the peer's queue entry holds the reference"
+    );
+}
+
+/// The member `b2` placed on a member host whose runtime is persistent,
+/// wired to an external peer that trusts it.
+struct PlacedAttachScenario {
+    controlling: ControllingMob,
+    fixture: support::HostDaemonFixture,
+    host_id: String,
+    b2_session: String,
+}
+
+/// Place `b2` on a member host daemon built over `realm`, with
+/// `member_client` as the member's model, and wire it to `external`.
+async fn placed_member_wired_to_an_external_peer(
+    label: &str,
+    realm: &Arc<support::MemberRealm>,
+    external: &PeerCommsEndpoint,
+    member_client: Arc<dyn meerkat_client::LlmClient>,
+) -> PlacedAttachScenario {
+    let mut opts = HostFixtureOptions::named(&format!("{label}-host")).with_member_build();
+    opts.member_realm = Some(Arc::clone(realm));
+    opts.member_llm_client = Some(member_client);
+    let fixture = spawn_host_daemon_fixture(opts)
+        .await
+        .expect("spawn member-build host fixture");
+    let controlling = create_controlling_mob(label).await;
+    let report = controlling.bind_fixture(&fixture).await;
+    controlling
+        .spawn_placed("worker", "b2", &report.host_id)
+        .await
+        .expect("b2 materializes on the host");
+    controlling
+        .handle
+        .wire(
+            identity("b2"),
+            meerkat_mob::PeerTarget::External(external.self_descriptor()),
+        )
+        .await
+        .expect("a placed member wires an external peer through its host");
+    assert!(
+        external_route_installs_at_rest(&controlling).await,
+        "the external route install is realized on the host"
+    );
+    external
+        .trust(placed_member_descriptor(&controlling, "b2").await)
+        .await;
+    let b2_session = fixture
+        .host_binding_record(controlling.mob_id.as_ref())
+        .await
+        .materialized
+        .get("b2")
+        .cloned()
+        .expect("b2 materialized row")
+        .session_id;
+    PlacedAttachScenario {
+        controlling,
+        fixture,
+        host_id: report.host_id,
+        b2_session,
+    }
+}
+
+/// Make the placed member `b2` take one turn on `prompt`.
+async fn b2_takes_a_turn(controlling: &ControllingMob, prompt: &str) {
+    controlling
+        .handle
+        .member(&identity("b2"))
+        .await
+        .expect("b2 handle")
+        .send(prompt, HandlingMode::Queue)
+        .await
+        .expect("the turn admits");
+}
+
+/// A member placed on a member host attaches a file of that host realm's
+/// blob store to its own send, as a member built in its mob's own process
+/// does: the send is made and the receiving peer's queue entry holds the
+/// reference. Both paths that build a placed member's comms runtime are
+/// driven: the materialize, and the revival after the host restarts.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_placed_member_attaches_a_file_of_its_hosts_store_before_and_after_a_host_restart() {
+    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
+    // The host realm's blob store holds the file before the daemon starts,
+    // and keeps it across the restart.
+    let realm = member_realm();
+    let blob = realm
+        .blob_store
+        .put_image("image/png", ATTACHED_FILE_DATA)
+        .await
+        .expect("the host realm's store takes the file");
+    let external = Arc::new(spawn_peer_comms_endpoint("xhw-attach-ext", true, None).await);
+    let external_peer = external.self_descriptor().peer_id.to_string();
+
+    let first_requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let PlacedAttachScenario {
+        controlling,
+        fixture,
+        host_id,
+        b2_session,
+    } = placed_member_wired_to_an_external_peer(
+        "xhw-attach",
+        &realm,
+        &external,
+        member_client_sending_one_attachment(
+            &external_peer,
+            &blob.blob_id,
+            false,
+            Arc::clone(&first_requests),
+        ),
+    )
+    .await;
+
+    // The member as the materialize built it.
+    b2_takes_a_turn(&controlling, "attach-turn-one").await;
+    let sent = the_tool_result_the_member_was_shown(&first_requests).await;
+    wait_until("the peer to take the first send", || async {
+        sent.0 || !external.message_marks_taken().is_empty()
+    })
+    .await;
+    assert_the_attachment_reached_the_peer(
+        &sent,
+        &external.message_marks_taken(),
+        1,
+        &blob.blob_id,
+        "the member as the materialize built it",
+    );
+    reply_rows(&controlling, "b2", "attach-turn-one").await;
+
+    // The member as the revival built it, after the host restarted.
+    let b2_events = controlling
+        .handle
+        .subscribe_agent_events(&identity("b2"))
+        .await
+        .expect("subscribe to b2 events through the public API");
+    let second_requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let fixture = fixture
+        .partition()
+        .await
+        .restore_with_member_llm_client(member_client_sending_one_attachment(
+            &external_peer,
+            &blob.blob_id,
+            false,
+            Arc::clone(&second_requests),
+        ))
+        .await;
+    wait_until("public readiness after the member-host restart", || async {
+        public_remote_member_ready(&controlling, "b2", &host_id, &b2_session, &b2_events).await
+    })
+    .await;
+    wait_until(
+        "the host member to trust the external peer again",
+        || async {
+            fixture
+                .member_trusts_peer(&b2_session, &external_peer)
+                .await
+        },
+    )
+    .await;
+    b2_takes_a_turn(&controlling, "attach-turn-two").await;
+    let sent = the_tool_result_the_member_was_shown(&second_requests).await;
+    wait_until("the peer to take the second send", || async {
+        sent.0 || external.message_marks_taken().len() >= 2
+    })
+    .await;
+    assert_the_attachment_reached_the_peer(
+        &sent,
+        &external.message_marks_taken(),
+        2,
+        &blob.blob_id,
+        "the member as the revival built it",
+    );
+
+    fixture.shutdown().await;
+}
+
+/// A member placed on a member host attaches an image of that host realm's
+/// blob store with `"inline": true`: the image travels in the message
+/// itself, read from the host's store before transport, and the receiving
+/// peer takes its bytes. Nothing of it travels as a delivery mark.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_placed_member_attaches_an_image_inline_from_its_hosts_store() {
+    use meerkat_core::types::{ContentBlock, ImageData};
+
+    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
+    let realm = member_realm();
+    let blob = realm
+        .blob_store
+        .put_image("image/png", ATTACHED_FILE_DATA)
+        .await
+        .expect("the host realm's store takes the image");
+    let external = Arc::new(spawn_peer_comms_endpoint("xhw-inline-ext", true, None).await);
+    let external_peer = external.self_descriptor().peer_id.to_string();
+
+    let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let PlacedAttachScenario {
+        controlling,
+        fixture,
+        ..
+    } = placed_member_wired_to_an_external_peer(
+        "xhw-inline",
+        &realm,
+        &external,
+        member_client_sending_one_attachment(
+            &external_peer,
+            &blob.blob_id,
+            true,
+            Arc::clone(&requests),
+        ),
+    )
+    .await;
+
+    b2_takes_a_turn(&controlling, "attach-inline-turn").await;
+    let sent = the_tool_result_the_member_was_shown(&requests).await;
+    wait_until("the peer to take the message with the image", || async {
+        sent.0 || !external.message_blocks_taken().is_empty()
+    })
+    .await;
+    let result = assert_the_send_was_made(&sent, "an inline image");
+    assert!(
+        result.get("attachments_left_out").is_none(),
+        "an image of eight bytes is not left out: {result}"
+    );
+    let taken = external.message_blocks_taken();
+    assert_eq!(
+        taken.len(),
+        1,
+        "the peer took one message with blocks: {taken:?}"
+    );
+    let images: Vec<_> = taken[0]
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Image {
+                media_type, data, ..
+            } => Some((media_type.as_str(), data)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        images,
+        vec![(
+            "image/png",
+            &ImageData::Inline {
+                data: ATTACHED_FILE_DATA.to_string(),
+            },
+        )],
+        "the message the peer took carries the image's bytes"
+    );
+    assert!(
+        external
+            .message_marks_taken()
+            .iter()
+            .all(|marks| marks.attachments.is_none()),
+        "an image carried in the message is no attachment mark"
+    );
+    reply_rows(&controlling, "b2", "attach-inline-turn").await;
+
+    fixture.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn placed_member_external_unwire_on_a_confirmed_revoked_host_commits_without_removal() {
     let _guard = REAL_COMMS_TEST_LOCK.lock().await;
@@ -2398,4 +3047,451 @@ async fn wiring_a_dormant_member_to_a_placed_member_wakes_it_and_the_placed_memb
         "a1 stays Live: a member wired to a placed member is not released"
     );
     fixture.shutdown().await;
+}
+
+// ==========================================================================
+// A placed member's queued peer message at its retirement: its answer is
+// claimed while its sender still trusts the member
+// ==========================================================================
+
+/// A local member is wired to a placed member whose runtime the member host
+/// holds. The placed member's run takes a first message and parks in its
+/// model call; a second message queues behind that run. The mob retires the
+/// placed member, and the answer for the queued message is held right after
+/// its claim, where the member host ends the queued input.
+///
+/// - The answer for the queued message is claimed.
+/// - At that claim the sender still trusts the placed member: a frame the
+///   member sends then is not dropped as one from an untrusted sender.
+/// - The retirement completes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_placed_members_queued_message_is_answered_while_its_sender_still_trusts_it() {
+    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
+    let gate = StallGate::new();
+    let mut opts = HostFixtureOptions::named("xhw-pq-host-b").with_member_build();
+    opts.member_llm_client = Some(scripted_member_client_stalling(gate.clone()));
+    let fixture = spawn_host_daemon_fixture(opts)
+        .await
+        .expect("spawn member-build host fixture");
+    let controlling = create_controlling_mob("xhw-pq").await;
+    let report = controlling.bind_fixture(&fixture).await;
+    let mob_id = controlling.mob_id.to_string();
+
+    spawn_local_worker(&controlling, "a1").await;
+    controlling
+        .spawn_placed("worker", "b2", &report.host_id)
+        .await
+        .expect("b2 materializes on host B");
+    controlling
+        .handle
+        .wire_members_batch([("a1", "b2")])
+        .await
+        .expect("a1 and b2 are wired");
+    wait_until("the route installs to be at rest", || {
+        route_installs_at_rest(&controlling)
+    })
+    .await;
+
+    let b2_row = fixture
+        .host_binding_record(&mob_id)
+        .await
+        .materialized
+        .get("b2")
+        .cloned()
+        .expect("b2 materialized row on host B");
+    let b2_peer = fixture
+        .member_comms_runtime(&b2_row.session_id)
+        .await
+        .peer_id()
+        .expect("b2 peer id")
+        .to_string();
+    let a1_session = controlling.member_session_id(&identity("a1")).await;
+    let trusted_before = controlling
+        .local_member_trusts_peer(&a1_session, &b2_peer)
+        .await;
+
+    // The first message is taken by a run of b2, which parks in its model
+    // call; the second one queues behind that run.
+    controlling
+        .handle
+        .send_peer_message(
+            identity("a1"),
+            identity("b2"),
+            "first: a run takes it",
+            HandlingMode::Queue,
+        )
+        .await
+        .expect("a1 -> b2 delivers the first message");
+    tokio::time::timeout(WAIT, gate.wait_until_entered())
+        .await
+        .expect("b2's run parks in its model call");
+    let second = controlling
+        .handle
+        .send_peer_message(
+            identity("a1"),
+            identity("b2"),
+            "second: queued behind the run",
+            HandlingMode::Queue,
+        )
+        .await
+        .expect("a1 -> b2 delivers the second message");
+    let held = meerkat_runtime::handles::end_answer_claim_hold::hold(
+        meerkat_core::PeerCorrelationId::from_uuid(second.envelope_id),
+    );
+
+    let retiring = tokio::spawn({
+        let handle = controlling.handle.clone();
+        async move {
+            handle
+                .retire(identity("b2"))
+                .await
+                .map_err(|error| error.to_string())
+        }
+    });
+    // The answer for the queued message is claimed where the member host
+    // ends the queued input. Does its sender still trust the member then?
+    let claimed = tokio::time::timeout(WAIT, held.reached()).await.is_ok();
+    let trusted_at_the_claim = controlling
+        .local_member_trusts_peer(&a1_session, &b2_peer)
+        .await;
+    held.release();
+    gate.release();
+    let retired = tokio::time::timeout(WAIT, retiring)
+        .await
+        .expect("the retirement returns")
+        .expect("the retirement's task is not dropped");
+
+    assert_eq!(
+        (trusted_before, claimed, trusted_at_the_claim, retired),
+        (true, true, true, Ok(())),
+        "(the sender trusted the placed member before the retirement, the answer for the \
+         queued message was claimed, the sender still trusted the member at that claim, the \
+         retirement's answer)"
+    );
+    fixture.shutdown().await;
+}
+
+// ==========================================================================
+// The quiesce of a retiring placed member on its host: what the controller
+// asks, and the outcome MobMachine holds before the trust cleanups
+// ==========================================================================
+
+// These rows read MobMachine's entry through the handle's test accessor, so
+// they and their helpers build only with the `test-support` feature.
+#[cfg(feature = "test-support")]
+use meerkat_mob::machines::mob_machine::PlacedRetirementQuiesce;
+#[cfg(feature = "test-support")]
+use meerkat_mob::runtime::bridge_protocol::HOST_FEATURE_RETIREMENT_QUIESCE;
+
+/// What one retirement of a placed member showed about its host's quiesce.
+#[cfg(feature = "test-support")]
+#[derive(Debug, PartialEq, Eq)]
+struct PlacedQuiesceObserved {
+    /// The entries MobMachine held when the first drive had stopped behind
+    /// the quiesce, at the first trust cleanup of a surviving peer.
+    held_after_the_first_drive: Vec<PlacedRetirementQuiesce>,
+    /// How many feature probes and quiesce commands the host received in
+    /// the first drive.
+    first_drive: (usize, usize),
+    /// The same counts for the drive that took the retirement up again.
+    second_drive: (usize, usize),
+    /// The entries MobMachine holds once the retirement has ended.
+    held_at_the_end: Vec<PlacedRetirementQuiesce>,
+    /// How often the host was asked to release the member.
+    releases: u64,
+}
+
+#[cfg(feature = "test-support")]
+fn probes_and_quiesces(kinds: &[String]) -> (usize, usize) {
+    (
+        kinds.iter().filter(|kind| *kind == "host_features").count(),
+        kinds
+            .iter()
+            .filter(|kind| *kind == "quiesce_member")
+            .count(),
+    )
+}
+
+/// Two members placed on one scripted host and wired; the host is told how
+/// to answer the feature probe and the quiesce; the first drive of b2's
+/// retirement is stopped at the trust cleanup of the surviving c3 (a stage
+/// behind the quiesce), where MobMachine's entry is read; the retirement is
+/// then taken up again and ends.
+#[cfg(feature = "test-support")]
+async fn retire_a_placed_member_on_a_scripted_host(
+    label: &str,
+    mode: support::ScriptedV7Mode,
+    quiesce: Option<&'static str>,
+) -> PlacedQuiesceObserved {
+    let scripted = spawn_scripted_host_peer(&format!("{label}-host")).await;
+    let b2 = Arc::new(spawn_peer_comms_endpoint(&format!("{label}-b2"), true, None).await);
+    let c3 = Arc::new(spawn_peer_comms_endpoint(&format!("{label}-c3"), true, None).await);
+    scripted.script_member_identity("b2", member_identity_of(&b2));
+    scripted.script_member_identity("c3", member_identity_of(&c3));
+    scripted.bind_member_endpoint("b2", Arc::clone(&b2));
+    scripted.bind_member_endpoint("c3", Arc::clone(&c3));
+
+    let controlling = create_controlling_mob(label).await;
+    let report = controlling.bind_scripted(&scripted).await;
+    controlling
+        .spawn_placed("worker", "b2", &report.host_id)
+        .await
+        .expect("b2 placed");
+    controlling
+        .spawn_placed("worker", "c3", &report.host_id)
+        .await
+        .expect("c3 placed");
+    controlling
+        .handle
+        .wire(identity("b2"), identity("c3"))
+        .await
+        .expect("same-host placed edge converges");
+
+    scripted.serve_v7(mode);
+    scripted.script_quiesce_outcome(quiesce);
+    scripted.reject_remove_peer_trust_for(
+        "c3",
+        BridgeRejectionCause::Unavailable,
+        "injected survivor remove failure",
+    );
+    let b2_responder = spawn_scripted_member_turn_responder(Arc::clone(&b2));
+    let before = probes_and_quiesces(&scripted.received_command_kinds());
+    controlling
+        .handle
+        .retire(identity("b2"))
+        .await
+        .expect_err("the first drive stops at the surviving peer's trust cleanup");
+    let held_after_the_first_drive = controlling.handle.placed_retirement_quiesce_for_test();
+    let after_first = probes_and_quiesces(&scripted.received_command_kinds());
+
+    controlling
+        .handle
+        .redrive_retirement(identity("b2"))
+        .await
+        .expect("the retirement taken up again ends");
+    let after_second = probes_and_quiesces(&scripted.received_command_kinds());
+    let observed = PlacedQuiesceObserved {
+        held_after_the_first_drive,
+        first_drive: (after_first.0 - before.0, after_first.1 - before.1),
+        second_drive: (
+            after_second.0 - after_first.0,
+            after_second.1 - after_first.1,
+        ),
+        held_at_the_end: controlling.handle.placed_retirement_quiesce_for_test(),
+        releases: scripted.release_count(),
+    };
+    b2_responder.shutdown();
+    scripted.shutdown();
+    observed
+}
+
+/// A HOST THAT DOES NOT SERVE THE QUIESCE IS NEVER SENT IT. A host before
+/// protocol V7 refuses the feature probe, and a V7 host that does not list
+/// the feature answers it without the name: for both the controller sends no
+/// `quiesce_member`, MobMachine holds `HostDoesNotServe` before the trust
+/// cleanups, and the retirement goes on as it did before. A retirement taken
+/// up again asks again. The entry is dropped where the retirement's archive
+/// is observed.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg(feature = "test-support")]
+async fn a_host_that_does_not_serve_the_retirement_quiesce_is_never_sent_it() {
+    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
+    for (label, mode) in [
+        ("xhw-pq-before-v7", support::ScriptedV7Mode::BeforeV7),
+        (
+            "xhw-pq-not-listed",
+            support::ScriptedV7Mode::Features(vec!["prompt_context_fork".to_string()]),
+        ),
+    ] {
+        let observed =
+            retire_a_placed_member_on_a_scripted_host(label, mode, Some("settled")).await;
+        assert_eq!(
+            observed,
+            PlacedQuiesceObserved {
+                held_after_the_first_drive: vec![PlacedRetirementQuiesce::HostDoesNotServe],
+                first_drive: (1, 0),
+                second_drive: (1, 0),
+                held_at_the_end: Vec::new(),
+                releases: 1,
+            },
+            "{label}"
+        );
+    }
+}
+
+/// THE HOST'S ANSWER IS THE OUTCOME MOBMACHINE HOLDS. A host that lists the
+/// feature is sent one `quiesce_member` in each drive of the retirement,
+/// after one probe, and each of its three answers is the entry MobMachine
+/// holds before the trust cleanups. The release still follows the trust
+/// cleanups, once.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg(feature = "test-support")]
+async fn a_host_that_serves_the_retirement_quiesce_is_asked_once_in_each_drive() {
+    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
+    for (label, word, outcome) in [
+        (
+            "xhw-pq-settled",
+            "settled",
+            PlacedRetirementQuiesce::Settled,
+        ),
+        (
+            "xhw-pq-outstanding",
+            "sends_outstanding",
+            PlacedRetirementQuiesce::SendsOutstanding,
+        ),
+        (
+            "xhw-pq-not-live",
+            "not_live",
+            PlacedRetirementQuiesce::NotLive,
+        ),
+    ] {
+        let observed = retire_a_placed_member_on_a_scripted_host(
+            label,
+            support::ScriptedV7Mode::Features(vec![HOST_FEATURE_RETIREMENT_QUIESCE.to_string()]),
+            Some(word),
+        )
+        .await;
+        assert_eq!(
+            observed,
+            PlacedQuiesceObserved {
+                held_after_the_first_drive: vec![outcome],
+                first_drive: (1, 1),
+                second_drive: (1, 1),
+                held_at_the_end: Vec::new(),
+                releases: 1,
+            },
+            "{label}"
+        );
+    }
+}
+
+/// A HOST THAT NEVER ANSWERS THE QUIESCE HOLDS NO RETIREMENT. The host lists
+/// the feature and never answers the command: the stage ends at its own
+/// bound, MobMachine holds `HostUnavailable`, and the drive goes on to the
+/// trust cleanups, where this row stops it. Taken up again against the same
+/// silent host the retirement ends, with the member released.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg(feature = "test-support")]
+async fn a_host_that_never_answers_the_retirement_quiesce_holds_no_retirement() {
+    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
+    let observed = retire_a_placed_member_on_a_scripted_host(
+        "xhw-pq-silent",
+        support::ScriptedV7Mode::Features(vec![HOST_FEATURE_RETIREMENT_QUIESCE.to_string()]),
+        None,
+    )
+    .await;
+    assert_eq!(
+        observed,
+        PlacedQuiesceObserved {
+            held_after_the_first_drive: vec![PlacedRetirementQuiesce::HostUnavailable],
+            first_drive: (1, 1),
+            second_drive: (1, 1),
+            held_at_the_end: Vec::new(),
+            releases: 1,
+        }
+    );
+}
+
+/// A DESTROY THAT MARKED A PLACED MEMBER RETIRING AND NOT ITS WIRED PEER IS
+/// FINISHED BY A SECOND ATTEMPT. Two members placed on one host and wired.
+/// The first attempt marks b2 retiring and cannot record the start of c3's
+/// retirement, so it ends incomplete with b2 retiring, c3 not, and no outcome
+/// of b2's quiesce. The second attempt marks c3, asks the host for each
+/// member before the first trust removal, releases both and completes.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg(feature = "test-support")]
+async fn a_destroy_that_marked_a_placed_member_and_not_its_wired_peer_is_finished_by_a_second_attempt()
+ {
+    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
+    let label = "xhw-destroy-half";
+    let scripted = spawn_scripted_host_peer(&format!("{label}-host")).await;
+    let b2 = Arc::new(spawn_peer_comms_endpoint(&format!("{label}-b2"), true, None).await);
+    let c3 = Arc::new(spawn_peer_comms_endpoint(&format!("{label}-c3"), true, None).await);
+    scripted.script_member_identity("b2", member_identity_of(&b2));
+    scripted.script_member_identity("c3", member_identity_of(&c3));
+    scripted.bind_member_endpoint("b2", Arc::clone(&b2));
+    scripted.bind_member_endpoint("c3", Arc::clone(&c3));
+
+    let controlling = create_controlling_mob(label).await;
+    let report = controlling.bind_scripted(&scripted).await;
+    controlling
+        .spawn_placed("worker", "b2", &report.host_id)
+        .await
+        .expect("b2 placed");
+    controlling
+        .spawn_placed("worker", "c3", &report.host_id)
+        .await
+        .expect("c3 placed");
+    controlling
+        .handle
+        .wire(identity("b2"), identity("c3"))
+        .await
+        .expect("same-host placed edge converges");
+    scripted.serve_v7(support::ScriptedV7Mode::Features(vec![
+        HOST_FEATURE_RETIREMENT_QUIESCE.to_string(),
+    ]));
+    scripted.script_quiesce_outcome(Some("settled"));
+    let b2_responder = spawn_scripted_member_turn_responder(Arc::clone(&b2));
+    let c3_responder = spawn_scripted_member_turn_responder(Arc::clone(&c3));
+    controlling
+        .storage_events_in_memory
+        .fail_next_retirement_started_append_of(&identity("c3"));
+
+    let first = controlling
+        .handle
+        .destroy()
+        .await
+        .expect_err("the first attempt cannot record the start of c3's retirement");
+    let first = match first {
+        meerkat_mob::MobDestroyError::Incomplete { report } => report,
+        other => panic!("expected an incomplete destroy, got {other:?}"),
+    };
+    assert!(
+        first
+            .errors
+            .iter()
+            .any(|error| error.contains("c3: destroy retire admission failed")),
+        "the first attempt stops at c3's admission: {first:?}"
+    );
+    let retiring = controlling
+        .handle
+        .list_members_including_retiring()
+        .await
+        .into_iter()
+        .filter(|member| matches!(member.status, meerkat_mob::MobMemberStatus::Retiring))
+        .map(|member| member.agent_identity)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        (
+            retiring,
+            controlling.handle.placed_retirement_quiesce_for_test()
+        ),
+        (vec![identity("b2")], Vec::new()),
+        "b2 alone is retiring and its quiesce has no outcome"
+    );
+
+    let from = scripted.received_command_kinds().len();
+    controlling
+        .handle
+        .destroy()
+        .await
+        .expect("the second attempt finishes the destroy");
+    let second = scripted.received_command_kinds()[from..].to_vec();
+    let at = |kind: &str| second.iter().position(|k| k == kind);
+    assert_eq!(
+        (
+            second.iter().filter(|k| *k == "quiesce_member").count(),
+            scripted.release_count(),
+        ),
+        (2, 2),
+        "each member's host is asked once and each member is released: {second:?}"
+    );
+    assert!(
+        at("quiesce_member").is_some()
+            && at("remove_peer_trust").is_none_or(|removal| at("quiesce_member") < Some(removal)),
+        "the first quiesce stands before the first trust removal: {second:?}"
+    );
+    b2_responder.shutdown();
+    c3_responder.shutdown();
+    scripted.shutdown();
 }

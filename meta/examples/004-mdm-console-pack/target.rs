@@ -511,7 +511,7 @@ fn parse_args() -> anyhow::Result<Args> {
         advertise: value("--advertise"),
         data_dir,
         binding_out: value("--binding-out").map(PathBuf::from),
-        model: value("--model").unwrap_or_else(|| "gpt-6-astra".to_string()),
+        model: value("--model").unwrap_or_else(|| "gpt-6.2-astra".to_string()),
         provider: value("--provider").unwrap_or_else(|| "openai".to_string()),
         site: value("--site").unwrap_or_else(|| "local".to_string()),
         platform: value("--platform").unwrap_or_else(|| std::env::consts::OS.to_string()),
@@ -802,6 +802,9 @@ fn main() {
             let runtime = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .thread_stack_size(STACK_SIZE)
+                // A task that waits for an operations registry's durable
+                // write hands its worker back to this runtime.
+                .on_thread_start(meerkat_runtime::host_stack::mark_runtime_thread)
                 .build()
                 .expect("build tokio runtime");
             if let Err(error) = runtime.block_on(run()) {

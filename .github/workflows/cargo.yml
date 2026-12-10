@@ -27,7 +27,12 @@ name: Cargo CI
 #   int-rest (x2)   - direct singleton crate-group integration lanes
 #   e2e-fast        — deterministic end-to-end lane (real binaries)
 #   ratchets        — version/schema/SDK/surface generation ratchets
-#   machine-verify  — canonical bounded TLC lane; machine-authority changes
+#   machine-verify  - the canonical TLC lane's machine-verify part (the
+#                     bounded adaptive witness and the `machine-verify
+#                     --all` sweep); machine-authority changes
+#   tlc-audits      - the lane's hand-written TLC audits, one job per
+#                     audit shard, the shards read from the lane script;
+#                     machine-authority changes
 #   wasm-check      — wasm32 cargo check (every code change)
 #   wasm-contract   — wasm-pack browser contract test in headless Chrome;
 #                     only when wasm contract surfaces changed
@@ -100,6 +105,7 @@ jobs:
       sdk_changed: ${{ steps.classify.outputs.sdk_changed }}
       wasm_changed: ${{ steps.classify.outputs.wasm_changed }}
       machine_authority_changed: ${{ steps.classify.outputs.machine_authority_changed }}
+      tlc_audit_shards: ${{ steps.tlc-shards.outputs.shards }}
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -158,6 +164,34 @@ jobs:
           echo "wasm_changed=${wasm_changed}" >> "$GITHUB_OUTPUT"
           echo "machine_authority_changed=${machine_authority_changed}" >> "$GITHUB_OUTPUT"
           echo "code_changed=${code_changed} sdk_changed=${sdk_changed} wasm_changed=${wasm_changed} machine_authority_changed=${machine_authority_changed}"
+
+      # The audit shards of the canonical TLC lane as the lane itself lists
+      # them (the one line of its audit_shard() function), for the
+      # tlc-audits matrix. Read on every run, so the matrix expression
+      # always has a list; that job's own condition decides whether it runs.
+      - name: List the TLC audit shards
+        id: tlc-shards
+        shell: bash
+        run: |
+          set -euo pipefail
+          lane=crates/xtask/tests/machine_verify_all_tlc_test.sh
+          names="$(sed -nE 's/^[[:space:]]*((audits-[^|)[:space:]]+\|)*audits-[^|)[:space:]]+)\) return 0 ;;$/\1/p' "${lane}")"
+          if [[ -z "${names}" || "$(grep -c '' <<<"${names}")" != "1" ]]; then
+            echo "::error::expected exactly one shard list line in the audit_shard() function of ${lane}"
+            exit 1
+          fi
+          IFS='|' read -r -a shards <<<"${names}"
+          json='['
+          for shard in "${shards[@]}"; do
+            if ! [[ "${shard}" =~ ^audits-[a-z0-9]+$ ]]; then
+              echo "::error::unexpected shard name '${shard}' in ${lane}"
+              exit 1
+            fi
+            json+="\"${shard}\","
+          done
+          json="${json%,}]"
+          echo "shards=${json}" >> "$GITHUB_OUTPUT"
+          echo "${#shards[@]} audit shards: ${json}"
 
   fmt-governance:
     name: Format + governance gates
@@ -228,6 +262,9 @@ jobs:
 
       - name: Storage ambient-resolution gate
         run: make storage-ambient-gate
+
+      - name: Wrapper forwarding gate
+        run: make wrapper-forwarding-gate
 
       - name: Machine authority docs gate
         run: make machine-authority-docs-gate
@@ -534,6 +571,12 @@ jobs:
 
   # Singleton crate groups still build and execute directly. Archiving them
   # would add transfer overhead without eliminating duplicate compilation.
+  # A group names its packages only: the run step takes the selection, the
+  # packages' test features included, from the derivation every test lane
+  # uses (scripts/core-workspace-args.mjs --tests), because `--tests` builds
+  # each package's library tests and such a build stops at the crate's
+  # test-feature canary without them. `features` holds what the group asks
+  # for beyond that.
   int-rest:
     name: Integration tests, ${{ matrix.group }} crates
     needs: changes
@@ -544,24 +587,25 @@ jobs:
       matrix:
         include:
           - group: core-machine
-            scope: >-
-              -p meerkat-core -p meerkat-models -p meerkat-machine-codegen
-              -p meerkat-machine-derive -p meerkat-machine-dsl
-              -p meerkat-machine-dsl-core -p meerkat-machine-kernels
-              -p meerkat-machine-schema -p machine-dsl-tests
-              -p meerkat-capabilities -p meerkat-agent-build-authority
-              -p meerkat-contracts
+            packages: >-
+              meerkat-core meerkat-models meerkat-machine-codegen
+              meerkat-machine-derive meerkat-machine-dsl
+              meerkat-machine-dsl-core meerkat-machine-kernels
+              meerkat-machine-schema machine-dsl-tests
+              meerkat-capabilities meerkat-agent-build-authority
+              meerkat-contracts
+            features: ""
           # meerkat-store/sqlite is explicit here: nothing in this crate
           # group enables it, and otherwise the SQLite storage-conformance
           # tests are cfg'd out of the only blocking lane that builds them.
           - group: client-session
-            scope: >-
-              -p meerkat-anthropic -p meerkat-auth-core -p meerkat-client
-              -p meerkat-comms -p meerkat-gemini -p meerkat-hooks
-              -p meerkat-llm-core -p meerkat-mcp -p meerkat-memory
-              -p meerkat-openai -p meerkat-providers -p meerkat-session
-              -p meerkat-skills -p meerkat-store -p meerkat-tools
-              --features meerkat-store/sqlite
+            packages: >-
+              meerkat-anthropic meerkat-auth-core meerkat-client
+              meerkat-comms meerkat-gemini meerkat-hooks
+              meerkat-llm-core meerkat-mcp meerkat-memory
+              meerkat-openai meerkat-providers meerkat-session
+              meerkat-skills meerkat-store meerkat-tools
+            features: meerkat-store/sqlite
     env:
       RUSTC_WRAPPER: sccache
     steps:
@@ -601,11 +645,30 @@ jobs:
           HOME: ${{ runner.temp }}/install-action-home-${{ github.job }}
 
       - name: Integration-fast tests (singleton crate group)
+        env:
+          GROUP: ${{ matrix.group }}
+          GROUP_PACKAGES: ${{ matrix.packages }}
+          GROUP_FEATURES: ${{ matrix.features }}
         run: |
+          read -r -a packages <<<"${GROUP_PACKAGES}"
+          if [[ ${#packages[@]} -eq 0 ]]; then
+            # Without a package the derivation prints the whole workspace.
+            echo "::error::the ${GROUP} group names no package"
+            exit 1
+          fi
+          selection=()
+          for package in "${packages[@]}"; do
+            selection+=(--package "${package}")
+          done
+          package_selection="$(node scripts/core-workspace-args.mjs --tests "${selection[@]}")"
+          mapfile -t package_args <<<"${package_selection}"
+          if [[ -n "${GROUP_FEATURES}" ]]; then
+            package_args+=(--features "${GROUP_FEATURES}")
+          fi
           # meerkat-mcp's form-elicitation tests spawn this exact fixture.
           MEERKAT_MCP_TEST_SERVER="$(scripts/mcp-test-server-fixture)"
           export MEERKAT_MCP_TEST_SERVER
-          ./scripts/repo-cargo nextest run ${{ matrix.scope }} --tests \
+          ./scripts/repo-cargo nextest run "${package_args[@]}" --tests \
             --profile fast --show-progress none --status-level none \
             --final-status-level fail --partition hash:1/1
 
@@ -829,6 +892,8 @@ jobs:
     needs: changes
     if: ${{ needs.changes.outputs.machine_authority_changed == 'true' }}
     runs-on: ubuntu-24.04
+    # nightly.yml's limit for the same step (its machine-verify job).
+    timeout-minutes: 90
     env:
       RUSTC_WRAPPER: sccache
       # A dedicated runner has no Cargo lock contention, so keep xtask under
@@ -837,6 +902,11 @@ jobs:
       # The generated adaptive composition is large enough that Java's
       # container-selected ~3.5 GiB heap OOMs during semantic processing.
       JAVA_TOOL_OPTIONS: -Xmx8g
+      # nightly.yml's per-run TLC cap for the same sweep, for the reason it
+      # gives there: the checker's default of 900 s ended the sweep's
+      # longest run early on the slower kind of hosted runner. A run that
+      # reaches the cap still fails as TLC INCOMPLETE, never as a pass.
+      TLC_RUN_CAP_SECS: "1800"
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -877,8 +947,61 @@ jobs:
         with:
           setup-java: "false"
 
+      # Only the lane's machine-verify part: the bounded adaptive witness,
+      # then `machine-verify --all`. The lane's audit shards run in
+      # tlc-audits, one per job. The whole lane in this one job (`make
+      # machine-verify` without a part) ran under no limit of its own,
+      # takes several hours on a 4-vCPU runner (nightly.yml gives the
+      # estimate) and longer with every shard, and gave no shard a limit or
+      # a result of its own.
       - name: Canonical bounded machine verification
-        run: make machine-verify
+        run: make machine-verify MACHINE_VERIFY_PART=machine-verify
+
+  # The lane's hand-written audits, one shard per job, as ci.yml's
+  # tlc-audits job runs them: a shard needs only a JDK and the TLC jar (the
+  # audit parts never run xtask) and runs under that job's 60-minute limit.
+  # The matrix is the lane's own shard list, which the changes job reads
+  # from the lane script: this workflow names no shard, and a new shard
+  # needs no edit here. A run over a machine-authority change starts one
+  # job per shard; they take their turn in the account's limit of
+  # concurrent hosted jobs.
+  tlc-audits:
+    name: Bounded TLC audits (${{ matrix.part }})
+    needs: changes
+    if: ${{ needs.changes.outputs.machine_authority_changed == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ${{ fromJSON(needs.changes.outputs.tlc_audit_shards) }}
+    env:
+      # A 4-vCPU runner: four TLC workers, and a heap that leaves room for
+      # the runner.
+      TLC_WORKERS: "4"
+      JAVA_TOOL_OPTIONS: -Xmx8g
+      # ci.yml's per-run TLC cap for the same shards, for the reason it gives
+      # there: the audits' default of 900 s is too close to the 12 to 15
+      # minutes the peer message supersede audit's largest control needs. A
+      # run that reaches the cap still fails as TLC INCOMPLETE, never as a
+      # pass.
+      TLC_RUN_CAP_SECS: "1800"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: Setup TLC
+        uses: ./.github/actions/setup-tlc-ci
+
+      - name: Run the audit shard
+        shell: bash
+        env:
+          PART: ${{ matrix.part }}
+        run: |
+          set -euo pipefail
+          # The audit parts never execute xtask, so they take no xtask
+          # argument; the lane rejects an unknown part.
+          bash crates/xtask/tests/machine_verify_all_tlc_test.sh --part "${PART}"
 
   wasm-check:
     name: wasm32 check
@@ -1114,11 +1237,30 @@ jobs:
         with:
           shared-key: ci-sdk-host
 
-      - name: Build RPC binary for SDK smoke tests
-        run: ./scripts/repo-cargo build -p meerkat-rpc
+      # As ci.yml's sdk-host: one invocation builds rkat-rpc and the scene
+      # fixture of the suites' WorkGraph named audiences rows together.
+      - name: Build RPC binary and the WorkGraph audiences fixture for the SDK suites
+        run: ./scripts/repo-cargo build -p meerkat-rpc --bin rkat-rpc -p surface-build-fixtures --bin workgraph_audience_scene
 
+      # The rows take both binaries by name only; the switch fails a row
+      # that would otherwise be skipped
+      # (scripts/ci-sdk-workgraph-audience-rows-selftest.mjs). The suites'
+      # skill resources rows take the same rkat-rpc under a name of their own
+      # and have a switch of their own.
       - name: Python + TypeScript SDK tests
-        run: make -j2 test-sdk-python test-sdk-typescript
+        env:
+          MEERKAT_REQUIRE_WORKGRAPH_AUDIENCE_ROWS: "1"
+          MEERKAT_REQUIRE_SKILL_RESOURCES_ROWS: "1"
+        run: |
+          target_dir="$(./scripts/repo-cargo --print-env | sed -n 's/^CARGO_TARGET_DIR=//p')"
+          [[ -n "${target_dir}" ]] || { echo "::error::the Cargo wrapper printed no target directory for the SDK suites' binaries"; exit 1; }
+          export MEERKAT_WORKGRAPH_AUDIENCE_RPC="${target_dir}/debug/rkat-rpc"
+          export MEERKAT_WORKGRAPH_AUDIENCE_SCENE="${target_dir}/debug/workgraph_audience_scene"
+          export MEERKAT_SKILL_RESOURCES_RPC="${MEERKAT_WORKGRAPH_AUDIENCE_RPC}"
+          for binary in "${MEERKAT_WORKGRAPH_AUDIENCE_RPC}" "${MEERKAT_WORKGRAPH_AUDIENCE_SCENE}"; do
+            [[ -x "${binary}" ]] || { echo "::error::the SDK suites' WorkGraph named audiences rows need ${binary}, which the build step did not leave"; exit 1; }
+          done
+          make -j2 test-sdk-python test-sdk-typescript
 
   audit:
     name: Security audit
@@ -1160,6 +1302,7 @@ jobs:
       - e2e-fast
       - ratchets
       - machine-verify
+      - tlc-audits
       - wasm-check
       - wasm-contract
       - sdk-host
@@ -1185,6 +1328,7 @@ jobs:
             ${{ needs.e2e-fast.result }}
             ${{ needs.ratchets.result }}
             ${{ needs.machine-verify.result }}
+            ${{ needs.tlc-audits.result }}
             ${{ needs.wasm-check.result }}
             ${{ needs.wasm-contract.result }}
             ${{ needs.sdk-host.result }}

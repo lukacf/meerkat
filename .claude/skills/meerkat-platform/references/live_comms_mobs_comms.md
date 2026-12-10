@@ -48,8 +48,10 @@ require_peer_auth = true                     # default true
   with `auth = "none"`.
 - The in-process registry is namespaced by realm id, so agents in different
   realms cannot see or message each other over `inproc`.
-- Signed TCP and UDS envelopes are capped at 1 MiB. Messages and requests wait
-  up to 30 s for an ACK; lifecycle notices and responses are not ACKed.
+- Signed TCP and UDS envelopes are capped at 1 MiB. Messages, requests and
+  lifecycle notices wait up to 30 s for an ACK. A lifecycle notice is ACKed
+  once the receiving consumer takes it: a handoff, not durable admission or a
+  reply. Responses are not ACKed.
 - A participant name is claimed only while unbound. A second live claim is
   refused (`NameOccupied`, surfaced by mobs as `ParticipantNameOccupied`) even
   for the same key. One live mob per mob id per process: its supervisor holds
@@ -88,9 +90,12 @@ require_peer_auth = true                     # default true
 | `reply_to_peer` | Reply to a peer message delivered in this turn (it started the turn or joined it); no `peer_id`; `reply_to` (the notice's `Delivery ID`) only when several arrived |
 | `send_request` | Typed request with a correlated reply. Intent is `checksum_token` or `supervisor.bridge` only |
 | `send_response` | Answer a request: `in_reply_to`, `status` (`accepted`, `completed` or `failed`), optional `result` |
+| `acknowledge_arrival` | Record that an arrival was seen when no reply is needed: `delivery_id` (the notice's `Delivery ID`) and nothing else; sends nothing. Offered only where the host attached the session's acknowledgement authority (the runtime-backed surfaces do) |
+| `send_status` | Read what became of a message or request this agent sent: `envelope_id` (the id its send returned); nothing reaches the peer's agent |
 
 - `send_request` and `send_response` need runtime command authority and are
-  marked unavailable without it.
+  marked unavailable without it. `send_status` reads through the session's
+  comms runtime and is marked unavailable when none is bound.
 - There is no await-reply tool. Replies arrive as later turns. For an answer
   inside the same turn, use `delegate`; for host sequencing, use a mob flow.
 - `queue` delivers at the target's next turn boundary. `steer` reaches a

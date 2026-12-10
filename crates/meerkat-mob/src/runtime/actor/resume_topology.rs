@@ -3308,7 +3308,7 @@ impl MobActor {
         // Observer only: the worker owns its effects to the end. A join failure
         // means the terminal completion was never delivered, so the resume is
         // told exactly that instead of waiting forever.
-        self.actor_io_tasks.spawn(async move {
+        self.spawn_work("explicit_resume_topology_observer", async move {
             let delivered = matches!(worker.await, Ok(true));
             if delivered {
                 return;

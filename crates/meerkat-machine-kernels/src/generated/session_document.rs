@@ -313,17 +313,146 @@ impl std::fmt::Display for DurableTailStopReason {
     serde::Serialize,
     serde::Deserialize,
 )]
+pub enum GuidanceBuildRoad {
+    #[default]
+    #[serde(rename = "Open")]
+    Open,
+    #[serde(rename = "GovernedHost")]
+    GovernedHost,
+    #[serde(rename = "SkillsUnavailable")]
+    SkillsUnavailable,
+}
+impl GuidanceBuildRoad {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Open => "Open",
+            Self::GovernedHost => "GovernedHost",
+            Self::SkillsUnavailable => "SkillsUnavailable",
+        }
+    }
+}
+impl std::convert::TryFrom<&str> for GuidanceBuildRoad {
+    type Error = String;
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value {
+            "Open" => Ok(Self::Open),
+            "GovernedHost" => Ok(Self::GovernedHost),
+            "SkillsUnavailable" => Ok(Self::SkillsUnavailable),
+            other => Err(format!("invalid GuidanceBuildRoad value `{other}`")),
+        }
+    }
+}
+impl std::convert::TryFrom<String> for GuidanceBuildRoad {
+    type Error = String;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::try_from(value.as_str())
+    }
+}
+impl std::fmt::Display for GuidanceBuildRoad {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+#[allow(non_camel_case_types)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+pub enum GuidanceStatus {
+    #[default]
+    #[serde(rename = "GivenAtBirth")]
+    GivenAtBirth,
+    #[serde(rename = "GivenAtRunStart")]
+    GivenAtRunStart,
+    #[serde(rename = "DeferredAwaitingRunStart")]
+    DeferredAwaitingRunStart,
+    #[serde(rename = "DeferredFolded")]
+    DeferredFolded,
+    #[serde(rename = "UnavailableGovernedHost")]
+    UnavailableGovernedHost,
+    #[serde(rename = "UnavailableSkillsUnavailable")]
+    UnavailableSkillsUnavailable,
+    #[serde(rename = "UnavailableUnresolved")]
+    UnavailableUnresolved,
+    #[serde(rename = "NotApplicable")]
+    NotApplicable,
+    #[serde(rename = "DeferredAwaitingFirstRun")]
+    DeferredAwaitingFirstRun,
+}
+impl GuidanceStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::GivenAtBirth => "GivenAtBirth",
+            Self::GivenAtRunStart => "GivenAtRunStart",
+            Self::DeferredAwaitingRunStart => "DeferredAwaitingRunStart",
+            Self::DeferredFolded => "DeferredFolded",
+            Self::UnavailableGovernedHost => "UnavailableGovernedHost",
+            Self::UnavailableSkillsUnavailable => "UnavailableSkillsUnavailable",
+            Self::UnavailableUnresolved => "UnavailableUnresolved",
+            Self::NotApplicable => "NotApplicable",
+            Self::DeferredAwaitingFirstRun => "DeferredAwaitingFirstRun",
+        }
+    }
+}
+impl std::convert::TryFrom<&str> for GuidanceStatus {
+    type Error = String;
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value {
+            "GivenAtBirth" => Ok(Self::GivenAtBirth),
+            "GivenAtRunStart" => Ok(Self::GivenAtRunStart),
+            "DeferredAwaitingRunStart" => Ok(Self::DeferredAwaitingRunStart),
+            "DeferredFolded" => Ok(Self::DeferredFolded),
+            "UnavailableGovernedHost" => Ok(Self::UnavailableGovernedHost),
+            "UnavailableSkillsUnavailable" => Ok(Self::UnavailableSkillsUnavailable),
+            "UnavailableUnresolved" => Ok(Self::UnavailableUnresolved),
+            "NotApplicable" => Ok(Self::NotApplicable),
+            "DeferredAwaitingFirstRun" => Ok(Self::DeferredAwaitingFirstRun),
+            other => Err(format!("invalid GuidanceStatus value `{other}`")),
+        }
+    }
+}
+impl std::convert::TryFrom<String> for GuidanceStatus {
+    type Error = String;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::try_from(value.as_str())
+    }
+}
+impl std::fmt::Display for GuidanceStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+#[allow(non_camel_case_types)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
 pub enum InstructionDeferReason {
     #[default]
-    #[serde(rename = "LeadingPrefixOnly")]
-    LeadingPrefixOnly,
     #[serde(rename = "LoweringUnavailable")]
     LoweringUnavailable,
 }
 impl InstructionDeferReason {
     pub fn as_str(&self) -> &'static str {
         match self {
-            Self::LeadingPrefixOnly => "LeadingPrefixOnly",
             Self::LoweringUnavailable => "LoweringUnavailable",
         }
     }
@@ -332,7 +461,6 @@ impl std::convert::TryFrom<&str> for InstructionDeferReason {
     type Error = String;
     fn try_from(value: &str) -> Result<Self, Self::Error> {
         match value {
-            "LeadingPrefixOnly" => Ok(Self::LeadingPrefixOnly),
             "LoweringUnavailable" => Ok(Self::LoweringUnavailable),
             other => Err(format!("invalid InstructionDeferReason value `{other}`")),
         }
@@ -2573,6 +2701,14 @@ pub struct State {
         SessionId,
         std::collections::BTreeMap<String, ActivationHeadOrigin>,
     >,
+    pub session_guidance_version:
+        std::collections::BTreeMap<SessionId, std::collections::BTreeMap<String, u64>>,
+    pub session_guidance_digest:
+        std::collections::BTreeMap<SessionId, std::collections::BTreeMap<String, String>>,
+    pub session_guidance_rendering:
+        std::collections::BTreeMap<SessionId, std::collections::BTreeMap<String, Option<String>>>,
+    pub session_guidance_status:
+        std::collections::BTreeMap<SessionId, std::collections::BTreeMap<String, GuidanceStatus>>,
 }
 impl Default for State {
     fn default() -> Self {
@@ -3034,7 +3170,6 @@ pub mod inputs {
         pub session_id: SessionId,
         pub run_start: InstructionRunStart,
         pub lowering: InstructionLowering,
-        pub transcript_is_system_prefix: bool,
     }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct AuthorizeInstructionFold {
@@ -3052,6 +3187,58 @@ pub mod inputs {
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct AuthorizeActivationBodyRetirement {
         pub session_id: SessionId,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct RecoverSessionGuidance {
+        pub session_id: SessionId,
+        pub records: u64,
+        pub version: std::collections::BTreeMap<String, u64>,
+        pub digest: std::collections::BTreeMap<String, String>,
+        pub rendering: std::collections::BTreeMap<String, Option<String>>,
+        pub status: std::collections::BTreeMap<String, GuidanceStatus>,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct ObserveGuidanceAtBuild {
+        pub session_id: SessionId,
+        pub guidance: String,
+        pub version: u64,
+        pub digest: String,
+        pub applicable: bool,
+        pub born_with: bool,
+        pub road: GuidanceBuildRoad,
+        pub creates: bool,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct GiveGuidanceAtRunStart {
+        pub session_id: SessionId,
+        pub guidance: String,
+        pub run_start: InstructionRunStart,
+        pub rendering: Option<String>,
+        pub road: GuidanceBuildRoad,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct FoldGuidance {
+        pub session_id: SessionId,
+        pub guidance: String,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct CarryGuidanceAtFork {
+        pub session_id: SessionId,
+        pub guidance: String,
+        pub carried: bool,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct ReplaceGuidancePrompt {
+        pub session_id: SessionId,
+        pub guidance: String,
+        pub birth_prompt: bool,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct CloseGuidanceAtRunStart {
+        pub session_id: SessionId,
+        pub guidance: String,
+        pub run_start: InstructionRunStart,
+        pub road: GuidanceBuildRoad,
     }
 }
 
@@ -3119,6 +3306,13 @@ pub enum Input {
     AuthorizeInstructionFold(inputs::AuthorizeInstructionFold),
     RecoverSessionActivationBodies(inputs::RecoverSessionActivationBodies),
     AuthorizeActivationBodyRetirement(inputs::AuthorizeActivationBodyRetirement),
+    RecoverSessionGuidance(inputs::RecoverSessionGuidance),
+    ObserveGuidanceAtBuild(inputs::ObserveGuidanceAtBuild),
+    GiveGuidanceAtRunStart(inputs::GiveGuidanceAtRunStart),
+    FoldGuidance(inputs::FoldGuidance),
+    CarryGuidanceAtFork(inputs::CarryGuidanceAtFork),
+    ReplaceGuidancePrompt(inputs::ReplaceGuidancePrompt),
+    CloseGuidanceAtRunStart(inputs::CloseGuidanceAtRunStart),
 }
 impl Input {
     pub fn kind(&self) -> InputKind {
@@ -3239,6 +3433,13 @@ impl Input {
             Self::AuthorizeActivationBodyRetirement(_) => {
                 InputKind::AuthorizeActivationBodyRetirement
             }
+            Self::RecoverSessionGuidance(_) => InputKind::RecoverSessionGuidance,
+            Self::ObserveGuidanceAtBuild(_) => InputKind::ObserveGuidanceAtBuild,
+            Self::GiveGuidanceAtRunStart(_) => InputKind::GiveGuidanceAtRunStart,
+            Self::FoldGuidance(_) => InputKind::FoldGuidance,
+            Self::CarryGuidanceAtFork(_) => InputKind::CarryGuidanceAtFork,
+            Self::ReplaceGuidancePrompt(_) => InputKind::ReplaceGuidancePrompt,
+            Self::CloseGuidanceAtRunStart(_) => InputKind::CloseGuidanceAtRunStart,
         }
     }
 }
@@ -3306,6 +3507,13 @@ pub enum InputKind {
     AuthorizeInstructionFold,
     RecoverSessionActivationBodies,
     AuthorizeActivationBodyRetirement,
+    RecoverSessionGuidance,
+    ObserveGuidanceAtBuild,
+    GiveGuidanceAtRunStart,
+    FoldGuidance,
+    CarryGuidanceAtFork,
+    ReplaceGuidancePrompt,
+    CloseGuidanceAtRunStart,
 }
 
 pub mod effects {
@@ -3598,6 +3806,20 @@ pub mod effects {
     }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct ActivationBodyRetirementAuthorized {}
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct SessionGuidanceRecovered {}
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct GuidanceGiven {}
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct GuidanceKept {}
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct GuidanceDeferred {}
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct GuidanceUnavailable {}
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct GuidanceNotApplicable {}
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct GuidanceNotNeeded {}
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -3659,6 +3881,13 @@ pub enum Effect {
     InstructionApplicationDeferred(effects::InstructionApplicationDeferred),
     InstructionFoldAuthorized(effects::InstructionFoldAuthorized),
     ActivationBodyRetirementAuthorized(effects::ActivationBodyRetirementAuthorized),
+    SessionGuidanceRecovered(effects::SessionGuidanceRecovered),
+    GuidanceGiven(effects::GuidanceGiven),
+    GuidanceKept(effects::GuidanceKept),
+    GuidanceDeferred(effects::GuidanceDeferred),
+    GuidanceUnavailable(effects::GuidanceUnavailable),
+    GuidanceNotApplicable(effects::GuidanceNotApplicable),
+    GuidanceNotNeeded(effects::GuidanceNotNeeded),
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum EffectKind {
@@ -3715,6 +3944,13 @@ pub enum EffectKind {
     InstructionApplicationDeferred,
     InstructionFoldAuthorized,
     ActivationBodyRetirementAuthorized,
+    SessionGuidanceRecovered,
+    GuidanceGiven,
+    GuidanceKept,
+    GuidanceDeferred,
+    GuidanceUnavailable,
+    GuidanceNotApplicable,
+    GuidanceNotNeeded,
 }
 
 #[allow(non_camel_case_types)]
@@ -3868,12 +4104,36 @@ pub enum TransitionId {
     ReleaseInstructionTargetOwnedBySession,
     ResolveRunStartInstructionsApply,
     ResolveRunStartInstructionsNoChange,
+    /// Retired: never fired. No transition has this id any more; the
+    /// variant keeps its place so that no published discriminant moves.
     ResolveRunStartInstructionsDeferredLeadingPrefix,
     ResolveRunStartInstructionsDeferredUnavailable,
     AuthorizeInstructionFoldAtRunStart,
     AuthorizeInstructionFoldEffective,
     RecoverSessionActivationBodies,
     AuthorizeActivationBodyRetirement,
+    RecoverSessionGuidance,
+    ObserveGuidanceAtBuildBorn,
+    ObserveGuidanceAtBuildHeld,
+    ObserveGuidanceAtBuildOwedAfterFold,
+    ObserveGuidanceAtBuildOwed,
+    ObserveGuidanceAtBuildGovernedHost,
+    ObserveGuidanceAtBuildSkillsUnavailable,
+    ObserveGuidanceAtBuildNotApplicable,
+    ObserveGuidanceAtBuildNothingDue,
+    GiveGuidanceAtRunStart,
+    GiveGuidanceAtRunStartUnresolved,
+    GiveGuidanceAtRunStartNothingDue,
+    FoldGuidance,
+    FoldGuidanceNothingFolded,
+    CarryGuidanceAtForkOwed,
+    CarryGuidanceAtForkKept,
+    ReplaceGuidancePromptOwed,
+    ReplaceGuidancePromptKept,
+    ObserveGuidanceAtBuildOwedAtFirstRun,
+    CloseGuidanceAtRunStartGovernedHost,
+    CloseGuidanceAtRunStartSkillsUnavailable,
+    CloseGuidanceAtRunStartNothingClosed,
 }
 #[allow(non_camel_case_types)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -3978,5 +4238,9 @@ pub fn initial_state() -> State {
         session_activation_rows: Default::default(),
         session_activation_retired: Default::default(),
         session_activation_head_origin: Default::default(),
+        session_guidance_version: Default::default(),
+        session_guidance_digest: Default::default(),
+        session_guidance_rendering: Default::default(),
+        session_guidance_status: Default::default(),
     }
 }

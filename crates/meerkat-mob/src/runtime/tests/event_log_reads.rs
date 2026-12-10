@@ -158,11 +158,12 @@ impl private::MobEventStoreSealed for CountingEvents {
     async fn append_creation(
         &self,
         event: NewMobEvent,
+        owner_binding: Option<NewMobEvent>,
         incarnation: meerkat_core::service::MobIncarnationId,
         provenance: &crate::MobProvenance,
     ) -> Result<MobEvent, MobStoreError> {
         self.inner
-            .append_creation(event, incarnation, provenance)
+            .append_creation(event, owner_binding, incarnation, provenance)
             .await
     }
 
@@ -174,6 +175,27 @@ impl private::MobEventStoreSealed for CountingEvents {
         self.inner
             .assign_legacy_incarnation(mob_id, incarnation)
             .await
+    }
+}
+
+impl CountingEvents {
+    /// Another writer's appends land after a whole read answered and before
+    /// the start reads the journal again.
+    async fn land_appends_after_first_read(&self) -> Result<(), MobStoreError> {
+        let appended = std::mem::take(
+            &mut *self
+                .appended_after_first_read
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        for event in appended {
+            let stored = self.inner.append(event).await?;
+            self.appended_cursors
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(stored.cursor);
+        }
+        Ok(())
     }
 }
 
@@ -287,22 +309,27 @@ impl MobEventStore for CountingEvents {
     async fn replay_all(&self) -> Result<Vec<MobEvent>, MobStoreError> {
         let events = self.inner.replay_all().await?;
         self.reads.count(Some("replay_all"), events.len());
-        // Another writer's appends land after this read answered and before
-        // the start reads the journal again.
-        let appended = std::mem::take(
-            &mut *self
-                .appended_after_first_read
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
-        for event in appended {
-            let stored = self.inner.append(event).await?;
-            self.appended_cursors
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(stored.cursor);
-        }
+        self.land_appends_after_first_read().await?;
         Ok(events)
+    }
+
+    async fn append_record(
+        &self,
+        record: crate::event::NewMobJournalRecord,
+    ) -> Result<crate::event::MobJournalRecord, MobStoreError> {
+        self.inner.append_record(record).await
+    }
+
+    /// A whole read of the journal, as `replay_all` is: a start's one whole
+    /// read is this one, which answers the events and the host records.
+    async fn replay_journal(&self) -> Result<crate::event::MobJournal, MobStoreError> {
+        let journal = self.inner.replay_journal().await?;
+        self.reads.count(
+            Some("replay_journal"),
+            journal.events.len() + journal.records.len(),
+        );
+        self.land_appends_after_first_read().await?;
+        Ok(journal)
     }
 
     async fn latest_cursor(&self) -> Result<u64, MobStoreError> {
@@ -609,7 +636,7 @@ impl EndedMob {
         let rows = self.reads.rows();
         assert_eq!(
             whole,
-            vec!["replay_all"],
+            vec!["replay_journal"],
             "the start read the mob's event log whole once, in the resume's first read \
              ({} journal events; all reads returned {rows})",
             self.log_len
@@ -1185,6 +1212,61 @@ async fn a_later_read_of_a_sqlite_journal_is_its_whole_replay() {
     assert!(
         matches!(&later, LaterLogRead::Whole(whole) if whole.len() == 4),
         "the later read answers the new journal whole"
+    );
+    assert_later_read_is_the_journal(&journal, log, mob_events, later, &mob_id).await;
+}
+
+/// A later read takes a page shorter than its page size as the journal's
+/// end. A host's record takes a cursor inside a page and is no event: the
+/// page is still a full page of events, and the read reaches the journal's
+/// tail.
+#[tokio::test]
+async fn a_later_read_over_a_page_that_holds_a_host_record_reads_to_the_tail() {
+    let dir = tempfile::tempdir().expect("a directory for the store file");
+    let journal: Arc<dyn MobEventStore> = Arc::new(
+        SqliteMobStores::open(dir.path().join("mob.sqlite"))
+            .expect("open the mob stores")
+            .event_store(),
+    );
+    let mob_id = MobId::from("later-read-over-a-record");
+    for _ in 0..3 {
+        journal.append(quiet_event(&mob_id)).await.expect("append");
+    }
+    let first_read = journal.replay_all().await.expect("the first read");
+    let (log, mob_events) = ResumeEventLog::of_first_read(first_read, &mob_id);
+
+    // The record right after the first read, in the later read's first
+    // page, then a tail longer than two pages.
+    let record = journal
+        .append_record(crate::event::NewMobJournalRecord {
+            mob_id: mob_id.clone(),
+            timestamp: None,
+            kind: crate::event::MobJournalRecordKind::MobOwnerArchiveCleanupCleared,
+        })
+        .await
+        .expect("append the record");
+    for _ in 0..600 {
+        journal.append(quiet_event(&mob_id)).await.expect("append");
+    }
+    let later = log
+        .read_later(journal.as_ref())
+        .await
+        .expect("the later read");
+    let appended = match &later {
+        LaterLogRead::Appended(appended) => appended.len(),
+        LaterLogRead::Whole(whole) => panic!(
+            "the later read is anchored on the first read's last event: it read {} whole",
+            whole.len()
+        ),
+    };
+    println!(
+        "a record at cursor {} and 600 events appended after the first read: the later read \
+         answers {appended} events appended since",
+        record.cursor
+    );
+    assert_eq!(
+        appended, 600,
+        "the later read answers every event appended since, past the page that holds the record"
     );
     assert_later_read_is_the_journal(&journal, log, mob_events, later, &mob_id).await;
 }

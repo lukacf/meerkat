@@ -221,7 +221,7 @@ pub struct EffectEmitDef {
 // Expressions
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExprDef {
     // Literals
     Bool(bool),

@@ -133,6 +133,7 @@ Meerkat uses three update models:
   - per-provider model defaults: union, child-wins per provider (a child overrides its anthropic default while inheriting the parent's openai default)
   - MCP servers: map-key union, child-wins per name (add or override, never remove)
   - hook entries and skill sources: append parent-first (child cannot remove inherited entries); hook scalars retain the nondefault-value rule
+  - skill resource declarations (`skills.resources`): both lists append parent-first; a child adds to what its parents declare and removes nothing, and a declaration equal to an inherited one is kept once (see [Declaring resources in configuration](/guides/skills#declaring-resources-in-configuration))
   - limits: per-field optional child-wins (a child can tighten `max_sessions` while inheriting other caps)
   - `shell`, `store`, `comms`, `compaction`, and `rest`: retain nondefault whole-section replacement, not per-field inheritance
   - filesystem-backed docs additionally use raw TOML presence for `tools`, `retry`, and `skills` overrides, so explicitly setting a supported field to its default can override a parent; this is not a universal rule for all scalar fields or non-filesystem sources
@@ -455,6 +456,16 @@ does not consume the limit. RPC, REST, and MCP snapshot this value when their
 session service builds its admission semaphore. Changing config does not resize
 an already-running service; rebuild or restart it to apply the new limit.
 
+A request the service refuses for the limit creates nothing and runs nothing,
+and the same request can succeed once work in flight has ended. Its message
+is `Max sessions reached (<taken>/<limit>)`. From 0.9.22 the refusal is typed:
+its data is `{"kind": "session_limit_reached", "active": <taken>,
+"max_sessions": <limit>}`, which JSON-RPC answers as `error.data`, and a Rust
+host reads it with `SessionError::is_session_limit_reached()`. The codes are
+the ones the refusal had before (JSON-RPC `-32603`, `AGENT_ERROR` where a
+surface names a session error code); the message no longer begins with
+`agent error: Internal error: `.
+
 ## HTML Presentation Defaults
 
 HTML rendering is surface-requested. The `Config` schema accepts a default
@@ -741,6 +752,20 @@ requirement = { baseline = "command_runtime_v1", read = { kind = "paths", paths 
   [native governed embedding](/rust/native-authorization)), and the absolute
   working directory of the command hooks and MCP stdio servers it confines.
 
+On macOS, unrestricted networking permits the system DNS resolver and
+system CA files. In 0.9.22, it also permits the native trust
+service used to verify TLS certificates. The successful HTTPS check on
+macOS 15 used unrestricted IP; it does not establish HTTPS support under a
+narrower policy. These allowances add no keychain service or writable paths;
+filesystem exclusions still apply.
+
+Confinement applies to launched processes only. The file tools (`apply_patch`,
+`view_image`, `blob_save_file`, `blob_load_file`) run inside the host and are
+not confined, so a `custom` requirement for `shell` whose `write` list leaves
+the project root out gives a shell that cannot change the files the file tools
+write there, and one whose `read` list leaves it out gives a shell that cannot
+read them.
+
 Every path is absolute, without `.` or `..` components. Unknown keys, modes
 and fields are refused, not ignored.
 
@@ -781,6 +806,33 @@ receives only its configured environment, never the host's; a relative
 program name or a loader variable such as `LD_PRELOAD` refuses that launch. A
 confined stdio skill source starts in the kind's working directory, as an MCP
 stdio server does; its own `cwd` does not apply.
+
+On macOS the profile allows a confined process a little beyond its grants and
+the baseline's program and library directories. Every confined process may
+read the host name and the kernel version, and the metadata (never the
+contents or a listing) of each directory above a path granted for reading or
+writing, of the `/etc`, `/tmp` and `/var` links and of the fixed directories
+`/private`, `/usr`, `/System` and `/dev`: the `uname` library call reads
+those two kernel names, and a program that resolves a path one component at a
+time, such as a script runtime resolving its main file or `realpath`, reads
+that metadata. With `network = "unrestricted"` the process may also create
+Unix sockets, connect to the system name resolver (its socket and its service
+name) and read `/private/etc/ssl` and everything under it, the directory of
+the system's TLS configuration and certificate authority files, without a
+`read` grant; beyond the Unix sockets its configuration grants, the
+resolver's is the only one it can connect to. Without IP access the profile
+adds none of these: a process then creates Unix sockets, and connects to one,
+only where its requirement grants a Unix socket (a `custom` requirement can;
+the `workspace` mode grants none). A denied read (`deny_read`) still wins over
+the file and socket allowances. In 0.9.22, unrestricted IP access also permits lookup of
+`com.apple.TrustEvaluationAgent`, which the system TLS backend uses for
+certificate verification. Denied IP and host-limited IP grant no Mach
+services. This TLS allowance adds no other Mach service, including
+`com.apple.SecurityServer`, and no additional keychain path or writable path.
+The trust service is closed source: the acceptance evidence is measured
+behavior, with trusted HTTPS passing and a certificate from an untrusted
+local authority refused. Those checks do not establish every permission
+available through that service.
 
 On Linux each confined launch runs in a pid namespace of its own. Its first
 process, the one the host holds (the launch's PID and the leader of its

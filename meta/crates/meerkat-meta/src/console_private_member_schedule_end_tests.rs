@@ -115,11 +115,21 @@ struct ScriptedClient {
     seen: Arc<Seen>,
 }
 
+/// Whether `message` is context a host attached to the request beside the
+/// conversation's messages (the facts of a scheduled wake, which Core puts
+/// at the request's tail), not a message somebody authored.
+fn attached_context(message: &Message) -> bool {
+    matches!(message, Message::User(user) if user.transcript_role.is_injected_context())
+}
+
+/// The text of the request's last user message that somebody authored: a
+/// prompt, a peer's message, a schedule's prompt.
 fn last_user_text(request: &LlmRequest) -> String {
     request
         .messages
         .iter()
         .rev()
+        .filter(|message| !attached_context(message))
         .find_map(|message| match message {
             Message::User(user) => Some(user.text_content()),
             _ => None,
@@ -127,11 +137,13 @@ fn last_user_text(request: &LlmRequest) -> String {
         .unwrap_or_default()
 }
 
+/// The tool results that follow the request's last authored user message.
 fn results_this_turn(request: &LlmRequest) -> Vec<String> {
     request
         .messages
         .iter()
         .rev()
+        .filter(|message| !attached_context(message))
         .take_while(|message| !matches!(message, Message::User(_)))
         .filter_map(|message| match message {
             Message::ToolResults { results, .. } => Some(format!("{results:?}")),
@@ -374,6 +386,313 @@ impl LlmClient for ScriptedClient {
 }
 
 type Sessions = Arc<meerkat_session::PersistentSessionService<meerkat::FactoryAgentBuilder>>;
+
+/// The longest a row waits for something its launch is to do before it reads
+/// it as never done. A wait ends as soon as the thing is done, so this bounds
+/// only a row whose launch does not do it; it says nothing of how fast a
+/// launch is. These rows run beside thousands of others: on a host with
+/// fewer free processors than runnable threads a seating that costs half a
+/// second of processor time has taken more than ten seconds, and a
+/// retirement more than thirty. It stays under the unit lanes' hung-test
+/// bound (four minutes): a row with one wait that is never met ends by
+/// itself and says what it found unmet. A row with several such waits is
+/// ended by the lane; what it found unmet until then is printed as it is
+/// found.
+pub(super) const NEVER: Duration = Duration::from_mins(2);
+
+/// What `read` answers once it answers something: read now, and again every
+/// tenth of a second for at most [`NEVER`]. Nothing when it never does.
+pub(super) async fn eventually<T, F, Fut>(mut read: F) -> Option<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Option<T>>,
+{
+    let give_up = tokio::time::Instant::now() + NEVER;
+    loop {
+        if let Some(found) = read().await {
+            return Some(found);
+        }
+        if tokio::time::Instant::now() >= give_up {
+            return None;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// The generation of the member `mob`'s roster holds under `identity` now.
+pub(super) async fn generation_of(
+    mob: &meerkat_mob::MobHandle,
+    identity: &AgentIdentity,
+) -> Option<meerkat_mob::Generation> {
+    mob.get_member(identity)
+        .await
+        .expect("roster read")
+        .map(|entry| entry.generation)
+}
+
+/// The mob's own typed record of the retirement of `identity`'s member at
+/// `generation`: the watch Core publishes each retirement on. The generation
+/// is the one read before the retirement was asked for, so that the record
+/// of an earlier member of the name is not taken for it. An error says
+/// which record the mob has instead.
+fn retirement_watch(
+    mob: &meerkat_mob::MobHandle,
+    identity: &AgentIdentity,
+    generation: Option<meerkat_mob::Generation>,
+) -> Result<meerkat_mob::RetirementSettlementWatch, String> {
+    let Some(watch) = mob.retirement_settlement(identity) else {
+        return Err(format!("the mob published no retirement of {identity:?}"));
+    };
+    if Some(watch.generation()) != generation {
+        return Err(format!(
+            "the mob's last retirement of {identity:?} is of generation {:?}, and the member \
+             asked of was of {generation:?}",
+            watch.generation()
+        ));
+    }
+    Ok(watch)
+}
+
+/// How the retirement of `identity`'s member at `generation` ends, as the
+/// mob publishes it ([`retirement_watch`]). An error says why no end was
+/// read: no such retirement, the mob's actor gone, or none within
+/// [`NEVER`], with where the retirement stands.
+///
+/// Core answers the caller of a retirement within a bound of its own (thirty
+/// seconds). A retirement still running then goes on without its caller, who
+/// is answered that it is in progress; its end is published on the member's
+/// own watch, which this reads.
+pub(super) async fn retirement_end(
+    mob: &meerkat_mob::MobHandle,
+    identity: &AgentIdentity,
+    generation: Option<meerkat_mob::Generation>,
+) -> Result<meerkat_mob::RetirementSettlement, String> {
+    let mut watch = retirement_watch(mob, identity, generation)?;
+    let ended = tokio::time::timeout(NEVER, watch.settled()).await;
+    match ended {
+        Ok(Some(end)) => Ok(end),
+        Ok(None) => Err(format!(
+            "the mob's actor ended with the retirement of {identity:?} in progress"
+        )),
+        Err(_) => Err(format!(
+            "the retirement of {identity:?} had not ended within {} s: it stands at {:?}",
+            NEVER.as_secs(),
+            watch.current()
+        )),
+    }
+}
+
+/// Whether a Console answer is the one it gives for a retirement that Core
+/// admitted and whose caller's bound ran out: Core's typed kind for that
+/// state, where the Console carries it, or the sentence the Console relays
+/// of it.
+fn answers_a_retirement_in_progress(answer: &serde_json::Value) -> bool {
+    answer["error"]["data"]["kind"] == "mob_retirement_in_progress"
+        || answer["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("retirement remains in progress"))
+}
+
+/// Whether `identity`'s member leaves `mob`'s roster ([`eventually`]). A
+/// roster read that fails ends the wait with its error.
+pub(super) async fn leaves_the_roster(
+    mob: &meerkat_mob::MobHandle,
+    identity: &AgentIdentity,
+) -> Result<bool, String> {
+    eventually(move || async move {
+        match mob.get_member(identity).await {
+            Ok(None) => Some(Ok(())),
+            Ok(Some(_)) => None,
+            Err(error) => Some(Err(error.to_string())),
+        }
+    })
+    .await
+    .map_or(Ok(false), |read| read.map(|()| true))
+}
+
+/// Close `identity`'s member through the Console: `ask` is one ask of the
+/// Console's retire, answered with the Console's answer.
+///
+/// A row never takes a Console error for a close. The Console answers a
+/// retirement that Core admitted and that outlasts Core's bound for its
+/// caller (thirty seconds) as an error: with Core's typed kind where the
+/// Console carries it, else as an internal error with a message only. No
+/// row rests on that answer, and it is taken whenever it comes: when Core
+/// may give it to a retirement's first caller is the pin of the row that
+/// holds a member's cleanup, not of a close. Only that answer is read further
+/// ([`answers_a_retirement_in_progress`]): any other error is the row's
+/// failure at once. After it the row reads the mob's own typed record of
+/// that member's retirement ([`retirement_watch`]) and waits for the
+/// record's end, or five seconds. While the record still says in progress
+/// the close is asked again, as its owner would ask: the retirement is one
+/// and the same, since Core joins a second ask to it. The close ends with a
+/// Console answer that is no error, or with that typed record at the
+/// member's end, also where a later ask met the member already gone; each
+/// ask that was answered in progress is printed with what the record said.
+/// Anything else is an error for the row: the Console's last answer and
+/// what the record says, also where no ask ended it within [`NEVER`] or the
+/// mob's actor ended first.
+pub(super) async fn closed_on_the_console<F, Fut>(
+    mob: &meerkat_mob::MobHandle,
+    identity: &AgentIdentity,
+    mut ask: F,
+) -> Result<(), String>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = serde_json::Value>,
+{
+    let generation = generation_of(mob, identity).await;
+    let give_up = tokio::time::Instant::now() + NEVER;
+    let mut asks = 0;
+    loop {
+        asks += 1;
+        let answer = ask().await;
+        if answer["error"].is_null() {
+            if asks > 1 {
+                println!("ROW: ask {asks} to close {identity:?} was answered {answer}");
+            }
+            return Ok(());
+        }
+        if !answers_a_retirement_in_progress(&answer) {
+            if asks == 1 {
+                return Err(format!(
+                    "ask 1 was answered an error that is no retirement in progress: {answer}"
+                ));
+            }
+            // An ask after the first can meet a retirement that ended since
+            // the row last read its record: the Console then answers for a
+            // member that has left. The record of the member asked of says
+            // so, and its end with the member is the close. Any other
+            // reading fails the row, with the answer and the reading.
+            let reading = match retirement_watch(mob, identity, generation) {
+                Ok(watch) => match watch.current() {
+                    meerkat_mob::RetirementSettlement::Retired => {
+                        println!(
+                            "ROW: ask {asks} to close {identity:?} was answered {answer}; its \
+                             retirement had ended with the member"
+                        );
+                        return Ok(());
+                    }
+                    standing => format!("{standing:?}"),
+                },
+                Err(why) => why,
+            };
+            return Err(format!(
+                "ask {asks} was answered an error that is no retirement in progress: {answer}; \
+                 the record of the retirement reads: {reading}"
+            ));
+        }
+        let mut watch = retirement_watch(mob, identity, generation)
+            .map_err(|why| format!("{answer}; {why}"))?;
+        if let meerkat_mob::RetirementSettlement::InProgress { stage } = watch.current() {
+            println!(
+                "ROW: ask {asks} to close {identity:?} was answered {answer}; its retirement \
+                 is in progress at {stage}"
+            );
+            // The record's end wakes the wait. A second ask is answered at
+            // once while the retirement runs, so asks in a tight row would
+            // crowd the retirement they wait for: the next one is five
+            // seconds away at the earliest.
+            if let Ok(None) = tokio::time::timeout(Duration::from_secs(5), watch.settled()).await {
+                return Err(format!(
+                    "{answer}; the mob's actor ended with the retirement of {identity:?} in \
+                     progress"
+                ));
+            }
+        }
+        match watch.current() {
+            meerkat_mob::RetirementSettlement::Retired => {
+                println!(
+                    "ROW: after ask {asks} to close {identity:?} its retirement ended with the \
+                     member"
+                );
+                return Ok(());
+            }
+            meerkat_mob::RetirementSettlement::InProgress { .. }
+                if tokio::time::Instant::now() < give_up => {}
+            standing => {
+                return Err(format!(
+                    "{answer}; after {asks} asks the retirement of {identity:?} stands at \
+                     {standing:?}"
+                ));
+            }
+        }
+    }
+}
+
+/// How a retire asked through [`retire_to_its_end`] failed to end its
+/// member. Each holds the sentence a row prints for it.
+#[derive(Debug)]
+pub(super) enum RetireUnsettled {
+    /// Core refused the ask while a lifecycle operation on the member is
+    /// still pending (its session has work in flight, or its registration
+    /// is closing): this ask started no retirement, and the same ask may be
+    /// made again.
+    Pending(String),
+    /// Any other refusal, or a retirement Core admitted that did not end as
+    /// retired.
+    Failed(String),
+}
+
+impl std::fmt::Display for RetireUnsettled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Pending(why) | Self::Failed(why) => f.write_str(why),
+        }
+    }
+}
+
+impl std::error::Error for RetireUnsettled {}
+
+/// Whether Core refused a retire while a lifecycle operation on the member
+/// is still pending, read through the wrapper a caller that joined another
+/// caller's retirement is answered with.
+fn refused_while_pending(error: &meerkat_mob::MobError) -> bool {
+    match error {
+        meerkat_mob::MobError::SharedRetirementFailure(shared) => refused_while_pending(shared),
+        meerkat_mob::MobError::LifecycleOperationPending { .. } => true,
+        _ => false,
+    }
+}
+
+/// The host retires `identity`'s member of `mob`, and the retirement ends: a
+/// retirement Core answers as still in progress is waited for
+/// ([`retirement_end`]). That answer is taken whenever it comes, and how
+/// long after the ask it came is printed; when Core may give it is the pin
+/// of the row that holds a member's cleanup. An ask Core refuses while a
+/// lifecycle operation on the member is pending is told apart
+/// ([`RetireUnsettled::Pending`]), so a caller may ask again.
+pub(super) async fn retire_to_its_end(
+    mob: &meerkat_mob::MobHandle,
+    identity: &AgentIdentity,
+) -> Result<(), RetireUnsettled> {
+    let generation = generation_of(mob, identity).await;
+    let asked_at = std::time::Instant::now();
+    let Err(error) = mob.retire(identity.clone()).await else {
+        return Ok(());
+    };
+    if refused_while_pending(&error) {
+        return Err(RetireUnsettled::Pending(error.to_string()));
+    }
+    if !error.is_retirement_in_progress() {
+        return Err(RetireUnsettled::Failed(error.to_string()));
+    }
+    let answered_after = asked_at.elapsed();
+    let end = retirement_end(mob, identity, generation).await;
+    println!(
+        "ROW: the retire of {identity:?} was answered {error} after {:.1} s; {:.1} s after the \
+         ask its retirement reads {end:?}",
+        answered_after.as_secs_f64(),
+        asked_at.elapsed().as_secs_f64()
+    );
+    match end {
+        Ok(meerkat_mob::RetirementSettlement::Retired) => Ok(()),
+        Ok(end) => Err(RetireUnsettled::Failed(format!(
+            "{error}; the retirement then ended as {end:?}"
+        ))),
+        Err(why) => Err(RetireUnsettled::Failed(format!("{error}; {why}"))),
+    }
+}
 
 /// A gateway-shaped launch: stores, the gateway's schedule tools attached
 /// for the authoritative launch, the runtime, the adopted mob targets and
@@ -645,10 +964,13 @@ impl Launch {
         self.runtime.mob_runtime()
     }
 
-    /// Note that the row expected `met` and did not find it.
+    /// Note that the row expected `met` and did not find it. It is printed
+    /// at once too, so that a row stopped before its end still shows it.
     fn expect(&self, met: bool, what: impl Into<String>) {
         if !met {
-            self.unmet.lock().unwrap().push(what.into());
+            let what = what.into();
+            eprintln!("ROW: unmet: {what}");
+            self.unmet.lock().unwrap().push(what);
         }
     }
 
@@ -679,7 +1001,16 @@ impl Launch {
             })
     }
 
-    /// Whether the roster stops holding `name` within `seconds`.
+    /// Whether the roster stops holding `name` ([`eventually`]).
+    async fn gone(&self, name: &str) -> bool {
+        eventually(move || async move { self.entry(name).await.is_none().then_some(()) })
+            .await
+            .is_some()
+    }
+
+    /// Whether the roster stops holding `name` within `seconds`: for a row
+    /// that reads whether a member ends by itself, and expects that it may
+    /// not. A wait for an end the row itself asked for is [`Self::gone`].
     async fn gone_within(&self, name: &str, seconds: u64) -> bool {
         for _ in 0..seconds * 10 {
             if self.entry(name).await.is_none() {
@@ -688,6 +1019,12 @@ impl Launch {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         false
+    }
+
+    /// The host retires `name`, and the retirement ends
+    /// ([`retire_to_its_end`]).
+    async fn retire(&self, name: &str) -> Result<(), RetireUnsettled> {
+        retire_to_its_end(&self.mob().handle(), &AgentIdentity::from(name)).await
     }
 
     /// A shared member of profile `profile` under `name`, seated by the
@@ -741,24 +1078,25 @@ impl Launch {
         let before = self.schedule_ids().await;
         self.turn(member, &format!("{MAKE} every={every} remind me"))
             .await;
-        self.new_schedule(&before, 1).await
+        self.new_schedule(&before).await
     }
 
-    /// The one schedule stored since `before`, waited for `seconds`.
-    async fn new_schedule(&self, before: &[String], seconds: u64) -> String {
-        for _ in 0..seconds * 10 {
+    /// The one schedule stored since `before` ([`eventually`]).
+    async fn new_schedule(&self, before: &[String]) -> String {
+        eventually(move || async move {
             let made: Vec<String> = self
                 .schedule_ids()
                 .await
                 .into_iter()
                 .filter(|id| !before.contains(id))
                 .collect();
-            if let [id] = made.as_slice() {
-                return id.clone();
+            match made.as_slice() {
+                [id] => Some(id.clone()),
+                _ => None,
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        panic!("no schedule was stored within {seconds} s");
+        })
+        .await
+        .unwrap_or_else(|| panic!("no schedule was stored within {} s", NEVER.as_secs()))
     }
 
     /// The phase the store holds the schedule in now.
@@ -772,15 +1110,47 @@ impl Launch {
             .map(|schedule| schedule.phase)
     }
 
-    /// Whether the store holds the schedule as deleted within `seconds`.
-    async fn deleted_within(&self, schedule_id: &str, seconds: u64) -> bool {
-        for _ in 0..seconds * 10 {
-            if self.phase(schedule_id).await == Some(meerkat::SchedulePhase::Deleted) {
-                return true;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        false
+    /// Whether the store comes to hold the schedule as deleted
+    /// ([`eventually`]).
+    async fn deleted(&self, schedule_id: &str) -> bool {
+        eventually(move || async move {
+            (self.phase(schedule_id).await == Some(meerkat::SchedulePhase::Deleted)).then_some(())
+        })
+        .await
+        .is_some()
+    }
+
+    /// Whether the schedule comes to owe no fire for the rest of a row
+    /// ([`eventually`]): one occurrence of it has ended, none is claimed or
+    /// being delivered, and every one that waits is due more than ten
+    /// minutes from now.
+    async fn owes_no_fire_soon(&self, schedule_id: &str) -> bool {
+        let id = meerkat::ScheduleId::parse(schedule_id).expect("schedule id");
+        let id = &id;
+        eventually(move || async move {
+            let occurrences = self.attached.service.list_occurrences(id).await.ok()?;
+            let soon = chrono::Utc::now() + chrono::Duration::minutes(10);
+            let ended = occurrences.iter().any(|occurrence| {
+                matches!(
+                    occurrence.phase,
+                    meerkat::OccurrencePhase::Completed
+                        | meerkat::OccurrencePhase::Skipped
+                        | meerkat::OccurrencePhase::Misfired
+                        | meerkat::OccurrencePhase::Superseded
+                        | meerkat::OccurrencePhase::DeliveryFailed
+                )
+            });
+            let owed = occurrences.iter().any(|occurrence| match occurrence.phase {
+                meerkat::OccurrencePhase::Pending => occurrence.due_at_utc <= soon,
+                meerkat::OccurrencePhase::Claimed
+                | meerkat::OccurrencePhase::Dispatching
+                | meerkat::OccurrencePhase::AwaitingCompletion => true,
+                _ => false,
+            });
+            (ended && !owed).then_some(())
+        })
+        .await
+        .is_some()
     }
 
     /// The schedule's occurrences as the store holds them now, in order:
@@ -808,16 +1178,12 @@ impl Launch {
             .collect()
     }
 
-    /// Whether a model request made after the first `since` holds the
-    /// schedule's prompt, waited for `seconds`.
-    async fn fired_within(&self, since: usize, seconds: u64) -> bool {
-        for _ in 0..seconds * 4 {
-            if self.fired_since(since) {
-                return true;
-            }
-            tokio::time::sleep(Duration::from_millis(250)).await;
-        }
-        false
+    /// Whether a model request made after the first `since` comes to hold
+    /// the schedule's prompt ([`eventually`]).
+    async fn fired(&self, since: usize) -> bool {
+        eventually(move || async move { self.fired_since(since).then_some(()) })
+            .await
+            .is_some()
     }
 
     /// Whether a model request made after the first `since` holds the
@@ -870,9 +1236,8 @@ impl Launch {
     }
 
     /// The shared agent `agent` seats a member under [`SIDE_NAME`] with its
-    /// own tool call through `door`; the seat, when the name is held within
-    /// ten seconds. A `fork_off` call answers only when its child's run
-    /// ends, so the agent's turn runs off this task.
+    /// own tool call through `door`; the seat, when the agent's turn seats
+    /// one ([`Self::agent_seats`]).
     async fn agent_takes_the_name(&self, agent: &str, door: Door) -> Option<Seat> {
         let word = match door {
             Door::MobSpawnMember => TAKE_BY_SPAWN,
@@ -888,8 +1253,15 @@ impl Launch {
     }
 
     /// `agent`'s turn on `prompt`, off this task, and the seat of `name`
-    /// when the roster holds it within ten seconds.
+    /// once the roster holds it. A `fork_off` call answers only when its
+    /// child's run ends, so the turn runs off this task and the roster is
+    /// read while it runs. The turn itself does the seating: the wait ends
+    /// with the seat or with the turn, whichever comes first, and a turn
+    /// that ended without a seat is read once more and then answered as no
+    /// seat, with what the model saw of its call. Nothing else ends the
+    /// wait but [`NEVER`], which says so.
     async fn agent_seats(&self, agent: &str, prompt: &str, name: &str) -> Option<Seat> {
+        let since = self.seen.all().len();
         let member = self
             .mob()
             .handle()
@@ -909,16 +1281,41 @@ impl Launch {
                 .expect("start the turn");
             let _ = turn.wait().await;
         });
-        for _ in 0..100 {
-            if let Some(seat) = self.entry(name).await {
-                return Some(seat);
+        let turn = &turn;
+        let seated = eventually(move || async move {
+            match self.entry(name).await {
+                Some(seat) => Some(Some(seat)),
+                // The turn ended: the roster holds its seat now or never.
+                None if turn.is_finished() => Some(self.entry(name).await),
+                None => None,
             }
-            if turn.is_finished() {
-                break;
+        })
+        .await;
+        match seated {
+            Some(Some(seat)) => Some(seat),
+            Some(None) => {
+                let answers: Vec<String> = self
+                    .seen
+                    .all()
+                    .into_iter()
+                    .skip(since)
+                    .map(|request| request.tool_results.chars().take(400).collect())
+                    .filter(|results: &String| !results.is_empty())
+                    .collect();
+                eprintln!(
+                    "ROW: {agent}'s turn ended and the roster holds no {name}; its model saw \
+                     these tool results: {answers:?}"
+                );
+                None
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            None => {
+                eprintln!(
+                    "ROW: {agent}'s turn neither seated {name} nor ended within {} s",
+                    NEVER.as_secs()
+                );
+                None
+            }
         }
-        self.entry(name).await
     }
 }
 
@@ -1007,33 +1404,30 @@ async fn a_fired_on_demand_sessions_tool_list_is_the_hosts_not_the_writers() {
         .await
         .and_then(|seat| seat.session)
         .map(|id| id.to_string());
-    let mut fired = None;
-    for _ in 0..120 {
-        fired = launch
+    let launch_ref = &launch;
+    let fired = eventually(move || async move {
+        launch_ref
             .seen
             .all()
             .into_iter()
             .skip(before)
-            .find(|request| request.last_user_text.contains(FRESH_MARKER));
-        if fired.is_some() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
+            .find(|request| request.last_user_text.contains(FRESH_MARKER))
+    })
+    .await;
     let mut fired_session = None;
-    for _ in 0..40 {
-        fired_session = launch
-            .attached
-            .service
-            .get(&hosts.schedule_id)
-            .await
-            .ok()
-            .as_ref()
-            .and_then(bound);
-        if fired_session.is_some() || fired.is_none() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(250)).await;
+    if fired.is_some() {
+        let schedule_id = &hosts.schedule_id;
+        fired_session = eventually(move || async move {
+            launch_ref
+                .attached
+                .service
+                .get(schedule_id)
+                .await
+                .ok()
+                .as_ref()
+                .and_then(bound)
+        })
+        .await;
     }
     let occurrences = launch.occurrences(&hosts.schedule_id.to_string()).await;
     println!(
@@ -1059,7 +1453,10 @@ async fn a_fired_on_demand_sessions_tool_list_is_the_hosts_not_the_writers() {
                  its fire; the writer's session: {writers_session:?}"
             );
         }
-        None => println!("OBSERVED no fire within 30 s; occurrences: {occurrences:?}"),
+        None => println!(
+            "OBSERVED no fire within {} s; occurrences: {occurrences:?}",
+            NEVER.as_secs()
+        ),
     }
     launch.expect(
         fired.is_none() || fired_session.is_some(),
@@ -1111,8 +1508,10 @@ async fn a_fired_on_demand_sessions_tool_list_is_the_hosts_not_the_writers() {
 /// binary's, read from its source: `bin/meta_gateway.rs` builds its agent
 /// factory twice (the persistent launch and the process-local one), each
 /// with the built-in tools, the shell, mob, comms and memory on and the
-/// schedule switch not set. A change of either construction fails here, so
-/// the observation above is not kept for a binary it no longer describes.
+/// schedule switch not set. Between the shell and mob switches each gives
+/// the factory the host's shell limits, which set no switch and offer no
+/// tool. A change of either construction fails here, so the observation
+/// above is not kept for a binary it no longer describes.
 #[test]
 fn the_observed_factory_switches_are_the_gateway_binarys() {
     let source: String = include_str!("bin/meta_gateway.rs")
@@ -1125,10 +1524,12 @@ fn the_observed_factory_switches_are_the_gateway_binarys() {
         2,
         "the gateway binary builds its agent factory twice"
     );
+    let constructed = ".builtins(true).shell(true).with_shell_limits(shell_limits.clone())\
+                       .mob(true).comms(true).memory(true)";
     assert_eq!(
-        source.matches(switches).count(),
+        source.matches(constructed).count(),
         2,
-        "each construction sets exactly these switches: {switches}"
+        "each construction sets exactly these switches: {constructed}"
     );
     for switch in [".builtins(", ".shell(", ".mob(", ".comms(", ".memory("] {
         assert_eq!(
@@ -1169,19 +1570,18 @@ async fn a_launch_that_allows_it_takes_a_members_schedule_that_creates_a_session
         schedules.len() == 1,
         format!("the member's schedule is stored: {schedules:?}"),
     );
-    let mut fired = false;
-    for _ in 0..120 {
-        fired = launch
+    let launch_ref = &launch;
+    let fired = eventually(move || async move {
+        launch_ref
             .seen
             .all()
             .into_iter()
             .skip(before)
-            .any(|request| request.last_user_text.contains(FRESH_MARKER));
-        if fired {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
+            .any(|request| request.last_user_text.contains(FRESH_MARKER))
+            .then_some(())
+    })
+    .await
+    .is_some();
     launch.expect(fired, "the member's schedule fires");
     launch.finish().await;
 }
@@ -1213,18 +1613,24 @@ async fn private_side_chat_of(
     (app, owner)
 }
 
-/// The owner closes her side chat on the console.
+/// The owner closes her side chat on the console, and the side chat ends
+/// ([`closed_on_the_console`]: no Console error is taken for a close).
 async fn close(launch: &Launch, app: &Router, owner: &str, name: &str) {
-    let closed = console_rpc_as(
-        app,
-        Some(owner),
-        "meta/retire_member",
-        json!({ "member_id": name }),
-    )
+    let (mob, identity) = (launch.mob().handle(), AgentIdentity::from(name));
+    let closed = closed_on_the_console(&mob, &identity, move || {
+        console_rpc_as(
+            app,
+            Some(owner),
+            "meta/retire_member",
+            json!({ "member_id": name }),
+        )
+    })
     .await;
-    assert!(closed["error"].is_null(), "{closed:#}");
+    if let Err(why) = closed {
+        panic!("the close of {name}: {why}");
+    }
     assert!(
-        launch.gone_within(name, 10).await,
+        launch.gone(name).await,
         "the roster no longer holds the closed side chat"
     );
 }
@@ -1236,7 +1642,7 @@ async fn a_private_side_chats_schedule_is_deleted_when_its_owner_closes_it() {
     let before = launch.seen.all().len();
     let schedule = launch.make_schedule(SIDE_NAME, 2).await;
     launch.expect(
-        launch.fired_within(before, 15).await,
+        launch.fired(before).await,
         "the schedule fires into the private side chat while it lives",
     );
     launch.expect(
@@ -1246,7 +1652,7 @@ async fn a_private_side_chats_schedule_is_deleted_when_its_owner_closes_it() {
 
     close(&launch, &app, &owner, SIDE_NAME).await;
     launch.expect(
-        launch.deleted_within(&schedule, 10).await,
+        launch.deleted(&schedule).await,
         format!(
             "the closed private side chat's schedule is deleted (it is {:?})",
             launch.phase(&schedule).await
@@ -1301,7 +1707,7 @@ async fn a_shared_agent_takes_a_closed_private_side_chats_name(door: Door) {
     let schedule = launch.make_schedule(SIDE_NAME, 2).await;
     close(&launch, &app, &owner, SIDE_NAME).await;
     launch.expect(
-        launch.deleted_within(&schedule, 10).await,
+        launch.deleted(&schedule).await,
         format!(
             "the closed private side chat's schedule is deleted (it is {:?})",
             launch.phase(&schedule).await
@@ -1390,11 +1796,11 @@ async fn a_private_side_chats_fork_child_ends(end: ChildEnd) {
             &format!("{FORK_A_CHILD} child={child} make=yes {idle} please"),
         )
         .await;
-    let schedule = launch.new_schedule(&before, 20).await;
+    let schedule = launch.new_schedule(&before).await;
     match end {
         ChildEnd::IdlesOut => {
             launch.expect(
-                launch.gone_within(child, 40).await,
+                launch.gone(child).await,
                 "the fork child is retired once it has been idle",
             );
             launch.expect(
@@ -1409,7 +1815,9 @@ async fn a_private_side_chats_fork_child_ends(end: ChildEnd) {
                 "the private side chat's fork child is seated, private to the same person",
             );
             close(&launch, &app, &owner, SIDE_NAME).await;
-            let ended_with_it = launch.gone_within(child, 5).await;
+            // The fork child ends with its side chat: its end is waited
+            // for. Where it does not come, the child is closed below.
+            let ended_with_it = launch.gone(child).await;
             println!("ROW: the fork child ended with its side chat: {ended_with_it}");
             if !ended_with_it {
                 // The child is a member of its own: its schedule is there
@@ -1426,7 +1834,7 @@ async fn a_private_side_chats_fork_child_ends(end: ChildEnd) {
         }
     }
     launch.expect(
-        launch.deleted_within(&schedule, 10).await,
+        launch.deleted(&schedule).await,
         format!(
             "{end:?}: the ended fork child's schedule is deleted (it is {:?})",
             launch.phase(&schedule).await
@@ -1509,7 +1917,7 @@ async fn another_agent_is_listed_no_schedule_of_a_closed_private_side_chat_once_
 
     close(&launch, &app, &owner, SIDE_NAME).await;
     launch.expect(
-        launch.deleted_within(&schedule, 10).await,
+        launch.deleted(&schedule).await,
         format!(
             "the closed private side chat's schedule is deleted (it is {:?})",
             launch.phase(&schedule).await
@@ -1671,7 +2079,7 @@ async fn a_deleted_schedule_is_on_no_agents_list_and_no_call_by_its_id_makes_it_
 
     close(&launch, &app, &owner, SIDE_NAME).await;
     launch.expect(
-        launch.deleted_within(&schedule, 10).await,
+        launch.deleted(&schedule).await,
         format!(
             "the ended private side chat's schedule is deleted (it is {:?})",
             launch.phase(&schedule).await
@@ -1798,7 +2206,7 @@ async fn a_member_a_private_side_chat_spawned_loses_its_schedule_when_it_ends() 
     let before = launch.seen.all().len();
     let schedule = launch.make_schedule(child, 2).await;
     launch.expect(
-        launch.fired_within(before, 15).await,
+        launch.fired(before).await,
         "the schedule fires into the spawned member while it lives",
     );
 
@@ -1830,18 +2238,16 @@ async fn a_member_a_private_side_chat_spawned_loses_its_schedule_when_it_ends() 
             launch.occurrences(&schedule).await
         );
         launch
-            .mob()
-            .handle()
-            .retire(AgentIdentity::from(child))
+            .retire(child)
             .await
             .expect("retire the spawned member");
         launch.expect(
-            launch.gone_within(child, 10).await,
+            launch.gone(child).await,
             "the roster no longer holds the retired spawned member",
         );
     }
     launch.expect(
-        launch.deleted_within(&schedule, 10).await,
+        launch.deleted(&schedule).await,
         format!(
             "the ended spawned member's schedule is deleted (it is {:?})",
             launch.phase(&schedule).await
@@ -1856,13 +2262,11 @@ async fn a_shared_members_schedule_is_kept_when_the_member_is_retired() {
     launch.shared("planner", "gamma").await;
     let schedule = launch.make_schedule("gamma", 2).await;
     launch
-        .mob()
-        .handle()
-        .retire(AgentIdentity::from("gamma"))
+        .retire("gamma")
         .await
         .expect("retire the shared member");
     assert!(
-        launch.gone_within("gamma", 10).await,
+        launch.gone("gamma").await,
         "the roster no longer holds the retired shared member"
     );
     tokio::time::sleep(Duration::from_secs(3)).await;
@@ -1883,7 +2287,7 @@ async fn a_respawned_private_side_chat_keeps_its_schedule() {
     let before = launch.seen.all().len();
     let schedule = launch.make_schedule(SIDE_NAME, 2).await;
     launch.expect(
-        launch.fired_within(before, 15).await,
+        launch.fired(before).await,
         "the schedule fires into the private side chat while it lives",
     );
 
@@ -1914,7 +2318,7 @@ async fn a_respawned_private_side_chat_keeps_its_schedule() {
         ),
     );
     launch.expect(
-        launch.fired_within(since, 15).await,
+        launch.fired(since).await,
         "the schedule fires into the respawned private side chat",
     );
     launch.finish().await;
@@ -1926,8 +2330,12 @@ struct KeptEnds(Mutex<Vec<crate::private_owners::EndedPrivateMember>>);
 
 #[async_trait::async_trait]
 impl crate::private_owners::PrivateMemberEndFollower for KeptEnds {
-    async fn member_ended(&self, ended: &crate::private_owners::EndedPrivateMember) {
+    async fn member_ended(
+        &self,
+        ended: &crate::private_owners::EndedPrivateMember,
+    ) -> crate::private_owners::EndFollowed {
         self.0.lock().unwrap().push(ended.clone());
+        crate::private_owners::EndFollowed::Done
     }
 }
 
@@ -2020,11 +2428,11 @@ async fn a_private_side_chats_schedule_is_deleted_when_its_mob_is_reset() {
         format!("the mob is reset: {:?}", reset.as_ref().err()),
     );
     launch.expect(
-        launch.gone_within(SIDE_NAME, 15).await,
+        launch.gone(SIDE_NAME).await,
         "the roster no longer holds the private side chat after the reset",
     );
     launch.expect(
-        launch.deleted_within(&schedule, 15).await,
+        launch.deleted(&schedule).await,
         format!(
             "the private side chat's schedule is deleted by the reset of its mob (it is {:?})",
             launch.phase(&schedule).await
@@ -2070,7 +2478,7 @@ async fn private_member_with_a_schedule(launch: &Launch, name: &str, durable: bo
     let before = launch.seen.all().len();
     let schedule = launch.make_schedule(name, 2).await;
     launch.expect(
-        launch.fired_within(before, 15).await,
+        launch.fired(before).await,
         "the schedule fires into the private member while it lives",
     );
     schedule
@@ -2089,7 +2497,7 @@ async fn expect_kept(launch: &Launch, schedule: &str, what: &str) {
         ),
     );
     launch.expect(
-        launch.fired_within(since, 15).await,
+        launch.fired(since).await,
         format!("{what}: the schedule fires into the member again"),
     );
 }
@@ -2164,17 +2572,15 @@ async fn an_ephemeral_private_members_schedule_is_deleted_when_the_member_is_ret
     let name = "notes";
     let schedule = private_member_with_a_schedule(&launch, name, false).await;
     launch
-        .mob()
-        .handle()
-        .retire(AgentIdentity::from(name))
+        .retire(name)
         .await
         .expect("retire the private member");
     launch.expect(
-        launch.gone_within(name, 10).await,
+        launch.gone(name).await,
         "the roster no longer holds the retired member",
     );
     launch.expect(
-        launch.deleted_within(&schedule, 10).await,
+        launch.deleted(&schedule).await,
         format!(
             "the retired private member's schedule is deleted (it is {:?})",
             launch.phase(&schedule).await
@@ -2193,13 +2599,11 @@ async fn a_private_long_term_agents_schedule_is_kept_when_its_member_is_retired_
     let name = "keeper";
     let schedule = private_member_with_a_schedule(&launch, name, true).await;
     launch
-        .mob()
-        .handle()
-        .retire(AgentIdentity::from(name))
+        .retire(name)
         .await
         .expect("retire the long-term agent's member");
     launch.expect(
-        launch.gone_within(name, 10).await,
+        launch.gone(name).await,
         "the roster no longer holds the retired member",
     );
     tokio::time::sleep(Duration::from_secs(3)).await;
@@ -2237,7 +2641,7 @@ async fn a_private_side_chats_schedule_stays_when_the_console_refuses_its_respaw
     let before = launch.seen.all().len();
     let schedule = launch.make_schedule(SIDE_NAME, 2).await;
     launch.expect(
-        launch.fired_within(before, 15).await,
+        launch.fired(before).await,
         "the schedule fires into the private side chat while it lives",
     );
     for (method, params) in [
@@ -2267,9 +2671,12 @@ struct KeptAndFollowed {
 
 #[async_trait::async_trait]
 impl crate::private_owners::PrivateMemberEndFollower for KeptAndFollowed {
-    async fn member_ended(&self, ended: &crate::private_owners::EndedPrivateMember) {
+    async fn member_ended(
+        &self,
+        ended: &crate::private_owners::EndedPrivateMember,
+    ) -> crate::private_owners::EndFollowed {
         self.kept.member_ended(ended).await;
-        self.schedules.member_ended(ended).await;
+        self.schedules.member_ended(ended).await
     }
 }
 
@@ -2285,7 +2692,8 @@ async fn keep_and_follow(launch: &Launch) -> Arc<KeptEnds> {
             schedules: crate::schedule_wiring::EndedPrivateMemberSchedules::new(
                 launch.attached.service.clone(),
                 crate::member_key::DefaultMob::new(launch.mob().mob_id().clone()),
-            ),
+            )
+            .reading(launch.mob().private_owners()),
         }))
         .await;
     kept
@@ -2328,7 +2736,7 @@ async fn an_end_shown_again_from_the_store_deletes_no_schedule_a_later_member_ma
     let ended = launch.make_schedule(SIDE_NAME, 2).await;
     close(&launch, &app, &owner, SIDE_NAME).await;
     launch.expect(
-        launch.deleted_within(&ended, 10).await,
+        launch.deleted(&ended).await,
         format!(
             "the ended private side chat's schedule is deleted (it is {:?})",
             launch.phase(&ended).await
@@ -2340,7 +2748,7 @@ async fn an_end_shown_again_from_the_store_deletes_no_schedule_a_later_member_ma
     let before = launch.seen.all().len();
     let later = launch.make_schedule(SIDE_NAME, 2).await;
     launch.expect(
-        launch.fired_within(before, 15).await,
+        launch.fired(before).await,
         "the later member's schedule fires into it",
     );
 
@@ -2438,12 +2846,12 @@ async fn a_respawns_and_a_resets_retirement_start_read_from_the_store_is_no_end(
     )
     .await;
 
-    handle
-        .retire(AgentIdentity::from(name))
+    launch
+        .retire(name)
         .await
         .expect("retire the private member");
     launch.expect(
-        launch.gone_within(name, 10).await,
+        launch.gone(name).await,
         "the roster no longer holds the retired member",
     );
     let starts = retirement_starts(&launch, name).await;
@@ -2469,7 +2877,7 @@ async fn a_respawns_and_a_resets_retirement_start_read_from_the_store_is_no_end(
         ),
     );
     launch.expect(
-        launch.deleted_within(&schedule, 10).await,
+        launch.deleted(&schedule).await,
         format!(
             "the retired private member's schedule is deleted (it is {:?})",
             launch.phase(&schedule).await
@@ -2481,7 +2889,9 @@ async fn a_respawns_and_a_resets_retirement_start_read_from_the_store_is_no_end(
 /// A shared member is seated under a private side chat's name as soon as
 /// the roster stops holding the side chat, before anything else is waited
 /// for. The ended side chat's schedule is deleted, and nothing of it
-/// reaches the member.
+/// reaches the member. The delete follows the side chat's end in the
+/// journal, which the seating does not wait for: the row prints what the
+/// schedule was when the member was seated, and waits for the delete.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_member_seated_under_the_name_at_once_gets_no_schedule_of_the_ended_private_side_chat() {
     let launch = boot("atonce").await;
@@ -2504,16 +2914,9 @@ async fn a_member_seated_under_the_name_at_once_gets_no_schedule_of_the_ended_pr
          stopped holding the side chat, and {when_the_member_was_seated:?} when a member was \
          seated under the name"
     );
-    launch.expect(
-        when_the_member_was_seated == Some(meerkat::SchedulePhase::Deleted),
-        format!(
-            "the ended side chat's schedule is deleted by the time a member is seated under \
-             the name (it was {when_the_member_was_seated:?})"
-        ),
-    );
     let since = launch.seen.all().len();
     launch.expect(
-        launch.deleted_within(&schedule, 10).await,
+        launch.deleted(&schedule).await,
         format!(
             "the ended private side chat's schedule is deleted (it is {:?})",
             launch.phase(&schedule).await
@@ -2558,7 +2961,7 @@ async fn a_private_side_chat_of_a_durable_profiles_agent_loses_its_schedule_when
     let before = launch.seen.all().len();
     let schedule = launch.make_schedule(side, 2).await;
     launch.expect(
-        launch.fired_within(before, 15).await,
+        launch.fired(before).await,
         "the schedule fires into the private side chat while it lives",
     );
 
@@ -2571,7 +2974,7 @@ async fn a_private_side_chat_of_a_durable_profiles_agent_loses_its_schedule_when
             &format!("{FORK_A_CHILD} child={child} make=yes idle=no please"),
         )
         .await;
-    let childs = launch.new_schedule(&stored, 20).await;
+    let childs = launch.new_schedule(&stored).await;
     let child_seat = launch.entry(child).await;
     println!(
         "ROW: the fork child of a durable profile's side chat: seated {}, private {}, side \
@@ -2585,7 +2988,7 @@ async fn a_private_side_chat_of_a_durable_profiles_agent_loses_its_schedule_when
 
     close(&launch, &app, &owner, side).await;
     launch.expect(
-        launch.deleted_within(&schedule, 10).await,
+        launch.deleted(&schedule).await,
         format!(
             "the closed side chat's schedule is deleted (it is {:?})",
             launch.phase(&schedule).await
@@ -2601,7 +3004,7 @@ async fn a_private_side_chat_of_a_durable_profiles_agent_loses_its_schedule_when
         )
         .await;
         println!("ROW: the owner's close of that fork child answers: {closed}");
-        let gone = launch.gone_within(child, 10).await;
+        let gone = launch.gone(child).await;
         println!("ROW: the roster stopped holding that fork child: {gone}");
     }
     tokio::time::sleep(Duration::from_secs(3)).await;
@@ -2624,11 +3027,17 @@ async fn stored_cursor(
         .expect("read the cursor")
 }
 
+/// A schedule period, in seconds, that ends inside no run of a row: a
+/// schedule made with it fires as it is made and not again while the row
+/// runs.
+const HOURLY: u64 = 3_600;
+
 /// A launch that does not speak for its composition is shown the end of a
 /// private side chat by its event pump: no follower is installed there, so
-/// the end is only held, and the pump writes its event cursor no further.
-/// The pump of the launch that speaks, started on the same stored cursor,
-/// is shown that event, and the side chat's schedule is deleted.
+/// the end is only held, and the event cursor stays before it, where the
+/// launch that speaks left it. The pump of the launch that speaks, started
+/// on the same stored cursor, is shown that event, and the side chat's
+/// schedule is deleted.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_end_a_launch_only_held_is_shown_to_the_launch_that_speaks_for_the_composition() {
     use crate::PersistentMetadataStore;
@@ -2637,41 +3046,79 @@ async fn an_end_a_launch_only_held_is_shown_to_the_launch_that_speaks_for_the_co
 
     let launch = boot("candidate").await;
     let (app, owner) = private_side_chat(&launch).await;
-    let schedule = launch.make_schedule(SIDE_NAME, 4).await;
+    // The schedule fires once, as it is made, and then not again for an
+    // hour, and the row goes on when that first fire has ended. A fire that
+    // came after the side chat's close would be read against the member the
+    // schedule was made for, which has ended by then, and that read deletes
+    // the schedule itself with no follower shown anything. With no fire
+    // owed, only a follower can delete the schedule below.
+    let schedule = launch.make_schedule(SIDE_NAME, HOURLY).await;
+    launch.expect(
+        launch.owes_no_fire_soon(&schedule).await,
+        format!(
+            "the schedule's first fire has ended and no other is due soon (its occurrences: \
+             {:?})",
+            launch.occurrences(&schedule).await
+        ),
+    );
     // This launch's own follower only keeps the ends it is handed, so that
-    // what deletes the schedule below is the second pump's follower.
+    // what deletes the schedule below is the last pump's follower.
     launch
         .mob()
         .private_owners()
         .follow_member_ends(Arc::new(KeptEnds::default()))
         .await;
 
-    // The pump of a launch that does not speak for its composition, with a
-    // cursor store of its own and a record that has no follower.
+    // The launch that speaks ran before, with a cursor store of its own.
+    // The store holds its cursor at the journal's last event: a pump
+    // started on a stored cursor is shown every later event, whenever it
+    // comes to subscribe.
     let cursors: Arc<dyn PersistentMetadataStore> = Arc::new(crate::InMemoryMetadataStore::new());
-    let holds_only = tokio::spawn(run_mob_events_subscription(
+    let stored_before = journal(&launch)
+        .await
+        .last()
+        .map_or(0, |event| event.cursor);
+    cursors
+        .set_subscription_cursor(&launch.mob_id, stored_before)
+        .await
+        .expect("store the cursor");
+    // Its pump writes its cursor for an event that is no end.
+    let earlier = tokio::spawn(run_mob_events_subscription(
         launch.mob().handle(),
         MobEventsStore::new(),
         Arc::clone(&cursors),
         None,
         crate::private_owners::PrivateOwners::default(),
-        false,
+        true,
     ));
-    // An event that is no end: the pump writes its cursor for it.
-    tokio::time::sleep(Duration::from_millis(500)).await;
     launch.shared("worker", "beta").await;
-    let mut before_the_end = None;
-    for _ in 0..50 {
-        before_the_end = stored_cursor(&cursors, &launch.mob_id).await;
-        if before_the_end.is_some() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    let (cursors_ref, mob_id) = (&cursors, launch.mob_id.as_str());
+    let before_the_end = eventually(move || async move {
+        stored_cursor(cursors_ref, mob_id)
+            .await
+            .filter(|cursor| *cursor > stored_before)
+    })
+    .await;
     launch.expect(
         before_the_end.is_some(),
-        "the pump writes its cursor for an event that is no end",
+        "the pump of the launch that speaks writes its cursor for an event that is no end",
     );
+    earlier.abort();
+    let _ = earlier.await;
+
+    // The pump of a launch that does not speak for its composition, on the
+    // same stored cursor, with a record that has no follower. What it
+    // projects is read here, to know when it has done with an event.
+    let projection = MobEventsStore::new();
+    let mut shown = projection.subscribe();
+    let holds_only = tokio::spawn(run_mob_events_subscription(
+        launch.mob().handle(),
+        projection,
+        Arc::clone(&cursors),
+        None,
+        crate::private_owners::PrivateOwners::default(),
+        false,
+    ));
 
     close(&launch, &app, &owner, SIDE_NAME).await;
     let starts = retirement_starts(&launch, SIDE_NAME).await;
@@ -2681,7 +3128,19 @@ async fn an_end_a_launch_only_held_is_shown_to_the_launch_that_speaks_for_the_co
         launch.finish().await;
         return;
     };
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    // The pump has done with the end's event once it projects a later one
+    // (the retirement goes on past its start).
+    let shown_to_the_pump = shown_through(&mut shown, start.cursor).await;
+    launch.expect(
+        shown_to_the_pump
+            .as_ref()
+            .is_ok_and(|cursors| cursors.contains(&start.cursor)),
+        format!(
+            "the pump that only holds the end is shown the end's event and one after it (shown \
+             {shown_to_the_pump:?}, the end's event {})",
+            start.cursor
+        ),
+    );
     let held_at = stored_cursor(&cursors, &launch.mob_id).await;
     println!(
         "ROW: the end's event is at cursor {}; the pump that only held it left its cursor at \
@@ -2714,7 +3173,8 @@ async fn an_end_a_launch_only_held_is_shown_to_the_launch_that_speaks_for_the_co
             crate::schedule_wiring::EndedPrivateMemberSchedules::new(
                 launch.attached.service.clone(),
                 crate::member_key::DefaultMob::new(launch.mob().mob_id().clone()),
-            ),
+            )
+            .reading(&speaking),
         ))
         .await;
     let speaks = tokio::spawn(run_mob_events_subscription(
@@ -2726,18 +3186,20 @@ async fn an_end_a_launch_only_held_is_shown_to_the_launch_that_speaks_for_the_co
         true,
     ));
     launch.expect(
-        launch.deleted_within(&schedule, 10).await,
+        launch.deleted(&schedule).await,
         format!(
             "the launch that speaks is shown the end, and the schedule is deleted (it is {:?})",
             launch.phase(&schedule).await
         ),
     );
-    let mut moved_to = stored_cursor(&cursors, &launch.mob_id).await;
-    for _ in 0..50 {
-        if moved_to.is_some_and(|cursor| cursor >= start.cursor) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+    let reached = start.cursor;
+    let mut moved_to = eventually(move || async move {
+        stored_cursor(cursors_ref, mob_id)
+            .await
+            .filter(|cursor| *cursor >= reached)
+    })
+    .await;
+    if moved_to.is_none() {
         moved_to = stored_cursor(&cursors, &launch.mob_id).await;
     }
     println!("ROW: the pump of the launch that speaks moved the cursor to {moved_to:?}");
@@ -2752,6 +3214,459 @@ async fn an_end_a_launch_only_held_is_shown_to_the_launch_that_speaks_for_the_co
     speaks.abort();
     let _ = speaks.await;
     launch.finish().await;
+}
+
+/// The cursors, up to `last`, of the events a pump projects, read from
+/// `shown` until the pump projects an event after `last`: a pump takes its
+/// events one at a time, so it has then done all it does with every event
+/// up to `last`. The wait ends at that event and at no clock. When the
+/// pump projects no event after `last` within [`NEVER`], or its projection
+/// closes, what it projected until then is the error.
+async fn shown_through(
+    shown: &mut tokio::sync::broadcast::Receiver<crate::types::MobStructuralEventEnvelope>,
+    last: u64,
+) -> Result<Vec<u64>, Vec<u64>> {
+    use tokio::sync::broadcast::error::RecvError;
+
+    let mut cursors = Vec::new();
+    let reached = tokio::time::timeout(NEVER, async {
+        loop {
+            match shown.recv().await {
+                Ok(envelope) if envelope.cursor > last => break true,
+                Ok(envelope) => cursors.push(envelope.cursor),
+                Err(RecvError::Lagged(_)) => {}
+                Err(RecvError::Closed) => break false,
+            }
+        }
+    })
+    .await
+    .unwrap_or(false);
+    if reached { Ok(cursors) } else { Err(cursors) }
+}
+
+/// The idle-retire opt-ins of a launch over `store`: what the store holds,
+/// with every change written through to it.
+async fn opt_ins_over(
+    store: &Arc<dyn crate::PersistentMetadataStore>,
+) -> crate::mob_handle_runtime::ImplicitDelegateRetirementOverrides {
+    let opt_ins = crate::mob_handle_runtime::ImplicitDelegateRetirementOverrides::default();
+    opt_ins.attach_durable_store(Arc::clone(store)).await;
+    opt_ins
+}
+
+/// The file of the metadata store in the state directory `dir`, where the
+/// storage layout places it: the layout owns the file's name, so a row asks
+/// it and spells no name of its own.
+fn metadata_store_file(dir: &std::path::Path) -> std::path::PathBuf {
+    crate::storage_layout::MetaStorageLayout::with_injected_roots(dir.to_path_buf(), None)
+        .metadata_db()
+        .expect("the layout places the metadata store of a new state directory")
+        .path
+}
+
+/// The members whose idle-retire opt-in `store` holds.
+async fn stored_opt_ins(store: &Arc<dyn crate::PersistentMetadataStore>) -> Vec<String> {
+    store
+        .load_member_idle_retire_overrides()
+        .await
+        .expect("read the opt-ins")
+        .into_iter()
+        .map(|record| record.member_id)
+        .collect()
+}
+
+/// The event pump of a launch that does not speak for its composition (a
+/// candidate) moves nothing in the metadata store it shares with the launch
+/// that does: it writes its event cursor for no event and releases no
+/// idle-retire opt-in. The store holds that launch's cursor and the opt-in
+/// of a member it seated, and the mob's journal holds events it was not
+/// shown, the member's retirement among them. The candidate's pump is shown
+/// each of them, and every table of the store holds afterwards what it held
+/// before. The pump of the launch that speaks, started on the same store,
+/// is then shown every one of those events, releases the opt-in and moves
+/// the cursor to the last.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pump_that_does_not_speak_leaves_the_cursor_and_the_opt_ins_to_the_one_that_does() {
+    use crate::PersistentMetadataStore;
+    use crate::mob_handle_runtime::{
+        BoundIdleRetireOverride, DelegateIdleRetireOverride, ImplicitDelegateRetirementOverrides,
+    };
+    use crate::private_owners::PrivateOwners;
+    use crate::unified_runtime::mob_events::MobEventsStore;
+    use crate::unified_runtime::run_mob_events_subscription;
+
+    const MEMBER: &str = "beta";
+    let launch = boot("cursor").await;
+    let stores = tempfile::tempdir().expect("a directory for the metadata store");
+    let path = metadata_store_file(stores.path());
+    let cursors: Arc<dyn PersistentMetadataStore> =
+        Arc::new(crate::SqliteMetadataStore::open(&path).expect("the metadata store"));
+
+    // The launch that speaks ran before. The store holds its cursor at the
+    // journal's last event, so its pump is shown every later event whenever
+    // it comes to subscribe. It stores its cursor at the last event of a
+    // member's seating, and the member's opt-in is stored.
+    let seeded = journal(&launch)
+        .await
+        .last()
+        .map_or(0, |event| event.cursor);
+    cursors
+        .set_subscription_cursor(&launch.mob_id, seeded)
+        .await
+        .expect("store the cursor");
+    let earlier = tokio::spawn(run_mob_events_subscription(
+        launch.mob().handle(),
+        MobEventsStore::new(),
+        Arc::clone(&cursors),
+        None,
+        PrivateOwners::default(),
+        true,
+    ));
+    launch.shared("worker", MEMBER).await;
+    let (launch_ref, cursors_ref, mob_id) = (&launch, &cursors, launch.mob_id.as_str());
+    let caught_up = eventually(move || async move {
+        let last = journal(launch_ref).await.last().map(|event| event.cursor)?;
+        stored_cursor(cursors_ref, mob_id)
+            .await
+            .filter(|cursor| *cursor == last)
+    })
+    .await;
+    earlier.abort();
+    let _ = earlier.await;
+    launch.expect(
+        caught_up.is_some_and(|cursor| cursor > seeded),
+        format!(
+            "the pump of the launch that speaks stores its cursor at the journal's last event \
+             (it stored {caught_up:?}; the store held {seeded} before the member was seated)"
+        ),
+    );
+    // Where the store holds the cursor now is where the next pump starts.
+    let stored_at = stored_cursor(&cursors, mob_id).await;
+    let session = launch.entry(MEMBER).await.and_then(|seat| seat.session);
+    launch.expect(session.is_some(), "the seated member has a session");
+    let recorded = ImplicitDelegateRetirementOverrides::default();
+    recorded
+        .insert_for_test(
+            mob_id,
+            MEMBER,
+            BoundIdleRetireOverride {
+                policy: DelegateIdleRetireOverride::Seconds(3_600),
+                session_id: session,
+                recorded_at: chrono::Utc::now(),
+            },
+        )
+        .await;
+    recorded.attach_durable_store(Arc::clone(&cursors)).await;
+    launch.expect(
+        stored_opt_ins(&cursors).await == [MEMBER],
+        "the member's opt-in is stored",
+    );
+
+    // Events that launch was not shown: the member is retired while no
+    // pump runs.
+    let retired = launch.retire(MEMBER).await;
+    launch.expect(
+        retired.is_ok(),
+        format!("the member's retirement ends ({retired:?})"),
+    );
+    let unread: Vec<u64> = journal(&launch)
+        .await
+        .into_iter()
+        .map(|event| event.cursor)
+        .filter(|cursor| Some(*cursor) > stored_at)
+        .collect();
+    let last = unread.last().copied().unwrap_or_default();
+    launch.expect(
+        !unread.is_empty(),
+        "the journal holds events after the stored cursor",
+    );
+    // One more event after them: a pump has done with the last of them
+    // once it projects this one.
+    launch.shared("worker", "gamma").await;
+    let before = crate::test_store_dump::every_table_of(&path).expect("the store before");
+
+    // The pump of a launch that does not speak for its composition.
+    let projection = MobEventsStore::new();
+    let mut shown = projection.subscribe();
+    let candidate = tokio::spawn(run_mob_events_subscription(
+        launch.mob().handle(),
+        projection,
+        Arc::clone(&cursors),
+        Some(opt_ins_over(&cursors).await),
+        PrivateOwners::default(),
+        false,
+    ));
+    let shown_to_the_candidate = shown_through(&mut shown, last).await;
+    candidate.abort();
+    let _ = candidate.await;
+    let after_the_candidate =
+        crate::test_store_dump::every_table_of(&path).expect("the store after the candidate");
+
+    // The pump of the launch that speaks, on the same store.
+    let projection = MobEventsStore::new();
+    let mut shown = projection.subscribe();
+    let speaks = tokio::spawn(run_mob_events_subscription(
+        launch.mob().handle(),
+        projection,
+        Arc::clone(&cursors),
+        Some(opt_ins_over(&cursors).await),
+        PrivateOwners::default(),
+        true,
+    ));
+    let shown_to_the_launch_that_speaks = shown_through(&mut shown, last).await;
+    let moved_to = eventually(move || async move {
+        stored_cursor(cursors_ref, mob_id)
+            .await
+            .filter(|cursor| *cursor >= last)
+    })
+    .await;
+    let released =
+        eventually(
+            move || async move { stored_opt_ins(cursors_ref).await.is_empty().then_some(()) },
+        )
+        .await;
+    speaks.abort();
+    let _ = speaks.await;
+
+    launch.expect(
+        shown_to_the_candidate
+            .as_ref()
+            .is_ok_and(|cursors| *cursors == unread),
+        format!(
+            "the pump that does not speak is shown every event after the stored cursor (shown \
+             {shown_to_the_candidate:?}, the journal holds {unread:?})"
+        ),
+    );
+    launch.expect(
+        after_the_candidate == before,
+        format!(
+            "the pump that does not speak leaves every table of the metadata store as it \
+             found it (before: {before:#?}; after: {after_the_candidate:#?})"
+        ),
+    );
+    launch.expect(
+        shown_to_the_launch_that_speaks
+            .as_ref()
+            .is_ok_and(|cursors| *cursors == unread),
+        format!(
+            "the pump of the launch that speaks is shown every event the other pump was shown \
+             (shown {shown_to_the_launch_that_speaks:?}, the journal holds {unread:?})"
+        ),
+    );
+    launch.expect(
+        moved_to.is_some_and(|cursor| cursor >= last),
+        format!(
+            "the pump of the launch that speaks moves the cursor to the last of those events \
+             (cursor {moved_to:?}, the last event {last})"
+        ),
+    );
+    let still_stored = stored_opt_ins(&cursors).await;
+    launch.expect(
+        released.is_some(),
+        format!(
+            "the pump of the launch that speaks releases the retired member's opt-in (still \
+             stored: {still_stored:?})"
+        ),
+    );
+    launch.finish().await;
+}
+
+/// Every table of a SQLite store, as [`crate::test_store_dump::every_table_of`]
+/// reads it.
+type StoreDump = std::collections::BTreeMap<String, Vec<String>>;
+
+/// What the metadata store of a launch held at three moments.
+struct StoreAcrossALaunch {
+    /// Before the launch.
+    before: StoreDump,
+    /// Once the launch had recorded a member's idle-retire opt-in.
+    recorded: StoreDump,
+    /// After the launch.
+    after: StoreDump,
+}
+
+/// What a launch of the given composition authority leaves in its metadata
+/// store: a dump of every table of the SQLite store before the launch, once
+/// it recorded an opt-in, and after it. The launch seats a member, records
+/// the member's idle-retire opt-in, retires the member by hand, is shown the
+/// retirement by its own event pump, and shuts down.
+async fn metadata_store_across_a_launch(
+    mob_id: &str,
+    authority: crate::mob_composition_manifest::CompositionAuthority,
+) -> StoreAcrossALaunch {
+    use crate::mob_handle_runtime::DelegateIdleRetireOverride;
+
+    const MEMBER: &str = "worker-1";
+    let stores = tempfile::tempdir().expect("a state directory");
+    let path = metadata_store_file(stores.path());
+    // The store holds the mob's event cursor before the launch, as a launch
+    // before it left it: a pump started on a stored cursor is shown every
+    // later event, whenever it comes to subscribe.
+    {
+        use crate::PersistentMetadataStore;
+        crate::SqliteMetadataStore::open(&path)
+            .expect("the metadata store")
+            .set_subscription_cursor(mob_id, 0)
+            .await
+            .expect("store the cursor");
+    }
+    let before = crate::test_store_dump::every_table_of(&path).expect("the store before");
+
+    let definition = meerkat_mob::MobDefinition::from_toml(&format!(
+        "[mob]\nid = \"{mob_id}\"\n\n[profiles.worker]\nmodel = \"{WORKER_MODEL}\"\n\n\
+         [profiles.worker.tools]\ncomms = true\n"
+    ))
+    .expect("definition");
+    let spec = crate::mob_handle_runtime::MobBootstrapSpec::ephemeral(
+        definition,
+        meerkat_mob::MobStorage::in_memory(),
+        stores.path().join("state"),
+        4,
+        None,
+    )
+    .expect("the launch's spec")
+    .with_options(crate::mob_handle_runtime::MobBootstrapOptions {
+        allow_ephemeral_sessions: true,
+        notify_orchestrator_on_resume: true,
+        default_llm_client: Some(Arc::new(meerkat_client::TestClient::default())),
+    })
+    .with_composition_authority(authority);
+    // No idle sweep passes while the row runs.
+    let runtime = Box::pin(crate::UnifiedRuntime::bootstrap_with_options(
+        spec,
+        crate::MetaConfig {
+            modules: vec![],
+            discovery: crate::DiscoverySpec {
+                namespace: mob_id.to_string(),
+                modules: vec![],
+            },
+            pre_spawn: vec![],
+        },
+        Vec::new(),
+        Duration::from_secs(2),
+        crate::runtime::RuntimeOptions {
+            implicit_delegate_idle_retire_secs: None,
+            implicit_delegate_idle_sweep_interval_ms: 3_600_000,
+            ..crate::runtime::RuntimeOptions::default()
+        },
+        Arc::new(crate::SqliteMetadataStore::open(&path).expect("the metadata store")),
+    ))
+    .await
+    .expect("bootstrap");
+    let handle = runtime.mob_handle();
+    let mut shown = runtime.subscribe_mob_events();
+    let opt_ins = runtime
+        .mob_runtime()
+        .implicit_delegate_retirement_overrides()
+        .expect("the launch's opt-ins");
+
+    handle
+        .ensure_member(meerkat_mob::SpawnMemberSpec::new(
+            "worker",
+            AgentIdentity::from(MEMBER),
+        ))
+        .await
+        .expect("seat the member");
+    opt_ins
+        .set(mob_id, MEMBER, DelegateIdleRetireOverride::Seconds(3_600))
+        .await;
+    let recorded =
+        crate::test_store_dump::every_table_of(&path).expect("the store with the opt-in recorded");
+    handle
+        .retire(AgentIdentity::from(MEMBER))
+        .await
+        .expect("retire the member");
+    let last = handle
+        .poll_events(0, 512)
+        .await
+        .expect("poll the journal")
+        .last()
+        .map_or(0, |event| event.cursor);
+    // One more event after the retirement's: the launch's pump has done
+    // with the retirement once it projects this one.
+    handle
+        .ensure_member(meerkat_mob::SpawnMemberSpec::new(
+            "worker",
+            AgentIdentity::from("worker-2"),
+        ))
+        .await
+        .expect("seat another member");
+    let shown_by_the_pump = shown_through(&mut shown, last).await;
+    runtime.shutdown().await;
+    drop(runtime);
+    assert!(
+        shown_by_the_pump.is_ok(),
+        "the launch's event pump is shown the member seated after the retirement (it was shown \
+         {shown_by_the_pump:?}; the retirement's last event is {last})"
+    );
+    let after = crate::test_store_dump::every_table_of(&path).expect("the store after");
+    StoreAcrossALaunch {
+        before,
+        recorded,
+        after,
+    }
+}
+
+/// A launch that does not speak for its composition (a candidate) writes
+/// nothing to the metadata store for the events of its mob: no event
+/// cursor, and no idle-retire opt-in it records or releases. Every table
+/// of the store holds what it held before the launch, both once the launch
+/// recorded an opt-in and after the launch.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_candidate_launch_writes_no_event_cursor_and_no_opt_in_to_the_metadata_store() {
+    let store = metadata_store_across_a_launch(
+        "candidate-pump-store",
+        crate::mob_composition_manifest::CompositionAuthority::NonAuthoritative,
+    )
+    .await;
+    assert_eq!(
+        store.recorded, store.before,
+        "a candidate launch wrote to the metadata store by the time it had recorded an opt-in \
+         (left: then; right: before the launch)"
+    );
+    assert_eq!(
+        store.after, store.before,
+        "a candidate launch wrote to the metadata store (left: after it; right: before it)"
+    );
+}
+
+/// Control: the launch that speaks for its composition keeps writing its
+/// event cursor to the metadata store, and the opt-in it records is stored
+/// there and released when its member is retired.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_launch_that_speaks_writes_its_event_cursor_to_the_metadata_store() {
+    let store = metadata_store_across_a_launch(
+        "speaking-pump-store",
+        crate::mob_composition_manifest::CompositionAuthority::Authoritative,
+    )
+    .await;
+    let cursor_row = |dump: &StoreDump| {
+        dump.get("meta_metadata")
+            .and_then(|rows| rows.iter().find(|row| row.contains("subscription_cursor")))
+            .cloned()
+    };
+    let holds_the_opt_in = |dump: &StoreDump| {
+        dump.get("meta_metadata").is_some_and(|rows| {
+            rows.iter()
+                .any(|row| row.contains("member_idle_retire/worker-1"))
+        })
+    };
+    let (stored_before, stored_after) = (cursor_row(&store.before), cursor_row(&store.after));
+    assert!(
+        stored_after.is_some() && stored_after != stored_before,
+        "the launch that speaks moves its stored event cursor (before: {stored_before:?}; \
+         after: {stored_after:?})"
+    );
+    assert!(
+        holds_the_opt_in(&store.recorded),
+        "the launch that speaks stores the opt-in it records: {:#?}",
+        store.recorded
+    );
+    assert!(
+        !holds_the_opt_in(&store.after),
+        "the retired member's opt-in is released: {:#?}",
+        store.after
+    );
 }
 
 /// The event pump of a mob takes the creates its record admitted when its
@@ -2774,13 +3689,28 @@ async fn a_pump_made_before_a_create_under_its_mobs_id_follows_no_end_of_that_mo
     let launch = boot("pump-of-an-earlier-mob").await;
     let (app, owner) = private_side_chat(&launch).await;
 
-    let pump = |record: &PrivateOwners| {
-        let cursors: Arc<dyn PersistentMetadataStore> =
-            Arc::new(crate::InMemoryMetadataStore::new());
+    // Each pump has a cursor store of its own, which holds the journal's
+    // last event: a pump started on a stored cursor is shown every later
+    // event, whenever it comes to subscribe.
+    let seeded = journal(&launch)
+        .await
+        .last()
+        .map_or(0, |event| event.cursor);
+    let cursors_of_an_earlier_mob: Arc<dyn PersistentMetadataStore> =
+        Arc::new(crate::InMemoryMetadataStore::new());
+    let cursors_of_the_mob: Arc<dyn PersistentMetadataStore> =
+        Arc::new(crate::InMemoryMetadataStore::new());
+    for cursors in [&cursors_of_an_earlier_mob, &cursors_of_the_mob] {
+        cursors
+            .set_subscription_cursor(&launch.mob_id, seeded)
+            .await
+            .expect("store the cursor");
+    }
+    let pump = |record: &PrivateOwners, cursors: &Arc<dyn PersistentMetadataStore>| {
         tokio::spawn(run_mob_events_subscription(
             launch.mob().handle(),
             MobEventsStore::new(),
-            cursors,
+            Arc::clone(cursors),
             None,
             record.clone(),
             true,
@@ -2793,33 +3723,58 @@ async fn a_pump_made_before_a_create_under_its_mobs_id_follows_no_end_of_that_mo
         .follow_member_ends(kept_of_an_earlier_mob.clone())
         .await;
     of_the_mob.follow_member_ends(kept_of_the_mob.clone()).await;
-    let pumps = [pump(&of_an_earlier_mob), pump(&of_the_mob)];
-    // Both pumps subscribe to the journal.
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    let pumps = [
+        pump(&of_an_earlier_mob, &cursors_of_an_earlier_mob),
+        pump(&of_the_mob, &cursors_of_the_mob),
+    ];
     // A create under the mob's id is admitted in the first record.
     of_an_earlier_mob.admit_a_create_in_tests(&launch.mob_id, "another-mob");
 
     close(&launch, &app, &owner, SIDE_NAME).await;
-    let mut handed = Vec::new();
-    for _ in 0..100 {
-        handed = kept_of_the_mob.members();
-        if !handed.is_empty() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    // The first pump is shown the same event: it is given as long again.
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    let kept_ref = &kept_of_the_mob;
+    let handed =
+        eventually(
+            move || async move { Some(kept_ref.members()).filter(|handed| !handed.is_empty()) },
+        )
+        .await
+        .unwrap_or_default();
+    // The first pump is shown the same event: it stores its cursor for the
+    // retirement's start once it has done with it.
+    let start = retirement_starts(&launch, SIDE_NAME)
+        .await
+        .last()
+        .map(|start| start.cursor);
+    let (earlier_cursors, mob_id) = (&cursors_of_an_earlier_mob, launch.mob_id.as_str());
+    let shown = match start {
+        Some(start) => eventually(move || async move {
+            stored_cursor(earlier_cursors, mob_id)
+                .await
+                .filter(|cursor| *cursor >= start)
+        })
+        .await
+        .is_some(),
+        None => false,
+    };
+    launch.expect(
+        shown,
+        format!(
+            "the pump made before the create under its mob's id is shown the side chat's end \
+             too (the retirement's start is at {start:?}, its cursor at {:?})",
+            stored_cursor(&cursors_of_an_earlier_mob, &launch.mob_id).await
+        ),
+    );
     for pump in pumps {
         pump.abort();
         let _ = pump.await;
     }
 
+    // The end is handed over when the retirement begins and once more when
+    // it ends: the read above may come between the two.
     launch.expect(
-        handed.len() == 1,
+        !handed.is_empty() && handed.iter().all(|member| member == SIDE_NAME),
         format!(
-            "the pump of the mob that holds the id hands the side chat's end over (handed: \
-             {handed:?})"
+            "the pump of the mob that holds the id hands the side chat's end over, and no \
+             other end (handed: {handed:?})"
         ),
     );
     launch.expect(
@@ -2866,19 +3821,17 @@ mod spawned_member_names_across_mobs {
     /// The answer of the scripted call `call_id` made since request `since`,
     /// as its model saw it: it sees it only after the call returned.
     async fn answer_since(launch: &Launch, since: usize, call_id: &str) -> String {
-        for _ in 0..100 {
-            if let Some(request) = launch
+        eventually(move || async move {
+            launch
                 .seen
                 .all()
                 .into_iter()
                 .skip(since)
                 .find(|request| request.tool_results.contains(call_id))
-            {
-                return request.tool_results;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        String::new()
+                .map(|request| request.tool_results)
+        })
+        .await
+        .unwrap_or_default()
     }
 
     /// `agent`'s own turns create the mob `mob` and seat a member `name` in
@@ -3302,19 +4255,17 @@ mod spawned_member_names_within_a_mob {
     /// The answer of the scripted spawn made since request `since`, as its
     /// model saw it: it sees it only after the call returned.
     async fn spawn_answer_since(launch: &Launch, since: usize) -> String {
-        for _ in 0..100 {
-            if let Some(request) = launch
+        eventually(move || async move {
+            launch
                 .seen
                 .all()
                 .into_iter()
                 .skip(since)
                 .find(|request| request.tool_results.contains(SPAWN_INTO_MOB_CALL))
-            {
-                return request.tool_results.chars().take(600).collect();
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        String::new()
+                .map(|request| request.tool_results.chars().take(600).collect())
+        })
+        .await
+        .unwrap_or_default()
     }
 
     /// [`SPAWNER`]'s own turn seats [`SPAWNED`] in the launch's mob with
@@ -3347,7 +4298,7 @@ mod spawned_member_names_within_a_mob {
             .retire(AgentIdentity::from(SPAWNED))
             .await;
         println!("ROW: the host's retire of {SPAWNED} answered {retired:?}");
-        launch.gone_within(SPAWNED, 20).await
+        launch.gone(SPAWNED).await
     }
 
     /// The access view's own answers for the first person on [`SPAWNED`]
@@ -3609,13 +4560,9 @@ mod spawned_member_names_within_a_mob_at_other_readers {
                 ),
             )
             .await;
-        for _ in 0..100 {
-            if launch.entry(SPAWNED).await.is_some() {
-                return true;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        false
+        eventually(move || async move { launch.entry(SPAWNED).await.map(|_| ()) })
+            .await
+            .is_some()
     }
 
     /// The spawned member ends and the host seats a member of its own under
@@ -3628,7 +4575,7 @@ mod spawned_member_names_within_a_mob_at_other_readers {
             .await;
         println!("ROW: the host's retire of {SPAWNED} answered {retired:?}");
         launch.expect(
-            launch.gone_within(SPAWNED, 20).await,
+            launch.gone(SPAWNED).await,
             "the spawned member leaves the roster",
         );
         launch.shared("worker", SPAWNED).await;
@@ -3899,12 +4846,13 @@ mod spawned_member_names_within_a_mob_between_two_reads {
             let access = access.clone();
             async move { prime_access_cache_from_runtime(&runtime, &access).await }
         });
-        for _ in 0..200 {
-            if reached.load(std::sync::atomic::Ordering::SeqCst) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        let reached_ref = &reached;
+        let _ = eventually(move || async move {
+            reached_ref
+                .load(std::sync::atomic::Ordering::SeqCst)
+                .then_some(())
+        })
+        .await;
         launch.expect(
             reached.load(std::sync::atomic::Ordering::SeqCst),
             "the priming waits after its roster read",
@@ -3919,7 +4867,7 @@ mod spawned_member_names_within_a_mob_between_two_reads {
             .await;
         println!("ROW: the host's retire of {SPAWNED} answered {retired:?}");
         launch.expect(
-            launch.gone_within(SPAWNED, 20).await,
+            launch.gone(SPAWNED).await,
             "the spawned member leaves the roster",
         );
         launch.shared("worker", SPAWNED).await;
@@ -4033,10 +4981,7 @@ mod spawn_registry_settle {
 
         let retired = handle.retire(AgentIdentity::from(NAME)).await;
         println!("ROW: the retire answered ok={}", retired.is_ok());
-        launch.expect(
-            launch.gone_within(NAME, 20).await,
-            "the member leaves the roster",
-        );
+        launch.expect(launch.gone(NAME).await, "the member leaves the roster");
         launch.shared("worker", NAME).await;
         let seats_after: Vec<bool> = seat_facts(&launch)
             .await
@@ -4170,7 +5115,7 @@ mod spawn_registry_settle {
         let retired = handle.retire(AgentIdentity::from(SPAWNED)).await;
         println!("ROW: the retire answered ok={}", retired.is_ok());
         launch.expect(
-            launch.gone_within(SPAWNED, 20).await,
+            launch.gone(SPAWNED).await,
             "the spawned member leaves the roster",
         );
         launch.shared("worker", SPAWNED).await;
@@ -4374,7 +5319,9 @@ mod spawn_registry_entries_not_told {
                 .spawn_registry_labels_for_identities(&records)
                 .await
                 .expect("the label read");
-            read.push(labels.first().is_some_and(Option::is_some));
+            read.push(labels.first().is_some_and(|told| {
+                matches!(told, crate::console_spawn::SpawnEvidence::Told(Some(_)))
+            }));
         }
         println!(
             "ROW: the aggregator's label read gives the record an entry, told then not told: \
@@ -4421,12 +5368,13 @@ mod spawn_registry_entries_not_told {
             let runtime = launch.mob().clone();
             async move { walk_console_snapshot_read_model(&runtime, None).await }
         });
-        for _ in 0..200 {
-            if reached.load(std::sync::atomic::Ordering::SeqCst) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        let reached_ref = &reached;
+        let _ = eventually(move || async move {
+            reached_ref
+                .load(std::sync::atomic::Ordering::SeqCst)
+                .then_some(())
+        })
+        .await;
         launch.expect(
             reached.load(std::sync::atomic::Ordering::SeqCst),
             "the walk waits after its roster reads",
@@ -4438,7 +5386,7 @@ mod spawn_registry_entries_not_told {
             .await;
         println!("ROW: the host's retire of {SPAWNED} answered {retired:?}");
         launch.expect(
-            launch.gone_within(SPAWNED, 20).await,
+            launch.gone(SPAWNED).await,
             "the spawned member leaves the roster",
         );
         launch.shared("worker", SPAWNED).await;
@@ -4576,3 +5524,16 @@ mod spawned_member_adopted_as_an_identity {
 /// ends, on this rig.
 #[path = "console_private_member_question_set_end_tests.rs"]
 mod question_set_end;
+
+/// The rows on a schedule written for a name after its member's retirement
+/// began, on an end whose member history could not be read, on deletes that
+/// fail, and on the fires addressed to a name meanwhile, on this rig.
+#[path = "console_private_member_schedule_late_end_tests.rs"]
+mod late_end;
+
+/// The rows on the fires addressed to a name while the launch's record has
+/// not read its mob's journal up to the member that holds the name now, on
+/// what the follower of an end does then, and on the same fires while the
+/// record is current, on this rig.
+#[path = "console_private_member_schedule_record_behind_tests.rs"]
+mod record_behind;

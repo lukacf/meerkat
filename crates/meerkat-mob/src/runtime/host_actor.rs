@@ -74,10 +74,11 @@ use meerkat_contracts::wire::supervisor_bridge::{
     BridgePeerTrustPayload, BridgePromptContextFork, BridgeProtocolVersion, BridgeRejectionCause,
     BridgeReleasePayload, BridgeReply, BridgeRevokeForkedParticipantPayload, BridgeTurnOutcomeAck,
     BridgeTurnOutcomeRecord, HOST_FEATURE_ADOPTED_FIRST_TURN,
-    HOST_FEATURE_INSTRUCTION_TARGET_BIRTH, HOST_FEATURE_PROMPT_CONTEXT_FORK, MaterializeLaunchMode,
-    MaterializeLaunchOutcome, MemberSessionDisposal as WireMemberSessionDisposal,
-    RuntimeReleaseCause, WireFlowTurnOutcome, WireHostBindingDescriptor,
-    WireHostBindingDescriptorKind, canonicalize_bridge_address, decode_bridge_command,
+    HOST_FEATURE_INSTRUCTION_TARGET_BIRTH, HOST_FEATURE_PROMPT_CONTEXT_FORK,
+    HOST_FEATURE_RETIREMENT_QUIESCE, MaterializeLaunchMode, MaterializeLaunchOutcome,
+    MemberSessionDisposal as WireMemberSessionDisposal, RuntimeReleaseCause, WireFlowTurnOutcome,
+    WireHostBindingDescriptor, WireHostBindingDescriptorKind, canonicalize_bridge_address,
+    decode_bridge_command,
 };
 use meerkat_contracts::wire::{
     PortableMemberSpec, WireAuthBindingRef, portable_member_spec_digest,
@@ -130,6 +131,7 @@ pub use crate::runtime::host_materialize::HostMemberSubstrate;
 use meerkat_runtime::meerkat_machine::dsl as mm_dsl;
 
 mod instruction_targets;
+mod retirement_quiesce;
 
 async fn commit_revived_member_publication(
     outcome: &mut RevivedMemberOutcome,
@@ -6002,7 +6004,9 @@ impl MobHostActorHandle {
     }
 
     /// Wait until the actor has completed its initial recovered-member revival
-    /// walk and published the first observation projection.
+    /// walk, published the first observation projection, completed its initial
+    /// maintenance pass, and successfully opened its responder drain. Ingress
+    /// may begin listening after this.
     ///
     /// This is a process-readiness barrier, not a claim that every durable
     /// member revived successfully. Per-member environmental failures remain
@@ -6342,8 +6346,9 @@ pub async fn spawn_mob_host_actor(
     // half-start boundary. Revival itself is deliberately not selected
     // against shutdown: it owns async side effects and must reach its normal
     // rollback/commit boundary before the responder observes a closed handle.
-    // The readiness watch publishes only after revival and the first
-    // projection sync; waiting on it never owns those actor-side effects.
+    // The readiness watch publishes only after revival, the first
+    // projection sync, initial maintenance and a successful responder drain.
+    // Waiting on it never owns those actor-side effects.
     let sweep_interval =
         forked_participant_sweep_interval.unwrap_or(FORKED_PARTICIPANT_SWEEP_INTERVAL);
     let join = tokio::spawn(async move {
@@ -6360,10 +6365,10 @@ pub async fn spawn_mob_host_actor(
         // First projection publish + journal registrations for the revived
         // residency set (materialize/release re-sync per served command).
         actor.sync_member_observation().await;
-        initial_revival_tx.send_replace(true);
         run_host_responder(
             actor,
             shutdown_rx,
+            initial_revival_tx,
             observation_pending_rx,
             observation_record_rx,
             observation_ack_rx,
@@ -6414,6 +6419,7 @@ pub async fn run_final_forked_participant_sweep(
 async fn run_host_responder(
     mut actor: MobHostActor,
     mut shutdown_rx: oneshot::Receiver<()>,
+    initial_revival_tx: watch::Sender<bool>,
     mut observation_pending_rx: mpsc::Receiver<HostTurnOutcomePendingRequest>,
     mut observation_record_rx: mpsc::Receiver<HostTurnOutcomeRecordRequest>,
     mut observation_ack_rx: mpsc::Receiver<HostTurnOutcomeAckRequest>,
@@ -6423,7 +6429,15 @@ async fn run_host_responder(
     use futures::StreamExt as _;
 
     let notify = actor.host_runtime.inbox_notify();
-    let mut forked_participant_tick = tokio::time::interval(forked_participant_sweep_interval);
+    let mut initial_revival_tx = Some(initial_revival_tx);
+    // Complete the existing initial maintenance pass before publishing
+    // readiness. Relying on the interval's immediate first tick would open
+    // ingress while this pass is blocked in the capability store.
+    actor.sweep_forked_participants().await;
+    let mut forked_participant_tick = tokio::time::interval_at(
+        tokio::time::Instant::now() + forked_participant_sweep_interval,
+        forked_participant_sweep_interval,
+    );
     forked_participant_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // A placed member's operator-instruction writes, served off the
     // responder turn: each answers its request when it finishes, and the
@@ -6460,6 +6474,12 @@ async fn run_host_responder(
                     break 'responder;
                 }
             }
+        }
+        // Publish only after arming the wakeup and successfully opening the
+        // drain. A first-drain failure drops the watch without claiming the
+        // actor is ready, so startup cannot expose an unserved listener.
+        if let Some(ready) = initial_revival_tx.take() {
+            ready.send_replace(true);
         }
         if candidates.is_empty() {
             let descriptor_refresh_retry_at = actor
@@ -7496,6 +7516,10 @@ impl MobHostActor {
             }
             BridgeCommand::ReleaseMemberInstructionTarget(payload) => {
                 self.serve_release_member_instruction_target(candidate, payload)
+                    .await;
+            }
+            BridgeCommand::QuiesceMember(payload) => {
+                self.serve_quiesce_member_candidate(candidate, payload)
                     .await;
             }
             BridgeCommand::IssueHostBindingDescriptor(payload) => {
@@ -8769,7 +8793,8 @@ impl MobHostActor {
                                 .await
                         {
                             let detail = format!(
-                                "forked participant branch could not be seated as a member:                                  {error}"
+                                "forked participant branch could not be seated as a member: \
+                                 {error}"
                             );
                             if let Err(failure) =
                                 release_forked_participant_association(Some(service), &association)
@@ -8778,7 +8803,10 @@ impl MobHostActor {
                                 self.send_failure(
                                     candidate,
                                     BridgeRejectionCause::ForkedParticipantCleanupDebt,
-                                    format!("{detail}; the admitted attachment could not be                                              released either ({failure})"),
+                                    format!(
+                                        "{detail}; the admitted attachment could not be \
+                                         released either ({failure})"
+                                    ),
                                     Some(reply_address.as_str()),
                                 )
                                 .await;
@@ -10134,6 +10162,9 @@ impl MobHostActor {
                 .await;
             return;
         }
+        // The row is in the member's trust store: a connection the acceptor
+        // kept open for this peer's envelope can be answered now.
+        self.registry.trust_rows_changed();
         self.send_reply(
             candidate,
             HostBridgeReply::completed(BridgeReply::Ack(BridgeAck { ok: true })),
@@ -10548,12 +10579,14 @@ impl MobHostActor {
         // builds: only a host composed with a member substrate serves them.
         // So is a member born with its operator-instruction snapshot, except
         // on a governed member host, which records no snapshot without
-        // prepared authorization.
+        // prepared authorization. The quiesce of a member that is being
+        // retired needs the member's runtime, so the same hosts serve it.
         let features = match self.materializer.as_ref() {
             Some(materializer) => {
                 let mut features = vec![
                     HOST_FEATURE_PROMPT_CONTEXT_FORK.to_string(),
                     HOST_FEATURE_ADOPTED_FIRST_TURN.to_string(),
+                    HOST_FEATURE_RETIREMENT_QUIESCE.to_string(),
                 ];
                 if !materializer
                     .substrate()
@@ -10637,7 +10670,16 @@ impl MobHostActor {
     /// materialize transition/recovery witness (DEC-P3H-7). Idempotent for
     /// the SAME pubkey under the same owner: a stale entry (dead inbox from
     /// a previous incarnation) is replaced, because the member keypair is
-    /// durable while the inbox is per-runtime.
+    /// durable while the inbox is per-runtime. The registry inserts or
+    /// replaces in one step, so the key never resolves to nothing between
+    /// the two.
+    ///
+    /// A runtime built just now holds the supervisor's trust row only: the
+    /// rows of the member's wired peers arrive later, in the controller's
+    /// route installs. The registration therefore opens the acceptor's
+    /// rows-owed span, in which a wired peer's envelope waits for its row
+    /// instead of being refused
+    /// (`HostAcceptorIdentityRegistry::register_identity_owing_rows`).
     fn register_member_identity(
         &self,
         member: &crate::runtime::host_materialize::LiveMemberRuntime,
@@ -10650,30 +10692,14 @@ impl MobHostActor {
             .router()
             .inbox_sender()
             .clone();
-        match self.registry.register_identity(
-            &self.registry_owner,
-            pubkey,
-            Arc::clone(&member.ack_keypair),
-            inbox_sender.clone(),
-        ) {
-            Ok(()) => Ok(()),
-            Err(meerkat_comms::HostAcceptorError::IdentityAlreadyRegistered { .. }) => {
-                // Stale entry from a previous incarnation (dead inbox); the
-                // member keypair is durable while the inbox is per-runtime —
-                // replace under the same owner.
-                self.registry
-                    .remove_identity(&self.registry_owner, &pubkey)?;
-                self.registry
-                    .register_identity(
-                        &self.registry_owner,
-                        pubkey,
-                        Arc::clone(&member.ack_keypair),
-                        inbox_sender,
-                    )
-                    .map_err(MobHostActorError::from)
-            }
-            Err(error) => Err(error.into()),
-        }
+        self.registry
+            .register_identity_owing_rows(
+                &self.registry_owner,
+                pubkey,
+                Arc::clone(&member.ack_keypair),
+                inbox_sender,
+            )
+            .map_err(MobHostActorError::from)
     }
 
     /// Remove a member identity from the acceptor demux, gated by a release
@@ -12060,18 +12086,29 @@ fn record_inbound_request(
         return false;
     };
     let corr_id = meerkat_core::PeerCorrelationId::from_uuid(candidate.interaction.id.0);
-    // Only the outstanding request's own requester may send its id again.
-    // Another peer's bridge request under the id is dropped before decode
-    // or dispatch, and the outstanding request's interaction stays open.
-    match handle.inbound_id_claim(candidate) {
-        meerkat_core::InboundIdClaim::Unclaimed => {}
-        meerkat_core::InboundIdClaim::ClaimedBySender => return true,
-        _ => {
+    // Only an outstanding request's own requester may send its id again.
+    // Any other bridge request under an id that is held on this side is
+    // dropped before decode or dispatch, and the holder's interaction
+    // stays open. A classification the machine could not make holds
+    // nothing open: the request is rejected and its interaction completed.
+    match handle.resolve_inbound_id_claim(candidate) {
+        Ok(meerkat_core::InboundIdClaim::Unclaimed) => {}
+        Ok(meerkat_core::InboundIdClaim::ClaimedBySender) => return true,
+        Ok(_) => {
             tracing::warn!(
                 corr_id = %corr_id,
                 sender = ?candidate.from_peer_id(),
-                "mob host: dropped a bridge request under another requester's outstanding id"
+                "mob host: dropped a bridge request under an interaction id that another outstanding interaction holds"
             );
+            return false;
+        }
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                corr_id = %corr_id,
+                "mob host: the holder of a bridge request's interaction id could not be classified; the request is rejected"
+            );
+            host_comms.mark_interaction_complete(&candidate.interaction.id);
             return false;
         }
     }

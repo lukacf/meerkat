@@ -1284,6 +1284,7 @@ fn now_ms() -> u64 {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 #[allow(
     clippy::expect_used,
     clippy::panic,

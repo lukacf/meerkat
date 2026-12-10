@@ -60,7 +60,8 @@ knows: a path under meta/ loses that prefix; the root's Cargo.toml,
 Cargo.lock, rust-toolchain.toml and .cargo/, which Meta's builds now read,
 keep their names, the build configuration Meta's own copies were; Meta's
 workflows, moved to the root as meta-*.yml, take their old names; and the
-root files the jobs that build Rust run (MONOREPO_JOB_FILES) reach every
+root files the jobs that build Rust run (MONOREPO_JOB_FILES) and the release
+candidate declaration (MONOREPO_CANDIDATE_FILE) reach every
 lane. No other path is Meta's: a pull request or push none of whose paths is
 Meta's needs no lane and prints `meta=false`, and the workflow exits early.
 Every other run prints `meta=true` and its lanes as above, a push every lane.
@@ -85,11 +86,11 @@ from pathlib import Path
 from typing import Callable
 
 # The lanes, each named by the `changes` output its jobs test in meta-ci.yml.
-# rust-unit, rust-conformance, rust-integration, rust-extension-state-lib and
-# rust-voice-lib run on pull requests only: the root CI runs those tests on
-# the push.
+# rust-unit-build and its rust-unit legs, rust-conformance, rust-integration,
+# rust-extension-state-lib and rust-voice-lib run on pull requests only: the
+# root CI runs those tests on the push.
 LANE_JOBS = {
-    "rust": ("rust-unit", "rust-examples", "rust-conformance", "rust-features-check"),
+    "rust": ("rust-unit-build", "rust-unit", "rust-examples", "rust-conformance", "rust-features-check"),
     "integration": ("rust-integration",),
     "voice": ("rust-voice", "rust-voice-lib"),
     "extension_state": ("rust-extension-state", "rust-extension-state-lib"),
@@ -177,6 +178,10 @@ AREA_FILES = {
     # The memory eval harness integration tests run it; the console fixture
     # test greps it like every script.
     "scripts/memory-evals": frozenset({"integration", "console"}),
+    # The rust-integration shard that builds decision_notice_at_opening runs
+    # it: the SDKs' held-question rows on seeded directories. The console
+    # fixture test greps it like every script.
+    "scripts/run-sdk-held-question-rows.sh": frozenset({"integration", "console"}),
     # meerkat-meta's SQLite lock profile rows (src/sqlite_lock_profile_tests.rs,
     # lib tests) read the release workflow's shipped --bin list (the
     # monorepo's meta-release.yml; release.yml before it) and MODULE.bazel's
@@ -255,8 +260,11 @@ LANE_INPUTS = (
     # vocabularies with the SDK's and name the module's directory, the
     # console's tests read its refusal kinds and the family's RPC methods.
     ("crates/meerkat-meta/src/identity_creation/", {"python"}),
+    ("crates/meerkat-meta/src/identity_first/runtime/launch_preview.rs", {"python"}),
     ("crates/meerkat-meta/src/identity_creation/refusal.rs", {"console"}),
     ("crates/meerkat-meta/src/rpc/identity_methods.rs", {"console"}),
+    # Console and Python SDK contract tests read the correction wire enums.
+    ("crates/meerkat-meta/src/ask_user/decide_field.rs", {"console", "python"}),
     # Other sources the console and flow editor contract tests read.
     ("crates/meerkat-meta/src/mcp_apps_sandbox.rs", {"console"}),
     ("crates/meerkat-meta/src/rpc/mob_addressing.rs", {"console"}),
@@ -281,6 +289,10 @@ LANE_INPUTS = (
     ("crates/meerkat-meta/src/console_audit.rs", {"console"}),
     ("crates/meerkat-meta/tests/fixtures/application_tool_policies_init_params.json", {"python"}),
     ("crates/meerkat-meta/tests/fixtures/live_contracts_v1.json", {"python"}),
+    # The member release contract: the gateway rows and both SDK suites
+    # assert its request and answer shapes (the TypeScript suite runs on
+    # every pull request).
+    ("crates/meerkat-meta/tests/fixtures/release_member_contract_v1.json", {"python"}),
     ("crates/meerkat-meta/tests/fixtures/role_migrations_init_params.json", {"extension_state", "python"}),
     ("crates/meerkat-meta/tests/fixtures/security_idempotency/security-head-evolution.json",
      {"voice", "extension_state"}),
@@ -323,6 +335,7 @@ MONOREPO_JOB_FILES = frozenset({
     "scripts/repo-cargo",
     "scripts/ci-pin-rust-toolchain-env",
     "scripts/ci-release-asset-download",
+    "scripts/ci-resource-readings.sh",
     ".github/actions/setup-rust-ci/action.yml",
     ".github/actions/setup-sccache-ci/action.yml",
     ".github/actions/setup-mold-ci/action.yml",
@@ -335,6 +348,11 @@ MONOREPO_MARK = "//"
 # keeps its own name: Meta's previous release workflow still sits in
 # meta/.github/workflows/release.yml, which Meta's release contract tests read.
 MONOREPO_READ_FILES = frozenset({".github/workflows/meta-release.yml", "MODULE.bazel"})
+# The root file a change edits only to declare its head a release candidate
+# (one of the two paths in meta-ci.yml's and ci.yml's trigger filters). A
+# Meta release requires a green Meta CI run with meta-checks at its commit,
+# so the declaration reaches Meta with every lane, marked like the job files.
+MONOREPO_CANDIDATE_FILE = "ci/release-candidate"
 
 
 def meta_path(path: str) -> str | None:
@@ -344,7 +362,7 @@ def meta_path(path: str) -> str | None:
     names, the build configuration Meta's copies of them were before the
     monorepo; the root files a Meta job reads (MONOREPO_READ_FILES) under
     their own names; Meta's root workflows under their old names; and the
-    root job files, marked."""
+    root job files and the release candidate declaration, marked."""
     if path.startswith(MONOREPO_ROOT):
         return path[len(MONOREPO_ROOT):]
     if path in RUST_INPUT_FILES or path.startswith(BUILD_CONFIGURATION_PREFIXES):
@@ -353,7 +371,7 @@ def meta_path(path: str) -> str | None:
         return path
     if path in MONOREPO_WORKFLOWS:
         return MONOREPO_WORKFLOWS[path]
-    if path in MONOREPO_JOB_FILES:
+    if path in MONOREPO_JOB_FILES or path == MONOREPO_CANDIDATE_FILE:
         return MONOREPO_MARK + path
     return None
 

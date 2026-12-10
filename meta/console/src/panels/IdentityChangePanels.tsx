@@ -12,6 +12,7 @@ import {
   createAgentsRequest,
   editDraftOf,
   keepFirstSchedules,
+  labelNeedsDecisionWords,
   outcomeWords,
   planWords,
   plannedSchedulesWords,
@@ -20,6 +21,7 @@ import {
   refusalDetail,
   refusalFormField,
   refusalSentence,
+  endedRequestWords,
   requestIdFor,
   requesterWords,
   runModeWords,
@@ -42,6 +44,39 @@ import {
 } from "../lib/identity-changes";
 import type { IdentityChangeResult, IdentityChangesApi, IdentityDirectory, IdentityPlanResult } from "../lib/use-identity-changes";
 import { errorMessage } from "../lib/errors";
+import {
+  NEW_AGENT_TOOL_CHOICES_NOT_COMPARED,
+  NEW_AGENT_TOOL_CHOICES_NOT_JUDGED,
+  NEW_AGENT_TOOL_CHOICES_READING,
+  TOOL_CHOICES_NOT_JUDGED,
+  TOOL_CHOICES_ONLY_RESTATE,
+  TOOL_CHOICES_SAVED_READING,
+  hasStoredToolChoices,
+  hasToolOverrides,
+  toolChoicesAsSent,
+  toolChoicesCarriedRefusalWords,
+  toolChoicesDifferFromStored,
+  toolChoicesKeptWords,
+  toolChoicesCreatedWords,
+  toolChoicesSavedWords,
+  toolTitlesOf,
+  toolsSentNotHeld,
+  toolsCreateOf,
+  toolsAccessRefused,
+  toolsReadOutdatedBy,
+  toolsRefusalTarget,
+  toolsRefusalWords,
+  toolsSaveOf,
+  toolsSectionOfProfile,
+  toolsSectionOfRecord,
+  toolsSectionOnProfile,
+  type ToolsCreate,
+  type ToolOverrides,
+  type ToolsAccessSaid,
+  type ToolsSave,
+  type ToolsSection,
+} from "../lib/agent-tools";
+import { AgentToolsField, type AgentToolsFieldHandle, type ToolsFieldError } from "./AgentToolsField";
 import { principalName } from "./decision-cards";
 import { useConfirmDialog } from "./LifecycleConfirm";
 import {
@@ -104,7 +139,9 @@ type FieldErrors = Partial<Record<IdentityFormField, Said>>;
 type ShownResult =
   | IdentityChangeResult
   | { kind: "withdrawn" }
-  | { kind: "settled" }
+  /** `refusal`: what the gateway answered of the request once it waited no
+   * longer, where it ended refused. */
+  | { kind: "settled"; refusal?: IdentityRefusal }
   | { kind: "note"; message: string; detail?: string; alert?: boolean };
 
 /** A field of a form: its label, its control, a hint, and the refusal that
@@ -321,12 +358,25 @@ export function IdentityResultNotice({
   onRetry,
   onWithdraw,
   onReload,
+  refusedAs,
+  savedLines,
+  savedReading,
 }: {
   change: IdentityChangeKind;
   result: ShownResult;
   /** The agent as people know it. */
   name: string;
   busy?: boolean;
+  /** The console's sentence for a refusal of something the form sent that
+   * has words of its own (the agent's tool choices); the refusal's own
+   * sentence where there is none. */
+  refusedAs?: string | null;
+  /** Lines more under a change that was made, or that is committed with
+   * its host's preparation pending: what the form says of something it
+   * saved beside the change's own outcome. */
+  savedLines?: string[] | null;
+  /** The form is reading what it will say in those lines: said meanwhile. */
+  savedReading?: string | null;
   /** Sends the same request again under the same id. */
   onRetry?: () => void;
   onWithdraw?: () => void;
@@ -350,10 +400,25 @@ export function IdentityResultNotice({
     );
   }
   if (result.kind === "settled") {
+    // What became of a request whose decision ended without its change,
+    // where the gateway's read of it said so: approved and then refused
+    // when it was carried out, rejected, not decided before its deadline,
+    // or withdrawn. Said as that, and not as a request that was decided or
+    // withdrawn and may have been made. The gateway's words are the detail.
+    const ended = result.refusal ? endedRequestWords(result.refusal) : null;
+    if (result.refusal && ended) {
+      return (
+        <Notice tone={VERDICT_TONE[ended.tone]} role={ended.alert ? "alert" : "status"} testId="identity-notice" className="identity-notice">
+          <span data-outcome={ended.state} className="identity-notice__title">{ended.title}</span>
+          <span className="identity-notice__line">{ended.line}</span>
+          <RefusalDetails detail={refusalDetail(result.refusal)} />
+        </Notice>
+      );
+    }
     return (
       <Notice tone="neutral" role="status" testId="identity-notice" className="identity-notice">
-        <span data-outcome="settled" className="identity-notice__title">The request is no longer waiting for a decision</span>
-        <span className="identity-notice__line">It was decided or withdrawn. The roster shows the team as it is now.</span>
+        <span data-outcome="settled" className="identity-notice__title">The request is no longer waiting for approval</span>
+        <span className="identity-notice__line">The roster shows the team as it is now.</span>
       </Notice>
     );
   }
@@ -390,7 +455,7 @@ export function IdentityResultNotice({
               : undefined
         }
       >
-        <span data-outcome="refused" className="identity-notice__title">{refusalSentence(result.refusal)}</span>
+        <span data-outcome="refused" className="identity-notice__title">{refusedAs ?? refusalSentence(result.refusal)}</span>
         <RefusalDetails detail={refusalDetail(result.refusal)} />
       </Notice>
     );
@@ -420,9 +485,15 @@ export function IdentityResultNotice({
     >
       <span data-outcome={outcome.outcome} className="identity-notice__title">{words.title}</span>
       {words.lines.map((line, index) => <span key={index} className="identity-notice__line">{line}</span>)}
+      {outcome.outcome === "done" || outcome.outcome === "pending_preparation" ? (savedLines ?? []).map((line, index) => (
+        <span className="identity-notice__line" key={index} data-testid="identity-notice-saved">{line}</span>
+      )) : null}
+      {outcome.outcome === "done" && savedReading ? (
+        <span className="identity-notice__line identity-notice__line--quiet" data-testid="identity-notice-saved-reading">{savedReading}</span>
+      ) : null}
       {pending ? (
         <span className="identity-notice__line" data-testid="identity-deadline">
-          The decision is open until {formatAbsoluteTime(outcome.deadlineMs)} (<Countdown to={outcome.deadlineMs} />).
+          It is waiting for approval until {formatAbsoluteTime(outcome.deadlineMs)} (<Countdown to={outcome.deadlineMs} />).
         </span>
       ) : null}
       {"operationId" in outcome && outcome.operationId ? (
@@ -486,6 +557,8 @@ function useChangeSender(api: IdentityChangesApi, change: IdentityChangeKind, na
   const waiting = result?.kind === "outcome" && result.outcome.outcome === "pending_decision";
   const requestId = slot.current?.requestId;
   const listed = api.pending.some((entry) => entry.requestId === requestId);
+  // Where the request ended refused, the refusal the gateway answered.
+  const endedAs = api.ended.find((entry) => entry.requestId === requestId)?.refusal;
   const wasListed = React.useRef(false);
   React.useEffect(() => {
     if (!waiting) {
@@ -494,15 +567,21 @@ function useChangeSender(api: IdentityChangesApi, change: IdentityChangeKind, na
       wasListed.current = true;
     } else if (wasListed.current) {
       wasListed.current = false;
-      setResult({ kind: "settled" });
+      setResult(endedAs ? { kind: "settled", refusal: endedAs } : { kind: "settled" });
     }
-  }, [waiting, listed]);
+  }, [waiting, listed, endedAs]);
   return { busy, result, setResult, send, withdraw };
 }
 
 function fieldErrorOf(change: IdentityChangeKind, refusal: IdentityRefusal): FieldErrors | null {
   const field = refusalFormField(change, refusal.field);
   return field ? { [field]: saidOf(refusal) } : null;
+}
+
+/** The same field errors with the console's own sentence for the refusal,
+ * where the kind's sentence does not say what was refused. */
+function withSentence(errors: FieldErrors, sentence: string): FieldErrors {
+  return Object.fromEntries(Object.entries(errors).map(([field, said]) => [field, said ? { ...said, sentence } : said])) as FieldErrors;
 }
 
 /** Whether a result leaves the form open for another try. */
@@ -530,13 +609,45 @@ function useDirectory(api: IdentityChangesApi, about?: string) {
 
 /**
  * New agent: a profile of the team (each shown with what the host's rules
- * give it), a name, and what the agent starts with. The form writes the
- * request as it is; the gateway decides it, and a refusal shows at the
- * field it names.
+ * give it), a name, and what the agent starts with; and, where the gateway
+ * serves the read of a profile's tools, the new agent's own tool choices.
+ * The form writes the request as it is; the gateway decides it, and a
+ * refusal shows at the field it names.
  */
 export function NewAgentForm({ api, onClose }: { api: IdentityChangesApi; onClose: () => void }): React.JSX.Element {
   const [draft, setDraft] = React.useState<NewAgentDraft>(EMPTY_NEW_AGENT_DRAFT);
   const [errors, setErrors] = React.useState<FieldErrors>({});
+  // The new agent's tool choices as the form holds them: null while it
+  // made none. They are made on the tools of the profile chosen, judged in
+  // the section the Tools field last read, and are the form's until the
+  // agent is created.
+  const [toolsDraft, setToolsDraft] = React.useState<ToolOverrides | null>(null);
+  // The section the choices are judged in, as the Tools field last told it:
+  // read by the create at the moment it is made, so kept in a ref.
+  const toolsSectionNow = React.useRef<ToolsSection | null>(null);
+  const setToolsSection = React.useCallback((section: ToolsSection | null) => {
+    toolsSectionNow.current = section;
+  }, []);
+  const [toolsError, setToolsError] = React.useState<ToolsFieldError | null>(null);
+  // The Tools section this form mounts, for the one thing the form asks of
+  // it: to be read again after the gateway refused this person.
+  const toolsField = React.useRef<AgentToolsFieldHandle | null>(null);
+  // Whether another profile was chosen over choices made: they are dropped,
+  // and the section says so until a choice is made again.
+  const [toolsDropped, setToolsDropped] = React.useState(false);
+  // How often the profile was changed. Each choosing of a profile has a
+  // Tools section of its own, closed until a person opens it: the form is
+  // told a section only when it is read, so a section that was read on an
+  // earlier choosing of the same profile must not be shown again as if the
+  // form held it.
+  const [toolsVisit, setToolsVisit] = React.useState(0);
+  // What the notice says of the tool choices of the last create: after a
+  // create that carried them, what the new agent's record holds of them
+  // (while that record is read, that it is being read); the console's
+  // sentence where a refusal of them names no field.
+  const [toolsSaid, setToolsSaid] = React.useState<{ stored: string[] | null; reading: boolean; refusedAs: string | null }>({ stored: null, reading: false, refusedAs: null });
+  const loadRecord = React.useRef(api.loadRecord);
+  loadRecord.current = api.loadRecord;
   const { directory, error: directoryError } = useDirectory(api);
   const shownName = draft.displayName.trim() || draft.name.trim();
   const sender = useChangeSender(api, "create", shownName);
@@ -544,14 +655,103 @@ export function NewAgentForm({ api, onClose }: { api: IdentityChangesApi; onClos
     setDraft((current) => ({ ...current, [key]: value }));
     setErrors((current) => (current[field] ? { ...current, [field]: undefined } : current));
   };
+  const chooseProfile = (profile: string) => {
+    if (profile !== draft.profile) {
+      // Choices are choices on one profile's tools. Another profile has its
+      // own section, not read yet: the choices made before are dropped, and
+      // that is said, never done in silence.
+      if (toolsDraft && hasToolOverrides(toolsDraft)) setToolsDropped(true);
+      setToolsDraft(null);
+      setToolsError(null);
+      setToolsSection(null);
+      setToolsVisit((visit) => visit + 1);
+    }
+    set("profile", "profile", profile);
+  };
   const submit = async () => {
     setErrors({});
-    const answer = await sender.send(createAgentsRequest(draft));
+    setToolsError(null);
+    setToolsSaid({ stored: null, reading: false, refusedAs: null });
+    // The new agent's tool choices, where the form made any: judged in the
+    // section the Tools field read. Choices with no read to judge them in
+    // (the tools are being read again, or the read gave no answer), and
+    // choices the section can no longer send, are said: the agent is not
+    // created without them in silence. A section is one to judge them in
+    // only if it was read for the profile this form holds: the answer to a
+    // read begun on the profile chosen before is none, whenever it came.
+    const told = toolsSectionNow.current;
+    const judgedIn = told && toolsSectionOfProfile(told, draft.profile) ? told : null;
+    const tools: ToolsCreate = !toolsDraft || !hasToolOverrides(toolsDraft)
+      ? { kind: "none" }
+      : judgedIn ? toolsCreateOf(judgedIn, toolsDraft) : { kind: "blocked", why: NEW_AGENT_TOOL_CHOICES_NOT_JUDGED };
+    if (tools.kind === "blocked") {
+      sender.setResult({ kind: "note", message: tools.why, alert: true });
+      return;
+    }
+    const carried = tools.kind === "member";
+    const request = createAgentsRequest(draft, carried ? tools.value : undefined);
+    const answer = await sender.send(request);
+    if (carried && answer.kind === "outcome" && answer.outcome.outcome === "done") {
+      // What the form says of the tool choices is said of what the new
+      // agent's record holds, never of what the form sent: the outcome of
+      // a create says nothing of tools, and the gateway stores no switch
+      // that only restates the profile, by a rule that is its own. So the
+      // record is read once, and until it is the notice says of tool
+      // choices only that the record is being read. The record is this
+      // create's only at the digest the outcome names for the agent.
+      setToolsSaid({ stored: null, reading: true, refusedAs: null });
+      const created = draft.name.trim();
+      const made = answer.outcome.agents.find((agent) => agent.name === created)?.specDigest;
+      const now = await loadRecord.current(created).then((read) => read, () => null);
+      const held = now && now.specDigest === made ? now.toolOverrides : null;
+      setToolsSaid({ stored: toolChoicesCreatedWords(tools.value, held, toolTitlesOf(judgedIn)), reading: false, refusedAs: null });
+    }
+    if (carried && answer.kind === "outcome" && answer.outcome.outcome === "pending_preparation") {
+      // Committed, with the host's preparation of the new agent pending: the
+      // create carried the choices into a record that exists. The form does
+      // not compare that record now, and says so instead of saying nothing.
+      setToolsSaid({ stored: [NEW_AGENT_TOOL_CHOICES_NOT_COMPARED], reading: false, refusedAs: null });
+    }
     if (answer.kind === "refused") {
+      // The gateway refused this person: for the new agent's tools, or for
+      // the create itself. What the section read of this person before
+      // the create is not known to stand any more, so the section a person
+      // has open is read again, here and not at a person's click: what it
+      // offers after a refusal is what the gateway says now. The choices
+      // the form holds stay the form's, and a section that can no longer
+      // send them says so.
+      if (toolsReadOutdatedBy(answer.refusal)) toolsField.current?.readAgain();
+      // A refusal that names the tool choices shows in the Tools section,
+      // at the family it names where it names one.
+      const target = carried ? toolsRefusalTarget("create", answer.refusal.field, tools.value) : null;
+      // What the page the form read says of the host's access configuration:
+      // a refused caller is told that someone else can only where it says
+      // that the host lists an admin.
+      const access = told?.tools.accessConfigured;
+      const said = carried ? toolsRefusalWords(answer.refusal, { onlyTools: false, create: true, access }) : null;
+      // The gateway's own refusal of this person for the new agent's tools
+      // names no field: it is said at the Tools field all the same, where
+      // the choices were made.
+      const denied = carried && toolsAccessRefused(answer.refusal);
+      if (target || denied) {
+        const detail = refusalDetail(answer.refusal);
+        setToolsError({
+          sentence: said ?? refusalSentence(answer.refusal),
+          ...(detail ? { detail } : {}),
+          ...(target?.unit ? { family: target.unit.id } : {}),
+          ...(target?.tool?.name ? { tool: target.tool.name } : {}),
+        });
+        sender.setResult(null);
+        return;
+      }
       const fieldError = fieldErrorOf("create", answer.refusal);
       if (fieldError) {
         setErrors(fieldError);
         sender.setResult(null);
+      } else if (carried) {
+        // A refusal of the tool choices that names no field of them is the
+        // form's own notice, in the console's words where it has them.
+        setToolsSaid({ stored: null, reading: false, refusedAs: said });
       }
     }
   };
@@ -579,8 +779,26 @@ export function NewAgentForm({ api, onClose }: { api: IdentityChangesApi; onClos
         ) : (
           <>
             <Field field="profile" label="Profile" hint="The profile gives the agent its model, tools and skills." error={errors.profile}>
-              {(ids) => <ProfilePicker directory={directory} value={draft.profile} onChange={(profile) => set("profile", "profile", profile)} {...ids} />}
+              {(ids) => <ProfilePicker directory={directory} value={draft.profile} onChange={chooseProfile} {...ids} />}
             </Field>
+            {/* What the chosen profile gives a new agent, where the gateway serves that read; and the new agent's own choices, where the gateway lets the caller. */}
+            {api.loadTools ? (
+              <AgentToolsField
+                loadTools={api.loadTools}
+                subject={{ kind: "new_agent", profile: draft.profile, visit: toolsVisit }}
+                draft={toolsDraft}
+                error={toolsError ?? undefined}
+                dropped={toolsDropped}
+                onDraft={(next) => {
+                  setToolsDraft(next);
+                  // A refusal shown here was of the create before this choice.
+                  setToolsError(null);
+                  setToolsDropped(false);
+                }}
+                onSection={setToolsSection}
+                handle={toolsField}
+              />
+            ) : null}
             <Field field="name" label="Name" hint="How the agent is addressed. It cannot be changed later, and a removed agent's name is never free again." error={errors.name}>
               {(ids) => (
                 <input
@@ -675,6 +893,9 @@ export function NewAgentForm({ api, onClose }: { api: IdentityChangesApi; onClos
           busy={sender.busy}
           onRetry={() => void submit()}
           onWithdraw={() => void sender.withdraw()}
+          refusedAs={toolsSaid.refusedAs}
+          savedLines={toolsSaid.stored}
+          savedReading={toolsSaid.reading ? NEW_AGENT_TOOL_CHOICES_READING : null}
         />
       ) : null}
       <div className="cc-btn-row identity-form__actions">
@@ -694,22 +915,36 @@ export function NewAgentForm({ api, onClose }: { api: IdentityChangesApi; onClos
  * get. Asked whenever the form names another profile than the record's, of
  * this agent at the spec the form was opened on; null while the profile is
  * the record's own and until the answer is in.
+ *
+ * The question is asked of what the save will send. `toolChoices` is the
+ * member of tool choices the form holds beside the move, where it holds
+ * any that are its own: the gateway's plan judges the whole update it is
+ * handed, as the change itself is judged, so the plan is asked for the
+ * move and the tool choices together, and asked again when either changes.
  */
-function useProfilePlan(api: IdentityChangesApi, record: AgentRecord | null, profile: string): IdentityPlanResult | null {
+function useProfilePlan(
+  api: IdentityChangesApi,
+  record: AgentRecord | null,
+  profile: string,
+  toolChoices: Record<string, unknown> | null,
+): IdentityPlanResult | null {
   const [answer, setAnswer] = React.useState<{ key: string; result: IdentityPlanResult } | null>(null);
   const plan = React.useRef(api.plan);
   plan.current = api.plan;
   const name = record?.name ?? "";
   const digest = record?.specDigest ?? "";
-  const key = record && profile && profile !== record.profile ? `${name}\n${digest}\n${profile}` : "";
+  // The member is written with its families in the order of their ids: equal choices are equal text.
+  const chosen = toolChoices ? JSON.stringify(toolChoices) : "";
+  const key = record && profile && profile !== record.profile ? `${name}\n${digest}\n${profile}\n${chosen}` : "";
   React.useEffect(() => {
     if (!key) return undefined;
     let active = true;
-    void plan.current("update", { name, expected_spec_digest: digest, set: { profile } }).then((result) => {
+    const set = chosen ? { profile, tool_overrides: JSON.parse(chosen) as Record<string, unknown> } : { profile };
+    void plan.current("update", { name, expected_spec_digest: digest, set }).then((result) => {
       if (active) setAnswer({ key, result });
     });
     return () => { active = false; };
-  }, [key, name, digest, profile]);
+  }, [key, name, digest, profile, chosen]);
   return answer && answer.key === key ? answer.result : null;
 }
 
@@ -736,6 +971,36 @@ export function EditAgentForm({
   const [draft, setDraft] = React.useState<AgentEditDraft | null>(null);
   const [loadError, setLoadError] = React.useState<Said | null>(null);
   const [errors, setErrors] = React.useState<FieldErrors>({});
+  // The agent's tool choices as the form holds them: null while it holds
+  // what the record holds. They are judged in the section the Tools field
+  // last read, and are the form's until the form is saved.
+  const [toolsDraft, setToolsDraft] = React.useState<ToolOverrides | null>(null);
+  // The section the choices are judged in, as the Tools field last told it.
+  // The save reads it at the moment it is made, so it is kept in a ref and
+  // not in a state a render later. What its page says of the host's access
+  // configuration is kept in a state beside it: the sentences of a planned
+  // refusal are rendered, and say what the page a person has open says.
+  const toolsSectionNow = React.useRef<ToolsSection | null>(null);
+  const [toolsAccess, setToolsAccess] = React.useState<ToolsAccessSaid | undefined>(undefined);
+  const setToolsSection = React.useCallback((section: ToolsSection | null) => {
+    toolsSectionNow.current = section;
+    setToolsAccess(section?.tools.accessConfigured);
+  }, []);
+  const [toolsError, setToolsError] = React.useState<ToolsFieldError | null>(null);
+  // The Tools section this form mounts, for the one thing the form asks of
+  // it: to be read again after the gateway refused this person.
+  const toolsField = React.useRef<AgentToolsFieldHandle | null>(null);
+  // Whether the profile was changed in the form over tool choices made:
+  // they are dropped, and the section says so until a choice is made again.
+  const [toolsDropped, setToolsDropped] = React.useState(false);
+  // How often the profile was changed in the form. Each choosing of a
+  // profile has a Tools section of its own, closed until a person opens it.
+  const [toolsVisit, setToolsVisit] = React.useState(0);
+  // What the notice says of the tool choices of the last save: after a
+  // save that carried them, what the agent's record then holds of them
+  // (while that record is read, that it is being read); the console's
+  // sentence where a refusal of them names no field.
+  const [toolsSaid, setToolsSaid] = React.useState<{ saved: string[] | null; reading: boolean; refusedAs: string | null }>({ saved: null, reading: false, refusedAs: null });
   const { directory, error: directoryError } = useDirectory(api, name);
   const sender = useChangeSender(api, "update", displayName);
   const loadRecord = React.useRef(api.loadRecord);
@@ -748,35 +1013,213 @@ export function EditAgentForm({
         if (!active) return;
         setRecord(value);
         setDraft(editDraftOf(value));
+        // Another record: the choices made against the one before are gone
+        // with it, and so is the section they were judged in.
+        setToolsDraft(null);
+        setToolsError(null);
+        setToolsSection(null);
+        setToolsDropped(false);
       },
       (failure) => { if (active) setLoadError(readFailure(failure)); },
     );
     return () => { active = false; };
-  }, [name]);
+  }, [name, setToolsSection]);
   React.useEffect(() => read(), [read]);
 
   const set = <K extends keyof AgentEditDraft>(key: K, field: IdentityFormField, value: AgentEditDraft[K]) => {
     setDraft((current) => (current ? { ...current, [key]: value } : current));
     setErrors((current) => (current[field] ? { ...current, [field]: undefined } : current));
   };
+  // Another profile in the form is a move, once the form is saved. Tool
+  // choices are made on the rows of one profile (the agent as it stands
+  // on it): choices that are the form's alone are not carried over a
+  // change of the profile, and that is said. The section is another one.
+  const chooseProfile = (profile: string) => {
+    if (record && draft && profile !== draft.profile) {
+      if (toolChoicesDifferFromStored(record.toolOverrides, toolsDraft)) setToolsDropped(true);
+      setToolsDraft(null);
+      setToolsError(null);
+      setToolsSection(null);
+      setToolsVisit((visit) => visit + 1);
+    }
+    set("profile", "profile", profile);
+  };
   const submit = async () => {
     if (!record || !draft) return;
     setErrors({});
+    setToolsError(null);
+    setToolsSaid({ saved: null, reading: false, refusedAs: null });
     const built = updateAgentRequest(record, draft);
     if ("contextError" in built) {
       setErrors({ context: { sentence: built.contextError } });
       return;
     }
-    if (!built.changed) {
-      sender.setResult({ kind: "note", message: "Nothing is changed yet." });
+    // The agent's tool choices, where the form holds any: judged in the
+    // section the Tools field read.
+    // Choices with no read to judge them in (the tools are being read
+    // again, or the read gave no answer) are not saved, and are not left
+    // out in silence either. A section is one to judge them in only if it
+    // was made on the record this form holds, and shows the agent on the
+    // profile this form names: the answer to a read begun on the record
+    // before, or for another profile, is none, whenever it came.
+    const told = toolsSectionNow.current;
+    const judgedIn = told && toolsSectionOfRecord(told, record.specDigest) && toolsSectionOnProfile(told, draft.profile) ? told : null;
+    // A form whose tool choices are what the record holds (it made none, or
+    // made one and took it back) changes nothing of tools, and needs no
+    // section to say so.
+    const tools: ToolsSave = !toolsDraft || !toolChoicesDifferFromStored(record.toolOverrides, toolsDraft)
+      ? { kind: "unchanged" }
+      : judgedIn ? toolsSaveOf(judgedIn, toolsDraft) : { kind: "blocked", why: TOOL_CHOICES_NOT_JUDGED };
+    // A choice that cannot be saved is said, and nothing of the form is
+    // sent without it.
+    if (tools.kind === "blocked") {
+      sender.setResult({ kind: "note", message: tools.why, alert: true });
       return;
     }
-    const answer = await sender.send(built.request);
+    // A choice that only restates the profile goes with a save that changes
+    // something else (the console drops no choice on its own judgment), and
+    // is no save on its own.
+    const carriesTools = tools.kind === "member" || (tools.kind === "restates_profile" && built.changed);
+    const set = (built.request.set ?? {}) as Record<string, unknown>;
+    // A move (the form names another profile) goes in the same update as
+    // the tool choices, where the form holds any: they were made on the
+    // rows of the agent as it would stand on that profile, and the gateway
+    // judges them on it. A move that names no tool choice keeps the stored
+    // choices as they are.
+    const moves = set.profile !== undefined;
+    // Whether the save changes the agent's labels: sets one, or takes one off.
+    const relabels = set.labels !== undefined || set.labels_remove !== undefined;
+    if (!built.changed && !carriesTools) {
+      sender.setResult({ kind: "note", message: tools.kind === "restates_profile" ? TOOL_CHOICES_ONLY_RESTATE : "Nothing is changed yet." });
+      return;
+    }
+    const request = carriesTools ? { ...built.request, set: { ...set, tool_overrides: tools.value } } : built.request;
+    const onlyTools = carriesTools && !built.changed;
+    // Whether the tool choices the save carries are a reset: no choice of the agent's own is left.
+    const reset = carriesTools && toolsDraft !== null && !hasToolOverrides(toolsDraft);
+    // What the page a person has open says of the host's access
+    // configuration, whether or not the save is judged in it: a refused
+    // caller is told that someone else can only where it says that the
+    // host lists an admin.
+    const access = told?.tools.accessConfigured;
+    const answer = await sender.send(request);
+    if (carriesTools && answer.kind === "outcome" && answer.outcome.outcome === "done") {
+      // What the form says of the tool choices is said of what the agent's
+      // record holds after the save, never of what the form sent: the
+      // outcome of a change says nothing of tools, and the gateway stores
+      // no switch that only restates the profile, by a rule that is its
+      // own. So the record is read once more, and until it is the notice
+      // says of tool choices only that the record is being read.
+      setToolsSaid({ saved: null, reading: true, refusedAs: null });
+      const made = answer.outcome.agents.find((agent) => agent.name === name)?.specDigest;
+      const now = await loadRecord.current(name).then((read) => read, () => null);
+      // The record read is this save's only at the digest the save's outcome
+      // names. Another revision (another writer changed the agent between
+      // the save and the read), and an outcome that names no digest, are
+      // compared with nothing: what the record holds or lacks is not said
+      // as this save's doing.
+      const held = now && now.specDigest === made ? now.toolOverrides : null;
+      // A tool the save carried that this record does not hold was left out
+      // by the gateway, whose answer to the save names none. What is said of
+      // it is what the agent's tools say after the save: they are read once
+      // more, and count only at the digest the save's outcome names.
+      const after = api.loadTools && toolsSentNotHeld(tools.value, held).length
+        ? await api.loadTools({ name }).then((read) => (read.kind === "tools" && read.tools.specDigest === made ? read.tools : null), () => null)
+        : null;
+      setToolsSaid({ saved: toolChoicesSavedWords(tools.value, held, record.toolOverrides, toolTitlesOf(told), after), reading: false, refusedAs: null });
+    }
+    if (!carriesTools && moves && hasStoredToolChoices(record.toolOverrides) && answer.kind === "outcome" && answer.outcome.outcome === "done") {
+      // A move that named no tool choice, of an agent that stores some: the
+      // gateway keeps them as they are. That too is said of the record read
+      // after the move, at the digest the move's outcome names, and of no
+      // other.
+      setToolsSaid({ saved: null, reading: true, refusedAs: null });
+      const made = answer.outcome.agents.find((agent) => agent.name === name)?.specDigest;
+      const now = await loadRecord.current(name).then((read) => read, () => null);
+      const held = now && now.specDigest === made ? now.toolOverrides : null;
+      setToolsSaid({ saved: toolChoicesKeptWords(record.toolOverrides, held, toolTitlesOf(told)), reading: false, refusedAs: null });
+    }
     if (answer.kind === "refused") {
-      const fieldError = fieldErrorOf("update", answer.refusal);
+      // The gateway refused this person: for the agent's tools (a choice
+      // the save named, or the stored ones a move or a change of labels
+      // would carry), or for the change itself. What the section read of
+      // this person and this agent before the save is not known to stand
+      // any more, so the section a person has open is read again, here and
+      // not at a person's click: what it offers after a refusal is what the
+      // gateway says now. The choices the form holds stay the form's, and
+      // a section that can no longer send them says so.
+      if (toolsReadOutdatedBy(answer.refusal)) toolsField.current?.readAgain();
+      // A refusal that names the tool choices shows in the Tools section,
+      // at the family it names where it names one, in the console's words
+      // for that refusal. Only a save that carried tool choices is refused
+      // at them.
+      const target = carriesTools ? toolsRefusalTarget("update", answer.refusal.field, tools.value) : null;
+      if (target) {
+        const detail = refusalDetail(answer.refusal);
+        setToolsError({
+          sentence: toolsRefusalWords(answer.refusal, { onlyTools, reset, access }) ?? refusalSentence(answer.refusal),
+          ...(detail ? { detail } : {}),
+          ...(target.unit ? { family: target.unit.id } : {}),
+          ...(target.tool?.name ? { tool: target.tool.name } : {}),
+        });
+        sender.setResult(null);
+        return;
+      }
+      // The gateway's own refusal of this person for the agent's tools
+      // names no field either. A save that carried tool choices is refused
+      // for them: this person may not, or may no longer, change this
+      // agent's tools. It is said at the Tools field, where the choices
+      // were made, with the gateway's own words as the detail.
+      if (carriesTools && toolsAccessRefused(answer.refusal)) {
+        const detail = refusalDetail(answer.refusal);
+        setToolsError({
+          sentence: toolsRefusalWords(answer.refusal, { onlyTools, reset, access }) ?? refusalSentence(answer.refusal),
+          ...(detail ? { detail } : {}),
+        });
+        sender.setResult(null);
+        return;
+      }
+      // A move the host's rules deny is refused by its class, with no
+      // field: the gateway's refusal of a class names none. It belongs at
+      // the field the person changed, and is placed there by that class.
+      const deniedMove = moves && answer.refusal.kind === "change_denied" && !answer.refusal.field && answer.refusal.data.change === "profile";
+      // So is a change of a label the host's rules decide by, which they
+      // refuse with no field: by its class (`authority`), or because only
+      // a person's decision sets such a label. It belongs at the Labels
+      // field, where the person made it, also where the save carried tool
+      // choices beside it. They are not what was refused.
+      const deniedLabels = relabels && !answer.refusal.field
+        && ((answer.refusal.kind === "change_denied" && answer.refusal.data.change === "authority") || answer.refusal.kind === "authority_field_needs_approval");
+      // Where the refusal names the label that needs a person's decision,
+      // the sentence names it as one the agent would carry after the save:
+      // the gateway names such a label, which may be one the person did
+      // not touch, so the sentence gives no advice about it.
+      const labelWords = deniedLabels ? labelNeedsDecisionWords(answer.refusal) : null;
+      const labelsSaid: Said = labelWords ? { ...saidOf(answer.refusal), sentence: labelWords } : saidOf(answer.refusal);
+      // A move or a change of labels of an agent that stores tool choices,
+      // which the gateway does not put to a decision for this person, is
+      // refused at the member it was sent in. It is said at that field, in
+      // the console's sentence for it and not in the kind's own, which
+      // speaks of a team with nobody to ask.
+      const carriedWords = toolChoicesCarriedRefusalWords(answer.refusal, { relabel: relabels, access });
+      const atField = fieldErrorOf("update", answer.refusal);
+      const fieldError = (atField && answer.refusal.field && carriedWords ? withSentence(atField, carriedWords) : atField)
+        ?? (deniedMove ? { profile: saidOf(answer.refusal) } : deniedLabels ? { labels: labelsSaid } : null);
       if (fieldError) {
         setErrors(fieldError);
         sender.setResult(null);
+      } else if (carriesTools) {
+        // A refusal of the tool choices that names no field of them is the
+        // form's own notice, in the console's words where it has them.
+        setToolsSaid({ saved: null, reading: false, refusedAs: toolsRefusalWords(answer.refusal, { onlyTools, reset, access }) });
+      } else if (hasStoredToolChoices(record.toolOverrides)) {
+        // A save that carried no tool choice, of an agent that stores some,
+        // refused as a change of tools: the change would have carried the
+        // stored choices with it. The notice says that they are the reason.
+        // A save that changed the agent's labels, with a move or without
+        // one, is said in the labels' sentence: a reset does not settle
+        // the change of the labels.
+        setToolsSaid({ saved: null, reading: false, refusedAs: toolChoicesCarriedRefusalWords(answer.refusal, { relabel: relabels, access }) });
       }
     }
   };
@@ -788,10 +1231,52 @@ export function EditAgentForm({
   const ready = record && draft && directory;
   const failed = loadError ?? directoryError;
   // A profile change is its own change under its own rules: the gateway
-  // says what it would get, and a refusal of it shows at the profile.
-  const profilePlan = useProfilePlan(api, record, draft?.profile ?? "");
+  // says what it would get, and a refusal of it shows at the profile. The
+  // question is asked of what the save will send: where the form holds
+  // tool choices of its own beside the move, of the move and those choices
+  // together. A planned refusal that names the tool choices is the Tools
+  // section's, in the console's words for it; every other is the profile's.
+  const plannedTools = record && draft && toolsDraft && draft.profile !== record.profile && toolChoicesDifferFromStored(record.toolOverrides, toolsDraft)
+    ? toolChoicesAsSent(toolsDraft)
+    : null;
+  const profilePlan = useProfilePlan(api, record, draft?.profile ?? "", plannedTools);
+  // Whether the tool choices the plan was asked with are a reset.
+  const plannedReset = plannedTools !== null && toolsDraft !== null && !hasToolOverrides(toolsDraft);
   const planned = profilePlan?.kind === "plan" ? planWords(profilePlan.plan) : null;
-  const profileError = errors.profile ?? (profilePlan?.kind === "refused" ? saidOf(profilePlan.refusal) : undefined);
+  const planRefusal = profilePlan?.kind === "refused" ? profilePlan.refusal : null;
+  const planToolsTarget = planRefusal && plannedTools ? toolsRefusalTarget("update", planRefusal.field, plannedTools) : null;
+  const planToolsDetail = planRefusal && planToolsTarget ? refusalDetail(planRefusal) : null;
+  const planToolsError: ToolsFieldError | null = planRefusal && planToolsTarget
+    ? {
+      sentence: toolsRefusalWords(planRefusal, { onlyTools: false, reset: plannedReset, access: toolsAccess }) ?? refusalSentence(planRefusal),
+      ...(planToolsDetail ? { detail: planToolsDetail } : {}),
+      ...(planToolsTarget.unit ? { family: planToolsTarget.unit.id } : {}),
+      ...(planToolsTarget.tool?.name ? { tool: planToolsTarget.tool.name } : {}),
+    }
+    : null;
+  // The plan of a move that names no tool choice, of an agent that stores
+  // some, refused as a change of tools: the stored choices are the reason,
+  // and the line at the profile says so before the save.
+  const planCarriedWords = planRefusal && !plannedTools && record && hasStoredToolChoices(record.toolOverrides)
+    ? toolChoicesCarriedRefusalWords(planRefusal, { access: toolsAccess })
+    : null;
+  // The plan of a move with tool choices of the form's own (a reset is one), refused as a change of tools with no
+  // field of them: the line at the profile says it in the words the save's notice would, before the save.
+  const planOwnWords = planRefusal && plannedTools && !planToolsTarget
+    ? toolsRefusalWords(planRefusal, { onlyTools: false, reset: plannedReset, access: toolsAccess })
+    : null;
+  const planSaid = planRefusal && !planToolsTarget ? saidOf(planRefusal) : undefined;
+  const planToolsWords = planCarriedWords ?? planOwnWords;
+  // A plan the gateway refused this person (their right on the agent's
+  // tools, or a change of tools it does not put to a decision for them)
+  // says the same of the Tools section a person has open as a refused save
+  // does: what it read before no longer stands. It is read again, once
+  // for each such answer, and offers what the gateway says now. Nothing
+  // was saved, and the choices the form holds stay the form's.
+  React.useEffect(() => {
+    if (planRefusal && toolsReadOutdatedBy(planRefusal)) toolsField.current?.readAgain();
+  }, [planRefusal]);
+  const profileError = errors.profile ?? (planSaid && planToolsWords ? { ...planSaid, sentence: planToolsWords } : planSaid);
   return (
     <form
       className="identity-form"
@@ -852,16 +1337,42 @@ export function EditAgentForm({
             <Field field="profile" label="Profile" hint="A new profile moves the agent to that profile's model and tools, on the same conversation." error={profileError}>
               {(ids) => (
                 <>
-                  <ProfilePicker directory={directory} value={draft.profile} onChange={(profile) => set("profile", "profile", profile)} verdicts={false} {...ids} />
+                  <ProfilePicker directory={directory} value={draft.profile} onChange={chooseProfile} verdicts={false} {...ids} />
                   {planned && profilePlan?.kind === "plan" ? (
                     <span className="identity-form__plan" role="status" data-testid="identity-profile-plan" data-plan={profilePlan.plan.outcome}>
                       <StatusPill tone={VERDICT_TONE[planned.tone]} variant="quiet">{planned.label}</StatusPill>
                       <span>{planned.line}</span>
+                      {plannedTools ? (
+                        <span data-testid="identity-profile-plan-covers">
+                          {plannedReset
+                            ? "Asked for the move together with the reset of this agent's own tool choices."
+                            : "Asked for the move together with the tool choices this form holds."}
+                        </span>
+                      ) : null}
                     </span>
                   ) : null}
                 </>
               )}
             </Field>
+            {/* The agent's tools, where the gateway serves their read; and its own choices, where the gateway lets the caller. */}
+            {api.loadTools ? (
+              <AgentToolsField
+                loadTools={api.loadTools}
+                subject={{ kind: "agent", name, record, profile: draft.profile, visit: toolsVisit }}
+                draft={toolsDraft}
+                error={toolsError ?? planToolsError ?? undefined}
+                dropped={toolsDropped}
+                onDraft={(next) => {
+                  setToolsDraft(next);
+                  // A refusal shown here was of the save before this choice.
+                  setToolsError(null);
+                  setToolsDropped(false);
+                }}
+                onSection={setToolsSection}
+                onReloadAgent={reload}
+                handle={toolsField}
+              />
+            ) : null}
             <Field field="peers" label="Peers" hint="The agents it can message." error={errors.peers}>
               {(ids) => <PeerPicker directory={directory} value={draft.peers} exclude={name} onChange={(peers) => set("peers", "peers", peers)} describedBy={ids.describedBy} />}
             </Field>
@@ -956,6 +1467,9 @@ export function EditAgentForm({
           onRetry={() => void submit()}
           onWithdraw={() => void sender.withdraw()}
           onReload={reload}
+          refusedAs={toolsSaid.refusedAs}
+          savedLines={toolsSaid.saved}
+          savedReading={toolsSaid.reading ? TOOL_CHOICES_SAVED_READING : null}
         />
       ) : null}
       <div className="cc-btn-row identity-form__actions">
@@ -1379,7 +1893,7 @@ export function PendingIdentityRequests({ api }: { api: IdentityChangesApi }): R
     else if (answer.kind === "failed") setError({ sentence: "The console got no answer. The request may still be open.", detail: answer.message });
   };
   return (
-    <section className="identity-pending" aria-label="Requests waiting for a decision" data-testid="identity-pending">
+    <section className="identity-pending" aria-label="Requests waiting for approval" data-testid="identity-pending">
       {api.pending.map((entry) => (
         <Notice
           key={entry.requestId}
@@ -1389,9 +1903,9 @@ export function PendingIdentityRequests({ api }: { api: IdentityChangesApi }): R
           testId={`identity-pending:${entry.name}`}
           action={<Button size="sm" disabled={busy === entry.requestId} onClick={() => void withdraw(entry.requestId)} data-testid={`identity-pending-withdraw:${entry.name}`}>Withdraw request</Button>}
         >
-          <span className="identity-notice__title">{CHANGE_WORDS[entry.change]}: {entry.name} waits for a person's decision</span>
+          <span className="identity-notice__title">{CHANGE_WORDS[entry.change]}: {entry.name} is waiting for a person's approval</span>
           <span className="identity-notice__line">
-            Nothing has changed yet. The decision is open until {formatAbsoluteTime(entry.deadlineMs)} (<Countdown to={entry.deadlineMs} />).
+            Nothing has changed yet. It is waiting for approval until {formatAbsoluteTime(entry.deadlineMs)} (<Countdown to={entry.deadlineMs} />).
           </span>
         </Notice>
       ))}

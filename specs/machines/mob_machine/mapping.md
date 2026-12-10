@@ -10,7 +10,7 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 ### Code Anchors
 - `mob_handle_surface` (machine `MobMachine`): `crates/meerkat-mob/src/runtime/handle.rs` — identity-first public MobMachine handle surface for ensure member, reconcile, and member command routing
 - `mob_actor_authority` (machine `MobMachine`): `crates/meerkat-mob/src/runtime/actor.rs` — MobMachine actor authority and command execution for wire, unwire, spawn, ensure member, reconcile, observe runtime, submit work, retire, recover durable incarnations, complete, mark completed, stop/stopped, resume, force cancel, subscribe events, shutdown, classify exact autonomous shutdown interruption versus terminal retirement anchors and kept durable runs, destroy, terminalized member, record operator action provenance, flow, run, create frame seed, create loop seed, project frame phase, project loop state, orchestrator, coordinator, cleanup, append failure ledger, escalate supervisor, peer, progress, notices, kickoff pending/replay and resolve started/callback pending/failed/clear, wiring graph, and session binding
-- `mob_owner_bridge_cleanup_authority` (machine `MobMachine`): `crates/meerkat-mob-mcp/src/lib.rs` — MobMachine owner bridge session cleanup authority for owner bridge cleanup requires owner and implicit delegation requires owner invariants
+- `mob_owner_bridge_cleanup_authority` (machine `MobMachine`): `crates/meerkat-mob-mcp/src/lib.rs` — MobMachine owner bridge session cleanup authority for owner bridge cleanup requires owner, implicit delegation requires owner and owner archive cleanup cleared requires owed cleanup invariants, and for the host's clear owner archive cleanup
 - `mob_coordination_board_authority` (machine `MobMachine`): `crates/meerkat-mob/src/coordination.rs` — MobMachine coordination board authority: record work intent, record resource claim, update coordination work intent status planned active blocked completed cancelled, update coordination resource claim status active released expired cancelled, observe coordination resource claim overlap, and the recorded/status-changed/overlap-observed coordination effects
 - `mob_operator_admission_authority` (machine `MobMachine`): `crates/meerkat-mob-mcp/src/agent_tools.rs` — MobMachine operator-admission authority for the mob tool surface: resolve create mob admission from the create-mobs capability observation and resolve profile mutation admission from the mutate-profiles capability observation, emitting the create-mob and profile-mutation admission resolved verdicts the surface mirrors (denied -> access denied)
 - `mob_membership_classifier_authority` (machine `MobMachine`): `crates/meerkat-mob/src/runtime/actor.rs` — MobMachine membership and runtime-incarnation classifiers owned by the actor: probe member admission duplicate, admitted or refused as an identity entry's name without entry custody from machine-owned binding, pending-spawn and entry state; compute respawn generation successor; reconcile desired workers to spawn retain or retire against current bindings, never an identity entry, emitting member spawn required, member retain required, and member retire required; set and observe external member rebind capability available or unavailable; classify turn timeout disposition detached canceled or retryable; and seed orphan budget once at startup, emitting the member admission probed, respawn generation computed, external member rebind capability, and turn timeout disposition classified effects
@@ -25,18 +25,21 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `mob_identity_entry_respawn_authority` (machine `MobMachine`): `crates/meerkat-mob/src/runtime/actor.rs` — MobMachine refuses a fresh-life respawn of an identity entry's member in every phase an entry lives in, realized by the actor: the respawn routes on that verdict, respawning an entry's member on its own session, and the retire-then-spawn admission answers the refusal typed, emitting the respawn refused effect
 - `mob_rotation_target_authority` (machine `MobMachine`): `crates/meerkat-mob/src/runtime/actor/dormant_seat.rs` — MobMachine rotation targets realized by the actor: a same-session successor starts its retirement archive-only on the member's kept binding with its rotation recorded in one step, and its terminal seats the next incarnation Dormant on the same session after the shell released the runtime and kept the session; a restart records a rotation again from its retirement's start row and re-drives it; the intent and its target are recorded together, and a same-session rotation keeps its binding
 - `mob_scoped_release_authority` (machine `MobMachine`): `crates/meerkat-mob/src/runtime/actor/member_wake.rs` — MobMachine scoped member release realized by the actor: a release scoped to a member incarnation that is not the current one on its session is classified stale and releases nothing
+- `mob_member_release_close_authority` (machine `MobMachine`): `crates/meerkat-mob/src/runtime/actor/member_wake.rs` — MobMachine member release close realized by the actor: the incarnation whose registration a release closes is marked as closing in the step that starts the close, no runtime retire is routed to it while the mark stands, and the close's commit reports its end, a closed registration making the member dormant whatever a release of that registration would be answered by then and a close that closed nothing ending the mark alone
+- `mob_placed_retirement_quiesce_authority` (machine `MobMachine`): `crates/meerkat-mob/src/runtime/actor/retirement_io.rs` — MobMachine placed member retirement quiesce realized by the actor: the retiring incarnation of a host-owned member is marked as requested in the step that starts the stage that asks its host to quiesce it, the step that ends the stage records how the quiesce ended, and the arms that authorize that member's trust cleanups require the recorded outcome
 - `mob_flow_fault_topology_escalation_authority` (machine `MobMachine`): `crates/meerkat-mob/src/runtime/flow.rs` — MobMachine flow-step fault, topology-edge, and supervisor-escalation classifiers owned by the flow engine: classify step output fault retry or terminal malformed json into a step fault disposition; evaluate topology edge rule allow deny or default into a policy decision verdict; and escalate to supervisor target found with a real supervisor identity or no eligible target, emitting the step output fault classified, topology edge verdict resolved, supervisor escalation requested, and supervisor escalation failed effects
 
 ### Scenarios
 - `coordination-board-records-and-overlap` — record coordination work intent and resource claim, update coordination work intent and resource claim status across planned active blocked completed cancelled released expired, and observe coordination resource claim overlap with recomputed revision and event sequence
 - `spawn-work-terminal` — member spawn, ensure member, reconcile, runtime-ready observation, work submission, and terminal work closure
 - `retire-recover-destroy` — member retires, the retire of an absent identity is answered in every phase, durable incarnation recovery preserves monotone identity history, stops/stopped, resumes, shuts down, and destroys cleanly
+- `explicit-resume-records-held-member-dormant` — In a running or stopped mob, a resume that finds a marked live member without a session records it dormant and emits the owner-ended effect. Repeating the input leaves the state unchanged and emits nothing (meerkat-mob test a_marked_live_member_the_resume_found_without_a_session_is_recorded_dormant_and_stays_held).
 - `member-custody-degraded` — a mob start that cannot restore a seated member's custody for a cause of the member's own records the member degraded (the restore and its cause) in every live phase, a later record replaces the cause, a re-attempt that restores it resolves the record, a record for an unseated identity or in a destroyed mob changes nothing, and an ended seat or a destroy takes the record (crates/meerkat-machine-schema/tests/mob_machine_member_custody_region.rs)
 - `wiring-and-session-binding` — wire and unwire members, enforce known identity for session bindings, expose pending spawn, member session binding changed, and wiring lifecycle notices
 - `flow-and-run-lifecycle` — run flow, start flow, create run, create frame seed, create loop seed, project frame phase, project loop state, start run, complete flow, finish run, mark completed, kickoff resolve started or failed, kickoff clear, flow terminalized, and force cancel running work
 - `event-subscriptions-and-notices` — subscribe agent, all agent, and mob events; emit member, run, flow, progress, terminal, and wiring notices
 - `orchestrator-coordinator-cleanup` — initialize, stop, resume, and destroy orchestrator; bind or unbind coordinator; begin and finish cleanup; notify coordinator and escalate supervisor
-- `owner-bridge-cleanup` — bind owner bridge session, owner bridge cleanup requires owner, implicit delegation requires owner, and recover owner bridge session authority for archive cleanup
+- `owner-bridge-cleanup` — bind owner bridge session, owner bridge cleanup requires owner, implicit delegation requires owner, and recover owner bridge session authority for archive cleanup; clear owner archive cleanup by the host, owner archive cleanup cleared requires owed cleanup, and recover owner archive cleanup cleared
 - `operator-provenance-and-peer-input` — record operator action provenance, trust operation peer, admit peer input, append failure ledger, surface peer-exposed member inputs, and resolve operator create mob admission and profile mutation admission verdicts the tool surface mirrors
 - `membership-admission-respawn-reconcile-rebind-timeout` — probe member admission duplicate or admitted, compute respawn generation, reconcile desired members to spawn retain or retire emitting member spawn required member retain required and member retire required, set and observe external member rebind capability available or unavailable, classify turn timeout disposition detached canceled or retryable, and seed orphan budget
 - `flow-fault-topology-supervisor-escalation` — classify step output fault retry or terminal malformed json into a step fault disposition, evaluate topology edge rule allow deny or default into a policy decision verdict resolved, and escalate to supervisor target found with eligible supervisor identity or no eligible target emitting supervisor escalation requested or failed
@@ -2623,6 +2626,12 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `RevokeHost`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `RevokeHostNotRunningStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `RevokeHostNotRunningCompleted`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `RecoverOrdinaryHostBindRequestRunning`
@@ -6168,6 +6177,186 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `RecoverIdentityLifeResetsDestroyed`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
+- `ResolvePeerWakeAdmissionRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `BeginMemberReleaseCloseRunning`
+  - anchors: `mob_member_release_close_authority`
+  - scenarios: (unclaimed)
+- `BeginMemberReleaseCloseStopped`
+  - anchors: `mob_member_release_close_authority`
+  - scenarios: (unclaimed)
+- `BeginMemberReleaseCloseCompleted`
+  - anchors: `mob_member_release_close_authority`
+  - scenarios: (unclaimed)
+- `ResolveMemberReleaseClosedRunning`
+  - anchors: `mob_member_release_close_authority`
+  - scenarios: (unclaimed)
+- `ResolveMemberReleaseClosedStopped`
+  - anchors: `mob_member_release_close_authority`
+  - scenarios: (unclaimed)
+- `ResolveMemberReleaseClosedCompleted`
+  - anchors: `mob_member_release_close_authority`
+  - scenarios: (unclaimed)
+- `ResolveMemberReleaseClosedStaleRunning`
+  - anchors: `mob_member_release_close_authority`
+  - scenarios: (unclaimed)
+- `ResolveMemberReleaseClosedStaleStopped`
+  - anchors: `mob_member_release_close_authority`
+  - scenarios: (unclaimed)
+- `ResolveMemberReleaseClosedStaleCompleted`
+  - anchors: `mob_member_release_close_authority`
+  - scenarios: (unclaimed)
+- `ResolveMemberReleaseClosedStaleDestroyed`
+  - anchors: `mob_member_release_close_authority`
+  - scenarios: (unclaimed)
+- `EndMemberReleaseCloseRunning`
+  - anchors: `mob_member_release_close_authority`
+  - scenarios: (unclaimed)
+- `EndMemberReleaseCloseStopped`
+  - anchors: `mob_member_release_close_authority`
+  - scenarios: (unclaimed)
+- `EndMemberReleaseCloseCompleted`
+  - anchors: `mob_member_release_close_authority`
+  - scenarios: (unclaimed)
+- `EndMemberReleaseCloseDestroyed`
+  - anchors: `mob_member_release_close_authority`
+  - scenarios: (unclaimed)
+- `ClearOwnerArchiveCleanupRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClearOwnerArchiveCleanupNothingToClear`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `RecoverOwnerArchiveCleanupClearedRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClearOwnerArchiveCleanupLifecycleQuiescing`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `MarkMemberOperationOwnerEndedRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `MarkMemberOperationOwnerEndedNoChange`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `UnmarkMemberOperationOwnerEndedRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `UnmarkMemberOperationOwnerEndedNoChange`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ReleaseMemberOperationOwnerRecorded`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ReleaseMemberOperationOwnerNothingRecorded`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `RecoverMemberOperationOwnerEndedRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `RecoverMemberReleasedFromOperationOwnerRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `RecoverMemberOperationOwnerEndNotAppliedRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `RecoverMemberSessionBindingFreshOwnerEndedRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `RecoverMemberSessionBindingReplacingOwnerEndedRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `RecoverMemberSessionBindingAlreadyCurrentOwnerEndedRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `RecoverMemberSeatBeganRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyMemberLiveMaterializationOperationOwnerEndedRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `WakeMemberOperationOwnerEndedRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `MarkMemberOperationOwnerEndedStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `MarkMemberOperationOwnerEndedNoChangeStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `UnmarkMemberOperationOwnerEndedStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `UnmarkMemberOperationOwnerEndedNoChangeStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ReleaseMemberOperationOwnerRecordedStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ReleaseMemberOperationOwnerNothingRecordedStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `MarkMemberOperationOwnerEndedCompleted`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `MarkMemberOperationOwnerEndedNoChangeCompleted`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `UnmarkMemberOperationOwnerEndedCompleted`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `UnmarkMemberOperationOwnerEndedNoChangeCompleted`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ReleaseMemberOperationOwnerRecordedCompleted`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ReleaseMemberOperationOwnerNothingRecordedCompleted`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `RecoverMemberOperationOwnerEndedCompleted`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `RecoverMemberReleasedFromOperationOwnerCompleted`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `RecoverMemberOperationOwnerEndNotAppliedCompleted`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `AuthorizeExplicitResumeMemberOperationOwnerEndedRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `AuthorizeExplicitResumeMemberOperationOwnerEndedStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `RecoverMemberSeatBeganCompleted`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `RecordExplicitResumeMemberOperationOwnerEndedDormantRunning`
+  - anchors: (unclaimed)
+  - scenarios: `explicit-resume-records-held-member-dormant`
+- `RecordExplicitResumeMemberOperationOwnerEndedDormantNoChangeRunning`
+  - anchors: (unclaimed)
+  - scenarios: `explicit-resume-records-held-member-dormant`
+- `RecordExplicitResumeMemberOperationOwnerEndedDormantStopped`
+  - anchors: (unclaimed)
+  - scenarios: `explicit-resume-records-held-member-dormant`
+- `RecordExplicitResumeMemberOperationOwnerEndedDormantNoChangeStopped`
+  - anchors: (unclaimed)
+  - scenarios: `explicit-resume-records-held-member-dormant`
+- `BeginPlacedMemberRetirementQuiesceRunning`
+  - anchors: `mob_placed_retirement_quiesce_authority`
+  - scenarios: (unclaimed)
+- `BeginPlacedMemberRetirementQuiesceStopped`
+  - anchors: `mob_placed_retirement_quiesce_authority`
+  - scenarios: (unclaimed)
+- `ResolvePlacedMemberRetirementQuiesceRunning`
+  - anchors: `mob_placed_retirement_quiesce_authority`
+  - scenarios: (unclaimed)
+- `ResolvePlacedMemberRetirementQuiesceStopped`
+  - anchors: `mob_placed_retirement_quiesce_authority`
+  - scenarios: (unclaimed)
 
 ### Effects
 - `HoldMemberRunStarts`
@@ -6788,6 +6977,33 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `ExternalPeerReciprocalTrustRemovalRequested`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
+- `PeerWakeAdmissionResolved`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `OwnerArchiveCleanupCleared`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `MemberOperationOwnerEndedMarked`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `MemberOperationOwnerEndedUnmarked`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `MemberReleasedFromOperationOwner`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `SessionProvisionOperationOwnerEnded`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `MemberLiveMaterializationOperationOwnerEnded`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `MemberWakeRefusedOperationOwnerEnded`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ExplicitResumeMemberOperationOwnerEnded`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
 
 ### Invariants
 - `stopped_mob_holds_member_run_starts`
@@ -6868,6 +7084,9 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `implicit_delegation_requires_cleanup`
   - anchors: `mob_owner_bridge_cleanup_authority`
   - scenarios: `owner-bridge-cleanup`
+- `owner_archive_cleanup_cleared_requires_owed_cleanup`
+  - anchors: `mob_owner_bridge_cleanup_authority`
+  - scenarios: `owner-bridge-cleanup`
 - `placement_never_targets_half_bound_host`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
@@ -6911,6 +7130,9 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `placed_completion_custody_is_input_and_sequence_injective`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `kickoff_starting_excludes_pending_and_cancelled`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `placed_kickoff_custody_sets_are_disjoint`
@@ -6993,6 +7215,9 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - scenarios: (unclaimed)
 - `attempt_and_epoch_follow_the_phase`
   - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `release_closing_follows_the_phase`
+  - anchors: `mob_member_release_close_authority`
   - scenarios: (unclaimed)
 - `only_a_running_mob_wakes`
   - anchors: (unclaimed)

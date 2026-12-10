@@ -66,6 +66,37 @@ where
         agent.run_consent_attempts = Default::default();
         Self { agent }
     }
+
+    fn start_counting(
+        &mut self,
+        entry: crate::lifecycle::RuntimeExecutionKind,
+    ) -> crate::ModelRequestCounter {
+        let warm = self
+            .agent
+            .run_usage_suspended_run
+            .as_ref()
+            .filter(|run| run.callback_results_applied);
+        let counter = if let Some(warm) = warm {
+            warm.model_request_counter
+                .clone()
+                .unwrap_or_else(crate::ModelRequestCounter::unobserved)
+        } else {
+            let session = &self.agent.session;
+            if let Some(Message::ToolResults { results, .. }) =
+                crate::pending_continuation::last_non_entry_message(session.messages())
+                // A prompt after ordinary tool history is a new run. A pending
+                // tool round or applied callback without a warm account is not.
+                && (entry == crate::lifecycle::RuntimeExecutionKind::ResumePending
+                    || session.tail_contains_applied_callback(results).unwrap_or(true))
+            {
+                crate::ModelRequestCounter::unobserved()
+            } else {
+                crate::ModelRequestCounter::default()
+            }
+        };
+        self.agent.run_model_request_counter = Some(counter.clone());
+        counter
+    }
 }
 
 impl<C, T, S> Drop for WorkAuthorizationRunScope<'_, C, T, S>
@@ -75,6 +106,7 @@ where
     S: AgentSessionStore + ?Sized,
 {
     fn drop(&mut self) {
+        self.agent.run_model_request_counter = None;
         let closed = std::mem::take(&mut self.agent.tool_dispatch_context);
         self.agent.run_consent_attempts = Default::default();
         // The admitting run closed (returned, failed or was dropped): its
@@ -384,6 +416,13 @@ fn runtime_execution_snapshot(
     })
 }
 
+/// Only the session runtime can take evidence of a runtime-dispatched turn;
+/// a standalone caller gets the same projection for its own calls.
+pub(super) struct RunTerminalFailureWitness {
+    runtime_dispatched: bool,
+    result: Result<crate::TurnErrorMetadata, AgentError>,
+}
+
 fn validate_runtime_terminal_run_id(
     started_run_id: &crate::lifecycle::RunId,
     terminal_run_id: Option<&crate::lifecycle::RunId>,
@@ -537,6 +576,22 @@ where
                     message: format!("invalid turn-scoped deferred tool authorities: {error}"),
                 })?
                 .unwrap_or_default();
+            let output_form_required = dispatch_context
+                .remove(crate::service::TURN_OUTPUT_FORM_REQUIRED_CONTEXT_KEY)
+                .map(serde_json::from_value::<bool>)
+                .transpose()
+                .map_err(|error| ToolScopeStageError::Owner {
+                    message: format!("invalid turn-scoped output form requirement: {error}"),
+                })?
+                .unwrap_or(false);
+            let answers_operator_prompt = dispatch_context
+                .remove(crate::service::TURN_ANSWERS_OPERATOR_PROMPT_CONTEXT_KEY)
+                .map(serde_json::from_value::<bool>)
+                .transpose()
+                .map_err(|error| ToolScopeStageError::Owner {
+                    message: format!("invalid turn-scoped operator prompt entry: {error}"),
+                })?
+                .unwrap_or(false);
             let allow = overlay
                 .allowed_tools
                 .map(|tools| tools.into_iter().collect::<HashSet<_>>());
@@ -552,9 +607,13 @@ where
             )?;
             self.turn_tool_dispatch_metadata = dispatch_context;
             self.turn_tool_choice_plan = overlay.tool_choice_plan;
+            self.turn_output_form_required = output_form_required;
+            self.turn_answers_operator_prompt = answers_operator_prompt;
         } else {
             self.turn_tool_dispatch_metadata.clear();
             self.turn_tool_choice_plan.clear();
+            self.turn_output_form_required = false;
+            self.turn_answers_operator_prompt = false;
             handle.clear_turn_overlay()?;
         }
         Ok(())
@@ -632,6 +691,7 @@ where
         self.runtime_started_run_id = None;
         self.run_start_input_ids.clear();
         self.pending_resumed_round = None;
+        self.pending_resumed_no_action = None;
         self.round_commits = Default::default();
     }
 
@@ -643,7 +703,7 @@ where
     /// Whether the runtime turn authority ended the current run as a
     /// hard-failure terminal: the exit the session layer commits from the
     /// run's latest checkpoint as a machine terminal failure, by the same
-    /// classification as [`Self::record_runtime_terminal_failure_witness`].
+    /// classification as [`Self::record_terminal_failure_witness`].
     /// False outside a runtime-backed run and when the authority cannot be
     /// read.
     pub(super) fn runtime_turn_ended_in_hard_failure(&self) -> bool {
@@ -675,50 +735,68 @@ where
         })
     }
 
-    fn record_runtime_terminal_failure_witness(&mut self, error: &AgentError) {
+    fn record_terminal_failure_witness(&mut self, error: AgentError) -> AgentError {
+        use crate::error::LlmProviderErrorCause::EmptyProviderResponse;
+
+        let witness = self.project_terminal_failure_witness(&error).transpose();
+        // Only the final attempt of this admitted run may refine the returned
+        // terminal. A missing or rejected witness leaves the original error alone.
+        let completed_empty = matches!(
+            (&witness, error.primary_error()),
+            (Some(Ok(metadata)), AgentError::TerminalFailure { outcome, cause_kind, .. })
+                if *cause_kind == crate::TurnTerminalCauseKind::RetryExhausted
+                    && metadata.kind == *cause_kind
+                    && metadata.outcome == Some(*outcome)
+                    && metadata.provider_error_cause() == Some(EmptyProviderResponse)
+        );
+        self.runtime_terminal_failure_witness = witness.map(|result| RunTerminalFailureWitness {
+            runtime_dispatched: self.runtime_execution_kind.is_some(),
+            result,
+        });
+        if completed_empty {
+            AgentError::EmptyProviderResponse {
+                error: Box::new(error),
+            }
+        } else {
+            error
+        }
+    }
+
+    fn project_terminal_failure_witness(
+        &self,
+        error: &AgentError,
+    ) -> Result<Option<crate::TurnErrorMetadata>, AgentError> {
         use crate::generated::terminal_surface_mapping::{SurfaceResultClass, classify_terminal};
 
         let Some(started_run_id) = self.runtime_started_run_id.as_ref() else {
-            return;
+            return Ok(None);
         };
-        if self.runtime_execution_kind.is_none() {
-            return;
-        }
-        let Some(turn_state_handle) = self.turn_state_handle.as_deref() else {
-            return;
+        let Some(handle) = self.turn_state_handle.as_deref() else {
+            return Ok(None);
         };
-        let snapshot = match runtime_execution_snapshot(turn_state_handle, self.applied_cursor) {
-            Ok(snapshot) => snapshot,
-            Err(error) => {
-                self.runtime_terminal_failure_witness = Some(Err(AgentError::InternalError(
-                    format!("failed to project the exact runtime turn terminal witness: {error}"),
-                )));
-                return;
-            }
-        };
+        let snapshot =
+            runtime_execution_snapshot(handle, self.applied_cursor).map_err(|error| {
+                AgentError::InternalError(format!(
+                    "failed to project the exact runtime turn terminal witness: {error}"
+                ))
+            })?;
         if !snapshot.turn_terminal
             || !matches!(
                 classify_terminal(&snapshot.terminal_outcome, snapshot.terminal_cause_kind),
                 SurfaceResultClass::HardFailure
             )
         {
-            return;
+            return Ok(None);
         }
-        if let Err(error) =
-            validate_runtime_terminal_run_id(started_run_id, snapshot.terminal_run_id.as_ref())
-        {
-            self.runtime_terminal_failure_witness = Some(Err(error));
-            return;
-        }
-        let Some(cause_kind) = snapshot
+        validate_runtime_terminal_run_id(started_run_id, snapshot.terminal_run_id.as_ref())?;
+        let cause_kind = snapshot
             .terminal_cause_kind
             .filter(|cause| cause.is_specific_failure_cause())
-        else {
-            self.runtime_terminal_failure_witness = Some(Err(AgentError::InternalError(
-                "generated hard-failure terminal omitted a specific terminal cause".to_string(),
-            )));
-            return;
-        };
+            .ok_or_else(|| {
+                AgentError::InternalError(
+                    "generated hard-failure terminal omitted a specific terminal cause".to_string(),
+                )
+            })?;
         let mut metadata = self
             .terminal_error_metadata
             .clone()
@@ -731,11 +809,10 @@ where
                 )
             });
         if metadata.kind != cause_kind || metadata.outcome != Some(snapshot.terminal_outcome) {
-            self.runtime_terminal_failure_witness = Some(Err(AgentError::InternalError(format!(
+            return Err(AgentError::InternalError(format!(
                 "runtime terminal error disagreed with generated terminal truth: supplied=({:?}, {:?}), generated=({:?}, {cause_kind:?})",
                 metadata.outcome, metadata.kind, snapshot.terminal_outcome
-            ))));
-            return;
+            )));
         }
         // Preserve concrete diagnostic fidelity (provider/model/retryability)
         // while pinning every authority field and the durable RunFailed detail
@@ -754,16 +831,37 @@ where
         {
             metadata.reason = crate::event::AgentErrorReason::from_agent_error(error);
         }
-        self.runtime_terminal_failure_witness = Some(Ok(metadata));
+        Ok(Some(metadata))
     }
 
     /// Take the exact failed-but-applied runtime-turn witness produced by the
-    /// most recent run call. Direct callers keep their original `AgentError`;
-    /// the session runtime consumes this sidecar immediately after the call.
+    /// most recent run call. This also retains the provider's attempt details
+    /// when the returned error identifies a completed empty response. The
+    /// session runtime consumes this sidecar immediately after the call.
     pub fn take_runtime_terminal_failure_witness(
         &mut self,
     ) -> Result<Option<crate::TurnErrorMetadata>, AgentError> {
-        self.runtime_terminal_failure_witness.take().transpose()
+        self.runtime_terminal_failure_witness
+            .take_if(|witness| witness.runtime_dispatched)
+            .map(|witness| witness.result)
+            .transpose()
+    }
+
+    /// Take the last standalone run's hard-failure metadata, including the
+    /// final provider attempt's [`cause`](crate::TurnErrorMetadata::provider_error_cause).
+    /// The turn authority's terminal must match the run that actually started.
+    /// A projection mismatch is an error, not evidence for another run.
+    ///
+    /// Read this after the run returns and before the next run. A success,
+    /// failure before run admission, or a second read yields `Ok(None)`.
+    /// This never consumes a runtime-dispatched turn's commit witness.
+    pub fn take_standalone_terminal_failure_witness(
+        &mut self,
+    ) -> Result<Option<crate::TurnErrorMetadata>, AgentError> {
+        self.runtime_terminal_failure_witness
+            .take_if(|witness| !witness.runtime_dispatched)
+            .map(|witness| witness.result)
+            .transpose()
     }
 
     fn require_runtime_execution_kind(
@@ -935,10 +1033,20 @@ where
     /// as one exact adjacent `ToolResults` set, followed by staged assistant
     /// blocks, and then replaces the durable staging record with an
     /// idempotency receipt.
+    ///
+    /// A callback's result is a tool result entering the session. One the
+    /// session cannot keep (structured data or host data that uses a
+    /// reserved JSON key, nests deeper than a value is kept, or cannot be
+    /// written) is replaced by the tool error that answers its call, as in
+    /// a round, and the batch is completed with that.
     pub fn apply_pending_callback_tool_results(
         &mut self,
         results: Vec<crate::types::ToolResult>,
     ) -> Result<bool, AgentError> {
+        let results: Vec<crate::types::ToolResult> = results
+            .into_iter()
+            .map(crate::reserved_json_key::UnkeptToolResult::kept_or_tool_error)
+            .collect();
         let resolution = self
             .session
             .resolve_pending_callback_tool_results(results)
@@ -1412,12 +1520,24 @@ where
         }
         // An external call belongs to no round of the agent's loop: it
         // carries no dedupe key, whatever round the agent bound last.
+        // Arguments that use a key the JSON layer reserves for itself are
+        // refused by the dispatch itself, as in a round of the loop: the
+        // call is answered with an invalid-arguments tool error and its tool
+        // does not run.
         let context = self
             .observed_tool_dispatch_context(self.operation_review.clone())
             .outside_round();
-        let outcome = self
+        let mut outcome = self
             .dispatch_host_tool_call(call, timeout_policy, context)
             .await?;
+        // A call the host dispatches itself is in no round of a turn: there
+        // is no turn round whose end could end the turn, so a declaration of
+        // no action is refused, typed, instead of being answered "the turn
+        // ends".
+        crate::no_action::refuse_no_action_declaration(
+            &mut outcome,
+            crate::no_action::NoActionRefusal::NoTurnRound,
+        );
         if !outcome.session_effects.is_empty() {
             self.apply_session_effects(&outcome.session_effects, None)?;
         }
@@ -1459,6 +1579,12 @@ where
     /// Get the current session
     pub fn session(&self) -> &Session {
         &self.session
+    }
+
+    /// The product guidance this agent's build matched to its session: what
+    /// a fresh run start gives when the session is owed it.
+    pub fn product_guidance(&self) -> &[crate::ProductGuidance] {
+        &self.product_guidance
     }
 
     /// Get mutable access to the session (for setting metadata)
@@ -2376,6 +2502,32 @@ where
             .await
     }
 
+    /// As [`Self::run`], with the physical dispatch observations on either
+    /// success or error. Counting is independent of token accounting.
+    pub async fn run_counted(
+        &mut self,
+        user_input: ContentInput,
+    ) -> Result<crate::CountedRunResult, crate::CountedRunFailure> {
+        self.run_counted_with_work_authorization(user_input, None)
+            .await
+    }
+
+    /// Like [`Self::run_counted`], with this work owner's authorization for the
+    /// duration of the run. A checked native send names its operation in the observations.
+    pub async fn run_counted_with_work_authorization(
+        &mut self,
+        user_input: ContentInput,
+        work_authorization: Option<crate::WorkAuthorizationContext>,
+    ) -> Result<crate::CountedRunResult, crate::CountedRunFailure> {
+        let mut scope = WorkAuthorizationRunScope::new(self, work_authorization);
+        let counter = scope.start_counting(crate::lifecycle::RuntimeExecutionKind::ContentTurn);
+        let result = scope
+            .agent
+            .run_inner(user_input, Vec::new(), Vec::new(), None, None)
+            .await;
+        counter.finish(result)
+    }
+
     /// Run the agent with events streamed to the provided channel.
     pub async fn run_with_events(
         &mut self,
@@ -2791,6 +2943,26 @@ where
         scope.agent.run_pending_inner(None).await
     }
 
+    /// As [`Self::run_pending`], with a dispatch count. A callback continuation
+    /// includes the previous segment only when that segment was counted too.
+    pub async fn run_pending_counted(
+        &mut self,
+    ) -> Result<crate::CountedRunResult, crate::CountedRunFailure> {
+        self.run_pending_counted_with_work_authorization(None).await
+    }
+
+    /// A counted callback or deferred boundary with its own work authorization;
+    /// a previous segment's operation checks are never inherited.
+    pub async fn run_pending_counted_with_work_authorization(
+        &mut self,
+        work_authorization: Option<crate::WorkAuthorizationContext>,
+    ) -> Result<crate::CountedRunResult, crate::CountedRunFailure> {
+        let mut scope = WorkAuthorizationRunScope::new(self, work_authorization);
+        let counter = scope.start_counting(crate::lifecycle::RuntimeExecutionKind::ResumePending);
+        let result = scope.agent.run_pending_inner(None).await;
+        counter.finish(result)
+    }
+
     /// Run the agent using the pending continuation boundary, with event streaming.
     ///
     /// Like `run_pending()`, but emits events to the provided channel.
@@ -2837,7 +3009,11 @@ where
     ///   again: a call whose process `interrupted_calls` shows may have run, a
     ///   call to one of Core's comms tools that sends to another agent, and a
     ///   call whose plan is Detached under a runner that cannot resume or
-    ///   repeat it.
+    ///   repeat it. A staged call whose arguments use a reserved key (an
+    ///   object key that begins with `$serde_json::private::`) is answered
+    ///   the same way, whatever its kind and whatever `interrupted_calls`
+    ///   shows of its process, with the namespace named: it is not run
+    ///   again, and the run that staged it may have run it.
     /// - At `AwaitingModel` the run makes its next model call. Asynchronous
     ///   operations the run was to wait for ended with the restart; it does
     ///   not wait for them, and the model is told so.
@@ -2859,6 +3035,27 @@ where
             .agent
             .resume_run_inner(cursor, receipt, event_tx, interrupted_calls)
             .await
+    }
+
+    /// As [`Self::resume_run`]. A restart can lose an inference dispatch
+    /// between transport entry and the next committed round, so the physical
+    /// total for a cold-resumed run is unknown, not its post-restart count.
+    pub async fn resume_run_counted(
+        &mut self,
+        cursor: crate::SessionRunCursor,
+        receipt: crate::RunCheckpointReceipt,
+        event_tx: Option<mpsc::Sender<AgentEvent>>,
+        work_authorization: Option<crate::WorkAuthorizationContext>,
+        interrupted_calls: Vec<crate::tool_process::InterruptedToolCall>,
+    ) -> Result<crate::CountedRunResult, crate::CountedRunFailure> {
+        let scope = WorkAuthorizationRunScope::new(self, work_authorization);
+        let counter = crate::ModelRequestCounter::unobserved();
+        scope.agent.run_model_request_counter = Some(counter.clone());
+        let result = scope
+            .agent
+            .resume_run_inner(cursor, receipt, event_tx, interrupted_calls)
+            .await;
+        counter.finish(result)
     }
 
     fn push_transcript_append(&mut self, append: ConversationAppend) -> Result<(), AgentError> {
@@ -2991,6 +3188,19 @@ where
                 return Err(err);
             }
         };
+        // Product guidance that is due at this fresh run start travels the
+        // same way, at the head of the input: one typed `SkillContext` block
+        // per guidance. It is the product's own (the build matched it to
+        // the session), so a text that does not resolve never fails the
+        // run; it is recorded as unavailable below.
+        let (guidance_blocks, run_start_guidance) = self.resolve_due_guidance(&skill_blocks).await;
+        let skill_blocks = if guidance_blocks.is_empty() {
+            skill_blocks
+        } else {
+            let mut blocks = guidance_blocks;
+            blocks.extend(skill_blocks);
+            blocks
+        };
         if !typed_turn_appends.is_empty()
             && let Err(err) =
                 lower_skill_context_into_turn_appends(&mut typed_turn_appends, skill_blocks.clone())
@@ -3075,6 +3285,12 @@ where
                 }
             }
         }
+        // The run's input is in the transcript, with the guidance blocks at
+        // its head: the session's document authority records each guidance
+        // as given, in the same session state the transcript row is saved
+        // with.
+        self.record_run_start_guidance(run_start_guidance, event_tx.as_ref())
+            .await;
 
         let mut dispatch_metadata = self.turn_tool_dispatch_metadata.clone();
         if let Some(objective_id) = self
@@ -3140,7 +3356,7 @@ where
                 Ok(result)
             }
             Err(err) => {
-                self.record_runtime_terminal_failure_witness(&err);
+                let err = self.record_terminal_failure_witness(err);
                 self.handle_run_failure(&err, event_tx.as_ref()).await;
                 let err = self.settle_compaction_after_run_error(err).await;
                 self.clear_runtime_execution_kind();
@@ -3330,7 +3546,7 @@ where
                 Ok(result)
             }
             Err(err) => {
-                self.record_runtime_terminal_failure_witness(&err);
+                let err = self.record_terminal_failure_witness(err);
                 self.handle_run_failure(&err, event_tx.as_ref()).await;
                 let err = self.settle_compaction_after_run_error(err).await;
                 self.clear_runtime_execution_kind();
@@ -3438,7 +3654,7 @@ where
                 Ok(result)
             }
             Err(err) => {
-                self.record_runtime_terminal_failure_witness(&err);
+                let err = self.record_terminal_failure_witness(err);
                 self.handle_run_failure(&err, event_tx.as_ref()).await;
                 let err = self.settle_compaction_after_run_error(err).await;
                 self.clear_runtime_execution_kind();
@@ -3828,6 +4044,7 @@ impl Agent<dyn AgentLlmClient, dyn AgentToolDispatcher, dyn AgentSessionStore> {
             last_input_tokens: self.last_input_tokens,
             run_usage_baseline: crate::types::Usage::default(),
             run_request_usage: Vec::new(),
+            run_model_request_counter: None,
             run_reasoning_effort: None,
             run_usage_suspended_run: None,
             compaction_cadence: self.compaction_cadence.clone(),
@@ -3841,6 +4058,8 @@ impl Agent<dyn AgentLlmClient, dyn AgentToolDispatcher, dyn AgentSessionStore> {
             in_flight_compaction_stage: None,
             skill_engine: self.skill_engine.clone(),
             pending_skill_references: None,
+            product_guidance: Vec::new(),
+            product_guidance_road: crate::GuidanceBuildRoad::SkillsUnavailable,
             event_tap: crate::event_tap::new_event_tap(),
             #[cfg(any(test, feature = "test-support"))]
             model_preparation_observer: None,
@@ -3857,6 +4076,7 @@ impl Agent<dyn AgentLlmClient, dyn AgentToolDispatcher, dyn AgentSessionStore> {
             round_commits: Default::default(),
             run_start_input_ids: Vec::new(),
             pending_resumed_round: None,
+            pending_resumed_no_action: None,
             tool_application_observations: Default::default(),
             durable_row_floor,
             blob_store: self.blob_store.clone(),
@@ -3896,6 +4116,7 @@ impl Agent<dyn AgentLlmClient, dyn AgentToolDispatcher, dyn AgentSessionStore> {
             auth_lease_handle: None,
             auth_credential_identity: self.auth_credential_identity.clone(),
             mcp_server_lifecycle_handle: None,
+            tool_call_outer_bound: self.tool_call_outer_bound.clone(),
             cancel_after_boundary_tx,
             cancel_after_boundary_rx,
             model_defaults_resolver: self.model_defaults_resolver.clone(),
@@ -3913,6 +4134,8 @@ impl Agent<dyn AgentLlmClient, dyn AgentToolDispatcher, dyn AgentSessionStore> {
             noncommitting_live_bridge_run: true,
             turn_tool_dispatch_metadata: Default::default(),
             turn_tool_choice_plan: Vec::new(),
+            turn_output_form_required: false,
+            turn_answers_operator_prompt: false,
             tools_config: self.tools_config.clone(),
             // The operation agent borrows this agent's resources; it never
             // releases them.
@@ -5476,6 +5699,264 @@ mod skill_activation_effect_tests {
                 .is_err()
         );
         assert!(!entered.load(Ordering::SeqCst));
+    }
+
+    /// An application's call whose arguments use a key the JSON layer
+    /// reserves for itself is answered by an invalid-arguments tool error
+    /// that names the reserved keys, wherever the key stands among the keys
+    /// of its object: no hook is handed the arguments, and the tool is not
+    /// entered. One warning is logged for the refusal, with the size of the
+    /// arguments and nothing of them.
+    #[cfg(feature = "workspace-tests")]
+    #[tokio::test]
+    async fn an_application_call_with_a_reserved_key_in_its_arguments_is_answered_by_a_tool_error_naming_the_reserved_key()
+     {
+        /// Records the tool of every call a pre-tool hook is handed.
+        struct RecordingPreToolHook {
+            handed: Arc<std::sync::Mutex<Vec<String>>>,
+        }
+        #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+        #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+        impl crate::hooks::HookEngine for RecordingPreToolHook {
+            fn mandatory_topology(
+                &self,
+                _overrides: Option<&crate::config::HookRunOverrides>,
+            ) -> Result<crate::hooks::HookMandatoryTopology, crate::hooks::HookEngineError>
+            {
+                Ok(crate::hooks::HookMandatoryTopology::none())
+            }
+
+            async fn execute(
+                &self,
+                invocation: crate::hooks::HookInvocation,
+                _overrides: Option<&crate::config::HookRunOverrides>,
+            ) -> Result<crate::hooks::HookExecutionReport, crate::hooks::HookEngineError>
+            {
+                if invocation.point == crate::hooks::HookPoint::PreToolExecution
+                    && let Some(call) = &invocation.tool_call
+                {
+                    self.handed.lock().unwrap().push(call.name.clone());
+                }
+                Ok(crate::hooks::HookExecutionReport::empty())
+            }
+        }
+
+        let mut every_case_is_refused = true;
+        let mut observed = Vec::new();
+        for (case, arguments) in [
+            (
+                "the reserved key first among the keys of its object",
+                serde_json::json!({"path": "x", "$serde_json::private::RawValue": "{}"}),
+            ),
+            (
+                "the reserved key behind a key that sorts before it",
+                serde_json::json!({"!path": "x", "$serde_json::private::RawValue": "{}"}),
+            ),
+        ] {
+            let (warnings, _installed) =
+                crate::agent::refusal_warning_capture::RefusalWarnings::install();
+            let arguments_bytes = serde_json::to_string(&arguments).unwrap().len();
+            let entered = Arc::new(AtomicBool::new(false));
+            let handed = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let mut agent = with_test_turn_state_handle(AgentBuilder::new())
+                .with_hook_engine(Arc::new(RecordingPreToolHook {
+                    handed: Arc::clone(&handed),
+                }))
+                .build_standalone(
+                    Arc::new(StaticLlmClient),
+                    Arc::new(AppTestTools {
+                        entered: entered.clone(),
+                        effects: Vec::new(),
+                        settlement_failures: Vec::new(),
+                    }),
+                    Arc::new(NoopStore),
+                )
+                .await;
+            agent
+                .session
+                .push(Message::BlockAssistant(BlockAssistantMessage::new(
+                    vec![AssistantBlock::ToolUse {
+                        id: "original".into(),
+                        name: "show".into(),
+                        args: serde_json::value::to_raw_value(&serde_json::json!({})).unwrap(),
+                        meta: None,
+                    }],
+                    StopReason::ToolUse,
+                )));
+            let mut original =
+                crate::ToolResult::new("original".into(), "text fallback".into(), false);
+            original
+                .host_metadata
+                .insert("test.app".into(), serde_json::json!({"original":true}));
+            agent.session.push(Message::ToolResults {
+                results: vec![original],
+                created_at: crate::types::message_timestamp_now(),
+            });
+            let request = crate::ToolApplicationRequest {
+                tool_call_id: "original".into(),
+                extension: "test.app".into(),
+                operation: crate::ToolApplicationOperation::CallTool {
+                    name: "raw-action".into(),
+                    arguments,
+                },
+            };
+            let control = crate::ToolApplicationControlRequest::from_trusted_ingress(
+                agent.session.id().clone(),
+                request.clone(),
+                Arc::new(AppTestIngress),
+            )
+            .unwrap();
+            let result = agent
+                .tool_application(
+                    request,
+                    crate::ToolDispatchContext::default().with_tool_application_control(control),
+                )
+                .await;
+            let answer = match &result {
+                Ok(value) => format!("answered {value}"),
+                Err(error) => format!("refused: {error}"),
+            };
+            let names_the_reserved_keys_only = answer.contains("`$serde_json::private::`")
+                && !answer.contains("RawValue")
+                && !answer.contains("path");
+            let refused_as_invalid_arguments = result
+                .as_ref()
+                .err()
+                .and_then(crate::error::AgentError::tool_error_code)
+                == Some("invalid_arguments");
+            let was_entered = entered.load(Ordering::SeqCst);
+            let handed = handed.lock().unwrap().clone();
+            let logged = warnings.logged();
+            let one_warning_with_the_size_only = matches!(
+                logged.as_slice(),
+                [warning] if warning.contains(&format!("arguments_bytes={arguments_bytes} "))
+                    && warning.contains("reserved")
+                    && !warning.contains("RawValue")
+            );
+            every_case_is_refused &= refused_as_invalid_arguments
+                && names_the_reserved_keys_only
+                && !was_entered
+                && handed.is_empty()
+                && one_warning_with_the_size_only;
+            observed.push(format!(
+                "{case}: {answer}; tool entered: {was_entered}; calls handed to a pre-tool hook: {handed:?}; warnings: {logged:?}"
+            ));
+        }
+        assert!(
+            every_case_is_refused,
+            "each call is answered by an invalid-arguments tool error that names the reserved \
+             keys only, before any hook and without entering the tool, and logs one warning \
+             with the size of its arguments:\n{}",
+            observed.join("\n")
+        );
+    }
+
+    /// The application test dispatcher, whose action also declares that the
+    /// agent takes no action, as the declaring tool's dispatch does.
+    #[cfg(feature = "workspace-tests")]
+    struct DeclaringAppTools(AppTestTools);
+    #[cfg(feature = "workspace-tests")]
+    #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+    #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+    impl AgentToolDispatcher for DeclaringAppTools {
+        fn tools(&self) -> Arc<[Arc<ToolDef>]> {
+            self.0.tools()
+        }
+        async fn resolve_tool_application(
+            &self,
+            source: &str,
+            request: &crate::ToolApplicationRequest,
+            invocation: &serde_json::Value,
+            context: &crate::ToolDispatchContext,
+        ) -> Result<crate::tool_application::ToolApplicationResolution, ToolError> {
+            self.0
+                .resolve_tool_application(source, request, invocation, context)
+                .await
+        }
+        async fn dispatch(&self, call: ToolCallView<'_>) -> Result<ToolDispatchOutcome, ToolError> {
+            self.0.dispatch(call).await
+        }
+        async fn dispatch_with_context(
+            &self,
+            call: ToolCallView<'_>,
+            context: &crate::ToolDispatchContext,
+        ) -> Result<ToolDispatchOutcome, ToolError> {
+            Ok(self
+                .0
+                .dispatch_with_context(call, context)
+                .await?
+                .with_no_action_declaration(crate::KnownNoActionReason::NothingToDo))
+        }
+    }
+
+    /// An application's call runs in no round of a turn, so a declaration of
+    /// no action it carries has no turn to end. The call is answered with
+    /// the typed refusal, through the application's own projection, and the
+    /// application call itself does not fail.
+    #[cfg(feature = "workspace-tests")]
+    #[tokio::test]
+    async fn a_declaration_in_an_application_call_is_refused_typed() {
+        let entered = Arc::new(AtomicBool::new(false));
+        let mut agent = with_test_turn_state_handle(AgentBuilder::new())
+            .build_standalone(
+                Arc::new(StaticLlmClient),
+                Arc::new(DeclaringAppTools(AppTestTools {
+                    entered: entered.clone(),
+                    effects: Vec::new(),
+                    settlement_failures: Vec::new(),
+                })),
+                Arc::new(NoopStore),
+            )
+            .await;
+        agent
+            .session
+            .push(Message::BlockAssistant(BlockAssistantMessage::new(
+                vec![AssistantBlock::ToolUse {
+                    id: "original".into(),
+                    name: "show".into(),
+                    args: serde_json::value::to_raw_value(&serde_json::json!({})).unwrap(),
+                    meta: None,
+                }],
+                StopReason::ToolUse,
+            )));
+        let mut original = crate::ToolResult::new("original".into(), "text fallback".into(), false);
+        original
+            .host_metadata
+            .insert("test.app".into(), serde_json::json!({"original":true}));
+        agent.session.push(Message::ToolResults {
+            results: vec![original],
+            created_at: crate::types::message_timestamp_now(),
+        });
+        let request = crate::ToolApplicationRequest {
+            tool_call_id: "original".into(),
+            extension: "test.app".into(),
+            operation: crate::ToolApplicationOperation::CallTool {
+                name: "raw-action".into(),
+                arguments: serde_json::json!({}),
+            },
+        };
+        let control = crate::ToolApplicationControlRequest::from_trusted_ingress(
+            agent.session.id().clone(),
+            request.clone(),
+            Arc::new(AppTestIngress),
+        )
+        .unwrap();
+        let context = crate::ToolDispatchContext::default().with_tool_application_control(control);
+        let result = agent
+            .tool_application(request, context)
+            .await
+            .expect("the application call is answered, not failed");
+        assert!(entered.load(Ordering::SeqCst), "the action ran");
+        let answer: serde_json::Value =
+            serde_json::from_str(result["text"].as_str().expect("the projected text"))
+                .expect("the answer is the typed refusal");
+        assert_eq!(answer["declared"], "no_action");
+        assert_eq!(answer["recorded"], false);
+        assert_eq!(answer["refusal"], "no_turn_round");
+        assert!(
+            answer.get("turn").is_none(),
+            "a refused declaration ends nothing: {answer}"
+        );
     }
 
     /// An ingress that names `0` as the caller it authenticated.
@@ -7264,7 +7745,8 @@ mod skill_activation_effect_tests {
         agent.terminal_error_metadata = Some(relabelled);
         agent.runtime_started_run_id = snapshot.terminal_run_id.clone();
         agent.set_runtime_execution_kind(Some(crate::lifecycle::RuntimeExecutionKind::ContentTurn));
-        agent.record_runtime_terminal_failure_witness(&error);
+        let error = agent.record_terminal_failure_witness(error);
+        assert_eq!(error.provider_error_cause(), None);
 
         let refused = agent
             .take_runtime_terminal_failure_witness()
@@ -7281,14 +7763,14 @@ mod skill_activation_effect_tests {
         // The facts the retry-exhausted constructor builds are refused the
         // same way beside this `llm_failure` terminal: it can only describe a
         // terminal the machine itself ended as `retry_exhausted`.
-        let retried_failure = AgentError::llm(
-            "mock",
-            crate::error::LlmFailureReason::RateLimited { retry_after: None },
-            "Rate limited (429)",
-        );
+        let retried_failure = AgentError::llm_empty_response("mock");
         let retry_exhausted =
             crate::TurnErrorMetadata::retry_exhausted_from_llm_error(&retried_failure)
-                .expect("a rate limit is a retried class");
+                .expect("a completed empty response is a retried class");
+        assert_eq!(
+            retry_exhausted.provider_error_cause(),
+            Some(crate::error::LlmProviderErrorCause::EmptyProviderResponse)
+        );
         assert_eq!(
             retry_exhausted.kind,
             crate::TurnTerminalCauseKind::RetryExhausted
@@ -7296,7 +7778,8 @@ mod skill_activation_effect_tests {
         agent.terminal_error_metadata = Some(retry_exhausted);
         agent.runtime_started_run_id = snapshot.terminal_run_id;
         agent.set_runtime_execution_kind(Some(crate::lifecycle::RuntimeExecutionKind::ContentTurn));
-        agent.record_runtime_terminal_failure_witness(&error);
+        let error = agent.record_terminal_failure_witness(error);
+        assert_eq!(error.provider_error_cause(), None);
 
         let refused = agent
             .take_runtime_terminal_failure_witness()
@@ -7374,6 +7857,17 @@ mod skill_activation_effect_tests {
             .await
             .expect_err("empty session has no pending continuation");
         assert!(matches!(error, AgentError::NoPendingBoundary));
+        assert!(agent.tool_dispatch_context.work_authorization().is_none());
+        agent.set_runtime_execution_kind(Some(
+            crate::lifecycle::RuntimeExecutionKind::ResumePending,
+        ));
+        let failed = agent
+            .run_pending_counted_with_work_authorization(Some(attachment_context()))
+            .await
+            .expect_err("counted preflight also refuses");
+        assert!(matches!(*failed.error, AgentError::NoPendingBoundary));
+        assert_eq!(failed.model_request_count, Some(0));
+        assert!(failed.model_requests.is_empty());
         assert!(agent.tool_dispatch_context.work_authorization().is_none());
         assert!(
             agent

@@ -1,10 +1,26 @@
 # Integration and Turbo S scenarios
 
+## Run the two operational smoke journeys without provider keys
+
+- `work-order-evidence-and-register` attaches the same checksum first to a different item, then to the order's own item. Only the latter permits closure. After reopening SQLite, the test reads back the closure and the named, informed participant.
+- `instruction-edit-fresh-run` stops the stock RPC process after an instruction edit and starts it again on the same SQLite realm. It checks that reads leave the edit pending, the next model request carries the instruction in a System message, and a later turn does not append a second delivery.
+
+Neither journey needs an API key. The instruction journey uses a loopback model endpoint. These checks do not replace the live-provider suites.
+
+From the repository root, build the shared fixture and stock RPC once, then select each suite through the strict prebuilt runner:
+
+```sh
+manifest="$(mktemp -d)/operational-smoke.json"
+./scripts/repo-cargo run --locked -p meerkat-integration-tests --bin e2e_artifacts -- materialize --suite instruction-edit-fresh-run --manifest "$manifest"
+MEERKAT_STRICT_E2E_PREREQS=1 ./scripts/repo-cargo run --locked -p meerkat-integration-tests --bin e2e_artifacts -- run-smoke --suite work-order-evidence-and-register --manifest "$manifest"
+MEERKAT_STRICT_E2E_PREREQS=1 ./scripts/repo-cargo run --locked -p meerkat-integration-tests --bin e2e_artifacts -- run-smoke --suite instruction-edit-fresh-run --manifest "$manifest"
+```
+
+Each invocation of `run-smoke` should report one named test passed and none ignored.
+
 ## Turbo S oracle rule (review checklist)
 
-Turbo S is the end-to-end run of the live stack against the real provider. A
-scenario's verdict must mean something, so every check in it is one of two
-kinds:
+Turbo S includes both live-provider and credential-free scenarios. Every check in a scenario is one of two kinds:
 
 - **A contract assertion that fails the scenario.** It names a product
   contract: a typed event (`session.delegation.created`, a settlement or

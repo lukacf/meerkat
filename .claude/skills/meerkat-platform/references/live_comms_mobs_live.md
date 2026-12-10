@@ -1,6 +1,6 @@
 Covers: Meerkat 0.9 live (realtime voice) channels: enabling live/* on
 rkat-rpc (--live-ws, --live-webrtc), realtime models (gpt-realtime-2,
-gpt-live-1), live/* methods, pcm_24k_mono audio and size limits, status,
+gpt-live-1.1), live/* methods, pcm_24k_mono audio and size limits, status,
 close, playback and media health, SDK calls, the GPT Live preview, and mob
 member live (rkat mob live). Comms: live_comms_mobs_comms.md. Mobs:
 live_comms_mobs_mobs.md.
@@ -20,7 +20,7 @@ changes in live_comms_mobs_mobs.md.
   in stock builds) and started with `--live-webrtc`. Mob member live channels
   never use WebRTC.
 - Live audio is 16-bit signed little-endian PCM, 24 kHz, mono.
-- GPT Live (`gpt-live-1`) is not in stock binaries: it needs the `openai-live`
+- GPT Live (`gpt-live-1.1`) is not in stock binaries: it needs the `openai-live`
   Cargo feature plus a Rust host that installs the public GPT Live authority.
 
 ## Live channels
@@ -54,7 +54,8 @@ spawn the server with these flags: Python
 | Model | Status | Notes |
 |---|---|---|
 | `gpt-realtime-2` | stable, recommended | Ordinary OpenAI Realtime adapter: both turning modes, image input, WebSocket or WebRTC |
-| `gpt-live-1` | stable row; host composition is preview | Public OpenAI Live API: provider-managed turns, WebRTC only, needs `openai-live` and a host authority |
+| `gpt-live-1.1` | stable row; host composition is preview | Public OpenAI Live API: provider-managed turns, WebRTC only, needs `openai-live` and a host authority. The default since 0.9.20 |
+| `gpt-live-1` | stable row; host composition is preview | The original public Live model, for a host that names it in its identity; same path and profile id |
 | `gpt-live-1-codex` | experimental, deprecated | Private path behind `experimental-gpt-live`; to be removed |
 
 `ModelCapabilities.realtime` gates `live/open` (see RPC `models/catalog` or
@@ -231,7 +232,7 @@ still queued when the channel closes commit after the close, in order.
 
 ### GPT Live (public OpenAI Live API, preview)
 
-`gpt-live-1` runs continuous voice with provider-managed turns. The voice
+`gpt-live-1.1` (or `gpt-live-1`, when the host names it) runs continuous voice with provider-managed turns. The voice
 model has no tools: work that needs tools, files or reasoning is delegated to
 the session's durable executor (up to 4 delegations per channel in parallel,
 tracked as WorkGraph items; serial without a WorkGraph store) and the result
@@ -252,7 +253,7 @@ WebRTC and an execution profile, then answer the SDP offer with
 
 Capability atoms: `live.execution_identity.v1` and
 `live.execution.client_context.v1`. The ordinary Realtime WebSocket factory
-refuses `gpt-live-1`, and `live/open` has no top-level `profile_id` and no
+refuses the `gpt-live` rows, and `live/open` has no top-level `profile_id` and no
 `continuous` turning mode.
 
 Turn-taking: the public Live API has no turn-detection setting, so the

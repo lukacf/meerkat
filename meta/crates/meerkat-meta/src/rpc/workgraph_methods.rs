@@ -9,8 +9,11 @@
 //!   and `attention/reassign` is fetched server-side from `binding_id`;
 //!   wire-supplied witnesses are rejected (they are unforgeable by design).
 //! - Attention targets accept an additional `{kind:"identity", identity}`
-//!   form, lowered through `meerkat_mob::lower_agent_identity_attention_target`
-//!   with this runtime's mob id, and `{kind:"lowered_owner", owner_key}` as
+//!   form, which takes an identity's name: the name is mapped to its member
+//!   id and lowered through `meerkat_mob::lower_agent_identity_attention_target`
+//!   with this runtime's mob id, so the stored key is the member's own (a
+//!   name that begins with the marker of an encoded member id is refused),
+//!   and `{kind:"lowered_owner", owner_key}` as
 //!   an alias of `owner` — the spelling results serialize, so a result's
 //!   `attention.target` round-trips verbatim into params. Session targets
 //!   that resolve to a member (roster, or the shared session store's
@@ -50,12 +53,11 @@ use meerkat::{
     AddEvidenceRequest, AttentionListRequest, AttentionPauseRequest, AttentionProjectionRequest,
     AttentionPruneRequest, AttentionReassignRequest, AttentionResumeRequest,
     BreakGlassAttentionReassignRequest, BreakGlassReleaseWorkItemRequest, ClaimWorkItemRequest,
-    CloseWorkItemRequest, CreateWorkItemRequest, GoalAttentionTarget, GoalConfirmRequest,
-    GoalCreateRequest, GoalRequestCloseRequest, GoalStatusRequest, LinkWorkItemsRequest,
-    PolicyEscalateRequest, ReadyWorkFilter, ReleaseWorkItemRequest, UpdateWorkItemRequest,
-    WorkAttentionBindingId, WorkGraphError, WorkGraphEventFilter, WorkGraphIdParams,
-    WorkGraphService, WorkGraphSnapshotFilter, WorkItemFilter, WorkItemId, WorkNamespace,
-    WorkOwnerKey, WorkStatus,
+    CloseWorkItemRequest, GoalAttentionTarget, GoalConfirmRequest, GoalRequestCloseRequest,
+    GoalStatusRequest, LinkWorkItemsRequest, PolicyEscalateRequest, ReadyWorkFilter,
+    ReleaseWorkItemRequest, WorkAttentionBindingId, WorkGraphError, WorkGraphEventFilter,
+    WorkGraphIdParams, WorkGraphService, WorkGraphSnapshotFilter, WorkItemFilter, WorkItemId,
+    WorkNamespace, WorkOwnerKey, WorkStatus,
 };
 use serde_json::Map;
 
@@ -101,20 +103,35 @@ pub(crate) const WORKGRAPH_MUTATE_METHODS: &[&str] = &[
 /// reassignment is an operator recovery act (upstream ask 23): its principal
 /// is the AUTHENTICATED console principal, so the method does not exist on
 /// the host stdin surface, which carries no wire principal to attribute.
-pub(crate) const WORKGRAPH_CONSOLE_MUTATE_METHODS: &[&str] =
-    &["meta/workgraph/attention/break_glass_reassign"];
+/// The reconciliation of an attention ledger record is the same kind of
+/// act: it records the authenticated console principal in its receipt, and
+/// it is an access admin's alone (see its arm in
+/// [`handle_workgraph_method`]).
+pub(crate) const WORKGRAPH_CONSOLE_MUTATE_METHODS: &[&str] = &[
+    "meta/workgraph/attention/break_glass_reassign",
+    "meta/workgraph/attention/reconcile",
+];
 
 /// Whether `method` belongs to the workgraph RPC namespace (known or not).
 pub(crate) fn is_workgraph_method(method: &str) -> bool {
     method.starts_with("meta/workgraph/")
 }
 
+/// Whether `method` reads the WorkGraph: an item read, or a read of the
+/// caller's work orders ([`super::work_order_methods`]).
 pub(crate) fn is_workgraph_read_method(method: &str) -> bool {
     WORKGRAPH_READ_METHODS.contains(&method)
+        || super::work_order_methods::WORK_ORDER_READ_METHODS.contains(&method)
 }
 
+/// Whether `method` writes the WorkGraph: an item write, a work order write
+/// ([`super::work_order_methods`]), or the apply of the host's work order
+/// exchange declaration ([`super::work_order_exchange_methods`]).
 pub(crate) fn is_workgraph_mutating_method(method: &str) -> bool {
-    WORKGRAPH_MUTATE_METHODS.contains(&method) || WORKGRAPH_CONSOLE_MUTATE_METHODS.contains(&method)
+    WORKGRAPH_MUTATE_METHODS.contains(&method)
+        || WORKGRAPH_CONSOLE_MUTATE_METHODS.contains(&method)
+        || super::work_order_methods::WORK_ORDER_MUTATE_METHODS.contains(&method)
+        || method == super::work_order_exchange_methods::EXCHANGES_APPLY_METHOD
 }
 
 fn invalid_params(message: impl std::fmt::Display) -> JsonRpcError {
@@ -211,8 +228,69 @@ fn workgraph_error_to_rpc(error: WorkGraphError) -> JsonRpcError {
     }
 }
 
+/// `data.kind` of a refused `attention/reconcile`. The refusal itself, the
+/// store's or the machine's own by its kind, is under `data.refusal`.
+pub(crate) const ATTENTION_RECONCILIATION_REFUSED_KIND: &str = "attention_reconciliation_refused";
+
+/// Map a refused reconciliation onto the wire taxonomy by its variant: a
+/// statement the store refuses before the machine is asked reads as invalid
+/// params; the machine's refusal and a row another writer moved are the
+/// typed conflict (the statement differs from what the store holds, or the
+/// record is not one a reconciliation takes: read it again); everything
+/// else is a workgraph error. Each carries the typed refusal. No text is
+/// read.
+fn reconciliation_refusal_to_rpc(refusal: meerkat::AttentionReconciliationRefusal) -> JsonRpcError {
+    use meerkat::AttentionReconciliationRefusal as Refusal;
+    let detail = refusal.to_string();
+    let (code, message) = match &refusal {
+        Refusal::InvalidInput { .. } => (-32602, format!("Invalid params: {detail}")),
+        Refusal::MachineRefused { .. } | Refusal::StaleRow => (
+            WORKGRAPH_CONFLICT_CODE,
+            format!("workgraph conflict: {detail}"),
+        ),
+        _ => (WORKGRAPH_ERROR_CODE, detail.clone()),
+    };
+    JsonRpcError {
+        code,
+        message,
+        data: Some(serde_json::json!({
+            "kind": ATTENTION_RECONCILIATION_REFUSED_KIND,
+            "refusal": refusal,
+            "detail": detail,
+        })),
+    }
+}
+
 fn to_result_value<T: serde::Serialize>(value: &T) -> Value {
     serde_json::to_value(value).unwrap_or(Value::Null)
+}
+
+/// The answer of a write that returns its item: the item as the write left
+/// it, with its targets, read after the write, beside its released members.
+/// The write is committed when this is asked, so the answer never fails:
+/// where the read of the targets fails it is the item without a target and
+/// `targets_not_read` beside it (`WorkGraphService::written_item_answer`),
+/// and the caller reads the item again and does not repeat the write.
+/// A read of an item does not answer through this: it takes the item and
+/// its targets from one store read (`get_view` and the page views).
+async fn item_answer(service: &WorkGraphService, item: meerkat::WorkItem) -> Value {
+    service.written_item_answer(item).await
+}
+
+/// The answer of a goal write: the goal's item as the write left it, with
+/// its targets read after the write, and its attention binding. It never
+/// fails either: `item` and `attention` are whole, and `targets_not_read`
+/// stands beside them where the targets could not be read.
+async fn goal_answer(
+    service: &WorkGraphService,
+    item: meerkat::WorkItem,
+    attention: meerkat::WorkAttentionBinding,
+) -> Value {
+    let mut answer = service.written_item_answer(item).await;
+    if let Value::Object(members) = &mut answer {
+        members.insert("attention".to_string(), to_result_value(&attention));
+    }
+    answer
 }
 
 /// Clone the request params as an object map. `null`/absent params are an
@@ -323,6 +401,22 @@ fn reject_non_default_namespace(
 /// binding target is a `WorkAttentionTarget`, whose owner arm is
 /// `LoweredOwner`) — so a result's `attention.target` round-trips verbatim
 /// back into `goal/create`/`attention/reassign` params.
+///
+/// The identity form takes an identity's NAME. The name is mapped to its
+/// member id, the roster's spelling of the member seated for that name
+/// ([`crate::member_comms_id::roster_member_id_for_identity`]), before it is
+/// lowered, so the stored key is the member's own: the key the session form
+/// stores for that member and the one the member's own writes carry. A
+/// string that begins with the marker of an encoded member id is no name
+/// and is refused, as every top-level member field refuses it
+/// ([`crate::member_comms_id::validate_public_member_alias`]): encoded as a
+/// name it would name no member, and decoded it would be a second spelling
+/// of one. A name that holds a `/` is refused as it was before the name was
+/// mapped, with the same answer: the name is first put to the validation a
+/// member owner key gives its last segment
+/// ([`WorkOwnerKey::mob_agent`]), which is what refused it when the name
+/// itself was that segment. The `session` and `owner` forms are other forms:
+/// a session id, and an owner key taken as it is written.
 fn resolve_goal_target(
     mob_id: &meerkat_mob::MobId,
     value: &Value,
@@ -342,9 +436,15 @@ fn resolve_goal_target(
                 .map(str::trim)
                 .filter(|value| !value.is_empty())
                 .ok_or_else(|| invalid_params("target.identity must be a non-empty string"))?;
+            // What was refused when the name itself was the key's last
+            // segment stays refused, with the same answer: a name that
+            // holds a `/`, or a mob id that does.
+            WorkOwnerKey::mob_agent(mob_id.as_str(), identity).map_err(invalid_params)?;
+            crate::member_comms_id::validate_public_member_alias("target.identity", identity)
+                .map_err(invalid_params)?;
             meerkat_mob::lower_agent_identity_attention_target(
                 mob_id,
-                &meerkat_mob::AgentIdentity::from(identity),
+                &crate::member_comms_id::roster_member_id_for_identity(identity),
             )
             .map_err(invalid_params)
         }
@@ -389,14 +489,32 @@ pub(crate) fn target_member(
     }
 }
 
+/// The words a caller spelled a target with, before any lowering: the member
+/// an agent key of this mob names, the session id of a session target, and
+/// the id of any other owner key. A refusal that tells a console caller the
+/// target names no member they may see carries these words, and no name the
+/// caller did not give.
+fn target_spelling(mob_id: &meerkat_mob::MobId, target: &GoalAttentionTarget) -> String {
+    match target {
+        GoalAttentionTarget::Owner { owner_key } => {
+            owner_key_member(mob_id, owner_key).unwrap_or_else(|| owner_key.id.clone())
+        }
+        GoalAttentionTarget::Session { session_id } => session_id.to_string(),
+    }
+}
+
 /// On the console, a member hidden from the caller
 /// ([`crate::access::AccessView::hides_agent`]) named by a target is refused
 /// as an unknown member's, as the console refuses one named in a target's
 /// identity form before the method runs: nothing is recorded for it, and
-/// nothing tells the caller it exists.
+/// nothing tells the caller it exists. The refusal carries the words the
+/// caller spelled the target with (`spelled`, [`target_spelling`]): a caller
+/// who named a session reads the session's id and not the name of the member
+/// that holds it.
 fn refuse_hidden_member(
     surface: &WorkgraphSurface<'_>,
     member: Option<&str>,
+    spelled: &str,
 ) -> Result<(), JsonRpcError> {
     let (
         WorkgraphSurface::Console {
@@ -408,7 +526,7 @@ fn refuse_hidden_member(
         return Ok(());
     };
     if view.hides_agent(member) {
-        return Err(crate::http_console::unknown_identity_rpc_error(member));
+        return Err(crate::http_console::unknown_identity_rpc_error(spelled));
     }
     Ok(())
 }
@@ -418,8 +536,9 @@ fn refuse_hidden_target(
     surface: &WorkgraphSurface<'_>,
     mob_id: &meerkat_mob::MobId,
     target: &GoalAttentionTarget,
+    spelled: &str,
 ) -> Result<(), JsonRpcError> {
-    refuse_hidden_member(surface, target_member(mob_id, target).as_deref())
+    refuse_hidden_member(surface, target_member(mob_id, target).as_deref(), spelled)
 }
 
 /// `data.kind` of the -32602 refusal for a goal, reassignment or supervisor
@@ -434,14 +553,76 @@ pub(crate) const PRIVATE_MEMBER_WORKGRAPH_TARGET_KIND: &str = "private_member_wo
 /// ([`WorkGraphAdmission::refuse_private_member_target`], which the agent
 /// tool plane asks too). A caller it is hidden from was already refused as
 /// naming an unknown member ([`refuse_hidden_target`]).
+///
+/// A console view decides whom a member is shown to by the entry it holds of
+/// that member. A console caller whose view holds no entry of the member
+/// ([`crate::access::AccessView::knows_agent`]) has none to be decided by,
+/// and reads the unknown member's refusal as well
+/// ([`private_member_refusal`]): the refusal that names the member is given
+/// on the host's own surface, on a console with no access view, and to a
+/// caller whose view holds the member's entry and shows it.
 async fn refuse_private_member_target(
+    surface: &WorkgraphSurface<'_>,
     admission: &WorkGraphAdmission,
     target: &GoalAttentionTarget,
+    spelled: &str,
 ) -> Result<(), JsonRpcError> {
     admission
         .refuse_private_member_target(target)
         .await
-        .map_err(admission_error_to_rpc)
+        .map_err(|error| private_member_refusal(surface, error, spelled))
+}
+
+/// An admission refusal as the caller of `surface` reads it. The refusal
+/// that names a member private to a person
+/// ([`PRIVATE_MEMBER_WORKGRAPH_TARGET_KIND`]) is read by a caller who may
+/// see the member. A console caller whose access view hides the member, or
+/// holds no entry of it to decide that by, reads the unknown member's
+/// refusal in its place, as for a target that names the member
+/// ([`refuse_hidden_member`]): in a goal, a reassignment and a supervisor's
+/// key. That refusal carries the words the caller spelled (`spelled`), and
+/// never the member's name where the caller did not give it. The resume of
+/// a binding whose target is the member (a pause with a deadline included)
+/// reaches this for a caller who is shown the member; any other console
+/// caller was answered before, as for a binding id no binding holds
+/// ([`refuse_withheld_binding`]). Every other refusal is projected as it
+/// is ([`admission_error_to_rpc`]).
+fn private_member_refusal(
+    surface: &WorkgraphSurface<'_>,
+    error: WorkGraphAdmissionError,
+    spelled: &str,
+) -> JsonRpcError {
+    match error {
+        WorkGraphAdmissionError::PrivateMember { member }
+            if matches!(
+                surface,
+                WorkgraphSurface::Console { access: Some(view), .. }
+                    if view.hides_agent(&member) || !view.knows_agent(&member)
+            ) =>
+        {
+            crate::http_console::unknown_identity_rpc_error(spelled)
+        }
+        // The same caller, where the member's row could not be read: the
+        // answer says what could not be read in the caller's own words.
+        WorkGraphAdmissionError::MemberUnreadable { member, .. }
+            if matches!(
+                surface,
+                WorkgraphSurface::Console { access: Some(view), .. }
+                    if view.hides_agent(&member) || !view.knows_agent(&member)
+            ) =>
+        {
+            let detail = format!("the target '{spelled}' could not be read");
+            JsonRpcError {
+                code: WORKGRAPH_ERROR_CODE,
+                message: detail.clone(),
+                data: Some(serde_json::json!({
+                    "kind": "workgraph_error",
+                    "detail": detail,
+                })),
+            }
+        }
+        other => admission_error_to_rpc(other),
+    }
 }
 
 /// [`refuse_hidden_member`] for the supervisor a completion policy names,
@@ -456,14 +637,16 @@ async fn refuse_hidden_supervisor(
     let meerkat::WorkCompletionPolicy::Supervisor { owner_key } = policy else {
         return Ok(());
     };
+    let named = GoalAttentionTarget::Owner {
+        owner_key: owner_key.clone(),
+    };
+    let spelled = target_spelling(mob_id, &named);
     let supervisor = admission
-        .lower_member_session_target(GoalAttentionTarget::Owner {
-            owner_key: owner_key.clone(),
-        })
+        .lower_member_session_target(named)
         .await
         .map_err(admission_error_to_rpc)?;
-    refuse_hidden_target(surface, mob_id, &supervisor)?;
-    refuse_private_member_target(admission, &supervisor).await
+    refuse_hidden_target(surface, mob_id, &supervisor, &spelled)?;
+    refuse_private_member_target(surface, admission, &supervisor, &spelled).await
 }
 
 /// An attention list filter that names a member hidden from the caller,
@@ -487,12 +670,425 @@ async fn absent_if_hidden(
         .lower_member_session_target(named)
         .await
         .map_err(admission_error_to_rpc)?;
-    if refuse_hidden_target(surface, mob_id, &lowered).is_err() {
+    if refuse_hidden_target(surface, mob_id, &lowered, "").is_err() {
         return Ok(meerkat::WorkAttentionTarget::Session {
             session_id: meerkat::SessionId::new(),
         });
     }
     Ok(target)
+}
+
+/// Whom a console read of the WorkGraph answers: the caller's access view,
+/// and the namespace under which that console names the members of the mob
+/// the read is answered for. A mob's own console names its members bare (an
+/// empty namespace); a console shared by several runtimes names them
+/// `<namespace>/<member>`, and its view holds them under that name.
+#[derive(Clone, Copy)]
+pub(crate) struct WorkgraphReadAudience<'a> {
+    pub(crate) view: &'a crate::access::AccessView,
+    pub(crate) namespace: &'a str,
+}
+
+/// What a read's answer names: the members of this mob its owner keys name,
+/// and the sessions its session targets name.
+#[derive(Default)]
+struct NamedInAnswer {
+    members: std::collections::BTreeSet<String>,
+    sessions: std::collections::BTreeSet<String>,
+}
+
+impl NamedInAnswer {
+    fn is_empty(&self) -> bool {
+        self.members.is_empty() && self.sessions.is_empty()
+    }
+}
+
+/// The member of the mob `mob_id` a string of an answer names: the id of an
+/// agent owner key of that mob (`mob/<mob>/agent/<member>`), as it stands or
+/// in the key's canonical spelling (`agent:<id>`).
+fn answer_string_member<'a>(mob_id: &meerkat_mob::MobId, text: &'a str) -> Option<&'a str> {
+    let id = text.strip_prefix("agent:").unwrap_or(text);
+    let (mob, member) = id.strip_prefix("mob/")?.split_once("/agent/")?;
+    (mob == mob_id.as_str() && !member.is_empty() && !member.contains('/')).then_some(member)
+}
+
+/// The session an object of an answer names: a session target
+/// (`{kind: "session", session_id}`), or an owner key of the session kind
+/// (`{kind: "session", id}`).
+fn answer_object_session(fields: &Map<String, Value>) -> Option<&str> {
+    if fields.get("kind").and_then(Value::as_str) != Some("session") {
+        return None;
+    }
+    fields
+        .get("session_id")
+        .or_else(|| fields.get("id"))
+        .and_then(Value::as_str)
+}
+
+/// The session a string of an answer names: an owner key of the session
+/// kind in its canonical spelling (`session:<id>`).
+fn answer_string_session(text: &str) -> Option<&str> {
+    text.strip_prefix("session:")
+}
+
+/// Every member and session `value` names, at any depth.
+fn collect_named_in_answer(mob_id: &meerkat_mob::MobId, value: &Value, named: &mut NamedInAnswer) {
+    match value {
+        Value::String(text) => {
+            if let Some(member) = answer_string_member(mob_id, text) {
+                named.members.insert(member.to_string());
+            }
+            if let Some(session) = answer_string_session(text) {
+                named.sessions.insert(session.to_string());
+            }
+        }
+        Value::Array(entries) => {
+            for entry in entries {
+                collect_named_in_answer(mob_id, entry, named);
+            }
+        }
+        Value::Object(fields) => {
+            if let Some(session) = answer_object_session(fields) {
+                named.sessions.insert(session.to_string());
+            }
+            for field in fields.values() {
+                collect_named_in_answer(mob_id, field, named);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Whether `value` names, at any depth, a member or a session of `withheld`.
+fn answer_names_withheld(
+    mob_id: &meerkat_mob::MobId,
+    value: &Value,
+    withheld: &NamedInAnswer,
+) -> bool {
+    match value {
+        Value::String(text) => {
+            answer_string_member(mob_id, text)
+                .is_some_and(|member| withheld.members.contains(member))
+                || answer_string_session(text)
+                    .is_some_and(|session| withheld.sessions.contains(session))
+        }
+        Value::Array(entries) => entries
+            .iter()
+            .any(|entry| answer_names_withheld(mob_id, entry, withheld)),
+        Value::Object(fields) => {
+            answer_object_session(fields).is_some_and(|session| withheld.sessions.contains(session))
+                || fields
+                    .values()
+                    .any(|field| answer_names_withheld(mob_id, field, withheld))
+        }
+        _ => false,
+    }
+}
+
+/// Leave out of every list in `value` the entries that name a member or a
+/// session of `withheld`: the outermost list an entry sits in loses it whole.
+fn leave_out_withheld(mob_id: &meerkat_mob::MobId, value: &mut Value, withheld: &NamedInAnswer) {
+    match value {
+        Value::Array(entries) => {
+            entries.retain(|entry| !answer_names_withheld(mob_id, entry, withheld));
+        }
+        Value::Object(fields) => {
+            for field in fields.values_mut() {
+                leave_out_withheld(mob_id, field, withheld);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The answer of a read that could not judge what its answer names: one
+/// fixed text, with no name in it.
+fn read_not_judged() -> JsonRpcError {
+    let detail = "a member or session this WorkGraph answer names could not be read".to_string();
+    JsonRpcError {
+        code: WORKGRAPH_ERROR_CODE,
+        message: detail.clone(),
+        data: Some(serde_json::json!({
+            "kind": "workgraph_error",
+            "detail": detail,
+        })),
+    }
+}
+
+/// Whether a read withholds what names `member`, a member name of this mob,
+/// from the caller of `audience`: the caller's view hides the member
+/// ([`crate::access::AccessView::hides_agent`]), or holds no entry of it to
+/// decide that by ([`crate::access::AccessView::knows_agent`]) while the
+/// roster holds it as a member private to a person. A name no member holds,
+/// and a member the view holds and shows, is withheld from nobody.
+async fn read_withholds_member(
+    admission: &WorkGraphAdmission,
+    audience: WorkgraphReadAudience<'_>,
+    mob_id: &meerkat_mob::MobId,
+    member: &str,
+) -> Result<bool, JsonRpcError> {
+    let named = crate::http_console::namespace_console_identity(member, audience.namespace);
+    if audience.view.hides_agent(&named) {
+        return Ok(true);
+    }
+    if audience.view.knows_agent(&named) {
+        return Ok(false);
+    }
+    let Ok(owner_key) = WorkOwnerKey::mob_agent(mob_id.as_str(), member) else {
+        return Ok(false);
+    };
+    match admission
+        .refuse_private_member_target(&GoalAttentionTarget::Owner { owner_key })
+        .await
+    {
+        Ok(()) => Ok(false),
+        Err(WorkGraphAdmissionError::PrivateMember { .. }) => Ok(true),
+        Err(_) => Err(read_not_judged()),
+    }
+}
+
+/// What `value` names that the caller of `audience` is not shown: every
+/// member of this mob it names ([`read_withholds_member`]) and every
+/// session such a member holds. One judgment, asked by the reads and by
+/// the writes that name a binding ([`refuse_withheld_binding`]).
+async fn withheld_in(
+    admission: &WorkGraphAdmission,
+    audience: WorkgraphReadAudience<'_>,
+    value: &Value,
+) -> Result<NamedInAnswer, JsonRpcError> {
+    let mob_id = &admission.mob_handle().definition().id;
+    let mut named = NamedInAnswer::default();
+    collect_named_in_answer(mob_id, value, &mut named);
+    let mut withheld = NamedInAnswer::default();
+    for session in named.sessions {
+        let Ok(session_id) = meerkat::SessionId::parse(&session) else {
+            continue;
+        };
+        let lowered = admission
+            .lower_member_session_target(GoalAttentionTarget::Session { session_id })
+            .await
+            .map_err(|_| read_not_judged())?;
+        if let Some(member) = target_member(mob_id, &lowered)
+            && read_withholds_member(admission, audience, mob_id, &member).await?
+        {
+            withheld.sessions.insert(session);
+        }
+    }
+    for member in named.members {
+        if read_withholds_member(admission, audience, mob_id, &member).await? {
+            withheld.members.insert(member);
+        }
+    }
+    Ok(withheld)
+}
+
+/// A write that names a binding is judged before it is taken, by the
+/// judgment the reads use ([`withheld_in`]): where the binding names a
+/// member the console caller is not shown, the write answers the service's
+/// own not-found for the binding id the caller gave, as `goal/status` reads
+/// it, and nothing is written. Each write asks this where it first looks
+/// the binding up, so the answer is the one a binding id no binding holds
+/// gets there. A binding the service does not hold is answered by the write
+/// itself, and only the service's not-found says that it holds none. Where
+/// the read of the binding fails in any other way nothing is decided: the
+/// write is answered that failure and nothing is written. A caller with no
+/// access view, and the host's own surface, are not judged.
+async fn refuse_withheld_binding(
+    surface: &WorkgraphSurface<'_>,
+    service: &WorkGraphService,
+    admission: &WorkGraphAdmission,
+    namespace: Option<WorkNamespace>,
+    binding_id: &WorkAttentionBindingId,
+) -> Result<(), JsonRpcError> {
+    let WorkgraphSurface::Console {
+        access: Some(view), ..
+    } = surface
+    else {
+        return Ok(());
+    };
+    let found = match service
+        .attention_binding(meerkat::AttentionBindingRequest {
+            binding_id: binding_id.clone(),
+            realm_id: None,
+            namespace: namespace.clone(),
+        })
+        .await
+    {
+        Ok(found) => found,
+        Err(WorkGraphError::AttentionNotFound { .. }) => return Ok(()),
+        Err(error) => return Err(workgraph_error_to_rpc(error)),
+    };
+    let binding = to_result_value(&found.attention);
+    let audience = WorkgraphReadAudience {
+        view,
+        namespace: "",
+    };
+    let withheld = withheld_in(admission, audience, &binding).await?;
+    if withheld.is_empty() {
+        return Ok(());
+    }
+    Err(workgraph_error_to_rpc(WorkGraphError::attention_not_found(
+        service.default_realm_id().to_string(),
+        namespace.unwrap_or_else(|| service.default_namespace().clone()),
+        binding_id.clone(),
+    )))
+}
+
+/// The access view of a console caller that has one.
+fn console_view<'a>(surface: &WorkgraphSurface<'a>) -> Option<&'a crate::access::AccessView> {
+    match surface {
+        WorkgraphSurface::Console { access, .. } => *access,
+        WorkgraphSurface::HostStdin => None,
+    }
+}
+
+/// The service's own not-found for the item id the caller gave, as the item
+/// read answers an id no item holds.
+fn item_not_found(
+    service: &WorkGraphService,
+    namespace: Option<WorkNamespace>,
+    id: &WorkItemId,
+) -> JsonRpcError {
+    workgraph_error_to_rpc(WorkGraphError::not_found(
+        service.default_realm_id().to_string(),
+        namespace.unwrap_or_else(|| service.default_namespace().clone()),
+        id.clone(),
+    ))
+}
+
+/// An item id no item is ever stored under: one control character. The
+/// WorkGraph makes every item's id itself (`work_` and a generated id; a
+/// create carries no id of the caller's), and its id type refuses to build
+/// an id that holds a control character ([`WorkItemId::new`]), so no item
+/// is created under this one. It is built as an id arrives in a request,
+/// which takes any string. `None` when the id type would build it after
+/// all, or when a request no longer takes it: the id is then not used.
+fn unheld_item_id() -> Option<WorkItemId> {
+    const UNHELD: &str = "\u{1}";
+    if WorkItemId::new(UNHELD).is_ok() {
+        return None;
+    }
+    serde_json::from_value(Value::String(UNHELD.to_string())).ok()
+}
+
+/// Whether the item `id`, as the item read answers it, names a member the
+/// console caller of `view` is not shown ([`withheld_in`]): the item read
+/// answers such a caller the service's own not-found for it. An item the
+/// service does not hold is not withheld: a write answers for it itself.
+/// Only the service's not-found says so. Where the read fails in any other
+/// way nothing is decided: the write is answered that failure and nothing
+/// is written. A caller with no access view, and the host's own surface,
+/// are not judged.
+async fn item_withheld(
+    view: Option<&crate::access::AccessView>,
+    service: &WorkGraphService,
+    admission: &WorkGraphAdmission,
+    namespace: Option<WorkNamespace>,
+    id: &WorkItemId,
+) -> Result<bool, JsonRpcError> {
+    let Some(view) = view else {
+        return Ok(false);
+    };
+    // The item and its targets from one store read, as the item read
+    // answers them.
+    let item = match service.get_view(None, namespace, id.clone()).await {
+        Ok(item) => item,
+        Err(WorkGraphError::NotFound { .. }) => return Ok(false),
+        Err(error) => return Err(workgraph_error_to_rpc(error)),
+    };
+    let answer = serde_json::json!({ "item": item });
+    let audience = WorkgraphReadAudience {
+        view,
+        namespace: "",
+    };
+    let withheld = withheld_in(admission, audience, &answer).await?;
+    let mob_id = &admission.mob_handle().definition().id;
+    Ok(!withheld.is_empty() && answer_names_withheld(mob_id, &answer, &withheld))
+}
+
+/// A write that names an item by its id is judged before it is taken, by
+/// the judgment the reads use ([`item_withheld`]): where the item read
+/// answers the caller not-found, the write answers that not-found for the
+/// item id the caller gave, and nothing is written. Each write asks this
+/// where it first looks the item up, so the answer is the one an id no
+/// item holds gets there.
+async fn refuse_withheld_item(
+    view: Option<&crate::access::AccessView>,
+    service: &WorkGraphService,
+    admission: &WorkGraphAdmission,
+    namespace: Option<WorkNamespace>,
+    id: &WorkItemId,
+) -> Result<(), JsonRpcError> {
+    if item_withheld(view, service, admission, namespace.clone(), id).await? {
+        return Err(item_not_found(service, namespace, id));
+    }
+    Ok(())
+}
+
+/// A read's answer as a console caller reads it: a read answers a caller
+/// what that caller may see. What names a member of this mob the caller's
+/// view does not show ([`read_withholds_member`]), by an agent owner key in
+/// any spelling, by a session target that member holds or by an owner key
+/// of the session kind for such a session, is not in it:
+///
+/// - every list of the answer (items, attention bindings, edges, events,
+///   facts) is answered without the entries that name such a member;
+/// - `get` and `goal/status`, which answer one item or one binding, answer
+///   the service's own not-found for the id the caller gave.
+///
+/// The answer of a caller with no access view, and the host's own surface,
+/// are not passed here. A read that cannot judge a name answers one fixed
+/// refusal ([`read_not_judged`]).
+pub(crate) async fn read_answer_for_audience(
+    service: &WorkGraphService,
+    admission: &WorkGraphAdmission,
+    audience: WorkgraphReadAudience<'_>,
+    method: &str,
+    params: &Value,
+    mut answer: Value,
+) -> Result<Value, JsonRpcError> {
+    let mob_id = &admission.mob_handle().definition().id;
+    let withheld = withheld_in(admission, audience, &answer).await?;
+    if withheld.is_empty() {
+        return Ok(answer);
+    }
+    match method {
+        "meta/workgraph/goal/status" => {
+            if !answer_names_withheld(mob_id, &answer, &withheld) {
+                return Ok(answer);
+            }
+            let object = params_object(params)?;
+            let binding_id = parse_binding_id(&object)?;
+            let namespace =
+                parse_namespace(&object)?.unwrap_or_else(|| service.default_namespace().clone());
+            Err(workgraph_error_to_rpc(WorkGraphError::attention_not_found(
+                service.default_realm_id().to_string(),
+                namespace,
+                binding_id,
+            )))
+        }
+        "meta/workgraph/get" => {
+            if !answer_names_withheld(mob_id, &answer, &withheld) {
+                return Ok(answer);
+            }
+            let request: WorkGraphIdParams = parse_request(params_object(params)?)?;
+            let namespace = request
+                .namespace
+                .unwrap_or_else(|| service.default_namespace().clone());
+            Err(workgraph_error_to_rpc(WorkGraphError::not_found(
+                service.default_realm_id().to_string(),
+                namespace,
+                request.id,
+            )))
+        }
+        _ => {
+            leave_out_withheld(mob_id, &mut answer, &withheld);
+            if answer_names_withheld(mob_id, &answer, &withheld) {
+                return Err(read_not_judged());
+            }
+            Ok(answer)
+        }
+    }
 }
 
 /// Synthesize the confirm evidence for an evidence-less wire call: the kind
@@ -621,7 +1217,7 @@ fn reassign_error_to_rpc(
 /// retry), check failures keep the standard workgraph error mapping, and a
 /// failed cross-process sidecar lock fails CLOSED as a workgraph error — an
 /// unserialized admission is exactly the race the lock exists to prevent.
-fn admission_error_to_rpc(error: WorkGraphAdmissionError) -> JsonRpcError {
+pub(super) fn admission_error_to_rpc(error: WorkGraphAdmissionError) -> JsonRpcError {
     match error {
         WorkGraphAdmissionError::Occupied { detail } => workgraph_conflict(detail),
         WorkGraphAdmissionError::Service(error) => workgraph_error_to_rpc(error),
@@ -716,7 +1312,43 @@ struct FactsParams {
     limit: Option<usize>,
 }
 
+/// Answer a `meta/workgraph/*` request of `surface`. A read of a console
+/// caller with an access view is answered as that caller reads it
+/// ([`read_answer_for_audience`]), under the names the mob's own console
+/// gives its members.
 pub(crate) async fn handle_workgraph_method(
+    service: Option<&WorkGraphService>,
+    admission: &WorkGraphAdmission,
+    surface: WorkgraphSurface<'_>,
+    method: &str,
+    params: &Value,
+) -> Result<Value, JsonRpcError> {
+    let answer = workgraph_method_answer(service, admission, surface, method, params).await?;
+    match (surface, service) {
+        (
+            WorkgraphSurface::Console {
+                access: Some(view), ..
+            },
+            Some(service),
+        ) if is_workgraph_read_method(method) => {
+            read_answer_for_audience(
+                service,
+                admission,
+                WorkgraphReadAudience {
+                    view,
+                    namespace: "",
+                },
+                method,
+                params,
+                answer,
+            )
+            .await
+        }
+        _ => Ok(answer),
+    }
+}
+
+async fn workgraph_method_answer(
     service: Option<&WorkGraphService>,
     admission: &WorkGraphAdmission,
     surface: WorkgraphSurface<'_>,
@@ -736,6 +1368,29 @@ pub(crate) async fn handle_workgraph_method(
     let Some(service) = service else {
         return Err(workgraph_unavailable_error());
     };
+    // The one place a host operator is named as the origin of a WorkGraph
+    // write. The name is the principal this door authenticated for the
+    // connection, and nothing a request carries is read for it. The host's
+    // stdin door authenticates nobody, and so does a console whose caller
+    // presented no token: their writes stay attributed to nobody. The
+    // service made here is used for this one call; every copy the handler
+    // makes of it below carries the same origin.
+    let operators_service;
+    let service = match surface {
+        WorkgraphSurface::Console {
+            authenticated_principal: Some(principal),
+            ..
+        } if !principal.trim().is_empty() => {
+            operators_service =
+                service
+                    .clone()
+                    .with_commit_origin(meerkat::WorkGraphCommitOrigin::Operator {
+                        principal: principal.trim().to_string(),
+                    });
+            &operators_service
+        }
+        WorkgraphSurface::Console { .. } | WorkgraphSurface::HostStdin => service,
+    };
     let mob_id = &admission.mob_handle().definition().id;
     let object = params_object(params)?;
     // The service is realm-scoped at construction; a caller-supplied realm
@@ -749,7 +1404,7 @@ pub(crate) async fn handle_workgraph_method(
         "meta/workgraph/snapshot" => {
             let filter: WorkGraphSnapshotFilter = parse_request(object)?;
             let snapshot = service
-                .snapshot(filter)
+                .snapshot_views(filter)
                 .await
                 .map_err(workgraph_error_to_rpc)?;
             Ok(to_result_value(&snapshot))
@@ -757,15 +1412,17 @@ pub(crate) async fn handle_workgraph_method(
         "meta/workgraph/list" => {
             let filter: WorkItemFilter = parse_request(object)?;
             let page = service
-                .list_page(filter)
+                .list_page_views(filter)
                 .await
                 .map_err(workgraph_error_to_rpc)?;
             Ok(to_result_value(&page))
         }
         "meta/workgraph/get" => {
             let request: WorkGraphIdParams = parse_request(object)?;
+            // The item and its targets from one store read, as every read
+            // of an item answers them.
             let item = service
-                .get(None, request.namespace, request.id)
+                .get_view(None, request.namespace, request.id)
                 .await
                 .map_err(workgraph_error_to_rpc)?;
             Ok(serde_json::json!({ "item": item }))
@@ -773,15 +1430,17 @@ pub(crate) async fn handle_workgraph_method(
         "meta/workgraph/ready" => {
             let filter: ReadyWorkFilter = parse_request(object)?;
             let page = service
-                .ready_page(filter)
+                .ready_page_views(filter)
                 .await
                 .map_err(workgraph_error_to_rpc)?;
             Ok(to_result_value(&page))
         }
         "meta/workgraph/events" => {
             let filter: WorkGraphEventFilter = parse_request(object)?;
+            // The event page answer with what the store recorded beside each
+            // event (who wrote it, the labels before it); no feed filter.
             let page = service
-                .events_page(filter)
+                .events_page_in_feed(filter, &meerkat::WorkGraphFeedFilter::default())
                 .await
                 .map_err(workgraph_error_to_rpc)?;
             Ok(to_result_value(&page))
@@ -816,25 +1475,81 @@ pub(crate) async fn handle_workgraph_method(
             Ok(to_result_value(&result))
         }
         "meta/workgraph/goal/status" => {
+            // The goal status with its item's targets and, beside them, what
+            // the attention weighing ledger holds for the binding.
             let request: GoalStatusRequest = parse_request(object)?;
             let result = service
-                .goal_status(request)
+                .goal_attention_status(request)
                 .await
                 .map_err(workgraph_error_to_rpc)?;
-            Ok(to_result_value(&result))
+            let mut answer = to_result_value(&result);
+            // Console access to this mob is not access to activity in other
+            // mobs sharing the ledger. Keep the public continuity facts, not
+            // the store-wide counters. The binding's own weighing is intact.
+            if matches!(surface, WorkgraphSurface::Console { .. })
+                && let Some(read) = answer
+                    .get_mut("attention_continuity")
+                    .and_then(Value::as_object_mut)
+            {
+                read.retain(|key, _| {
+                    matches!(
+                        key.as_str(),
+                        "continuity" | "enrolled" | "ledger_epoch" | "verdict" | "witness"
+                    )
+                });
+                if let Some(witness) = read.get_mut("witness").and_then(Value::as_object_mut) {
+                    witness.retain(|key, _| {
+                        matches!(key.as_str(), "witness" | "names_ledger" | "epoch")
+                    });
+                }
+            }
+            Ok(answer)
         }
+        _ => {
+            meerkat_runtime::stack_relief::box_in_own_frame(|| {
+                workgraph_write_answer(service, admission, surface, method, params, object)
+            })
+            .await
+        }
+    }
+}
+
+// A graph read must not carry the construction frames of the mutation arms.
+// The write still runs on the same task with the same admission and caller.
+async fn workgraph_write_answer(
+    service: &WorkGraphService,
+    admission: &WorkGraphAdmission,
+    surface: WorkgraphSurface<'_>,
+    method: &str,
+    params: &Value,
+    object: Map<String, Value>,
+) -> Result<Value, JsonRpcError> {
+    let mob_id = &admission.mob_handle().definition().id;
+    match method {
         "meta/workgraph/create" => {
-            let request: CreateWorkItemRequest = parse_request(object)?;
+            // The released request and, beside it in the same params, the
+            // targets the new item starts with.
+            let create: meerkat::CreateWorkItemWithTargets = parse_request(object)?;
             let item = service
-                .create(request)
+                .create_with_targets(create.request, create.targets)
                 .await
                 .map_err(workgraph_error_to_rpc)?;
             Ok(serde_json::json!({ "item": item }))
         }
         "meta/workgraph/update" => {
-            let request: UpdateWorkItemRequest = parse_request(object)?;
+            // The released request and, beside it in the same params, what
+            // the update does to the item's targets.
+            let update: meerkat::UpdateWorkItemWithTargets = parse_request(object)?;
+            refuse_withheld_item(
+                console_view(&surface),
+                service,
+                admission,
+                update.request.namespace.clone(),
+                &update.request.id,
+            )
+            .await?;
             let item = service
-                .update(request)
+                .update_with_targets(update.request, update.targets)
                 .await
                 .map_err(workgraph_error_to_rpc)?;
             Ok(serde_json::json!({ "item": item }))
@@ -872,11 +1587,19 @@ pub(crate) async fn handle_workgraph_method(
                 object.insert("owner".to_string(), Value::Object(normalized));
             }
             let request: ClaimWorkItemRequest = parse_request(object)?;
+            refuse_withheld_item(
+                console_view(&surface),
+                service,
+                admission,
+                request.namespace.clone(),
+                &request.id,
+            )
+            .await?;
             let item = service
                 .claim(request)
                 .await
                 .map_err(workgraph_error_to_rpc)?;
-            Ok(serde_json::json!({ "item": item }))
+            Ok(item_answer(service, item).await)
         }
         "meta/workgraph/release" => {
             let request: ReleaseWorkItemRequest = parse_request(object)?;
@@ -892,6 +1615,7 @@ pub(crate) async fn handle_workgraph_method(
                 } => {
                     console_release_admin(
                         service,
+                        admission,
                         authenticated_principal,
                         access,
                         &request,
@@ -915,7 +1639,7 @@ pub(crate) async fn handle_workgraph_method(
                 }
             }
             .map_err(workgraph_error_to_rpc)?;
-            Ok(serde_json::json!({ "item": item }))
+            Ok(item_answer(service, item).await)
         }
         "meta/workgraph/close" => {
             let request: CloseWorkItemRequest = parse_request(object)?;
@@ -927,11 +1651,19 @@ pub(crate) async fn handle_workgraph_method(
                     "status must be one of: completed, cancelled, failed",
                 ));
             }
+            refuse_withheld_item(
+                console_view(&surface),
+                service,
+                admission,
+                request.namespace.clone(),
+                &request.id,
+            )
+            .await?;
             let item = service
                 .close(request)
                 .await
                 .map_err(workgraph_error_to_rpc)?;
-            Ok(serde_json::json!({ "item": item }))
+            Ok(item_answer(service, item).await)
         }
         "meta/workgraph/block" => {
             #[derive(serde::Deserialize)]
@@ -942,6 +1674,14 @@ pub(crate) async fn handle_workgraph_method(
                 namespace: Option<WorkNamespace>,
             }
             let request: BlockParams = parse_request(object)?;
+            refuse_withheld_item(
+                console_view(&surface),
+                service,
+                admission,
+                request.namespace.clone(),
+                &request.id,
+            )
+            .await?;
             let item = service
                 .block(
                     None,
@@ -951,7 +1691,7 @@ pub(crate) async fn handle_workgraph_method(
                 )
                 .await
                 .map_err(workgraph_error_to_rpc)?;
-            Ok(serde_json::json!({ "item": item }))
+            Ok(item_answer(service, item).await)
         }
         "meta/workgraph/link" => {
             let request: LinkWorkItemsRequest = parse_request(object)?;
@@ -963,11 +1703,41 @@ pub(crate) async fn handle_workgraph_method(
         }
         "meta/workgraph/evidence/add" => {
             let request: AddEvidenceRequest = parse_request(object)?;
+            if item_withheld(
+                console_view(&surface),
+                service,
+                admission,
+                request.namespace.clone(),
+                &request.id,
+            )
+            .await?
+            {
+                // The item is answered as an id no item holds. The service
+                // refuses two kinds of evidence before it looks the item up,
+                // so the write is handed to it under such an id: what it
+                // refuses of the request itself comes first, and its
+                // not-found is spelled for the id the caller gave. The id
+                // is one no item is ever stored under ([`unheld_item_id`]),
+                // so nothing is written.
+                let namespace = request.namespace.clone();
+                let id = request.id.clone();
+                let Some(unheld_id) = unheld_item_id() else {
+                    return Err(item_not_found(service, namespace, &id));
+                };
+                let mut unheld = request;
+                unheld.id = unheld_id;
+                return Err(match service.add_evidence(unheld).await {
+                    Err(WorkGraphError::NotFound { .. }) | Ok(_) => {
+                        item_not_found(service, namespace, &id)
+                    }
+                    Err(refusal) => workgraph_error_to_rpc(refusal),
+                });
+            }
             let item = service
                 .add_evidence(request)
                 .await
                 .map_err(workgraph_error_to_rpc)?;
-            Ok(serde_json::json!({ "item": item }))
+            Ok(item_answer(service, item).await)
         }
         "meta/workgraph/policy/escalate" => {
             reject_non_default_namespace(service, &object)?;
@@ -991,6 +1761,14 @@ pub(crate) async fn handle_workgraph_method(
             let params: PolicyEscalateParams = parse_request(object)?;
             refuse_hidden_supervisor(&surface, mob_id, admission, &params.completion_policy)
                 .await?;
+            refuse_withheld_binding(
+                &surface,
+                service,
+                admission,
+                params.namespace.clone(),
+                &binding_id,
+            )
+            .await?;
             let projection =
                 fetch_authority_projection(service, binding_id, params.namespace.clone()).await?;
             let item = service
@@ -1004,7 +1782,7 @@ pub(crate) async fn handle_workgraph_method(
                 })
                 .await
                 .map_err(workgraph_error_to_rpc)?;
-            Ok(serde_json::json!({ "item": item }))
+            Ok(item_answer(service, item).await)
         }
         "meta/workgraph/goal/create" => {
             reject_non_default_namespace(service, &object)?;
@@ -1013,16 +1791,21 @@ pub(crate) async fn handle_workgraph_method(
                 .remove("target")
                 .ok_or_else(|| invalid_params("target is required"))?;
             let target = resolve_goal_target(mob_id, &target_value)?;
+            let spelled = target_spelling(mob_id, &target);
             let target = admission
                 .lower_member_session_target(target)
                 .await
                 .map_err(admission_error_to_rpc)?;
-            refuse_hidden_target(&surface, mob_id, &target)?;
-            refuse_private_member_target(admission, &target).await?;
+            refuse_hidden_target(&surface, mob_id, &target, &spelled)?;
+            refuse_private_member_target(&surface, admission, &target, &spelled).await?;
             crate::workgraph_realm::refuse_foreign_mob_target(&target, service)
                 .map_err(workgraph_error_to_rpc)?;
             object.insert("target".to_string(), to_result_value(&target));
-            let request: GoalCreateRequest = parse_request(object)?;
+            // The released request and, beside it in the same params, the
+            // targets the goal's item starts with.
+            let meerkat::GoalCreateWithTargets {
+                request, targets, ..
+            } = parse_request(object)?;
             refuse_hidden_supervisor(&surface, mob_id, admission, &request.completion_policy)
                 .await?;
             let _permit = admission.acquire().await.map_err(admission_error_to_rpc)?;
@@ -1037,7 +1820,7 @@ pub(crate) async fn handle_workgraph_method(
                 .await
                 .map_err(admission_error_to_rpc)?;
             let result = service
-                .create_goal(request)
+                .create_goal_with_targets(request, targets)
                 .await
                 .map_err(workgraph_error_to_rpc)?;
             Ok(to_result_value(&result))
@@ -1058,6 +1841,14 @@ pub(crate) async fn handle_workgraph_method(
                 None | Some(Value::Null) => {
                     // Evidence-less confirm: derive the admissible evidence
                     // kind from the goal's completion policy.
+                    refuse_withheld_binding(
+                        &surface,
+                        service,
+                        admission,
+                        namespace.clone(),
+                        &binding_id,
+                    )
+                    .await?;
                     let status = service
                         .goal_status(GoalStatusRequest {
                             binding_id: binding_id.clone(),
@@ -1070,6 +1861,18 @@ pub(crate) async fn handle_workgraph_method(
                 }
                 Some(value) => parse_confirm_evidence(value)?,
             };
+            // A confirmation that carries its evidence looks the binding up
+            // when it is applied. It is judged here, before the last await,
+            // and answered after the person is checked again, where the
+            // confirmation's own lookup answers.
+            let judged = refuse_withheld_binding(
+                &surface,
+                service,
+                admission,
+                namespace.clone(),
+                &binding_id,
+            )
+            .await;
             #[cfg(test)]
             crate::http_console::console_decide_holds::pass(&binding_id.to_string()).await;
             // After the last await, right before the confirmation is
@@ -1078,6 +1881,7 @@ pub(crate) async fn handle_workgraph_method(
             if let Some(person) = person {
                 person.recheck(method, params)?;
             }
+            judged?;
             let request = GoalConfirmRequest {
                 binding_id,
                 realm_id: None,
@@ -1094,19 +1898,35 @@ pub(crate) async fn handle_workgraph_method(
                 .goal_confirm(request)
                 .await
                 .map_err(workgraph_error_to_rpc)?;
-            Ok(to_result_value(&result))
+            Ok(goal_answer(service, result.item, result.attention).await)
         }
         "meta/workgraph/goal/request_close" => {
             let request: GoalRequestCloseRequest = parse_request(object)?;
+            refuse_withheld_binding(
+                &surface,
+                service,
+                admission,
+                request.namespace.clone(),
+                &request.binding_id,
+            )
+            .await?;
             let result = service
                 .goal_request_close(request)
                 .await
                 .map_err(workgraph_error_to_rpc)?;
-            Ok(to_result_value(&result))
+            Ok(goal_answer(service, result.item, result.attention).await)
         }
         "meta/workgraph/attention/pause" => {
             reject_non_default_namespace(service, &object)?;
             let request: AttentionPauseRequest = parse_request(object)?;
+            refuse_withheld_binding(
+                &surface,
+                service,
+                admission,
+                request.namespace.clone(),
+                &request.binding_id,
+            )
+            .await?;
             // A pause with a deadline ends by itself: at the deadline the
             // binding is active again and no method is asked. For a binding
             // that names a member private to a person that is a resume, so
@@ -1119,7 +1939,9 @@ pub(crate) async fn handle_workgraph_method(
                         &request.binding_id,
                     )
                     .await
-                    .map_err(admission_error_to_rpc)?;
+                    .map_err(|error| {
+                        private_member_refusal(&surface, error, &request.binding_id.to_string())
+                    })?;
             }
             let result = service
                 .pause_attention(request)
@@ -1130,6 +1952,14 @@ pub(crate) async fn handle_workgraph_method(
         "meta/workgraph/attention/resume" => {
             reject_non_default_namespace(service, &object)?;
             let request: AttentionResumeRequest = parse_request(object)?;
+            refuse_withheld_binding(
+                &surface,
+                service,
+                admission,
+                request.namespace.clone(),
+                &request.binding_id,
+            )
+            .await?;
             // A binding that names a member private to a person is not
             // resumed, as none is made onto one.
             admission
@@ -1139,7 +1969,9 @@ pub(crate) async fn handle_workgraph_method(
                     &request.binding_id,
                 )
                 .await
-                .map_err(admission_error_to_rpc)?;
+                .map_err(|error| {
+                    private_member_refusal(&surface, error, &request.binding_id.to_string())
+                })?;
             let _permit = admission.acquire().await.map_err(admission_error_to_rpc)?;
             admission
                 .check_resume_target_free(service, request.namespace.clone(), &request.binding_id)
@@ -1166,12 +1998,13 @@ pub(crate) async fn handle_workgraph_method(
                 .get("target")
                 .ok_or_else(|| invalid_params("target is required"))?;
             let target = resolve_goal_target(mob_id, target_value)?;
+            let spelled = target_spelling(mob_id, &target);
             let target = admission
                 .lower_member_session_target(target)
                 .await
                 .map_err(admission_error_to_rpc)?;
-            refuse_hidden_target(&surface, mob_id, &target)?;
-            refuse_private_member_target(admission, &target).await?;
+            refuse_hidden_target(&surface, mob_id, &target, &spelled)?;
+            refuse_private_member_target(&surface, admission, &target, &spelled).await?;
             crate::workgraph_realm::refuse_foreign_mob_target(&target, service)
                 .map_err(workgraph_error_to_rpc)?;
             let _permit = admission.acquire().await.map_err(admission_error_to_rpc)?;
@@ -1185,6 +2018,8 @@ pub(crate) async fn handle_workgraph_method(
                 )
                 .await
                 .map_err(admission_error_to_rpc)?;
+            refuse_withheld_binding(&surface, service, admission, namespace.clone(), &binding_id)
+                .await?;
             let projection =
                 fetch_authority_projection(service, binding_id.clone(), namespace.clone()).await?;
             let binding_mode = projection.mode;
@@ -1268,12 +2103,13 @@ pub(crate) async fn handle_workgraph_method(
                 .get("target")
                 .ok_or_else(|| invalid_params("target is required"))?;
             let target = resolve_goal_target(mob_id, target_value)?;
+            let spelled = target_spelling(mob_id, &target);
             let target = admission
                 .lower_member_session_target(target)
                 .await
                 .map_err(admission_error_to_rpc)?;
-            refuse_hidden_target(&surface, mob_id, &target)?;
-            refuse_private_member_target(admission, &target).await?;
+            refuse_hidden_target(&surface, mob_id, &target, &spelled)?;
+            refuse_private_member_target(&surface, admission, &target, &spelled).await?;
             crate::workgraph_realm::refuse_foreign_mob_target(&target, service)
                 .map_err(workgraph_error_to_rpc)?;
             let _permit = admission.acquire().await.map_err(admission_error_to_rpc)?;
@@ -1287,6 +2123,8 @@ pub(crate) async fn handle_workgraph_method(
                 )
                 .await
                 .map_err(admission_error_to_rpc)?;
+            refuse_withheld_binding(&surface, service, admission, namespace.clone(), &binding_id)
+                .await?;
             let result = service
                 .break_glass_reassign_attention(BreakGlassAttentionReassignRequest {
                     binding_id,
@@ -1300,6 +2138,108 @@ pub(crate) async fn handle_workgraph_method(
                 .await
                 .map_err(workgraph_error_to_rpc)?;
             Ok(to_result_value(&result))
+        }
+        "meta/workgraph/attention/reconcile" => {
+            // The online form of the operator's reconciliation of one
+            // attention ledger record (the offline form is `meta_gateway
+            // storage-reconcile-attention`). Console surface only (the
+            // HostStdin gate above). The act carries the host's grant, so
+            // this door says who the host's operator is: an access admin
+            // under the configuration committed now. A caller that holds
+            // `workgraph.manage` and is no access admin is refused, and so
+            // is every caller of a console with no access configuration:
+            // such a host's operator reconciles offline. The principal is
+            // the authenticated console principal, never a wire parameter;
+            // it and the mandatory reason are kept in the receipt. One
+            // named record per request. The handler compares nothing: the
+            // store's machine checks the statement against what the store
+            // holds.
+            reject_non_default_namespace(service, &object)?;
+            let WorkgraphSurface::Console {
+                authenticated_principal,
+                access,
+                ..
+            } = surface
+            else {
+                return Err(method_not_found());
+            };
+            let denied = |message: &str| JsonRpcError {
+                code: crate::http_console::ACCESS_DENIED_RPC_CODE,
+                message: message.to_string(),
+                data: Some(serde_json::json!({ "kind": "access_denied" })),
+            };
+            let Some(principal) = authenticated_principal
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            else {
+                return Err(denied(
+                    "an attention reconciliation requires an authenticated console principal: \
+                     its receipt records who reconciled",
+                ));
+            };
+            if !access
+                .map(crate::access::AccessView::refreshed)
+                .as_ref()
+                .is_some_and(crate::access::AccessView::can_administer)
+            {
+                return Err(denied(
+                    "only an access admin reconciles an attention record; nothing was written",
+                ));
+            }
+            if object.contains_key("principal") {
+                return Err(invalid_params(
+                    "principal is not accepted; the authenticated console principal is recorded",
+                ));
+            }
+            if object.contains_key("scope") {
+                return Err(invalid_params(
+                    "scope is not accepted; a request reconciles the one record it names",
+                ));
+            }
+            let binding_id = parse_binding_id(&object)?;
+            let binding_revision = parse_expected_revision(&object)?;
+            let stated = |field: &str| {
+                object.get(field).and_then(Value::as_u64).ok_or_else(|| {
+                    invalid_params(format!("{field} must be a non-negative integer"))
+                })
+            };
+            let item_revision = stated("item_revision")?;
+            let starts = stated("starts")?;
+            let reason = object
+                .get("reason")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| invalid_params("reason is required and must be non-empty"))?
+                .to_string();
+            let namespace = parse_namespace(&object)?;
+            refuse_withheld_binding(&surface, service, admission, namespace.clone(), &binding_id)
+                .await?;
+            // The binding as this mob's graph holds it: a graph without it
+            // answers as it answers every read of that binding.
+            service
+                .goal_status(GoalStatusRequest {
+                    binding_id: binding_id.clone(),
+                    realm_id: None,
+                    namespace,
+                })
+                .await
+                .map_err(workgraph_error_to_rpc)?;
+            let reconciled = service
+                .reconcile_attention_ledger_record(
+                    &binding_id,
+                    &meerkat::AttentionOperatorReconciliation {
+                        scope: meerkat::AttentionReconciliationScope::NamedRecord,
+                        binding_revision,
+                        item_revision,
+                        starts,
+                        principal: principal.to_string(),
+                        reason,
+                    },
+                )
+                .await
+                .map_err(reconciliation_refusal_to_rpc)?;
+            Ok(serde_json::json!({ "reconciled": reconciled }))
         }
         _ => Err(method_not_found()),
     }
@@ -1338,7 +2278,9 @@ fn console_claim_owner(
     Ok(serde_json::json!({ "key": key }))
 }
 
-/// Who releases a console claim. The check reads the item at the release's
+/// Who releases a console claim. An item the item read answers the caller
+/// not-found is answered so here too, before anything of the item is told
+/// ([`refuse_withheld_item`]). The check then reads the item at the release's
 /// expected revision, and the release commits only at that revision, so the
 /// claim checked is the claim released. After that read, the route's last
 /// await, the caller's grants are read again under the access configuration
@@ -1349,6 +2291,7 @@ fn console_claim_owner(
 /// nothing (`person_authentication_required`).
 async fn console_release_admin(
     service: &WorkGraphService,
+    admission: &WorkGraphAdmission,
     authenticated_principal: Option<&str>,
     access: Option<&crate::access::AccessView>,
     request: &ReleaseWorkItemRequest,
@@ -1357,6 +2300,14 @@ async fn console_release_admin(
     let Some(caller) = console_trusted_principal(authenticated_principal) else {
         return Err(crate::http_console::person_authentication_required_error());
     };
+    refuse_withheld_item(
+        access,
+        service,
+        admission,
+        request.namespace.clone(),
+        &request.id,
+    )
+    .await?;
     let item = service
         .get(None, request.namespace.clone(), request.id.clone())
         .await
@@ -1419,11 +2370,75 @@ pub(crate) fn console_trusted_principal(
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
     use meerkat::WorkAttentionStatus;
 
     use super::*;
+
+    /// A member's row that cannot be read while a request's target is judged
+    /// is answered to a console caller whose view does not show the member
+    /// in the words the caller spelled, with no member name in the answer.
+    /// The host's own surface, and a console with no access view, read the
+    /// answer that names the member. The row is at the refusal function: it
+    /// hands it the error a failing roster read makes, and no fixture makes
+    /// a roster read fail.
+    #[test]
+    fn an_unreadable_member_is_answered_in_the_callers_words_where_the_view_does_not_show_it() {
+        let unreadable = || WorkGraphAdmissionError::MemberUnreadable {
+            member: "alpha-side".to_string(),
+            detail: "the roster of alpha-side is closed".to_string(),
+        };
+        let controller = crate::access::AccessController::audience_only();
+        let no_entry = controller.view_for_caller(Some("bob@example.test"), Some("bob-key"));
+        assert!(
+            !no_entry.knows_agent("alpha-side"),
+            "control: the view holds no entry of the member"
+        );
+        let spelled = "attention_spelled-by-the-caller";
+        let answer = private_member_refusal(
+            &WorkgraphSurface::Console {
+                authenticated_principal: Some("bob@example.test"),
+                person: None,
+                access: Some(&no_entry),
+            },
+            unreadable(),
+            spelled,
+        );
+        let text = format!("{answer:?}");
+        println!(
+            "ROW: a console caller whose view holds no entry: names the member {}, carries the \
+             caller's words {}",
+            text.contains("alpha-side"),
+            answer.message.contains(spelled)
+        );
+        assert!(
+            !text.contains("alpha-side") && answer.message.contains(spelled),
+            "the answer carries the caller's words and no member name: {text}"
+        );
+        for (who, surface) in [
+            ("the host's own surface", WorkgraphSurface::HostStdin),
+            (
+                "a console with no access view",
+                WorkgraphSurface::Console {
+                    authenticated_principal: Some("bob@example.test"),
+                    person: None,
+                    access: None,
+                },
+            ),
+        ] {
+            let named = private_member_refusal(&surface, unreadable(), spelled);
+            println!(
+                "ROW: control: {who}: names the member {}",
+                named.message.contains("alpha-side")
+            );
+            assert!(
+                named.message.contains("alpha-side"),
+                "control: {who} reads the answer that names the member: {named:?}"
+            );
+        }
+    }
 
     #[test]
     fn method_predicates_partition_the_namespace() {
@@ -1540,6 +2555,143 @@ mod tests {
             .expect_err("unknown kinds stay rejected");
         assert_eq!(error.code, -32602);
         assert!(error.message.contains("lowered_owner"), "{}", error.message);
+    }
+
+    /// The owner key the identity form of `identity` lowers to.
+    fn identity_form_key(mob_id: &meerkat_mob::MobId, identity: &str) -> WorkOwnerKey {
+        resolve_goal_target(
+            mob_id,
+            &serde_json::json!({ "kind": "identity", "identity": identity }),
+        )
+        .expect("the identity form parses")
+        .to_attention_target()
+        .owner_key()
+        .expect("the identity form lowers to an owner key")
+    }
+
+    /// The identity form names a member by its name. The key it lowers to
+    /// holds the member id, the one every other writer of a member's key
+    /// writes: the name itself where the name is its own member id, and
+    /// its encoding where it is not. The mapping is applied once.
+    #[test]
+    fn resolve_goal_target_identity_form_keys_the_member_id() {
+        let mob_id = meerkat_mob::MobId::from("identity-form-mob");
+
+        // A name that is its own member id.
+        assert_eq!(
+            identity_form_key(&mob_id, "helper").id,
+            "mob/identity-form-mob/agent/helper"
+        );
+
+        // A name that is not: the key holds the member id.
+        let key = identity_form_key(&mob_id, "team:helper");
+        assert_eq!(key.kind, meerkat::WorkOwnerKind::Agent);
+        assert_eq!(key.id, "mob/identity-form-mob/agent/mk--team_chelper");
+        // It is the key the member's own lowering writes (a session form,
+        // a member's own commit origin).
+        assert_eq!(
+            key,
+            meerkat_mob::lower_agent_identity_owner_key(
+                &mob_id,
+                &meerkat_mob::AgentIdentity::from("mk--team_chelper"),
+            )
+            .expect("the member's own key"),
+        );
+        // The name is trimmed.
+        assert_eq!(identity_form_key(&mob_id, "  team:helper  "), key);
+    }
+
+    /// The identity form takes names. A string that begins with the marker
+    /// of an encoded member id is refused there as it is in every
+    /// top-level member field: encoded as a name it would name no member,
+    /// and decoded it would be a second spelling of one.
+    #[test]
+    fn resolve_goal_target_identity_form_refuses_the_encoded_spelling() {
+        let mob_id = meerkat_mob::MobId::from("identity-form-mob");
+        for identity in ["mk--team_chelper", "  mk--team_chelper", "mk--helper"] {
+            let error = resolve_goal_target(
+                &mob_id,
+                &serde_json::json!({ "kind": "identity", "identity": identity }),
+            )
+            .expect_err("the encoded spelling is no name");
+            assert_eq!(error.code, -32602, "{identity:?}");
+            assert!(error.data.is_none(), "{identity:?}");
+            assert_eq!(
+                error.message,
+                "Invalid params: target.identity may not use the reserved encoded roster-id \
+                 namespace",
+                "{identity:?}"
+            );
+        }
+    }
+
+    /// A generated runtime alias in the identity form is a name like any
+    /// other: it is never reduced to the identity it was generated for.
+    #[test]
+    fn resolve_goal_target_identity_form_never_reduces_a_generated_alias() {
+        let mob_id = meerkat_mob::MobId::from("identity-form-mob");
+        assert_eq!(
+            identity_form_key(&mob_id, "rt:team:helper:0").id,
+            "mob/identity-form-mob/agent/mk--rt_cteam_chelper_c0"
+        );
+    }
+
+    /// A run that executes under a goal made in the identity form is its
+    /// worker's own to the resume gate, which knows a worker by the key
+    /// its member id lowers to.
+    #[tokio::test]
+    async fn the_resume_gate_knows_the_worker_of_an_identity_form_goal() {
+        use crate::workgraph_resume_gate::{ResumeCheck, ResumingWorker, WorkGraphResumeGate};
+        use meerkat::GoalCreateRequest;
+
+        const MOB: &str = "identity-form-resume";
+        let mob_id = meerkat_mob::MobId::from(MOB);
+        let service = WorkGraphService::with_scope(
+            std::sync::Arc::new(meerkat::MemoryWorkGraphStore::new()),
+            meerkat_core::mob_realm_id(MOB)
+                .expect("mob realm")
+                .as_str()
+                .to_string(),
+            WorkNamespace::default(),
+        );
+        let target = resolve_goal_target(
+            &mob_id,
+            &serde_json::json!({ "kind": "identity", "identity": "team:helper" }),
+        )
+        .expect("the identity form parses");
+        let request: GoalCreateRequest = serde_json::from_value(serde_json::json!({
+            "title": "durable work",
+            "target": target,
+        }))
+        .expect("goal request");
+        let created = service.create_goal(request).await.expect("create goal");
+        let projection = service
+            .attention_projection(AttentionProjectionRequest {
+                binding_id: created.attention.binding_id.clone(),
+                realm_id: None,
+                namespace: None,
+            })
+            .await
+            .expect("attention projection")
+            .projection;
+
+        // The worker as a resume request names it: by its member id.
+        let member = meerkat_mob::AgentIdentity::from("mk--team_chelper");
+        let session_id = meerkat_core::SessionId::new();
+        let run_id = meerkat_core::lifecycle::RunId::new();
+        let gate = WorkGraphResumeGate::new(service);
+        assert_eq!(
+            gate.check_worker(ResumingWorker {
+                mob_id: &mob_id,
+                agent_identity: &member,
+                session_id: &session_id,
+                run_id: &run_id,
+                attention_projection: Some(&projection),
+                attention_projection_unreadable: None,
+            })
+            .await,
+            ResumeCheck::Continue
+        );
     }
 
     #[test]
@@ -1692,5 +2844,52 @@ mod tests {
                 .contains(STALE_ATTENTION_WITNESS_PREFIX),
             "{rpc_error:?}"
         );
+    }
+
+    /// What these methods answer for a write whose attention mark could
+    /// not be made: the service's own text, and nothing of this door's.
+    mod mark_not_made_answer {
+        use meerkat::WorkGraphError;
+
+        use super::super::{WORKGRAPH_ERROR_CODE, workgraph_error_to_rpc};
+
+        /// A binding id the row's caller is not shown, and a text a store
+        /// could give for it: neither is in the service's answer, and the
+        /// door adds neither.
+        const A_FOREIGN_BINDING: &str = "attention_of_another_target_of_the_row";
+        const A_STORE_TEXT: &str = "raw detail of the row's store";
+
+        /// The service answers a mark that could not be made with no
+        /// binding the caller is not shown and one fixed sentence. The
+        /// mapping passes that text on as the error's message and as
+        /// `data.detail`, under the WorkGraph error's code and kind, and
+        /// puts nothing else into either.
+        #[test]
+        fn a_mark_that_could_not_be_made_is_answered_with_the_services_text_alone() {
+            let service_answer = WorkGraphError::AttentionMarkNotMade {
+                binding_id: None,
+                detail: "one fixed sentence".to_string(),
+            };
+            let service_text = service_answer.to_string();
+            let answered = workgraph_error_to_rpc(service_answer);
+            assert_eq!(answered.code, WORKGRAPH_ERROR_CODE);
+            assert_eq!(answered.message, service_text);
+            let data = answered.data.expect("the error's data");
+            assert_eq!(data["kind"], "workgraph_error");
+            assert_eq!(data["detail"], service_text.as_str());
+            assert_eq!(
+                data.as_object().map(serde_json::Map::len),
+                Some(2),
+                "the data holds the kind and the detail and nothing else: {data}"
+            );
+            let detail = data["detail"].as_str().expect("the detail is a text");
+            for held in [answered.message.as_str(), detail] {
+                assert!(
+                    !held.contains(A_FOREIGN_BINDING) && !held.contains(A_STORE_TEXT),
+                    "the answer holds neither a binding the caller is not shown nor a store's \
+                     text: {held}"
+                );
+            }
+        }
     }
 }

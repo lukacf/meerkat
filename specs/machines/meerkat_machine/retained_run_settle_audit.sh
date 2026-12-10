@@ -1,22 +1,24 @@
 #!/usr/bin/env bash
 # Bounded TLC audit of a host's settle of the run its session retained
 # (SettleRetainedRun): the machine's verdict, the stop an accepted settle
-# records, and the runtime's settlement of that run, which never resumes.
+# records, and the runtime's settlement of that run, which never resumes;
+# and of a retired runtime's drain starts, which wait for the mark to go.
 #
 # usage: retained_run_settle_audit.sh <max-steps> [--mutants] [extra tlc args...]
 #
 # Derives the TLC config from the generated ci.cfg next to this script (every
 # generated constant and invariant, unchanged), then gives the audit two
-# inputs, two runs and one session, adds its six action properties, its
+# inputs, two runs and one session, adds its seven action properties, its
 # invariant and its step bound, and checks them over the whole bounded space.
 # It then reruns the same space once per reachability witness, with that
 # witness's negation as an extra invariant, and requires TLC to report exactly
 # that violation, so the properties are not vacuous. With --mutants it then
-# seeds eight defects into a copy of the generated model (an accept of a run
+# seeds ten defects into a copy of the generated model (an accept of a run
 # other than the marked one, an accept with no run marked, an accept with a
 # run current, an accept while the registration drains, an accept that
 # records no stop, a busy settle that records the stop, a resume that ignores
-# the stop, and a settlement of a stopped run as a refused resume) and
+# the stop, a settlement of a stopped run as a refused resume, and each of
+# the two retired drain starts taken while a run is marked) and
 # requires TLC to refuse each with the property it breaks. A mutant run uses
 # one worker, so the violation TLC reports is the shallowest one. An anchor
 # this script expects but cannot find fails the run. Each TLC run is held to
@@ -32,8 +34,8 @@ if [[ "${1:-}" == "--mutants" ]]; then
   run_mutants=true
   shift
 fi
-if ! [[ "${max_steps}" =~ ^[0-9]+$ ]] || (( max_steps < 10 )); then
-  echo "error: max-steps must be an integer >= 10 (the longest witness is 10 steps)" >&2
+if ! [[ "${max_steps}" =~ ^[0-9]+$ ]] || (( max_steps < 11 )); then
+  echo "error: max-steps must be an integer >= 11 (the longest witness is 11 steps)" >&2
   exit 2
 fi
 
@@ -74,6 +76,7 @@ write_cfg() {
   AuditRefusedSettleRecordsNothing
   AuditSettledRunNeverResumes
   AuditSettledRunEndsCancelled
+  AuditRetiredDrainOnlyWithNoRunMarked
 INVARIANTS
   AuditRunningHasACurrentRun${extra}" "${cfg}"
   replace_exact_line "  CiStateConstraint" "  AuditStateConstraint" "${cfg}"
@@ -121,7 +124,9 @@ fi
 
 for witness in AcceptedUnderHostHold SettledUnderHostHold RepeatAccepted BusyWithRunCurrent \
   BusyStaleObservation BusyWhileDraining RetryNotRetained BusyNotServingInitializing \
-  BusyNotServingRetired BusyNotServingStopped InertDestroyed; do
+  BusyNotServingRetired BusyNotServingStopped InertDestroyed \
+  RetiredDrainRefusedWhileMarked RetainingDrainRefusedWhileMarked \
+  RetiredDrainTaken RetainingDrainTaken; do
   cfg="${work_dir}/witness-${witness}.cfg"
   write_cfg "${cfg}" "
   NotAuditWitness${witness}"
@@ -288,6 +293,27 @@ edit_arms(
     ["SettleResumableRun" + phase
      for phase in ("Initializing", "Idle", "Attached", "Retired", "Stopped")],
     lambda line: line == "    /\\ (IF (run_stop_requested # Some(run_id)) THEN TRUE ELSE (reason # \"ResumeRefused\"))",
+    lambda line: "    /\\ TRUE",
+)
+PY
+
+  # A retired runtime that still marks the kept run starts a drain run by
+  # the plain drain start (9 steps: the retire, then the drain): the guard
+  # that waits for the mark to go is taken away from that arm alone.
+  mutate retired_drain_ignores_the_mark "property AuditRetiredDrainOnlyWithNoRunMarked is violated" "$@" <<'PY'
+edit_arms(
+    ["DrainQueuedRunRetired"],
+    lambda line: line == "    /\\ (resumable_run_id = None)",
+    lambda line: "    /\\ TRUE",
+)
+PY
+
+  # The same for the drain start that retains an unresolved completion
+  # result (10 steps: the retire, the recovered completion result, the drain).
+  mutate retaining_drain_ignores_the_mark "property AuditRetiredDrainOnlyWithNoRunMarked is violated" "$@" <<'PY'
+edit_arms(
+    ["DrainQueuedRunRetiredRetainingUnsettledCompletion"],
+    lambda line: line == "    /\\ (resumable_run_id = None)",
     lambda line: "    /\\ TRUE",
 )
 PY

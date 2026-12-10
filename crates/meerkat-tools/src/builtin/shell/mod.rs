@@ -39,7 +39,11 @@ mod tool;
 mod tool_set;
 mod types;
 
-pub use config::{ShellConfig, ShellConfinement, ShellError};
+pub use config::{
+    ShellCapacityRefusal, ShellCapacityRefusalCause, ShellConfig, ShellConfinement, ShellError,
+    ShellHostLimits, ShellJobLimits, ShellLimitVariableRefusal, ShellLimitVariableRefusalReason,
+    ShellSecretSlots,
+};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use custody::{
     CustodyGuard, PROCESS_CUSTODY_DIR, PreparedCustodySpawn, ProcessCustody, ProcessCustodyScope,
@@ -53,7 +57,8 @@ pub use custody_types::{
 pub use job_cancel_tool::ShellJobCancelTool;
 pub use job_manager::{
     CancelJobDisposition, DurableShellJobRuntime, JobManager, MonitorRerunAdmission,
-    MonitorRerunAnswer, MonitorStartOptions, ShellJobDeliveryProjector,
+    MonitorRerunAnswer, MonitorStartOptions, SessionShellJobsEnd, ShellJobDeliveryProjector,
+    end_session_shell_jobs, session_shell_jobs_not_ended,
 };
 pub use job_status_tool::ShellJobStatusTool;
 pub use jobs_list_tool::ShellJobsListTool;
@@ -65,9 +70,17 @@ pub use monitor_tool::MonitorStartTool;
 pub use security::{CommandInvocation, SecurityEngine, SecurityMode};
 pub use tool::{ShellOutput, ShellTool};
 pub use tool_set::ShellToolSet;
-pub use types::{BackgroundJob, JobId, JobStatus, JobSummary, JobSummaryStatus};
+pub use types::{
+    BackgroundJob, JobId, JobQueueFacts, JobQueueScope, JobStatus, JobSummary, JobSummaryStatus,
+};
 
 #[cfg(all(test, unix))]
 mod confinement_tests;
 #[cfg(all(test, unix))]
+mod output_replacement_tests;
+#[cfg(all(test, unix))]
 mod own_jobs_tests;
+#[cfg(all(test, feature = "integration-real-tests"))]
+mod real_shell_job_fixture;
+#[cfg(all(test, unix))]
+mod secret_slot_tests;

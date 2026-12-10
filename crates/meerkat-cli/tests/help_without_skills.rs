@@ -4,7 +4,8 @@
 //! session or any tool, instead of running the question as an ordinary run.
 
 #![cfg(not(feature = "skills"))]
-#![allow(clippy::expect_used, clippy::unwrap_used)]
+// The row launches the built rkat binary itself.
+#![allow(clippy::expect_used, clippy::unwrap_used, clippy::disallowed_methods)]
 
 use std::path::Path;
 use std::process::{Command, Stdio};

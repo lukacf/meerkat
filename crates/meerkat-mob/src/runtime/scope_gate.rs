@@ -161,6 +161,9 @@ impl MobCommand {
             // Release discards the member's live materialization in place
             // (it stays seated), the same destructive class as a reload.
             | Self::ReleaseMember { .. }
+            // Keeping the mob past its owner's archive is part of the
+            // host's release of a member whose seating member was retired.
+            | Self::ClearOwnerArchiveCleanup { .. }
             | Self::Stop { .. }
             // Closing admission is a mob-lifecycle mutation like Stop.
             | Self::CloseIfIdle { .. }
@@ -193,7 +196,8 @@ impl MobCommand {
             | Self::WireMembersBatch { .. }
             | Self::Unwire { .. }
             | Self::DriveRouteInstalls { .. }
-            | Self::DeclareMemberOutboundTaint { .. } => Some(ControlScope::WireTopology),
+            | Self::DeclareMemberOutboundTaint { .. }
+            | Self::RecordExternalPeerWakeContact { .. } => Some(ControlScope::WireTopology),
 
             // ── AdminHost: host-plane administration (A9: bind/revoke
             //    hosts; supervisor authority is host-plane) and the host's
@@ -225,6 +229,10 @@ impl MobCommand {
             | Self::GetIdentityConvergenceStatus { .. }
             | Self::MemberMachineProjection { .. }
             | Self::QueryPhase { .. }
+            // The preview of a declared roster decides on a copy of the
+            // machine authority and commits nothing: a read of what the
+            // roster's apply would decide.
+            | Self::PreviewDeclaredEntries { .. }
             | Self::ObserveIdle { .. } => Some(ControlScope::List),
             #[cfg(feature = "runtime-adapter")]
             Self::DrainRunsSnapshot { .. } => Some(ControlScope::List),
@@ -264,6 +272,13 @@ impl MobCommand {
             | Self::RepairOwedEdge { .. }
             // The release of a held member is the actor's own self-send.
             | Self::ReleaseHeldMember { .. }
+            // The settled close of a release is the actor's own completion:
+            // the release it finishes was admitted where it entered.
+            | Self::MemberReleaseSettled { .. }
+            // The mark of a member whose dispatch met its ended operation
+            // owner is sent by that dispatch's own admission task: the
+            // dispatch was admitted where it entered.
+            | Self::MarkMemberRefusedByEndedOwner { .. }
             | Self::StartupMemberRecovered { .. }
             | Self::ResumeLifecycleReadinessResolved { .. }
             | Self::ResumeLifecyclePreparationResolved { .. }
@@ -461,15 +476,27 @@ impl MobCommand {
     /// wakes, live sessions, objectives and the mob's own lifecycle address
     /// no member either. Exhaustive (no wildcard), as
     /// [`Self::required_control_scope`] is, so a new command is classified
-    /// here too.
+    /// here too. The release of a member from an operation owner that ended
+    /// is a host verb as well: the agent lane never runs it, whoever the
+    /// member is.
     pub(super) fn agent_lane_admission(&self) -> AgentLaneAdmission<'_> {
         use super::handle::PeerTarget;
         use super::state::ScopeAdmissionSubject;
         match self {
+            // The release of a member from an operation owner that ended is
+            // its host's word: the agent lane never runs it, for any member.
+            Self::ReleaseMember {
+                kind: super::state::MemberReleaseKind::FromOperationOwner,
+                ..
+            } => AgentLaneAdmission::HostOnly,
             Self::Retire { agent_identity, .. }
             | Self::RetireAbsent { agent_identity, .. }
             | Self::Respawn { agent_identity, .. }
-            | Self::ReleaseMember { agent_identity, .. }
+            | Self::ReleaseMember {
+                agent_identity,
+                kind: super::state::MemberReleaseKind::Resting,
+                ..
+            }
             | Self::ReloadMemberRegistration { agent_identity, .. }
             | Self::ReleaseMemberRunStarts { agent_identity, .. }
             | Self::ForceCancel { agent_identity, .. }
@@ -519,11 +546,16 @@ impl MobCommand {
             | Self::DeclareIdentityEntries { .. }
             | Self::SealDeclaredRoster { .. }
             | Self::OpenDeclaredApply { .. }
+            // The preview of a host's roster is the host's read, as the
+            // apply is the host's verb.
+            | Self::PreviewDeclaredEntries { .. }
             // Operator instructions are the host's; no agent writes them.
             | Self::SetOperatorInstruction { .. }
             | Self::RevokeOperatorInstruction { .. }
             // The build preparation the host asked to retry is the host's.
-            | Self::ResolveMemberBuildPreparation { .. } => AgentLaneAdmission::HostOnly,
+            | Self::ResolveMemberBuildPreparation { .. }
+            // Only the host keeps a mob past its owner's archive.
+            | Self::ClearOwnerArchiveCleanup { .. } => AgentLaneAdmission::HostOnly,
             // No agent grants a member tools.
             #[cfg(feature = "runtime-adapter")]
             Self::GrantMemberTool { .. } => AgentLaneAdmission::HostOnly,
@@ -601,6 +633,8 @@ impl MobCommand {
             | Self::RetryMemberBuildPreparation { .. }
             | Self::RepairOwedEdge { .. }
             | Self::ReleaseHeldMember { .. }
+            | Self::MemberReleaseSettled { .. }
+            | Self::MarkMemberRefusedByEndedOwner { .. }
             | Self::StartupMemberRecovered { .. }
             | Self::ResumeLifecycleReadinessResolved { .. }
             | Self::ResumeLifecyclePreparationResolved { .. }
@@ -656,6 +690,7 @@ impl MobCommand {
             | Self::PreviewMachineInput { .. }
             | Self::QueryMachineState { .. }
             | Self::ApplyExternalPeerReciprocalTrust { .. }
+            | Self::RecordExternalPeerWakeContact { .. }
             | Self::ProjectMachineSignal { .. }
             | Self::RecordMissingMemberBridgeSession { .. }
             | Self::FlowFinished { .. }
@@ -746,14 +781,17 @@ impl MobCommand {
                     super::actor::member_wake::MemberWakeFailure::from_actor_refusal(&error),
                 ));
             }
-            Self::ReleaseMember { reply_tx, .. } => {
+            Self::ReleaseMember { reply_tx, .. } | Self::MemberReleaseSettled { reply_tx, .. } => {
                 let _ = reply_tx.send(Err(error));
             }
             Self::MemberWakeTimedOut { .. }
             | Self::RetryOwedMemberWake { .. }
             | Self::RetryMemberBuildPreparation { .. }
             | Self::RepairOwedEdge { .. }
-            | Self::ReleaseHeldMember { .. } => {}
+            | Self::ReleaseHeldMember { .. }
+            // Its reply is dropped: the admission task that waits for it
+            // answers its caller the refusal it holds.
+            | Self::MarkMemberRefusedByEndedOwner { .. } => {}
             Self::ReloadMemberRegistration { reply_tx, .. } => {
                 let _ = reply_tx.send(Err(error));
             }
@@ -809,6 +847,9 @@ impl MobCommand {
             Self::ResolveMemberBuildPreparation { reply_tx, .. } => {
                 let _ = reply_tx.send(Err(error));
             }
+            Self::ClearOwnerArchiveCleanup { reply_tx } => {
+                let _ = reply_tx.send(Err(error));
+            }
             Self::PlanDormantSeats { reply_tx, .. } => {
                 let _ = reply_tx.send(Err(error));
             }
@@ -829,6 +870,9 @@ impl MobCommand {
                 let _ = reply_tx.send(Err(error));
             }
             Self::SealDeclaredRoster { reply_tx, .. } => {
+                let _ = reply_tx.send(Err(error));
+            }
+            Self::PreviewDeclaredEntries { reply_tx, .. } => {
                 let _ = reply_tx.send(Err(error));
             }
             Self::OpenDeclaredApply { reply_tx } => {
@@ -1051,6 +1095,7 @@ impl MobCommand {
             | Self::AcknowledgePlacedKickoffOutcome { reply_tx, .. }
             | Self::RejectPlacedKickoffBeforeAdmission { reply_tx, .. }
             | Self::ApplyExternalPeerReciprocalTrust { reply_tx, .. }
+            | Self::RecordExternalPeerWakeContact { reply_tx, .. }
             | Self::EnsureMemberEventPump { reply_tx, .. }
             | Self::HostRuntimeIncarnationObserved { reply_tx, .. }
             | Self::RecordOperatorActionProvenance { reply_tx, .. }
@@ -1591,6 +1636,67 @@ mod tests {
             reply_tx,
         }
         .reject_scope_denied(ScopeDenial {
+            required: ControlScope::Retire,
+            presented: BTreeSet::new(),
+        });
+        match reply_rx.await {
+            Ok(Err(MobError::ScopeDenied(denial))) => {
+                assert_eq!(denial.required, ControlScope::Retire);
+            }
+            other => panic!("expected typed ScopeDenied reply, got {other:?}"),
+        }
+    }
+
+    // The release of a member from an operation owner that ended needs the
+    // scope every release needs and is still answered while admission is
+    // closed (it revives nothing). For an agent it is a host verb: only the
+    // release that puts a member to rest is addressed to the member on the
+    // agent lane. It is denied typed on its own reply channel.
+    #[tokio::test]
+    async fn an_owner_release_classifies_as_a_host_verb_of_the_retire_class() {
+        use super::super::state::MemberReleaseKind;
+        let identity = crate::ids::AgentIdentity::from("m");
+        let release = |kind: MemberReleaseKind| {
+            let (reply_tx, reply_rx) = oneshot::channel();
+            (
+                MobCommand::ReleaseMember {
+                    agent_identity: identity.clone(),
+                    scope: None,
+                    kind,
+                    reply_tx,
+                },
+                reply_rx,
+            )
+        };
+        for kind in [
+            MemberReleaseKind::Resting,
+            MemberReleaseKind::FromOperationOwner,
+        ] {
+            let (command, _reply_rx) = release(kind);
+            assert_eq!(
+                command.required_control_scope(),
+                Some(ControlScope::Retire),
+                "{kind:?}: a release needs the retire scope"
+            );
+            assert!(
+                !command.refused_while_admission_closed(),
+                "{kind:?}: a closed mob still answers a release"
+            );
+        }
+        let (resting, _reply_rx) = release(MemberReleaseKind::Resting);
+        assert!(
+            matches!(
+                resting.agent_lane_admission(),
+                AgentLaneAdmission::Members(members) if members == vec![&identity]
+            ),
+            "the agent lane meets a resting release as a command addressed to the member"
+        );
+        let (owner, reply_rx) = release(MemberReleaseKind::FromOperationOwner);
+        assert!(
+            matches!(owner.agent_lane_admission(), AgentLaneAdmission::HostOnly),
+            "the agent lane never runs a release from an operation owner"
+        );
+        owner.reject_scope_denied(ScopeDenial {
             required: ControlScope::Retire,
             presented: BTreeSet::new(),
         });

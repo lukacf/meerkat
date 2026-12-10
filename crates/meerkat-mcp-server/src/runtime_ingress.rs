@@ -2589,7 +2589,7 @@ async fn apply_runtime_turn_under_runtime_turn_boundary(
         )
         .with_typed_turn_appends(typed_turn_appends),
     };
-    meerkat::surface::inject_workgraph_attention_turn_overlay(
+    let attention_turn = meerkat::surface::prepare_workgraph_attention_turn(
         context.service.as_ref(),
         Some(&context.workgraph_service),
         session_id,
@@ -2603,7 +2603,7 @@ async fn apply_runtime_turn_under_runtime_turn_boundary(
     let pre_admission = context
         .take_runtime_pre_admission(attachment, &contributing_input_ids)
         .await;
-    if let Some(admission) = pre_admission {
+    let applied = if let Some(admission) = pre_admission {
         match context
             .service
             .apply_runtime_turn_with_recoverable_reserved_admission(
@@ -2633,7 +2633,13 @@ async fn apply_runtime_turn_under_runtime_turn_boundary(
                 contributing_input_ids.clone(),
             )
             .await
-    }
+    };
+    attention_turn
+        .ended(meerkat::surface::WorkGraphAttentionTurnOutcome::of(
+            &applied,
+        ))
+        .await;
+    applied
 }
 
 #[cfg(test)]

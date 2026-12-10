@@ -40,6 +40,7 @@ pub(crate) fn completion_stop(stop_reason: StopReason) -> CompletionStop {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 mod tests {
     use super::*;
     use crate::test_diagnostics::INCOMPLETE_STOPS;

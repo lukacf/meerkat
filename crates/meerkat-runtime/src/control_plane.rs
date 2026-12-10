@@ -75,9 +75,11 @@ impl RunlessTerminalConvergenceError {
             // A receipt-less terminal is a legitimate read verdict, but a
             // runless terminal convergence expects the receipt it staged. A
             // refused reconfiguration is the request's own content, like a
-            // failed validation: never retryable here.
+            // failed validation: never retryable here. So is one whose
+            // client build provider authentication prevented.
             error @ (RuntimeDriverError::ValidationFailed { .. }
             | RuntimeDriverError::ReasoningEffortRefused(_)
+            | RuntimeDriverError::ProviderAuthFailed(_)
             | RuntimeDriverError::QueuedInputsRefused(_)
             | RuntimeDriverError::ScopedContextGenerationNotAdvanced { .. }
             | RuntimeDriverError::InputRefused { .. }

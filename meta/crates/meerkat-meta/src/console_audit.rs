@@ -526,6 +526,11 @@ pub(crate) struct ConsoleAuditLog {
     retention: RecordRetention,
     changes: RecordSet,
     tool_calls: RecordSet,
+    /// Whether an append that closes a page removes the pages past the
+    /// set's limits. Not for the log of a launch that does not speak for
+    /// its composition: it appends its own rows and removes no page of
+    /// the launch that does.
+    prunes: bool,
 }
 
 /// One record set of the log: its bounds and where it stands.
@@ -607,7 +612,23 @@ impl ConsoleAuditLog {
             retention,
             changes: RecordSet::new(ConsoleAuditSet::Changes, limits),
             tool_calls: RecordSet::new(ConsoleAuditSet::ToolCalls, limits),
+            prunes: true,
         })
+    }
+
+    /// This log as the log of a launch that does not speak for its
+    /// composition (a candidate): its rows are appended as any launch's,
+    /// and no page is removed for the limits. The pages are the
+    /// authoritative launch's, whose own appends prune them.
+    pub(crate) fn pruning_nothing(mut self) -> Self {
+        self.prunes = false;
+        self
+    }
+
+    /// Whether this log removes the pages past its limits.
+    #[cfg(test)]
+    pub(crate) fn prunes(&self) -> bool {
+        self.prunes
     }
 
     /// This log with its MCP app tool calls bounded by `limits` instead.
@@ -781,7 +802,8 @@ impl ConsoleAuditLog {
         self.write_page(records, page, rows).await?;
         state.next_seq = Some(seq.saturating_add(1));
         // A full page closes it: the bound is applied once per page.
-        if seq % ROWS_PER_PAGE == 0
+        if self.prunes
+            && seq % ROWS_PER_PAGE == 0
             && let Err(error) = self
                 .prune(records, &mut state, page_of(seq.saturating_add(1)), at_ms)
                 .await
@@ -1045,6 +1067,7 @@ pub(crate) fn bounded(text: &str) -> String {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 #[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 mod tests {
     use serde_json::json;
@@ -1204,6 +1227,28 @@ mod tests {
         );
         assert_eq!(row.fields["method"], json!("meta/reset"));
         assert_eq!(row.fields["outcome"], json!("committed"));
+    }
+
+    /// A log that prunes nothing keeps the pages its limits would remove:
+    /// it is the log of a launch that does not speak for its composition,
+    /// which appends its rows and removes no page of the launch that does.
+    /// The same rows in a log that prunes leave a gap (the row below).
+    #[tokio::test]
+    async fn a_log_that_prunes_nothing_keeps_the_pages_past_its_limits() {
+        let store = Arc::new(InMemoryMetadataStore::new());
+        let log = audit_log(
+            &store,
+            ConsoleAuditLimits::new(64, Duration::from_hours(365 * 24)),
+        )
+        .pruning_nothing();
+        assert!(!log.prunes());
+        append_rows(&log, 4 * ROWS_PER_PAGE + 1, now_ms()).await;
+
+        let page = log.page(Some(3), 10).await.expect("read");
+        assert!(!page.gap, "no row was pruned: {page:?}");
+        assert_eq!(page.oldest_available_seq, Some(1));
+        assert_eq!(page.records.first().map(|row| row.seq), Some(4));
+        assert_eq!(page.latest_seq, 4 * ROWS_PER_PAGE + 1);
     }
 
     /// The count bound prunes whole pages, oldest first, never the page the

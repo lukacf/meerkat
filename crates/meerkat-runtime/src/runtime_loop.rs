@@ -72,7 +72,20 @@ pub(crate) fn input_own_turn_metadata(
 ) -> meerkat_core::lifecycle::run_primitive::RuntimeTurnMetadata {
     use meerkat_core::lifecycle::run_primitive::RuntimeTurnMetadata;
     match input {
-        Input::Prompt(prompt) => prompt.turn_metadata.clone().unwrap_or_default(),
+        Input::Prompt(prompt) => {
+            let mut metadata = prompt.turn_metadata.clone().unwrap_or_default();
+            // Two entries can sit on a prompt's own metadata that are no
+            // part of what the prompt asks of its turn: the host-work mark,
+            // which says something about the prompt and is read from the
+            // prompt ([`is_callers_prompt`]), and the runtime's own entry
+            // that a turn answers an operator prompt, which a door's stamped
+            // metadata carries into the prompt it admits and which the batch
+            // writes again for itself. Taken off here, the prompt is
+            // classified, merged and joined exactly as the same prompt
+            // without them.
+            take_turn_statements(&mut metadata);
+            metadata
+        }
         Input::FlowStep(flow_step) => flow_step.turn_metadata.clone().unwrap_or_default(),
         Input::ExternalEvent(event) => RuntimeTurnMetadata {
             handling_mode: Some(event.handling_mode),
@@ -304,7 +317,139 @@ pub(crate) fn merge_batch_turn_metadata(
         };
         attach_peer_reply_capabilities(metadata, deliveries)?;
     }
+    // Batch-level, for the same reason as the reply capabilities above: a
+    // turn that starts with a caller's prompt answers whoever sent it. The
+    // entry is the batch's, never one input's own overlay, so two prompts of
+    // one batch still merge.
+    if inputs.iter().any(|(_, input)| is_callers_prompt(input))
+        && let Some(metadata) = acc.as_mut()
+    {
+        mark_turn_answers_operator_prompt(metadata);
+    }
     Ok(acc.filter(|m| !m.is_empty()))
+}
+
+/// Whether `input` is a caller's prompt: a prompt of the operator origin
+/// ([`crate::input::InputOrigin::Operator`]), which a person or an external
+/// caller sent, that does not say it is host work
+/// ([`prompt_is_host_work`]). A schedule's or a wake's prompt, a job's end
+/// and a continuation are prompts of the `System` origin and are not;
+/// neither is a peer's message, a flow step, an event or an operation. Both
+/// facts are typed (the input's header, and an entry only a trusted host
+/// sets in process), never the prompt's text.
+pub(crate) fn is_callers_prompt(input: &Input) -> bool {
+    matches!(
+        input,
+        Input::Prompt(prompt)
+            if prompt.header.source == crate::input::InputOrigin::Operator
+                && !prompt_is_host_work(prompt)
+    )
+}
+
+/// Whether the host that built `prompt` says it is work the host gives the
+/// agent, on which nobody waits for an answer in prose
+/// ([`meerkat_core::service::OPERATOR_PROMPT_IS_HOST_WORK_CONTEXT_KEY`] on
+/// the prompt's own turn metadata).
+pub(crate) fn prompt_is_host_work(prompt: &crate::input::PromptInput) -> bool {
+    prompt
+        .turn_metadata
+        .as_ref()
+        .and_then(|metadata| metadata.turn_tool_overlay.as_ref())
+        .and_then(|overlay| {
+            overlay
+                .dispatch_context
+                .get(meerkat_core::service::OPERATOR_PROMPT_IS_HOST_WORK_CONTEXT_KEY)
+        })
+        == Some(&serde_json::Value::Bool(true))
+}
+
+/// Take the host-work mark off a prompt's own turn metadata, and with it an
+/// overlay that then says nothing, so that the metadata is what the same
+/// prompt carries without the mark.
+fn take_host_work_mark(metadata: &mut meerkat_core::lifecycle::run_primitive::RuntimeTurnMetadata) {
+    let Some(overlay) = metadata.turn_tool_overlay.as_mut() else {
+        return;
+    };
+    let taken = overlay
+        .dispatch_context
+        .remove(meerkat_core::service::OPERATOR_PROMPT_IS_HOST_WORK_CONTEXT_KEY)
+        .is_some();
+    if taken && *overlay == meerkat_core::service::TurnToolOverlay::default() {
+        metadata.turn_tool_overlay = None;
+    }
+}
+
+/// Whether a prompt's own turn metadata carries one of the two statements
+/// that are no part of the prompt: the host-work mark, or the runtime's
+/// entry that a turn answers an operator prompt.
+pub(crate) fn prompt_carries_turn_statement(prompt: &crate::input::PromptInput) -> bool {
+    prompt
+        .turn_metadata
+        .as_ref()
+        .and_then(|metadata| metadata.turn_tool_overlay.as_ref())
+        .is_some_and(|overlay| {
+            overlay
+                .dispatch_context
+                .contains_key(meerkat_core::service::OPERATOR_PROMPT_IS_HOST_WORK_CONTEXT_KEY)
+                || overlay
+                    .dispatch_context
+                    .contains_key(meerkat_core::service::TURN_ANSWERS_OPERATOR_PROMPT_CONTEXT_KEY)
+        })
+}
+
+/// Take both statements off a prompt's own turn metadata
+/// ([`prompt_carries_turn_statement`]), and with them an overlay that then
+/// says nothing: what is left is what the prompt asks of its turn.
+pub(crate) fn take_turn_statements(
+    metadata: &mut meerkat_core::lifecycle::run_primitive::RuntimeTurnMetadata,
+) {
+    unmark_turn_answers_operator_prompt(metadata);
+    take_host_work_mark(metadata);
+}
+
+/// Say on a turn's metadata that the turn answers an operator prompt
+/// ([`meerkat_core::service::TURN_ANSWERS_OPERATOR_PROMPT_CONTEXT_KEY`]):
+/// whoever sent the prompt waits for an answer, so a declaration of no
+/// action in the turn is refused and the turn goes on. It is one dispatch
+/// context entry and nothing else: the tools the turn is offered are the
+/// tools every turn is offered, so the list does not change between a
+/// caller's turn and a wake's.
+///
+/// Mutates the accumulator minted by [`for_input`]: this is not a second
+/// `RuntimeTurnMetadata` construction site. It writes the entry directly and
+/// cannot conflict: the entry is the runtime's own, and written twice it is
+/// written once.
+pub(crate) fn mark_turn_answers_operator_prompt(
+    metadata: &mut meerkat_core::lifecycle::run_primitive::RuntimeTurnMetadata,
+) {
+    metadata
+        .turn_tool_overlay
+        .get_or_insert_with(meerkat_core::service::TurnToolOverlay::default)
+        .dispatch_context
+        .insert(
+            meerkat_core::service::TURN_ANSWERS_OPERATOR_PROMPT_CONTEXT_KEY.to_string(),
+            serde_json::Value::Bool(true),
+        );
+}
+
+/// Take the entry [`mark_turn_answers_operator_prompt`] writes off a turn's
+/// metadata again, and with it an overlay that then says nothing: the
+/// metadata is left as it was before the entry was written.
+pub(crate) fn unmark_turn_answers_operator_prompt(
+    metadata: &mut meerkat_core::lifecycle::run_primitive::RuntimeTurnMetadata,
+) {
+    let Some(overlay) = metadata.turn_tool_overlay.as_mut() else {
+        return;
+    };
+    let written = overlay
+        .dispatch_context
+        .remove(meerkat_core::service::TURN_ANSWERS_OPERATOR_PROMPT_CONTEXT_KEY)
+        .is_some();
+    // Only an overlay the entry made is taken away with it: an overlay a
+    // caller gave stays, even an empty one.
+    if written && *overlay == meerkat_core::service::TurnToolOverlay::default() {
+        metadata.turn_tool_overlay = None;
+    }
 }
 
 /// Order-independent fold of a batch's reasoning preferences: which levels
@@ -1135,9 +1280,11 @@ impl InteractionTerminalPublicationError {
             // A receipt-less terminal is a legitimate read verdict, but
             // terminal publication expects the receipt its run staged. A
             // refused reconfiguration is the request's own content, like a
-            // failed validation: never retryable here.
+            // failed validation: never retryable here. So is one whose
+            // client build provider authentication prevented.
             crate::RuntimeDriverError::ValidationFailed { .. }
             | crate::RuntimeDriverError::ReasoningEffortRefused(_)
+            | crate::RuntimeDriverError::ProviderAuthFailed(_)
             | crate::RuntimeDriverError::QueuedInputsRefused(_)
             | crate::RuntimeDriverError::ScopedContextGenerationNotAdvanced { .. }
             | crate::RuntimeDriverError::InputRefused { .. }
@@ -1481,6 +1628,7 @@ async fn commit_runtime_loop_output_owned(
     machine_terminal_error: Option<meerkat_core::TurnErrorMetadata>,
     retain_nondirected_carrier: bool,
     commit_deadline: Option<&RuntimeLoopCommitDeadline>,
+    completion_carry: Option<RuntimeLoopCompletionCarry>,
 ) -> Result<OwnedRuntimeLoopChildWait<OwnedRuntimeLoopCommitOutcome>, crate::RuntimeDriverError> {
     let waiting_slot = std::sync::Arc::clone(&teardown_slot);
     let waiting_run_id = run_id.clone();
@@ -1538,7 +1686,7 @@ async fn commit_runtime_loop_output_owned(
                 }
             }
         } else {
-            crate::meerkat_machine::commit_runtime_loop_run(
+            let committed_run = crate::meerkat_machine::commit_runtime_loop_run(
                 &driver,
                 run_id.clone(),
                 input_ids,
@@ -1548,7 +1696,19 @@ async fn commit_runtime_loop_output_owned(
                 terminal.as_ref(),
             )
             .await
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string());
+            // The run committed as completed: the job ends its boundaries
+            // placed in a request are taken now, in this child, which still
+            // holds the session's mutation gate. The loop reads the feed for
+            // a wake and starts the next run only after this child returns,
+            // so both see the ends as taken. The machine-terminal commit
+            // above is a failed run and takes nothing.
+            if committed_run.is_ok()
+                && let Some(completion_carry) = completion_carry.as_ref()
+            {
+                completion_carry.take_for_completed_run(&run_id).await;
+            }
+            committed_run
         };
 
         let outcome = match commit_result {
@@ -3216,9 +3376,21 @@ pub(crate) struct RuntimeLoopTeardownSlot {
     /// [`Self::begin_watcher_kickoff`]). Taken under `last_unregister_result`.
     watcher_kickoffs: std::sync::Mutex<usize>,
     watcher_kickoffs_released: tokio::sync::Notify,
+    /// A hold on this slot's watcher right after its wake, for the rows of
+    /// other crates (see [`Self::support_hold_watcher_wake`]).
+    #[cfg(feature = "test-support")]
+    watcher_wake_support_hold: std::sync::Mutex<Option<WatcherWakeSupportHold>>,
     #[cfg(test)]
     watcher_test_hooks: std::sync::Mutex<WatcherTestHooks>,
 }
+
+/// A parked watcher's two halves: the sender reports the park, the receiver
+/// lets the watcher go on.
+#[cfg(feature = "test-support")]
+type WatcherWakeSupportHold = (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+);
 
 /// Test holds and witnesses on one slot's watcher and its unregister
 /// publication. A hold parks at its point, reports the park, and resumes once
@@ -3339,6 +3511,8 @@ impl RuntimeLoopTeardownSlot {
             changed: tokio::sync::Notify::new(),
             watcher_kickoffs: std::sync::Mutex::new(0),
             watcher_kickoffs_released: tokio::sync::Notify::new(),
+            #[cfg(feature = "test-support")]
+            watcher_wake_support_hold: std::sync::Mutex::new(None),
             #[cfg(test)]
             watcher_test_hooks: std::sync::Mutex::default(),
         })
@@ -3364,6 +3538,8 @@ impl RuntimeLoopTeardownSlot {
             changed: tokio::sync::Notify::new(),
             watcher_kickoffs: std::sync::Mutex::new(0),
             watcher_kickoffs_released: tokio::sync::Notify::new(),
+            #[cfg(feature = "test-support")]
+            watcher_wake_support_hold: std::sync::Mutex::new(None),
             #[cfg(test)]
             watcher_test_hooks: std::sync::Mutex::default(),
         })
@@ -3859,6 +4035,41 @@ impl RuntimeLoopTeardownSlot {
         &self,
     ) -> tokio::sync::oneshot::Receiver<()> {
         self.arm_watcher_test_witness(|hooks, witness| hooks.publication_waits = Some(witness))
+    }
+
+    /// Park this slot's watcher right after its wake, before its kickoff,
+    /// for a row of another crate: the loop has exited and nothing has taken
+    /// its teardown up. The receiver resolves when the watcher parks;
+    /// sending on (or dropping) the returned sender lets it go on. The same
+    /// point as [`Self::test_hold_watcher_wake`], which only this crate's
+    /// own tests can reach.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn support_hold_watcher_wake(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (parked_tx, parked_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        *self
+            .watcher_wake_support_hold
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((parked_tx, release_rx));
+        (parked_rx, release_tx)
+    }
+
+    #[cfg(feature = "test-support")]
+    async fn run_watcher_wake_support_hold(&self) {
+        let hold = self
+            .watcher_wake_support_hold
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some((parked_tx, release_rx)) = hold {
+            let _ = parked_tx.send(());
+            let _ = release_rx.await;
+        }
     }
 
     #[cfg(test)]
@@ -4746,13 +4957,14 @@ async fn stop_runtime_loop_executor_from_dsl_effect(
         Box<dyn meerkat_core::lifecycle::CoreExecutorTurnFinalizationGuard>,
     >,
 ) -> bool {
-    let authority = {
+    let (authority, quiescence) = {
         let driver = driver.lock().await;
-        driver.shared_dsl_authority()
+        (driver.shared_dsl_authority(), driver.quiescence_counter())
     };
 
     let effects = match crate::meerkat_machine::apply_dsl_transition_on_authority(
         &authority,
+        &quiescence,
         crate::meerkat_machine::dsl::MeerkatMachineInput::StopRuntimeExecutor {
             reason: reason.clone(),
         },
@@ -5365,9 +5577,9 @@ async fn prepare_turn_state_for_primitive(
         // live-steer class) has no turn-start transition to apply.
         return Ok(crate::run_progress::TurnStartSignal::NotSignalled);
     };
-    let authority = {
+    let (authority, quiescence) = {
         let driver = driver.lock().await;
-        driver.shared_dsl_authority()
+        (driver.shared_dsl_authority(), driver.quiescence_counter())
     };
     let mut auth = authority
         .lock()
@@ -5383,7 +5595,7 @@ async fn prepare_turn_state_for_primitive(
     if auth.state().lifecycle_phase == crate::meerkat_machine::dsl::MeerkatPhase::Retired {
         return Ok(crate::run_progress::TurnStartSignal::NotSignalled);
     }
-    crate::meerkat_machine::dsl::MeerkatMachineMutator::apply(&mut *auth, input)
+    crate::session_quiescence::doors::counted_apply(&mut auth, &quiescence, input)
         .map(|_| crate::run_progress::TurnStartSignal::Signalled)
         .map_err(|err| {
             crate::RuntimeDriverError::Internal(format!(
@@ -5427,6 +5639,189 @@ fn failed_run_contributor_disposition(
     }
 }
 
+/// Whether the executor's failure is a teardown with the reason that the
+/// session is unavailable: the one teardown answer after which a resumed run
+/// is kept for the next start (see the failed apply's branch in the loop).
+///
+/// The reason has two sources. An executor that holds no live session for
+/// the dispatch gives it before anything of the run runs in this
+/// registration. Core's conversion of a session error gives it too, for an
+/// agent error raised in the middle of a run
+/// (`AgentError::StickyModelFallbackAuthorityUnknown`: a model fallback made
+/// sticky whose durable commit's authority is unknown): part of the run then
+/// ran here. Either way the run is kept as a crash at that point would leave
+/// it: the rounds the store holds stand, and a later registration that holds
+/// the session resumes the run from them.
+///
+/// `CoreExecutorTeardownReason` is `#[non_exhaustive]`, so this stays a
+/// `matches!` on the one reason: an archived session never runs again, and a
+/// reason added later keeps today's end until it is judged.
+fn session_unavailable_teardown(error: &CoreExecutorError) -> bool {
+    matches!(
+        error,
+        CoreExecutorError::TeardownRequired {
+            reason: meerkat_core::lifecycle::core_executor::
+                CoreExecutorTeardownReason::SessionUnavailable,
+            ..
+        }
+    )
+}
+
+/// Whether the loop dispatches `primitive` as a resumed run: it carries the
+/// `ResumeRun` kind [`resumed_run_primitive`] stamps on a run that continues
+/// from its provisional tail. A call of such a run's committed rounds may
+/// already have run. So where the session keeps serving after a failure of
+/// the run and the loop would hand that failure to the failed-run
+/// realization as replayable, the loop settles the run in the process
+/// instead. The realization ends the run's inputs with the run, in the
+/// commit of the run's terminal
+/// (`FailedRunContributorDisposition::EndedWithResumedRun`), so none of them
+/// is queued for another attempt; [`close_failed_resumed_run_tail`] then
+/// closes the run's tail as an interrupted run, with everything the run
+/// committed kept; and the loop goes on with the work queued beside the
+/// run. That covers a failure for which an ordinary run's inputs are queued
+/// again, and a request refused with nothing applied, for which that
+/// realization ends an ordinary run's inputs.
+///
+/// Not covered, each on its own route: an executor that answers `Stopped`
+/// (the session service answers a resumed run's failure inside its own
+/// apply that way), which stops the executor; a cancellation and a
+/// suspension; a failure that requires the runtime's teardown, a lost store
+/// fence included, whose failed-run realization still hands the run's
+/// inputs back before the teardown ends them or the store keeps them as
+/// last committed (but a teardown answered because the session is
+/// unavailable keeps the run for the next start, realizing nothing of it);
+/// and a registration that must reload. A run without a
+/// tail keeps its batch's own kind and is not such a dispatch.
+fn primitive_dispatched_as_resumed_run(primitive: &RunPrimitive) -> bool {
+    primitive
+        .turn_metadata()
+        .and_then(|metadata| metadata.execution_kind)
+        == Some(meerkat_core::lifecycle::RuntimeExecutionKind::ResumeRun)
+}
+
+/// Mark the registration this loop serves for a reload, through its own
+/// driver's durability health. That health belongs to the registration that
+/// holds this driver, so the mark reaches exactly that registration and
+/// never a successor registered under the same session id. The caller
+/// still holds the loop's authority when it calls this.
+fn mark_own_registration_for_reload(
+    driver: &crate::meerkat_machine::driver::DriverEntry,
+    operation: &'static str,
+    reason: String,
+) {
+    match driver.durability_health_handle() {
+        Some(health) => {
+            health.mark_reload_required(operation, reason);
+        }
+        None => tracing::warn!(
+            operation,
+            %reason,
+            "no persistent runtime registration to mark for a reload"
+        ),
+    }
+}
+
+/// Close the provisional tail of `run_id`, a resumed run whose failure the
+/// loop has just committed with the run's inputs ended
+/// ([`primitive_dispatched_as_resumed_run`]), as an interrupted run: every
+/// row the run committed is kept, the calls of a staged response are
+/// answered as outcome-unknown, and the interrupted notice is appended, as
+/// a registration's recovery closes such a tail. A crash between that
+/// commit and this close leaves the same state for the next registration's
+/// recovery, which closes the tail once.
+///
+/// Returns whether the loop must exit for a reload. It must when a tail is
+/// left standing: the recovery holds it (as beside an input that names
+/// another run), refuses it or fails, or another run's tail stands. That
+/// tail would refuse the next run's first round commit, and it is the next
+/// registration's to judge. It must too when the terminals the close wrote
+/// cannot be adopted: an input the tail's cursor lists that this driver
+/// still holds queued could otherwise run again. Either way the
+/// registration is marked for a reload before this returns, through this
+/// loop's own driver and under the authority the caller still holds, so
+/// this runtime serves and writes nothing more, and the session's queued
+/// work stays as the store holds it for the next start.
+async fn close_failed_resumed_run_tail(
+    driver: &crate::meerkat_machine::SharedDriver,
+    completions: Option<&crate::meerkat_machine::SharedCompletionRegistry>,
+    authority_binding: &RuntimeLoopAuthorityBinding,
+    run_id: &RunId,
+) -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    authority_binding
+        .run_before_failed_resumed_run_tail_close_test_hook()
+        .await;
+    let left = {
+        let mut driver = driver.lock().await;
+        if driver
+            .repair_settled_run_tail(&authority_binding.session_id, run_id)
+            .await
+        {
+            Some(format!(
+                "failed resumed run {run_id}'s provisional tail still stands"
+            ))
+        } else {
+            // A committed close consumed the inputs the tail's cursor
+            // lists. One this driver still holds queued (a steer a round
+            // commit of the run took into the tail) is adopted with that
+            // terminal, so the loop never runs its content again.
+            driver
+                .adopt_settled_cancelled_run_inputs(run_id, completions)
+                .await
+                .err()
+                .map(|error| {
+                    format!(
+                        "the terminals the close of failed resumed run {run_id}'s tail wrote \
+                         were not adopted: {error}"
+                    )
+                })
+        }
+    };
+    let Some(reason) = left else {
+        return false;
+    };
+    tracing::error!(
+        session_id = %authority_binding.session_id,
+        %run_id,
+        %reason,
+        "a failed resumed run was not closed in the process; the session reloads before it \
+         serves again"
+    );
+    mark_own_registration_for_reload(
+        &*driver.lock().await,
+        "failed_resumed_run_tail_close",
+        reason,
+    );
+    true
+}
+
+/// Answer the waiters of `input_ids` with the failure of `run_id` through
+/// the machine's process-local completion authority, which writes nothing:
+/// for a run whose terminal is committed while its session must reload.
+async fn answer_failed_run_waiters_process_locally(
+    driver: &crate::meerkat_machine::SharedDriver,
+    completions: Option<&crate::meerkat_machine::SharedCompletionRegistry>,
+    input_ids: &[InputId],
+    run_id: &RunId,
+    detail: RunFailureCompletionDetail,
+) {
+    let Some(completions) = completions else {
+        return;
+    };
+    let driver_guard = driver.lock().await;
+    let mut registry = completions.lock().await;
+    if let Err(wait_error) = resolve_process_local_failed_run_waiters(
+        &driver_guard,
+        &mut registry,
+        input_ids.to_vec(),
+        run_id,
+        detail,
+    ) {
+        fail_completion_waiters(&mut registry, input_ids, wait_error.to_string());
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn try_inputs_to_primitive_with_boundary(
     inputs: &[(InputId, Input)],
@@ -5453,8 +5848,20 @@ pub(crate) fn try_projected_inputs_to_primitive_with_boundary(
         .iter()
         .zip(projections)
         .zip(semantics.iter().copied())
-        .flat_map(|(((input_id, _), projection), semantics)| {
-            crate::input::projection_conversation_appends(projection, semantics)
+        .flat_map(|(((input_id, input), projection), semantics)| {
+            // Admission withheld this starter continuation's turn (its chain
+            // bound): it runs as an ordinary resume, which is appends-empty,
+            // so the record it carries for a turn of its own stays out. The
+            // job's notice still reaches the agent at its next model call.
+            let withheld_starter_turn = input.is_starter_job_end()
+                && semantics.execution_kind
+                    == meerkat_core::lifecycle::RuntimeExecutionKind::ResumePending;
+            let appends = if withheld_starter_turn {
+                Vec::new()
+            } else {
+                crate::input::projection_conversation_appends(projection, semantics)
+            };
+            appends
                 .into_iter()
                 .enumerate()
                 .map(move |(append_ordinal, mut append)| {
@@ -5548,12 +5955,50 @@ pub(crate) fn admitted_input_to_primitive(
     )
 }
 
+/// The session's operation registry and its cursor projection, as the loop
+/// was started with them: the registry whose machine holds which run's
+/// requests carry job ends no completed run has taken.
+#[derive(Clone)]
+struct RuntimeLoopCompletionCarry {
+    registry: std::sync::Arc<dyn meerkat_core::ops_lifecycle::OpsLifecycleRegistry>,
+    epoch_cursor_state: Option<std::sync::Arc<meerkat_core::EpochCursorState>>,
+}
+
+impl RuntimeLoopCompletionCarry {
+    /// The run `run_id` committed as completed: the registry's machine takes
+    /// the job ends that run carried (`CommitAgentCarriedCompletions`). Only
+    /// the completed-run commit calls this. A failed, a cancelled and a
+    /// rolled-back run call nothing, so the ends their requests held are
+    /// told to the next run. A refusal here takes nothing either: the ends
+    /// are then told again, never lost. The ends that took are recorded at
+    /// the registry's ledger of job end delivery, when one is installed, so
+    /// a registration of the session built later tells them to no run.
+    async fn take_for_completed_run(&self, run_id: &RunId) {
+        if let Err(error) = meerkat_core::ops_lifecycle::take_carried_completions(
+            self.registry.as_ref(),
+            run_id,
+            self.epoch_cursor_state.as_deref(),
+        )
+        .await
+        {
+            tracing::warn!(
+                %run_id,
+                %error,
+                "the job ends a completed run carried were not taken; the next run is told them again"
+            );
+        }
+    }
+}
+
 #[derive(Clone)]
 struct RuntimeLoopAuthorityBinding {
     machine: std::sync::Weak<crate::meerkat_machine::MeerkatMachine>,
     session_id: meerkat_core::types::SessionId,
     /// The session's commit outcome deadline, read when the loop started.
     commit_deadline: Option<RuntimeLoopCommitDeadline>,
+    /// What a completed run's commit takes its carried job ends through;
+    /// none for a loop started without an operation registry.
+    completion_carry: Option<RuntimeLoopCompletionCarry>,
     #[cfg(test)]
     detached_test_gate: Option<std::sync::Arc<crate::tokio::sync::Mutex<()>>>,
 }
@@ -5691,6 +6136,7 @@ impl RuntimeLoopAuthorityBinding {
             machine,
             session_id,
             commit_deadline: None,
+            completion_carry: None,
             #[cfg(test)]
             detached_test_gate: None,
         }
@@ -5699,6 +6145,18 @@ impl RuntimeLoopAuthorityBinding {
     fn with_commit_deadline(mut self, commit_deadline: Option<RuntimeLoopCommitDeadline>) -> Self {
         self.commit_deadline = commit_deadline;
         self
+    }
+
+    fn with_completion_carry(
+        mut self,
+        completion_carry: Option<RuntimeLoopCompletionCarry>,
+    ) -> Self {
+        self.completion_carry = completion_carry;
+        self
+    }
+
+    fn completion_carry(&self) -> Option<RuntimeLoopCompletionCarry> {
+        self.completion_carry.clone()
     }
 
     fn commit_deadline(&self) -> Option<&RuntimeLoopCommitDeadline> {
@@ -5711,6 +6169,7 @@ impl RuntimeLoopAuthorityBinding {
             machine: std::sync::Weak::<crate::meerkat_machine::MeerkatMachine>::new(),
             session_id: meerkat_core::types::SessionId::new(),
             commit_deadline: None,
+            completion_carry: None,
             detached_test_gate: Some(std::sync::Arc::new(crate::tokio::sync::Mutex::new(()))),
         }
     }
@@ -5733,6 +6192,15 @@ impl RuntimeLoopAuthorityBinding {
         if let Some(machine) = self.machine.upgrade() {
             machine
                 .run_runtime_loop_before_terminal_commit_test_hook(&self.session_id)
+                .await;
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    async fn run_before_failed_resumed_run_tail_close_test_hook(&self) {
+        if let Some(machine) = self.machine.upgrade() {
+            machine
+                .run_runtime_loop_before_failed_resumed_run_tail_close_test_hook(&self.session_id)
                 .await;
         }
     }
@@ -6011,6 +6479,25 @@ impl RuntimeLoopAuthorityBinding {
             .await
     }
 
+    /// Same as [`Self::begin_durable_unregister_for_teardown`], for a
+    /// teardown that keeps the session's work for its next start: the
+    /// unregister begins with the disposition a graceful shutdown uses when
+    /// its host names none.
+    async fn begin_durable_unregister_keeping_work(
+        &self,
+        driver: &crate::meerkat_machine::SharedDriver,
+    ) -> Result<(), crate::traits::RuntimeDriverError> {
+        let machine =
+            self.machine
+                .upgrade()
+                .ok_or(crate::traits::RuntimeDriverError::NotReady {
+                    state: crate::runtime_state::RuntimeState::Destroyed,
+                })?;
+        machine
+            .begin_unregister_from_runtime_loop_teardown_keeping_work(&self.session_id, driver)
+            .await
+    }
+
     /// Same as [`Self::begin_durable_unregister_for_teardown`], but stages
     /// `BeginUnregisterSession` only on MeerkatMachine's empty-resume verdict
     /// `Retire`, asked under the session mutation gate. Only the no-pending
@@ -6100,6 +6587,9 @@ impl RuntimeLoopTaskSpawner {
                 .worker_threads(2)
                 .thread_name("meerkat-runtime-serving")
                 .thread_stack_size(stack_bytes)
+                // A commit that waits for its durable write hands its
+                // worker back to this runtime (`crate::worker_wait`).
+                .on_thread_start(crate::worker_wait::mark_own_runtime_thread)
                 .enable_all()
                 .build()
                 .map_err(|error| {
@@ -6363,7 +6853,15 @@ pub(crate) fn spawn_runtime_loop_with_completions(
     #[cfg(not(test))]
     let authority_binding =
         RuntimeLoopAuthorityBinding::new(machine_weak.clone(), session_id.clone());
-    let authority_binding = authority_binding.with_commit_deadline(commit_deadline);
+    let authority_binding =
+        authority_binding
+            .with_commit_deadline(commit_deadline)
+            .with_completion_carry(ops_lifecycle.as_ref().map(|registry| {
+                RuntimeLoopCompletionCarry {
+                    registry: std::sync::Arc::clone(registry),
+                    epoch_cursor_state: epoch_cursor_state.clone(),
+                }
+            }));
     #[cfg(test)]
     let detached_test_startup = machine_weak.strong_count() == 0;
     let teardown_slot = RuntimeLoopTeardownSlot::pending_with_recovery(
@@ -6385,6 +6883,8 @@ pub(crate) fn spawn_runtime_loop_with_completions(
     let teardown_session_id = session_id;
     tokio::spawn(async move {
         teardown_watcher_slot.wait_until_published().await;
+        #[cfg(feature = "test-support")]
+        teardown_watcher_slot.run_watcher_wake_support_hold().await;
         #[cfg(test)]
         teardown_watcher_slot
             .run_watcher_test_hold(|hooks| hooks.wake_hold.take())
@@ -7201,6 +7701,281 @@ fn batch_has_generated_wake_completion(
     Ok(false)
 }
 
+/// The most a starter continuation's durable record keeps of a job's result.
+/// The whole output stays with the job (`shell_job_status`); the record is
+/// transcript history and must stay small.
+const STARTER_JOB_RECORD_DETAIL_MAX_CHARS: usize = 4096;
+
+/// The most ended jobs one starter continuation carries a record for. Jobs
+/// past it are told by the ordinary completion notice of the same request;
+/// a job that has its record there gets no such notice beside it.
+const STARTER_JOB_RECORDS_MAX: usize = 8;
+
+/// One ended job of the session's own agent, as its record names it.
+struct EndedStarterJob {
+    /// The job's completion-feed sequence: the order the wake hands ends
+    /// over in, and how far its cursors move.
+    seq: meerkat_core::completion_feed::CompletionSeq,
+    display_name: String,
+    job_id: String,
+    status: meerkat_core::event::BackgroundJobTerminalStatus,
+    detail: String,
+    /// The retained work of the run that started the job, when the
+    /// registry's generated resume classifier says the job's turn may be
+    /// asked as a resume of it (a governed starter). `None` for every other
+    /// starter: its turn is the job-end continuation.
+    retained_work: Option<meerkat_core::retained_work::RetainedWorkIdentity>,
+}
+
+/// One ended job as its record names it, from the job's completion-feed
+/// entry: the result is cut to [`STARTER_JOB_RECORD_DETAIL_MAX_CHARS`].
+fn ended_starter_job(
+    entry: &meerkat_core::completion_feed::CompletionEntry,
+    job_id: String,
+    retained_work: Option<meerkat_core::retained_work::RetainedWorkIdentity>,
+) -> EndedStarterJob {
+    let mut detail = entry.terminal_outcome.owner_detail();
+    if let Some((cut, _)) = detail
+        .char_indices()
+        .nth(STARTER_JOB_RECORD_DETAIL_MAX_CHARS)
+    {
+        detail.truncate(cut);
+        detail.push_str("\n[truncated; shell_job_status returns the whole output]");
+    }
+    EndedStarterJob {
+        seq: entry.seq,
+        display_name: entry.display_name.clone(),
+        job_id,
+        status: meerkat_core::event::BackgroundJobTerminalStatus::from_terminal_outcome(
+            &entry.terminal_outcome,
+        ),
+        detail,
+        retained_work,
+    }
+}
+
+/// The durable record of the starter job `job_id` whose stored end is
+/// `entry`, exactly as a job-end turn carries it.
+pub(crate) fn starter_job_record_for_entry(
+    entry: &meerkat_core::completion_feed::CompletionEntry,
+    job_id: String,
+) -> meerkat_core::types::SystemNoticeMessage {
+    starter_job_record(ended_starter_job(entry, job_id, None))
+}
+
+/// The not-yet-delivered completions in `batch` that continue the agent that
+/// started them, as the registry's generated classifier answers each, in feed
+/// order and at most [`STARTER_JOB_RECORDS_MAX`] of them.
+///
+/// A registry that cannot answer, or an answer it refuses to give, yields
+/// nothing for that entry: with none, the wake stays the ordinary notice-only
+/// continuation.
+fn batch_ended_starter_jobs(
+    batch: &meerkat_core::completion_feed::CompletionBatch,
+    delivered_through: meerkat_core::completion_feed::CompletionSeq,
+    registry: &dyn meerkat_core::ops_lifecycle::OpsLifecycleRegistry,
+) -> Vec<EndedStarterJob> {
+    let mut ended = Vec::new();
+    for entry in batch
+        .entries
+        .iter()
+        .filter(|entry| entry.seq > delivered_through)
+    {
+        if ended.len() == STARTER_JOB_RECORDS_MAX {
+            break;
+        }
+        let job = match registry.classify_operation_starter_continuation(&entry.operation_id) {
+            Ok(Some(job)) => job,
+            Ok(None) | Err(meerkat_core::ops_lifecycle::OpsLifecycleError::Unsupported(_)) => {
+                continue;
+            }
+            Err(err) => {
+                tracing::warn!(
+                    operation_id = %entry.operation_id,
+                    error = %err,
+                    "generated starter-continuation authority rejected runtime feed entry; \
+                     its end stays a notice"
+                );
+                continue;
+            }
+        };
+        // Whether this starter's turn is asked as a resume of its starting
+        // run's retained work is the registry's generated answer too. A
+        // registry that cannot answer names none: the continuation is
+        // offered, which a governed runtime refuses.
+        let retained_work = match registry.classify_operation_starter_resume(&entry.operation_id) {
+            Ok(retained_work) => retained_work,
+            Err(err) => {
+                tracing::warn!(
+                    operation_id = %entry.operation_id,
+                    error = %err,
+                    "generated starter-resume authority rejected runtime feed entry"
+                );
+                None
+            }
+        };
+        ended.push(ended_starter_job(entry, job.job_id, retained_work));
+    }
+    ended
+}
+
+/// What the wake did with the retained ends it held.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RetainedHandOver {
+    /// The end with this feed sequence was handed over, or an earlier
+    /// attempt had committed it: the wake's cursors move through it and no
+    /// further, so a later end stays visible.
+    Through(meerkat_core::completion_feed::CompletionSeq),
+    /// Nothing was handed over now (a turn is active, an earlier delivery
+    /// is not settled, or the hand-over failed): the completions stay
+    /// visible and the wake asks again.
+    AskAgain,
+    /// No end is handed over (no carrier, or the chain is at its bound):
+    /// the ordinary notice-only wake was offered, with this answer.
+    Ordinary(bool),
+}
+
+/// Hand the end of a starter job whose starting run holds retained work to
+/// the carrier the host installed.
+///
+/// One wake starts one governed turn. Of the retained ends the wake holds,
+/// the first by feed sequence is handed over, and the wake's cursors move
+/// through that end only. The turn it starts takes every end the feed holds
+/// at its boundary and tells the others by the ordinary notice in its first
+/// request, so a second delivery beside it would only race that boundary.
+/// No end is stranded: a later end stays above the wake's cursors, and when
+/// the earlier delivery is refused (no turn comes of it) the next wake
+/// hands the later end over. Until the earlier delivery is admitted or
+/// refused the carrier answers `EarlierPending` and the wake asks again.
+///
+/// The chain counts such turns. The wake's place is reserved first, on the
+/// session's driver, under the job-end continuation arm's bound: below the
+/// bound with no turn active the chain grows by one and the reservation is
+/// open; at the bound nothing is handed over; with a turn active the
+/// reservation is refused and the wake asks again. The wake then settles
+/// its reservation with one fact: it committed a new delivery (the place is
+/// kept) or it did not (the place is given back, so the attempt after a
+/// failed hand-over takes the same place and not a second one). Without a
+/// carrier, and at the bound, the ordinary notice-only continuation is
+/// offered, which a governed runtime refuses as before.
+async fn hand_over_retained_starter_job_end(
+    driver: &crate::meerkat_machine::SharedDriver,
+    ended: Vec<EndedStarterJob>,
+    carrier: Option<Arc<dyn crate::starter_job_end::StarterJobEndCarrier>>,
+    session_id: &meerkat_core::types::SessionId,
+) -> RetainedHandOver {
+    use crate::starter_job_end::StarterJobEndDelivery;
+    async fn offer_ordinary_wake(driver: &crate::meerkat_machine::SharedDriver) -> bool {
+        let input = crate::input::Input::Continuation(
+            crate::input::ContinuationInput::detached_background_op_completed(),
+        );
+        let mut d = driver.lock().await;
+        d.as_driver_mut().accept_input(input).await.is_ok()
+    }
+    let Some(carrier) = carrier else {
+        return RetainedHandOver::Ordinary(offer_ordinary_wake(driver).await);
+    };
+    // The one end this wake hands over: the first retained end by feed
+    // sequence, with the retained work of the run that started its job.
+    let Some((job, retained_work)) = ended
+        .into_iter()
+        .filter_map(|job| {
+            let retained_work = job.retained_work.clone()?;
+            Some((job, retained_work))
+        })
+        .min_by_key(|(job, _)| job.seq)
+    else {
+        return RetainedHandOver::Ordinary(offer_ordinary_wake(driver).await);
+    };
+    let reserved = {
+        let mut d = driver.lock().await;
+        d.reserve_starter_job_ended_turn()
+    };
+    let reservation = match reserved {
+        Ok(Some(reservation)) => reservation,
+        Ok(None) => return RetainedHandOver::Ordinary(offer_ordinary_wake(driver).await),
+        Err(error) => {
+            tracing::debug!(
+                %error,
+                "a job-end turn for a retained starter was not reserved; the wake asks again"
+            );
+            return RetainedHandOver::AskAgain;
+        }
+    };
+    let seq = job.seq;
+    let job_id = job.job_id.clone();
+    let record = starter_job_record(job);
+    let delivered = match crate::starter_job_end::starter_job_end_result_digest(&record) {
+        Ok(result_digest) => {
+            carrier
+                .deliver(
+                    session_id,
+                    crate::starter_job_end::StarterJobEnd {
+                        job_id: job_id.clone(),
+                        record,
+                        retained_work,
+                        result_digest,
+                    },
+                )
+                .await
+        }
+        Err(error) => Err(format!("its record could not be digested: {error}")),
+    };
+    // Whether this wake committed a new delivery (one governed turn comes
+    // of it), and what the wake does next.
+    let (committed, outcome) = match delivered {
+        Ok(StarterJobEndDelivery::Committed) => (true, RetainedHandOver::Through(seq)),
+        Ok(StarterJobEndDelivery::AlreadyCommitted) => (false, RetainedHandOver::Through(seq)),
+        Ok(StarterJobEndDelivery::EarlierPending) => (false, RetainedHandOver::AskAgain),
+        Err(error) => {
+            tracing::warn!(
+                %job_id,
+                %error,
+                "a starter job's end could not be handed to the retained-work carrier; the wake asks again"
+            );
+            (false, RetainedHandOver::AskAgain)
+        }
+    };
+    // The wake settles the reservation it opened: kept when it committed,
+    // given back when it did not.
+    let settled = {
+        let mut d = driver.lock().await;
+        d.settle_starter_job_ended_turn_reservation(reservation, committed)
+    };
+    if let Err(error) = settled {
+        tracing::warn!(
+            %error,
+            committed,
+            "a job-end turn's reservation was not settled; its place stays counted"
+        );
+    }
+    outcome
+}
+
+/// The durable record of one ended job, in the one shape a detached job's
+/// completion record has (as `SystemNoticeMessage::persisted_background_job`
+/// builds it): the notice's body names the job, its one persisted block holds
+/// the job's id, display name, status and bare result. The body names the job
+/// by its id only: the operation's display name already holds it.
+fn starter_job_record(job: EndedStarterJob) -> meerkat_core::types::SystemNoticeMessage {
+    use meerkat_core::types::{SystemNoticeBlock, SystemNoticeKind, SystemNoticeMessage};
+    SystemNoticeMessage::with_blocks(
+        SystemNoticeKind::BackgroundJob,
+        Some(format!(
+            "Background job {} finished ({}):",
+            job.job_id,
+            job.status.as_str()
+        )),
+        vec![SystemNoticeBlock::BackgroundJob {
+            job_id: job.job_id,
+            display_name: Some(job.display_name),
+            status: job.status,
+            detail: Some(job.detail),
+            persisted: true,
+        }],
+    )
+}
+
 async fn maybe_inject_feed_wake(
     driver: &crate::meerkat_machine::SharedDriver,
     feed: Option<&dyn meerkat_core::completion_feed::CompletionFeed>,
@@ -7295,12 +8070,54 @@ async fn maybe_inject_feed_wake(
     }
     drop(d);
 
-    let input = crate::input::Input::Continuation(
-        crate::input::ContinuationInput::detached_background_op_completed(),
-    );
-    let mut d = driver.lock().await;
-    let injection_succeeded = d.as_driver_mut().accept_input(input).await.is_ok();
-    drop(d);
+    // Background jobs the session's own agent started give the idle agent
+    // one turn that carries each one's result; every other wake-worthy
+    // completion keeps the ordinary continuation, which starts no turn of its
+    // own. Admission gives the turn only while no turn is active (a refusal
+    // leaves the completions visible for the next wake), bounds a chain of
+    // such turns and withholds the turn past the bound.
+    //
+    // A starter whose run holds retained work (a governed run) is never given
+    // its turn by a continuation, which carries no work authority: its end is
+    // handed to the retained-work carrier, and the turn is asked as a resume
+    // of exactly that work.
+    let ended = batch_ended_starter_jobs(&batch, delivered_through, registry);
+    // How far the wake's cursors move: the whole batch, or, when one
+    // retained end was handed over, through that end only.
+    let mut advance_to = batch.watermark;
+    let injection_succeeded = if ended.iter().any(|job| job.retained_work.is_some()) {
+        let carrier = authority_binding
+            .machine
+            .upgrade()
+            .and_then(|machine| machine.starter_job_end_carrier());
+        match hand_over_retained_starter_job_end(
+            driver,
+            ended,
+            carrier,
+            &authority_binding.session_id,
+        )
+        .await
+        {
+            RetainedHandOver::Through(seq) => {
+                advance_to = seq;
+                true
+            }
+            RetainedHandOver::AskAgain => false,
+            RetainedHandOver::Ordinary(admitted) => admitted,
+        }
+    } else {
+        let mut records = ended.into_iter().map(starter_job_record);
+        let input = crate::input::Input::Continuation(match records.next() {
+            Some(first) => {
+                crate::input::ContinuationInput::starter_job_ended(first, records.collect())
+            }
+            None => crate::input::ContinuationInput::detached_background_op_completed(),
+        });
+        let mut d = driver.lock().await;
+        let accepted = d.as_driver_mut().accept_input(input).await.is_ok();
+        drop(d);
+        accepted
+    };
 
     match DetachedWakeCursorPlan::from_injection(injection_succeeded) {
         DetachedWakeCursorPlan::LeaveVisibleForRetry => {
@@ -7324,7 +8141,7 @@ async fn maybe_inject_feed_wake(
             let injected = match advance_runtime_completion_cursor(
                 Some(registry),
                 meerkat_core::ops_lifecycle::CompletionCursorConsumer::RuntimeInjected,
-                batch.watermark,
+                advance_to,
                 epoch_cursor_state,
             ) {
                 Ok(cursor) => cursor,
@@ -7334,7 +8151,7 @@ async fn maybe_inject_feed_wake(
             let observed = match advance_runtime_completion_cursor(
                 Some(registry),
                 meerkat_core::ops_lifecycle::CompletionCursorConsumer::RuntimeObserved,
-                batch.watermark,
+                advance_to,
                 epoch_cursor_state,
             ) {
                 Ok(cursor) => cursor,
@@ -7378,10 +8195,18 @@ enum FailedBatchBacklogOutcome {
 /// Canonical post-failure backlog handling for a terminally failed batch.
 ///
 /// The machine's failure realization may have resolved individual batch
-/// members past the queued world (max-attempts abandonment, boundary-applied
-/// members) — the defer sweep is total over those via the machine's
-/// `DeferInputBehindBacklogAlreadyResolved` no-op arm, so a defer error here
-/// is projection corruption, never a machine-owned resolution.
+/// members past the queued world: its staged rollback resolution ends a
+/// member at the attempt cap (`ResolveStagedRollbackMaxAttemptsExhausted`)
+/// or for a stop of the member's run (`ResolveStagedRollbackRunStopped`),
+/// and boundary-applied members sit in no lane. The defer sweep is total
+/// over those through the machine's no-op arms:
+/// `DeferInputBehindBacklogAlreadyResolved` while the member is still
+/// tracked, and `DeferInputBehindBacklogEndedByStagedRollback` once a
+/// persistent driver has archived an ended member with its receipt (the
+/// machine answers from the record that resolution wrote for this run).
+/// The arms for an exactly cancelled run and for a refused request cover
+/// their archived members. So a defer error here is projection corruption,
+/// never a machine-owned resolution.
 ///
 /// Callers must drop any driver-authority guard before invoking this: a stop
 /// hook may re-enter machine control, while required cleanup is handed off
@@ -7624,7 +8449,8 @@ enum ResumedRunAdmissionLap {
 ///
 /// The loop holds neither queue authority nor the driver lock while it asks:
 /// an admission may take its bounded attempts. A refused run is settled at
-/// once, as a stop settles a run, without running.
+/// once, as a stop settles a run, without running. A marked run with no
+/// input bound to it is settled the same way before anything is asked of it.
 ///
 /// First, the run must be describable. A run whose first input is kept
 /// governed work with no way back to its controller client (a governed
@@ -7646,19 +8472,46 @@ async fn admit_resumed_run(
     authority_binding: &RuntimeLoopAuthorityBinding,
     run_id: RunId,
 ) -> ResumedRunAdmissionLap {
+    // The loop read the marked run under an earlier hold of this lock, and
+    // another party may have settled or released the run since (a stop's
+    // terminalization, a host's release). A run that is no longer the marked
+    // one is not this lap's to settle or to ask about, and its empty bound
+    // set would read as a mark with nothing to resume: the lap goes round,
+    // and the next one reads what stands.
+    //
     // A run whose stop was asked (a cancel it accepted before a store fence
     // gap suspended it, a stop or an interrupt of it at the fence, or one of
     // it while it was suspended or marked resumable) never resumes: it is
     // settled, its inputs abandoned as cancelled. The loop gets here only
     // once the session's store takes writes again.
-    if driver.lock().await.resumable_run_stop_requested() {
+    //
+    // A marked run with no input bound to it has nothing to resume: the
+    // machine does not begin it (its begin answers that nothing resumes), and
+    // while its mark stands no queued input starts a run. It is settled here
+    // too, so the mark clears and the queue behind it is served. The machine
+    // owns the facts read here (the mark, the stop and the inputs bound to
+    // the run) and the settlement applied.
+    let settled_before_asking = {
+        let d = driver.lock().await;
+        if d.resumable_run_id().as_ref() != Some(&run_id) {
+            return ResumedRunAdmissionLap::Again;
+        }
+        if d.resumable_run_stop_requested() {
+            Some(UnresumedRun::Stopped)
+        } else if d.resumed_run_bound_input_ids(&run_id).is_empty() {
+            Some(UnresumedRun::NothingBound)
+        } else {
+            None
+        }
+    };
+    if let Some(why) = settled_before_asking {
         return settle_unresumed_run(
             driver,
             completions,
             executor,
             authority_binding,
             &run_id,
-            UnresumedRun::Stopped,
+            why,
         )
         .await;
     }
@@ -7840,12 +8693,19 @@ enum UnresumedRun {
     /// before each admission ask, so a run its admission could not decide
     /// ends here once that age passes.
     Expired,
+    /// No input is bound to it: nothing refused it and nothing stopped it,
+    /// but there is nothing to resume. Its settlement is recorded with the
+    /// refused resume's existing reason and cause; the log line says which
+    /// of the two it was.
+    NothingBound,
 }
 
 impl UnresumedRun {
     fn abandon_reason(&self) -> crate::input_state::InputAbandonReason {
         match self {
-            Self::Refused { .. } => crate::input_state::InputAbandonReason::ResumeRefused,
+            Self::Refused { .. } | Self::NothingBound => {
+                crate::input_state::InputAbandonReason::ResumeRefused
+            }
             Self::Stopped => crate::input_state::InputAbandonReason::Cancelled,
             Self::Expired => crate::input_state::InputAbandonReason::RequeueExpired,
         }
@@ -7855,7 +8715,7 @@ impl UnresumedRun {
     /// refusal's detail is logged and stays out of it.
     fn termination_reason(&self) -> &'static str {
         match self {
-            Self::Refused { .. } => "the resumed run was refused",
+            Self::Refused { .. } | Self::NothingBound => "the resumed run was refused",
             Self::Stopped => STOPPED_RESUMABLE_RUN_TERMINATION_REASON,
             Self::Expired => crate::meerkat_machine::EXPIRED_KEPT_RUN_TERMINATION_REASON,
         }
@@ -7869,6 +8729,9 @@ impl UnresumedRun {
             Self::Expired => {
                 "the kept run outlived its stop's max age and was settled instead of resumed"
                     .to_string()
+            }
+            Self::NothingBound => {
+                "the run marked resumable had no bound input and was settled".to_string()
             }
         }
     }
@@ -7898,6 +8761,64 @@ async fn settle_unresumed_run(
     if authority_binding.store_fence_gap() {
         return ResumedRunAdmissionLap::Again;
     }
+    let mut runless_terminal = authority_binding.runless_terminal_announcement();
+    let queue_authority_guard = match authority_binding
+        .lock_current_queue_driver_authority(driver, "unresumed run settlement")
+        .await
+    {
+        Ok(guard) => guard,
+        Err(_) => return ResumedRunAdmissionLap::Exit(true),
+    };
+    // The facts the settlement stands on are read again here, and the
+    // settlement is applied, under one hold of the driver lock: a stop's
+    // terminalization settles a marked run under that lock alone, so a
+    // separate hold for each step would leave the same gap open.
+    let mut settling_driver = driver.lock().await;
+    // Another party settled or released the run since the admission read it
+    // marked. The machine refuses a settlement of a run that is not marked,
+    // and a persistent driver answers that refusal by asking a cold reload
+    // of the registration: nothing is attempted, and the lap goes round.
+    if settling_driver.resumable_run_id().as_ref() != Some(run_id) {
+        drop(settling_driver);
+        drop(queue_authority_guard);
+        tracing::info!(
+            session_id = %authority_binding.session_id,
+            %run_id,
+            "the run is no longer the one marked resumable; nothing is settled"
+        );
+        return ResumedRunAdmissionLap::Again;
+    }
+    // A stop of the run is staged under the session mutation gate this
+    // guard holds: one recorded since the admission read the run is read
+    // here, and the run is settled as stopped, never as a refused resume
+    // (the machine refuses that settlement of a stopped run) or as expired
+    // (every settlement of a stopped run is a stop's).
+    let stopped_since = matches!(
+        why,
+        UnresumedRun::Refused { .. } | UnresumedRun::Expired | UnresumedRun::NothingBound
+    ) && settling_driver.resumable_run_stop_requested();
+    // A run settled because nothing was bound to it is settled only while
+    // that still holds: with an input bound since, the run is the
+    // admission's to ask about again, and the lap goes round. A stop read
+    // above comes first: a stopped run is settled as stopped whatever is
+    // bound to it.
+    if !stopped_since
+        && matches!(why, UnresumedRun::NothingBound)
+        && !settling_driver
+            .resumed_run_bound_input_ids(run_id)
+            .is_empty()
+    {
+        drop(settling_driver);
+        drop(queue_authority_guard);
+        tracing::info!(
+            session_id = %authority_binding.session_id,
+            %run_id,
+            "the run marked resumable has an input bound to it again; nothing is settled"
+        );
+        return ResumedRunAdmissionLap::Again;
+    }
+    // The run is settled from here on: the reason the lap came with is
+    // logged now, after the reads that can still send the lap round.
     match &why {
         UnresumedRun::Refused { detail } => tracing::warn!(
             session_id = %authority_binding.session_id,
@@ -7916,27 +8837,18 @@ async fn settle_unresumed_run(
             "a run a graceful stop kept open outlived the stop's max age; it is settled instead \
              of resumed"
         ),
+        UnresumedRun::NothingBound => tracing::warn!(
+            session_id = %authority_binding.session_id,
+            %run_id,
+            "a resumable mark with no bound input; it is settled without resuming (nothing \
+             refused the run: there was nothing to resume)"
+        ),
     }
-    let mut runless_terminal = authority_binding.runless_terminal_announcement();
-    let queue_authority_guard = match authority_binding
-        .lock_current_queue_driver_authority(driver, "unresumed run settlement")
-        .await
-    {
-        Ok(guard) => guard,
-        Err(_) => return ResumedRunAdmissionLap::Exit(true),
-    };
-    // A stop of the run is staged under the session mutation gate this
-    // guard holds: one recorded since the admission read the run is read
-    // here, and the run is settled as stopped, never as a refused resume
-    // (the machine refuses that settlement of a stopped run) or as expired
-    // (every settlement of a stopped run is a stop's).
-    let stopped_since = matches!(why, UnresumedRun::Refused { .. } | UnresumedRun::Expired)
-        && driver.lock().await.resumable_run_stop_requested();
     let why = if stopped_since {
         tracing::info!(
             session_id = %authority_binding.session_id,
             %run_id,
-            "the run was stopped before its refused or expired resume was settled; it is settled \
+            "the run was stopped before its settlement without a resume was made; it is settled \
              as stopped"
         );
         UnresumedRun::Stopped
@@ -7947,11 +8859,10 @@ async fn settle_unresumed_run(
     // commit; the drain below publishes a directed caller's terminal, and
     // the run's own terminal is published once the queue authority is
     // released.
-    let settled = driver
-        .lock()
-        .await
+    let settled = settling_driver
         .settle_resumable_run_with_terminals(run_id, why.abandon_reason(), why.termination_reason())
         .await;
+    drop(settling_driver);
     let (abandoned, settled_terminal) = match settled {
         Ok(settled) => (settled.abandoned, settled.terminal),
         Err(error) => {
@@ -8160,6 +9071,157 @@ async fn realize_suspended_run(
     }
 }
 
+/// What the loop can say of the stage attempt of a run it dispatches. The
+/// executor is told only whether a first dispatch can be shown
+/// ([`StageAttemptStatement::first_dispatch`]); the loop logs which of the
+/// three it was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StageAttemptStatement {
+    /// The highest count the machine holds among the run's inputs, read
+    /// after the stage that counted it.
+    Counted(u32),
+    /// The run is resumed: it is dispatched again without a new stage, from
+    /// its provisional tail or, with no tail, from its inputs. The count its
+    /// inputs kept would read as a first dispatch of inputs an earlier
+    /// dispatch already held, so none is stated.
+    ResumedRun,
+    /// The count could not be read for every input of the run. The highest
+    /// of the readable ones could be lower than the true one, so none is
+    /// stated.
+    CountNotRead,
+}
+
+impl StageAttemptStatement {
+    fn of(
+        d: &crate::meerkat_machine::driver::DriverEntry,
+        input_ids: &[InputId],
+        resumed_run: bool,
+    ) -> Self {
+        if resumed_run {
+            return Self::ResumedRun;
+        }
+        let counts = input_ids
+            .iter()
+            .map(|input_id| {
+                d.as_driver()
+                    .stored_input_state(input_id)
+                    .map(|stored| stored.seed.attempt_count)
+            })
+            .collect::<Option<Vec<u32>>>();
+        match counts.and_then(|counts| counts.into_iter().max()) {
+            Some(count) => Self::Counted(count),
+            None => Self::CountNotRead,
+        }
+    }
+
+    /// What the executor is told of a dispatch: a first dispatch is shown
+    /// only by a count of one, for a primitive the loop staged
+    /// (`staged_primitive`).
+    fn first_dispatch(self, staged_primitive: bool) -> meerkat_core::lifecycle::RunFirstDispatch {
+        use meerkat_core::lifecycle::RunFirstDispatch;
+        match self {
+            Self::Counted(1) if staged_primitive => RunFirstDispatch::Shown,
+            Self::Counted(_) | Self::ResumedRun | Self::CountNotRead => RunFirstDispatch::NotShown,
+        }
+    }
+}
+
+/// What became of the loop's request to keep a resumed run for the next
+/// start.
+enum KeptResumedRun {
+    /// The machine marked the run resumable; nothing else is realized.
+    Kept,
+    /// The machine refused: the run takes the failed-run route.
+    /// `stop_requeues_queued_work` is whether the stop that stands requeues
+    /// queued work for the next start, read under the lock the refusal was
+    /// given under: under such a stop the failed run's inputs must end with
+    /// the run, because one handed back to its lane would be kept without
+    /// its run and run again from its beginning. Under every other stop,
+    /// one that keeps a never-served registration's recovered inputs
+    /// included, the route is unchanged.
+    Refused { stop_requeues_queued_work: bool },
+    /// The loop lost its driver authority, so nothing was asked. The
+    /// failed-run route finds the same and answers the inputs' waiters.
+    NotAsked,
+}
+
+/// Keep the still-current resumed run `run_id` for the next start, once the
+/// teardown's unregister has begun: the machine's suspension for a requeue
+/// stop (`SuspendRunForStop`), asked by the loop itself for a run whose
+/// executor answered that the session is unavailable. The run stops being
+/// current and is marked resumable, with no terminal and no input change, so
+/// the stop that follows keeps its inputs bound to it with the stop's
+/// requeue mark, and the next start resumes it from its last committed
+/// round. The run's tail is left as it stands.
+///
+/// The machine refuses unless the registration drains for an unregister that
+/// requeues (an unregister already in progress keeps its own disposition,
+/// and a runtime without a persistence store stops), for a session that is
+/// not durable, while a live-boundary join is still published, for a
+/// retiring runtime, and for a run whose turn terminal is already published.
+/// The caller then realizes the failure, and ends the run's inputs with the
+/// run where the stop that stands requeues queued work
+/// ([`KeptResumedRun::Refused`]).
+async fn keep_resumed_run_for_the_next_start(
+    driver: &crate::meerkat_machine::SharedDriver,
+    authority_binding: &RuntimeLoopAuthorityBinding,
+    run_id: &RunId,
+) -> KeptResumedRun {
+    let _authority_guard = match authority_binding
+        .lock_current_driver_authority(driver, "runtime loop keeps a resumed run")
+        .await
+    {
+        Ok(guard) => guard,
+        Err(_) => return KeptResumedRun::NotAsked,
+    };
+    let mut d = driver.lock().await;
+    let durable_session = matches!(
+        &*d,
+        crate::meerkat_machine::driver::DriverEntry::Persistent(_)
+    );
+    match crate::meerkat_machine::driver::machine_suspend_run_for_stop(
+        &mut d,
+        run_id,
+        durable_session,
+        crate::meerkat_machine::dsl::RunSuspensionCause::RequeueStop,
+    ) {
+        Ok(true) => {
+            tracing::warn!(
+                %run_id,
+                "the session is unavailable to the resumed run; the run is kept and the next \
+                 start resumes it"
+            );
+            KeptResumedRun::Kept
+        }
+        Ok(false) => {
+            let stop_requeues_queued_work = d.stop_requeues_queued_work();
+            tracing::warn!(
+                %run_id,
+                durable_session,
+                stop_requeues_queued_work,
+                "the machine refused to keep the resumed run whose session is unavailable; the \
+                 run ends with the teardown"
+            );
+            KeptResumedRun::Refused {
+                stop_requeues_queued_work,
+            }
+        }
+        Err(error) => {
+            let stop_requeues_queued_work = d.stop_requeues_queued_work();
+            tracing::error!(
+                %run_id,
+                %error,
+                stop_requeues_queued_work,
+                "failed to keep the resumed run whose session is unavailable; the run ends \
+                 with the teardown"
+            );
+            KeptResumedRun::Refused {
+                stop_requeues_queued_work,
+            }
+        }
+    }
+}
+
 /// The run primitive of a resumed run: its bound inputs, hydrated from the
 /// ledger and merged exactly as an ordinary run merges its batch, dispatched
 /// under the run's original id.
@@ -8171,6 +9233,22 @@ async fn realize_suspended_run(
 /// store fence gap suspended it before its first round commit) keeps its
 /// batch's own kind: the session layer starts it again from its inputs, as
 /// at its first start.
+/// Append the request-only contexts the staged rows hold from their
+/// admissions (a scheduled event's wake facts) to the turn's appended
+/// request contexts: each distinct value once, after what the inputs
+/// themselves project, in the order given. The appended slot accumulates, so
+/// several contexts in one batch never conflict.
+fn append_admitted_turn_contexts(
+    metadata: &mut meerkat_core::lifecycle::run_primitive::RuntimeTurnMetadata,
+    contexts: Vec<meerkat_core::lifecycle::run_primitive::TurnRequestContext>,
+) {
+    for context in contexts {
+        if !metadata.transient_turn_context_appends.contains(&context) {
+            metadata.transient_turn_context_appends.push(context);
+        }
+    }
+}
+
 fn resumed_run_primitive(
     d: &crate::meerkat_machine::driver::DriverEntry,
     run_id: &RunId,
@@ -8227,10 +9305,44 @@ fn resumed_run_primitive(
     // resumed run carries none, even while this process still holds the
     // input, so it recalls nothing rather than replay a stale value.
     metadata.request_only_context.clear();
+    // What an admission handed the runtime beside its input is the row's
+    // own, kept while the input is not terminal: a resumed run reads it
+    // again, as its first start did.
+    append_admitted_turn_contexts(metadata, d.batch_admitted_turn_contexts(&staged_ids));
     if from_tail {
-        metadata.execution_kind = Some(meerkat_core::lifecycle::RuntimeExecutionKind::ResumeRun);
+        mark_dispatch_resumed_from_tail(&mut primitive);
     }
     Ok(primitive)
+}
+
+/// Mark the primitive of a run that resumes from its provisional tail as the
+/// run's resumed dispatch. `primitive` is built from the recorded semantics
+/// of the run's bound inputs, so it still has the kind the run started with
+/// and the apply intent of a terminal peer response among them.
+///
+/// The dispatch kind becomes `ResumeRun`.
+///
+/// A terminal peer response's apply intent, "append the notice and run", is
+/// the content turn's that the response started: that turn appended the
+/// notice, the run's tail holds it, and a resumed dispatch appends nothing.
+/// So where the recorded kind is the content turn, the intent is carried out
+/// and the resumed dispatch does not carry it. The intent's own check is a
+/// first dispatch's (one notice, at a run start, as a content turn): a
+/// resumed dispatch is no content turn, and it lists every input the run
+/// bound since, a steer a committed round applied among them, so that check
+/// would refuse the resumed run of every terminal peer response. A recorded
+/// kind other than the content turn keeps the intent, and the turn-state
+/// preparation refuses that resumed dispatch as it refuses a first dispatch
+/// of that kind.
+fn mark_dispatch_resumed_from_tail(primitive: &mut RunPrimitive) {
+    let RunPrimitive::StagedInput(staged) = primitive else {
+        return;
+    };
+    let metadata = staged.turn_metadata.get_or_insert_with(Default::default);
+    if metadata.execution_kind == Some(meerkat_core::lifecycle::RuntimeExecutionKind::ContentTurn) {
+        metadata.peer_response_terminal_apply_intent = None;
+    }
+    metadata.execution_kind = Some(meerkat_core::lifecycle::RuntimeExecutionKind::ResumeRun);
 }
 
 async fn process_queue(
@@ -9049,10 +10161,14 @@ async fn process_queue(
                         }
                     })?;
                 if let RunPrimitive::StagedInput(staged) = &mut primitive {
-                    staged
-                        .turn_metadata
-                        .get_or_insert_with(Default::default)
-                        .work_authorization = context;
+                    let metadata = staged.turn_metadata.get_or_insert_with(Default::default);
+                    metadata.work_authorization = context;
+                    // The rows' own request-only contexts, read where the
+                    // batch is staged: the driver holds the rows here.
+                    append_admitted_turn_contexts(
+                        metadata,
+                        d.batch_admitted_turn_contexts(&contributing_input_ids),
+                    );
                 }
                 Ok(primitive)
             });
@@ -9151,16 +10267,50 @@ async fn process_queue(
                 // clock and its watchdog start here rather than at `apply`.
                 let staged_at = crate::run_progress::Instant::now();
                 let turn_start_signal = crate::run_progress::TurnStartSignalCell::default();
-                let (staged_directed_interaction_ids, shared_dsl_authority, run_start_window) = {
+                let (
+                    staged_directed_interaction_ids,
+                    shared_dsl_authority,
+                    run_start_window,
+                    stage_attempt,
+                ) = {
                     let driver_guard = driver.lock().await;
+                    // The machine's stage attempt of this run's inputs, read
+                    // after the stage that counted it. Where a first dispatch
+                    // cannot be shown the executor is told so, and the loop
+                    // says here which it knew: an executor that refuses the
+                    // run for it cannot tell the cases apart.
+                    let stage_attempt = StageAttemptStatement::of(
+                        &driver_guard,
+                        &input_ids,
+                        resumed_run_id.is_some(),
+                    );
+                    match stage_attempt {
+                        StageAttemptStatement::Counted(1) => {}
+                        StageAttemptStatement::Counted(stage_attempt) => tracing::info!(
+                            %run_id,
+                            stage_attempt,
+                            "the run's inputs were staged before: its executor is told that a first dispatch cannot be shown"
+                        ),
+                        StageAttemptStatement::ResumedRun => tracing::info!(
+                            %run_id,
+                            "the run is resumed: its executor is told that a first dispatch cannot be shown"
+                        ),
+                        StageAttemptStatement::CountNotRead => tracing::warn!(
+                            %run_id,
+                            "the stage attempt of an input of the run could not be read: its executor is told that a first dispatch cannot be shown"
+                        ),
+                    }
                     let shared_dsl_authority = driver_guard.shared_dsl_authority();
                     let run_start_window = driver_guard.run_start_window_handle();
                     match crate::meerkat_machine::driver::machine_staged_directed_interaction_ids(
                         &driver_guard,
                     ) {
-                        Ok(interaction_ids) => {
-                            (interaction_ids, shared_dsl_authority, run_start_window)
-                        }
+                        Ok(interaction_ids) => (
+                            interaction_ids,
+                            shared_dsl_authority,
+                            run_start_window,
+                            stage_attempt,
+                        ),
                         Err(error) => {
                             drop(driver_guard);
                             drop(queue_authority_guard);
@@ -9369,6 +10519,7 @@ async fn process_queue(
                         }
                     }
                 };
+                let dispatched_as_resumed_run = primitive_dispatched_as_resumed_run(&primitive);
                 let turn_start =
                     prepare_turn_state_for_primitive(driver, &run_id, &primitive).await;
                 if let Ok(crate::run_progress::TurnStartSignal::Signalled) = turn_start {
@@ -9396,8 +10547,14 @@ async fn process_queue(
                                 failure,
                                 // Turn-state preparation failed before the
                                 // executor was called, so nothing is in flight.
-                                contributor_disposition:
-                                    crate::meerkat_machine::FailedRunContributorDisposition::Replayed,
+                                // A resumed run's inputs are still not queued
+                                // again over its provisional tail: they end
+                                // with the run, and the tail is closed below.
+                                contributor_disposition: if dispatched_as_resumed_run {
+                                    crate::meerkat_machine::FailedRunContributorDisposition::EndedWithResumedRun
+                                } else {
+                                    crate::meerkat_machine::FailedRunContributorDisposition::Replayed
+                                },
                             },
                             authority_binding.commit_deadline(),
                         )
@@ -9431,6 +10588,26 @@ async fn process_queue(
                     match terminalization_outcome {
                         OwnedRuntimeLoopTerminalizationOutcome::Persisted => {
                             authority_binding.release_ended_run_tool_markers(&run_id);
+                            if dispatched_as_resumed_run
+                                && close_failed_resumed_run_tail(
+                                    driver,
+                                    completions,
+                                    authority_binding,
+                                    &run_id,
+                                )
+                                .await
+                            {
+                                answer_failed_run_waiters_process_locally(
+                                    driver,
+                                    completions,
+                                    &input_ids,
+                                    &run_id,
+                                    completion_reason,
+                                )
+                                .await;
+                                drop(queue_authority_guard);
+                                return true;
+                            }
                         }
                         OwnedRuntimeLoopTerminalizationOutcome::Rejected(terminalization_error) => {
                             tracing::error!(
@@ -9510,12 +10687,19 @@ async fn process_queue(
                     }
                     // Same backlog semantics as a failed apply: other queued
                     // work must not strand behind the rolled-back batch until
-                    // an unrelated external wake.
+                    // an unrelated external wake. A failed resumed run's
+                    // batch ended with the run: none of it is in a lane, so
+                    // nothing is deferred and the lanes alone decide.
+                    let rolled_back_input_ids: &[InputId] = if dispatched_as_resumed_run {
+                        &[]
+                    } else {
+                        &input_ids
+                    };
                     match resolve_failed_batch_backlog(
                         driver,
                         completions,
                         executor,
-                        &input_ids,
+                        rolled_back_input_ids,
                         None,
                         handoff,
                         turn_finalization_guard,
@@ -9544,6 +10728,13 @@ async fn process_queue(
                 authority_binding
                     .run_before_executor_apply_test_hook()
                     .await;
+
+                // The executor is told, before the apply, whether the loop can
+                // show that this is the first dispatch of the run's inputs.
+                executor.state_first_dispatch(
+                    &run_id,
+                    stage_attempt.first_dispatch(matches!(primitive, RunPrimitive::StagedInput(_))),
+                );
 
                 // Execute outside the driver lock (this calls start_turn, which is slow).
                 // The staged -> executing transition is bounded and typed: a
@@ -9747,6 +10938,7 @@ async fn process_queue(
                                 machine_terminal_error.clone(),
                                 directed_interaction_ids.is_empty() && completions.is_some(),
                                 authority_binding.commit_deadline(),
+                                authority_binding.completion_carry(),
                             )
                             .await
                             {
@@ -10303,6 +11495,66 @@ async fn process_queue(
                             );
                             answer_waiters_for_store_kept_inputs(driver, completions).await;
                         }
+                        // A resumed run whose executor answers that the
+                        // session is unavailable is kept for the next start,
+                        // as a graceful stop that requeues keeps a run it
+                        // interrupts. The teardown's unregister begins with a
+                        // graceful shutdown's default disposition, and the
+                        // machine marks the run resumable under it, before
+                        // the stop classifies any input: the stop then keeps
+                        // the run's inputs bound to it and every eligible
+                        // queued prompt queued, each with the stop's mark,
+                        // and tells their waiters so. Nothing of the run is
+                        // realized: no terminal, no input change, and its
+                        // tail stays, so the failed-run route below never
+                        // queues its inputs again over that tail. The
+                        // suspension can only be asked once the registration
+                        // drains for an unregister that requeues, so one the
+                        // machine refuses takes the failed-run route under
+                        // the unregister that stands. Where that unregister
+                        // requeues, the route below ends the run's
+                        // inputs with the run instead of handing them back:
+                        // the stop would keep a prompt handed back to its
+                        // lane, without its run, and the next start would
+                        // run it from its beginning over rounds the run
+                        // already committed.
+                        let mut refused_keep_ends_inputs_with_the_run = false;
+                        if dispatched_as_resumed_run
+                            && session_unavailable_teardown(&e)
+                            && !completed_terminal_before_failure
+                            && !store_fence_lost
+                            && !store_refuses_session
+                        {
+                            match authority_binding
+                                .begin_durable_unregister_keeping_work(driver)
+                                .await
+                            {
+                                Ok(()) => match keep_resumed_run_for_the_next_start(
+                                    driver,
+                                    authority_binding,
+                                    &run_id,
+                                )
+                                .await
+                                {
+                                    KeptResumedRun::Kept => return true,
+                                    KeptResumedRun::Refused {
+                                        stop_requeues_queued_work,
+                                    } => {
+                                        refused_keep_ends_inputs_with_the_run =
+                                            stop_requeues_queued_work;
+                                    }
+                                    KeptResumedRun::NotAsked => {}
+                                },
+                                Err(error) => tracing::error!(
+                                    session_id = %authority_binding.session_id,
+                                    %run_id,
+                                    %error,
+                                    "the teardown of a resumed run whose session is unavailable \
+                                     could not begin an unregister that keeps the run; the run \
+                                     ends with the teardown"
+                                ),
+                            }
+                        }
                         let terminal_authority_guard = match authority_binding
                             .lock_current_driver_authority(driver, "runtime loop terminal failure")
                             .await
@@ -10357,6 +11609,38 @@ async fn process_queue(
                             )
                             .await;
                         }
+                        // A run dispatched as a resumed run never takes the
+                        // replay an ordinary run's failure takes: a call of
+                        // its committed rounds may already have run, and its
+                        // provisional tail stands. Where the loop would hand
+                        // the failure over as replayable, the run is settled
+                        // in the process instead: its inputs end with it in
+                        // the commit of its terminal, its tail is closed as
+                        // an interrupted run, and the loop goes on with the
+                        // work queued beside it. A `Stopped` answer (the
+                        // session service's own, above), a cancellation, a
+                        // teardown and a registration that must reload keep
+                        // their own routes.
+                        let settles_resumed_run = dispatched_as_resumed_run
+                            && !cancelled
+                            && !teardown_required
+                            && contributor_disposition
+                                == crate::meerkat_machine::FailedRunContributorDisposition::Replayed;
+                        // A resumed run whose keep the machine refused under
+                        // a stop that requeues queued work is not settled here
+                        // (the teardown goes on and the run's tail stands for
+                        // the next start to close), but its inputs end with
+                        // it for the same reason: none of them returns to a
+                        // lane.
+                        let contributor_disposition = if settles_resumed_run
+                            || (refused_keep_ends_inputs_with_the_run
+                                && contributor_disposition
+                                    == crate::meerkat_machine::FailedRunContributorDisposition::Replayed)
+                        {
+                            crate::meerkat_machine::FailedRunContributorDisposition::EndedWithResumedRun
+                        } else {
+                            contributor_disposition
+                        };
                         // Durable Steer inputs that joined this run: an
                         // unapplied or discarded append returns to its lane;
                         // a retained one is consumed now, because this run
@@ -10369,6 +11653,52 @@ async fn process_queue(
                         )
                         .await
                         {
+                            // A steer that joined the resumed run after
+                            // its last round commit and that the core
+                            // witnesses as applied is in the live image but
+                            // not in the tail the close below commits, and
+                            // the session continues from that commit: ending
+                            // the steer as consumed, as below for a run whose
+                            // image survives, would lose it. Its closure
+                            // cannot be proved here, so nothing of the run is
+                            // settled: the session reloads, and the next
+                            // start finds the run, its inputs and the steer
+                            // as a crash at this point leaves them.
+                            Ok(resolution)
+                                if settles_resumed_run && !resolution.retained.is_empty() =>
+                            {
+                                tracing::error!(
+                                    %run_id,
+                                    retained = resolution.retained.len(),
+                                    "a failed resumed run holds a steer applied after its last \
+                                     round commit; the run is not settled in the process and the \
+                                     session reloads"
+                                );
+                                // Marked while this loop still holds its
+                                // authority, through its own driver.
+                                mark_own_registration_for_reload(
+                                    &*driver.lock().await,
+                                    "failed_resumed_run_applied_join",
+                                    format!(
+                                        "failed resumed run {run_id} holds a steer applied \
+                                         after its last round commit"
+                                    ),
+                                );
+                                fail_durable_outcome_unknown_waiters(
+                                    completions,
+                                    &input_ids,
+                                    &run_id,
+                                )
+                                .await;
+                                fail_durable_outcome_unknown_waiters(
+                                    completions,
+                                    &resolution.retained,
+                                    &run_id,
+                                )
+                                .await;
+                                drop(terminal_authority_guard);
+                                return true;
+                            }
                             Ok(resolution) => resolution,
                             Err(error) => {
                                 tracing::error!(
@@ -10511,6 +11841,35 @@ async fn process_queue(
                         match terminalization_outcome {
                             OwnedRuntimeLoopTerminalizationOutcome::Persisted => {
                                 authority_binding.release_ended_run_tool_markers(&run_id);
+                                // A failed resumed run settled in the process:
+                                // its failure is committed now with its inputs
+                                // ended, so its tail is closed as an
+                                // interrupted run before anything else runs.
+                                // A close that leaves the tail standing ends
+                                // the loop for a reload.
+                                if settles_resumed_run
+                                    && close_failed_resumed_run_tail(
+                                        driver,
+                                        completions,
+                                        authority_binding,
+                                        &run_id,
+                                    )
+                                    .await
+                                {
+                                    // The run's terminal is committed and its
+                                    // inputs ended; the session reloads before
+                                    // anything else runs.
+                                    answer_failed_run_waiters_process_locally(
+                                        driver,
+                                        completions,
+                                        &input_ids,
+                                        &run_id,
+                                        completion_detail.clone(),
+                                    )
+                                    .await;
+                                    drop(terminal_authority_guard);
+                                    return true;
+                                }
                                 // The cancel dropped the run future, so the
                                 // run's last round commit is still the store's
                                 // provisional tail. The cancellation is
@@ -10773,11 +12132,16 @@ async fn process_queue(
                         // re-enter the machine — never call it under the
                         // authority guard (ask 21c deadlock pattern).
                         drop(terminal_authority_guard);
+                        // A settled resumed run's batch ended with the run:
+                        // none of it is in a lane, so nothing is deferred and
+                        // the lanes alone decide whether the loop goes on.
+                        let rolled_back_input_ids: &[InputId] =
+                            if settles_resumed_run { &[] } else { &input_ids };
                         match resolve_failed_batch_backlog(
                             driver,
                             completions,
                             executor,
-                            &input_ids,
+                            rolled_back_input_ids,
                             cancelled.then_some(&run_id),
                             handoff,
                             turn_finalization_guard,
@@ -12269,6 +13633,89 @@ mod tests {
         Ok(())
     }
 
+    /// The quiescence counter at S8 (`prepare_turn_state_for_primitive`): the
+    /// turn start of a run the driver began is applied directly on the
+    /// driver's shared authority and bumps once. A retired runtime is not
+    /// signalled, and nothing is counted.
+    #[tokio::test]
+    async fn the_quiescence_counter_moves_at_s8_the_turn_start() {
+        let input = make_prompt("a turn the row starts");
+        let input_id = input.id().clone();
+        let primitive =
+            input_to_primitive(&input, input_id).expect("single input metadata cannot conflict");
+
+        let started_driver = |name: &str| {
+            let mut shell = crate::driver::ephemeral::EphemeralRuntimeDriver::new(
+                crate::identifiers::LogicalRuntimeId::new(name),
+            );
+            shell
+                .ensure_contract_session_authority()
+                .expect("contract session authority");
+            crate::meerkat_machine::DriverEntry::Ephemeral(shell)
+        };
+
+        let run_id = RunId::new();
+        let mut entry = started_driver("quiescence-s8-turn-start");
+        let begun = crate::meerkat_machine::driver::machine_begin_run(&mut entry, run_id.clone())
+            .expect("the idle runtime starts the run");
+        assert!(matches!(
+            begun,
+            crate::meerkat_machine::driver::BeginRunOutcome::Started
+        ));
+        let counter = entry.quiescence_counter();
+        let driver: crate::meerkat_machine::SharedDriver =
+            Arc::new(crate::tokio::sync::Mutex::new(entry));
+        let before = counter.load();
+        let signal = prepare_turn_state_for_primitive(&driver, &run_id, &primitive)
+            .await
+            .expect("the run's turn starts");
+        assert!(matches!(
+            signal,
+            crate::run_progress::TurnStartSignal::Signalled
+        ));
+        assert_eq!(
+            counter.load(),
+            before + 1,
+            "S8: the turn start's apply bumps once"
+        );
+
+        // A retired runtime: the function returns before the door.
+        let retired = started_driver("quiescence-s8-retired");
+        {
+            let authority = retired.shared_dsl_authority();
+            let mut authority = authority
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let session_id = authority
+                .state()
+                .session_id
+                .clone()
+                .expect("the contract authority has a session");
+            crate::session_quiescence::doors::counted_apply(
+                &mut authority,
+                &retired.quiescence_counter(),
+                crate::meerkat_machine::dsl::MeerkatMachineInput::Retire { session_id },
+            )
+            .expect("the idle runtime retires");
+        }
+        let retired_counter = retired.quiescence_counter();
+        let retired: crate::meerkat_machine::SharedDriver =
+            Arc::new(crate::tokio::sync::Mutex::new(retired));
+        let before = retired_counter.load();
+        let signal = prepare_turn_state_for_primitive(&retired, &RunId::new(), &primitive)
+            .await
+            .expect("a retired runtime is a skip, not a failure");
+        assert!(matches!(
+            signal,
+            crate::run_progress::TurnStartSignal::NotSignalled
+        ));
+        assert_eq!(
+            retired_counter.load(),
+            before,
+            "no door is reached: nothing is counted"
+        );
+    }
+
     #[test]
     fn staged_conversation_input_starts_conversation_turn_state() -> Result<(), String> {
         let input = make_prompt("test prompt");
@@ -12709,6 +14156,205 @@ mod tests {
             None
         );
         Ok(())
+    }
+
+    const TERMINAL_INTENT_NEEDS_A_CONTENT_TURN: &str =
+        "terminal peer-response apply intent requires ContentTurn execution kind";
+
+    /// The primitive of a run a terminal peer response started, built from
+    /// the response's recorded semantics the way a resumed run's primitive is
+    /// built before its dispatch is marked. `recorded_kind` stands in for the
+    /// execution kind the machine recorded at the response's admission.
+    fn terminal_peer_response_primitive(
+        recorded_kind: meerkat_core::lifecycle::RuntimeExecutionKind,
+    ) -> RunPrimitive {
+        let input =
+            make_terminal_peer_response(TEST_PEER_RESPONSE_ROUTE_ID, TEST_PEER_RESPONSE_REQUEST_ID);
+        let mut semantics =
+            crate::ingress_types::RuntimeInputSemantics::try_from_generated_admission(&input, true)
+                .expect("generated admission semantics");
+        semantics.execution_kind = recorded_kind;
+        try_inputs_to_primitive_with_boundary(
+            &[(input.id().clone(), input)],
+            semantics.boundary,
+            &[semantics],
+        )
+        .expect("single input metadata cannot conflict")
+    }
+
+    /// `recorded` as its resumed dispatch is expected: the same primitive with
+    /// the given dispatch kind and apply intent, and nothing else changed.
+    fn with_dispatch_kind_and_intent(
+        recorded: &RunPrimitive,
+        intent: Option<PeerResponseTerminalApplyIntent>,
+    ) -> RunPrimitive {
+        let mut expected = recorded.clone();
+        let RunPrimitive::StagedInput(staged) = &mut expected else {
+            panic!("a staged primitive: {recorded:?}");
+        };
+        let metadata = staged
+            .turn_metadata
+            .as_mut()
+            .expect("the primitive carries turn metadata");
+        metadata.execution_kind = Some(meerkat_core::lifecycle::RuntimeExecutionKind::ResumeRun);
+        metadata.peer_response_terminal_apply_intent = intent;
+        expected
+    }
+
+    /// The run a terminal peer response started, resumed from its tail: the
+    /// recorded primitive is the content turn the first dispatch passed the
+    /// check with, and its resumed dispatch is a resumed run without the apply
+    /// intent, so the check has nothing to refuse. Nothing else of the
+    /// primitive changes: the notice append is still listed, and the session
+    /// layer appends none of a resumed run's inputs again.
+    #[test]
+    fn the_resumed_dispatch_of_a_terminal_peer_responses_content_turn_carries_no_apply_intent() {
+        let recorded = terminal_peer_response_primitive(
+            meerkat_core::lifecycle::RuntimeExecutionKind::ContentTurn,
+        );
+        assert!(recorded.is_peer_response_terminal_notice_and_run());
+        assert_eq!(
+            recorded.peer_response_terminal_apply_intent_violation(),
+            None,
+            "the first dispatch, a content turn with the intent, passes the check"
+        );
+
+        let mut resumed = recorded.clone();
+        mark_dispatch_resumed_from_tail(&mut resumed);
+        assert_eq!(
+            resumed,
+            with_dispatch_kind_and_intent(&recorded, None),
+            "the resumed dispatch is a resumed run without the apply intent, otherwise unchanged"
+        );
+        assert_eq!(
+            resumed.peer_response_terminal_apply_intent_violation(),
+            None,
+            "the turn-state preparation admits the resumed dispatch"
+        );
+    }
+
+    /// The same run with a second bound input whose projection is a notice
+    /// too (a peer's message here, standing in for a steer a committed round
+    /// applied). As a first dispatch that primitive would be refused: two
+    /// notices. Its resumed dispatch carries no apply intent and is admitted.
+    #[test]
+    fn the_resumed_dispatch_of_a_terminal_peer_responses_run_with_a_second_bound_input_carries_no_apply_intent()
+     {
+        let response =
+            make_terminal_peer_response(TEST_PEER_RESPONSE_ROUTE_ID, TEST_PEER_RESPONSE_REQUEST_ID);
+        let joined = make_peer_message(TEST_PEER_RESPONSE_ROUTE_ID, "bound to the run since");
+        let response_semantics =
+            crate::ingress_types::RuntimeInputSemantics::try_from_generated_admission(
+                &response, true,
+            )
+            .expect("generated admission semantics");
+        let joined_semantics =
+            crate::ingress_types::RuntimeInputSemantics::try_from_generated_admission(
+                &joined, true,
+            )
+            .expect("generated admission semantics");
+        let recorded = try_inputs_to_primitive_with_boundary(
+            &[
+                (response.id().clone(), response),
+                (joined.id().clone(), joined),
+            ],
+            response_semantics.boundary,
+            &[response_semantics, joined_semantics],
+        )
+        .expect("the two inputs' metadata merge");
+        assert_eq!(
+            recorded.peer_response_terminal_apply_intent_violation(),
+            Some("terminal peer-response apply intent requires exactly one SystemNotice append"),
+            "as a first dispatch the two-notice primitive is refused"
+        );
+
+        let mut resumed = recorded.clone();
+        mark_dispatch_resumed_from_tail(&mut resumed);
+        assert_eq!(
+            resumed,
+            with_dispatch_kind_and_intent(&recorded, None),
+            "the resumed dispatch is a resumed run without the apply intent, otherwise unchanged"
+        );
+        assert_eq!(
+            resumed.peer_response_terminal_apply_intent_violation(),
+            None,
+            "the turn-state preparation admits the resumed dispatch"
+        );
+    }
+
+    /// A recorded primitive that carries the apply intent with a kind other
+    /// than the content turn is refused as a first dispatch, and its resumed
+    /// dispatch keeps the intent and is refused with the same words. (The
+    /// machine's recovery refuses such a row, so no restart records one; the
+    /// kinds here stand in for it.)
+    #[test]
+    fn a_resumed_dispatch_whose_recorded_kind_is_not_a_content_turn_keeps_the_intent_and_is_refused()
+     {
+        for recorded_kind in [
+            meerkat_core::lifecycle::RuntimeExecutionKind::ResumePending,
+            meerkat_core::lifecycle::RuntimeExecutionKind::ResumeRun,
+        ] {
+            let recorded = terminal_peer_response_primitive(recorded_kind);
+            assert_eq!(
+                recorded.peer_response_terminal_apply_intent_violation(),
+                Some(TERMINAL_INTENT_NEEDS_A_CONTENT_TURN),
+                "a first dispatch recorded as {recorded_kind:?} is refused"
+            );
+
+            let mut resumed = recorded.clone();
+            mark_dispatch_resumed_from_tail(&mut resumed);
+            assert_eq!(
+                resumed,
+                with_dispatch_kind_and_intent(
+                    &recorded,
+                    Some(PeerResponseTerminalApplyIntent::AppendContentAndRun)
+                ),
+                "the resumed dispatch of a run recorded as {recorded_kind:?} keeps the intent"
+            );
+            assert_eq!(
+                resumed.peer_response_terminal_apply_intent_violation(),
+                Some(TERMINAL_INTENT_NEEDS_A_CONTENT_TURN),
+                "the turn-state preparation refuses it with the same words"
+            );
+        }
+    }
+
+    /// An ordinary run's resumed dispatch is marked as before: the dispatch
+    /// kind becomes `ResumeRun` and nothing else changes.
+    #[test]
+    fn the_resumed_dispatch_of_an_ordinary_run_changes_only_its_kind() {
+        let input = make_prompt("an ordinary prompt");
+        let semantics =
+            crate::ingress_types::RuntimeInputSemantics::try_from_generated_admission(&input, true)
+                .expect("generated admission semantics");
+        let recorded = try_inputs_to_primitive_with_boundary(
+            &[(input.id().clone(), input)],
+            semantics.boundary,
+            &[semantics],
+        )
+        .expect("single input metadata cannot conflict");
+        let recorded_metadata = recorded
+            .turn_metadata()
+            .expect("the primitive carries turn metadata");
+        assert_eq!(
+            (
+                recorded_metadata.execution_kind,
+                recorded_metadata.peer_response_terminal_apply_intent,
+            ),
+            (
+                Some(meerkat_core::lifecycle::RuntimeExecutionKind::ContentTurn),
+                None,
+            ),
+            "an ordinary prompt is recorded as a content turn without an apply intent"
+        );
+
+        let mut resumed = recorded.clone();
+        mark_dispatch_resumed_from_tail(&mut resumed);
+        assert_eq!(
+            resumed,
+            with_dispatch_kind_and_intent(&recorded, None),
+            "only the dispatch kind changes"
+        );
     }
 
     fn make_peer_message(peer_id: &str, body: &str) -> Input {
@@ -13752,6 +15398,333 @@ mod tests {
         );
     }
 
+    /// The entry by which a turn says it answers an operator prompt, as the
+    /// batch's merged metadata carries it.
+    fn answers_operator_prompt_entry(
+        metadata: &meerkat_core::lifecycle::run_primitive::RuntimeTurnMetadata,
+    ) -> Option<&serde_json::Value> {
+        metadata.turn_tool_overlay.as_ref().and_then(|overlay| {
+            overlay
+                .dispatch_context
+                .get(meerkat_core::service::TURN_ANSWERS_OPERATOR_PROMPT_CONTEXT_KEY)
+        })
+    }
+
+    /// A wake as a host delivers one: a prompt of the `System` origin.
+    fn make_wake_prompt(text: &str) -> Input {
+        let mut wake = crate::input::PromptInput::new(text, None);
+        wake.header.source = InputOrigin::System;
+        Input::Prompt(wake)
+    }
+
+    /// A batch that holds an operator prompt says on the turn's overlay
+    /// that the turn answers one, and changes nothing else of it: no tool
+    /// is blocked or allowed, so the turn is offered what every turn is.
+    #[test]
+    fn a_batch_with_an_operator_prompt_says_the_turn_answers_one() {
+        let prompt = make_prompt("what is the state of the build?");
+        let semantics = admission_semantics(&prompt);
+        let metadata = merge_batch_turn_metadata(&[(InputId::new(), prompt)], &[semantics])
+            .expect("a prompt batch merges")
+            .expect("a prompt batch carries metadata");
+
+        assert_eq!(
+            answers_operator_prompt_entry(&metadata),
+            Some(&serde_json::json!(true))
+        );
+        let overlay = metadata.turn_tool_overlay.expect("the entry's overlay");
+        assert_eq!(
+            overlay.dispatch_context.len(),
+            1,
+            "the entry and nothing else: {:?}",
+            overlay.dispatch_context
+        );
+        assert_eq!(overlay.allowed_tools, None, "no tool is allowed apart");
+        assert_eq!(overlay.blocked_tools, None, "no tool is blocked");
+        assert!(overlay.tool_choice_plan.is_empty(), "no tool choice is set");
+    }
+
+    /// A batch that mixes an operator prompt with another input says so
+    /// too, beside what the other input brings: here a peer message's
+    /// reply capability.
+    #[test]
+    fn a_batch_that_mixes_an_operator_prompt_with_a_peer_message_says_so_too() {
+        let prompt = make_prompt("what is the state of the build?");
+        let peer_uuid = uuid::Uuid::from_u128(0x52);
+        let mut peer = make_peer_message(&peer_uuid.to_string(), "hello");
+        if let Input::Peer(peer_input) = &mut peer {
+            peer_input.header.correlation_id =
+                Some(crate::CorrelationId::from_uuid(uuid::Uuid::from_u128(5)));
+        }
+        let semantics = vec![admission_semantics(&peer), admission_semantics(&prompt)];
+        let inputs = vec![(InputId::new(), peer), (InputId::new(), prompt)];
+
+        let metadata = merge_batch_turn_metadata(&inputs, &semantics)
+            .expect("a peer message and a prompt merge")
+            .expect("the batch carries metadata");
+
+        assert_eq!(
+            answers_operator_prompt_entry(&metadata),
+            Some(&serde_json::json!(true))
+        );
+        let overlay = metadata.turn_tool_overlay.expect("the composed overlay");
+        assert_eq!(reply_context_from_overlay(&overlay).deliveries.len(), 1);
+        assert_eq!(overlay.blocked_tools, None, "no tool is blocked");
+    }
+
+    /// A batch without an operator prompt carries no such entry: a wake's
+    /// prompt of the `System` origin and a peer's message start turns that
+    /// may end by a declaration of no action.
+    #[test]
+    fn a_batch_without_an_operator_prompt_carries_no_such_entry() {
+        let wake = make_wake_prompt("a nightly check woke you");
+        let semantics = admission_semantics(&wake);
+        let metadata = merge_batch_turn_metadata(&[(InputId::new(), wake)], &[semantics])
+            .expect("a wake batch merges")
+            .expect("a wake batch carries metadata");
+        assert_eq!(answers_operator_prompt_entry(&metadata), None);
+        assert!(
+            metadata.turn_tool_overlay.is_none(),
+            "a wake's prompt mints no overlay: {:?}",
+            metadata.turn_tool_overlay
+        );
+
+        let mut peer = make_peer_message(&uuid::Uuid::from_u128(0x53).to_string(), "hello");
+        if let Input::Peer(peer_input) = &mut peer {
+            peer_input.header.correlation_id =
+                Some(crate::CorrelationId::from_uuid(uuid::Uuid::from_u128(6)));
+        }
+        let semantics = admission_semantics(&peer);
+        let metadata = merge_batch_turn_metadata(&[(InputId::new(), peer)], &[semantics])
+            .expect("a peer batch merges")
+            .expect("a peer batch carries metadata");
+        assert_eq!(answers_operator_prompt_entry(&metadata), None);
+    }
+
+    /// The entry is the batch's, not one prompt's own overlay: two operator
+    /// prompts of one batch merge as before where only one of them carries a
+    /// caller's overlay, and the caller's overlay stands beside the entry.
+    #[test]
+    fn two_operator_prompts_still_merge_where_one_carries_a_callers_overlay() {
+        let callers = meerkat_core::service::TurnToolOverlay {
+            tool_choice_plan: Vec::new(),
+            allowed_tools: None,
+            blocked_tools: Some(vec![meerkat_core::types::ToolName::from(
+                "blocked_by_caller",
+            )]),
+            dispatch_context: std::collections::BTreeMap::new(),
+        };
+        let with_overlay = Input::Prompt(crate::input::PromptInput::new(
+            "first",
+            Some(
+                meerkat_core::lifecycle::run_primitive::RuntimeTurnMetadata {
+                    turn_tool_overlay: Some(callers),
+                    ..Default::default()
+                },
+            ),
+        ));
+        let plain = make_prompt("second");
+        let semantics = vec![
+            admission_semantics(&with_overlay),
+            admission_semantics(&plain),
+        ];
+        let inputs = vec![(InputId::new(), with_overlay), (InputId::new(), plain)];
+
+        let metadata = merge_batch_turn_metadata(&inputs, &semantics)
+            .expect("two prompts merge")
+            .expect("the batch carries metadata");
+
+        assert_eq!(
+            answers_operator_prompt_entry(&metadata),
+            Some(&serde_json::json!(true))
+        );
+        assert_eq!(
+            metadata
+                .turn_tool_overlay
+                .expect("the caller's overlay with the entry")
+                .blocked_tools,
+            Some(vec![meerkat_core::types::ToolName::from(
+                "blocked_by_caller"
+            )]),
+            "the caller's overlay stands"
+        );
+    }
+
+    /// A door's stamped metadata carries the runtime's entry, and a prompt
+    /// can be admitted with that metadata as its own. The entry is the
+    /// runtime's word about a turn, not something the prompt asks of its
+    /// turn: the prompt's own metadata is read without it (so the prompt may
+    /// join a running turn as before), and the batch writes it once.
+    #[test]
+    fn a_prompt_admitted_with_stamped_metadata_is_read_without_the_entry() {
+        let stamped = crate::runtime_stamped_prompt_turn_metadata(None);
+        assert_eq!(
+            answers_operator_prompt_entry(&stamped),
+            Some(&serde_json::json!(true))
+        );
+        let prompt = Input::Prompt(crate::input::PromptInput::new(
+            "what is the state of the build?",
+            Some(stamped),
+        ));
+        assert!(
+            input_own_turn_metadata(&prompt).turn_tool_overlay.is_none(),
+            "the entry is no overlay of the prompt's own"
+        );
+        assert_eq!(
+            crate::input::admission_turn_append_shape(&prompt),
+            crate::input::admission_turn_append_shape(&make_prompt(
+                "what is the state of the build?"
+            ))
+        );
+
+        let semantics = admission_semantics(&prompt);
+        let metadata = merge_batch_turn_metadata(&[(InputId::new(), prompt)], &[semantics])
+            .expect("the batch merges")
+            .expect("the batch carries metadata");
+        let overlay = metadata.turn_tool_overlay.expect("the batch's entry");
+        assert_eq!(
+            overlay.dispatch_context.len(),
+            1,
+            "the entry, written once: {:?}",
+            overlay.dispatch_context
+        );
+    }
+
+    /// An operator prompt as a host builds it for work it gives the agent:
+    /// the host-work mark on the prompt's own turn metadata, beside `own`
+    /// (an overlay of the host's own for this turn, if it has one).
+    fn make_host_work_prompt(
+        text: &str,
+        own: Option<meerkat_core::service::TurnToolOverlay>,
+    ) -> Input {
+        let mut overlay = own.unwrap_or_default();
+        overlay.dispatch_context.insert(
+            meerkat_core::service::OPERATOR_PROMPT_IS_HOST_WORK_CONTEXT_KEY.to_string(),
+            serde_json::json!(true),
+        );
+        Input::Prompt(crate::input::PromptInput::new(
+            text,
+            Some(
+                meerkat_core::lifecycle::run_primitive::RuntimeTurnMetadata {
+                    turn_tool_overlay: Some(overlay),
+                    ..Default::default()
+                },
+            ),
+        ))
+    }
+
+    /// An operator prompt that says it is host work does not make the turn
+    /// a caller's turn: the batch carries no entry, and the mark itself is
+    /// no part of the turn's metadata (no overlay is minted for it).
+    #[test]
+    fn an_operator_prompt_that_says_it_is_host_work_carries_no_such_entry() {
+        let work = make_host_work_prompt("the nightly schedule fired", None);
+        assert!(!is_callers_prompt(&work));
+        let semantics = admission_semantics(&work);
+        let metadata = merge_batch_turn_metadata(&[(InputId::new(), work)], &[semantics])
+            .expect("a host-work batch merges")
+            .expect("a host-work batch carries metadata");
+        assert_eq!(answers_operator_prompt_entry(&metadata), None);
+        assert!(
+            metadata.turn_tool_overlay.is_none(),
+            "the mark mints no overlay: {:?}",
+            metadata.turn_tool_overlay
+        );
+    }
+
+    /// The mark is taken off before anything else reads the prompt's
+    /// metadata: the prompt is classified as the same prompt without it (it
+    /// may join a running turn), an overlay the host gave beside the mark
+    /// stands without it, and two host-work prompts of one batch merge where
+    /// only one carries such an overlay.
+    #[test]
+    fn the_host_work_mark_is_no_part_of_the_turns_metadata() {
+        let plain = make_prompt("work");
+        let marked = make_host_work_prompt("work", None);
+        assert_eq!(
+            input_own_turn_metadata(&marked).turn_tool_overlay,
+            input_own_turn_metadata(&plain).turn_tool_overlay
+        );
+        assert!(input_own_turn_metadata(&marked).joins_running_turn());
+        assert_eq!(
+            crate::input::admission_turn_append_shape(&marked),
+            crate::input::admission_turn_append_shape(&plain)
+        );
+
+        let hosts = meerkat_core::service::TurnToolOverlay {
+            tool_choice_plan: Vec::new(),
+            allowed_tools: None,
+            blocked_tools: Some(vec![meerkat_core::types::ToolName::from("blocked_by_host")]),
+            dispatch_context: std::collections::BTreeMap::new(),
+        };
+        let with_overlay = make_host_work_prompt("first", Some(hosts.clone()));
+        let without = make_host_work_prompt("second", None);
+        let semantics = vec![
+            admission_semantics(&with_overlay),
+            admission_semantics(&without),
+        ];
+        let inputs = vec![(InputId::new(), with_overlay), (InputId::new(), without)];
+        let metadata = merge_batch_turn_metadata(&inputs, &semantics)
+            .expect("two host-work prompts merge")
+            .expect("the batch carries metadata");
+        assert_eq!(answers_operator_prompt_entry(&metadata), None);
+        assert_eq!(
+            metadata.turn_tool_overlay,
+            Some(hosts),
+            "the host's overlay stands, without the mark"
+        );
+    }
+
+    /// A batch that mixes host work with a caller's prompt is a caller's
+    /// turn: the mark exempts its own prompt and no other.
+    #[test]
+    fn host_work_beside_a_callers_prompt_is_a_callers_turn() {
+        let work = make_host_work_prompt("the nightly schedule fired", None);
+        let asked = make_prompt("what is the state of the build?");
+        let semantics = vec![admission_semantics(&work), admission_semantics(&asked)];
+        let inputs = vec![(InputId::new(), work), (InputId::new(), asked)];
+        let metadata = merge_batch_turn_metadata(&inputs, &semantics)
+            .expect("host work and a caller's prompt merge")
+            .expect("the batch carries metadata");
+        assert_eq!(
+            answers_operator_prompt_entry(&metadata),
+            Some(&serde_json::json!(true))
+        );
+        let overlay = metadata.turn_tool_overlay.expect("the entry's overlay");
+        assert_eq!(
+            overlay.dispatch_context.len(),
+            1,
+            "the entry and not the mark: {:?}",
+            overlay.dispatch_context
+        );
+    }
+
+    /// The mark is the host's word about an operator prompt only: on a
+    /// prompt of another origin it changes nothing, and a value other than
+    /// `true` is no mark.
+    #[test]
+    fn only_true_on_an_operator_prompt_is_the_host_work_mark() {
+        let mut not_true = make_host_work_prompt("work", None);
+        if let Input::Prompt(prompt) = &mut not_true
+            && let Some(overlay) = prompt
+                .turn_metadata
+                .as_mut()
+                .and_then(|metadata| metadata.turn_tool_overlay.as_mut())
+        {
+            overlay.dispatch_context.insert(
+                meerkat_core::service::OPERATOR_PROMPT_IS_HOST_WORK_CONTEXT_KEY.to_string(),
+                serde_json::json!("yes"),
+            );
+        }
+        assert!(is_callers_prompt(&not_true));
+
+        let mut wake = make_host_work_prompt("a nightly check woke you", None);
+        if let Input::Prompt(prompt) = &mut wake {
+            prompt.header.source = InputOrigin::System;
+        }
+        assert!(!is_callers_prompt(&wake));
+    }
+
     fn make_terminal_peer_response(peer_id: &str, request_id: &str) -> Input {
         Input::Peer(PeerInput {
             directed_interaction_id: None,
@@ -13848,6 +15821,126 @@ mod tests {
         ) -> Result<(), CoreExecutorError> {
             self.stop_calls.fetch_add(1, Ordering::SeqCst);
             Ok(())
+        }
+    }
+
+    /// Keeps what the loop states of each dispatch, with the run it names
+    /// and the run the apply that follows is for, and fails every apply.
+    struct FirstDispatchRecordingExecutor {
+        stated: Arc<std::sync::Mutex<Vec<meerkat_core::lifecycle::RunFirstDispatch>>>,
+        stated_for: Option<RunId>,
+    }
+
+    #[async_trait::async_trait]
+    impl meerkat_core::lifecycle::CoreExecutor for FirstDispatchRecordingExecutor {
+        fn state_first_dispatch(
+            &mut self,
+            run_id: &RunId,
+            first_dispatch: meerkat_core::lifecycle::RunFirstDispatch,
+        ) {
+            self.stated_for = Some(run_id.clone());
+            self.stated
+                .lock()
+                .expect("the stated dispatches")
+                .push(first_dispatch);
+        }
+
+        async fn apply(
+            &mut self,
+            run_id: RunId,
+            _primitive: RunPrimitive,
+        ) -> Result<
+            meerkat_core::lifecycle::core_executor::CoreApplyOutput,
+            meerkat_core::lifecycle::core_executor::CoreExecutorError,
+        > {
+            assert_eq!(
+                self.stated_for.take(),
+                Some(run_id),
+                "the statement before an apply names the run of that apply"
+            );
+            Err(
+                meerkat_core::lifecycle::core_executor::CoreExecutorError::apply_failed_primitive_rejected(
+                    "refused before anything ran",
+                ),
+            )
+        }
+
+        async fn cancel_after_boundary(
+            &mut self,
+            _reason: String,
+        ) -> Result<(), meerkat_core::lifecycle::core_executor::CoreExecutorError> {
+            Ok(())
+        }
+
+        async fn stop_runtime_executor(
+            &mut self,
+            _reason: String,
+        ) -> Result<(), meerkat_core::lifecycle::core_executor::CoreExecutorError> {
+            Ok(())
+        }
+    }
+
+    /// THE LOOP TELLS THE EXECUTOR WHICH DISPATCH IS SHOWN FIRST. An input
+    /// whose apply is refused is offered again until the machine's attempt
+    /// cap. Before each apply the loop states, for the run of that apply,
+    /// whether a first dispatch can be shown, from the machine's stage
+    /// attempt of the input read after the stage that counted it: shown on
+    /// the first dispatch, not shown on the second and the third. An
+    /// executor tells a first dispatch from a later one by it.
+    #[tokio::test]
+    async fn the_loop_states_a_first_dispatch_only_for_the_first_stage_of_its_inputs() {
+        use meerkat_core::lifecycle::RunFirstDispatch;
+
+        let driver = make_shared_ephemeral_driver("stage-attempt-stated");
+        bind_runtime_for_progress_test(&driver, "stage-attempt-stated").await;
+        let input_id =
+            accept_queued_input_id(&driver, make_peer_message("lead-rt", "refused each time"))
+                .await;
+
+        let stated = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut executor = FirstDispatchRecordingExecutor {
+            stated: Arc::clone(&stated),
+            stated_for: None,
+        };
+        let (_effect_tx, mut effect_rx) = tokio::sync::mpsc::channel(1);
+        let authority_binding = RuntimeLoopAuthorityBinding::detached_for_test();
+        let teardown_slot = RuntimeLoopTeardownSlot::pending();
+        let mut terminal_handoff = RuntimeLoopTerminalHandoff::default();
+        let should_stop = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            process_queue(
+                &driver,
+                &mut executor,
+                &mut effect_rx,
+                None,
+                &authority_binding,
+                &teardown_slot,
+                &mut terminal_handoff,
+            ),
+        )
+        .await
+        .expect("the wake drains the refused input to its cap");
+        assert!(!should_stop, "a refused input does not stop the loop");
+
+        assert_eq!(
+            *stated.lock().expect("the stated dispatches"),
+            vec![
+                RunFirstDispatch::Shown,
+                RunFirstDispatch::NotShown,
+                RunFirstDispatch::NotShown
+            ],
+            "only the dispatch of the first stage of the input is shown first"
+        );
+        let guard = driver.lock().await;
+        match &*guard {
+            crate::meerkat_machine::DriverEntry::Ephemeral(d) => {
+                assert_eq!(d.input_attempt_count(&input_id), 3);
+                assert_eq!(
+                    d.input_phase(&input_id),
+                    Some(crate::input_state::InputLifecycleState::Abandoned)
+                );
+            }
+            _ => panic!("expected ephemeral driver"),
         }
     }
 
@@ -13962,6 +16055,335 @@ mod tests {
             "one wake must attempt the poison batch and then every remaining attempt the \
              backlog input is owed"
         );
+    }
+
+    /// A run the machine marks resumable with no input bound to it has
+    /// nothing to resume, and while its mark stands no queued input starts a
+    /// run. The admission lap settles it: the mark clears, the lap goes
+    /// round, and the input queued behind the mark is selected next. The run
+    /// never reaches the executor.
+    #[tokio::test]
+    async fn admission_settles_a_marked_run_with_no_bound_input() {
+        let driver = make_shared_ephemeral_driver("marked-run-nothing-bound");
+        bind_runtime_for_progress_test(&driver, "marked-run-nothing-bound").await;
+        let queued_id =
+            accept_queued_input_id(&driver, make_prompt("queued behind the mark")).await;
+        let run_id = RunId::new();
+        {
+            let mut guard = driver.lock().await;
+            assert!(
+                guard.shell_driver_mut().mark_run_resumable(&run_id),
+                "the machine marks the run"
+            );
+            assert!(guard.resumed_run_bound_input_ids(&run_id).is_empty());
+            assert!(
+                crate::meerkat_machine::driver::machine_authorize_runtime_loop_batch(&guard)
+                    .is_none(),
+                "while the mark stands no queued input is selected"
+            );
+        }
+        let apply_calls = Arc::new(AtomicUsize::new(0));
+        let stop_calls = Arc::new(AtomicUsize::new(0));
+        let mut executor = crate::control_plane::test_support::ApplyFailingExecutor::new(
+            Arc::clone(&apply_calls),
+            Arc::clone(&stop_calls),
+        );
+        let authority_binding = RuntimeLoopAuthorityBinding::detached_for_test();
+
+        let lap = admit_resumed_run(&driver, None, &mut executor, &authority_binding, run_id).await;
+
+        assert!(
+            matches!(lap, ResumedRunAdmissionLap::Again),
+            "the lap that settled the run goes round again"
+        );
+        let guard = driver.lock().await;
+        assert_eq!(
+            guard.resumable_run_id(),
+            None,
+            "the settlement clears the mark"
+        );
+        assert_eq!(
+            crate::meerkat_machine::driver::machine_authorize_runtime_loop_batch(&guard)
+                .expect("the input queued behind the mark is selected")
+                .input_ids()
+                .to_vec(),
+            vec![queued_id]
+        );
+        assert_eq!(
+            apply_calls.load(Ordering::SeqCst),
+            0,
+            "the settled run never reaches the executor"
+        );
+        assert_eq!(stop_calls.load(Ordering::SeqCst), 0);
+    }
+
+    /// The control of the row above: a marked run with an input still bound
+    /// to it is not settled for having nothing bound. Its mark stands and its
+    /// input stays bound; the lap goes on to the run's admission.
+    #[tokio::test]
+    async fn admission_keeps_a_marked_run_with_a_bound_input() {
+        let driver = make_shared_ephemeral_driver("marked-run-input-bound");
+        bind_runtime_for_progress_test(&driver, "marked-run-input-bound").await;
+        let bound_id =
+            accept_queued_input_id(&driver, make_prompt("bound to the marked run")).await;
+        let run_id = RunId::new();
+        {
+            let mut guard = driver.lock().await;
+            match &mut *guard {
+                crate::meerkat_machine::DriverEntry::Ephemeral(d) => {
+                    d.contract_begin_run_authority(run_id.clone())
+                        .expect("run authority should begin through generated DSL");
+                    d.machine_realize_authorized_stage_batch(
+                        crate::meerkat_machine::driver::test_authorized_stage_for_run(
+                            vec![bound_id.clone()],
+                            run_id.clone(),
+                        ),
+                    )
+                    .expect("input should stage for the run");
+                }
+                _ => panic!("expected ephemeral driver"),
+            }
+            // The run goes away with its input still staged for it, as a
+            // run a restart left open is found.
+            crate::meerkat_machine::driver::machine_apply_run_return_projection(
+                &mut guard,
+                &run_id,
+                crate::meerkat_machine::driver::RunReturnDisposition::Rollback,
+            )
+            .expect("run should return through generated DSL");
+            assert!(
+                guard.shell_driver_mut().mark_run_resumable(&run_id),
+                "the machine marks the run"
+            );
+            assert_eq!(
+                guard.resumed_run_bound_input_ids(&run_id),
+                vec![bound_id.clone()]
+            );
+        }
+        let apply_calls = Arc::new(AtomicUsize::new(0));
+        let stop_calls = Arc::new(AtomicUsize::new(0));
+        let mut executor = crate::control_plane::test_support::ApplyFailingExecutor::new(
+            Arc::clone(&apply_calls),
+            Arc::clone(&stop_calls),
+        );
+        let authority_binding = RuntimeLoopAuthorityBinding::detached_for_test();
+
+        let lap = admit_resumed_run(
+            &driver,
+            None,
+            &mut executor,
+            &authority_binding,
+            run_id.clone(),
+        )
+        .await;
+
+        assert!(
+            !matches!(lap, ResumedRunAdmissionLap::Again),
+            "a run with a bound input is not settled for having nothing bound"
+        );
+        let guard = driver.lock().await;
+        assert_eq!(
+            guard.resumable_run_id(),
+            Some(run_id.clone()),
+            "the mark stands"
+        );
+        assert_eq!(
+            guard.resumed_run_bound_input_ids(&run_id),
+            vec![bound_id],
+            "the input stays bound to the marked run"
+        );
+    }
+
+    /// Mark `run_id` resumable with nothing bound to it and settle it at
+    /// once, as a stop's terminalization settles a marked run: under the
+    /// driver lock alone, with no queue authority held.
+    async fn mark_a_run_and_settle_it_as_a_stop_does(
+        driver: &crate::meerkat_machine::SharedDriver,
+        run_id: &RunId,
+    ) {
+        let mut guard = driver.lock().await;
+        assert!(
+            guard.shell_driver_mut().mark_run_resumable(run_id),
+            "the machine marks the run"
+        );
+        guard
+            .settle_resumable_run_with_terminals(
+                run_id,
+                crate::input_state::InputAbandonReason::Cancelled,
+                STOPPED_RESUMABLE_RUN_TERMINATION_REASON,
+            )
+            .await
+            .expect("the stop settles the marked run");
+        assert_eq!(
+            guard.resumable_run_id(),
+            None,
+            "the settled run is no longer marked"
+        );
+        assert!(guard.resumed_run_bound_input_ids(run_id).is_empty());
+    }
+
+    /// The loop reads the marked run under one hold of the driver lock, and
+    /// the admission lap locks again. A run another party settled in between
+    /// is no longer marked and has nothing bound, which is also what a mark
+    /// with nothing to resume looks like. The lap settles nothing for it: it
+    /// goes round, and the input queued behind the ended mark is selected
+    /// next.
+    #[tokio::test]
+    async fn admission_goes_round_for_a_run_that_is_no_longer_marked() {
+        let driver = make_shared_ephemeral_driver("marked-run-settled-since");
+        bind_runtime_for_progress_test(&driver, "marked-run-settled-since").await;
+        let queued_id =
+            accept_queued_input_id(&driver, make_prompt("queued behind the ended mark")).await;
+        let run_id = RunId::new();
+        mark_a_run_and_settle_it_as_a_stop_does(&driver, &run_id).await;
+        let apply_calls = Arc::new(AtomicUsize::new(0));
+        let stop_calls = Arc::new(AtomicUsize::new(0));
+        let mut executor = crate::control_plane::test_support::ApplyFailingExecutor::new(
+            Arc::clone(&apply_calls),
+            Arc::clone(&stop_calls),
+        );
+        let authority_binding = RuntimeLoopAuthorityBinding::detached_for_test();
+
+        let lap = admit_resumed_run(&driver, None, &mut executor, &authority_binding, run_id).await;
+
+        assert!(
+            matches!(lap, ResumedRunAdmissionLap::Again),
+            "a run that is no longer marked is not settled again: the lap goes round"
+        );
+        let guard = driver.lock().await;
+        assert_eq!(guard.resumable_run_id(), None);
+        assert_eq!(
+            crate::meerkat_machine::driver::machine_authorize_runtime_loop_batch(&guard)
+                .expect("the input queued behind the ended mark is selected")
+                .input_ids()
+                .to_vec(),
+            vec![queued_id]
+        );
+        assert_eq!(apply_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(stop_calls.load(Ordering::SeqCst), 0);
+    }
+
+    /// A persistent driver bound to a session, with the durability health a
+    /// registration reads: a settlement the machine refuses marks it for a
+    /// cold reload.
+    fn make_shared_persistent_driver_with_health(
+        name: &str,
+    ) -> (
+        crate::meerkat_machine::SharedDriver,
+        crate::meerkat_machine::DurabilityHealthHandle,
+    ) {
+        let runtime_id = crate::identifiers::LogicalRuntimeId::new(name);
+        let health = crate::meerkat_machine::driver::ready_durability_health_for_test();
+        let mut persistent =
+            crate::driver::PersistentRuntimeDriver::new_with_control_and_durability_health(
+                runtime_id.clone(),
+                Arc::new(crate::store::InMemoryRuntimeStore::new()),
+                Arc::new(meerkat_store::MemoryBlobStore::new()),
+                Arc::new(std::sync::RwLock::new(
+                    crate::driver::ephemeral::RuntimeControlProjection::default(),
+                )),
+                crate::driver::ephemeral::new_ingress_dsl_authority(),
+                health.clone(),
+            );
+        persistent
+            .inner_mut()
+            .install_registered_authority_for_test(
+                crate::meerkat_machine::dsl::SessionId::from_domain(&SessionId::new()),
+                Some(&runtime_id),
+                Some(1),
+                Some(crate::meerkat_machine::dsl::Generation::from(1)),
+                Some(crate::meerkat_machine::dsl::RuntimeEpochId::from(format!(
+                    "{name}-epoch"
+                ))),
+                crate::store::SupervisorAuthoritySnapshot::UnboundNoReceipt,
+            )
+            .expect("seed session-owned runtime binding");
+        let driver = Arc::new(crate::tokio::sync::Mutex::new(
+            crate::meerkat_machine::DriverEntry::Persistent(persistent),
+        ));
+        (driver, health)
+    }
+
+    /// The same on a persistent driver, where a settlement the machine
+    /// refuses asks a cold reload of the registration: the lap attempts none
+    /// for a run that is no longer marked, so the registration stays ready.
+    #[tokio::test]
+    async fn admission_of_a_run_no_longer_marked_leaves_a_persistent_registration_ready() {
+        let (driver, health) =
+            make_shared_persistent_driver_with_health("marked-run-settled-since-db");
+        let run_id = RunId::new();
+        mark_a_run_and_settle_it_as_a_stop_does(&driver, &run_id).await;
+        assert!(
+            health.require_ready().is_ok(),
+            "the stop's own settlement leaves the registration ready"
+        );
+        let apply_calls = Arc::new(AtomicUsize::new(0));
+        let stop_calls = Arc::new(AtomicUsize::new(0));
+        let mut executor = crate::control_plane::test_support::ApplyFailingExecutor::new(
+            Arc::clone(&apply_calls),
+            Arc::clone(&stop_calls),
+        );
+        let authority_binding = RuntimeLoopAuthorityBinding::detached_for_test();
+
+        let lap = admit_resumed_run(&driver, None, &mut executor, &authority_binding, run_id).await;
+
+        assert!(
+            health.require_ready().is_ok(),
+            "no settlement is attempted for a run that is no longer marked, so no cold reload \
+             is asked of the registration"
+        );
+        assert!(
+            matches!(lap, ResumedRunAdmissionLap::Again),
+            "the lap goes round"
+        );
+        assert_eq!(driver.lock().await.resumable_run_id(), None);
+        assert_eq!(apply_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(stop_calls.load(Ordering::SeqCst), 0);
+    }
+
+    /// The settlement reads the mark again under the queue authority, in the
+    /// hold of the driver lock that applies it. A run another party settled
+    /// after the admission read it marked (while its admission was asked,
+    /// say) is not settled again, whatever the reason the lap carries: the
+    /// lap goes round and the persistent registration stays ready.
+    #[tokio::test]
+    async fn settlement_of_a_run_no_longer_marked_goes_round_and_attempts_nothing() {
+        let (driver, health) =
+            make_shared_persistent_driver_with_health("refused-run-settled-since-db");
+        let run_id = RunId::new();
+        mark_a_run_and_settle_it_as_a_stop_does(&driver, &run_id).await;
+        let apply_calls = Arc::new(AtomicUsize::new(0));
+        let stop_calls = Arc::new(AtomicUsize::new(0));
+        let mut executor = crate::control_plane::test_support::ApplyFailingExecutor::new(
+            Arc::clone(&apply_calls),
+            Arc::clone(&stop_calls),
+        );
+        let authority_binding = RuntimeLoopAuthorityBinding::detached_for_test();
+
+        let lap = settle_unresumed_run(
+            &driver,
+            None,
+            &mut executor,
+            &authority_binding,
+            &run_id,
+            UnresumedRun::Refused {
+                detail: "the admission refused the run".to_string(),
+            },
+        )
+        .await;
+
+        assert!(
+            health.require_ready().is_ok(),
+            "the settlement reads that the run is no longer marked and attempts nothing, so no \
+             cold reload is asked of the registration"
+        );
+        assert!(
+            matches!(lap, ResumedRunAdmissionLap::Again),
+            "the lap goes round"
+        );
+        assert_eq!(driver.lock().await.resumable_run_id(), None);
+        assert_eq!(apply_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(stop_calls.load(Ordering::SeqCst), 0);
     }
 
     async fn accept_queued_input_id(
@@ -14665,6 +17087,282 @@ mod tests {
         }
     }
 
+    /// The agent's side of a run, as far as the carry of job ends goes: the
+    /// run's boundary asks the session's registry where the run lists from,
+    /// carries through the feed's watermark, and the run then fails or
+    /// completes as the row scripted it.
+    struct CarryingExecutor {
+        authority: crate::driver::ephemeral::SharedIngressDslAuthority,
+        registry: Arc<crate::ops_lifecycle::RuntimeOpsLifecycleRegistry>,
+        /// What each run's boundary was answered: where it lists from, and
+        /// the sequence above which an end is told for the first time.
+        told: Arc<std::sync::Mutex<Vec<(u64, u64)>>>,
+        /// How many of the next runs fail after their boundary carried.
+        failures_left: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl meerkat_core::lifecycle::CoreExecutor for CarryingExecutor {
+        async fn apply(
+            &mut self,
+            run_id: RunId,
+            primitive: RunPrimitive,
+        ) -> Result<meerkat_core::lifecycle::core_executor::CoreApplyOutput, CoreExecutorError>
+        {
+            {
+                let mut authority = self
+                    .authority
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                crate::meerkat_machine::dsl::MeerkatMachineMutator::apply(
+                    &mut *authority,
+                    crate::meerkat_machine::dsl::MeerkatMachineInput::PrimitiveApplied {
+                        run_id: crate::meerkat_machine::dsl::RunId::from_domain(&run_id),
+                    },
+                )
+                .expect("agent-side PrimitiveApplied should be legal for a started run");
+            }
+            let told = self
+                .registry
+                .classify_completion_told_through(&run_id)
+                .expect("the registry answers the classification")
+                .expect("the runtime registry carries");
+            self.told
+                .lock()
+                .expect("told lock")
+                .push((told.cursor, told.first_told_after));
+            let watermark = self.registry.completion_feed_handle().watermark();
+            self.registry
+                .carry_completion_cursor(&run_id, watermark)
+                .expect("the boundary carries");
+            if self
+                .failures_left
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                    left.checked_sub(1)
+                })
+                .is_ok()
+            {
+                return Err(CoreExecutorError::apply_failed_runtime_turn(
+                    "the turn fails after its boundary carried",
+                ));
+            }
+            Ok(
+                meerkat_core::lifecycle::core_executor::CoreApplyOutput::with_untyped_snapshot(
+                    meerkat_core::RunBoundaryReceiptDraft {
+                        run_id,
+                        boundary: RunApplyBoundary::RunStart,
+                        contributing_input_ids: primitive.contributing_input_ids().to_vec(),
+                        conversation_digest: None,
+                        message_count: 0,
+                    },
+                    None,
+                    None,
+                ),
+            )
+        }
+
+        async fn cancel_after_boundary(
+            &mut self,
+            _reason: String,
+        ) -> Result<(), CoreExecutorError> {
+            Ok(())
+        }
+
+        async fn stop_runtime_executor(
+            &mut self,
+            _reason: String,
+        ) -> Result<(), CoreExecutorError> {
+            Ok(())
+        }
+    }
+
+    /// The loop's completed-run commit takes the job ends the run carried,
+    /// and nothing else does. A run that fails after its boundary carried an
+    /// end takes nothing: its input is replayed, the run that replays it
+    /// lists the end again (told again, not for the first time), and that
+    /// run's commit takes it. The run after that lists nothing.
+    ///
+    /// This row stands where a composition row was planned: in the composed
+    /// service every failure its stand-in provider can make ends the turn as
+    /// a terminal failure that is committed and never replayed, so that rig
+    /// cannot make a replaying failure honestly.
+    #[tokio::test]
+    async fn a_replayed_run_is_told_the_end_again_and_only_the_completed_commit_takes_it() {
+        let driver = make_shared_ephemeral_driver("carry-replayed");
+        bind_runtime_for_progress_test(&driver, "carry-replayed").await;
+        let authority = shared_authority_for_test(&driver).await;
+
+        let registry = Arc::new(crate::ops_lifecycle::RuntimeOpsLifecycleRegistry::new());
+        let spec = background_spec("carry-replayed");
+        let op_id = spec.id.clone();
+        registry.register_operation(spec).unwrap();
+        registry.provisioning_succeeded(&op_id).unwrap();
+        registry
+            .complete_operation(&op_id, op_result(&op_id, "done"))
+            .unwrap();
+        let end = registry.completion_feed_handle().watermark();
+        assert!(end > 0, "the ended operation is in the feed");
+        let applied = || {
+            registry
+                .completion_cursor(
+                    meerkat_core::ops_lifecycle::CompletionCursorConsumer::AgentApplied,
+                )
+                .expect("the applied cursor is readable")
+                .unwrap_or(0)
+        };
+
+        let told = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let failures_left = Arc::new(AtomicUsize::new(1));
+        let mut executor = CarryingExecutor {
+            authority,
+            registry: Arc::clone(&registry),
+            told: Arc::clone(&told),
+            failures_left: Arc::clone(&failures_left),
+        };
+        let (_effect_tx, mut effect_rx) = tokio::sync::mpsc::channel(1);
+        let authority_binding = RuntimeLoopAuthorityBinding::detached_for_test()
+            .with_completion_carry(Some(RuntimeLoopCompletionCarry {
+                registry: Arc::clone(&registry)
+                    as Arc<dyn meerkat_core::ops_lifecycle::OpsLifecycleRegistry>,
+                epoch_cursor_state: None,
+            }));
+        let teardown_slot = RuntimeLoopTeardownSlot::pending();
+        let mut terminal_handoff = RuntimeLoopTerminalHandoff::default();
+
+        accept_queued_input_id(&driver, make_prompt("is the door locked?")).await;
+        let should_stop = tokio::time::timeout(
+            Duration::from_secs(30),
+            process_queue(
+                &driver,
+                &mut executor,
+                &mut effect_rx,
+                None,
+                &authority_binding,
+                &teardown_slot,
+                &mut terminal_handoff,
+            ),
+        )
+        .await
+        .expect("the failed run and its replay drain");
+        assert!(!should_stop, "the loop keeps serving");
+        assert_eq!(
+            told.lock().expect("told lock").clone(),
+            vec![(0, 0), (0, end)],
+            "the run that failed was told the end first; the run that replays its input lists it again"
+        );
+        assert_eq!(
+            applied(),
+            end,
+            "the completed run's commit took the end the failed run had carried"
+        );
+
+        // The next run of the session lists nothing: the end is taken.
+        accept_queued_input_id(&driver, make_prompt("and the window?")).await;
+        let should_stop = tokio::time::timeout(
+            Duration::from_secs(30),
+            process_queue(
+                &driver,
+                &mut executor,
+                &mut effect_rx,
+                None,
+                &authority_binding,
+                &teardown_slot,
+                &mut terminal_handoff,
+            ),
+        )
+        .await
+        .expect("the next run drains");
+        assert!(!should_stop, "the loop keeps serving");
+        assert_eq!(
+            told.lock().expect("told lock").last().copied(),
+            Some((end, end)),
+            "the run after the commit lists from the taken end"
+        );
+        assert_eq!(
+            told.lock().expect("told lock").len(),
+            3,
+            "three runs in all"
+        );
+    }
+
+    /// A run that fails takes nothing, also when no run replays it: the
+    /// applied cursor stays where completed runs left it.
+    #[tokio::test]
+    async fn a_failed_run_alone_takes_no_carried_end() {
+        let driver = make_shared_ephemeral_driver("carry-failed");
+        bind_runtime_for_progress_test(&driver, "carry-failed").await;
+        let authority = shared_authority_for_test(&driver).await;
+
+        let registry = Arc::new(crate::ops_lifecycle::RuntimeOpsLifecycleRegistry::new());
+        let spec = background_spec("carry-failed");
+        let op_id = spec.id.clone();
+        registry.register_operation(spec).unwrap();
+        registry.provisioning_succeeded(&op_id).unwrap();
+        registry
+            .complete_operation(&op_id, op_result(&op_id, "done"))
+            .unwrap();
+        let end = registry.completion_feed_handle().watermark();
+
+        let told = Arc::new(std::sync::Mutex::new(Vec::new()));
+        // Every attempt fails: the machine's stage-attempt budget ends the
+        // input, and no run commits.
+        let failures_left = Arc::new(AtomicUsize::new(usize::MAX));
+        let mut executor = CarryingExecutor {
+            authority,
+            registry: Arc::clone(&registry),
+            told: Arc::clone(&told),
+            failures_left,
+        };
+        let (_effect_tx, mut effect_rx) = tokio::sync::mpsc::channel(1);
+        let authority_binding = RuntimeLoopAuthorityBinding::detached_for_test()
+            .with_completion_carry(Some(RuntimeLoopCompletionCarry {
+                registry: Arc::clone(&registry)
+                    as Arc<dyn meerkat_core::ops_lifecycle::OpsLifecycleRegistry>,
+                epoch_cursor_state: None,
+            }));
+        let teardown_slot = RuntimeLoopTeardownSlot::pending();
+        let mut terminal_handoff = RuntimeLoopTerminalHandoff::default();
+
+        accept_queued_input_id(&driver, make_prompt("is the door locked?")).await;
+        let _should_stop = tokio::time::timeout(
+            Duration::from_secs(30),
+            process_queue(
+                &driver,
+                &mut executor,
+                &mut effect_rx,
+                None,
+                &authority_binding,
+                &teardown_slot,
+                &mut terminal_handoff,
+            ),
+        )
+        .await
+        .expect("the failing runs drain");
+        let told = told.lock().expect("told lock").clone();
+        assert!(!told.is_empty(), "at least one run carried the end");
+        assert!(
+            told.iter().all(|(cursor, _)| *cursor == 0),
+            "every failed attempt lists the end again: {told:?}"
+        );
+        assert_eq!(
+            told.iter()
+                .skip(1)
+                .map(|(_, first)| *first)
+                .collect::<Vec<_>>(),
+            vec![end; told.len() - 1],
+            "after the first attempt the end is told again, not for the first time"
+        );
+        assert_eq!(
+            registry
+                .completion_cursor(
+                    meerkat_core::ops_lifecycle::CompletionCursorConsumer::AgentApplied,
+                )
+                .expect("the applied cursor is readable"),
+            Some(0),
+            "no failed run took the end"
+        );
+    }
+
     /// The detector refuses when it cannot prove non-progress. Without a
     /// session-owned runtime binding no turn-state handle writes to this
     /// authority, so `ApplyingPrimitive` is not evidence of anything and the
@@ -14889,6 +17587,62 @@ mod tests {
                 "a resumed run (from_tail {from_tail}) carries no request-only context"
             );
         }
+    }
+
+    /// What the loop states of a dispatch. For a run's first stage the
+    /// machine's count is one and a first dispatch is shown, on a staged
+    /// primitive only. For a resumed run none is shown, with or without a
+    /// provisional tail: it is dispatched again without a new stage, and
+    /// the count its inputs kept would read as a first dispatch.
+    #[tokio::test]
+    async fn the_loop_shows_no_first_dispatch_for_a_resumed_run() {
+        use meerkat_core::lifecycle::RunFirstDispatch;
+
+        let driver = make_shared_ephemeral_driver("stated-stage-attempt-resumed");
+        let (_run_id, input_id) = stage_one_run_for_disposition_test(&driver).await;
+        let guard = driver.lock().await;
+        let staged = std::slice::from_ref(&input_id);
+
+        let first = StageAttemptStatement::of(&guard, staged, false);
+        assert_eq!(first, StageAttemptStatement::Counted(1));
+        assert_eq!(first.first_dispatch(true), RunFirstDispatch::Shown);
+        assert_eq!(
+            first.first_dispatch(false),
+            RunFirstDispatch::NotShown,
+            "a primitive the loop did not stage shows no first dispatch"
+        );
+        assert_eq!(
+            StageAttemptStatement::Counted(2).first_dispatch(true),
+            RunFirstDispatch::NotShown
+        );
+        let resumed = StageAttemptStatement::of(&guard, staged, true);
+        assert_eq!(resumed, StageAttemptStatement::ResumedRun);
+        assert_eq!(resumed.first_dispatch(true), RunFirstDispatch::NotShown);
+    }
+
+    /// When the count of one input cannot be read the loop shows no first
+    /// dispatch, also beside an input whose count can be read: the highest
+    /// of the readable ones could be lower than the true one.
+    #[tokio::test]
+    async fn the_loop_shows_no_first_dispatch_when_a_count_cannot_be_read() {
+        use meerkat_core::lifecycle::RunFirstDispatch;
+
+        let driver = make_shared_ephemeral_driver("stated-stage-attempt-unread");
+        let (_run_id, input_id) = stage_one_run_for_disposition_test(&driver).await;
+        let guard = driver.lock().await;
+
+        let beside_an_unknown_input = [input_id.clone(), InputId::new()];
+        let unread = StageAttemptStatement::of(&guard, &beside_an_unknown_input, false);
+        assert_eq!(unread, StageAttemptStatement::CountNotRead);
+        assert_eq!(unread.first_dispatch(true), RunFirstDispatch::NotShown);
+        assert_eq!(
+            StageAttemptStatement::of(&guard, &[InputId::new()], false),
+            StageAttemptStatement::CountNotRead
+        );
+        assert_eq!(
+            StageAttemptStatement::of(&guard, std::slice::from_ref(&input_id), false),
+            StageAttemptStatement::Counted(1)
+        );
     }
 
     /// A resumed batch names only inputs still bound to the run: another
@@ -15158,6 +17912,37 @@ mod tests {
         assert_eq!(
             failed_run_contributor_disposition(&CoreExecutorError::apply_failed(rate_limited)),
             FailedRunContributorDisposition::Replayed
+        );
+    }
+
+    /// An executor that refused a request before anything of it ran says so
+    /// with its own kind, and the machine's cause for it is `RequestRefused`
+    /// with no typed reason on the failure. The loop hands it over as
+    /// replayable like every answered failure: the failed-run realization
+    /// ends its contributors from the cause the machine recorded. A rejected
+    /// primitive stays a rejected primitive.
+    ///
+    /// Red form: with the kind mapped onto another cause this row fails by
+    /// its own assertion (the form that was run); with the mapping's arm
+    /// removed it fails by the panic of the mapping's wildcard arm.
+    #[test]
+    fn the_executors_request_refused_kind_is_a_refused_request_for_the_machine() {
+        use crate::meerkat_machine::FailedRunContributorDisposition;
+        use crate::meerkat_machine::dsl::RuntimeApplyFailureCause;
+        use meerkat_core::lifecycle::core_executor::CoreApplyFailureCause;
+
+        let refused = CoreApplyFailureCause::request_refused("refused before it ran");
+        assert_eq!(
+            RuntimeApplyFailureCause::from(&refused),
+            RuntimeApplyFailureCause::RequestRefused
+        );
+        assert_eq!(
+            failed_run_contributor_disposition(&CoreExecutorError::apply_failed(refused)),
+            FailedRunContributorDisposition::Replayed
+        );
+        assert_eq!(
+            RuntimeApplyFailureCause::from(&CoreApplyFailureCause::primitive_rejected("rejected")),
+            RuntimeApplyFailureCause::PrimitiveRejected
         );
     }
 
@@ -16238,6 +19023,626 @@ mod tests {
         }
     }
 
+    /// A carrier for the hand-over rows: records what it committed, answers
+    /// an already committed job as such, fails the jobs it is told to, and
+    /// keeps a later end back while the job it is told is still pending.
+    struct RecordingCarrier {
+        committed: std::sync::Mutex<Vec<String>>,
+        failing: std::sync::Mutex<Vec<String>>,
+        pending: std::sync::Mutex<Option<String>>,
+    }
+
+    impl RecordingCarrier {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                committed: std::sync::Mutex::new(Vec::new()),
+                failing: std::sync::Mutex::new(Vec::new()),
+                pending: std::sync::Mutex::new(None),
+            })
+        }
+
+        fn fail(&self, job_ids: &[&str]) {
+            *self.failing.lock().unwrap() = job_ids.iter().map(|id| (*id).to_string()).collect();
+        }
+
+        /// The delivery of `job_id` is committed and not settled, or (with
+        /// `None`) every committed delivery is admitted or refused.
+        fn pending(&self, job_id: Option<&str>) {
+            *self.pending.lock().unwrap() = job_id.map(str::to_string);
+        }
+
+        fn committed(&self) -> Vec<String> {
+            self.committed.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::starter_job_end::StarterJobEndCarrier for RecordingCarrier {
+        async fn deliver(
+            &self,
+            _session_id: &SessionId,
+            end: crate::starter_job_end::StarterJobEnd,
+        ) -> Result<crate::starter_job_end::StarterJobEndDelivery, String> {
+            use crate::starter_job_end::StarterJobEndDelivery;
+            if self.failing.lock().unwrap().contains(&end.job_id) {
+                return Err(format!("the store refused {}", end.job_id));
+            }
+            if self
+                .pending
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|pending| pending != &end.job_id)
+            {
+                return Ok(StarterJobEndDelivery::EarlierPending);
+            }
+            let mut committed = self.committed.lock().unwrap();
+            if committed.contains(&end.job_id) {
+                return Ok(StarterJobEndDelivery::AlreadyCommitted);
+            }
+            committed.push(end.job_id);
+            Ok(StarterJobEndDelivery::Committed)
+        }
+    }
+
+    /// Retained ends with the given feed sequences.
+    fn retained_ends(ends: &[(&str, u64)]) -> Vec<EndedStarterJob> {
+        ends.iter()
+            .map(|(job_id, seq)| EndedStarterJob {
+                seq: *seq,
+                display_name: "shell background job".to_string(),
+                job_id: (*job_id).to_string(),
+                status: meerkat_core::event::BackgroundJobTerminalStatus::Completed,
+                detail: "exit code 0".to_string(),
+                retained_work: Some(meerkat_core::retained_work::RetainedWorkIdentity::new(
+                    "rt:session:starter",
+                    meerkat_core::lifecycle::RunId::new(),
+                    Vec::new(),
+                    std::collections::BTreeMap::new(),
+                    None,
+                )),
+            })
+            .collect()
+    }
+
+    async fn hand_over(
+        driver: &crate::meerkat_machine::SharedDriver,
+        carrier: &Arc<RecordingCarrier>,
+        ends: &[(&str, u64)],
+    ) -> RetainedHandOver {
+        hand_over_retained_starter_job_end(
+            driver,
+            retained_ends(ends),
+            Some(Arc::clone(carrier) as Arc<dyn crate::starter_job_end::StarterJobEndCarrier>),
+            &SessionId::new(),
+        )
+        .await
+    }
+
+    /// The chain of eight counts governed job-end turns. A hand-over that
+    /// fails is asked again and takes the same place, not a second one:
+    /// after five failed attempts, eight wakes still hand their ends over
+    /// and the ninth is withheld.
+    #[tokio::test]
+    async fn a_failed_hand_over_of_a_retained_starter_job_end_takes_no_second_place() {
+        let driver = make_shared_ephemeral_driver("retained-failed-hand-over");
+        let carrier = RecordingCarrier::new();
+        carrier.fail(&["job-0"]);
+        for attempt in 0..5 {
+            assert_eq!(
+                hand_over(&driver, &carrier, &[("job-0", 1)]).await,
+                RetainedHandOver::AskAgain,
+                "failed attempt {attempt} did not leave the end with the wake"
+            );
+        }
+        assert!(carrier.committed().is_empty());
+        carrier.fail(&[]);
+        let names: Vec<String> = (0..8).map(|n| format!("job-{n}")).collect();
+        for (n, name) in names.iter().enumerate() {
+            let seq = n as u64 + 1;
+            assert_eq!(
+                hand_over(&driver, &carrier, &[(name.as_str(), seq)]).await,
+                RetainedHandOver::Through(seq)
+            );
+        }
+        assert_eq!(
+            carrier.committed(),
+            names,
+            "a failed hand-over cost a place of the eight"
+        );
+        // The ninth wake is at the bound: nothing is handed over, and the
+        // ordinary wake is offered, which this driver admits.
+        assert_eq!(
+            hand_over(&driver, &carrier, &[("job-8", 9)]).await,
+            RetainedHandOver::Ordinary(true)
+        );
+        assert_eq!(carrier.committed().len(), 8);
+    }
+
+    /// An end a wake keeps back for a later wake is still owed after the
+    /// registry's bounded retention of ended operations has turned over
+    /// (here a limit of one): the registration holds an end from the moment
+    /// its resume is owed, not from its hand-over. The wake hands over the
+    /// first of two ended starter jobs; other operations end; while the
+    /// first delivery is pending the second is kept back; the delivery owner
+    /// refuses the first, and the next wake finds the second and hands it
+    /// over.
+    #[tokio::test]
+    async fn an_end_kept_back_for_a_later_wake_outlives_the_registrys_retention() {
+        let registry = crate::ops_lifecycle::RuntimeOpsLifecycleRegistry::with_config(
+            crate::ops_lifecycle::OpsLifecycleConfig {
+                max_completed: 1,
+                max_concurrent: None,
+            },
+        );
+        let ends = |name: &str, job_id: Option<&str>| {
+            let spec = background_spec(name);
+            let id = spec.id.clone();
+            registry.register_operation(spec).unwrap();
+            registry.provisioning_succeeded(&id).unwrap();
+            if let Some(job_id) = job_id {
+                registry
+                    .declare_operation_starter_job_with_retained_work(
+                        &id,
+                        job_id,
+                        meerkat_core::retained_work::RetainedWorkIdentity::new(
+                            "rt:session:starter",
+                            meerkat_core::lifecycle::RunId::new(),
+                            Vec::new(),
+                            std::collections::BTreeMap::new(),
+                            None,
+                        ),
+                    )
+                    .unwrap();
+            }
+            registry
+                .complete_operation(
+                    &id,
+                    OperationResult {
+                        id: id.clone(),
+                        content: "exit code 0".into(),
+                        is_error: false,
+                        duration_ms: 1,
+                        tokens_used: 0,
+                    },
+                )
+                .unwrap();
+        };
+        let owed = |job_id: &str| {
+            registry
+                .starter_job_end_for_resume(job_id)
+                .unwrap()
+                .is_some()
+        };
+        let driver = make_shared_ephemeral_driver("retained-kept-back-outlives");
+        let carrier = RecordingCarrier::new();
+        let session = SessionId::new();
+        // The wake's batch past `through`, classified by the registry.
+        let hand_over_past = async |through: u64| {
+            let batch = registry.completion_feed_handle().list_since(through);
+            hand_over_retained_starter_job_end(
+                &driver,
+                batch_ended_starter_jobs(&batch, through, &registry),
+                Some(Arc::clone(&carrier) as Arc<dyn crate::starter_job_end::StarterJobEndCarrier>),
+                &session,
+            )
+            .await
+        };
+
+        // Two starter jobs end; the wake hands over the first and keeps the
+        // second for a later wake.
+        ends("first", Some("job-first"));
+        ends("second", Some("job-second"));
+        assert_eq!(hand_over_past(0).await, RetainedHandOver::Through(1));
+        assert_eq!(carrier.committed(), ["job-first"]);
+
+        // More operations end than the registry retains. Both ends are
+        // still owed: the committed one for the delivery owner, the one
+        // kept back for the next wake.
+        ends("another-1", None);
+        ends("another-2", None);
+        assert!(owed("job-first") && owed("job-second"));
+
+        // While the first delivery is pending the carrier keeps the second
+        // back, and it stays owed.
+        carrier.pending(Some("job-first"));
+        assert_eq!(hand_over_past(1).await, RetainedHandOver::AskAgain);
+        ends("another-3", None);
+        assert!(owed("job-first") && owed("job-second"));
+
+        // The delivery owner refuses the first. A wake that hands the
+        // refused first over again (its cursors had not moved) is answered
+        // that it is already committed: the end is told once, and nothing
+        // holds a refused end again.
+        registry
+            .release_starter_job_end_delivery("job-first")
+            .unwrap();
+        carrier.pending(None);
+        assert_eq!(hand_over_past(0).await, RetainedHandOver::Through(1));
+        assert_eq!(carrier.committed(), ["job-first"]);
+
+        // The next wake hands the second over, under its own job, and the
+        // first leaves with the retention.
+        assert_eq!(hand_over_past(1).await, RetainedHandOver::Through(2));
+        assert_eq!(carrier.committed(), ["job-first", "job-second"]);
+        ends("another-4", None);
+        assert!(owed("job-second") && !owed("job-first"));
+
+        // A turn takes the second end: what was held for it leaves with the
+        // next operation that ends.
+        let cursor_state = meerkat_core::EpochCursorState::new();
+        registry
+            .advance_completion_cursor(
+                meerkat_core::ops_lifecycle::CompletionCursorConsumer::AgentApplied,
+                registry.completion_feed_handle().watermark(),
+                Some(&cursor_state),
+            )
+            .unwrap();
+        ends("another-5", None);
+        assert!(!owed("job-second"));
+    }
+
+    /// One wake starts one governed turn and strands no end. Of the
+    /// retained ends a wake holds it hands over the first by feed sequence
+    /// and moves through that end only. While that delivery is not settled
+    /// a later end is kept back; when the delivery is refused (no turn
+    /// comes of it) the next wake hands the later end over. A wake that
+    /// finds its end already committed takes no place.
+    #[tokio::test]
+    async fn one_wake_hands_over_its_first_retained_starter_job_end_and_strands_no_later_end() {
+        let driver = make_shared_ephemeral_driver("retained-one-per-wake");
+        let carrier = RecordingCarrier::new();
+        // Three ends in one wake, listed out of feed order: the first by
+        // sequence is handed over, and the cursors move through it only.
+        assert_eq!(
+            hand_over(&driver, &carrier, &[("c", 3), ("a", 1), ("b", 2)]).await,
+            RetainedHandOver::Through(1)
+        );
+        assert_eq!(carrier.committed(), ["a"]);
+        // The same wake again (its cursors did not move): nothing new.
+        assert_eq!(
+            hand_over(&driver, &carrier, &[("a", 1), ("b", 2), ("c", 3)]).await,
+            RetainedHandOver::Through(1)
+        );
+        assert_eq!(carrier.committed(), ["a"]);
+        // The later ends, while the first delivery is not settled: kept
+        // back, nothing committed, the wake asks again.
+        carrier.pending(Some("a"));
+        assert_eq!(
+            hand_over(&driver, &carrier, &[("b", 2), ("c", 3)]).await,
+            RetainedHandOver::AskAgain
+        );
+        assert_eq!(carrier.committed(), ["a"]);
+        // The first delivery was refused, so no turn took the later ends:
+        // the next wake hands the next one over.
+        carrier.pending(None);
+        assert_eq!(
+            hand_over(&driver, &carrier, &[("b", 2), ("c", 3)]).await,
+            RetainedHandOver::Through(2)
+        );
+        assert_eq!(carrier.committed(), ["a", "b"]);
+        // Two places are taken (the repeat and the kept-back attempt took
+        // none): six more wakes hand over, the next is withheld.
+        for n in 0..6_u64 {
+            let name = format!("more-{n}");
+            assert_eq!(
+                hand_over(&driver, &carrier, &[(name.as_str(), 10 + n)]).await,
+                RetainedHandOver::Through(10 + n)
+            );
+        }
+        assert_eq!(carrier.committed().len(), 8);
+        assert_eq!(
+            hand_over(&driver, &carrier, &[("past-the-bound", 99)]).await,
+            RetainedHandOver::Ordinary(true)
+        );
+        assert_eq!(carrier.committed().len(), 8, "a ninth place was taken");
+    }
+
+    /// Without a carrier nothing is handed over and the ordinary wake is
+    /// offered.
+    #[tokio::test]
+    async fn without_a_carrier_a_retained_starter_job_end_is_offered_as_the_ordinary_wake() {
+        let driver = make_shared_ephemeral_driver("retained-no-carrier");
+        assert_eq!(
+            hand_over_retained_starter_job_end(
+                &driver,
+                retained_ends(&[("x", 1)]),
+                None,
+                &SessionId::new()
+            )
+            .await,
+            RetainedHandOver::Ordinary(true)
+        );
+    }
+
+    /// The end of a background job the session's own agent started is
+    /// injected as the starter continuation: a queued content turn whose
+    /// append is the job's durable record. The registry's classifier is the
+    /// only thing that selects it.
+    #[tokio::test]
+    async fn maybe_inject_feed_wake_gives_a_starter_job_end_a_turn_that_carries_its_record() {
+        let driver = make_shared_ephemeral_driver("feed-starter");
+        let registry = crate::ops_lifecycle::RuntimeOpsLifecycleRegistry::new();
+
+        let spec = background_spec("shell background job job_feed_starter");
+        let op_id = spec.id.clone();
+        registry.register_operation(spec).unwrap();
+        registry.provisioning_succeeded(&op_id).unwrap();
+        registry
+            .declare_operation_starter_job(&op_id, "job_feed_starter")
+            .unwrap();
+        registry
+            .complete_operation(&op_id, op_result(&op_id, "the job's output"))
+            .unwrap();
+
+        let feed = registry.completion_feed_handle();
+        let mut observed_seq = 0;
+        let mut last_injected_seq = 0;
+        let injected = maybe_inject_feed_wake(
+            &driver,
+            Some(feed.as_ref()),
+            &mut observed_seq,
+            &mut last_injected_seq,
+            None,
+            Some(&registry),
+            &RuntimeLoopAuthorityBinding::detached_for_test(),
+        )
+        .await;
+        assert_eq!(injected, FeedWakeOutcome::Injected);
+        assert_eq!(last_injected_seq, feed.watermark());
+
+        let mut guard = driver.lock().await;
+        let crate::meerkat_machine::DriverEntry::Ephemeral(ephemeral) = &mut *guard else {
+            panic!("test uses an ephemeral driver");
+        };
+        let (input_id, input) = ephemeral
+            .peek_next_queued_input_for_test()
+            .expect("the continuation is queued");
+        let Input::Continuation(continuation) = &input else {
+            panic!("expected a continuation, got {input:?}");
+        };
+        assert_eq!(
+            continuation.continuation_kind,
+            crate::input::ContinuationKind::Ordinary
+        );
+        assert!(
+            continuation.is_starter_job_end(),
+            "the queued continuation is the job-end continuation, told by its typed turn append"
+        );
+        assert_eq!(
+            continuation.handling_mode,
+            meerkat_core::types::HandlingMode::Queue
+        );
+        let append = continuation
+            .turn_append
+            .as_ref()
+            .expect("the starter continuation carries its record");
+        let meerkat_core::lifecycle::run_primitive::CoreRenderable::SystemNotice { blocks, .. } =
+            &append.content
+        else {
+            panic!("the record is a typed system notice: {append:?}");
+        };
+        assert_eq!(
+            blocks.as_slice(),
+            [meerkat_core::types::SystemNoticeBlock::BackgroundJob {
+                job_id: "job_feed_starter".into(),
+                display_name: Some("shell background job job_feed_starter".into()),
+                status: meerkat_core::event::BackgroundJobTerminalStatus::Completed,
+                detail: Some("the job's output".into()),
+                persisted: true,
+            }]
+        );
+        let semantics = ephemeral
+            .admitted_runtime_semantics(&input_id)
+            .expect("admission stamped the continuation's semantics");
+        assert_eq!(
+            semantics.execution_kind,
+            meerkat_core::lifecycle::RuntimeExecutionKind::ContentTurn,
+            "admission gives the starter continuation a turn of its own"
+        );
+    }
+
+    /// The driver resets the chain of job-end turns when it admits a content
+    /// input that is not the system's own, and only then: the count rises
+    /// with each admitted job-end turn, a system-origin prompt leaves it, an
+    /// operator's prompt puts it back to zero.
+    #[tokio::test]
+    async fn the_driver_resets_the_job_end_chain_only_for_a_content_input_that_is_not_the_systems()
+    {
+        fn starter() -> Input {
+            Input::Continuation(ContinuationInput::starter_job_ended(
+                meerkat_core::types::SystemNoticeMessage::persisted_background_job(
+                    "shell background job job_chain",
+                    "job_chain",
+                    meerkat_core::event::BackgroundJobTerminalStatus::Completed,
+                    "done".to_string(),
+                ),
+                Vec::new(),
+            ))
+        }
+        let driver = make_shared_ephemeral_driver("chain-reset");
+        let mut guard = driver.lock().await;
+        let chain = |guard: &crate::meerkat_machine::DriverEntry| {
+            let crate::meerkat_machine::DriverEntry::Ephemeral(ephemeral) = guard else {
+                panic!("test uses an ephemeral driver");
+            };
+            ephemeral.with_dsl_state(|state| state.starter_continuation_chain)
+        };
+
+        for _ in 0..2 {
+            guard
+                .as_driver_mut()
+                .accept_input(starter())
+                .await
+                .expect("a job-end turn is admitted while no turn is active");
+        }
+        assert_eq!(chain(&guard), 2);
+
+        // The system's own prompt: a detached job's durable completion.
+        let system_prompt = Input::Prompt(crate::input::PromptInput::detached_job_completed(
+            "job:fork-1",
+            meerkat_core::types::SystemNoticeMessage::persisted_background_job(
+                "fork",
+                "fork-1",
+                meerkat_core::event::BackgroundJobTerminalStatus::Completed,
+                "done".to_string(),
+            ),
+        ));
+        guard
+            .as_driver_mut()
+            .accept_input(system_prompt)
+            .await
+            .expect("the system's prompt is admitted");
+        assert_eq!(chain(&guard), 2, "a system-origin prompt resets nothing");
+
+        // Neither does the ordinary detached wake.
+        guard
+            .as_driver_mut()
+            .accept_input(Input::Continuation(
+                ContinuationInput::detached_background_op_completed(),
+            ))
+            .await
+            .expect("the ordinary wake is admitted");
+        assert_eq!(chain(&guard), 2);
+
+        let operator_prompt = Input::Prompt(crate::input::PromptInput::new("go on", None));
+        guard
+            .as_driver_mut()
+            .accept_input(operator_prompt)
+            .await
+            .expect("the operator's prompt is admitted");
+        assert_eq!(chain(&guard), 0, "an operator's prompt resets the chain");
+    }
+
+    /// The job records a starter continuation carries, one per job in order,
+    /// as the turn it is applied in gets them: (job id, persisted, the
+    /// block's detail).
+    fn carried_records(continuation: &ContinuationInput) -> Vec<(String, bool, Option<String>)> {
+        continuation
+            .starter_job_end_appends()
+            .expect("the continuation is a job-end continuation")
+            .iter()
+            .map(|append| {
+                let meerkat_core::lifecycle::run_primitive::CoreRenderable::SystemNotice {
+                    blocks,
+                    ..
+                } = &append.content
+                else {
+                    panic!("a record is a typed system notice: {append:?}");
+                };
+                match blocks.as_slice() {
+                    [
+                        meerkat_core::types::SystemNoticeBlock::BackgroundJob {
+                            job_id,
+                            persisted,
+                            detail,
+                            ..
+                        },
+                    ] => (job_id.clone(), *persisted, detail.clone()),
+                    other => panic!("a record holds exactly one job block: {other:?}"),
+                }
+            })
+            .collect()
+    }
+
+    /// Ends `count` jobs on a fresh registry, each declared as the agent's
+    /// own when `own(index)` says so, runs one feed wake and hands back the
+    /// continuation it queued.
+    async fn wake_for_ended_jobs(
+        runtime_id: &str,
+        count: usize,
+        own: impl Fn(usize) -> bool,
+    ) -> ContinuationInput {
+        let driver = make_shared_ephemeral_driver(runtime_id);
+        let registry = crate::ops_lifecycle::RuntimeOpsLifecycleRegistry::new();
+        for index in 0..count {
+            let spec = background_spec(&format!("shell background job job_{index}"));
+            let op_id = spec.id.clone();
+            registry.register_operation(spec).unwrap();
+            registry.provisioning_succeeded(&op_id).unwrap();
+            if own(index) {
+                registry
+                    .declare_operation_starter_job(&op_id, &format!("job_{index}"))
+                    .unwrap();
+            }
+            registry
+                .complete_operation(&op_id, op_result(&op_id, &format!("output {index}")))
+                .unwrap();
+        }
+        let feed = registry.completion_feed_handle();
+        let mut observed_seq = 0;
+        let mut last_injected_seq = 0;
+        let injected = maybe_inject_feed_wake(
+            &driver,
+            Some(feed.as_ref()),
+            &mut observed_seq,
+            &mut last_injected_seq,
+            None,
+            Some(&registry),
+            &RuntimeLoopAuthorityBinding::detached_for_test(),
+        )
+        .await;
+        assert_eq!(injected, FeedWakeOutcome::Injected);
+        assert_eq!(
+            last_injected_seq,
+            feed.watermark(),
+            "the whole batch is taken"
+        );
+
+        let mut guard = driver.lock().await;
+        assert_eq!(
+            guard.as_driver().active_input_ids().len(),
+            1,
+            "one continuation"
+        );
+        let crate::meerkat_machine::DriverEntry::Ephemeral(ephemeral) = &mut *guard else {
+            panic!("test uses an ephemeral driver");
+        };
+        let (_input_id, input) = ephemeral
+            .peek_next_queued_input_for_test()
+            .expect("the continuation is queued");
+        match input {
+            Input::Continuation(continuation) => continuation,
+            other => panic!("expected a continuation, got {other:?}"),
+        }
+    }
+
+    /// Every job of the agent's own that ended in one batch is carried: one
+    /// continuation, one record notice per job in feed order, each in the
+    /// one record shape (its own id, the bare result). A job that is not the
+    /// agent's own, ended in the same batch, gets no record.
+    #[tokio::test]
+    async fn maybe_inject_feed_wake_carries_a_record_for_each_starter_job_ended_in_the_batch() {
+        let continuation = wake_for_ended_jobs("feed-starter-batch", 3, |index| index != 1).await;
+        assert_eq!(
+            carried_records(&continuation),
+            [
+                ("job_0".to_string(), true, Some("output 0".to_string())),
+                ("job_2".to_string(), true, Some("output 2".to_string())),
+            ]
+        );
+    }
+
+    /// At most eight records ride one continuation: of nine own jobs ended in
+    /// one batch the first eight are carried, the ninth is left to the
+    /// ordinary completion notice of the same request.
+    #[tokio::test]
+    async fn maybe_inject_feed_wake_carries_at_most_eight_starter_job_records() {
+        let continuation = wake_for_ended_jobs("feed-starter-cap", 9, |_| true).await;
+        let carried = carried_records(&continuation);
+        assert_eq!(carried.len(), STARTER_JOB_RECORDS_MAX);
+        assert_eq!(
+            carried
+                .iter()
+                .map(|(job_id, _, _)| job_id.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "job_0", "job_1", "job_2", "job_3", "job_4", "job_5", "job_6", "job_7"
+            ],
+            "the first eight in feed order; job_8 is not carried"
+        );
+    }
+
     #[tokio::test]
     async fn maybe_inject_feed_wake_does_not_duplicate_an_accepted_one_shot_completion() {
         let driver = make_shared_ephemeral_driver("feed-one-shot");
@@ -16847,6 +20252,344 @@ mod tests {
 
         // The construction runtime and its handle have been dropped here.
         assert_serving_runtime_thread(spawner);
+    }
+
+    /// More commits than the serving runtime has workers wait for their
+    /// durable writes at once, through a store whose commits do not answer
+    /// until the row lets them: a slow store. A wait that keeps its worker
+    /// stops the runtime at the second commit: the other sessions' commits
+    /// never start, no timer fires and no session's loop runs again until
+    /// the store answers. Here every commit's write must reach the store
+    /// while the others wait, a timer of the runtime must fire meanwhile,
+    /// and every commit must end once the store answers.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn the_serving_runtime_runs_on_while_more_commits_than_it_has_workers_wait_for_a_slow_store() {
+        use crate::ops_lifecycle::{OpsLifecyclePersistenceRequest, RuntimeOpsLifecycleRegistry};
+        use crate::store::RuntimeStore;
+        use crate::store::spi::{SpiRealm, SpiRealmConfig, SpiRuntimeStore};
+        use meerkat_core::ops_lifecycle::OperationId;
+        use std::sync::atomic::Ordering;
+
+        const BOUND: Duration = Duration::from_secs(5);
+        const SESSIONS: u64 = 6;
+
+        /// A session's registry with one running operation and, as
+        /// production runs it, a persistence worker on a thread and a
+        /// runtime of its own that writes every snapshot through `store`.
+        fn session(
+            store: &Arc<SpiRuntimeStore>,
+            name: String,
+        ) -> (Arc<RuntimeOpsLifecycleRegistry>, OperationId) {
+            let runtime_id = crate::identifiers::LogicalRuntimeId::for_session(&SessionId::new());
+            let registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+            let (tx, mut rx) =
+                tokio::sync::mpsc::unbounded_channel::<OpsLifecyclePersistenceRequest>();
+            registry.set_persistence_channel(
+                tx,
+                meerkat_core::RuntimeEpochId::new(),
+                Arc::new(meerkat_core::EpochCursorState::new()),
+            );
+            std::thread::spawn({
+                let store = Arc::clone(store);
+                move || {
+                    let worker = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .expect("worker runtime");
+                    worker.block_on(async move {
+                        while let Some(request) = rx.recv().await {
+                            let result = RuntimeStore::persist_ops_lifecycle(
+                                store.as_ref(),
+                                &runtime_id,
+                                request.snapshot(),
+                            )
+                            .await
+                            .map_err(|error| {
+                                meerkat_core::ops_lifecycle::OpsLifecycleError::Internal(
+                                    error.to_string(),
+                                )
+                            });
+                            request.complete(result);
+                        }
+                    });
+                }
+            });
+            let spec = OperationSpec {
+                id: OperationId::new(),
+                kind: OperationKind::BackgroundToolOp,
+                owner_session_id: SessionId::new(),
+                display_name: name,
+                source_label: "test".into(),
+                operation_source: None,
+                child_session_id: None,
+                expect_peer_channel: false,
+            };
+            let op_id = spec.id.clone();
+            registry
+                .register_operation(spec)
+                .expect("the operation registers");
+            registry
+                .provisioning_succeeded(&op_id)
+                .expect("the operation starts");
+            (registry, op_id)
+        }
+
+        let spawner = RuntimeLoopTaskSpawner::acquire_process_owned()
+            .expect("serving runtime should initialize");
+        let (setup_tx, setup_rx) = std::sync::mpsc::channel();
+        drop(spawner.spawn(async move {
+            let host = Arc::new(crate::store::spi::test_host::TestHost::new());
+            let realm = SpiRealm::open(Arc::clone(&host) as _, SpiRealmConfig::default())
+                .await
+                .expect("realm opens");
+            let store = Arc::new(
+                SpiRuntimeStore::open(Arc::clone(&realm))
+                    .await
+                    .expect("store opens"),
+            );
+            let sessions: Vec<_> = (0..SESSIONS)
+                .map(|index| session(&store, format!("session-{index}")))
+                .collect();
+            // From here on the store answers no commit until the row lets it.
+            let slow = Arc::new(tokio::sync::Notify::new());
+            *host
+                .commit_gate
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&slow));
+            let _ = setup_tx.send((host, slow, sessions));
+        }));
+        let (host, slow, sessions) = setup_rx
+            .recv_timeout(BOUND)
+            .expect("the serving runtime sets the row up");
+        let written_before = host.commits_started.load(Ordering::Acquire);
+
+        // The commits: each ends its session's operation, which waits for
+        // the store's answer to its snapshot.
+        let (ended_tx, ended_rx) = std::sync::mpsc::channel();
+        for (registry, op_id) in sessions {
+            let ended_tx = ended_tx.clone();
+            drop(spawner.spawn(async move {
+                let ended = registry.complete_operation(
+                    &op_id,
+                    OperationResult {
+                        id: op_id.clone(),
+                        content: "done".into(),
+                        is_error: false,
+                        duration_ms: 1,
+                        tokens_used: 0,
+                    },
+                );
+                let _ = ended_tx.send(ended);
+            }));
+        }
+
+        // Every commit's write reaches the store and waits there.
+        let deadline = std::time::Instant::now() + BOUND;
+        let waiting = loop {
+            let waiting = host.commits_started.load(Ordering::Acquire) - written_before;
+            if waiting >= SESSIONS || std::time::Instant::now() >= deadline {
+                break waiting;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        // A timer of the serving runtime fires while they wait.
+        let (ticked_tx, ticked_rx) = std::sync::mpsc::channel();
+        drop(spawner.spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let _ = ticked_tx.send(());
+        }));
+        let ticked = ticked_rx.recv_timeout(BOUND).is_ok();
+
+        // The store answers, before anything is asserted, so that a failed
+        // row leaves no commit waiting: every commit ends.
+        *host
+            .commit_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        slow.notify_waiters();
+        let mut ended = Vec::new();
+        let deadline = std::time::Instant::now() + BOUND;
+        while (ended.len() as u64) < SESSIONS && std::time::Instant::now() < deadline {
+            // A commit that reached the store's wait after the line above
+            // takes this one.
+            slow.notify_one();
+            if let Ok(end) = ended_rx.recv_timeout(Duration::from_millis(20)) {
+                ended.push(end);
+            }
+        }
+
+        assert_eq!(
+            (waiting, ticked),
+            (SESSIONS, true),
+            "while {SESSIONS} commits wait for a store that does not answer, every commit's write must have reached the store and the serving runtime must still fire a timer"
+        );
+        assert_eq!(
+            ended.len() as u64,
+            SESSIONS,
+            "every commit ends once the store answers"
+        );
+        for end in ended {
+            end.expect("the end is durable");
+        }
+    }
+
+    /// The serving runtime has two workers, and every session's runtime loop
+    /// and its commits run on it. Two sessions' commits wait for their
+    /// durable writes at once, one on each worker. The store is the host
+    /// store adapter: its snapshot write takes its runtime's scope, and both
+    /// scopes are held by a store call in flight whose task belongs to the
+    /// serving runtime. The store answers that call while both commits wait.
+    /// With both workers held by the waits nothing runs the call's task, the
+    /// scopes are never let go, the persistence workers never answer, and no
+    /// session's loop runs again.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn durable_writes_waited_for_on_both_serving_workers_leave_the_runtime_a_worker() {
+        use crate::ops_lifecycle::{OpsLifecyclePersistenceRequest, RuntimeOpsLifecycleRegistry};
+        use crate::store::RuntimeStore;
+        use crate::store::spi::{
+            RUNTIME_FAMILY, ScopeId, SpiRealm, SpiRealmConfig, SpiRuntimeStore,
+        };
+        use meerkat_core::ops_lifecycle::OperationId;
+
+        const BOUND: Duration = Duration::from_secs(5);
+        let spawner = RuntimeLoopTaskSpawner::acquire_process_owned()
+            .expect("serving runtime should initialize");
+
+        let (setup_tx, setup_rx) = std::sync::mpsc::channel();
+        let (answered_tx, answered_rx) = tokio::sync::oneshot::channel::<()>();
+        drop(spawner.spawn(async move {
+            let host = Arc::new(crate::store::spi::test_host::TestHost::new());
+            let realm = SpiRealm::open(Arc::clone(&host) as _, SpiRealmConfig::default())
+                .await
+                .expect("realm opens");
+            let store = Arc::new(
+                SpiRuntimeStore::open(Arc::clone(&realm))
+                    .await
+                    .expect("store opens"),
+            );
+            // Two sessions' registries, each with a running operation and
+            // its persistence worker as production runs it: a thread and a
+            // runtime of its own, writing every snapshot through the store.
+            let mut sessions = Vec::new();
+            let mut scopes = Vec::new();
+            for name in ["first", "second"] {
+                let runtime_id =
+                    crate::identifiers::LogicalRuntimeId::for_session(&SessionId::new());
+                scopes.push(ScopeId::new(RUNTIME_FAMILY, runtime_id.0.clone()));
+                let registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+                let (tx, mut rx) =
+                    tokio::sync::mpsc::unbounded_channel::<OpsLifecyclePersistenceRequest>();
+                registry.set_persistence_channel(
+                    tx,
+                    meerkat_core::RuntimeEpochId::new(),
+                    Arc::new(meerkat_core::EpochCursorState::new()),
+                );
+                std::thread::spawn({
+                    let store = Arc::clone(&store);
+                    move || {
+                        let worker = tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                            .expect("worker runtime");
+                        worker.block_on(async move {
+                            while let Some(request) = rx.recv().await {
+                                let result = RuntimeStore::persist_ops_lifecycle(
+                                    store.as_ref(),
+                                    &runtime_id,
+                                    request.snapshot(),
+                                )
+                                .await
+                                .map_err(|error| {
+                                    meerkat_core::ops_lifecycle::OpsLifecycleError::Internal(
+                                        error.to_string(),
+                                    )
+                                });
+                                request.complete(result);
+                            }
+                        });
+                    }
+                });
+                let spec = OperationSpec {
+                    id: OperationId::new(),
+                    kind: OperationKind::BackgroundToolOp,
+                    owner_session_id: SessionId::new(),
+                    display_name: name.into(),
+                    source_label: "test".into(),
+                    operation_source: None,
+                    child_session_id: None,
+                    expect_peer_channel: false,
+                };
+                let op_id = spec.id.clone();
+                registry
+                    .register_operation(spec)
+                    .expect("the operation registers");
+                registry
+                    .provisioning_succeeded(&op_id)
+                    .expect("the operation starts");
+                sessions.push((registry, op_id));
+            }
+            // A store call of both runtimes in flight on this task of the
+            // serving runtime: it holds their scopes until its store answers.
+            let in_flight = realm.lock_scopes(&scopes).await;
+            let _ = setup_tx.send(sessions);
+            let _ = answered_rx.await;
+            drop(in_flight);
+        }));
+        let sessions = setup_rx
+            .recv_timeout(BOUND)
+            .expect("the serving runtime sets the row up");
+
+        let (ended_tx, ended_rx) = std::sync::mpsc::channel();
+        for (registry, op_id) in sessions {
+            let (waiting_tx, waiting_rx) = std::sync::mpsc::channel();
+            let ended_tx = ended_tx.clone();
+            drop(spawner.spawn(async move {
+                // Told from the poll that then waits: from here on this
+                // task has the worker that polls it.
+                let _ = waiting_tx.send(());
+                let ended = registry.complete_operation(
+                    &op_id,
+                    OperationResult {
+                        id: op_id.clone(),
+                        content: "done".into(),
+                        is_error: false,
+                        duration_ms: 1,
+                        tokens_used: 0,
+                    },
+                );
+                let _ = ended_tx.send(ended);
+            }));
+            waiting_rx
+                .recv_timeout(BOUND)
+                .expect("a serving worker takes the commit");
+        }
+
+        // The store answers the call in flight: its task is woken.
+        let _ = answered_tx.send(());
+        for _ in 0..2 {
+            ended_rx
+                .recv_timeout(BOUND)
+                .expect(
+                    "a commit that waits for its durable write must leave the serving runtime a worker for the task the store waits for",
+                )
+                .expect("the end is durable");
+        }
+    }
+
+    /// The serving runtime marks its threads: a task of it that waits for a
+    /// durable write hands its worker back (`crate::worker_wait`).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn the_serving_runtime_marks_its_threads() {
+        let spawner = RuntimeLoopTaskSpawner::acquire_process_owned()
+            .expect("serving runtime should initialize");
+        let (tx, on_serving) = std::sync::mpsc::channel();
+        drop(spawner.spawn(async move {
+            let _ = tx.send(crate::worker_wait::on_own_runtime_thread());
+        }));
+        assert_eq!(on_serving.recv_timeout(Duration::from_secs(5)), Ok(true));
     }
 
     /// The thread stack of the two process-owned runtimes (machine cleanup

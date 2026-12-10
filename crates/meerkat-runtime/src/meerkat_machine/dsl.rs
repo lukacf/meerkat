@@ -1004,6 +1004,44 @@ impl From<PeerResponseAddresseeVerdict> for meerkat_core::PeerResponseAddresseeV
     }
 }
 
+/// How an accepted peer input ended when its receiver owes its sender an
+/// answer, mirroring [`meerkat_core::PeerInputEndOutcome`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum PeerInputEndOutcome {
+    #[default]
+    EndedWithoutRun,
+    EndedUnfinished,
+}
+
+/// Machine-owned verdict on who holds an inbound peer interaction's id,
+/// mirroring [`meerkat_core::InboundIdClaim`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum InboundPeerIdClaimVerdict {
+    #[default]
+    Unclaimed,
+    ClaimedBySender,
+    ClaimedByAnother,
+}
+
+impl From<PeerInputEndOutcome> for meerkat_core::PeerInputEndOutcome {
+    fn from(outcome: PeerInputEndOutcome) -> Self {
+        match outcome {
+            PeerInputEndOutcome::EndedWithoutRun => Self::EndedWithoutRun,
+            PeerInputEndOutcome::EndedUnfinished => Self::EndedUnfinished,
+        }
+    }
+}
+
+impl From<InboundPeerIdClaimVerdict> for meerkat_core::InboundIdClaim {
+    fn from(verdict: InboundPeerIdClaimVerdict) -> Self {
+        match verdict {
+            InboundPeerIdClaimVerdict::Unclaimed => Self::Unclaimed,
+            InboundPeerIdClaimVerdict::ClaimedBySender => Self::ClaimedBySender,
+            InboundPeerIdClaimVerdict::ClaimedByAnother => Self::ClaimedByAnother,
+        }
+    }
+}
+
 /// Machine-owned verdict on the sender of a response to an outbound peer
 /// request, mirroring [`meerkat_core::PeerResponseSenderVerdict`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
@@ -1042,6 +1080,57 @@ impl From<meerkat_core::handles::PeerTerminalDisposition> for PeerTerminalDispos
             _ => panic!(
                 "unsupported PeerTerminalDisposition variant; update generated MeerkatMachine mirror"
             ),
+        }
+    }
+}
+
+/// What the addressee last reported for a peer input this session sent it
+/// (`peer_send_last_states_*`), mirroring [`meerkat_core::PeerSendState`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum PeerSendState {
+    #[default]
+    Queued,
+    Running,
+    Finished,
+    RunFailed,
+    EndedWithoutRun,
+    EndedUnfinished,
+    Superseded,
+    Coalesced,
+    OutcomeUnknown,
+}
+
+impl PeerSendState {
+    /// The machine's value for a state a peer reported. `None` for a state
+    /// this machine does not know: such a report is not kept.
+    pub fn from_reported(state: meerkat_core::PeerSendState) -> Option<Self> {
+        Some(match state {
+            meerkat_core::PeerSendState::Queued => Self::Queued,
+            meerkat_core::PeerSendState::Running => Self::Running,
+            meerkat_core::PeerSendState::Finished => Self::Finished,
+            meerkat_core::PeerSendState::RunFailed => Self::RunFailed,
+            meerkat_core::PeerSendState::EndedWithoutRun => Self::EndedWithoutRun,
+            meerkat_core::PeerSendState::EndedUnfinished => Self::EndedUnfinished,
+            meerkat_core::PeerSendState::Superseded => Self::Superseded,
+            meerkat_core::PeerSendState::Coalesced => Self::Coalesced,
+            meerkat_core::PeerSendState::OutcomeUnknown => Self::OutcomeUnknown,
+            _ => return None,
+        })
+    }
+}
+
+impl From<PeerSendState> for meerkat_core::PeerSendState {
+    fn from(state: PeerSendState) -> Self {
+        match state {
+            PeerSendState::Queued => Self::Queued,
+            PeerSendState::Running => Self::Running,
+            PeerSendState::Finished => Self::Finished,
+            PeerSendState::RunFailed => Self::RunFailed,
+            PeerSendState::EndedWithoutRun => Self::EndedWithoutRun,
+            PeerSendState::EndedUnfinished => Self::EndedUnfinished,
+            PeerSendState::Superseded => Self::Superseded,
+            PeerSendState::Coalesced => Self::Coalesced,
+            PeerSendState::OutcomeUnknown => Self::OutcomeUnknown,
         }
     }
 }
@@ -2188,6 +2277,9 @@ impl From<meerkat_core::lifecycle::CoreApplyFailureCauseKind> for RuntimeApplyFa
                 Self::ExecutorInternal
             }
             meerkat_core::lifecycle::CoreApplyFailureCauseKind::Unknown => Self::Unknown,
+            meerkat_core::lifecycle::CoreApplyFailureCauseKind::RequestRefused => {
+                Self::RequestRefused
+            }
             _ => panic!(
                 "unsupported CoreApplyFailureCauseKind variant; update generated MeerkatMachine mirror"
             ),
@@ -2202,8 +2294,11 @@ impl From<&meerkat_core::lifecycle::CoreApplyFailureCause> for RuntimeApplyFailu
     /// answered by the session's build or by the reconfiguration before the
     /// turn, so nothing was applied, whatever kind the executor gave the
     /// failure. (A level refused inside a run is a failed run with its own
-    /// terminal, never an apply failure.) No kind is added for it, so the
-    /// executor's vocabulary and its text form stay as they are.
+    /// terminal, never an apply failure.) That refusal keeps the kind its
+    /// executor gave it, so what crosses a process boundary for it is as it
+    /// was. An executor that itself refuses a request before anything of it
+    /// ran says so with the kind `RequestRefused`, which is the same cause
+    /// for the machine.
     fn from(cause: &meerkat_core::lifecycle::CoreApplyFailureCause) -> Self {
         if matches!(
             cause.reason(),
@@ -2488,6 +2583,25 @@ pub enum LiveRefreshPublicStatus {
 pub enum LiveClosePublicStatus {
     #[default]
     Closed,
+}
+
+/// How the replay a live channel's close detached ended. A close can leave
+/// rows the member's held turn boundary deferred; the close's host realization
+/// replays them on a task of its own after the close result is recorded. The
+/// owner of that task reports its end here, once per replay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum LiveCloseReplayOutcome {
+    /// Every row the replay held was applied, or the close detached none.
+    #[default]
+    Clean,
+    /// The replay ran to its end, and the session refused at least one row:
+    /// that row is not in the transcript.
+    RowsUnrecorded,
+    /// The replay's owner went away before it reported an end (its task was
+    /// cancelled or panicked, or the close's realization failed after the
+    /// close was recorded). Nothing of it runs any more; whether every row
+    /// landed is not known.
+    Interrupted,
 }
 
 /// Closed classifier for live adapter commands whose queue acceptance backs a
@@ -3041,8 +3155,9 @@ pub enum LiveContextRowDisposition {
 }
 
 pub use meerkat_machine_schema::catalog::dsl::meerkat_machine::{
-    CompactionRequestVerdict, EmptyResumeRetirementVerdict, QueuedInputAbandonDisposition,
-    RetainedRunSettleVerdict, SessionResidencyOwner,
+    CompactionRequestVerdict, EmptyResumeRetirementVerdict, InputAcknowledgeDisposition,
+    NoActionReason, OperatorNoticePhase, QueuedInputAbandonDisposition, RetainedRunSettleVerdict,
+    SessionResidencyOwner,
 };
 pub use meerkat_machine_schema::catalog::dsl::meerkat_machine::{
     DurableRecoveryOwnership, LiveContextDeliveryReadiness, LiveContextPayloadAvailability,
@@ -3738,6 +3853,10 @@ pub enum InputAbandonReason {
     /// the host's resumed-run admission refused it, or the input was kept
     /// governed work whose controller client the host did not supply again.
     ResumeRefused,
+    /// The input was bound to a run that resumed after a restart and then
+    /// failed: the run's committed rounds may have carried the input out,
+    /// and the input ends with the run.
+    ResumedRunFailed,
 }
 
 impl From<&crate::input_state::InputAbandonReason> for InputAbandonReason {
@@ -3757,6 +3876,7 @@ impl From<&crate::input_state::InputAbandonReason> for InputAbandonReason {
             }
             crate::input_state::InputAbandonReason::RequeueExpired => Self::RequeueExpired,
             crate::input_state::InputAbandonReason::ResumeRefused => Self::ResumeRefused,
+            crate::input_state::InputAbandonReason::ResumedRunFailed => Self::ResumedRunFailed,
         }
     }
 }
@@ -3777,6 +3897,7 @@ impl InputAbandonReason {
             Self::ToolProcessInterrupted => "tool_process_interrupted",
             Self::RequeueExpired => "requeue_expired",
             Self::ResumeRefused => "resume_refused",
+            Self::ResumedRunFailed => "resumed_run_failed",
         }
     }
 }
@@ -3911,6 +4032,61 @@ pub enum AdmissionInputOriginKind {
     Flow,
     System,
     External,
+}
+
+/// What the run that started a background job holds for its work
+/// (`DeclareOperationStarterJob`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum StarterWorkKind {
+    #[default]
+    Unbound,
+    Retained,
+}
+
+/// The kind of end a background job's producer is about to apply to the
+/// job's operation (`SettleOperationStarterJob`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum StarterJobEndKind {
+    #[default]
+    Completed,
+    Failed,
+    Cancelled,
+    WorkerLost,
+    NeedsAttention,
+}
+
+impl From<meerkat_core::ops_lifecycle::StarterJobEndKind> for StarterJobEndKind {
+    fn from(kind: meerkat_core::ops_lifecycle::StarterJobEndKind) -> Self {
+        match kind {
+            meerkat_core::ops_lifecycle::StarterJobEndKind::Completed => Self::Completed,
+            meerkat_core::ops_lifecycle::StarterJobEndKind::Failed => Self::Failed,
+            meerkat_core::ops_lifecycle::StarterJobEndKind::Cancelled => Self::Cancelled,
+            meerkat_core::ops_lifecycle::StarterJobEndKind::WorkerLost => Self::WorkerLost,
+            meerkat_core::ops_lifecycle::StarterJobEndKind::NeedsAttention => Self::NeedsAttention,
+        }
+    }
+}
+
+/// Who applies a background job's end to the job's operation
+/// (`SettleOperationStarterJob`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum StarterJobEndApplier {
+    #[default]
+    LiveAttempt,
+    RecoveryPass,
+    CancelEntry,
+    StartCall,
+}
+
+impl From<meerkat_core::ops_lifecycle::StarterJobEndApplier> for StarterJobEndApplier {
+    fn from(applier: meerkat_core::ops_lifecycle::StarterJobEndApplier) -> Self {
+        match applier {
+            meerkat_core::ops_lifecycle::StarterJobEndApplier::LiveAttempt => Self::LiveAttempt,
+            meerkat_core::ops_lifecycle::StarterJobEndApplier::RecoveryPass => Self::RecoveryPass,
+            meerkat_core::ops_lifecycle::StarterJobEndApplier::CancelEntry => Self::CancelEntry,
+            meerkat_core::ops_lifecycle::StarterJobEndApplier::StartCall => Self::StartCall,
+        }
+    }
 }
 
 impl From<&crate::input::InputOrigin> for AdmissionInputOriginKind {

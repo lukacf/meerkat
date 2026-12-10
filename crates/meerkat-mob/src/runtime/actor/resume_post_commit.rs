@@ -205,7 +205,7 @@ impl MobActor {
         }
         let worker = tokio::spawn(action);
         let command_tx = self.command_tx.clone();
-        self.actor_io_tasks.spawn(async move {
+        self.spawn_work("resume_post_commit_member_observer", async move {
             let outcome = match worker.await {
                 Ok(result) => ResumePostCommitMemberOutcome::Settled(result),
                 Err(error) => ResumePostCommitMemberOutcome::OwnerLost(error.to_string()),
@@ -349,13 +349,34 @@ impl MobActor {
                     Ok(Some(plan)) if plan.realizes_without_a_turn() => {
                         let service = Arc::clone(&self.session_service);
                         let provisioner = Arc::clone(&self.provisioner);
+                        // The notification is injected into the
+                        // orchestrator's inbox: the object it goes to is
+                        // marked for the idle scan, looked up before and
+                        // after the injection.
+                        let idle_marks = Arc::clone(&self.idle_marks);
+                        let session_id = plan.session_id().clone();
                         self.spawn_resume_post_commit_member(
                             ResumePostCommitStep::OrchestratorNotification,
                             identity,
                             boxed_arm_future(|| async move {
-                                crate::runtime::builder::realize_planned_orchestrator_resume_notification(
+                                crate::runtime::idle_marks::note_session_inbox_handover(
+                                    &idle_marks,
+                                    provisioner.as_ref(),
+                                    &session_id,
+                                    crate::runtime::idle_marks::HandoverSite::ResumeNotification,
+                                )
+                                .await;
+                                let outcome = crate::runtime::builder::realize_planned_orchestrator_resume_notification(
                                     plan, service.as_ref(), provisioner.as_ref(),
-                                ).await
+                                ).await;
+                                crate::runtime::idle_marks::note_session_inbox_handover(
+                                    &idle_marks,
+                                    provisioner.as_ref(),
+                                    &session_id,
+                                    crate::runtime::idle_marks::HandoverSite::ResumeNotification,
+                                )
+                                .await;
+                                outcome
                             }),
                         );
                     }

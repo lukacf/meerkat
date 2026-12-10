@@ -563,6 +563,7 @@ async fn member_tools_that_were_never_bound_deny_every_call() {
         .expect("inline worker profile");
     let tools = super::super::tools::compose_external_tools_for_profile(
         profile,
+        &crate::build::MemberToolDiscovery::of_profile_alone(profile),
         &BTreeMap::new(),
         handle.clone(),
         None,
@@ -605,6 +606,7 @@ async fn the_binding_reaches_member_tools_through_a_gateway_and_a_composite() {
         .expect("inline worker profile");
     let member_tools = super::super::tools::compose_external_tools_for_profile(
         profile,
+        &crate::build::MemberToolDiscovery::of_profile_alone(profile),
         &BTreeMap::new(),
         handle.clone(),
         None,

@@ -6,6 +6,372 @@ All notable changes to the Python SDK are documented here.
 
 ### Added
 
+- `DecisionPresentation`, with `DecisionApproverAudience`,
+  `DecisionReviewerAudience` (the alias `DecisionAudience` names the two),
+  `DecisionCanonicalPart` and `DecisionPresentationLink`: what a host showed
+  of a durable decision, as a typed value. `MobHandle.decisions_present` and
+  `DecisionAttestation.presentation` take it beside the mapping they took
+  before; `to_dict()` gives the request object.
+  - `DecisionPresentation.from_rendering(rendering, audience=, channel_ref=,
+    message_ref=, at_ms=, link=None)` builds the presentation of a rendering
+    that was shown whole from the answer of `decisions_rendering`. The
+    answer's `subject_digest`, `max_part_bytes` and `parts` are carried over
+    as they are, and none of the three is taken beside the answer. It adds
+    nothing: an answer that holds no part builds a presentation that shows
+    none.
+  - The value is checked when it is built, before anything is sent, and
+    cannot be changed afterwards. A member of the wrong type raises
+    `TypeError`. An integer outside the width the request carries, a digest
+    that is not `sha256:` and 64 lowercase hex digits, an empty
+    `approver_id`, `reviewer`, `channel_ref`, `message_ref` or link
+    `reference`, and a `max_part_bytes` of `0` raise `ValueError`. The
+    message begins with the member at fault.
+  - The gateway decides the rest, as before, and answers with an `RpcError`:
+    the length and the characters of a text, the form of a reviewer's
+    principal key, and whether the presentation counts for the held decision
+    (`data["decision_refusal"]["kind"]`).
+  - A mapping is sent as it is, with none of these checks.
+
+### Changed
+
+- `DecisionAttestation.presentation` is typed
+  `DecisionPresentation | dict[str, Any] | None`. Passing a `dict` is
+  unchanged, and nothing changes at run time. Code that reads `presentation`
+  back from an attestation it built narrows it first, for example with
+  `isinstance(attestation.presentation, dict)`: without that a type checker
+  reports the read of a `dict` member.
+
+## 0.9.22
+
+### Added
+
+- `RunCompleted` and `TurnCompleted` gain an optional `usage` field.
+  `RunCompleted.usage` is the session's total to date, not this run's
+  share: a `CumulativeUsage` (`input_tokens`, `output_tokens` and the
+  optional `cache_creation_tokens`, `cache_read_tokens` and
+  `reasoning_tokens`). `TurnCompleted.usage` is that model call's counters:
+  a `TurnUsage`, which has the same counters and `accounting`, a
+  `ProviderTokenAccounting` (`provider`, `model`, `presented_tokens`,
+  `convention`, `aggregation`). The three types are exported.
+  - The two usage types are named as on the wire and are never equal. A
+    `CumulativeUsage` has no `accounting`.
+  - `usage` is `None` when the event carried none, and an optional counter
+    is `None` when it was not reported: neither is a zero.
+  - A supplied usage that does not fit is left out, with one warning for
+    that event on the `meerkat_meta` logger; the event keeps its other
+    fields. The SDK computes nothing.
+  - `usage` is the last field in each class, so existing positional
+    arguments and positional patterns keep their meaning.
+  - See the Meta changelog for what to add up and what not to.
+- `.agent_memory(distiller={...}, steward={...})` takes `guidance` in both
+  blocks: a deployment's text, at most 4096 bytes of UTF-8, on what belongs
+  in agent memory and what belongs in another system. The builder sends
+  the value as written; the gateway checks it at init and refuses a text
+  that is longer, empty, no string or holds a marker of its own section.
+  See the Meta changelog.
+- A review-by time on an agent's memory records: the time after which a
+  record is due for a second look. `remember_agent_memory` takes
+  `review_by_ms` (milliseconds since the Unix epoch).
+  `update_agent_memory` takes `review_by_ms` to set or move the time and
+  `clear_review_by=True` to clear it; an update that names neither keeps
+  the time as it is, and one that names both raises `ValueError` before
+  anything is sent. `AgentMemoryRecord`, `AgentMemoryUpdateResult` and
+  `AgentMemoryRecordMeta` carry `review_by_ms`, the time the record holds
+  (`None` where it holds none), so a recall and a manifest show it. The
+  record is written first and its time second: where the time could not
+  be stored the write stands, and `review_by_not_stored` on
+  `AgentMemoryRecord` and `AgentMemoryUpdateResult` says why, with
+  `review_by_not_stored_kind` as its token (`held`,
+  `storage_of_a_later_version`, `not_supported`, `refused` or `failed`; a
+  token of a newer gateway is kept as it is). A gateway that keeps no
+  review-by times ignores the param, and its answer names none of these
+  members.
+- `handle.list_agent_memory_verdicts(identity, *, realm=None, cursor=None, limit=None)`
+  reads the records of an identity that an open usage-audit verdict of the
+  memory steward stands against (`meta/agent_memory/verdicts`). It returns
+  an `AgentMemoryVerdictsPage`: `records`, each an
+  `AgentMemoryRecordUnderVerdict` (the record whole, its
+  `AgentMemoryRecordUsage` and its open `AgentMemoryVerdict`s), and
+  `next_cursor`, to pass back as `cursor`. A verdict's `rationale` is
+  model-written text over transcripts that can hold untrusted content.
+- `handle.keep_agent_memory(identity, record_id, *, reason, resolver=None, realm=None)`
+  answers that a record is kept (`meta/agent_memory/keep`), recorded as the
+  application's or, with `resolver="member"`, as the identity's. It returns
+  an `AgentMemoryKeepResult`: `record_id`, `memory_id`, `kept`, `settled`
+  and `not_applied`.
+  - A keep recorded as the identity's is not applied while what that
+    identity writes is held for review: `kept` is `False`, nothing is
+    settled and `not_applied` is an `AgentMemoryKeepNotApplied` (`kind`,
+    `reason`). The application's keep is always applied.
+  - `kind` is `"writes_held"`. The kinds may grow: a `kind` this SDK does
+    not know is kept as it came, and its keep was not applied either.
+  - An answer that says both `kept` and `not_applied` is refused.
+  - The six types are exported.
+- The time limit of a host tool call is readable and its cut is typed.
+  `MetaRuntime.host_tool_call_time_limit_ms` is the limit the gateway
+  advertised (120000 with the stock gateway; `None` from a gateway that
+  advertises none). A tool handler that declares a `call` parameter receives
+  a `HostToolCall`: `tool`, `time_limit_ms` (what the call had left when the
+  gateway sent it) and `cut`. When the gateway tells the host that it
+  stopped waiting for a call (`callback/call_tool/cut`), the SDK sets
+  `call.cut` (a `HostToolCallCut`: `reason`, `limit_ms`), cancels the
+  handler's task, logs one warning and sends no answer; a handler without a
+  `call` parameter is cancelled the same way. The SDK's own 125-second wait
+  for a handler stays as the backstop under a gateway that tells of no cut,
+  and sets `call.cut` with the reason `host_completion_deadline`.
+  `HostToolCall` and `HostToolCallCut` are exported.
+
+- `identities.launch_preview()` reads what the next start of the mob would
+  do with each agent of the launch's roster, without starting anything
+  (`meta/identity/launch_preview`). It returns a `LaunchPreview`:
+  `identities`, one `LaunchPreviewAgent` per agent in name order (`name`,
+  `change`, `role`, `session`), and `revision`, the revision of the mob's
+  stored definition (`None` for a Console caller that is no administrator
+  of the access configuration, and for a mob whose store holds no
+  definition). A `LaunchChange` carries `kind` (`create`, `keep`,
+  `change_role`, `refused` or `unknown`), `reason` and `detail`, a sentence
+  a person can read; a `LaunchRole` carries `stored` and `requested`; a
+  `LaunchSession` carries `state` (`resumable`, `fresh`, `unrestorable` or
+  `unknown_until_launch`), `reason` and `detail`. The four vocabularies are
+  closed and checked against the gateway's own: `LAUNCH_CHANGE_KINDS`,
+  `LAUNCH_CHANGE_REASONS`, `LAUNCH_SESSION_STATES` and
+  `LAUNCH_SESSION_REASONS`. The preview promises nothing about a later
+  start, and it names the listed agents only: a stored agent the roster no
+  longer lists is not in it. The call takes no roster. A candidate launch
+  answers it too; it wakes no agent and writes nothing.
+- `MobHandle.hosts()`, `MobHandle.bind_host(descriptor)` and
+  `MobHandle.revoke_host(host_id)` list, bind and revoke the member hosts
+  (`rkat mob host`) of a running mob (`meta/mob_hosts/list`,
+  `meta/mob_hosts/bind` and `meta/mob_hosts/revoke`), on the handle of the
+  launch's mob and on the handle of a named mob. The mob is not recreated
+  and its agents keep their sessions. They need a gateway that serves the
+  three methods.
+  - `hosts()` returns a `MobHostStatus` for each host a bind was started
+    for: `host_id`, `bind_phase` (`"bound"` or `"requested"`, also
+    `MOB_HOST_BIND_PHASE_BOUND` and `MOB_HOST_BIND_PHASE_REQUESTED`),
+    `bound`, `materialized_member_count`, and for a bound host `endpoint`,
+    `authority_epoch`, `capabilities` (a `MobHostCapabilities`) and what
+    the mob observed of it (`control_reachability`, `last_seen_ms`,
+    `freshness_reason`).
+  - `bind_host` takes the object of the binding descriptor file the member
+    host wrote and returns a `MobBindHostResult` (`host_id`, `capabilities`,
+    `authority_epoch`); `host_id` is the `placement` of an agent to be
+    placed on the host. `revoke_host` returns a `MobRevokeHostResult`
+    (`host_id`, `released_members`).
+  - The descriptor holds the host's one-time bootstrap token. It is sent
+    once, in the bind request, and nothing of it is kept or quoted: no
+    attribute, no cache, no log record, no exception.
+  - What the mob answers is raised as the `RpcError` the gateway answered,
+    with the mob's code, data and message: `-32026` with the host named
+    when the request made no connection to the host's address, `-32602`
+    when the host rejected the bind, `-32028` when the host has since ended
+    the binding the mob's entry names. The mob keeps running after each. A
+    candidate launch's refusal of a bind or a revoke is raised as
+    `AnnouncementRefusedError` (`candidate_launch`).
+  - `MobHostOutcomeUncertainError` (an `RpcError`, `-32602` with data
+    `kind` `MOB_HOST_OUTCOME_UNCERTAIN_KIND`) is raised when the host's
+    address took a bind or a revoke and no usable answer came: the outcome
+    is not known, and the mob's actor has stopped until the gateway is
+    started again. It has `command`, `host_id` and `actor_stopped`.
+  - The transport waits at least 90 seconds for the answer of a bind and
+    150 for that of a revoke.
+- `DecisionFieldInvalidError`: `gating_answer()`, `gating_dismiss()` and
+  `gating_acknowledge()` raise it when the gateway refuses a request for an
+  open question set or alert that is at fault in one field (`-32602` with
+  data `kind` `decision_field_invalid`). `field` names the field (one of
+  `DECISION_FIELD_NAMES`), `question_id` the question an `answer` belongs
+  to (`None` for every other field), and `reason` the rule the field breaks
+  (one of `DECISION_FIELD_REASONS`). Nothing was decided or recorded:
+  correct the field and call again with the same `pending_id`. It is an
+  `RpcError` with the same code and message, so code that catches
+  `RpcError` is unaffected. Both vocabularies are closed and the error is
+  raised only for a field and a rule of them: a gateway that names another,
+  and a gateway that does not name fields yet, raise the plain `RpcError`
+  with the gateway's `data` kept. A set or an alert that is no longer open
+  names no field and raises as before.
+
+### Changed
+
+- `agent_memory`: a stage (`distiller`, `steward`, `hygienist`) that is
+  given `max_output_tokens` and `maxOutputTokens` with different values is
+  refused with a `ValueError` (`agent_memory <stage> got max_output_tokens
+  and maxOutputTokens with different values`). Such a call passed until
+  now, and `max_output_tokens` won without a word. The same value under
+  both spellings is forwarded, and either spelling alone is forwarded as
+  before.
+
+## 0.9.21
+
+A gateway with the next-run instruction change answers `applies_at_next_run`
+for models that accept system instructions only in the leading prefix.
+The SDK still accepts `applies_after_compaction` from an older gateway.
+
+### Added
+
+- `identities.tools(name=None, *, profile=None)` reads an agent's tools
+  (`meta/identity/tools`): the tools of the agent `name`, of a profile
+  alone, or of the agent as it would stand on a profile. It returns an
+  `AgentToolsPage`: `profile`, `spec_digest`, `spec_revision`,
+  `can_change` with `change_refusal`, `access_configured` (`False` where
+  nobody can add a tool until the host lists an administrator), `removal`
+  (`not_supported`) and `units`, one `AgentToolUnit` per tool family. A
+  unit carries `kind`, `id`, `preset`, `override`, `resolved`
+  (`AgentToolResolved`: `state`, `lock`), `active` (`AgentToolActive`:
+  `state`, `source`, `as_of_ms`), `usable` (`AgentToolUsable`: `state`,
+  `reason`), `switchable` (`AgentToolSwitchable`: `enable`, `disable`,
+  `reason`: which of the family's switches a change by the caller may
+  store), `grants`, `tools` (the family's tools the agent's member has
+  mounted) and `entries`, one `AgentToolEntry` per tool of the family:
+  `name`, `title`, `description`, `profile` (`on`, `off`, `not_known`),
+  `stored` (`add` or `None`) and the two `AgentToolChoice` values `add` and
+  `hand_back` (`allowed`, `reason`). A page's `change_refusal` is an
+  `AgentToolsChangeRefusal` (`kind`, `feature`, `change`). The read wakes
+  no agent and writes nothing.
+
+- `AGENT_TOOL_REASONS` is the closed vocabulary of an `AgentToolChoice`'s
+  `reason` (ten tokens). A reason of a gateway newer than this SDK is kept
+  as its token, and `AgentToolChoice.known_reason` is `False` for it.
+
+- The SDK sends no choice of tools. `identities.create` and
+  `identities.update` have no member for an agent's stored tools, so an
+  update leaves them as they are.
+
+- `IdentityChangePlan.tools_outcome`: on the plan of a change that also
+  changes or carries an agent's tools, what the host's rules for a change
+  of tools gave by themselves (`allow`, `require_approval`; advisory, a
+  value of a newer gateway is kept as its text). `outcome` is then the
+  stricter of the two and `change` stays the class. It is `None` on a plan
+  with no tools in it and on the plan of an update of tools alone, whose
+  `change` is `tools`.
+
+## 0.9.20
+
+### Added
+
+- Alerts: `MobHandle.gating_alerts()` lists the open alerts agents raised
+  with `alert_user` (`meta/gating/alerts`) as `GatingAlert` (`pending_id`,
+  `origin`, `text`, `created_at_ms`, `deadline_at_ms`, `subject_digest`).
+  `MobHandle.gating_acknowledge(pending_id, *, approver_id,
+  presented_digest)` acknowledges one through `meta/gating/decide` and
+  returns a `GatingAlertResult` (`pending_id`, `kind`, `outcome`,
+  `decided_at_ms`), whose `acknowledged` is true only for kind `alert` with
+  outcome `acknowledged`. An alert takes no other decision: no call rejects
+  or dismisses one. `gating_pending()` and `gating_questions()` do not list
+  alerts. A gateway older than alerts answers method not found.
+- Agent memory: `record_id`, the id that names a record across its updates
+  (`memory_id` names one version and changes with every update). With a
+  gateway of this release and the bundled SQLite store, `AgentMemoryRecord`,
+  `AgentMemoryRecordMeta`, `AgentMemoryUpdateResult` and
+  `AgentMemoryForgetResult` carry `record_id` (`None` when the gateway does
+  not answer it). `MobHandle.update_agent_memory`, `forget_agent_memory` and
+  `recall_agent_memory` take `record_id=`: an update edits the record's
+  active version and a forget forgets the record, whichever version's id is
+  given; a recall reads that one record. Pass `None` as the `memory_id`
+  argument to name the record by `record_id` alone; a call that names
+  neither raises `ValueError` before anything is sent. A call that names two
+  different records is refused by the gateway (`-32602`, `data.kind`
+  `memory_target_mismatch`), which arrives as the SDK's RPC error. Calls
+  that pass `memory_id` as before are sent and answered as before.
+- `runtime.mobs.standing(mob_id)` (`meta/mobs/standing`): whether a mob of
+  the host is idle, busy, or not known to be either, as a `MobStanding`
+  (`mob_id`, `standing`, `reason`, `causes`, `counts`, `composed`, and the
+  properties `is_idle` and `known_standing`). `is_idle` is true for the word
+  `idle` and for no other; an `unknown` names its `causes`. A standing word
+  or a cause this SDK does not list is kept as it was sent and is never
+  idle. `composed` (`MobStandingComposed`: `own_standing`, `own_causes`) is
+  present when the host composed the answer over the mobs the mob's members
+  own, and holds what the mob said by itself; its causes are not causes of
+  the answer.
+  `MOB_UNKNOWN_CAUSES` lists `members_not_visible`: the one cause of the
+  answer a Console gives, for a loaded mob, a caller who is no administrator
+  of its access configuration (`unknown`, no counts). New names:
+  `MobStanding`, `MobStandingCounts`, `MobStandingComposed`, `MOB_STANDINGS`,
+  `MOB_STANDING_REASONS`, `MOB_UNKNOWN_CAUSES`, `MOB_STANDING` and
+  `supports_mob_standing`. The call needs a gateway that lists the feature
+  capabilities `hosted_mobs` and `mob_standing` (a gateway of this release),
+  as the
+  stdio gateway does where it serves the hosting calls; without either the call raises
+  `CapabilityUnavailableError` and sends nothing.
+- `WorkGraphTargetsNotRead`: the `targets_not_read` member of a WorkGraph
+  write's answer, typed. `workgraph_claim`, `workgraph_release`,
+  `workgraph_close`, `workgraph_block`, `workgraph_add_evidence` and
+  `workgraph_escalate_policy` return a `WorkGraphItem` whose new optional
+  `targets_not_read` is set when the write committed and the item's
+  finish-by target could not be read after it; `workgraph_goal_confirm` and
+  `workgraph_goal_request_close` carry it on `WorkGraphGoalResult`. The item
+  then has no `finish_by`, and that does not say it has none: read it with
+  `workgraph_get`, and do not repeat the write. A gateway that does not
+  answer the member leaves it `None`, and an item that is read never carries
+  it.
+- `MobStanding.members_standing` (`MobMembersStanding`: `standing`,
+  `causes`, `members_read`, and the property `is_idle`): the standing of the
+  members a Console caller's rules show it by the roster's own record, which
+  a caller who is no administrator reads beside the mob's word, for a mob
+  that is loaded and for one that is not, with the same answer (after a
+  restart of the host, for a mob beside the launch mob, only once the mob
+  has been loaded; the RPC reference names the limits). `busy` when
+  one of them has work of its own, `idle` when each of them was read quiet
+  in turn, `unknown` with `causes` when one could not be read. A member of
+  which the record does not say who seated it is decided closed, so a
+  caller under a deny keyed on a role, a label or an agent is not given its
+  standing. It is `None` for the host, for an administrator and for a
+  caller shown no member. A word this SDK does not list is kept as it
+  was sent and is never idle. New name: `MobMembersStanding`.
+
+- Urgent notices. `MetaRuntime.send(..., idempotency_key=..., notice="urgent")`
+  makes a keyed send the operator's urgent notice: the member's next turn
+  takes it before every other queued input. `IdentityAgentHandle.send` and
+  `MobHandle.send_identity` take the same keyword. A notice needs a key and
+  does not combine with `handling_mode="steer"`; both are refused with
+  `ValueError` before any call. `input_facts(identity, session_id, input_id)`
+  on the runtime and the mob handle, and `input_facts(session_id, input_id)`
+  on the agent handle, read `meta/input_facts`: an `InputFactsResult` whose
+  `facts` is `None` when the session holds no such input, and otherwise an
+  `InputFacts` with the two facts `notice` and `acknowledged`, each an
+  `InputFact` (`state`, `at`, `raw`). A state this SDK does not know is kept
+  as sent, a fact the answer does not carry reads `not_known`, and an added
+  member never fails the read. A gateway that does not advertise
+  `meta/input_facts` would send a notice as ordinary work, so the notice is
+  refused there with `CapabilityUnavailableError` before anything is sent.
+
+### Changed
+
+- `MetaRuntime.on_decision_notice(handler)`: with a stdio gateway of this
+  release the handler is called for an open durable decision without a
+  `MobHandle.decisions_list` call: once when the gateway's runtime opens the
+  decision, or once when the connection starts for a decision already open.
+  A question set a member asked (`kind` `ask_user.questions`) arrives this
+  way; read it with `MobHandle.gating_questions`. That read returns it on a
+  launch with a roster only: on a launch without one a set already in the
+  store is still noticed and still listed by `decisions_list`, while
+  `gating_questions` returns no set and `gating_answer` is refused, so such
+  a notice is not a readable question. A list still writes its
+  own notice, so a host with a handler that also lists is called with
+  `held` twice for one decision. A `held` notice that arrives before a
+  handler is registered is no longer dropped: the SDK keeps one per
+  decision, for the newest 1024 decisions, and calls the handler with them
+  when it registers; a `presented` notice is not kept. Register the handler
+  from the runtime's running event loop: registered where no loop runs, it
+  receives the kept notices only before the next notice that arrives. A
+  host that registers no handler sees no change. See Changed and Upgrade
+  notes in Meta's changelog.
+- `DispatchInput.connector` accepts the keyword `idempotency_key` beside
+  `correlation_id`, so a keyed connector input can be built with the helper.
+  The helper builds what it is given and checks nothing; a dispatch that
+  carries one of the two keys without the other is refused by the gateway,
+  as before.
+- `DeferredIdentity.reason` has a new value, `"mob_stopped"`: a candidate
+  launch whose stored mob reads stopped defers every identity of its roster
+  with it, since the roster was not weighed against a mob the candidate does
+  not lift; the authoritative launch lifts the mob and applies the roster.
+  The field is a string and a value the SDK does not know was always kept as
+  sent, so no code changes; the docstring names the value. See Added and
+  Fixed in Meta's changelog.
+
+## 0.9.19
+
+### Added
+
 - Python identity results can be narrowed by their `outcome` string. For
   example, after `if state.outcome == "refused":`, mypy and pyright know
   that `state.refusal` is available on the result of `identities.operation()`.

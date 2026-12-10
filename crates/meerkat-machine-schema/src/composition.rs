@@ -3650,11 +3650,60 @@ fn literal_matches_type(schema: &MachineSchema, expr: &Expr, ty: &TypeRef) -> bo
                     && literal_matches_type(schema, value, value_ty)
             })
         }
+        // A structural record (a named type bound as a struct of typed
+        // fields, such as an owner key) has no literal of its own. A
+        // populated map literal stands for one where its keys are exactly
+        // the record's field names and each value matches its field: the
+        // generated model renders it as the TLC function
+        // `"field" :> value @@ ...`, which TLC reads as that record.
+        (Expr::MapLiteral(entries), TypeRef::Named(name)) => {
+            record_literal_matches_named_type(schema, name, entries)
+        }
         (Expr::SeqLiteral(items), TypeRef::Seq(inner)) => items
             .iter()
             .all(|item| literal_matches_type(schema, item, inner)),
         _ => false,
     }
+}
+
+/// Whether `entries` spell one value of the structural record `name`: one
+/// entry per field of the record, keyed by the field's name as a string
+/// literal, each value a literal of that field's shape (a string, a value
+/// of a named type, or `None`/`Some` of one for an optional field). An
+/// entry too many, too few or twice, and a name that is no record, do not
+/// match.
+fn record_literal_matches_named_type(
+    schema: &MachineSchema,
+    name: &NamedTypeId,
+    entries: &[(Expr, Expr)],
+) -> bool {
+    let Some(RustTypeAtom::TypePathStruct { fields, .. }) =
+        schema.named_type_binding(name).map(|binding| &binding.rust)
+    else {
+        return false;
+    };
+    entries.len() == fields.len()
+        && fields.iter().all(|field| {
+            let mut values = entries.iter().filter_map(|(key, value)| match key {
+                Expr::String(key) if key == field.name.as_str() => Some(value),
+                _ => None,
+            });
+            let (Some(value), None) = (values.next(), values.next()) else {
+                return false;
+            };
+            match (&field.atom, value) {
+                (crate::identity::TypePathStructFieldAtom::String, Expr::String(_)) => true,
+                (crate::identity::TypePathStructFieldAtom::Named(inner), value) => {
+                    literal_matches_type(schema, value, &TypeRef::Named(inner.clone()))
+                }
+                (crate::identity::TypePathStructFieldAtom::OptionalNamed(_), Expr::None) => true,
+                (
+                    crate::identity::TypePathStructFieldAtom::OptionalNamed(inner),
+                    Expr::Some(value),
+                ) => literal_matches_type(schema, value, &TypeRef::Named(inner.clone())),
+                _ => false,
+            }
+        })
 }
 
 fn bool_literal_matches_named_type(schema: &MachineSchema, name: &NamedTypeId) -> bool {
@@ -4019,5 +4068,71 @@ mod map_literal_tests {
             !route_literal_expr_allowed(&non_literal),
             "entries are literals"
         );
+    }
+
+    /// A structural record has no literal of its own: a witness spells one
+    /// (an owner key, to put a claimed item under an order) as a map
+    /// literal of exactly the record's fields, each value of its field's
+    /// shape.
+    #[test]
+    fn a_map_literal_of_a_records_fields_is_a_literal_of_that_record() {
+        let schema = crate::catalog::canonical_machine_schemas()
+            .into_iter()
+            .find(|schema| schema.machine.as_str() == "WorkGraphLifecycleMachine")
+            .expect("the canonical work item machine");
+        let owner_key = TypeRef::Named(
+            crate::identity::NamedTypeId::parse("WorkOwnerKey").expect("a named type slug"),
+        );
+        let record = |entries: &[(&str, Expr)]| {
+            Expr::MapLiteral(
+                entries
+                    .iter()
+                    .map(|(key, value)| (text(key), value.clone()))
+                    .collect(),
+            )
+        };
+
+        let key = record(&[("kind", text("Principal")), ("id", text("alpha"))]);
+        assert!(route_literal_expr_allowed(&key));
+        assert!(literal_matches_type(&schema, &key, &owner_key));
+        // The order of the entries is not the record's.
+        let reordered = record(&[("id", text("alpha")), ("kind", text("Principal"))]);
+        assert!(literal_matches_type(&schema, &reordered, &owner_key));
+
+        for (what, literal) in [
+            ("a field too few", record(&[("kind", text("Principal"))])),
+            (
+                "a field the record does not have",
+                record(&[
+                    ("kind", text("Principal")),
+                    ("id", text("alpha")),
+                    ("seat", text("one")),
+                ]),
+            ),
+            (
+                "another field in place of one",
+                record(&[("kind", text("Principal")), ("name", text("alpha"))]),
+            ),
+            (
+                "a kind that is no value of the field's type",
+                record(&[("kind", text("Nobody")), ("id", text("alpha"))]),
+            ),
+            (
+                "a number for a string field",
+                record(&[("kind", text("Principal")), ("id", Expr::U64(1))]),
+            ),
+        ] {
+            assert!(
+                !literal_matches_type(&schema, &literal, &owner_key),
+                "{what}"
+            );
+        }
+        // A string alone is no record, and a record literal is no value of
+        // a named type that is no record.
+        assert!(!literal_matches_type(&schema, &text("alpha"), &owner_key));
+        let owner_kind = TypeRef::Named(
+            crate::identity::NamedTypeId::parse("WorkOwnerKind").expect("a named type slug"),
+        );
+        assert!(!literal_matches_type(&schema, &key, &owner_kind));
     }
 }

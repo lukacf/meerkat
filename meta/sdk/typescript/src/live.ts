@@ -13,7 +13,7 @@ const EXECUTION_MODE_CAPABILITIES: Readonly<Record<LiveExecutionMode, string>> =
   client_context: LIVE_EXECUTION_CLIENT_CONTEXT_V1,
 };
 /**
- * Public Live (`gpt-live-1`) client-context execution profile served by a
+ * Public Live (`gpt-live-1.1`) client-context execution profile served by a
  * gateway registered through `runtime_options.openai_live`. Callers select it
  * through `live/open { execution_identity: { version: "v1", profile_id } }`.
  */
@@ -32,10 +32,10 @@ export interface LiveAuthBindingRef {
 }
 
 /**
- * Public OpenAI Live (`gpt-live-1`) host registration
+ * Public OpenAI Live (`gpt-live-1.1`) host registration
  * (`runtime_options.openai_live` or `runtime_options.console_voice`, selected
  * by the builder method). The gateway fixes the execution identity
- * (provider OpenAI, model `gpt-live-1`, this configured API-key binding); the
+ * (provider OpenAI, model `gpt-live-1.1`, this configured API-key binding); the
  * host names only the principal, realm, binding, voice, and optional trusted
  * session instructions. Requires a gateway compiled with `openai-live`.
  */

@@ -145,6 +145,58 @@ pub async fn preflight_messages_for_durable_fork(
     Ok(())
 }
 
+/// Give the store `to` every image the messages of a transcript branch
+/// refer to that it does not hold, read from the store `from`.
+///
+/// A branch whose session reads another blob store than its source's is
+/// given its images there before its session row is committed. Call it
+/// after [`preflight_messages_for_durable_fork`] on `from`: every reference
+/// is then a content address `from` holds. Each image is read under the
+/// fork bound, stored through the receipt-grade verifier and must come back
+/// under the reference the message carries. Nothing is taken out of `from`
+/// and no message is rewritten.
+pub async fn copy_messages_blobs_for_durable_fork(
+    from: &dyn BlobStore,
+    to: &dyn BlobStore,
+    messages: &[Message],
+) -> Result<(), crate::ImageBlobIntegrityError> {
+    // The user, tool result and system notice images, and the images of
+    // assistant blocks: what the preflight verifies.
+    let mut blob_ids = collect_blob_ids_from_messages(messages);
+    for message in messages {
+        if let Message::BlockAssistant(assistant) = message {
+            for block in &assistant.blocks {
+                if let crate::AssistantBlock::Image { blob_ref, .. } = block {
+                    blob_ids.insert(blob_ref.blob_id.clone());
+                }
+            }
+        }
+    }
+    let max_encoded_bytes = MAX_DURABLE_FORK_IMAGE_BYTES.div_ceil(3).saturating_mul(4);
+    for blob_id in blob_ids {
+        if to.exists(&blob_id).await? {
+            continue;
+        }
+        let payload = from
+            .get_with_encoded_limit(&blob_id, max_encoded_bytes)
+            .await?;
+        let stored = crate::ensure_stored_image_blob(
+            to,
+            &payload.media_type,
+            &payload.data,
+            MAX_DURABLE_FORK_IMAGE_BYTES,
+        )
+        .await?;
+        if stored.blob_ref.blob_id != blob_id {
+            return Err(crate::ImageBlobIntegrityError::BlobIdentityMismatch {
+                expected_blob_id: blob_id,
+                actual_blob_id: stored.blob_ref.blob_id,
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Maximum decoded user-image bytes hydrated into a realtime provider
 /// projection at once.
 ///

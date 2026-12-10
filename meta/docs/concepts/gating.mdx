@@ -71,6 +71,27 @@ If both `approval_recipient` and `approval_channel` are present, the runtime res
 
 The stock gateways (`meta_gateway` and `rpc_gateway`) keep that state in the realm's metadata store themselves, as does a runtime built with `UnifiedRuntimeBuilder::keep_gating_state(true)`: they restore it before anything evaluates a gating action, and write it after every change and at shutdown, so pending entries and the audit survive a restart. It is as durable as the store: a state directory or a host store realm keeps it across restarts (`rpc_gateway` with `persistent_state`, and `meta_gateway` with `persistent_sessions: true`, keep it in the state directory's metadata store), while a launch without one keeps its metadata in memory, and so its gating state. The writes follow the changes they record, so a crash can lose the last ones. A stored state that cannot be read or restored is logged and left as it is, and that process keeps gating in memory only. A host that persists the snapshot itself leaves `keep_gating_state` off: an owner restores only once. `meta/gating/audit` reports which applies as `retention` (`durable` or `process`).
 
+**Candidate gateways.** Here *candidate* means a gateway running with
+`mob_composition.authority = "candidate"` against the shared state. It is
+not a software release candidate, and previewing a stopped mob does not
+select this mode.
+
+In Meta 0.9.22, a candidate reads the stored approval state
+without writing it, including at shutdown. Its pending list and audit show
+that snapshot: an overdue request can still appear pending until the
+authoritative gateway processes its timeout. The candidate also leaves the
+shared mob event cursor and stored idle-retire opt-ins untouched. These
+limits apply to those records, not to every operation on the state directory.
+
+Send `meta/gating/evaluate` to the authoritative gateway. A candidate
+refuses that RPC in **every** risk tier with `-32047` (`candidate_launch`);
+it also refuses `meta/gating/decide` and `meta/gating/withdraw`. A Rust host
+evaluating directly in the candidate process instead gets an unrecorded
+`safe_draft` with fallback reason `candidate_launch`, not an approval.
+In 0.9.21, the candidate RPC refused only R3 evaluations with an approval
+route; other evaluations could change shared state. Authoritative evaluation
+is unchanged.
+
 The TypeScript and Python `GatingPendingEntry` projections retain the requested approver, notification recipient and channel, optional route and delivery references, deadline, rationale, and the recorded origin (identity, the identity's mob as `mob_id` when it is not the default mob, and optional conversation and interaction). Their `GatingAuditEntry` projections keep the owner's `pending_id` and event `detail` as returned. The console shows the requested approver separately from the actor. Missing optional fields remain unknown; the actor is never substituted for the approver. Route and delivery IDs are notification references, not confirmation of receipt, a human decision, or action execution.
 
 These fields describe the existing Meta gating owner. They do not install a native model reviewer or create action-bound native consent. A host approval surface must authenticate and map the deciding principal; displaying or submitting a requested approver string does not authenticate that principal.
@@ -123,7 +144,7 @@ Escalation goes to a configured successor approver. Withdrawing the original pen
 }
 ```
 
-Approval by the original `actor_id` is rejected. When `requested_approver` is set, every decision must come from that approver. Escalation creates a successor pending entry and returns its ID in `next_pending_id`; routing is described above.
+Approval by the original `actor_id` is rejected. When `requested_approver` is set, every decision must come from that approver: a decision made as another id is refused and changes nothing, over stdio with `-32602` (in Meta 0.9.22 with `data.kind` `approver_mismatch`). Escalation creates a successor pending entry and returns its ID in `next_pending_id`; routing is described above.
 
 ## Withdrawal
 
@@ -161,7 +182,7 @@ The current runtime writes these event types:
 - `timeout_fallback`
 - `request_withdrawn`
 
-The audit log and pending queue are bounded runtime collections. They are not the unified event stream. They survive a restart where the runtime keeps the gating state (see [Pending approval](#pending-approval)).
+The audit log and pending queue are bounded runtime collections: each keeps its newest 512 entries. A pending request raised while 512 already wait drops the oldest one without a decision, an audit row or a notice, so that request can no longer be decided (a decision of it answers an unknown id). They are not the unified event stream. They survive a restart where the runtime keeps the gating state (see [Pending approval](#pending-approval)).
 
 
 ### Reading audit changes
@@ -203,6 +224,39 @@ sets are read with [`meta/gating/questions`](/api/rpc#meta%2Fgating%2Fquestions)
   a set is answered as an id that is not pending; a set of a member private
   to someone else is not listed to anyone else. Over the SDK transport the
   embedding host names `approver_id`, as for every `meta/gating/decide`.
+- **How an embedding host hears of a set.** On **Meta 0.9.19**, register
+  the decision notice handler and call `meta/decisions/list` to receive
+  notices for open sets. Waiting for the handler alone will not discover
+  a new question. A list writes a `held` notice for each open decision of
+  the page this connection has not noticed yet (a decision that waits for
+  a person and that the stdio operator may decide gets a `presented` notice
+  instead, also where it was noticed `held` before), so register the handler
+  before the first list on a
+  connection: a `held` notice missed there is not sent again on that
+  connection, and neither is a `presented` notice once its presentation is
+  recorded; a list on a new connection notices the
+  decision again. In the **development version**, the stdio gateway writes a
+  `meta/decisions/notice` with `event` `held` and `kind`
+  `ask_user.questions` when a set is held, and once for each set still open
+  when the gateway starts again, with no list call. A host registers a
+  handler (`on_decision_notice` in Python, `onDecisionNotice` in
+  TypeScript), reads the set with `meta/gating/questions` and answers it
+  with `meta/gating/decide`. See
+  [Notices on the stdio gateway](/api/rpc#notices-on-the-stdio-gateway).
+- **A launch needs a roster to serve questions.** A gateway serves its
+  agents' questions (it holds what they ask, lists the sets with
+  `meta/gating/questions` and takes their answers with
+  `meta/gating/decide`) only on a launch with a roster. On a launch
+  without one an `ask_user` call answers `no_human_surface` and holds
+  nothing. A question set that is already in such a launch's store (held
+  by an earlier launch with a roster over the same state directory, or by
+  another process on the store) is still noticed, with a genuine
+  `meta/decisions/notice`, and still listed by `meta/decisions/list`; but
+  `meta/gating/questions` returns no set and `meta/gating/decide` refuses
+  its id as one that is not pending. A host must not treat such a notice
+  as a readable question: the notice says that the decision is open in
+  the store, and the questions read says whether this launch can read and
+  answer it.
 - **Answering.** `meta/gating/decide` with the set's `pending_id`, the
   `presented_digest` the set was shown with and `decision` `approve` plus
   `answers` answers it; `reject` dismisses it; `escalate` is refused. A
@@ -218,6 +272,20 @@ sets are read with [`meta/gating/questions`](/api/rpc#meta%2Fgating%2Fquestions)
   deadline passed as the decision was applied) or `not_eligible`. Nothing
   is decided, and the Console says each in words: on the set's card, or,
   for `not_open` and `expired`, in the one line that replaces the card.
+- **Correcting one field.** An answer that is at fault in one field does
+  not end the request and does not have to be started again. The decide
+  is refused `-32602` with `data.kind = "decision_field_invalid"`, the
+  field in `data.field` (for one question's answer,
+  `{"name": "answer", "question_id": "..."}`) and the rule it breaks in
+  `data.reason` (`unknown_choice`, `free_text_too_long`, ...). Nothing is
+  recorded on the decision for the attempt, the set stays open as it was
+  held, and the same `pending_id` takes the corrected answer; the agent is
+  told once, with the answers that were taken. The Console marks the
+  question to correct on the set's card, keeps what the person picked and
+  wrote, and sends the corrected reply from the same card. A set that is no
+  longer open, a person who may not decide and a candidate launch are
+  refused in their own ways and name no field. See
+  [Correcting a field](/api/rpc#correcting-a-field).
 - **How a set ends.** The agent receives one of `answered`, `dismissed`,
   `timed_out` (nobody answered before the deadline) or `withdrawn` (the host
   or an administrator ended it). A free-text answer is the person's own
@@ -227,9 +295,24 @@ sets are read with [`meta/gating/questions`](/api/rpc#meta%2Fgating%2Fquestions)
   Console can identify no person (it requires no sign-in and has no access
   control with a trusted token issuer) or takes no changes (a read-only
   Console); when the gateway keeps no durable decisions (a launch without a
-  persistent state directory); on a candidate launch; and when no answer
-  can be routed back to the asker, as for a member of a mob other than the
-  runtime's own (a sub-mob an agent created, for one).
+  persistent state directory); on a launch without a roster; on a
+  candidate launch; and when no answer can be routed back to the asker, as
+  for a member of a mob other than the runtime's own (a sub-mob an agent
+  created, for one).
+- **When the Console admits nobody.** A Console that requires sign-in and
+  trusts no signing key refuses every caller. That is what a launch gets
+  with neither `auth_config` nor `console_require_app_auth = false`, the
+  SDKs' default. No person can answer a set in such a Console. Where a set
+  is held at all (the cases above still answer `no_human_surface`, a launch
+  without a persistent state directory or without a roster among them),
+  the call still answers
+  `asked` and the set is held, because the embedding host can read and
+  answer it over the SDK transport (`meta/gating/questions`,
+  `meta/gating/decide`). The result's `note`, which the asking agent's model
+  reads, says so there: it names the Console that cannot answer, the
+  embedding host that may, and the deadline `answer_by`, after which the
+  result is `timed_out`. It does not say that a person is being asked. The
+  gateway's start warning for such a Console names the same consequence.
 - **A member with its own `ask_user`.** A member whose build already has a
   tool named `ask_user` among its external tools (the tools its host
   supplies to the build) keeps it, and Meta mounts none for that member.
@@ -273,6 +356,66 @@ sets are read with [`meta/gating/questions`](/api/rpc#meta%2Fgating%2Fquestions)
   a deny; from 0.9.16 the deny is accepted, and such members are still not
   offered the tool.
 
+## Alerts
+
+A mob member can tell a person something that must not be missed, and learn
+that the person read it, with the stock tool `alert_user`. The call takes the
+alert's text (at most 1,024 bytes) and an optional `timeout_seconds`, and
+returns to the agent at once with the alert's id and the time it waits
+until. Meta mounts the tool for members where it mounts `ask_user`, and shows
+each alert to people as one card in the [Console](/guides/console#alerts): in
+the inbox and in the raising agent's conversation.
+
+An alert asks nothing and takes one act: a person acknowledges it. "Read"
+means exactly that act. That a page listed an alert or drew its card is
+recorded nowhere and tells the agent nothing; the acknowledgement is the
+signed-in person's own request, and the decision keeps who gave it, the
+digest of what they were shown and the time the gateway took it.
+
+An alert is a durable decision of kind `alert_user.alert`, beside the
+question sets' kind, so it survives a restart, it ends at its deadline (one
+hour by default) and its result is delivered to the raising agent once. It is
+not part of `meta/gating/pending` and not part of `meta/gating/questions`;
+the open alerts are read with
+[`meta/gating/alerts`](/api/rpc#meta%2Fgating%2Falerts).
+
+- **What the agent learns.** One input, keyed by the alert's id:
+  `acknowledged` with the time of the acknowledgement, `timed_out` (nobody
+  acknowledged it before its deadline) or `withdrawn`. It never learns who
+  acknowledged: no name, id or key of a person is in what the agent is told.
+- **Who may acknowledge.** Exactly who may answer that agent's question
+  sets: on the Console, a signed-in person with `gating.decide` who can view
+  the raising agent. A person who cannot view the raising agent is not shown
+  its alerts, reads an empty list with no count, and a decide of such an
+  alert is answered as an id that is not pending. An alert of a member
+  private to someone else is listed to nobody else. Over the SDK transport
+  the embedding host names `approver_id`, as for every `meta/gating/decide`.
+- **Acknowledging.** `meta/gating/decide` with the alert's `pending_id`,
+  `decision` `approve` and the `presented_digest` the alert was shown with,
+  and nothing else. `reject` and `escalate` are refused and decide nothing:
+  an alert cannot be dismissed. A request at fault in one field (another
+  decision, a missing or malformed digest, `answers`) names that field as
+  a question set's does, the alert stays open as it was held, and the same
+  `pending_id` takes the corrected request. See
+  [Acknowledging an alert](/api/rpc#acknowledging-an-alert) and
+  [Correcting a field](/api/rpc#correcting-a-field).
+- **When there is no person to alert.** The call answers `no_human_surface`
+  at once, and holds nothing, in every case in which `ask_user` does (see
+  [Question sets](#question-sets)): no Console, a Console that can identify
+  no person or takes no changes, no durable decisions, a launch without a
+  roster, a candidate launch, and a member no notice can be routed back to.
+- **When the raising member ends.** The open alerts of a member private to a
+  person are withdrawn when that member ends, with its open question sets.
+- **Keeping the tool from a member.** `tools.deny = ["alert_user"]` in a
+  profile keeps it from that profile's members. A member whose build already
+  has a tool named `alert_user` keeps its own. Meta mounts `alert_user` only
+  where it mounts `ask_user`: a member whose build has its own `ask_user`,
+  or whose host installs a member registration hook, gets neither.
+- **An older gateway on the same state.** A gateway that does not know the
+  kind (one put back to an earlier release) lists an open alert as a plain
+  decision to an administrator or a holder of the approver id, without the
+  raising member's sight check, and tells no agent of its end.
+
 ## API methods
 
 The JSON-RPC methods are:
@@ -283,6 +426,7 @@ The JSON-RPC methods are:
 - `meta/gating/withdraw`
 - `meta/gating/audit`
 - `meta/gating/questions`
+- `meta/gating/alerts`
 
 ## See also
 

@@ -3,18 +3,68 @@
 # #296, #266, #221). These are pure shell/make behaviors that do not require a
 # cargo build, so they run as a standalone, self-contained gate.
 #
-# Run: ./scripts/tests/xtask_scripts_dogma_gates.sh
+# Run: ./scripts/tests/xtask_scripts_dogma_gates.sh [--lane-rows witness|parts|all]
+#
+# The rows that run the TLC lane over a stand-in tlc are nearly all of this
+# script's time: one run of the whole lane is about two thousand stand-in
+# runs with the audit runners' own work around each, and those rows run the
+# lane five times over. They are two groups, each selected by --lane-rows:
+#   witness  the two rows that run the whole lane under a caller's JVM
+#            options (two runs of the lane);
+#   parts    the rows from "The lane runs as parts" to the end of the audit
+#            shards' rows: the lane whole and by part, the census, the
+#            exactly-once rows, the runners' own refusals and the watchdog
+#            rows (the lane three times over).
+# Without the option, or with `all`, both groups run. Every other row runs
+# whatever the option says. CI runs the groups as two jobs
+# (`make path-classifier-selftest` and `make tlc-lane-selftest`): the two
+# together are more than one hosted runner works off in the time a job that
+# runs on every pull request should take.
+# Within a group the lane's runs are independent processes and run at once.
 
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$ROOT"
 
+lane_rows_mode=all
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --lane-rows)
+      case "${2:-}" in
+        witness | parts | all) lane_rows_mode="$2" ;;
+        *) echo "usage: $0 [--lane-rows witness|parts|all]" >&2; exit 2 ;;
+      esac
+      shift 2
+      ;;
+    *) echo "usage: $0 [--lane-rows witness|parts|all]" >&2; exit 2 ;;
+  esac
+done
+# lane_rows <group>: whether this run runs that group of lane rows.
+lane_rows() { [ "$lane_rows_mode" = all ] || [ "$lane_rows_mode" = "$1" ]; }
+
 pass=0
 fail=0
 
 ok()  { printf '  OK:   %s\n' "$*"; pass=$((pass + 1)); }
 bad() { printf '  FAIL: %s\n' "$*"; fail=$((fail + 1)); }
+
+# The synthetic receipts below exercise wiring, not model reachability. The
+# parser's independent negative controls must still reject a wrong observation,
+# a missing receipt and an action label that is not the operator invoked.
+if python3 specs/machines/meerkat_machine/test_audit_admission_trace.py; then
+  ok "admission witness receipt parser refuses missing and mismatched evidence"
+else
+  bad "admission witness receipt parser controls failed"
+fi
+
+# pipe_has ARGS...: `grep -q ARGS` for the end of a pipe. It reads its input
+# to the end. A `grep -q` there leaves at the first match while the command
+# before it may still be writing; that command then dies of SIGPIPE, and
+# under `set -o pipefail` the pipeline fails although grep matched, or
+# passes behind a `!`. A grep that reads a file or a here-string has no such
+# writer and stays `grep -q`.
+pipe_has() { grep -c "$@" >/dev/null; }
 
 # ── #285: schema freshness gate must not mutate artifacts while validating ───
 # The emitter receives an explicit temp output directory and the
@@ -149,19 +199,19 @@ else
   ok "an action without TLC (.github/actions/setup-rust-ci/action.yml) stays out of the machine lanes"
 fi
 edge_out=$(printf 'crates/xtask/src/rmat_policy.rs\n' | scripts/buildbuddy-edge-changes --paths-from-stdin)
-if printf '%s' "$edge_out" | grep -Fq 'changed=true'; then
+if printf '%s' "$edge_out" | pipe_has -F 'changed=true'; then
   ok "buildbuddy-edge-changes marks rmat_policy.rs as changed"
 else
   bad "buildbuddy-edge-changes ignored rmat_policy.rs"
 fi
 edge_dogma=$(printf 'docs/architecture/meerkat-dogma.md\n' | scripts/buildbuddy-edge-changes --paths-from-stdin)
-if printf '%s' "$edge_dogma" | grep -Fq 'wasm_changed=true'; then
+if printf '%s' "$edge_dogma" | pipe_has -F 'wasm_changed=true'; then
   ok "buildbuddy-edge-changes mark_all triggers on a dogma doc"
 else
   bad "buildbuddy-edge-changes did not mark_all on a dogma doc"
 fi
 edge_internal_dogma=$(printf 'docs/internal/dogma-audits/PR759-final-ledger.md\n' | scripts/buildbuddy-edge-changes --paths-from-stdin)
-if printf '%s' "$edge_internal_dogma" | grep -Fq 'wasm_changed=true'; then
+if printf '%s' "$edge_internal_dogma" | pipe_has -F 'wasm_changed=true'; then
   ok "buildbuddy-edge-changes mark_all triggers on internal dogma audit docs"
 else
   bad "buildbuddy-edge-changes did not mark_all on internal dogma audit docs"
@@ -173,7 +223,7 @@ else
   bad "machine-authority-changed did not flag finite ownership ledger"
 fi
 edge_finite_ledger=$(printf '%s\n' "$finite_ledger" | scripts/buildbuddy-edge-changes --paths-from-stdin)
-if printf '%s' "$edge_finite_ledger" | grep -Fq 'changed=true'; then
+if printf '%s' "$edge_finite_ledger" | pipe_has -F 'changed=true'; then
   ok "buildbuddy-edge-changes marks finite ownership ledger as changed"
 else
   bad "buildbuddy-edge-changes ignored finite ownership ledger"
@@ -187,7 +237,7 @@ for baseline in crates/xtask/rmat-baseline.toml crates/xtask/ownership-baseline.
     bad "machine-authority-changed did not flag $baseline"
   fi
   edge_baseline=$(printf '%s\n' "$baseline" | scripts/buildbuddy-edge-changes --paths-from-stdin)
-  if printf '%s' "$edge_baseline" | grep -Fq 'changed=true'; then
+  if printf '%s' "$edge_baseline" | pipe_has -F 'changed=true'; then
     ok "buildbuddy-edge-changes marks $baseline as changed"
   else
     bad "buildbuddy-edge-changes ignored $baseline"
@@ -205,15 +255,15 @@ fi
 # Behavioral: a governance-only change is not reported as "no changes" and is
 # routed to the governance gate (dry-run avoids invoking cargo/make work).
 docs_gate_out=$(scripts/buildbuddy-agent-gate --dry-run -- docs/reference/machine-authority.mdx 2>&1 || true)
-if printf '%s' "$docs_gate_out" | grep -Fq 'machine-check-drift machine-authority-docs-gate runtime-authority-bypass seam-inventory rmat-audit' \
-  && ! printf '%s' "$docs_gate_out" | grep -Fq 'no build-relevant changes detected.'; then
+if printf '%s' "$docs_gate_out" | pipe_has -F 'machine-check-drift machine-authority-docs-gate runtime-authority-bypass seam-inventory rmat-audit' \
+  && ! printf '%s' "$docs_gate_out" | pipe_has -F 'no build-relevant changes detected.'; then
   ok "buildbuddy-agent-gate dry-run routes machine-authority docs to governance gate"
 else
   bad "buildbuddy-agent-gate dry-run did not route machine-authority docs"
 fi
 generated_buildbuddy_gate_out=$(scripts/buildbuddy-agent-gate --dry-run -- crates/meerkat-core/src/generated/protocol_runtime.rs 2>&1 || true)
-if printf '%s' "$generated_buildbuddy_gate_out" | grep -Fq 'machine-check-drift machine-authority-docs-gate seam-inventory rmat-audit' \
-  && ! printf '%s' "$generated_buildbuddy_gate_out" | grep -Fq 'no build-relevant changes detected.'; then
+if printf '%s' "$generated_buildbuddy_gate_out" | pipe_has -F 'machine-check-drift machine-authority-docs-gate seam-inventory rmat-audit' \
+  && ! printf '%s' "$generated_buildbuddy_gate_out" | pipe_has -F 'no build-relevant changes detected.'; then
   ok "buildbuddy-agent-gate dry-run routes generated protocol changes to governance gate"
 else
   bad "buildbuddy-agent-gate dry-run did not route generated protocol changes"
@@ -225,15 +275,15 @@ else
   bad "BuildBuddy machine-authority lanes omit machine-authority docs alignment"
 fi
 sdk_gate_out=$(scripts/buildbuddy-agent-gate --dry-run -- sdks/typescript/src/generated/types.ts sdks/python/meerkat/generated/types.py 2>&1 || true)
-if printf '%s' "$sdk_gate_out" | grep -Fq 'verify-schema-freshness verify-sdk-codegen-freshness verify-sdk-event-inventory verify-rpc-surface-alignment verify-rest-surface-alignment' \
-  && ! printf '%s' "$sdk_gate_out" | grep -Fq 'no build-relevant changes detected.'; then
+if printf '%s' "$sdk_gate_out" | pipe_has -F 'verify-schema-freshness verify-sdk-codegen-freshness verify-sdk-event-inventory verify-rpc-surface-alignment verify-rest-surface-alignment' \
+  && ! printf '%s' "$sdk_gate_out" | pipe_has -F 'no build-relevant changes detected.'; then
   ok "buildbuddy-agent-gate dry-run routes SDK generated artifacts to generated contract ratchets"
 else
   bad "buildbuddy-agent-gate dry-run did not route SDK generated artifacts"
 fi
 rest_gate_out=$(scripts/buildbuddy-agent-gate --dry-run -- crates/meerkat-rest/src/lib.rs crates/meerkat-rpc/src/session_runtime.rs 2>&1 || true)
-if printf '%s' "$rest_gate_out" | grep -Fq 'verify-schema-freshness verify-sdk-codegen-freshness verify-sdk-event-inventory verify-rpc-surface-alignment verify-rest-surface-alignment' \
-  && ! printf '%s' "$rest_gate_out" | grep -Fq 'no build-relevant changes detected.'; then
+if printf '%s' "$rest_gate_out" | pipe_has -F 'verify-schema-freshness verify-sdk-codegen-freshness verify-sdk-event-inventory verify-rpc-surface-alignment verify-rest-surface-alignment' \
+  && ! printf '%s' "$rest_gate_out" | pipe_has -F 'no build-relevant changes detected.'; then
   ok "buildbuddy-agent-gate dry-run routes RPC/REST surface changes to generated contract ratchets"
 else
   bad "buildbuddy-agent-gate dry-run did not route RPC/REST surface changes"
@@ -241,8 +291,8 @@ fi
 
 # ── #266: dogma doctrine mirror is a CI gate ─────────────────────────────────
 echo "#266 dogma skill doctrine mirror is gated in CI:"
-if grep -E '^ci:' Makefile | grep -Fq 'sync-meerkat-dogma-skill-docs' \
-  && grep -E '^ci-smoke:' Makefile | grep -Fq 'sync-meerkat-dogma-skill-docs'; then
+if grep -E '^ci:' Makefile | pipe_has -F 'sync-meerkat-dogma-skill-docs' \
+  && grep -E '^ci-smoke:' Makefile | pipe_has -F 'sync-meerkat-dogma-skill-docs'; then
   ok "ci and ci-smoke both depend on sync-meerkat-dogma-skill-docs"
 else
   bad "ci/ci-smoke do not both depend on sync-meerkat-dogma-skill-docs"
@@ -251,6 +301,32 @@ if grep -E '^sync-meerkat-dogma-skill-docs:' Makefile >/dev/null; then
   ok "sync-meerkat-dogma-skill-docs Makefile target exists"
 else
   bad "sync-meerkat-dogma-skill-docs Makefile target missing"
+fi
+
+# The lane rows' two groups are both run.
+# --lane-rows selects one group of the rows that run the TLC lane, and a
+# group no target ran would drop its rows with every check green. The
+# Makefile runs `witness` in path-classifier-selftest (its gates group) and
+# `parts` in tlc-lane-selftest; `make ci` and `make ci-smoke` run both
+# targets; and CI runs each target in a job of its own (that the CI gate
+# requires both jobs is held by the gate's own self-tests).
+echo "lane row groups are both run:"
+# make_recipe <target>: the recipe lines of that Makefile target.
+make_recipe() {
+  awk -v target="$1:" '$0 == target || index($0, target " ") == 1 { on = 1; next } on && /^\t/ { print; next } on { exit }' Makefile
+}
+if make_recipe path-classifier-selftest-gates | pipe_has -F 'scripts/tests/xtask_scripts_dogma_gates.sh --lane-rows witness' \
+  && make_recipe tlc-lane-selftest | pipe_has -F 'scripts/tests/xtask_scripts_dogma_gates.sh --lane-rows parts' \
+  && make_recipe path-classifier-selftest | pipe_has -E '(^| )path-classifier-selftest-gates( |$)' \
+  && grep -E '^ci:' Makefile | pipe_has -E ' path-classifier-selftest( |$)' \
+  && grep -E '^ci:' Makefile | pipe_has -E ' tlc-lane-selftest( |$)' \
+  && grep -E '^ci-smoke:' Makefile | pipe_has -E ' path-classifier-selftest( |$)' \
+  && grep -E '^ci-smoke:' Makefile | pipe_has -E ' tlc-lane-selftest( |$)' \
+  && grep -Fxq '        run: make path-classifier-selftest' .github/workflows/ci.yml \
+  && grep -Fxq '        run: make tlc-lane-selftest' .github/workflows/ci.yml; then
+  ok "the witness and parts groups of the lane rows each have a Make target, make ci and ci-smoke run both, and CI runs each in a job"
+else
+  bad "a group of the lane rows has no Make target, is left out of make ci or ci-smoke, or runs in no CI job"
 fi
 
 # ── #221: TLC lane fails closed when tlc is absent ───────────────────────────
@@ -310,11 +386,30 @@ trap 'rm -rf "$tlc_env_tmp"' EXIT
 # unregistered.
 # live_media_health_audit.sh also requires a non-empty trace for each goal and
 # firing run, so the fake prints one trace state.
+# continuity_witness_audit.sh (work_attention_continuity_witness) requires
+# the success line and status 0 for its whole-space run, and for each
+# witness run and each seeded defect exactly one whole violation line for
+# the run's own name and a TLC exit status that is neither 0 nor the cap's 3.
+# The list below reports every line on every run with status 0, which cannot
+# serve it. So a run of that module is answered before anything else, from
+# the run's own config: safety.cfg gets the success line and status 0; any
+# other config must name exactly one audit property (a line of its own, two
+# spaces and a name that starts with Audit or NotAuditWitness, other than
+# the state constraint), and that violation is reported, alone, with TLC's
+# status for its kind (13 for an action property, which such a config lists
+# under PROPERTIES, 12 for an invariant); a config that names none or more
+# than one fails the stand-in. For this runner the stand-in therefore shows
+# that each run is made and judged, never which violation TLC would report:
+# no name of that audit is listed here, and a witness or property it gains
+# needs no entry.
 # live_context_causal_tail_batch_audit.sh requires its four goals violated,
 # and with --mutants each seeded defect's property violated.
+# live_close_replay_audit.sh requires its seven goals and its six firing
+# properties violated, each with a non-empty trace, and with --mutants each
+# of its six seeded defects' invariant or action property violated.
 # run_start_hold_audit.sh requires each of its nine reachability witnesses
 # (seven in its main run, two in its reasons run) to be reported violated.
-# retained_run_settle_audit.sh requires its eleven witnesses violated, and
+# retained_run_settle_audit.sh requires its fifteen witnesses violated, and
 # with --mutants each seeded defect's action property violated.
 # requeue_across_stop_audit.sh requires each of its fifteen reachability
 # witnesses to be reported violated.
@@ -327,16 +422,27 @@ trap 'rm -rf "$tlc_env_tmp"' EXIT
 # goals violated, and with --mutants its nine unreachable-goal mutants' runs
 # to end without an error (the success line above) and its five other
 # mutants' invariants violated.
-# live_context_result_barrier_audit.sh with --mutants requires its
-# summary-dropped mutant to violate AuditResultFollowsSummary.
+# live_context_result_barrier_audit.sh requires its four goals violated (a
+# result delivered with a replay still queued, a result delivered behind a
+# failed summary, a failed bootstrap's forgone prefix, the queued row
+# delivered behind a failed summary), and with --mutants its two
+# unreachable-goal mutants' runs to end without an error (the success line
+# above) and its summary-dropped mutant to violate AuditResultFollowsSummary.
 # peer_request_maps_audit.sh requires its six witnesses reported violated,
 # and with --mutants each seeded defect's property or invariant violated.
+# peer_send_record_audit.sh requires its nineteen witnesses reported
+# violated, and with --mutants each seeded defect's property or invariant.
+# recovery_discarded_cursor_audit.sh requires its eleven witnesses reported
+# violated, and with --mutants each seeded defect's action property.
 # mob_operator_grant_audit.sh requires each of its seven reachability
 # witnesses violated, and with --mutants each seeded defect's property or
 # invariant.
 # tool_grant_gate_audit.sh requires each of its ten reachability witnesses
 # violated, and with --mutants each of its nine seeded defects' property or
 # invariant.
+# no_action_declaration_audit.sh requires each of its twenty-one reachability
+# witnesses violated, and with --mutants each of its eighteen seeded defects'
+# property or invariant.
 # generation_highwater_audit.sh requires each of its six reachability
 # witnesses violated, the success line for its reset run and its reset
 # witness violated, and with --mutants each seeded defect's property or
@@ -355,13 +461,22 @@ trap 'rm -rf "$tlc_env_tmp"' EXIT
 # violated.
 # member_residency_audit.sh requires a final distinct-state count at or above
 # each run's floor, a coverage block in which each covered action of its
-# eleven runs generated a state and its forty-eight witnesses violated; the lane
+# twelve runs generated a state and its fifty-four witnesses violated; the lane
 # runs it without --mutants, whose refusal lines are listed for a run by hand.
 # One of its arms is printed as TLC prints an application with a state-level
 # argument, with the location suffix "(L C L C)" before the ">", so the
 # runner's coverage parsing stays pinned to that form.
-# empty_resume_residency_audit.sh requires its four witnesses violated, and
+# empty_resume_residency_audit.sh requires its six witnesses violated, and
 # with --mutants each seeded defect's invariant or property violated.
+# completion_carry_audit.sh requires its seven witnesses violated (each as
+# an invariant), and with --mutants each of its nine seeded defects'
+# invariant or action property violated.
+# starter_continuation_chain_audit.sh requires its twelve witnesses violated,
+# and with --mutants each of its twenty-seven seeded defects' invariant or action
+# property violated.
+# operation_starter_job_audit.sh requires its sixteen witnesses violated (ten
+# as action properties, six as invariants), and with --mutants each of its
+# forty-one seeded defects' invariant or action property violated.
 # switch_turn_withdrawal_audit.sh requires its seven witnesses violated, and
 # with --mutants each seeded defect's property or invariant violated.
 # durable_tail_classification_audit.sh requires its Ready witness violated,
@@ -375,6 +490,9 @@ trap 'rm -rf "$tlc_env_tmp"' EXIT
 # property violated.
 # source_credential_publication_audit.sh (auth) requires each of its nine
 # reachability witnesses violated.
+# stored_publication_adoption_audit.sh (auth) requires its two witnesses
+# violated, and with --mutants each seeded defect's invariant or action
+# property violated.
 # tool_grant_expiry_audit.sh (tool_grant_lifecycle) requires its fifteen
 # witnesses violated, and with --mutants each seeded defect's invariant or
 # action property violated.
@@ -462,10 +580,97 @@ trap 'rm -rf "$tlc_env_tmp"' EXIT
 # AuditAfterNeverJoinsTheNextBoundary) violated, and with --mutants
 # AuditJoinNotBeforeItsBoundary, AuditRecalledNeverJoined and the action
 # property AuditRecallKeepsTheOthers violated, one for each seeded defect.
+# peer_message_supersede_audit.sh requires the success line for its seven
+# safety runs and its three controls, its sixteen witnesses
+# (AuditEarlyNeverSuperseded six times, AuditLateNeverBesideTakenEarly,
+# AuditLateNeverBesideJoinedEarly, AuditLateNeverQueued twice,
+# AuditNeverBothLost, AuditChainNeverAllLost and
+# AuditLateNeverTakenBesideWaitingEarly four times) violated, and with
+# --mutants each of its fourteen seeded defects' invariant or action property
+# violated (AuditPlanOnlyForUnreadTracked, AuditNoPlanForTracked,
+# AuditTakenNeverSuperseded, AuditSupersedeOnlyPlanned,
+# AuditJoinedNeverSuperseded, AuditSupersededOnlyAtAccept,
+# AuditGhostNeverTracked, AuditNothingSuperseded, AuditAdmissionRuntimeMatchesPhase).
+# operator_notice_audit.sh requires the success line for its safety run, its
+# eight witnesses violated, and with --mutants one violation for each of its
+# eight seeded defects: AuditNoticeOrigin (a notice admitted whatever its
+# origin), the action property AuditAcknowledged (an acknowledgement for an
+# input no run took; a recovery that drops the acknowledgement), the action
+# property AuditTold (a recovery that re-enters a told notice as pending),
+# AuditNoticesBeforeOrdinaryWork or the action property
+# AuditNoticeKeepsItsPlace (a deferral, and a staging refusal, that move a
+# notice), AuditNotToldNeverForAToldNotice (a "not told" answer for a
+# told notice), and AuditNoticeKeepsTheQueueLane (a lane change that takes a
+# notice).
+# attention_turn_start_audit.sh (work_attention_lifecycle) requires the
+# success line and status 0 for its quiet-world run and its three
+# whole-space runs, and for each witness run and each seeded defect exactly
+# one whole violation line for the run's own name and a TLC exit status
+# that is neither 0 nor the cap's 3. The list below reports every line on
+# every run with status 0, which cannot serve it. So a run of that module
+# is answered before the list, from the run's own config: the runner ends
+# the config of a witness or seeded-defect run with a comment line that
+# names the violation it expects (TLC reads past it), and that violation
+# is reported, alone, with TLC's status for its kind (12 for an invariant,
+# 13 for an action property). A config named safety-*.cfg without such a
+# line gets the success line and status 0; any other config fails the
+# stand-in. For this runner the stand-in therefore shows that each run is
+# made and judged, never which violation TLC would report: no name of
+# that audit is listed here, and a witness or property it gains needs no
+# entry.
+# work_order_lifecycle_audit.sh (work_order_lifecycle) requires the success
+# line for its whole-space run and each witness of its list violated; the lane
+# runs its three parts without --mutants, so no line of its seeded defects is
+# listed here.
+# guidance_region_audit.sh (session_document) requires the success line for
+# its whole-space run, each witness of its list violated, and with --mutants
+# each seeded defect's target invariant violated (the generated
+# guidance_state_maps_lockstep among them).
 printf '%s\n' \
   '#!/bin/sh' \
+  'case "$*" in *"finite_admission_audit.tla")' \
+  '  cfg=""; prev=""' \
+  '  for arg in "$@"; do if [ "$prev" = "-config" ]; then cfg="$arg"; fi; prev="$arg"; done' \
+  '  printf "%s\n" "$JAVA_TOOL_OPTIONS" > "$TLC_JAVA_OPTIONS_CAPTURE"' \
+  '  printf "%s\n" "$JDK_JAVA_OPTIONS" > "$TLC_JDK_JAVA_OPTIONS_CAPTURE"' \
+  '  case "$cfg" in */*-inputs/audit.cfg) cfg="${cfg%/audit.cfg}"; cfg="${cfg%-inputs}.cfg" ;; esac' \
+  '  case "$cfg" in' \
+  '    */safety.cfg) echo "Model checking completed. No error has been found."; exit 0 ;;' \
+  '    */witness-*.cfg) echo "Error: Invariant NotAuditCoexistence is violated."; exit 12 ;;' \
+  '    */terminal-*.cfg) echo "Error: Action property NotAuditTerminalSettlement is violated."; exit 13 ;;' \
+  '    */mutant-terminal-*.cfg) echo "Error: Action property AuditTerminalContract is violated."; exit 13 ;;' \
+  '    */mutant-*.cfg) echo "Error: Invariant finite_pending_switch_excludes_active_turn is violated."; exit 12 ;;' \
+  '    *) echo "stand-in tlc: unknown finite admission config $cfg" >&2; exit 2 ;;' \
+  '  esac ;;' \
+  'esac' \
+  'case "$*" in *"/continuity_witness_audit.tla")' \
+  '  cfg=""; prev=""' \
+  '  for arg in "$@"; do if [ "$prev" = "-config" ]; then cfg="$arg"; fi; prev="$arg"; done' \
+  '  case "$cfg" in */safety.cfg) echo "Model checking completed. No error has been found."; exit 0 ;; esac' \
+  '  names="$(grep -E "^  (NotAuditWitness|Audit)[A-Za-z]+$" "$cfg" | grep -v -x "  AuditStateConstraint" | sed "s/^  //")"' \
+  '  if [ "$(printf "%s" "$names" | grep -c "")" != 1 ]; then' \
+  '    echo "stand-in tlc: $cfg is no whole-space config and does not name exactly one audit property" >&2; exit 2' \
+  '  fi' \
+  '  echo "State 1: <Initial predicate>"' \
+  '  if grep -q -x "PROPERTIES" "$cfg"; then echo "Error: Action property $names is violated."; exit 13; fi' \
+  '  echo "Error: Invariant $names is violated."' \
+  '  exit 12 ;;' \
+  'esac' \
   'printf "%s\n" "$JAVA_TOOL_OPTIONS" > "$TLC_JAVA_OPTIONS_CAPTURE"' \
   'printf "%s\n" "$JDK_JAVA_OPTIONS" > "$TLC_JDK_JAVA_OPTIONS_CAPTURE"' \
+  'case "$*" in *"/attention_turn_start_audit.tla")' \
+  '  cfg=""; prev=""' \
+  '  for arg in "$@"; do if [ "$prev" = "-config" ]; then cfg="$arg"; fi; prev="$arg"; done' \
+  '  expected="$(sed -n "s/^.[*] expected: //p" "$cfg")"' \
+  '  if [ -z "$expected" ]; then' \
+  '    case "$cfg" in */safety-*.cfg) echo "Model checking completed. No error has been found."; exit 0 ;; esac' \
+  '    echo "stand-in tlc: $cfg names no expected violation and is no whole-space config" >&2; exit 2' \
+  '  fi' \
+  '  echo "State 1: <Initial predicate>"' \
+  '  echo "Error: $expected is violated."' \
+  '  case "$expected" in "Action property "*) exit 13 ;; esac' \
+  '  exit 12 ;;' \
+  'esac' \
   'echo "Model checking completed. No error has been found."' \
   'echo "Error: Action property AuditNeverCloseEndsALeftover is violated."' \
   'echo "Error: Action property AuditNeverRecoveryEndsCarriedRows is violated."' \
@@ -486,6 +691,22 @@ printf '%s\n' \
   'echo "Error: Invariant AuditCapacityRefusalNeverReached is violated."' \
   'echo "Error: Invariant AuditLateHoldsNoClass is violated."' \
   'echo "Error: Invariant AuditGovernedRecoveredInputHoldsNoClass is violated."' \
+  'echo "Error: Invariant AuditEarlyNeverSuperseded is violated."' \
+  'echo "Error: Invariant AuditLateNeverBesideTakenEarly is violated."' \
+  'echo "Error: Invariant AuditLateNeverBesideJoinedEarly is violated."' \
+  'echo "Error: Invariant AuditLateNeverQueued is violated."' \
+  'echo "Error: Invariant AuditNeverBothLost is violated."' \
+  'echo "Error: Invariant AuditChainNeverAllLost is violated."' \
+  'echo "Error: Invariant AuditLateNeverTakenBesideWaitingEarly is violated."' \
+  'echo "Error: Action property AuditPlanOnlyForUnreadTracked is violated."' \
+  'echo "Error: Invariant AuditNoPlanForTracked is violated."' \
+  'echo "Error: Action property AuditTakenNeverSuperseded is violated."' \
+  'echo "Error: Action property AuditSupersedeOnlyPlanned is violated."' \
+  'echo "Error: Action property AuditJoinedNeverSuperseded is violated."' \
+  'echo "Error: Action property AuditSupersededOnlyAtAccept is violated."' \
+  'echo "Error: Invariant AuditGhostNeverTracked is violated."' \
+  'echo "Error: Invariant AuditNothingSuperseded is violated."' \
+  'echo "Error: Invariant AuditAdmissionRuntimeMatchesPhase is violated."' \
   'echo "Error: Invariant AuditNeverReopensAfterFailedRealization is violated."' \
   'echo "Error: Invariant NotGoalDeliveredConfirmed is violated."' \
   'echo "Error: Invariant NotGoalNotDelivered is violated."' \
@@ -493,6 +714,9 @@ printf '%s\n' \
   'echo "Error: Invariant NotGoalMissing is violated."' \
   'echo "Error: Invariant NotAuditWitnessRefused is violated."' \
   'echo "Error: Invariant AuditNeverDeliveredWithQueuedReplay is violated."' \
+  'echo "Error: Invariant AuditNeverDeliveredAfterFailedSummary is violated."' \
+  'echo "Error: Invariant AuditNeverForgoesFailedPrefix is violated."' \
+  'echo "Error: Invariant AuditNeverDeliversRowAfterFailedSummary is violated."' \
   'echo "Error: Invariant AuditResultFollowsSummary is violated."' \
   'echo "Error: Invariant AuditNeverBatchAuthorized is violated."' \
   'echo "Error: Invariant AuditNeverBatchDelivered is violated."' \
@@ -521,11 +745,16 @@ printf '%s\n' \
   'echo "Error: Invariant NotAuditWitnessBusyNotServingRetired is violated."' \
   'echo "Error: Invariant NotAuditWitnessBusyNotServingStopped is violated."' \
   'echo "Error: Invariant NotAuditWitnessInertDestroyed is violated."' \
+  'echo "Error: Invariant NotAuditWitnessRetiredDrainRefusedWhileMarked is violated."' \
+  'echo "Error: Invariant NotAuditWitnessRetainingDrainRefusedWhileMarked is violated."' \
+  'echo "Error: Invariant NotAuditWitnessRetiredDrainTaken is violated."' \
+  'echo "Error: Invariant NotAuditWitnessRetainingDrainTaken is violated."' \
   'echo "Error: Action property AuditAcceptedSettlesTheRetainedRun is violated."' \
   'echo "Error: Action property AuditSettleNotAcceptedWhileDraining is violated."' \
   'echo "Error: Action property AuditRefusedSettleRecordsNothing is violated."' \
   'echo "Error: Action property AuditSettledRunNeverResumes is violated."' \
   'echo "Error: Action property AuditSettledRunEndsCancelled is violated."' \
+  'echo "Error: Action property AuditRetiredDrainOnlyWithNoRunMarked is violated."' \
   'echo "Error: Invariant NotAuditWitnessRetainedRunsAfterGracefulStop is violated."' \
   'echo "Error: Invariant NotAuditWitnessRetainedRunsAfterCrash is violated."' \
   'echo "Error: Invariant NotAuditWitnessExpiredSettled is violated."' \
@@ -609,6 +838,47 @@ printf '%s\n' \
   'echo "Error: Action property AuditRequesterStable is violated."' \
   'echo "Error: Invariant pending_peer_request_addressees_match_requests is violated."' \
   'echo "Error: Invariant inbound_peer_request_requesters_match_requests is violated."' \
+  'echo "Error: Invariant NotAuditWitnessEndKept is violated."' \
+  'echo "Error: Invariant NotAuditWitnessEndReplaced is violated."' \
+  'echo "Error: Invariant NotAuditWitnessQueuedAfterRunning is violated."' \
+  'echo "Error: Invariant NotAuditWitnessOtherPeerRefused is violated."' \
+  'echo "Error: Invariant NotAuditWitnessSecondRecordRefused is violated."' \
+  'echo "Error: Invariant NotAuditWitnessBothRollovers is violated."' \
+  'echo "Error: Invariant NotAuditWitnessRecordedAgain is violated."' \
+  'echo "Error: Invariant NotAuditWitnessRecordedAIdle is violated."' \
+  'echo "Error: Invariant NotAuditWitnessRecordedAAttached is violated."' \
+  'echo "Error: Invariant NotAuditWitnessRecordedARunning is violated."' \
+  'echo "Error: Invariant NotAuditWitnessRecordedBIdle is violated."' \
+  'echo "Error: Invariant NotAuditWitnessRecordedBAttached is violated."' \
+  'echo "Error: Invariant NotAuditWitnessRecordedBRunning is violated."' \
+  'echo "Error: Invariant NotAuditWitnessObservedAIdle is violated."' \
+  'echo "Error: Invariant NotAuditWitnessObservedAAttached is violated."' \
+  'echo "Error: Invariant NotAuditWitnessObservedARunning is violated."' \
+  'echo "Error: Invariant NotAuditWitnessObservedBIdle is violated."' \
+  'echo "Error: Invariant NotAuditWitnessObservedBAttached is violated."' \
+  'echo "Error: Invariant NotAuditWitnessObservedBRunning is violated."' \
+  'echo "Error: Action property AuditEndNotWalkedBack is violated."' \
+  'echo "Error: Action property AuditStateOnlyFromAddressee is violated."' \
+  'echo "Error: Invariant AuditOneGeneration is violated."' \
+  'echo "Error: Invariant AuditGenerationsWellFormed is violated."' \
+  'echo "Error: Action property AuditDroppedOnlyByRollover is violated."' \
+  'echo "Error: Action property AuditObservationWritesItsId is violated."' \
+  'echo "Error: Action property AuditPhaseKept is violated."' \
+  'echo "Error: Invariant NotAuditWitnessFiredInitializing is violated."' \
+  'echo "Error: Invariant NotAuditWitnessFiredIdle is violated."' \
+  'echo "Error: Invariant NotAuditWitnessFiredAttached is violated."' \
+  'echo "Error: Invariant NotAuditWitnessRepeatedRecord is violated."' \
+  'echo "Error: Invariant NotAuditWitnessTwoOnRecord is violated."' \
+  'echo "Error: Invariant NotAuditWitnessOtherRunRefused is violated."' \
+  'echo "Error: Invariant NotAuditWitnessUnmarkedRefused is violated."' \
+  'echo "Error: Invariant NotAuditWitnessTrackedRefusedIdle is violated."' \
+  'echo "Error: Invariant NotAuditWitnessTrackedRefusedAttached is violated."' \
+  'echo "Error: Invariant NotAuditWitnessKeptAcrossResume is violated."' \
+  'echo "Error: Invariant NotAuditWitnessRecordedThenTracked is violated."' \
+  'echo "Error: Action property AuditRecordOnlyForTheMarkedRunAndAnUntrackedInput is violated."' \
+  'echo "Error: Action property AuditRecordKeepsItsPhaseAndItsRun is violated."' \
+  'echo "Error: Action property AuditRecordAddsItsInput is violated."' \
+  'echo "Error: Action property AuditRecordOnlyGrows is violated."' \
   'echo "Error: Invariant NotAuditWitnessRebound is violated."' \
   'echo "Error: Invariant NotAuditWitnessRebindDroppedSpawn is violated."' \
   'echo "Error: Invariant NotAuditWitnessRebindDroppedManage is violated."' \
@@ -681,7 +951,8 @@ printf '%s\n' \
   'echo "Error: Invariant AuditEffectiveChangesOnlyAtRunStart is violated."' \
   'echo "Error: Invariant AuditMidRunFoldKeepsEffective is violated."' \
   'echo "Error: Invariant AuditSessionWriteNeverLowersRevision is violated."' \
-  'echo "Error: Invariant AuditPrefixOnlyAppliesInLeadingPrefix is violated."' \
+  'echo "Error: Invariant AuditNothingAppliesWithoutALowering is violated."' \
+  'echo "Error: Invariant AuditFreshRunStartLeavesNothingPending is violated."' \
   'echo "Error: Invariant NotAuditWitnessReboundAfterRelease is violated."' \
   'echo "Error: Invariant AuditMobTargetBoundUntilReleased is violated."' \
   'echo "Error: Invariant AuditTargetWithinBudget is violated."' \
@@ -812,9 +1083,100 @@ printf '%s\n' \
   'echo "Error: Action property NotAuditWitnessSessionOwnedRetires is violated."' \
   'echo "Error: Action property NotAuditWitnessCompositionKeepsServing is violated."' \
   'echo "Error: Action property NotAuditWitnessQueuedKeepsServing is violated."' \
+  'echo "Error: Action property NotAuditWitnessStarterJobKeepsServing is violated."' \
+  'echo "Error: Action property NotAuditWitnessCarriedJobEndKeepsServing is violated."' \
   'echo "Error: Action property NotAuditWitnessCompositionClaimed is violated."' \
   'echo "Error: Invariant AuditVerdictExactlyOne is violated."' \
+  'echo "Error: Invariant AuditKeepInputsAnswer is violated."' \
+  'echo "Error: Action property AuditKeepInputsLeaveOwnerAndPhase is violated."' \
   'echo "Error: Action property AuditPlacementOwnership is violated."' \
+  'echo "Error: Invariant NotAuditWitnessTook is violated."' \
+  'echo "Error: Invariant NotAuditWitnessTookOver is violated."' \
+  'echo "Error: Invariant NotAuditWitnessToldAgain is violated."' \
+  'echo "Error: Invariant NotAuditWitnessOtherCommit is violated."' \
+  'echo "Error: Invariant NotAuditWitnessAdvancedPast is violated."' \
+  'echo "Error: Invariant NotAuditWitnessOwed is violated."' \
+  'echo "Error: Invariant NotAuditWitnessOwedThenTaken is violated."' \
+  'echo "Error: Action property AuditAppliedRisesOnlyByTakeAdvanceOrRecovery is violated."' \
+  'echo "Error: Action property AuditCursorsNeverFall is violated."' \
+  'echo "Error: Action property AuditCommitClosesTheCarry is violated."' \
+  'echo "Error: Action property AuditCarryTakesNothing is violated."' \
+  'echo "Error: Action property AuditOutstandingAnswerMovesNothing is violated."' \
+  'echo "Error: Invariant AuditUntakenEndIsListedToEveryOtherRun is violated."' \
+  'echo "Error: Invariant AuditOneArmAnswers is violated."' \
+  'echo "Error: Invariant AuditOwedExactlyWhileAnEndIsCarriedAndNotTaken is violated."' \
+  'echo "Error: Action property NotAuditWitnessChainReachesTheBound is violated."' \
+  'echo "Error: Action property NotAuditWitnessReservationReachesTheBound is violated."' \
+  'echo "Error: Action property NotAuditWitnessTurnWhileAttached is violated."' \
+  'echo "Error: Action property NotAuditWitnessWithheldAtTheBound is violated."' \
+  'echo "Error: Action property NotAuditWitnessWithheldWhileRunning is violated."' \
+  'echo "Error: Action property NotAuditWitnessResetFromTheBound is violated."' \
+  'echo "Error: Action property NotAuditWitnessResetKeptAtTheBound is violated."' \
+  'echo "Error: Action property NotAuditWitnessTurnAfterReset is violated."' \
+  'echo "Error: Action property NotAuditWitnessNinthReservationWithheld is violated."' \
+  'echo "Error: Action property NotAuditWitnessResetRestoresUnsettledPlaces is violated."' \
+  'echo "Error: Action property NotAuditWitnessKeptAfterAnUnsettledReservation is violated."' \
+  'echo "Error: Action property NotAuditWitnessBoundAgainAfterARelease is violated."' \
+  'echo "Error: Invariant AuditChainNeverAboveTheBound is violated."' \
+  'echo "Error: Invariant AuditChainNeverBelowZero is violated."' \
+  'echo "Error: Invariant AuditChainCountsEveryJobEndTurn is violated."' \
+  'echo "Error: Invariant AuditNoNinthJobEndTurnInARow is violated."' \
+  'echo "Error: Invariant AuditSettleArmsAnswerExactlyWhenDue is violated."' \
+  'echo "Error: Action property AuditReservationWithheldOnlyAtTheBound is violated."' \
+  'echo "Error: Action property AuditSettleOnlyTheOpenReservation is violated."' \
+  'echo "Error: Action property AuditSettleClosesAndGivesBackOnePlace is violated."' \
+  'echo "Error: Action property AuditOnlyAReservationOpensAndASettleCloses is violated."' \
+  'echo "Error: Action property AuditResetKeepsTheOpenPlace is violated."' \
+  'echo "Error: Invariant AuditJobEndArmsAnswerExactlyWhenDue is violated."' \
+  'echo "Error: Invariant AuditResetArmsAnswerExactlyWhenDue is violated."' \
+  'echo "Error: Invariant AuditReservationArmsAnswerExactlyWhenDue is violated."' \
+  'echo "Error: Action property AuditReservationOnlyBelowTheBoundAndIdle is violated."' \
+  'echo "Error: Action property AuditChainCountsJobEndTurns is violated."' \
+  'echo "Error: Action property AuditJobEndTurnOnlyBelowTheBound is violated."' \
+  'echo "Error: Action property AuditJobEndTurnOnlyWhileNoTurnIsActive is violated."' \
+  'echo "Error: Action property AuditWithheldOnlyAtTheBound is violated."' \
+  'echo "Error: Action property AuditChainFallsOnlyByAResetOrARelease is violated."' \
+  'echo "Error: Action property AuditResetOnlyForAContentInputNotTheSystems is violated."' \
+  'echo "Error: Action property NotAuditWitnessFactDeclared is violated."' \
+  'echo "Error: Action property NotAuditWitnessFactWithdrawn is violated."' \
+  'echo "Error: Action property NotAuditWitnessFactEvicted is violated."' \
+  'echo "Error: Action property NotAuditWitnessFactCollected is violated."' \
+  'echo "Error: Invariant NotAuditWitnessContinuesForADeclaredEnd is violated."' \
+  'echo "Error: Invariant NotAuditWitnessOwedBeforeTheEnd is violated."' \
+  'echo "Error: Invariant NotAuditWitnessOwedUntilTheEndIsTaken is violated."' \
+  'echo "Error: Invariant NotAuditWitnessSettledOnceTheWakeTookTheEnd is violated."' \
+  'echo "Error: Invariant NotAuditWitnessSettledOnceTheBoundaryTookTheEnd is violated."' \
+  'echo "Error: Invariant AuditFactNamesAHeldOperation is violated."' \
+  'echo "Error: Invariant AuditSettleAnswersExactly is violated."' \
+  'echo "Error: Invariant AuditOnlyTheWithdrawArmRemoves is violated."' \
+  'echo "Error: Invariant AuditContinuationAnswersExactly is violated."' \
+  'echo "Error: Invariant AuditContinuesOnlyForAnEndedOperation is violated."' \
+  'echo "Error: Invariant AuditOutstandingAnswersExactly is violated."' \
+  'echo "Error: Invariant AuditWorkFollowsTheFact is violated."' \
+  'echo "Error: Invariant AuditResumeAnswersExactly is violated."' \
+  'echo "Error: Invariant NotAuditWitnessResumeAdmissibleForRetainedWork is violated."' \
+  'echo "Error: Action property AuditDeclareOnlyForLiveBackgroundToolOperation is violated."' \
+  'echo "Error: Action property AuditOnlyADeclarationWritesAFact is violated."' \
+  'echo "Error: Action property AuditFactGoesOnlyWithItsOperation is violated."' \
+  'echo "Error: Action property AuditWithdrawRemovesOnlyBeforeTheEnd is violated."' \
+  'echo "Error: Action property AuditEvictRemovesTheFact is violated."' \
+  'echo "Error: Action property AuditOperationBeginsWithoutAFact is violated."' \
+  'echo "Error: Action property NotAuditWitnessEvictionHeldForAnOwedEnd is violated."' \
+  'echo "Error: Action property NotAuditWitnessCollectHeldForAnOwedEnd is violated."' \
+  'echo "Error: Invariant AuditCollectAnswersExactly is violated."' \
+  'echo "Error: Action property AuditNoCollectOfAnOwedEnd is violated."' \
+  'echo "Error: Action property NotAuditWitnessRefusalMarked is violated."' \
+  'echo "Error: Action property NotAuditWitnessRefusalBeforeTheEndMarksNothing is violated."' \
+  'echo "Error: Action property NotAuditWitnessRefusedEndEvicted is violated."' \
+  'echo "Error: Action property NotAuditWitnessTakenEndEvicted is violated."' \
+  'echo "Error: Invariant AuditEvictionAnswersExactly is violated."' \
+  'echo "Error: Invariant AuditARefusedMarkNamesAnEndedStarter is violated."' \
+  'echo "Error: Invariant AuditReleaseAnswersForEveryOperation is violated."' \
+  'echo "Error: Action property AuditNoEvictionOfAnOwedEnd is violated."' \
+  'echo "Error: Action property AuditOnlyTheReleaseMarks is violated."' \
+  'echo "Error: Action property AuditTheReleaseOnlyMarks is violated."' \
+  'echo "Error: Action property AuditAMarkGoesOnlyWithItsOperation is violated."' \
+  'echo "Error: Action property AuditAnOwedEndStaysResumable is violated."' \
   'echo "Error: Action property NotAuditWitnessQueuedInputKept is violated."' \
   'echo "Error: Action property NotAuditWitnessStoppedWithdrawn is violated."' \
   'echo "Error: Action property AuditAbortWithdrawsOnlyTheRequest is violated."' \
@@ -833,12 +1195,18 @@ printf '%s\n' \
   'echo "Error: Action property NotAuditWitnessBuildPreparationRetryRefusedWake is violated."' \
   'echo "Error: Action property NotAuditWitnessBuildPreparationRetryResolved is violated."' \
   'echo "Error: Action property NotAuditWitnessBuildPreparationRetryRetired is violated."' \
+  'echo "Error: Invariant NotAuditWitnessReleaseClosing is violated."' \
+  'echo "Error: Action property NotAuditWitnessClosedDemoted is violated."' \
+  'echo "Error: Action property NotAuditWitnessDriftEndsMark is violated."' \
+  'echo "Error: Invariant NotAuditWitnessPlacedBeginRefused is violated."' \
+  'echo "Error: Invariant NotAuditWitnessPinnedClosing is violated."' \
+  'echo "Error: Action property NotAuditWitnessClosedPinnedOwed is violated."' \
   'echo "Error: Assumption line 1, col 1 to line 1, col 2 of module member_residency_audit is false."' \
   'echo "Error: The first argument of <= should be an integer, but instead it is:"' \
   'echo "200000 states generated, 200000 distinct states found, 0 states left on queue."' \
   'echo "The coverage statistics at 2026-01-01 00:00:00"' \
   'for action in RecoverRosterMemberRunning RecoverMemberSessionBindingFreshRunning ObserveMemberProgressChangedOpenRunning ObserveMemberProgressChangedIdleRunning ObserveMemberProgressUnchangedIdleRunning ObserveMemberProgressUnchangedOpenHealthyRunning ObserveMemberProgressUnchangedOpenDegradedRunning ObserveMemberProgressUnchangedOpenWedgedRunning ObserveMemberProgressStaleRunning RetireRunningReleasing RetireRunningPreservingBinding RetireRunningNoBinding RetireStoppedReleasing RetireStoppedPreservingBinding RetireStoppedNoBinding RetireAbsentRunning RetireAbsentStopped RetireAbsentCompleted RetireAbsentDestroyed RetireMember SessionIngressDetachedForMobDestroyRunning ObserveRuntimeRetired ObserveRuntimeRetiredStopped ObserveMemberRetirementArchivedLive ObserveMemberRetirementArchivedRetired ObserveMemberRetirementArchivedLiveStopped ObserveMemberRetirementArchivedRetiredStopped ObserveMemberRetirementArchivedAlreadyCleared ObserveMemberRetirementArchivedStaleRuntimeAlreadyCleared ObserveMemberRetirementArchivedAlreadyClearedStopped ObserveMemberRetirementArchivedStaleRuntimeAlreadyClearedStopped BeginPlacedCompletionLifecycleQuiesceFreshStop StopRunning ResumeStopped BeginPlacedCompletionLifecycleQuiesceFresh MarkCompleted DestroyMob RetireAtScopeCurrentRunning RetireAtScopeCurrentStopped RetireAtScopeNoCurrentIncarnationRunning RetireAtScopeNoCurrentIncarnationStopped RetireAtScopeStaleFenceTokenRunning RetireAtScopeStaleFenceTokenStopped RetireAtScopeStaleSessionBindingRunning RetireAtScopeStaleSessionBindingStopped RetireAtScopeMobNotRunningCompleted RetireAtScopeMobNotRunningDestroyed RecoverRosterMemberResetRunning RecoverMemberSessionBindingReplacingRunning RecoverMemberSessionBindingAlreadyCurrentRunning RetireMemberPeerOnly SessionIngressDetachedForMobDestroyStopped RecoverRosterMemberRetiringRunning RecoverRosterMemberRetiringReplay RecoverRosterMemberRetiredRunning RecoverRosterMemberRetiredCurrentAlreadyAbsent RecoverRosterMemberRetiredStaleGeneration RecoverRosterMemberRetiredStaleIncarnation RecoverRosterMemberRetirementStartedReleasing RecoverRosterMemberRetirementStartedReleasingAlreadyApplied RecoverRosterMemberRetirementStartedPreservingBinding RecoverRosterMemberRetirementStartedPeerOnly RecoverRosterMemberAddressabilityRunning ObserveRespawnTopologyAbandonedStaleEndedSuccessor ObserveMemberRetirementArchivedLivePreservingTopology ObserveMemberRetirementArchivedRetiredPreservingTopology ObserveRuntimeDestroyed ObserveRuntimeDestroyedStopped ObserveRuntimeDestroyedCompleted AdmitDestroyCleanup AuditStartRun FinishRunRunning ForceCancelRunning ForceCancelRunningRuntimeNotLive ForceCancelRunningAlreadyRetiring CancelAllWorkRunning; do echo "<$action line 1, col 1 to line 1, col 2 of module model>: 1:1"; done' \
-  'for action in RecoverRosterMemberRunning RecoverMemberSessionBindingFreshRunning RecoverMemberSessionBindingAlreadyCurrentRunning RecoverMemberPeerEndpointFreshRunning RegisterMemberPeerRunning RecoverRosterMemberRetiredRunning RecoverMemberRestoreFailureRunning RecoverMemberRestoreHostRefusedRunning SeedMemberResidencyRunning SeedMemberResidencyStopped SeedMemberResidencyCompleted ResolveMemberHostPreparationRunning ResolveMemberHostPreparationStopped ResolveMemberHostPreparationCompleted PlanBootMaterializationWake PlanBootMaterializationVerify PlanBootMaterializationStayDormant SealBootMaterializationPlan WakeMemberAuthorizedRunning WakeMemberJoinedRunning WakeMemberAlreadyLiveRunning WakeMemberRefusedRunning WakeMemberRefusedStopped WakeMemberRefusedCompleted WakeMemberRefusedDestroyed ResolveMemberRevivalBoundRunning ResolveMemberRevivalSucceededRunningLocal ResolveMemberRevivalFailedRunning ResolveMemberRevivalHostRefusedRunning ResolveMemberRevivalRetryableRunning ResolveMemberRevivalRetryableBuildPreparationRunning ResolveMemberBuildPreparationRunning ResolveMemberBuildPreparationStopped ResolveMemberBuildPreparationCompleted AbandonMemberWakeDormantRunning AbandonMemberWakeBrokenRunning ResolveRecreatedMemberSessionSucceededRunningLocal ResolveMemberRevivalBoundStaleStopped ResolveMemberRevivalBoundStaleCompleted ResolveMemberRevivalBoundStaleDestroyed ResolveMemberRevivalSucceededStaleRunning ResolveMemberRevivalSucceededStaleStopped ResolveMemberRevivalSucceededStaleCompleted ResolveMemberRevivalSucceededStaleDestroyed ResolveMemberRevivalFailedStaleRunning ResolveMemberRevivalFailedStaleStopped ResolveMemberRevivalFailedStaleCompleted ResolveMemberRevivalFailedStaleDestroyed ResolveMemberRevivalHostRefusedStaleRunning ResolveMemberRevivalHostRefusedStaleStopped ResolveMemberRevivalHostRefusedStaleCompleted ResolveMemberRevivalHostRefusedStaleDestroyed ResolveMemberRevivalRetryableStaleRunning ResolveMemberRevivalRetryableStaleStopped ResolveMemberRevivalRetryableStaleCompleted ResolveMemberRevivalRetryableStaleDestroyed AbandonMemberWakeStaleRunning AbandonMemberWakeStaleStopped AbandonMemberWakeStaleCompleted AbandonMemberWakeStaleDestroyed ResolveRecreatedMemberSessionSucceededStaleRunning ResolveRecreatedMemberSessionSucceededStaleStopped ResolveRecreatedMemberSessionSucceededStaleCompleted ResolveRecreatedMemberSessionSucceededStaleDestroyed ResolveMemberRevivalSessionCreatedRunning ResolveMemberRevivalSessionCreatedStaleRunning ResolveMemberRevivalSessionCreatedStaleStopped ResolveMemberRevivalSessionCreatedStaleCompleted ResolveMemberRevivalSessionCreatedStaleDestroyed RecoverMemberSeatSessionUnbornRunning RecoverMemberSeatSessionBornRunning AuthorizeSpawnProfileSeatedRunning ObserveRuntimeReady ReleaseMemberMaterializationReleasedRunning ReleaseMemberMaterializationReleasedStopped ReleaseMemberMaterializationReleasedCompleted ReleaseMemberMaterializationStaleRunning ReleaseMemberMaterializationStaleStopped ReleaseMemberMaterializationStaleCompleted ReleaseMemberMaterializationStaleDestroyed ClassifyMemberLiveMaterializationRevivable ClassifyMemberLiveMaterializationTerminal ClassifyMemberLiveMaterializationTerminalDormant ClassifyPeerNoticeRunning ClassifyPeerNoticeStopped ClassifyPeerNoticeCompleted ClassifyPeerNoticeDestroyed BeginPlacedCompletionLifecycleQuiesceFreshStop StopRunning ResumeStopped BeginPlacedCompletionLifecycleQuiesceFresh CompleteRunning MarkCompleted AdmitDestroyCleanup DestroyMob ShutdownRunning RetireRunningReleasing RetireRunningPreservingBinding RetireStoppedReleasing SessionIngressDetachedForMobDestroyRunning SessionIngressDetachedForMobDestroyStopped ObserveRuntimeRetired ObserveRuntimeRetiredStopped ObserveMemberRetirementArchivedLive ObserveMemberRetirementArchivedRetired ObserveMemberRetirementArchivedLiveStopped ObserveMemberRetirementArchivedRetiredStopped RecoverMemberSessionBindingReplacingRunning BeginExplicitResumeStopped SettleExplicitResumePreparationStopped BeginExplicitResumeReadinessStopped SettleExplicitResumeReadinessStopped AuthorizeExplicitResumeMemberRunning AuthorizeExplicitResumeMemberLiveRunning AuthorizeExplicitResumeMemberJoinRunning ClassifyExplicitResumeMemberLiveRevivable ClassifyExplicitResumeMemberLiveMissing SettleExplicitResumeMemberRunning SettleExplicitResumeMemberReplacedRunning BeginExplicitResumeReadinessRunning SettleExplicitResumeReadinessRunning BeginExplicitResumeTopologyRunning SettleExplicitResumeTopologyRunning FinishExplicitResumeRunning RecoverRosterWiringRunning WireMembersRunning ObserveMemberRetirementArchivedLivePreservingTopology ResolveWiringEdgeRealizationRealizedRunning ResolveWiringEdgeRealizationOwedRunning ResolveWiringEdgeRealizationStaleRunning AuthorizeSpawnProfileRunning BeginSpawnExecFresh CommitDormantSeatRunning CommitSpawnMembershipFresh BeginMemberRotationRunning CommitMemberRotationLiveRunning CommitMemberRotationRetiredRunning RetireRunningReleasingArchiveOnly RetireRunningPreservingBindingArchiveOnly RetireStoppedReleasingArchiveOnly RetireStoppedPreservingBindingArchiveOnly RetireMemberArchiveOnly RetireStoppedPreservingBinding RetireMember RetryRuntimeRetireRunning RetryRuntimeRetireStopped RecoverRosterMemberRetirementStartedReleasing RecoverRosterMemberRetirementStartedPreservingBinding CommitMemberRotationLiveStopped CommitMemberRotationRetiredStopped AdmitDestroyMemberRetireLiveRunning AdmitDestroyMemberRetireArchiveOnlyRunning AdmitDestroyMemberRetireAlreadyRetiringSessionRunning AdmitDestroyMemberRetireAlreadyRetiringReleasedSessionRunning ObserveDestroyMemberRetirementArchivedLiveRunning ObserveDestroyMemberRetirementArchivedRetiredRunning ClassifyMemberReleaseRunning ClassifyMemberReleaseStopped ClassifyMemberReleaseCompleted ClassifyMemberReleaseDestroyed RecoverSpawnedMemberPeerEndpointFreshRunning ResolveRuntimeBindingRefusalRunning ResolveRuntimeBindingRefusalStaleRunning ResolveRuntimeBindingRefusalStaleStopped ResolveRuntimeBindingRefusalStaleCompleted ResolveRuntimeBindingRefusalStaleDestroyed ExemptMemberFromDefinitionWiringSeatedRunning ExemptMemberFromDefinitionWiringSeatedStopped CommitMemberRotationLiveKickoffRunning CommitMemberRotationRetiredKickoffRunning CommitMemberRotationLiveKickoffStopped CommitMemberRotationRetiredKickoffStopped ClassifyMemberReleaseStaleRunning ClassifyMemberReleaseStaleStopped ClassifyMemberReleaseStaleCompleted ClassifyMemberReleaseStaleDestroyed BeginMemberRotationSameSessionRunning CommitMemberRotationSameSessionRunning CommitMemberRotationSameSessionStopped CommitMemberRotationSameSessionKickoffRunning CommitMemberRotationSameSessionKickoffStopped RecoverMemberRotationIntentFreshSessionRunning RecoverMemberRotationIntentSameSessionRunning RecoverMemberRotationIntentDestroyingRunning RecoverRosterWiringAlreadyRecovered RecoverExternalPeerWiringRunning RecoverExternalPeerWiringAlreadyRecovered ConvergeRecoveredRosterTopologyPrune ConvergeRecoveredRosterTopologyRetain RespawnRunning RespawnIdentityEntryRefusedRunning RespawnIdentityEntryRefusedStopped TakeOverIdentityEntryAdopting TakeOverIdentityEntryEnded TakeOverIdentityEntryDeferred TakeOverIdentityEntryNotADeclaredEntry TakeOverIdentityEntryMobNotRunningStopped TakeOverIdentityEntryMobNotRunningDestroyed TakeOverIdentityEntryNonAuthoritative ObserveMemberRetirementArchivedLiveHostAdopted ObserveMemberRetirementArchivedRetiredHostAdopted RecoverIdentityEntryAdoptingMarkedRunning RecoverIdentityEntryAdoptingStaleRunning ObserveMemberRetirementArchivedRetiredPreservingTopology RecordMemberCustodyUnrestoredSeatedRunning RecordMemberCustodyUnrestoredSeatedStopped ResolveMemberCustodyRestoredRecordedRunning ResolveMemberCustodyRestoredRecordedStopped; do echo "<$action line 1, col 1 to line 1, col 2 of module model>: 1:1"; done' \
+  'for action in RecoverRosterMemberRunning RecoverMemberSessionBindingFreshRunning RecoverMemberSessionBindingAlreadyCurrentRunning RecoverMemberPeerEndpointFreshRunning RegisterMemberPeerRunning RecoverRosterMemberRetiredRunning RecoverMemberRestoreFailureRunning RecoverMemberRestoreHostRefusedRunning SeedMemberResidencyRunning SeedMemberResidencyStopped SeedMemberResidencyCompleted ResolveMemberHostPreparationRunning ResolveMemberHostPreparationStopped ResolveMemberHostPreparationCompleted PlanBootMaterializationWake PlanBootMaterializationVerify PlanBootMaterializationStayDormant SealBootMaterializationPlan WakeMemberAuthorizedRunning WakeMemberJoinedRunning WakeMemberAlreadyLiveRunning WakeMemberRefusedRunning WakeMemberRefusedStopped WakeMemberRefusedCompleted WakeMemberRefusedDestroyed ResolveMemberRevivalBoundRunning ResolveMemberRevivalSucceededRunningLocal ResolveMemberRevivalFailedRunning ResolveMemberRevivalHostRefusedRunning ResolveMemberRevivalRetryableRunning ResolveMemberRevivalRetryableBuildPreparationRunning ResolveMemberBuildPreparationRunning ResolveMemberBuildPreparationStopped ResolveMemberBuildPreparationCompleted AbandonMemberWakeDormantRunning AbandonMemberWakeBrokenRunning ResolveRecreatedMemberSessionSucceededRunningLocal ResolveMemberRevivalBoundStaleStopped ResolveMemberRevivalBoundStaleCompleted ResolveMemberRevivalBoundStaleDestroyed ResolveMemberRevivalSucceededStaleRunning ResolveMemberRevivalSucceededStaleStopped ResolveMemberRevivalSucceededStaleCompleted ResolveMemberRevivalSucceededStaleDestroyed ResolveMemberRevivalFailedStaleRunning ResolveMemberRevivalFailedStaleStopped ResolveMemberRevivalFailedStaleCompleted ResolveMemberRevivalFailedStaleDestroyed ResolveMemberRevivalHostRefusedStaleRunning ResolveMemberRevivalHostRefusedStaleStopped ResolveMemberRevivalHostRefusedStaleCompleted ResolveMemberRevivalHostRefusedStaleDestroyed ResolveMemberRevivalRetryableStaleRunning ResolveMemberRevivalRetryableStaleStopped ResolveMemberRevivalRetryableStaleCompleted ResolveMemberRevivalRetryableStaleDestroyed AbandonMemberWakeStaleRunning AbandonMemberWakeStaleStopped AbandonMemberWakeStaleCompleted AbandonMemberWakeStaleDestroyed ResolveRecreatedMemberSessionSucceededStaleRunning ResolveRecreatedMemberSessionSucceededStaleStopped ResolveRecreatedMemberSessionSucceededStaleCompleted ResolveRecreatedMemberSessionSucceededStaleDestroyed ResolveMemberRevivalSessionCreatedRunning ResolveMemberRevivalSessionCreatedStaleRunning ResolveMemberRevivalSessionCreatedStaleStopped ResolveMemberRevivalSessionCreatedStaleCompleted ResolveMemberRevivalSessionCreatedStaleDestroyed RecoverMemberSeatSessionUnbornRunning RecoverMemberSeatSessionBornRunning AuthorizeSpawnProfileSeatedRunning ObserveRuntimeReady ReleaseMemberMaterializationReleasedRunning ReleaseMemberMaterializationReleasedStopped ReleaseMemberMaterializationReleasedCompleted ReleaseMemberMaterializationStaleRunning ReleaseMemberMaterializationStaleStopped ReleaseMemberMaterializationStaleCompleted ReleaseMemberMaterializationStaleDestroyed BeginMemberReleaseCloseRunning BeginMemberReleaseCloseStopped BeginMemberReleaseCloseCompleted ResolveMemberReleaseClosedRunning ResolveMemberReleaseClosedStopped ResolveMemberReleaseClosedCompleted ResolveMemberReleaseClosedStaleRunning ResolveMemberReleaseClosedStaleStopped ResolveMemberReleaseClosedStaleCompleted ResolveMemberReleaseClosedStaleDestroyed EndMemberReleaseCloseRunning EndMemberReleaseCloseStopped EndMemberReleaseCloseCompleted EndMemberReleaseCloseDestroyed ClassifyMemberLiveMaterializationRevivable ClassifyMemberLiveMaterializationTerminal ClassifyMemberLiveMaterializationTerminalDormant ClassifyPeerNoticeRunning ClassifyPeerNoticeStopped ClassifyPeerNoticeCompleted ClassifyPeerNoticeDestroyed BeginPlacedCompletionLifecycleQuiesceFreshStop StopRunning ResumeStopped BeginPlacedCompletionLifecycleQuiesceFresh CompleteRunning MarkCompleted AdmitDestroyCleanup DestroyMob ShutdownRunning RetireRunningReleasing RetireRunningPreservingBinding RetireStoppedReleasing SessionIngressDetachedForMobDestroyRunning SessionIngressDetachedForMobDestroyStopped ObserveRuntimeRetired ObserveRuntimeRetiredStopped ObserveMemberRetirementArchivedLive ObserveMemberRetirementArchivedRetired ObserveMemberRetirementArchivedLiveStopped ObserveMemberRetirementArchivedRetiredStopped RecoverMemberSessionBindingReplacingRunning BeginExplicitResumeStopped SettleExplicitResumePreparationStopped BeginExplicitResumeReadinessStopped SettleExplicitResumeReadinessStopped AuthorizeExplicitResumeMemberRunning AuthorizeExplicitResumeMemberLiveRunning AuthorizeExplicitResumeMemberJoinRunning ClassifyExplicitResumeMemberLiveRevivable ClassifyExplicitResumeMemberLiveMissing SettleExplicitResumeMemberRunning SettleExplicitResumeMemberReplacedRunning BeginExplicitResumeReadinessRunning SettleExplicitResumeReadinessRunning BeginExplicitResumeTopologyRunning SettleExplicitResumeTopologyRunning FinishExplicitResumeRunning RecoverRosterWiringRunning WireMembersRunning ObserveMemberRetirementArchivedLivePreservingTopology ResolveWiringEdgeRealizationRealizedRunning ResolveWiringEdgeRealizationOwedRunning ResolveWiringEdgeRealizationStaleRunning AuthorizeSpawnProfileRunning BeginSpawnExecFresh CommitDormantSeatRunning CommitSpawnMembershipFresh BeginMemberRotationRunning CommitMemberRotationLiveRunning CommitMemberRotationRetiredRunning RetireRunningReleasingArchiveOnly RetireRunningPreservingBindingArchiveOnly RetireStoppedReleasingArchiveOnly RetireStoppedPreservingBindingArchiveOnly RetireMemberArchiveOnly RetireStoppedPreservingBinding RetireMember RetryRuntimeRetireRunning RetryRuntimeRetireStopped RecoverRosterMemberRetirementStartedReleasing RecoverRosterMemberRetirementStartedPreservingBinding CommitMemberRotationLiveStopped CommitMemberRotationRetiredStopped AdmitDestroyMemberRetireLiveRunning AdmitDestroyMemberRetireArchiveOnlyRunning AdmitDestroyMemberRetireAlreadyRetiringSessionRunning AdmitDestroyMemberRetireAlreadyRetiringReleasedSessionRunning ObserveDestroyMemberRetirementArchivedLiveRunning ObserveDestroyMemberRetirementArchivedRetiredRunning ClassifyMemberReleaseRunning ClassifyMemberReleaseStopped ClassifyMemberReleaseCompleted ClassifyMemberReleaseDestroyed RecoverSpawnedMemberPeerEndpointFreshRunning ResolveRuntimeBindingRefusalRunning ResolveRuntimeBindingRefusalStaleRunning ResolveRuntimeBindingRefusalStaleStopped ResolveRuntimeBindingRefusalStaleCompleted ResolveRuntimeBindingRefusalStaleDestroyed ExemptMemberFromDefinitionWiringSeatedRunning ExemptMemberFromDefinitionWiringSeatedStopped CommitMemberRotationLiveKickoffRunning CommitMemberRotationRetiredKickoffRunning CommitMemberRotationLiveKickoffStopped CommitMemberRotationRetiredKickoffStopped ClassifyMemberReleaseStaleRunning ClassifyMemberReleaseStaleStopped ClassifyMemberReleaseStaleCompleted ClassifyMemberReleaseStaleDestroyed BeginMemberRotationSameSessionRunning CommitMemberRotationSameSessionRunning CommitMemberRotationSameSessionStopped CommitMemberRotationSameSessionKickoffRunning CommitMemberRotationSameSessionKickoffStopped RecoverMemberRotationIntentFreshSessionRunning RecoverMemberRotationIntentSameSessionRunning RecoverMemberRotationIntentDestroyingRunning RecoverRosterWiringAlreadyRecovered RecoverExternalPeerWiringRunning RecoverExternalPeerWiringAlreadyRecovered ConvergeRecoveredRosterTopologyPrune ConvergeRecoveredRosterTopologyRetain RespawnRunning RespawnIdentityEntryRefusedRunning RespawnIdentityEntryRefusedStopped TakeOverIdentityEntryAdopting TakeOverIdentityEntryEnded TakeOverIdentityEntryDeferred TakeOverIdentityEntryNotADeclaredEntry TakeOverIdentityEntryMobNotRunningStopped TakeOverIdentityEntryMobNotRunningDestroyed TakeOverIdentityEntryNonAuthoritative ObserveMemberRetirementArchivedLiveHostAdopted ObserveMemberRetirementArchivedRetiredHostAdopted RecoverIdentityEntryAdoptingMarkedRunning RecoverIdentityEntryAdoptingStaleRunning ObserveMemberRetirementArchivedRetiredPreservingTopology RecordMemberCustodyUnrestoredSeatedRunning RecordMemberCustodyUnrestoredSeatedStopped ResolveMemberCustodyRestoredRecordedRunning ResolveMemberCustodyRestoredRecordedStopped RecoverOwnerBridgeSessionRunning RecoverHostBindingRunning RecoverCommittedPlacedSpawnRunning WireMembersPlacedPeerWakeFirstEnd UnwireMembersRunning; do echo "<$action line 1, col 1 to line 1, col 2 of module model>: 1:1"; done' \
   'echo "<ResolveMemberRevivalBoundStaleRunning line 1, col 1 to line 1, col 62 of module model (210 8 210 78)>: 0:490"' \
   'for action in AuditConsumeReviewForEntry AuditConsumeConsentForEntry AuditConsumeReviewRejectedUsed AuditConsumeConsentRejectedAlreadyConsumed AuditAdmitEnteredStep AuditAdmitEnteredStepRejectedMissing AuditAdmitEnteredStepRejectedConsentLinked AuditAdmitEnteredStepRejectedRetired AuditAdmitEnteredStepRejectedNotEntered AuditAdmitEnteredStepRejectedClosing AuditFinishEnteredStepOpen AuditFinishEnteredStepClosing AuditFinishEnteredStepReleases AuditFinishEnteredStepRejectedMissing AuditFinishEnteredStepRejectedNotInFlight AuditReleaseReviewUsed AuditReleaseReviewUsedClosing AuditReleaseReviewRejectedClosing AuditReleaseReviewRejectedMissing AuditRetireReviewRejectedSettled AuditWithdrawConsentRejectedMismatch; do echo "<$action line 1, col 1 to line 1, col 2 of module entered_step_audit>: 1:1"; done' \
   'echo "Error: Invariant NotAuditWitnessCancelWhileStepInFlight is violated."' \
@@ -864,6 +1232,13 @@ printf '%s\n' \
   'echo "Error: Invariant NotAuditWitnessReleasedBound is violated."' \
   'echo "Error: Action property AuditGenerationNeverDecreases is violated."' \
   'echo "Error: Invariant released_publication_only_without_credential is violated."' \
+  'echo "Error: Invariant NotAuditWitnessLaterRecordTaken is violated."' \
+  'echo "Error: Invariant NotAuditWitnessTakenRecordRefused is violated."' \
+  'echo "Error: Invariant AuditRecordTakenAtMostOnce is violated."' \
+  'echo "Error: Invariant AuditAdoptionVerdict is violated."' \
+  'echo "Error: Action property AuditRestoreSetsOwnTime is violated."' \
+  'echo "Error: Action property AuditRefusalKeepsPublication is violated."' \
+  'echo "Error: Action property AuditReplacingRestoreAdvancesGeneration is violated."' \
   'echo "Error: Invariant NotAuditWitnessExpiredByTimer is violated."' \
   'echo "Error: Invariant NotAuditWitnessExpiredAtDispatch is violated."' \
   'echo "Error: Invariant NotAuditWitnessExpiredWhileDownSettledOnRead is violated."' \
@@ -1400,7 +1775,189 @@ printf '%s\n' \
   'echo "Error: Invariant AuditEndedOwnerAcceptsNothing is violated."' \
   'echo "Error: Action property AuditCustodyEndLatches is violated."' \
   'echo "Error: Action property AuditCustodyEndKeepsTheFacts is violated."' \
+  'echo "Error: Invariant NotGoalRunningAfterTheClose is violated."' \
+  'echo "Error: Invariant NotGoalEndedClean is violated."' \
+  'echo "Error: Invariant NotGoalEndedRowsUnrecorded is violated."' \
+  'echo "Error: Invariant NotGoalEndedInterrupted is violated."' \
+  'echo "Error: Invariant NotGoalNoneBegun is violated."' \
+  'echo "Error: Invariant NotGoalEarlierOutcomeStaysWithItsChannel is violated."' \
+  'echo "Error: Invariant NotGoalEarlierReplayRunsBesideALaterChannel is violated."' \
+  'echo "Error: Action property NeverBeginAttached is violated."' \
+  'echo "Error: Action property NeverBeginRunning is violated."' \
+  'echo "Error: Action property NeverEndGoneAttached is violated."' \
+  'echo "Error: Action property NeverEndGoneRunning is violated."' \
+  'echo "Error: Action property NeverEndStillBoundAttached is violated."' \
+  'echo "Error: Action property NeverEndStillBoundRunning is violated."' \
+  'echo "Error: Invariant live_close_replay_running_channel_is_bound_or_revoked is violated."' \
+  'echo "Error: Invariant live_close_replay_outcome_is_of_a_gone_channel_whose_replay_ended is violated."' \
+  'echo "Error: Action property AuditEndKeepsAnOutcomeOnlyForAGoneChannel is violated."' \
+  'echo "Error: Action property AuditSubjectIsTheChannelAdmittedLast is violated."' \
+  'echo "Error: Invariant NotAuditWitnessToldAndAcknowledged is violated."' \
+  'echo "Error: Invariant NotAuditWitnessToldNotAcknowledged is violated."' \
+  'echo "Error: Invariant NotAuditWitnessTwoNoticesInSendOrder is violated."' \
+  'echo "Error: Invariant NotAuditWitnessOrdinaryInputAcknowledged is violated."' \
+  'echo "Error: Invariant NotAuditWitnessNoticeDeferred is violated."' \
+  'echo "Error: Invariant NotAuditWitnessNoticeRefusedAtStaging is violated."' \
+  'echo "Error: Invariant NotAuditWitnessToldNoticeWaitsAgainAcknowledged is violated."' \
+  'echo "Error: Invariant NotAuditWitnessClosedAfterDestroy is violated."' \
+  'echo "Error: Invariant AuditNoticeOrigin is violated."' \
+  'echo "Error: Action property AuditAcknowledged is violated."' \
+  'echo "Error: Action property AuditTold is violated."' \
+  'echo "Error: Invariant AuditNoticesBeforeOrdinaryWork is violated."' \
+  'echo "Error: Invariant AuditNotToldNeverForAToldNotice is violated."' \
+  'echo "Error: Invariant AuditNoticeKeepsTheQueueLane is violated."' \
+  'echo "Error: Invariant custody_unrestored_members_are_seated is violated."' \
+  'echo "Error: Action property AuditBuildPreparationRetryRefusesWakes is violated."' \
+  'echo "Error: Action property AuditBuildPreparationRetryEndsOnlyItsCause is violated."' \
+  'echo "Error: Invariant build_preparation_retry_belongs_to_a_member is violated."' \
+  'echo "Error: Action property NotAuditWitnessDeclared is violated."' \
+  'echo "Error: Action property NotAuditWitnessResumed is violated."' \
+  'echo "Error: Action property NotAuditWitnessDeclaredCompleted is violated."' \
+  'echo "Error: Action property NotAuditWitnessDeclaredCommitted is violated."' \
+  'echo "Error: Action property NotAuditWitnessCancelWins is violated."' \
+  'echo "Error: Action property NotAuditWitnessReplaced is violated."' \
+  'echo "Error: Action property NotAuditWitnessNextRunStarted is violated."' \
+  'echo "Error: Action property NotAuditWitnessDeclaredBehindBarrier is violated."' \
+  'echo "Error: Action property NotAuditWitnessBarrierDeclaredCompleted is violated."' \
+  'echo "Error: Action property NotAuditWitnessLoopOrderCompleted is violated."' \
+  'echo "Error: Action property NotAuditWitnessLoopOrderBarrierCompleted is violated."' \
+  'echo "Error: Action property NotAuditWitnessFailedInTheDeclaringRound is violated."' \
+  'echo "Error: Action property NotAuditWitnessFailedAfterCompleted is violated."' \
+  'echo "Error: Action property NotAuditWitnessRunCompletedKeeps is violated."' \
+  'echo "Error: Action property NotAuditWitnessBindingClears is violated."' \
+  'echo "Error: Action property NotAuditWitnessLaterRunCompleted is violated."' \
+  'echo "Error: Action property NotAuditWitnessLaterRunFailed is violated."' \
+  'echo "Error: Action property NotAuditWitnessDrainClears is violated."' \
+  'echo "Error: Action property NotAuditWitnessDrainedRunCompleted is violated."' \
+  'echo "Error: Action property NotAuditWitnessRetainingBindingClears is violated."' \
+  'echo "Error: Action property NotAuditWitnessRetainingDrainClears is violated."' \
+  'echo "Error: Invariant no_action_reason_stands_only_at_a_round_end is violated."' \
+  'echo "Error: Invariant AuditReasonNamesItsDeclaringRun is violated."' \
+  'echo "Error: Action property AuditResumeGoesToTheBoundary is violated."' \
+  'echo "Error: Action property AuditReasonEndsOnlyWithTheTurn is violated."' \
+  'echo "Error: Invariant AuditCompletedReasonNamesItsRun is violated."' \
+  'echo "Error: Invariant release_closing_follows_the_phase is violated."' \
+  'echo "Error: Action property AuditClosingRoutesNoRetire is violated."' \
+  'echo "Error: Action property AuditClosedReportDemotes is violated."' \
+  'echo "Error: Invariant dormant_is_local is violated."' \
+  'echo "Error: Action property AuditClosedPinnedOwesWake is violated."' \
+  'echo "Error: Invariant NotAuditWitnessOffered is violated."' \
+  'echo "Error: Invariant NotAuditWitnessAccepted is violated."' \
+  'echo "Error: Invariant NotAuditWitnessDeclined is violated."' \
+  'echo "Error: Invariant NotAuditWitnessWithdrawn is violated."' \
+  'echo "Error: Invariant NotAuditWitnessSuperseded is violated."' \
+  'echo "Error: Invariant NotAuditWitnessExpiredAtAnAccept is violated."' \
+  'echo "Error: Invariant NotAuditWitnessExpiredAtADecline is violated."' \
+  'echo "Error: Invariant NotAuditWitnessExpiredAtAWithdrawal is violated."' \
+  'echo "Error: Invariant NotAuditWitnessExpiredByReport is violated."' \
+  'echo "Error: Invariant NotAuditWitnessClosedByItsHolder is violated."' \
+  'echo "Error: Invariant NotAuditWitnessClosedByTheOtherSide is violated."' \
+  'echo "Error: Invariant NotAuditWitnessHandedOver is violated."' \
+  'echo "Error: Invariant NotAuditWitnessLapsedAtAClosure is violated."' \
+  'echo "Error: Invariant NotAuditWitnessLapsedAtASever is violated."' \
+  'echo "Error: Invariant NotAuditWitnessLapsedByReport is violated."' \
+  'echo "Error: Invariant NotAuditWitnessSeveredByTheOfferer is violated."' \
+  'echo "Error: Invariant NotAuditWitnessSeveredByAnOperator is violated."' \
+  'echo "Error: Invariant NotAuditWitnessSeveredAcrossAPair is violated."' \
+  'echo "Error: Invariant NotAuditWitnessSeveredByTheHostFromOffered is violated."' \
+  'echo "Error: Invariant NotAuditWitnessSeveredByTheHostFromAccepted is violated."' \
+  'echo "Error: Invariant NotAuditWitnessSeveredByTheOtherSide is violated."' \
+  'echo "Error: Invariant NotAuditWitnessAskedToTakeBack is violated."' \
+  'echo "Error: Invariant NotAuditWitnessAskedToTakeBackPastTheStatedTime is violated."' \
+  'echo "Error: Invariant NotAuditWitnessWithdrawnByTheOtherSide is violated."' \
+  'echo "Error: Invariant NotAuditWitnessWithdrawnByTheOtherSidePastTheStatedTime is violated."' \
+  'echo "Error: Invariant NotAuditWitnessAcceptedAfterARequest is violated."' \
+  'echo "Error: Invariant NotAuditWitnessDeclinedAfterARequest is violated."' \
+  'echo "Error: Invariant NotAuditWitnessSeveredByTheHostAfterARequest is violated."' \
+  'echo "Error: Invariant NotAuditWitnessRefusedASecondRequest is violated."' \
+  'echo "Error: Invariant NotAuditWitnessRefusedTheOtherSidesWithdrawOfADecidedHalf is violated."' \
+  'echo "Error: Invariant NotAuditWitnessRefusedAnUnaskedWithdrawOfTheOtherSide is violated."' \
+  'echo "Error: Invariant NotAuditWitnessRefusedNoHalfOfTheExchange is violated."' \
+  'echo "Error: Invariant NotAuditWitnessRefusedTheHostsSeverOfAnEndedOrder is violated."' \
+  'echo "Error: Invariant NotAuditWitnessRefusedTheOtherSidesSeverOfAHalfNotAccepted is violated."' \
+  'echo "Error: Invariant NotAuditWitnessInvalidNotTheHostsWithdrawal is violated."' \
+  'echo "Error: Invariant NotAuditWitnessRefusedActorRequired is violated."' \
+  'echo "Error: Invariant NotAuditWitnessRefusedOrderNotFound is violated."' \
+  'echo "Error: Invariant NotAuditWitnessRefusedNotIntendedAcceptor is violated."' \
+  'echo "Error: Invariant NotAuditWitnessRefusedNotOfferer is violated."' \
+  'echo "Error: Invariant NotAuditWitnessRefusedStaleOrderVersion is violated."' \
+  'echo "Error: Invariant NotAuditWitnessRefusedOrderStateMismatch is violated."' \
+  'echo "Error: Invariant NotAuditWitnessRefusedByAnEndedOrder is violated."' \
+  'echo "Error: Invariant NotAuditWitnessRefusedALiveHolder is violated."' \
+  'echo "Error: Invariant NotAuditWitnessRefusedWhereTheHostCannotTell is violated."' \
+  'echo "Error: Invariant NotAuditWitnessRefusedAuthorityNotLive is violated."' \
+  'echo "Error: Invariant NotAuditWitnessRefusedAuthorityFenceUnsupported is violated."' \
+  'echo "Error: Invariant NotAuditWitnessRefusedCounterpartDecides is violated."' \
+  'echo "Error: Invariant NotAuditWitnessRefusedCustodyStaysLocal is violated."' \
+  'echo "Error: Invariant NotAuditWitnessInvalidOffererIsAcceptor is violated."' \
+  'echo "Error: Invariant NotAuditWitnessInvalidOfferTimeAlreadyOut is violated."' \
+  'echo "Error: Invariant NotAuditWitnessInvalidOrderAlreadyOffered is violated."' \
+  'echo "Error: Invariant NotAuditWitnessInvalidOfferStillStands is violated."' \
+  'echo "Error: Invariant NotAuditWitnessInvalidHolderStillHolds is violated."' \
+  'echo "Error: Invariant NotAuditWitnessInvalidSuccessorNotOfferedByHolder is violated."' \
+  'echo "Error: Invariant NotAuditWitnessInvalidNoPartyOfThisGraph is violated."' \
+  'echo "Error: Invariant NotAuditWitnessNeedsOffererStanding is violated."' \
+  'echo "Error: Invariant NotAuditWitnessNeedsAcceptorAnswers is violated."' \
+  'echo "Error: Invariant NotAuditWitnessNeedsAcceptorStanding is violated."' \
+  'echo "Error: Invariant NotAuditWitnessNeedsOffererStandingAtAccept is violated."' \
+  'echo "Error: Invariant NotAuditWitnessNeedsSubjectHold is violated."' \
+  'echo "Error: Invariant NotAuditWitnessNeedsHolderSeatEnd is violated."' \
+  'echo "Error: Invariant NotAuditWitnessNeedsAskerStanding is violated."' \
+  'echo "Error: Invariant NotAuditWitnessNeedsItemPreconditions is violated."' \
+  'echo "Error: Invariant NotAuditWitnessStandsOfferExpiredUnobserved is violated."' \
+  'echo "Error: Invariant NotAuditWitnessStandsHolderLapsedUnobserved is violated."' \
+  'echo "Error: Invariant NotAuditWitnessStandsItemEndedUnobserved is violated."' \
+  'echo "Error: Invariant NotAuditWitnessRecoveredLegacyGiven is violated."' \
+  'echo "Error: Invariant NotAuditWitnessRecoveredTwoRenderings is violated."' \
+  'echo "Error: Invariant NotAuditWitnessBornWithTheText is violated."' \
+  'echo "Error: Invariant NotAuditWitnessGivenAtARunStart is violated."' \
+  'echo "Error: Invariant NotAuditWitnessGivenAgainAfterAFold is violated."' \
+  'echo "Error: Invariant NotAuditWitnessNewTextDueAgain is violated."' \
+  'echo "Error: Invariant NotAuditWitnessKeptOnAClosedRoad is violated."' \
+  'echo "Error: Invariant NotAuditWitnessFoldKeptAcrossABuild is violated."' \
+  'echo "Error: Invariant NotAuditWitnessGovernedHostUnavailable is violated."' \
+  'echo "Error: Invariant NotAuditWitnessSkillsUnavailable is violated."' \
+  'echo "Error: Invariant NotAuditWitnessNotApplicable is violated."' \
+  'echo "Error: Invariant NotAuditWitnessUnresolved is violated."' \
+  'echo "Error: Invariant NotAuditWitnessResumedRunGivenNothing is violated."' \
+  'echo "Error: Invariant NotAuditWitnessFolded is violated."' \
+  'echo "Error: Invariant NotAuditWitnessBirthGivenNotFolded is violated."' \
+  'echo "Error: Invariant NotAuditWitnessForkOwedOnce is violated."' \
+  'echo "Error: Invariant NotAuditWitnessForkKeptGiven is violated."' \
+  'echo "Error: Invariant NotAuditWitnessReplacedBirthTextOwedOnce is violated."' \
+  'echo "Error: Invariant NotAuditWitnessRunStartGivenKeptAcrossAReplacement is violated."' \
+  'echo "Error: Invariant NotAuditWitnessCreatedOwedAtFirstRunOnAGovernedRoad is violated."' \
+  'echo "Error: Invariant NotAuditWitnessFirstRunKeptAcrossAGovernedBuild is violated."' \
+  'echo "Error: Invariant NotAuditWitnessFirstRunGivenOnAGovernedRoad is violated."' \
+  'echo "Error: Invariant NotAuditWitnessClosedOnAGovernedRoad is violated."' \
+  'echo "Error: Invariant NotAuditWitnessFirstRunKeptOnAGovernedRoad is violated."' \
+  'echo "Error: Invariant AuditGivenAtARunStartOnlyByAFreshResolvedRunStart is violated."' \
+  'echo "Error: Invariant AuditARunStartRecordsItsRendering is violated."' \
+  'echo "Error: Invariant AuditARecoveryKeepsItsRecords is violated."' \
+  'echo "Error: Invariant AuditAFoldTouchesOnlyARunStartGiven is violated."' \
+  'echo "Error: Invariant AuditANewTextIsDueOnTheOpenRoad is violated."' \
+  'echo "Error: Invariant AuditAClosedRoadNeverDefers is violated."' \
+  'echo "Error: Invariant AuditAGivenTextIsKept is violated."' \
+  'echo "Error: Invariant guidance_state_maps_lockstep is violated."' \
+  'echo "Error: Invariant AuditARecoveryHoldsTheStatedCount is violated."' \
+  'echo "Error: Invariant AuditAForkKeepsWhatItsRowsHold is violated."' \
+  'echo "Error: Invariant AuditAForkIsOwedOnceWhatItsRowsDropped is violated."' \
+  'echo "Error: Invariant AuditAReplacementKeepsWhatThePromptDidNotHold is violated."' \
+  'echo "Error: Invariant AuditAReplacedBirthTextIsOwedOnce is violated."' \
+  'echo "Error: Invariant AuditAClosedRoadGivesAnOldSessionNothing is violated."' \
+  'echo "Error: Invariant AuditAClosedRoadClosesWhatIsDueToAnOldSession is violated."' \
+  'echo "Error: Invariant AuditACloseKeepsEverythingElse is violated."' \
+  'echo "Error: Invariant AuditACreatedSessionIsOwedAtItsFirstRun is violated."' \
+  'echo "Error: Invariant AuditFirstRunIsOwedOnlyToACreatedSession is violated."' \
   'echo "State 1: <Initial predicate>"' \
+  'case "$*" in *peer_message_supersede_audit.tla|*starter_continuation_chain_audit*.tla)' \
+  '  echo '\''/\ phase = "Idle"'\''' \
+  '  echo '\''/\ audit_admission = [tag |-> "none", value |-> "none"]'\''' \
+  '  echo "State 2: <Synthetic admission receipt for the harness contract only>"' \
+  '  echo '\''/\ phase = "Idle"'\''' \
+  '  echo '\''/\ audit_admission = [arm |-> "ResolveAdmissionPlanDefaultQueueKindIdle", phase |-> "Idle", running |-> FALSE, boundary |-> FALSE]'\''' \
+  '  ;;' \
+  'esac' \
   > "$tlc_env_tmp/tlc"
 chmod +x "$tlc_env_tmp/tlc"
 
@@ -1410,116 +1967,493 @@ true_bin="$(type -P true)"
 # show_tail <label> <output>: the end of a failed run's output, so a failure
 # names its cause in the log.
 show_tail() { printf '%s\n' "$2" | tail -n 12 | sed "s/^/    $1| /"; }
-if witness_out="$(PATH="$tlc_env_tmp:$PATH" \
-    TLC_JAVA_OPTIONS_CAPTURE="$capture" \
-    TLC_JDK_JAVA_OPTIONS_CAPTURE="$jdk_capture" \
-    JAVA_TOOL_OPTIONS='-Dmeerkat.sentinel=true' \
-    bash crates/xtask/tests/machine_verify_all_tlc_test.sh "$true_bin" 2>&1)" \
-  && grep -Fqw -- '-Dmeerkat.sentinel=true' "$capture" \
-  && [ "$(tr ' ' '\n' < "$capture" | grep -Fxc -- '-Xss256m')" -eq 1 ] \
-  && [ "$(tr ' ' '\n' < "$capture" | grep -Fxc -- '-XX:+UseParallelGC')" -eq 1 ]; then
-  ok "direct TLC witness preserves caller JVM options and adds canonical stack/GC defaults"
-else
-  bad "direct TLC witness did not merge caller JVM options with canonical stack/GC defaults"
-  show_tail witness "$witness_out"
+# The witness rows (--lane-rows witness). Each row is one whole run of the
+# lane over the stand-in tlc under a caller's JAVA_TOOL_OPTIONS, judged by
+# the run's status and by the JVM options the lane's last tlc saw. The two
+# runs are independent, so they run at once, each with its own output and
+# its own two capture files, and are judged in turn when both have ended.
+# witness_run <name> <the caller's JAVA_TOOL_OPTIONS>: the run's output in
+# $witness_runs/<name>.out, its status in <name>.rc, what its last tlc saw
+# in <name>.captured and <name>.captured-jdk.
+witness_run() {
+  local name="$1" options="$2" rc=0
+  PATH="$tlc_env_tmp:$PATH" \
+    TLC_JAVA_OPTIONS_CAPTURE="$witness_runs/$name.captured" \
+    TLC_JDK_JAVA_OPTIONS_CAPTURE="$witness_runs/$name.captured-jdk" \
+    JAVA_TOOL_OPTIONS="$options" \
+    bash crates/xtask/tests/machine_verify_all_tlc_test.sh "$true_bin" > "$witness_runs/$name.out" 2>&1 || rc=$?
+  echo "$rc" > "$witness_runs/$name.rc"
+}
+if lane_rows witness; then
+  witness_runs="$tlc_env_tmp/witness-runs"
+  mkdir "$witness_runs"
+  witness_run caller '-Dmeerkat.sentinel=true' &
+  witness_caller_pid=$!
+  witness_run explicit '-Dmeerkat.sentinel=true -Xss8m -XX:+UseParallelGC' &
+  witness_explicit_pid=$!
+  wait "$witness_caller_pid" || true
+  wait "$witness_explicit_pid" || true
+
+  witness_capture="$witness_runs/caller.captured"
+  witness_jdk_capture="$witness_runs/caller.captured-jdk"
+  if [ "$(cat "$witness_runs/caller.rc" 2>/dev/null)" = 0 ] \
+    && grep -Fqw -- '-Dmeerkat.sentinel=true' "$witness_capture" \
+    && [ "$(tr ' ' '\n' < "$witness_capture" | grep -Fxc -- '-Xss256m')" -eq 1 ] \
+    && [ "$(tr ' ' '\n' < "$witness_capture" | grep -Fxc -- '-XX:+UseParallelGC')" -eq 1 ]; then
+    ok "direct TLC witness preserves caller JVM options and adds canonical stack/GC defaults"
+  else
+    bad "direct TLC witness did not merge caller JVM options with canonical stack/GC defaults"
+    show_tail witness "$(tail -n 12 "$witness_runs/caller.out" 2>/dev/null || true)"
+  fi
+
+  # The launcher sizes TLC's main thread (module parse, initial states) from
+  # JDK_JAVA_OPTIONS only; -Xss in JAVA_TOOL_OPTIONS reaches JVM-created threads.
+  # The witness must hand the same stack flag to the launcher layer.
+  if [ "$(tr ' ' '\n' < "$witness_jdk_capture" | grep -Fxc -- '-Xss256m')" -eq 1 ]; then
+    ok "direct TLC witness gives the launcher main thread the canonical stack through JDK_JAVA_OPTIONS"
+  else
+    bad "direct TLC witness leaves the launcher main thread on the default stack (JDK_JAVA_OPTIONS lacks -Xss256m)"
+  fi
+
+  witness_capture="$witness_runs/explicit.captured"
+  witness_jdk_capture="$witness_runs/explicit.captured-jdk"
+  if [ "$(cat "$witness_runs/explicit.rc" 2>/dev/null)" = 0 ] \
+    && [ "$(tr ' ' '\n' < "$witness_capture" | grep -Fxc -- '-Xss8m')" -eq 1 ] \
+    && ! grep -Fqw -- '-Xss256m' "$witness_capture" \
+    && [ "$(tr ' ' '\n' < "$witness_capture" | grep -Fxc -- '-XX:+UseParallelGC')" -eq 1 ] \
+    && [ "$(tr ' ' '\n' < "$witness_jdk_capture" | grep -Fxc -- '-Xss8m')" -eq 1 ] \
+    && ! grep -Fqw -- '-Xss256m' "$witness_jdk_capture"; then
+    ok "direct TLC witness preserves explicit stack policy on both JVM layers without duplicating defaults"
+  else
+    bad "direct TLC witness replaced explicit stack policy, duplicated JVM defaults, or left the launcher layer inconsistent"
+    show_tail witness "$(tail -n 12 "$witness_runs/explicit.out" 2>/dev/null || true)"
+  fi
+  rm -rf "$witness_runs"
 fi
 
-# The launcher sizes TLC's main thread (module parse, initial states) from
-# JDK_JAVA_OPTIONS only; -Xss in JAVA_TOOL_OPTIONS reaches JVM-created threads.
-# The witness must hand the same stack flag to the launcher layer.
-if [ "$(tr ' ' '\n' < "$jdk_capture" | grep -Fxc -- '-Xss256m')" -eq 1 ]; then
-  ok "direct TLC witness gives the launcher main thread the canonical stack through JDK_JAVA_OPTIONS"
-else
-  bad "direct TLC witness leaves the launcher main thread on the default stack (JDK_JAVA_OPTIONS lacks -Xss256m)"
-fi
-
-if witness_out="$(PATH="$tlc_env_tmp:$PATH" \
-    TLC_JAVA_OPTIONS_CAPTURE="$capture" \
-    TLC_JDK_JAVA_OPTIONS_CAPTURE="$jdk_capture" \
-    JAVA_TOOL_OPTIONS='-Dmeerkat.sentinel=true -Xss8m -XX:+UseParallelGC' \
-    bash crates/xtask/tests/machine_verify_all_tlc_test.sh "$true_bin" 2>&1)" \
-  && [ "$(tr ' ' '\n' < "$capture" | grep -Fxc -- '-Xss8m')" -eq 1 ] \
-  && ! grep -Fqw -- '-Xss256m' "$capture" \
-  && [ "$(tr ' ' '\n' < "$capture" | grep -Fxc -- '-XX:+UseParallelGC')" -eq 1 ] \
-  && [ "$(tr ' ' '\n' < "$jdk_capture" | grep -Fxc -- '-Xss8m')" -eq 1 ] \
-  && ! grep -Fqw -- '-Xss256m' "$jdk_capture"; then
-  ok "direct TLC witness preserves explicit stack policy on both JVM layers without duplicating defaults"
-else
-  bad "direct TLC witness replaced explicit stack policy, duplicated JVM defaults, or left the launcher layer inconsistent"
-  show_tail witness "$witness_out"
-fi
-
-# The lane runs as parts (Bazel runs each as its own target): every hand
-# audit runs in exactly one audit shard, each shard runs at least one, the
-# machine-verify part runs none, and the shards together run exactly the
-# audits of the whole lane (the member audits and the MobMachine arm
-# coverage gate included). Every part runs and keeps its output whatever the
-# others do: a failed part fails this check by name, and no later check
-# reads an output its failure left unset (one such read ended in "a_out:
-# unbound variable").
+# The lane parts rows (--lane-rows parts), down to the audit shards' last
+# row ("TLC lane: audit shards run without an xtask argument"). The lines
+# of this group are not indented under its condition.
+if lane_rows parts; then
+# The lane runs as parts (Bazel runs each as its own target). Every part
+# runs here over the stand-in tlc and keeps its output whatever the others
+# do: a failed part fails this check by name, and no later check reads an
+# output its failure left unset (one such read ended in "a_out: unbound
+# variable").
 lane_part_output() {
   PATH="$tlc_env_tmp:$PATH" \
     TLC_JAVA_OPTIONS_CAPTURE="$capture" \
     TLC_JDK_JAVA_OPTIONS_CAPTURE="$jdk_capture" \
     bash crates/xtask/tests/machine_verify_all_tlc_test.sh "$true_bin" "$@" 2>&1
 }
-audit_lines() {
-  grep -E '^running (bounded .* TLC audit|member [a-z]+ TLC audit|MobMachine arm coverage gate)$' | sort
-}
-audit_shards="audits-a audits-b audits-c audits-d audits-e audits-f audits-g audits-h audits-i audits-j audits-k audits-l audits-m audits-n audits-o audits-q audits-r audits-s audits-t audits-u audits-v audits-w audits-x audits-y audits-z audits-aa audits-ab"
+audit_shards="audits-a audits-b audits-c audits-d audits-e audits-f audits-g audits-h audits-i audits-j audits-k audits-l audits-m audits-n audits-o audits-q audits-r audits-s audits-t audits-u audits-v audits-w audits-x audits-y audits-z audits-aa audits-ab audits-ac audits-ad audits-ae audits-af audits-ag audits-ah audits-ai audits-aj audits-ak audits-al audits-am audits-an audits-ao audits-ap audits-aq audits-as audits-at audits-au audits-av audits-ax audits-ay audits-az audits-ba audits-bb audits-bc audits-bd"
 shard_outputs="$(mktemp -d)"
+# Kept runs. A run over the stand-in tlc whose output a row reads is run
+# once and kept: its output in a file, its exit status beside it in
+# <file>.rc. The runs are independent processes, so most of them run ahead
+# of the rows, in background streams (lane_streams_start, once the census
+# has named them): every stream works off the same list, and a run belongs
+# to the process that claims it first (a directory <file>.claim, which only
+# one process can make). A row asks for a run when it reads it: a run
+# nobody claimed is run there and then, as every run was before; a run a
+# stream has is waited for; and a run whose stream is gone without a status
+# is run there after all. So the streams change when a run happens, never
+# whether it happens or with what: with no stream
+# (DOGMA_GATES_LANE_STREAMS=0) every run happens at its row, one after
+# another.
+# lane_kept now|ahead <file> <command...>: `now` for a row, `ahead` for a
+# stream, which leaves a claimed run alone.
+lane_stream_pids=""
+lane_streams_alive() {
+  local pid
+  for pid in $lane_stream_pids; do
+    if kill -0 "$pid" 2>/dev/null; then return 0; fi
+  done
+  return 1
+}
+lane_kept() {
+  local mode="$1" file="$2" rc=0
+  shift 2
+  [ ! -e "$file.rc" ] || return 0
+  if ! mkdir "$file.claim" 2>/dev/null; then
+    [ "$mode" = now ] || return 0
+    while [ ! -e "$file.rc" ] && lane_streams_alive; do sleep 0.1; done
+    [ ! -e "$file.rc" ] || return 0
+  fi
+  "$@" > "$file" 2>&1 || rc=$?
+  echo "$rc" > "$file.rc.tmp"
+  mv "$file.rc.tmp" "$file.rc"
+}
+# lane_part_command <part>: the lane's <part> ("all": the whole lane).
+lane_part_command() {
+  if [ "$1" = all ]; then lane_part_output; else lane_part_output --part "$1"; fi
+}
+# lane_part_run <part>: the part's kept run, its output in
+# $shard_outputs/<part>; the part's exit status.
+lane_part_run() {
+  lane_kept now "$shard_outputs/$1" lane_part_command "$1"
+  return "$(cat "$shard_outputs/$1.rc")"
+}
+
+# The rows from here to the exactly-once rows are a function, called where
+# those rows' helpers are defined (before the exactly-once rows): the
+# streams start in it, after the census, and take those rows' runs too.
+lane_first_rows() {
+
+# The census of the lane: what a part runs is learned by running it, not by
+# reading the lines it prints (a pattern over those lines once left an audit
+# uncounted). The lane, unchanged, runs every part against a stand-in
+# workspace, reached through the runfiles variables the lane already
+# resolves its workspace from, in which each shell file under specs/ is a
+# stand-in that records its own path and arguments. One hand audit is one
+# execution of a file with its arguments (a runner split over shards is one
+# per argument list). The census holds:
+#   - every hand audit runs once, in one audit shard;
+#   - every audit shard runs at least one;
+#   - the machine-verify part runs none;
+#   - the shards together run exactly the hand audits the whole lane runs;
+#   - a part prints a "running " line directly before each hand audit it
+#     runs and no such line that no hand audit follows (hosted logs are
+#     timed between those lines); the machine-verify part and the whole
+#     lane print one more, for the adaptive witness, which the xtask
+#     stand-in leaves without a run;
+#   - the lane refuses as unknown every name of a shard's form that
+#     audit_shards above lacks (audits-<letter>, audits-a<letter>,
+#     audits-b<letter>): a name
+#     it runs to its end is a shard this list lacks, and a name it neither
+#     refuses nor completes stops the probe with the lane's last line.
+# What the census does not see:
+#   - a shell file under specs/ that no part runs: nothing here compares
+#     the lane with the tree, so a runner that arrives in the tree and is
+#     run by no shard leaves the census as it was;
+#   - what the xtask binary runs: the stand-in for it is `true`, so the
+#     adaptive witness and `machine-verify --all` of the machine-verify part
+#     are outside it;
+#   - an audit that is not a shell file under specs/ (a tlc call written in
+#     the lane itself, a script elsewhere in the tree);
+#   - one of a runner's several runs dropped from every part while its file
+#     still runs under other arguments (the whole lane is the same gates as
+#     its parts): the exactly-once rows below hold that, one row for every
+#     runner the shards run more than once;
+#   - a change in the arguments of a runner that runs once (its --mutants
+#     dropped, say);
+#   - a shard the lane accepts under a name of another form;
+#   - whether any CI job or Bazel target runs a shard: the lists of
+#     .github/workflows/ci.yml and crates/xtask/BUILD.bazel are pinned by
+#     crates/xtask/tests/ci_gate_requires_rmat.rs and
+#     crates/xtask/tests/buildbuddy_static_lanes.rs, each against a list
+#     of its own, and nothing compares audit_shards with them.
+
+# shard_form_names: every name of a shard's form, one per line, in the
+# order the probe takes them.
+shard_form_names() {
+  local letter
+  for letter in a b c d e f g h i j k l m n o p q r s t u v w x y z; do
+    printf '%s\n' "audits-$letter" "audits-a$letter" "audits-b$letter"
+  done
+}
+# lane_arm_shard_names <lane script>: the audit shards the lane names in the
+# one arm of its audit_shard function (a line of names joined by "|" that
+# ends ") return 0 ;;", at any indent), one per line, in the arm's order.
+lane_arm_shard_names() {
+  sed -n 's/^[[:space:]]*\(audits-[^)]*\)) return 0 ;;$/\1/p' "$1" | tr '|' '\n'
+}
+# lane_census_run <work dir> <lane script> <tree files>: run every part of
+# <lane script> against a stand-in workspace holding the shell files
+# <tree files> lists; a part's record is <work dir>/rec/<part>, its output
+# <work dir>/out/<part> (a stand-in also prints "census-ran: <record>" there,
+# so that the output shows where each run stands among the lane's lines),
+# the parts that failed are in <work dir>/failed, the shard names the lane
+# accepts beyond audit_shards in <work dir>/unlisted-parts, and a probed
+# name the lane neither refused nor completed in <work dir>/probe-stopped.
+lane_census_run() {
+  local work="$1" lane="$2" tree_files="$3"
+  local shadow="$work/src/tree" rel part rc
+  local -a part_args
+  mkdir -p "$shadow/specs/compositions/adaptive_mob_bundle" "$work/rec" "$work/out"
+  : > "$shadow/specs/compositions/adaptive_mob_bundle/model.tla"
+  : > "$shadow/specs/compositions/adaptive_mob_bundle/witness-layer_terminal_feedback.cfg"
+  printf '%s\n' \
+    '#!/usr/bin/env bash' \
+    'line="${0#"${LANE_CENSUS_ROOT}/"}"' \
+    'for arg in "$@"; do line="${line} ${arg}"; done' \
+    'printf "%s\n" "${line}" >> "${LANE_CENSUS_RECORD}"' \
+    'printf "census-ran: %s\n" "${line}"' \
+    > "$work/stand-in"
+  chmod +x "$work/stand-in"
+  while IFS= read -r rel; do
+    mkdir -p "$shadow/$(dirname "$rel")"
+    cp "$work/stand-in" "$shadow/$rel"
+  done < "$tree_files"
+  : > "$work/failed"
+  for part in all machine-verify $audit_shards; do
+    part_args=()
+    [ "$part" = all ] || part_args=(--part "$part")
+    : > "$work/rec/$part"
+    PATH="$tlc_env_tmp:$PATH" \
+      TEST_SRCDIR="$work/src" TEST_WORKSPACE=tree \
+      LANE_CENSUS_ROOT="$shadow" LANE_CENSUS_RECORD="$work/rec/$part" \
+      bash "$lane" "$true_bin" ${part_args[@]+"${part_args[@]}"} > "$work/out/$part" 2>&1 \
+      || echo "$part" >> "$work/failed"
+  done
+  # A name of a shard's form that audit_shards lacks: the lane must refuse
+  # it as an unknown part (exit 2, in its own words). A name it runs to
+  # its end (exit 0 and its closing line) is a part the lane has. Anything
+  # else says nothing about the name (a lane that fails first would fail
+  # so for every name): the probe stops there and says how it ended.
+  : > "$work/unlisted-parts"
+  : > "$work/probe-stopped"
+  for part in $(shard_form_names); do
+    case " $audit_shards " in *" $part "*) continue ;; esac
+    [ ! -s "$work/probe-stopped" ] || continue
+    rc=0
+    PATH="$tlc_env_tmp:$PATH" \
+      TEST_SRCDIR="$work/src" TEST_WORKSPACE=tree \
+      LANE_CENSUS_ROOT="$shadow" LANE_CENSUS_RECORD="$work/rec-unlisted" \
+      bash "$lane" "$true_bin" --part "$part" > "$work/out-unlisted" 2>&1 || rc=$?
+    if [ "$rc" = 2 ] && grep -Fq "unknown lane part '$part'" "$work/out-unlisted"; then
+      continue
+    elif [ "$rc" = 0 ] && grep -Fxq "machine-verify lane part $part passed" "$work/out-unlisted"; then
+      echo "$part" >> "$work/unlisted-parts"
+    else
+      echo "$part (rc $rc: $(tail -n 1 "$work/out-unlisted"))" > "$work/probe-stopped"
+    fi
+  done
+}
+# lane_census_findings <work dir>: judge the records of lane_census_run.
+# One line per finding in <work dir>/findings (empty when the census
+# holds); the counts in <work dir>/counts.
+lane_census_findings() {
+  local work="$1"
+  local part shard run runs stopped pairing unannounced unfollowed allowed
+  local -a shards
+  # shellcheck disable=SC2206
+  shards=($audit_shards)
+  for shard in $audit_shards; do
+    sed "s|^|$shard |" "$work/rec/$shard"
+  done > "$work/by-shard"
+  cut -d' ' -f2- "$work/by-shard" | LC_ALL=C sort > "$work/shard-runs"
+  LC_ALL=C uniq -d "$work/shard-runs" > "$work/repeated"
+  LC_ALL=C sort -u "$work/shard-runs" > "$work/shard-set"
+  LC_ALL=C sort -u "$work/rec/all" > "$work/all-set"
+  LC_ALL=C comm -13 "$work/shard-set" "$work/all-set" > "$work/only-all"
+  LC_ALL=C comm -23 "$work/shard-set" "$work/all-set" > "$work/only-shards"
+  cut -d' ' -f1 "$work/shard-runs" | LC_ALL=C sort -u > "$work/run-files"
+  {
+    while IFS= read -r part; do
+      echo "part $part failed: $(tail -n 1 "$work/out/$part")"
+    done < "$work/failed"
+    while IFS= read -r part; do
+      echo "the lane accepts part $part, which this script's list of shards lacks"
+    done < "$work/unlisted-parts"
+    while IFS= read -r stopped; do
+      echo "the lane neither refuses as unknown nor completes part $stopped; the names after it were not probed"
+    done < "$work/probe-stopped"
+    while IFS= read -r run; do
+      echo "the machine-verify part runs $run"
+    done < "$work/rec/machine-verify"
+    for shard in $audit_shards; do
+      [ -s "$work/rec/$shard" ] || echo "shard $shard runs no hand audit"
+    done
+    while IFS= read -r run; do
+      runs="$(grep -cFx "$run" "$work/shard-runs" || true)"
+      echo "$run runs $runs times (in$(awk -v run="$run" '{ shard = $1; sub(/^[^ ]+ /, ""); if ($0 == run) printf " %s", shard }' "$work/by-shard"))"
+    done < "$work/repeated"
+    while IFS= read -r run; do
+      echo "$run is run by the whole lane and by no shard"
+    done < "$work/only-all"
+    while IFS= read -r run; do
+      echo "$run is run by a shard and not by the whole lane"
+    done < "$work/only-shards"
+    # Each run stands directly after a "running " line of its own: a run
+    # with no such line since the run before it is unannounced, a line
+    # with no run before the next line (or the end) is unfollowed.
+    for part in all machine-verify $audit_shards; do
+      pairing="$(awk '
+        /^running / { if (pending) unfollowed++; pending = 1; next }
+        /^census-ran: / { if (pending) pending = 0; else unannounced++; next }
+        END { if (pending) unfollowed++; print unannounced + 0, unfollowed + 0 }
+      ' "$work/out/$part")"
+      unannounced="${pairing% *}"
+      unfollowed="${pairing#* }"
+      allowed=0
+      case "$part" in all | machine-verify) allowed=1 ;; esac
+      if [ "$unannounced" != 0 ]; then
+        echo "part $part: hand audits run without a \"running \" line of their own before them: $unannounced"
+      fi
+      if [ "$unfollowed" != "$allowed" ]; then
+        echo "part $part: \"running \" lines that no hand audit follows: $unfollowed (expected $allowed)"
+      fi
+    done
+  } > "$work/findings"
+  echo "$(grep -c . "$work/shard-runs" || true) hand audits of $(grep -c . "$work/run-files" || true) files over ${#shards[@]} shards" > "$work/counts"
+}
+lane_script=crates/xtask/tests/machine_verify_all_tlc_test.sh
+census_tmp="$(mktemp -d)"
+find specs -type f -name '*.sh' | LC_ALL=C sort > "$census_tmp/tree-files"
+lane_census_run "$census_tmp/main" "$lane_script" "$census_tmp/tree-files"
+lane_census_findings "$census_tmp/main"
+# The shard runs of the lane itself, kept for the exactly-once rows below
+# (the census cases judge other records).
+cp "$census_tmp/main/shard-runs" "$census_tmp/lane-shard-runs"
+# The lane's own runs over the stand-in tlc. The streams take the audit
+# shards, the machine-verify part and the exactly-once rows' runs; this
+# process runs the whole lane, the longest run, and then reads the others.
+lane_streams_start "$census_tmp/lane-shard-runs"
 failed_parts=""
-idle_shards=""
-all_out="$(lane_part_output)" || failed_parts+=" all"
+lane_part_run all || failed_parts+=" all"
 for shard in $audit_shards; do
-  lane_part_output --part "$shard" > "$shard_outputs/$shard" || failed_parts+=" $shard"
-  [ -n "$(audit_lines < "$shard_outputs/$shard")" ] || idle_shards+=" $shard"
+  lane_part_run "$shard" || failed_parts+=" $shard"
 done
-mv_out="$(lane_part_output --part machine-verify)" || failed_parts+=" machine-verify"
-# A shard without an audit is reported above, so its empty grep must not end
-# the script here.
-shard_audits="$(for shard in $audit_shards; do audit_lines < "$shard_outputs/$shard" || true; done | sort)"
-if [ -z "$failed_parts" ] && [ -z "$idle_shards" ] \
-  && [ -z "$(printf '%s\n' "$mv_out" | audit_lines)" ] \
-  && printf '%s\n' "$mv_out" | grep -Fq 'running bounded adaptive_mob_bundle layer_terminal_feedback TLC witness' \
-  && ! (for shard in $audit_shards; do cat "$shard_outputs/$shard"; done) | grep -Fq 'running bounded adaptive_mob_bundle' \
-  && [ -z "$(printf '%s\n' "$shard_audits" | uniq -d)" ] \
-  && [ "$shard_audits" = "$(printf '%s\n' "$all_out" | audit_lines)" ]; then
-  ok "TLC lane parts: each hand audit runs in exactly one shard, every shard runs one, machine-verify runs none, and the shards cover the whole lane"
+lane_part_run machine-verify || failed_parts+=" machine-verify"
+mv_out="$(cat "$shard_outputs/machine-verify")"
+if [ -z "$failed_parts" ] && [ ! -s "$census_tmp/main/findings" ] \
+  && printf '%s\n' "$mv_out" | pipe_has -F 'running bounded adaptive_mob_bundle layer_terminal_feedback TLC witness' \
+  && ! (for shard in $audit_shards; do cat "$shard_outputs/$shard"; done) | pipe_has -F 'running bounded adaptive_mob_bundle'; then
+  ok "TLC lane parts: each hand audit runs in exactly one shard, every shard runs one, machine-verify runs none, and the shards cover the whole lane ($(cat "$census_tmp/main/counts"))"
 else
-  bad "TLC lane parts drop, duplicate, or misplace a hand audit, leave a shard without one, or the machine-verify part runs one${failed_parts:+ (failed parts:${failed_parts})}${idle_shards:+ (shards without an audit:${idle_shards})}"
+  bad "TLC lane parts drop, duplicate, or misplace a hand audit, leave a shard without one, or the machine-verify part runs one${failed_parts:+ (failed parts over the stand-in tlc:${failed_parts})}"
+  sed 's/^/    census| /' "$census_tmp/main/findings"
   for part in $failed_parts; do
     case "$part" in
-      all) show_tail all "$all_out" ;;
+      all) show_tail all "$(tail -n 12 "$shard_outputs/all")" ;;
       machine-verify) show_tail machine-verify "$mv_out" ;;
       *) show_tail "$part" "$(cat "$shard_outputs/$part")" ;;
     esac
   done
+  while IFS= read -r part; do
+    show_tail "census-$part" "$(cat "$census_tmp/main/out/$part")"
+  done < "$census_tmp/main/failed"
 fi
 
-# The created identity runner's runs reach the shards by the --part lists
-# the lane names, under one "running bounded" line per shard, so a run
-# dropped from every list would leave the lines above unchanged: by the
-# runner's own per-run lines, the shards together must run each run the
-# runner checks whole (no --part) exactly once.
-created_identity_runs() {
-  grep -E '^created identity audit [a-z]+ run: [0-9]+ distinct states' \
-    | sed -E 's/^created identity audit ([a-z]+) run: .*/\1/' | sort
+# The census refuses each case it exists for, by its own finding. A lane
+# case runs a copy of the lane with one gate changed (the superseded-ack
+# retention audit's, unless the case says otherwise); the tree case runs
+# the lane against a stand-in workspace with one file fewer.
+# census_case <name> <expected findings> <work dir>: the records in
+# <work dir>, judged, must hold every line of <expected findings> (one
+# finding per line). A case whose lane copy has two edits expects one
+# finding that only each of them can cause. A case whose own change
+# changed nothing (its copy is the lane, its tree is the tree) is not set
+# up: it would judge the lane's own state, and is listed apart.
+census_case_failures=""
+census_cases_not_set_up=""
+# A case that computes a shard name and could read none is not set up
+# either, and says so in its own words.
+census_cases_no_name=""
+census_case() {
+  local name="$1" expected="$2" work="$3"
+  local finding missing=""
+  lane_census_findings "$work"
+  while IFS= read -r finding; do
+    grep -qFx "$finding" "$work/findings" || missing=yes
+  done <<< "$expected"
+  if [ -n "$missing" ]; then
+    census_case_failures+=" $name"
+    sed "s/^/    census-case-$name| /" "$work/findings"
+  fi
 }
-created_whole_rc=0
-created_whole_out="$(PATH="$tlc_env_tmp:$PATH" \
-  TLC_JAVA_OPTIONS_CAPTURE="$capture" \
-  TLC_JDK_JAVA_OPTIONS_CAPTURE="$jdk_capture" \
-  TLC_WORKERS=1 bash specs/machines/mob_machine/created_identity_audit.sh 2>&1)" || created_whole_rc=$?
-created_whole_runs="$(printf '%s\n' "$created_whole_out" | created_identity_runs || true)"
-created_shard_runs="$(for shard in $audit_shards; do created_identity_runs < "$shard_outputs/$shard" || true; done | sort)"
-if [ "$created_whole_rc" = 0 ] && [ -n "$created_whole_runs" ] \
-  && [ -z "$(printf '%s\n' "$created_shard_runs" | uniq -d)" ] \
-  && [ "$created_shard_runs" = "$created_whole_runs" ]; then
-  ok "TLC lane parts: the audit shards run each run of the created identity runner exactly once"
+# census_lane_case <name> <expected finding> <sed script>: the census of a
+# copy of the lane under <sed script>, which must change the lane.
+census_lane_case() {
+  local name="$1" expected="$2" script="$3"
+  mkdir -p "$census_tmp/lanes"
+  sed -e "$script" "$lane_script" > "$census_tmp/lanes/$name.sh"
+  if cmp -s "$census_tmp/lanes/$name.sh" "$lane_script"; then
+    census_cases_not_set_up+=" $name"
+    return 0
+  fi
+  lane_census_run "$census_tmp/$name" "$census_tmp/lanes/$name.sh" "$census_tmp/tree-files"
+  census_case "$name" "$expected" "$census_tmp/$name"
+}
+# ack_gate <gate line>: the sed script that replaces the gate of the
+# superseded-ack retention audit's block.
+ack_gate() {
+  printf '%s' "/^superseded_ack_retention_audit=/,/^if run_part audits-h; then\$/ s/^if run_part audits-h; then\$/$1/"
+}
+ack_runner=specs/machines/schedule_lifecycle/superseded_ack_retention_audit.sh
+# Its run as the lane records it (the lane reads its step bound from the
+# environment, so the bound is not written here).
+ack_run="$(grep -F -- "$ack_runner " "$census_tmp/lane-shard-runs" || true)"
+census_lane_case run-in-two-shards \
+  "$ack_run runs 2 times (in audits-h audits-q)" \
+  "$(ack_gate 'if run_part audits-h || run_part audits-q; then')"
+census_lane_case run-by-machine-verify \
+  "the machine-verify part runs $ack_run" \
+  "$(ack_gate 'if run_part audits-h || run_part machine-verify; then')"
+census_lane_case run-by-the-whole-lane-only \
+  "$ack_run is run by the whole lane and by no shard" \
+  "$(ack_gate 'if [[ "${lane_part}" == "all" ]]; then')"
+# audits-g's one audit runs in audits-i instead.
+census_lane_case shard-without-an-audit \
+  "shard audits-g runs no hand audit" \
+  's/^if run_part audits-g; then$/if run_part audits-i; then/'
+# The lane accepts a shard this script's list lacks and runs the audit
+# there. The name is read from the lane, not written here: the first name
+# of a shard's form that neither the lane nor this script's list has, put
+# into the lane's own arm of shard names after its last one, whatever
+# shards the arm has (one name or many). The first finding is the accepted
+# name's, which only the edit of the lane's arm can cause; the second is
+# the audit's, which only the gate's edit can cause.
+lane_last_shard="$(lane_arm_shard_names "$lane_script" | tail -n 1)"
+lane_free_shard=""
+while IFS= read -r shard_name; do
+  case " $audit_shards $(lane_arm_shard_names "$lane_script" | tr '\n' ' ')" in *" $shard_name "*) continue ;; esac
+  lane_free_shard="$shard_name"
+  break
+done < <(shard_form_names)
+if [ -z "$lane_last_shard" ] || [ -z "$lane_free_shard" ]; then
+  census_cases_no_name+=" shard-missing-from-the-list"
 else
-  bad "TLC lane parts drop or repeat a created identity run (whole runner rc=$created_whole_rc; its runs:$(printf ' %s' $created_whole_runs); the shards':$(printf ' %s' $created_shard_runs))"
-  [ "$created_whole_rc" = 0 ] || show_tail created-identity-whole "$created_whole_out"
+  census_lane_case shard-missing-from-the-list \
+    "the lane accepts part $lane_free_shard, which this script's list of shards lacks
+$ack_run is run by the whole lane and by no shard" \
+    "s/$lane_last_shard) return 0 ;;\$/$lane_last_shard|$lane_free_shard) return 0 ;;/;$(ack_gate "if run_part $lane_free_shard; then")"
+fi
+# The audit runs under no "running " line.
+census_lane_case run-without-its-line \
+  'part audits-h: hand audits run without a "running " line of their own before them: 1' \
+  '/^  echo "running bounded superseded-ack retention TLC audit"$/d'
+# The audit runs under no "running " line and another audit of the same
+# shard prints its line twice: the shard's lines and runs are equal in
+# number. The first finding is the deleted line's, the second the
+# repeated line's.
+census_lane_case lines-and-runs-equal-in-number-only \
+  'part audits-h: hand audits run without a "running " line of their own before them: 1
+part audits-h: "running " lines that no hand audit follows: 1 (expected 0)' \
+  '/^  echo "running bounded superseded-ack retention TLC audit"$/d;/^  echo "running bounded instruction boundary TLC audit"$/p'
+# The lane fails before it reads its part: no name is refused as unknown
+# and none completes. The probe must say so of the first name and stop,
+# not report every name as a part the lane accepts. The first name the
+# probe takes is the first of a shard's form that this script's list lacks.
+first_probed_shard=""
+while IFS= read -r shard_name; do
+  case " $audit_shards " in *" $shard_name "*) continue ;; esac
+  first_probed_shard="$shard_name"
+  break
+done < <(shard_form_names)
+if [ -z "$first_probed_shard" ]; then
+  census_cases_no_name+=" lane-fails-before-its-part"
+else
+  census_lane_case lane-fails-before-its-part \
+    "the lane neither refuses as unknown nor completes part $first_probed_shard (rc 1: error: this copy of the lane fails first); the names after it were not probed" \
+    '2s/^set -euo pipefail$/set -euo pipefail; echo "error: this copy of the lane fails first" >\&2; exit 1/'
+fi
+# A runner the lane names is gone from the tree: every part fails, and the
+# finding carries the lane's own last line, which names the missing runner.
+grep -vFx "$ack_runner" "$census_tmp/tree-files" > "$census_tmp/tree-files-gone"
+if cmp -s "$census_tmp/tree-files-gone" "$census_tmp/tree-files"; then
+  census_cases_not_set_up+=" runner-gone-from-the-tree"
+else
+  lane_census_run "$census_tmp/runner-gone-from-the-tree" "$lane_script" "$census_tmp/tree-files-gone"
+  census_case runner-gone-from-the-tree \
+    "part audits-a failed: error: superseded-ack retention audit runner is missing from workspace runfiles: $census_tmp/runner-gone-from-the-tree/src/tree/$ack_runner" \
+    "$census_tmp/runner-gone-from-the-tree"
+fi
+if [ -z "$census_case_failures" ] && [ -z "$census_cases_not_set_up" ] && [ -z "$census_cases_no_name" ]; then
+  ok "TLC lane census refuses, each by its own finding: an audit run in two shards, by the machine-verify part or by the whole lane only, a shard without an audit, a shard missing from this script's list, an audit run without its line, lines and runs equal in number only, a lane that fails before its part and a runner gone from the tree"
+else
+  bad "TLC lane census: a refusal case did not get its own finding${census_case_failures:+ (not refused, or refused by another finding:${census_case_failures})}${census_cases_not_set_up:+ (not set up, its own change changed nothing on this lane:${census_cases_not_set_up})}${census_cases_no_name:+ (not set up, no shard name could be read for it:${census_cases_no_name})}"
 fi
 
 # The durable decision runner's runs reach three shards by its --part names,
@@ -1558,8 +2492,8 @@ PATH="$tlc_env_tmp:$PATH" \
   || decision_unknown_part_rc=$?
 if [ "$decision_whole_rc" = 0 ] \
   && [ "$(printf '%s\n' "$decision_whole_runs" | grep -cx 'safety')" -eq 1 ] \
-  && printf '%s\n' "$decision_whole_runs" | grep -q '^witness ' \
-  && printf '%s\n' "$decision_whole_runs" | grep -q '^mutant ' \
+  && printf '%s\n' "$decision_whole_runs" | pipe_has '^witness ' \
+  && printf '%s\n' "$decision_whole_runs" | pipe_has '^mutant ' \
   && [ -z "$(printf '%s\n' "$decision_shard_runs" | uniq -d)" ] \
   && [ "$decision_shard_runs" = "$decision_whole_runs" ] \
   && [ "$decision_unknown_part_rc" = 2 ]; then
@@ -1568,6 +2502,511 @@ else
   bad "TLC lane parts drop or repeat a durable decision run, or the runner accepts an unknown part (whole runner rc=$decision_whole_rc, unknown part rc=$decision_unknown_part_rc; runs only the whole runner has:$(comm -23 <(printf '%s\n' "$decision_whole_runs") <(printf '%s\n' "$decision_shard_runs") | tr '\n' ';'); runs only the shards have or repeat:$(comm -13 <(printf '%s\n' "$decision_whole_runs" | sort -u) <(printf '%s\n' "$decision_shard_runs") | tr '\n' ';'))"
   [ "$decision_whole_rc" = 0 ] || show_tail durable-decision-whole "$decision_whole_out"
 fi
+}
+
+# The exactly-once rows. Where the shards run one runner more than once
+# (under --part, or in two modes), each of the runner's runs is run exactly
+# once across them, and the census above cannot see it: a run dropped from
+# every part leaves the runner's file run under its other arguments. The
+# durable decision runner has its row above, which reads the shards' own
+# outputs; this block passes that runner over only while that row has run
+# in this script. The created identity, identity entry, member residency and
+# work order lifecycle runners (split by --part) and the durable in-turn
+# steer runner (its main runs in four parts, a shard each, its recovery scene
+# in a fifth shard) have theirs here; a
+# runner the census sees more than once, or with --part, and without a row
+# fails, and so does a row whose runner the shards run once under its
+# reference arguments (the row would compare the runner with itself).
+# The attention turn start runner (nine parts over eight shards, every part
+# under --mutants) has its row here too.
+#
+# No row here reads the lane run's output. What a shard gives a runner is
+# taken from the census's record, and the row runs the runner itself over
+# the stand-in tlc: under its reference arguments, and once per recorded
+# argument list. The per-run lines of the recorded lists together must be
+# exactly those of the reference, none dropped and none repeated:
+# whole-space runs, witnesses and seeded defects, and the reference must
+# print at least one line of each kind the row names (the counts in the
+# row's line are printed, not asserted: they change with every audit). The
+# lines are read from the runner's own output, so another audit in the same
+# shard cannot blur them.
+#
+# The reference is not the same thing for every row:
+#   - a runner split by --part runs whole without it, so its row compares
+#     the parts with an independent run of the whole runner;
+#   - the steer runner has no form that runs both of its modes, so its
+#     reference is the two modes this row names, under the bound the lane
+#     gives it: its main runs whole (no --part), and its recovery scene with
+#     the scene's seeded defects. The shards run the main runs as four parts,
+#     so the row compares the parts with an independent run of the whole
+#     main mode, and the scene's output with itself: what it holds for the
+#     scene is that the shards run it once, with its seeded defects, under
+#     the bound of the parts.
+# What the rows do not see:
+#   - a run that prints no line of a form its row reads under the stand-in
+#     tlc: it is in neither side;
+#   - the work order lifecycle runner's seeded defects, as a class: the
+#     lane gives that runner no --mutants, so neither side runs them;
+#   - for the steer runner, a third mode of the runner, or a run it drops
+#     in both modes;
+#   - an argument given to every part of a runner alike: a row's reference
+#     is derived from the argument lists it judges (the parts' common other
+#     arguments; for the steer runner the recorded bound), so it moves with
+#     them. A row sees such a change only when a whole kind of line goes
+#     with it (--mutants dropped from every part leaves the reference
+#     without a seeded defect line). The durable decision row above pins
+#     its reference.
+created_identity_runner=specs/machines/mob_machine/created_identity_audit.sh
+identity_entry_runner=specs/machines/mob_machine/identity_entry_audit.sh
+member_residency_runner=specs/machines/mob_machine/member_residency_audit.sh
+durable_steer_runner=specs/machines/meerkat_machine/durable_in_turn_steer_audit.sh
+attention_runner=specs/machines/work_attention_lifecycle/attention_turn_start_audit.sh
+work_order_lifecycle_runner=specs/machines/work_order_lifecycle/work_order_lifecycle_audit.sh
+created_identity_run_lines() {
+  sed -nE \
+    -e 's/^created identity audit ([A-Za-z0-9_-]+) run: [0-9]+ distinct states .*$/space \1/p' \
+    -e 's/^(witness [A-Za-z0-9_-]+) reached in [0-9]+ states$/\1/p' \
+    -e 's/^(mutant [A-Za-z0-9_-]+) refused( by|:) .*$/\1/p'
+}
+identity_entry_run_lines() {
+  sed -nE \
+    -e 's/^identity entry audit ([A-Za-z0-9_-]+) run: [0-9]+ distinct states .*$/space \1/p' \
+    -e 's/^(witness [A-Za-z0-9_-]+) reached in [0-9]+ states$/\1/p' \
+    -e 's/^(mutant [A-Za-z0-9_-]+) refused by .*$/\1/p'
+}
+member_residency_run_lines() {
+  sed -nE \
+    -e 's/^([A-Za-z0-9_-]+) distinct states: [0-9]+ \(floor [0-9]+\)$/space \1/p' \
+    -e 's/^(witness [A-Za-z0-9_-]+) reached in [0-9]+ states$/\1/p' \
+    -e 's/^(mutant [A-Za-z0-9_-]+) refused by .*$/\1/p'
+}
+# The attention runner prints one "run <name> | ..." line for every TLC
+# run it makes and judges: the quiet-world run and the three whole-space
+# runs (safety-*), the witnesses (state and step) and the seeded defects.
+attention_run_lines() {
+  sed -nE \
+    -e 's/^run (safety-[a-z]+) \| .*$/space \1/p' \
+    -e 's/^run ((step-)?witness-[A-Za-z0-9_]+) \| .*$/witness \1/p' \
+    -e 's/^run (mutant-[A-Za-z0-9_]+) \| .*$/mutant \1/p'
+}
+work_order_lifecycle_run_lines() {
+  sed -nE \
+    -e 's/^work order lifecycle audit (whole-space) run passed$/space \1/p' \
+    -e 's/^(witness [A-Za-z0-9_-]+) reached in [0-9]+ states$/\1/p' \
+    -e 's/^(mutant [A-Za-z0-9_-]+) refused by .*$/\1/p'
+}
+# The steer runner prefixes every line of a TLC run with the run's name.
+durable_steer_run_lines() {
+  sed -nE 's/^\[([A-Za-z0-9_-]+)\] .*$/run \1/p' | LC_ALL=C sort -u
+}
+# A reference function reads a runner's recorded argument lists and prints
+# the argument lists that run every run of the runner, or one line
+# "error: <what is wrong with the recorded lists>".
+# The runners split by --part run whole without it.
+part_reference_arguments() {
+  local wholes
+  wholes="$(sed -E 's/(^| )--part [^ ]+//; s/^ //' | LC_ALL=C sort -u)"
+  if [ "$(printf '%s\n' "$wholes" | grep -c '')" != 1 ]; then
+    echo "error: its parts differ in their other arguments ($(printf '%s\n' "$wholes" | sed 's/^$/(none)/' | tr '\n' ';'))"
+  else
+    printf '%s\n' "$wholes"
+  fi
+}
+# The steer runner (usage: <max-steps> [--part safety|safety-a|safety-b|
+# capacity|capacity-a|capacity-b |
+# --recovery-scene [--mutants]]): its main runs whole, and its recovery
+# scene with the scene's seeded defects, under the lane's step bound.
+durable_steer_reference_arguments() {
+  local steps
+  steps="$(cut -d' ' -f1 | LC_ALL=C sort -u)"
+  if [ "$(printf '%s\n' "$steps" | grep -c '')" != 1 ]; then
+    echo "error: its modes run under different step bounds ($(printf '%s\n' "$steps" | tr '\n' ';'))"
+  else
+    printf '%s\n' "$steps" "$steps --recovery-scene --mutants"
+  fi
+}
+split_tmp="$(mktemp -d)"
+# split_runner_output <runner> <arguments>: the runner's output over the
+# stand-in tlc under <arguments> (run once, then kept), in the file named
+# on stdout; its exit status beside it in <file>.rc. A runner's temporary
+# directories go under the rows' own directory (the attention runner
+# keeps every config and model copy it makes and removes nothing).
+# It is a kept run (see "Kept runs" above): split_runner_file names its
+# file, split_runner_command is the run.
+split_runner_file() {
+  printf '%s\n' "$split_tmp/$(basename "$1" .sh)/$(printf '%s' "${2:-whole}" | tr -c 'A-Za-z0-9,_-' '_')"
+}
+split_runner_command() {
+  # shellcheck disable=SC2086
+  PATH="$tlc_env_tmp:$PATH" \
+    TLC_JAVA_OPTIONS_CAPTURE="$capture" \
+    TLC_JDK_JAVA_OPTIONS_CAPTURE="$jdk_capture" \
+    TMPDIR="$split_tmp" TLC_WORKERS=1 bash "$1" $2
+}
+split_runner_output() {
+  local runner="$1" arguments="$2"
+  local file
+  file="$(split_runner_file "$runner" "$arguments")"
+  mkdir -p "$(dirname "$file")"
+  lane_kept now "$file" split_runner_command "$runner" "$arguments"
+  printf '%s\n' "$file"
+}
+# split_runner_findings <runner> <run lines function> <reference function>
+# <kinds> <shard runs>: one line per finding on stdout (none when each run
+# of <runner> is run exactly once by the argument lists <shard runs>
+# records for it). <kinds> are the first words of the run lines the
+# reference must print at least once each.
+split_runner_findings() {
+  local runner="$1" run_lines="$2" reference="$3" kinds="$4" shard_runs="$5"
+  local name work arguments file kind
+  name="$(basename "$runner" .sh)"
+  work="$split_tmp/$name-judged"
+  mkdir -p "$work"
+  awk -v runner="$runner" '$1 == runner { sub(/^[^ ]+ ?/, ""); print }' "$shard_runs" > "$work/lists"
+  "$reference" < "$work/lists" > "$work/reference"
+  if grep -q '^error: ' "$work/reference"; then
+    sed "s|^error: |$runner: |" "$work/reference"
+    return 0
+  fi
+  if [ "$(grep -c '' "$work/lists")" = 1 ] && cmp -s "$work/reference" "$work/lists"; then
+    echo "$runner has an exactly-once row and the shards run it once, under its reference arguments"
+    return 0
+  fi
+  if [ "${split_units_only:-}" = 1 ]; then
+    # Asked for its runs only (lane_split_units): one line for each kept
+    # run the row reads below, and nothing run.
+    cat "$work/reference" "$work/lists" | while IFS= read -r arguments; do
+      printf 'split\t%s\t%s\n' "$runner" "$arguments"
+    done
+    return 0
+  fi
+  : > "$work/reference-runs.unsorted"
+  while IFS= read -r arguments; do
+    file="$(split_runner_output "$runner" "$arguments")"
+    [ "$(cat "$file.rc")" = 0 ] || echo "$runner ${arguments:-(no arguments)} failed over the stand-in tlc (rc=$(cat "$file.rc"))"
+    "$run_lines" < "$file" >> "$work/reference-runs.unsorted"
+  done < "$work/reference"
+  LC_ALL=C sort "$work/reference-runs.unsorted" > "$work/reference-runs"
+  for kind in $kinds; do
+    grep -q "^$kind " "$work/reference-runs" || echo "$runner: its reference prints no $kind line"
+  done
+  : > "$work/shard-runs.unsorted"
+  while IFS= read -r arguments; do
+    file="$(split_runner_output "$runner" "$arguments")"
+    [ "$(cat "$file.rc")" = 0 ] || echo "$runner ${arguments:-(no arguments)} failed over the stand-in tlc (rc=$(cat "$file.rc"))"
+    "$run_lines" < "$file" >> "$work/shard-runs.unsorted"
+  done < "$work/lists"
+  LC_ALL=C sort "$work/shard-runs.unsorted" > "$work/shard-runs"
+  LC_ALL=C comm -23 "$work/reference-runs" "$work/shard-runs" > "$work/dropped"
+  LC_ALL=C comm -13 "$work/reference-runs" "$work/shard-runs" > "$work/repeated"
+  [ ! -s "$work/dropped" ] || echo "$runner: runs no shard runs: $(tr '\n' ';' < "$work/dropped")"
+  [ ! -s "$work/repeated" ] || echo "$runner: runs the shards repeat or add: $(tr '\n' ';' < "$work/repeated")"
+  echo "$(grep -c '' "$work/reference-runs") runs under $(grep -c '' "$work/lists") argument lists" > "$work/counts"
+}
+# lane_split_findings <shard runs>: every runner <shard runs> records more
+# than once or with --part, judged by its row or refused for having none.
+lane_split_findings() {
+  local shard_runs="$1" runner
+  {
+    cut -d' ' -f1 "$shard_runs" | LC_ALL=C sort | LC_ALL=C uniq -d
+    grep -F -- ' --part ' "$shard_runs" | cut -d' ' -f1 || true
+  } | LC_ALL=C sort -u > "$split_tmp/split-runners"
+  while IFS= read -r runner; do
+    case "$runner" in
+      # Held by the durable decision row above, not by this block: the arm
+      # stands only while that row has run in this script (it sets
+      # decision_shard_runs).
+      specs/machines/durable_decision/durable_decision_audit.sh)
+        [ -n "${decision_shard_runs+set}" ] \
+          || echo "$runner is run more than once by the shards, or with --part, and the durable decision row that holds it has not run in this script"
+        ;;
+      "$created_identity_runner" | "$identity_entry_runner" | "$member_residency_runner" | "$durable_steer_runner" | "$attention_runner" | "$work_order_lifecycle_runner") ;;
+      *) echo "$runner is run more than once by the shards, or with --part, and has no exactly-once row" ;;
+    esac
+  done < "$split_tmp/split-runners"
+  split_runner_findings "$created_identity_runner" created_identity_run_lines part_reference_arguments "space witness mutant" "$shard_runs"
+  split_runner_findings "$identity_entry_runner" identity_entry_run_lines part_reference_arguments "space witness mutant" "$shard_runs"
+  split_runner_findings "$member_residency_runner" member_residency_run_lines part_reference_arguments "space witness mutant" "$shard_runs"
+  split_runner_findings "$durable_steer_runner" durable_steer_run_lines durable_steer_reference_arguments "run" "$shard_runs"
+  split_runner_findings "$attention_runner" attention_run_lines part_reference_arguments "space witness mutant" "$shard_runs"
+  split_runner_findings "$work_order_lifecycle_runner" work_order_lifecycle_run_lines part_reference_arguments "space witness" "$shard_runs"
+}
+# The streams (see "Kept runs" above).
+# lane_split_units <shard runs>: the kept runs the exactly-once rows read
+# for those shard runs, one line each, as the rows' own code names them
+# when it is asked for its runs only.
+lane_split_units() {
+  (split_units_only=1; lane_split_findings "$1") | grep "^split$(printf '\t')" || true
+}
+# lane_stream <list>: the runs of the list that no other process has.
+lane_stream() {
+  local kind first rest file
+  while IFS="$(printf '\t')" read -r kind first rest; do
+    case "$kind" in
+      part) lane_kept ahead "$shard_outputs/$first" lane_part_command "$first" ;;
+      split)
+        file="$(split_runner_file "$first" "$rest")"
+        mkdir -p "$(dirname "$file")"
+        lane_kept ahead "$file" split_runner_command "$first" "$rest"
+        ;;
+    esac
+  done < "$1"
+}
+# lane_streams_start <shard runs>: the list (the audit shards, the
+# machine-verify part, the exactly-once rows' runs) and the streams: one for
+# each CPU beside the one this process uses, at most seven.
+# DOGMA_GATES_LANE_STREAMS sets the number; 0 starts none.
+lane_streams_start() {
+  local cpus streams started=0
+  cpus="$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 1)"
+  streams="${DOGMA_GATES_LANE_STREAMS:-$((cpus > 8 ? 7 : cpus - 1))}"
+  case "$streams" in
+    '' | *[!0-9]*) echo "DOGMA_GATES_LANE_STREAMS must be a number of streams, not '$streams'" >&2; exit 2 ;;
+  esac
+  {
+    for shard in $audit_shards; do printf 'part\t%s\n' "$shard"; done
+    printf 'part\tmachine-verify\n'
+    lane_split_units "$1"
+  } > "$shard_outputs/kept-runs"
+  while [ "$started" -lt "$streams" ]; do
+    lane_stream "$shard_outputs/kept-runs" &
+    lane_stream_pids+=" $!"
+    started=$((started + 1))
+  done
+}
+lane_first_rows
+split_findings="$(lane_split_findings "$census_tmp/lane-shard-runs")"
+if [ -z "$split_findings" ]; then
+  ok "TLC lane parts: the audit shards run exactly once each run of the created identity runner ($(cat "$split_tmp/created_identity_audit-judged/counts")), of the identity entry runner ($(cat "$split_tmp/identity_entry_audit-judged/counts")), of the member residency runner ($(cat "$split_tmp/member_residency_audit-judged/counts")), of the durable in-turn steer runner ($(cat "$split_tmp/durable_in_turn_steer_audit-judged/counts")), of the attention turn start runner ($(cat "$split_tmp/attention_turn_start_audit-judged/counts")) and of the work order lifecycle runner ($(cat "$split_tmp/work_order_lifecycle_audit-judged/counts")), and every runner the shards run more than once has such a row"
+else
+  bad "TLC lane parts drop or repeat a run of a runner the shards run more than once, run such a runner that has no exactly-once row, or keep a row for a runner run once"
+  printf '%s\n' "$split_findings" | cut -c1-600 | sed 's/^/    split| /'
+fi
+# The attention runner checks its audit invariants and action properties
+# over the whole space in three runs, each with a config of its own
+# (safety-a.cfg, safety-b.cfg, safety-c.cfg; "Three runs" in the audit
+# module's head). Each run explores the same space, so a name left out of
+# all three would be checked nowhere at the bound, and a name in two is paid
+# for twice. By the configs the runner writes for `--part space` (kept in
+# the directory it names), every name of its two lists (audit_invariants,
+# audit_action_properties) must stand in exactly one of the three, and no
+# other audit name in any. A config without one name is refused by that
+# name: the row judges a copy of the three with one invariant taken out of
+# its config, and one with an action property put into a second.
+# attention_three_runs_findings <runner> <directory of the three configs>:
+# one line per finding.
+attention_three_runs_findings() {
+  local runner="$1" dir="$2" name cfg found
+  for cfg in safety-a.cfg safety-b.cfg safety-c.cfg; do
+    [ -s "$dir/$cfg" ] || echo "the runner wrote no $cfg"
+  done
+  {
+    awk '/^audit_invariants=\($/ || /^audit_action_properties=\($/ { on = 1; next } /^\)$/ { on = 0 } on { print $1 }' "$runner"
+  } | LC_ALL=C sort > "$dir/listed"
+  [ -s "$dir/listed" ] || echo "the runner's two lists were not read"
+  for cfg in safety-a.cfg safety-b.cfg safety-c.cfg; do
+    [ -s "$dir/$cfg" ] || continue
+    awk -v cfg="$cfg" '/^PROPERTIES$/ || /^INVARIANTS$/ { on = 1; next } /^[A-Z_]+( |$)/ { on = 0 } on && $1 ~ /^Audit/ { print $1, cfg }' "$dir/$cfg"
+  done > "$dir/checked"
+  while IFS= read -r name; do
+    found="$(awk -v name="$name" '$1 == name { printf " %s", $2 }' "$dir/checked")"
+    case "$(printf '%s\n' $found | grep -c .)" in
+      1) ;;
+      0) echo "$name is checked in no whole-space run" ;;
+      *) echo "$name is checked in more than one whole-space run:$found" ;;
+    esac
+  done < "$dir/listed"
+  cut -d' ' -f1 "$dir/checked" | LC_ALL=C sort -u | LC_ALL=C comm -13 "$dir/listed" - | sed 's/$/ is checked in a whole-space run and stands on neither list/'
+}
+attention_space_dir="$split_tmp/attention-three-runs"
+attention_space_rc=0
+PATH="$tlc_env_tmp:$PATH" \
+  TLC_JAVA_OPTIONS_CAPTURE="$capture" \
+  TLC_JDK_JAVA_OPTIONS_CAPTURE="$jdk_capture" \
+  ATTENTION_TURN_START_AUDIT_OUT="$attention_space_dir" \
+  TLC_WORKERS=1 bash "$attention_runner" 6 --part space > "$split_tmp/attention-three-runs.out" 2>&1 || attention_space_rc=$?
+attention_three_runs="$(attention_three_runs_findings "$attention_runner" "$attention_space_dir")"
+# The two controls, on copies of the three configs.
+attention_dropped_name="$(awk '/^audit_invariants=\($/ { on = 1; next } /^\)$/ { on = 0 } on { print $1; exit }' "$attention_runner")"
+attention_doubled_name="$(awk '/^audit_action_properties=\($/ { on = 1; next } /^\)$/ { on = 0 } on { print $1; exit }' "$attention_runner")"
+mkdir -p "$split_tmp/attention-three-runs-dropped" "$split_tmp/attention-three-runs-doubled"
+for cfg in safety-a.cfg safety-b.cfg safety-c.cfg; do
+  [ -s "$attention_space_dir/$cfg" ] || continue
+  grep -vx "  $attention_dropped_name" "$attention_space_dir/$cfg" > "$split_tmp/attention-three-runs-dropped/$cfg" || true
+  cp "$attention_space_dir/$cfg" "$split_tmp/attention-three-runs-doubled/$cfg"
+done
+if [ -s "$split_tmp/attention-three-runs-doubled/safety-c.cfg" ]; then
+  awk -v name="$attention_doubled_name" '{ print } /^INVARIANTS$/ { print "  " name }' \
+    "$attention_space_dir/safety-c.cfg" > "$split_tmp/attention-three-runs-doubled/safety-c.cfg"
+fi
+attention_dropped_findings="$(attention_three_runs_findings "$attention_runner" "$split_tmp/attention-three-runs-dropped")"
+attention_doubled_findings="$(attention_three_runs_findings "$attention_runner" "$split_tmp/attention-three-runs-doubled")"
+if [ "$attention_space_rc" = 0 ] && [ -z "$attention_three_runs" ] \
+  && [ -n "$attention_dropped_name" ] && [ -n "$attention_doubled_name" ] \
+  && [ "$attention_dropped_findings" = "$attention_dropped_name is checked in no whole-space run" ] \
+  && [ "$attention_doubled_findings" = "$attention_doubled_name is checked in more than one whole-space run: safety-a.cfg safety-c.cfg" ]; then
+  ok "TLC lane parts: the attention turn start runner's three whole-space configs check each of its $(grep -c '' "$attention_space_dir/listed") audit invariants and action properties in exactly one run and no other audit name, and a config without one name or with a name of another run's is refused by that name"
+else
+  bad "TLC lane parts: the attention turn start runner's three whole-space runs leave an audit invariant or action property unchecked or check one twice, or the row does not refuse a config that does (runner rc=$attention_space_rc)"
+  printf '%s\n' "$attention_three_runs" | cut -c1-300 | sed 's/^/    three-runs| /'
+  printf '%s\n' "$attention_dropped_findings" | cut -c1-300 | sed 's/^/    three-runs-dropped| /'
+  printf '%s\n' "$attention_doubled_findings" | cut -c1-300 | sed 's/^/    three-runs-doubled| /'
+  [ "$attention_space_rc" = 0 ] || show_tail attention-space "$(cat "$split_tmp/attention-three-runs.out")"
+fi
+# The rows refuse what they exist for, each by its own finding with the run
+# it is about: a part dropped (the created identity runner's cycle run, the
+# identity entry runner's legacy-end, the member residency runner's
+# witnesses and, apart, its seeded defects, the work order lifecycle
+# runner's last part, the steer runner's first capacity part and, apart, its
+# second safety part, the attention runner's second whole-space run and,
+# apart, its third group of seeded defects), a mode dropped (the steer
+# runner's recovery scene) or run
+# without its seeded defects, a run repeated through a second part (the
+# held run beside the hosted part that holds it, the steer runner's whole
+# main mode beside its four parts), parts that differ in
+# their other arguments, a runner run twice without a row, a row whose
+# runner the shards run once and whole, a row that reads no line of one of
+# its kinds, and the durable decision runner passed over without its row.
+#
+# A case judges the lane's own shard runs with its change: some of the
+# lane's lines taken out, some put in. It is set up only when the lane's
+# runs hold each line it takes out and lack each line it puts in; otherwise
+# it would judge the lane's own state, not its change, and it is listed
+# apart as not set up. The lines are the lane's own, read from its record
+# (the lane reads the steer runner's step bound from the environment).
+split_case_failures=""
+split_cases_not_set_up=""
+# changed_shard_runs <file> <lines to take out> <lines to put in>: the
+# lane's own shard runs with that change, in <file>; fails when the lane's
+# runs lack a line to take out or hold a line to put in. One line per line.
+changed_shard_runs() {
+  local file="$1" take_out="$2" put_in="$3" line
+  cp "$census_tmp/lane-shard-runs" "$file"
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    grep -qFx -- "$line" "$file" || return 1
+    grep -vFx -- "$line" "$file" > "$file.next" || true
+    mv "$file.next" "$file"
+  done <<< "$take_out"
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    ! grep -qFx -- "$line" "$file" || return 1
+    printf '%s\n' "$line" >> "$file"
+  done <<< "$put_in"
+}
+# split_case <name> <expected finding's start> <expected run in it>
+# <lines to take out> <lines to put in>: one finding must start with
+# <expected finding's start> and name <expected run in it> (empty: the
+# start alone).
+split_case() {
+  local name="$1" expected="$2" run="$3" take_out="$4" put_in="$5" found
+  if ! changed_shard_runs "$split_tmp/runs-$name" "$take_out" "$put_in"; then
+    split_cases_not_set_up+=" $name"
+    return 0
+  fi
+  found="$(lane_split_findings "$split_tmp/runs-$name")"
+  if ! printf '%s\n' "$found" | grep -F -- "$expected" | pipe_has -F -- "$run"; then
+    split_case_failures+=" $name"
+    printf '%s\n' "$found" | cut -c1-600 | sed "s/^/    split-case-$name| /"
+  fi
+}
+# The steer runner's runs as the lane records them: its recovery scene with
+# the scene's seeded defects, and its main runs as four parts (the lane reads
+# the step bound from the environment, so it is read from the scene's line).
+steer_scene_run="$(awk -v runner="$durable_steer_runner" '$1 == runner && $3 == "--recovery-scene"' "$census_tmp/lane-shard-runs")"
+steer_main_run="$(printf '%s\n' "$steer_scene_run" | cut -d' ' -f1-2)"
+split_case created-identity-part-dropped \
+  "$created_identity_runner: runs no shard runs: " "space cycle;" \
+  "$created_identity_runner --mutants --part cycle" ""
+split_case identity-entry-part-dropped \
+  "$identity_entry_runner: runs no shard runs: " "witness AdoptedThenUnlisted;" \
+  "$identity_entry_runner --mutants --part legacy-end" ""
+split_case identity-entry-run-repeated \
+  "$identity_entry_runner: runs the shards repeat or add: " "space held;" \
+  "" "$identity_entry_runner --mutants --part held"
+split_case member-residency-part-dropped \
+  "$member_residency_runner: runs no shard runs: " "witness SealedDormant;" \
+  "$member_residency_runner --mutants --part witnesses" ""
+split_case member-residency-defects-dropped \
+  "$member_residency_runner: runs no shard runs: " "mutant replay_unseat_keeps_phase;" \
+  "$member_residency_runner --mutants --part mutants" ""
+# The work order lifecycle runner's last part as the lane records it (the
+# lane reads its step bound from the environment).
+work_order_last_part_run="$(awk -v runner="$work_order_lifecycle_runner" '$1 == runner && $NF == "3/3"' "$census_tmp/lane-shard-runs")"
+split_case work-order-lifecycle-part-dropped \
+  "$work_order_lifecycle_runner: runs no shard runs: " "witness StandsItemEndedUnobserved;" \
+  "$work_order_last_part_run" ""
+split_case steer-recovery-scene-dropped \
+  "$durable_steer_runner: runs no shard runs: " "run recovery-governed;" \
+  "$steer_scene_run" ""
+split_case steer-recovery-defects-dropped \
+  "$durable_steer_runner: runs no shard runs: " "run mutant-recovery_ignores_run;" \
+  "$steer_scene_run" "$steer_main_run --recovery-scene"
+split_case steer-part-dropped \
+  "$durable_steer_runner: runs no shard runs: " "run capacity-one-refusal;" \
+  "$steer_main_run --part capacity-a" ""
+split_case steer-safety-part-dropped \
+  "$durable_steer_runner: runs no shard runs: " "run safety-b;" \
+  "$steer_main_run --part safety-b" ""
+split_case steer-main-runs-repeated \
+  "$durable_steer_runner: runs the shards repeat or add: " "run safety-a;" \
+  "" "$steer_main_run"
+# The attention runner's parts as the lane records them (the lane reads
+# its step bound from the environment). Its groups of seeded defects
+# deal the defects by their place in the runner's list, so the run the
+# second case names is read from that part's own output over the
+# stand-in: the first seeded defect the part makes.
+attention_part_run() {
+  awk -v runner="$attention_runner" -v part="$1" '$1 == runner && $NF == part' "$census_tmp/lane-shard-runs"
+}
+attention_space_b_run="$(attention_part_run space-b)"
+attention_mutants_c_run="$(attention_part_run mutants-c)"
+attention_mutants_c_first=""
+if [ -n "$attention_mutants_c_run" ]; then
+  attention_mutants_c_first="$(attention_run_lines < "$(split_runner_output "$attention_runner" "${attention_mutants_c_run#"$attention_runner "}")" | sed -n '1p')"
+fi
+split_case attention-whole-space-run-dropped \
+  "$attention_runner: runs no shard runs: " "space safety-b;" \
+  "$attention_space_b_run" ""
+split_case attention-defect-group-dropped \
+  "$attention_runner: runs no shard runs: " "${attention_mutants_c_first:-no seeded defect was read from the part};" \
+  "$attention_mutants_c_run" ""
+split_case parts-differ-in-other-arguments \
+  "$member_residency_runner: its parts differ in their other arguments ((none);--mutants;)" "" \
+  "$member_residency_runner --mutants --part witnesses" "$member_residency_runner --part witnesses"
+split_case runner-run-twice-without-a-row \
+  "specs/machines/mob_machine/arrived_audit.sh is run more than once by the shards, or with --part, and has no exactly-once row" "" \
+  "" "specs/machines/mob_machine/arrived_audit.sh 4
+specs/machines/mob_machine/arrived_audit.sh 4 --scene"
+split_case row-of-a-runner-run-once-and-whole \
+  "$member_residency_runner has an exactly-once row and the shards run it once, under its reference arguments" "" \
+  "$member_residency_runner --mutants --part spaces
+$member_residency_runner --mutants --part witnesses
+$member_residency_runner --mutants --part mutants" "$member_residency_runner"
+# A row that reads no line of one of its kinds: the member residency
+# runner's row with a function that reads its whole-space runs only.
+spaces_only_run_lines() {
+  member_residency_run_lines | grep '^space ' || true
+}
+kind_unread_findings="$(split_runner_findings "$member_residency_runner" spaces_only_run_lines part_reference_arguments "space witness mutant" "$census_tmp/lane-shard-runs")"
+if ! grep -qFx "$member_residency_runner: its reference prints no witness line" <<< "$kind_unread_findings"; then
+  split_case_failures+=" a-kind-of-run-line-unread"
+fi
+# The durable decision runner's arm without its row: the block judged where
+# that row has not run (its variable unset).
+row_gone_findings="$(unset decision_shard_runs; lane_split_findings "$census_tmp/lane-shard-runs")"
+if ! grep -qFx "specs/machines/durable_decision/durable_decision_audit.sh is run more than once by the shards, or with --part, and the durable decision row that holds it has not run in this script" <<< "$row_gone_findings"; then
+  split_case_failures+=" durable-decision-row-gone"
+fi
+if [ -z "$split_case_failures" ] && [ -z "$split_cases_not_set_up" ]; then
+  ok "TLC lane parts: the exactly-once rows refuse, each by its own finding: a part dropped, a mode dropped or run without its seeded defects, a run repeated through a second part, parts that differ in their other arguments, a runner run twice without a row, a row whose runner the shards run once and whole, a row that reads no line of one of its kinds, and the durable decision runner passed over without its row"
+else
+  bad "TLC lane parts: an exactly-once case did not get its own finding${split_case_failures:+ (not refused, or refused by another finding:${split_case_failures})}${split_cases_not_set_up:+ (not set up, the runs of the lane already differ where the case changes them:${split_cases_not_set_up})}"
+fi
+# Every kept run has been read by now, so the streams have nothing left.
+for lane_stream_pid in $lane_stream_pids; do wait "$lane_stream_pid" || true; done
+lane_stream_pids=""
+rm -rf "$split_tmp" "$census_tmp"
 
 # The member residency runner counts an arm printed with TLC's location
 # suffix (the fake above prints one so; the lane parts run it), and still
@@ -1584,7 +3023,7 @@ absent_out="$(PATH="$absent_tlc_tmp:$PATH" \
   TLC_WORKERS=1 bash specs/machines/mob_machine/member_residency_audit.sh 2>&1)" || absent_rc=$?
 if [ "$absent_rc" != 0 ] \
   && printf '%s\n' "$absent_out" \
-    | grep -Fq "wake run: ResolveMemberRevivalBoundStaleRunning never fired (coverage 'absent')"; then
+    | pipe_has -F "wake run: ResolveMemberRevivalBoundStaleRunning never fired (coverage 'absent')"; then
   ok "member residency audit refuses a covered arm absent from TLC's coverage block"
 else
   bad "member residency audit accepted a coverage block without one of its covered arms (rc=$absent_rc)"
@@ -1627,7 +3066,7 @@ for alias_case in "scan:C1RecoverInBootOrder:RecoverRosterMemberRunning" \
     TLC_WORKERS=1 bash specs/machines/mob_machine/created_identity_audit.sh --part "$alias_run" 2>&1)" || alias_rc=$?
   if [ "$alias_rc" = 0 ] \
     || ! printf '%s\n' "$alias_out" \
-      | grep -Fq "${alias_run} run: ${alias_arm} never fired (coverage of ${alias_wrapper}: 'absent')"; then
+      | pipe_has -F "${alias_run} run: ${alias_arm} never fired (coverage of ${alias_wrapper}: 'absent')"; then
     alias_failures+=" ${alias_run}"
     show_tail "created-identity-alias-${alias_run}" "$alias_out"
   fi
@@ -1638,6 +3077,39 @@ else
   bad "created identity audit accepted a coverage block without a wrapper its alias table names (runs:${alias_failures})"
 fi
 rm -rf "$alias_tlc_tmp"
+
+# The steer runner holds its premise that the audit module names
+# input_is_prompt in comments only by reading the module's text (the rows
+# above run it over the module as it is, which names the flag in a comment,
+# and it makes its runs). A copy of the runner beside a copy of the module
+# that names the flag in a definition near its start must stop on exactly
+# that finding and start no TLC run, and the module's length after the
+# definition must not change that: the copy is longer there than a pipe
+# holds. A reader that leaves at its first match ends the command that is
+# still writing such a module to it, and under pipefail the runner then
+# takes the module for one that does not name the flag.
+steer_flag_tmp="$(mktemp -d)"
+mkdir "$steer_flag_tmp/spec" "$steer_flag_tmp/bin"
+cp "$durable_steer_runner" "$steer_flag_tmp/spec/"
+for steer_flag_input in ci.cfg model.tla tlc_run_cap.sh; do
+  ln -s "$ROOT/specs/machines/meerkat_machine/$steer_flag_input" "$steer_flag_tmp/spec/$steer_flag_input"
+done
+awk 'NR == 2 { print "FlagNamedOutsideAComment == input_is_prompt"; for (i = 0; i < 12000; i++) print "FillerDefinition" i " == TRUE" } { print }' \
+  specs/machines/meerkat_machine/durable_in_turn_steer_audit.tla > "$steer_flag_tmp/spec/durable_in_turn_steer_audit.tla"
+printf '#!/bin/sh\n: > "%s/tlc-ran"\nexit 1\n' "$steer_flag_tmp" > "$steer_flag_tmp/bin/tlc"
+chmod +x "$steer_flag_tmp/bin/tlc"
+steer_flag_rc=0
+steer_flag_out="$(PATH="$steer_flag_tmp/bin:$PATH" TMPDIR="$steer_flag_tmp" TLC_WORKERS=1 \
+  bash "$steer_flag_tmp/spec/durable_in_turn_steer_audit.sh" 9 2>&1)" || steer_flag_rc=$?
+if [ "$steer_flag_rc" = 1 ] && [ ! -e "$steer_flag_tmp/tlc-ran" ] \
+  && printf '%s\n' "$steer_flag_out" \
+    | pipe_has -F "error: the audit module now names input_is_prompt outside a comment"; then
+  ok "durable in-turn steer audit refuses an audit module that names input_is_prompt outside a comment before any TLC run, however much of the module follows the naming"
+else
+  bad "durable in-turn steer audit took an audit module that names input_is_prompt outside a comment, with more of the module after the naming than a pipe holds, for one that does not name it (rc=$steer_flag_rc, $([ -e "$steer_flag_tmp/tlc-ran" ] && echo "a TLC run was started" || echo "no TLC run was started"))"
+  show_tail steer-flag-guard "$steer_flag_out"
+fi
+rm -rf "$steer_flag_tmp"
 
 # tlc_run_cap.sh: the per-run watchdog must never outlive a run that ended
 # first, or hold a caller's `$(...)` capture open. A sleep orphaned between
@@ -1751,13 +3223,308 @@ if noxtask_a="$(PATH="$tlc_env_tmp:$PATH" \
       TLC_JAVA_OPTIONS_CAPTURE="$capture" \
       TLC_JDK_JAVA_OPTIONS_CAPTURE="$jdk_capture" \
       bash crates/xtask/tests/machine_verify_all_tlc_test.sh --part audits-a 2>&1)" \
-  && [ "$(printf '%s\n' "$noxtask_a" | audit_lines)" = "$(audit_lines < "$shard_outputs/audits-a")" ] \
+  && [ -n "$(printf '%s\n' "$noxtask_a" | grep '^running ')" ] \
+  && [ "$(printf '%s\n' "$noxtask_a" | grep '^running ')" = "$(grep '^running ' "$shard_outputs/audits-a")" ] \
   && ! PATH="$tlc_env_tmp:$PATH" bash crates/xtask/tests/machine_verify_all_tlc_test.sh --part machine-verify >/dev/null 2>&1; then
   ok "TLC lane: audit shards run without an xtask argument; machine-verify still requires one"
 else
   bad "TLC lane: an audit shard needs an xtask argument, or machine-verify runs without one"
 fi
 rm -rf "$shard_outputs"
+fi
+
+# Three places list the audit shards in prose: the Makefile's comment at the
+# machine-verify target, the tlc-audits row of docs/reference/build-and-ci.mdx
+# and the tlc-audits entry of CLAUDE.md. This check reads the lane file
+# (crates/xtask/tests/machine_verify_all_tlc_test.sh) for every line of the
+# form "<names joined by |>) return 0 ;;" whose names each begin with
+# "audits-", at any indentation: today that is the one arm of audit_shard().
+# The read is not tied to that function, so a second line of that form would
+# add its names to the list. A name is whatever that line writes between two
+# "|", whatever its characters. In a place, a name is what stands from
+# "audits-" to the place's next separator (a blank, a backtick, a quote, a
+# comma, a semicolon, a parenthesis or ".."), without a full stop or colon
+# at its end. The check requires of each place that the set of names in it
+# is exactly the set of the two ends of every run of consecutive shard
+# names, and of the docs row and the CLAUDE.md entry also the fixed phrase
+# "the <count in words> hand-written TLC".
+#
+# What it catches: a place whose named run ends are not the lane's and, in
+# the docs row and CLAUDE.md, a count that is not the lane's. What it does
+# not: it reads no word between two names ("through", ".."), so it cannot
+# tell a run from its two ends given as single shards; and a change of the
+# lane that leaves every run end where it was (the middle name of a run of
+# exactly three taken away, or the one name between two single shards added)
+# changes only the count, which the docs row and CLAUDE.md then fail and the
+# Makefile comment, which gives no count, does not. A lane name that itself
+# holds one of a place's separators, or ends in a full stop or colon, cannot
+# be read back from a place and fails as a name the place lacks.
+#
+# A shard name follows another when the two differ only in the last
+# character, both are lower-case letters and the second is one step on
+# (audits-o, then audits-q, starts a new run). A name that ends in anything
+# else (a digit, say) follows nothing and nothing follows it, so it is a run
+# of one, and each place must name it like any other run end.
+lane_shard_names() {
+  sed -nE 's/^[[:space:]]*((audits-[^|)[:space:]]+\|)*audits-[^|)[:space:]]+)\) return 0 ;;$/\1/p' "$1" | tr '|' '\n' || true
+}
+lane_shard_run_ends() {
+  awk '
+    function follows(before, name) {
+      return length(before) == length(name) && substr(before, 1, length(before) - 1) == substr(name, 1, length(name) - 1) && index(letters, substr(before, length(before))) > 0 && index(letters, substr(name, length(name))) == index(letters, substr(before, length(before))) + 1
+    }
+    BEGIN { letters = "abcdefghijklmnopqrstuvwxyz" }
+    NR == 1 { first = $0 }
+    NR > 1 && !follows(before, $0) { print first; if (before != first) print before; first = $0 }
+    { before = $0 }
+    END { if (NR > 0) { print first; if (before != first) print before } }'
+}
+place_shard_names() {
+  awk '{
+    line = $0
+    gsub(/\.\./, " ", line)
+    gsub(/[`,;()"\047]/, " ", line)
+    words = split(line, word, /[ \t]+/)
+    for (i = 1; i <= words; i++) {
+      at = index(word[i], "audits-")
+      if (at == 0) continue
+      name = substr(word[i], at)
+      sub(/[.:]+$/, "", name)
+      if (name != "audits-") print name
+    }
+  }' | sort -u
+}
+# count_in_words <count>: twenty to ninety-nine as the places write it (the
+# tens, then a hyphen and the units when there are any); "none" for every
+# other number.
+count_in_words() {
+  local tens ones
+  case "$1" in
+    2[0-9]) tens=twenty ;;
+    3[0-9]) tens=thirty ;;
+    4[0-9]) tens=forty ;;
+    5[0-9]) tens=fifty ;;
+    6[0-9]) tens=sixty ;;
+    7[0-9]) tens=seventy ;;
+    8[0-9]) tens=eighty ;;
+    9[0-9]) tens=ninety ;;
+    *) echo none; return ;;
+  esac
+  case "${1#?}" in
+    0) ones="" ;;
+    1) ones=-one ;;
+    2) ones=-two ;;
+    3) ones=-three ;;
+    4) ones=-four ;;
+    5) ones=-five ;;
+    6) ones=-six ;;
+    7) ones=-seven ;;
+    8) ones=-eight ;;
+    9) ones=-nine ;;
+  esac
+  echo "${tens}${ones}"
+}
+# on_one_line: the lines of its input, joined by one blank.
+on_one_line() { paste -sd ' ' -; }
+# shard_list_disagreement <place> <its text> <counted: yes|no> <run ends>
+# <count in words> <count>: what the place says that the lane's list does
+# not; nothing when they agree.
+shard_list_disagreement() {
+  local place="$1" text="$2" counted="$3" ends="$4" word="$5" count="$6" named
+  named="$(printf '%s\n' "$text" | place_shard_names)"
+  if [ "$named" != "$(printf '%s\n' "$ends" | sort -u)" ]; then
+    echo "${place} names the shards $(printf '%s\n' "${named:-none}" | on_one_line), the lane's runs end at $(printf '%s\n' "$ends" | on_one_line);"
+  fi
+  if [ "$counted" = yes ] && ! printf '%s\n' "$text" | pipe_has -F "the ${word} hand-written TLC"; then
+    echo "${place} does not say \"the ${word} hand-written TLC\" audit shards, the lane has ${count};"
+  fi
+}
+# shard_lists_refusal <lane file> <Makefile> <build-and-ci page> <CLAUDE.md>:
+# why the lane's list or one of the three places is refused, on one line;
+# nothing when all agree.
+shard_lists_refusal() {
+  local lane_file="$1" makefile="$2" docs_page="$3" claude_file="$4" shards count word ends
+  shards="$(lane_shard_names "$lane_file")"
+  count="$(printf '%s\n' "$shards" | grep -c 'audits-' || true)"
+  if [ "$count" -eq 0 ]; then
+    echo "no line of shard names was read from ${lane_file} (names that begin with audits-, joined by |, on one line that ends in ') return 0 ;;')"
+    return
+  fi
+  word="$(count_in_words "$count")"
+  if [ "$word" = none ]; then
+    echo "the lane has ${count} audit shards, a number this check has no word for (it knows twenty to ninety-nine)"
+    return
+  fi
+  ends="$(printf '%s\n' "$shards" | lane_shard_run_ends)"
+  {
+    shard_list_disagreement "the Makefile comment at machine-verify" \
+      "$(awk '/MACHINE_VERIFY_PART runs one part of/ { on = 1 } /^machine-verify:/ { on = 0 } on' "$makefile" || true)" no "$ends" "$word" "$count"
+    shard_list_disagreement "the tlc-audits row of docs/reference/build-and-ci.mdx" \
+      "$(grep -E '^\| `tlc-audits`:' "$docs_page" || true)" yes "$ends" "$word" "$count"
+    shard_list_disagreement "the tlc-audits entry of CLAUDE.md" \
+      "$(awk '/^- `tlc-audits`:/ { on = 1; print; next } on && /^- `/ { on = 0 } on' "$claude_file" || true)" yes "$ends" "$word" "$count"
+  } | tr '\n' ' '
+}
+tlc_lane_file=crates/xtask/tests/machine_verify_all_tlc_test.sh
+shard_lists_refused="$(shard_lists_refusal "$tlc_lane_file" Makefile docs/reference/build-and-ci.mdx CLAUDE.md)"
+if [ -z "$shard_lists_refused" ]; then
+  lane_shard_count="$(lane_shard_names "$tlc_lane_file" | grep -c 'audits-' || true)"
+  ok "TLC lane shard lists: the Makefile comment, the build-and-ci table row and CLAUDE.md name the lane's ${lane_shard_count} audit shards (in words $(count_in_words "$lane_shard_count"); runs end at $(lane_shard_names "$tlc_lane_file" | lane_shard_run_ends | on_one_line))"
+else
+  bad "TLC lane shard lists: ${shard_lists_refused}"
+fi
+
+# A name with a digit, or with any other character the lane writes, is
+# compared like any other. On a made-up lane and made-up places
+# (twenty-three names: audits-a to audits-s, then audits-s2, audits-sa and
+# audits-sb, where audits-sa must not be taken to follow audits-s2, and
+# audits-z_Z-9): places that carry every run end pass, and each place in
+# turn without audits-s2 fails with the ordinary line that names that place
+# and no other. A step of this setup that fails leaves made-up files missing
+# or empty: the rows below then fail, and the script still reaches its
+# summary.
+made_up="$tlc_env_tmp/shard-lists-made-up"
+write_made_up_shard_lists() {
+  mkdir "$made_up" \
+    && printf '%s\n' \
+      'audit_shard() {' \
+      '  case "$1" in' \
+      '    audits-a|audits-b|audits-c|audits-d|audits-e|audits-f|audits-g|audits-h|audits-i|audits-j|audits-k|audits-l|audits-m|audits-n|audits-o|audits-p|audits-q|audits-r|audits-s|audits-s2|audits-sa|audits-sb|audits-z_Z-9) return 0 ;;' \
+      '    *) return 1 ;;' \
+      '  esac' \
+      '}' \
+      > "$made_up/lane.sh" \
+    && printf '%s\n' \
+      '# MACHINE_VERIFY_PART runs one part of the lane: one audit shard' \
+      '# (audits-a..audits-s, audits-s2, audits-sa, audits-sb, audits-z_Z-9).' \
+      'machine-verify: xtask-build' \
+      > "$made_up/Makefile" \
+    && printf '%s\n' \
+      '# MACHINE_VERIFY_PART runs one part of the lane: one audit shard' \
+      '# (audits-a..audits-s, audits-sa, audits-sb, audits-z_Z-9).' \
+      'machine-verify: xtask-build' \
+      > "$made_up/Makefile-without" \
+    && printf '%s\n' \
+      '| `tlc-audits`: the twenty-three hand-written TLC audit shards (`audits-a` through `audits-s`, `audits-s2`, `audits-sa`, `audits-sb` and `audits-z_Z-9`) | yes |' \
+      > "$made_up/build-and-ci.mdx" \
+    && printf '%s\n' \
+      '| `tlc-audits`: the twenty-three hand-written TLC audit shards (`audits-a` through `audits-s`, `audits-sa`, `audits-sb` and `audits-z_Z-9`) | yes |' \
+      > "$made_up/build-and-ci-without.mdx" \
+    && printf '%s\n' \
+      '- `tlc-audits`: the twenty-three hand-written TLC' \
+      '  audit shards (`--part audits-a` through `audits-s`, `audits-s2`, `audits-sa`, `audits-sb` and `audits-z_Z-9`) in parallel' \
+      '- `clippy`: one lane per shard' \
+      > "$made_up/CLAUDE.md" \
+    && printf '%s\n' \
+      '- `tlc-audits`: the twenty-three hand-written TLC' \
+      '  audit shards (`--part audits-a` through `audits-s`, `audits-sa`, `audits-sb` and `audits-z_Z-9`) in parallel' \
+      '- `clippy`: one lane per shard' \
+      > "$made_up/CLAUDE-without.md"
+}
+write_made_up_shard_lists || true
+made_up_carried="$(shard_lists_refusal "$made_up/lane.sh" "$made_up/Makefile" "$made_up/build-and-ci.mdx" "$made_up/CLAUDE.md")"
+if [ -z "$made_up_carried" ]; then
+  ok "TLC lane shard lists: shard names with a digit and with other characters that the three places carry pass"
+else
+  bad "TLC lane shard lists: shard names with a digit and with other characters that the three places carry were refused (answer: ${made_up_carried})"
+fi
+# made_up_lacking_row <what lacks the name> <Makefile> <page> <CLAUDE.md>
+# <the place as its finding names it>
+made_up_lacking_row() {
+  local answer
+  answer="$(shard_lists_refusal "$made_up/lane.sh" "$2" "$3" "$4")"
+  if [ "$answer" = "$5 names the shards audits-a audits-s audits-sa audits-sb audits-z_Z-9, the lane's runs end at audits-a audits-s audits-s2 audits-sa audits-sb audits-z_Z-9; " ]; then
+    ok "TLC lane shard lists: a shard name with a digit that $1 lacks fails with the line that names that place alone"
+  else
+    bad "TLC lane shard lists: $1 without the lane's name with a digit did not fail with its own line alone (answer: ${answer:-none})"
+  fi
+}
+made_up_lacking_row "the Makefile comment" "$made_up/Makefile-without" "$made_up/build-and-ci.mdx" "$made_up/CLAUDE.md" \
+  "the Makefile comment at machine-verify"
+made_up_lacking_row "the build-and-ci table row" "$made_up/Makefile" "$made_up/build-and-ci-without.mdx" "$made_up/CLAUDE.md" \
+  "the tlc-audits row of docs/reference/build-and-ci.mdx"
+made_up_lacking_row "the CLAUDE.md entry" "$made_up/Makefile" "$made_up/build-and-ci.mdx" "$made_up/CLAUDE-without.md" \
+  "the tlc-audits entry of CLAUDE.md"
+
+# The count's word is composed of tens and units, twenty to ninety-nine. On
+# made-up lanes of forty-nine, fifty, fifty-one and ninety-nine shards
+# (audits-a to audits-z, then audits-aa to audits-az, audits-ba to audits-bz
+# and audits-ca on, as many as the lane has), places that carry every run end
+# and the count in words pass; a lane of fifty whose places still say
+# forty-nine fails in the two places that give a count, each with its own
+# line; and a lane of a hundred shards is refused as a number the check has
+# no word for.
+counted_lanes="$tlc_env_tmp/shard-lists-counted"
+counted_lane_names() {
+  awk -v shards="$1" 'BEGIN {
+    letters = "abcdefghijklmnopqrstuvwxyz"
+    for (i = 0; i < shards; i++) {
+      if (i < 26) print "audits-" substr(letters, i + 1, 1)
+      else print "audits-" substr(letters, int((i - 26) / 26) + 1, 1) substr(letters, (i - 26) % 26 + 1, 1)
+    }
+  }'
+}
+# write_counted_lane <directory> <shards> <the count in words its places say>
+write_counted_lane() {
+  local dir="$1" shards="$2" word="$3" ends
+  ends="$(counted_lane_names "$shards" | lane_shard_run_ends | paste -sd ',' - | sed 's/,/, /g')"
+  mkdir -p "$dir" \
+    && printf '%s\n' \
+      'audit_shard() {' \
+      '  case "$1" in' \
+      "    $(counted_lane_names "$shards" | paste -sd '|' -)) return 0 ;;" \
+      '    *) return 1 ;;' \
+      '  esac' \
+      '}' \
+      > "$dir/lane.sh" \
+    && printf '%s\n' \
+      '# MACHINE_VERIFY_PART runs one part of the lane: one audit shard' \
+      "# (${ends})." \
+      'machine-verify: xtask-build' \
+      > "$dir/Makefile" \
+    && printf '%s\n' \
+      "| \`tlc-audits\`: the ${word} hand-written TLC audit shards (${ends}) | yes |" \
+      > "$dir/build-and-ci.mdx" \
+    && printf '%s\n' \
+      "- \`tlc-audits\`: the ${word} hand-written TLC" \
+      "  audit shards (${ends}) in parallel" \
+      '- `clippy`: one lane per shard' \
+      > "$dir/CLAUDE.md"
+}
+# counted_lane_answer <directory>: what the check says of that made-up lane.
+counted_lane_answer() {
+  shard_lists_refusal "$1/lane.sh" "$1/Makefile" "$1/build-and-ci.mdx" "$1/CLAUDE.md"
+}
+for counted in "49 forty-nine" "50 fifty" "51 fifty-one" "99 ninety-nine"; do
+  counted_shards="${counted%% *}"
+  counted_word="${counted#* }"
+  write_counted_lane "$counted_lanes/$counted_shards" "$counted_shards" "$counted_word" || true
+  counted_answer="$(counted_lane_answer "$counted_lanes/$counted_shards")"
+  if [ -s "$counted_lanes/$counted_shards/CLAUDE.md" ] && [ -z "$counted_answer" ]; then
+    ok "TLC lane shard lists: a lane of ${counted_shards} shards passes where the places say \"the ${counted_word} hand-written TLC\""
+  else
+    bad "TLC lane shard lists: a lane of ${counted_shards} shards whose places say \"the ${counted_word} hand-written TLC\" was refused (answer: ${counted_answer:-none; the made-up places were not written})"
+  fi
+done
+write_counted_lane "$counted_lanes/50-as-49" 50 forty-nine || true
+counted_answer="$(counted_lane_answer "$counted_lanes/50-as-49")"
+if [ "$counted_answer" = 'the tlc-audits row of docs/reference/build-and-ci.mdx does not say "the fifty hand-written TLC" audit shards, the lane has 50; the tlc-audits entry of CLAUDE.md does not say "the fifty hand-written TLC" audit shards, the lane has 50; ' ]; then
+  ok "TLC lane shard lists: a lane of 50 shards whose places still say forty-nine fails in the two places that give a count, each with its own line"
+else
+  bad "TLC lane shard lists: a lane of 50 shards whose places say forty-nine did not fail with the two count lines alone (answer: ${counted_answer:-none})"
+fi
+write_counted_lane "$counted_lanes/100" 100 "one hundred" || true
+counted_answer="$(counted_lane_answer "$counted_lanes/100")"
+if [ "$counted_answer" = "the lane has 100 audit shards, a number this check has no word for (it knows twenty to ninety-nine)" ]; then
+  ok "TLC lane shard lists: a lane of 100 shards is refused as a number the check has no word for"
+else
+  bad "TLC lane shard lists: a lane of 100 shards was not refused as a number without a word (answer: ${counted_answer:-none})"
+fi
+if [ "$(count_in_words 20) $(count_in_words 43) $(count_in_words 60) $(count_in_words 78) $(count_in_words 90) $(count_in_words 19) $(count_in_words 100) $(count_in_words 7)" = "twenty forty-three sixty seventy-eight ninety none none none" ]; then
+  ok "TLC lane shard lists: the count's word is tens and units from twenty to ninety-nine, and no word outside"
+else
+  bad "TLC lane shard lists: the count's words are not tens and units from twenty to ninety-nine (20, 43, 60, 78, 90, 19, 100, 7 read: $(count_in_words 20) $(count_in_words 43) $(count_in_words 60) $(count_in_words 78) $(count_in_words 90) $(count_in_words 19) $(count_in_words 100) $(count_in_words 7))"
+fi
 
 # setup-tlc-ci is the one TLC install: the repository's immutable mirror of
 # the tlaplus v1.8.0 build (tlaplus rebuilds that pre-release in place),

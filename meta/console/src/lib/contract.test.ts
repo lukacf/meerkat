@@ -365,6 +365,19 @@ test("console contract route and method names stay synchronized with Rust http c
       dispatchedRpcMethods.add(method);
     }
   }
+  // The work order doors dispatch through one guard arm of their own
+  // (`method if work_order_methods::is_work_order_method(method)`), whose
+  // method lists live in rpc/work_order_methods.rs: union them in only
+  // while http_console.rs routes through that guard.
+  if (/work_order_methods::is_work_order_method\(method\)/.test(rustSource)) {
+    const workOrderSource = readFileSync(
+      resolve(process.cwd(), "../crates/meerkat-meta/src/rpc/work_order_methods.rs"),
+      "utf8",
+    );
+    for (const method of parseWorkOrderMethodLists(workOrderSource)) {
+      dispatchedRpcMethods.add(method);
+    }
+  }
   // Topology dispatch uses named constants so the same method identities are
   // shared by stdio and HTTP. Resolve those constants when the HTTP dispatcher
   // references the topology module instead of weakening the source contract
@@ -523,6 +536,20 @@ function parseJsonRpcDispatchMethods(source: string): Set<string> {
 function parseWorkGraphMethodLists(source: string): Set<string> {
   const methods = new Set<string>();
   const listPattern = /const WORKGRAPH_(?:READ|MUTATE)_METHODS: &\[&str\] = &\[([^\]]+)\]/g;
+  for (const list of source.matchAll(listPattern)) {
+    for (const entry of list[1]!.matchAll(/"([^"]+)"/g)) {
+      methods.add(entry[1]!);
+    }
+  }
+  return methods;
+}
+
+/** The methods of the work order doors: the two lists the door's access
+ *  check and its dispatch read (`WORK_ORDER_READ_METHODS`,
+ *  `WORK_ORDER_MUTATE_METHODS`). */
+function parseWorkOrderMethodLists(source: string): Set<string> {
+  const methods = new Set<string>();
+  const listPattern = /const WORK_ORDER_(?:READ|MUTATE)_METHODS: &\[&str\] = &\[([^\]]+)\]/g;
   for (const list of source.matchAll(listPattern)) {
     for (const entry of list[1]!.matchAll(/"([^"]+)"/g)) {
       methods.add(entry[1]!);
@@ -892,6 +919,7 @@ test("contract v0.6.0 gives every method one scope, and the methods of the host 
     CONSOLE_RPC_METHODS.gatingAudit,
     CONSOLE_RPC_METHODS.gatingDecide,
     CONSOLE_RPC_METHODS.gatingQuestions,
+    CONSOLE_RPC_METHODS.gatingAlerts,
   ]) {
     assert.equal(methods[method]?.mob_scope, "host", method);
   }
@@ -1394,9 +1422,15 @@ test("contract v0.6.0 serves the host's lists per mob only to a request that ask
     [...CONSOLE_MOBS_SELECTOR_HOST_LIST_METHODS].sort(),
   );
   assert.match(addressing.mobs_selector.host_lists, /Without it/);
-  // Five lists take the selector, the console audit read among them; a
+  // Six lists take the selector, the console audit read among them; a
   // decision row names no member and no mob, so its list does not.
-  assert.equal(CONSOLE_MOBS_SELECTOR_HOST_LIST_METHODS.length, 5);
+  assert.equal(CONSOLE_MOBS_SELECTOR_HOST_LIST_METHODS.length, 6);
+  // The alerts agents raised are one of them, beside their question sets.
+  assert.equal(CONSOLE_RPC_METHODS.gatingAlerts, "meta/gating/alerts");
+  assert.equal(
+    (CONSOLE_MOBS_SELECTOR_HOST_LIST_METHODS as readonly string[]).includes(CONSOLE_RPC_METHODS.gatingAlerts),
+    true,
+  );
   assert.equal(
     (CONSOLE_MOBS_SELECTOR_HOST_LIST_METHODS as readonly string[]).includes(CONSOLE_RPC_METHODS.decisionsList),
     false,
@@ -1576,9 +1610,11 @@ const DOOR_PER_MOB_METHODS_OUTSIDE_THE_CONTRACT = [
   "meta/get_member",
   "meta/list_members",
   "meta/mob_events/subscribe",
+  "meta/mob_status",
   "meta/workgraph/attention/break_glass_reassign",
   "meta/workgraph/attention/list",
   "meta/workgraph/attention/prune",
+  "meta/workgraph/attention/reconcile",
   "meta/workgraph/block",
   "meta/workgraph/create",
   "meta/workgraph/evidence/add",
@@ -1586,6 +1622,7 @@ const DOOR_PER_MOB_METHODS_OUTSIDE_THE_CONTRACT = [
   "meta/workgraph/goal/create",
   "meta/workgraph/link",
   "meta/workgraph/list",
+  "meta/workgraph/orders/pairs",
   "meta/workgraph/policy/escalate",
   "meta/workgraph/ready",
   "meta/workgraph/update",

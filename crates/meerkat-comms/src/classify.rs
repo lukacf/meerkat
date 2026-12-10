@@ -65,6 +65,10 @@ pub(crate) struct PreparedIngressItem {
     /// The governed work the item was sent under: set only by the
     /// in-process path, from what its sender carried; `None` otherwise.
     pub(crate) governed_send_origin: Option<meerkat_core::GovernedSendOrigin>,
+    /// The delivery marks of a peer message: set by the inbox path that
+    /// admits the item, from what rode beside the envelope in process or
+    /// from the signed entries of the frame it arrived as; empty otherwise.
+    pub(crate) message_marks: meerkat_core::comms::PeerMessageMarks,
 }
 
 fn content_shape_for_text_and_blocks(
@@ -490,6 +494,7 @@ impl IngressClassificationContext {
                     sender_authentication:
                         meerkat_core::PeerIngressSenderAuthentication::Unverified,
                     governed_send_origin: None,
+                    message_marks: meerkat_core::comms::PeerMessageMarks::default(),
                     item: InboxItem::External { envelope },
                 })
             }
@@ -542,6 +547,7 @@ impl IngressClassificationContext {
                     sender_authentication:
                         meerkat_core::PeerIngressSenderAuthentication::Unverified,
                     governed_send_origin: None,
+                    message_marks: meerkat_core::comms::PeerMessageMarks::default(),
                     item: InboxItem::PlainEvent {
                         body,
                         source,

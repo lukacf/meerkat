@@ -676,6 +676,17 @@ pub(crate) fn console_takes_a_persons_decision(
     console_identifies_people(decisions, access) && !decisions.console.read_only
 }
 
+/// Whether this console refuses every caller as it is configured: it
+/// requires sign-in and its trusted key set holds no key, so no token can
+/// verify ([`crate::gateway_composition::ConsoleAuthPosture`], the one
+/// classifier of that). Such a console still counts as one that identifies
+/// people ([`console_identifies_people`]), and nothing here changes that:
+/// this is for the words a host uses of it, where it says who can answer.
+pub(crate) fn console_refuses_every_caller(decisions: &RuntimeDecisionState) -> bool {
+    crate::gateway_composition::ConsoleAuthPosture::of(decisions)
+        == crate::gateway_composition::ConsoleAuthPosture::ClosedToEveryCaller
+}
+
 /// The view of a caller whose request carries no audience the Console
 /// resolved (an embedder's own REST route): the view of the subject the
 /// route's authentication resolved, or, where sign-in is optional, of the
@@ -1334,10 +1345,14 @@ fn apply_access_to_experience(body: &mut Value, view: &AccessView) {
         {
             intersect_bool(capabilities, "can_send_messages", any_can_send);
             intersect_bool(capabilities, "can_retire_members", any_can_retire);
+            // Whether the caller may make members under names of its own
+            // choosing (a side chat's): the door's own decision for a spawn
+            // under a name no rule lists, which `meta/capabilities` reads
+            // for its flag of the same name.
             intersect_bool(
                 capabilities,
                 "can_spawn_members",
-                view.allows(crate::access::ACTION_AGENT_SPAWN),
+                view.may_spawn_under_a_new_name(),
             );
             intersect_bool(
                 capabilities,
@@ -3313,6 +3328,7 @@ fn auth_error_reason(error: &DecisionPolicyError) -> &'static str {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 #[allow(clippy::expect_used)]
 mod last_activity_tests {
     use super::*;
@@ -3404,6 +3420,7 @@ mod last_activity_tests {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 #[allow(clippy::expect_used)]
 mod topology_mob_tests {
     use super::*;
@@ -3460,6 +3477,7 @@ mod topology_mob_tests {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 #[allow(clippy::expect_used)]
 mod identity_changes_flag_tests {
     use super::*;
@@ -3593,6 +3611,7 @@ mod identity_changes_flag_tests {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 #[allow(clippy::expect_used)]
 mod access_priming_tests {
     use super::*;

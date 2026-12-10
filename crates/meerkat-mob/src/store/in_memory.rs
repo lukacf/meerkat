@@ -45,7 +45,9 @@ use super::{
     validate_identity_runtime_write_authority,
 };
 use crate::definition::MobDefinition;
-use crate::event::{MobEvent, MobEventKind, NewMobEvent};
+use crate::event::{
+    MobEvent, MobEventKind, MobJournal, MobJournalRecord, NewMobEvent, NewMobJournalRecord,
+};
 use crate::forked_participant::{
     ForkedParticipantCapabilityId, ForkedParticipantRef, ForkedParticipantRequestId,
 };
@@ -167,6 +169,9 @@ pub struct InMemoryMobEventStore {
     /// Refuses the next append of a terminal flow event.
     #[cfg(any(test, feature = "test-support"))]
     fail_next_terminal_append: AtomicBool,
+    /// Refuses the next append of this member's `MemberRetirementStarted`.
+    #[cfg(any(test, feature = "test-support"))]
+    fail_next_retirement_started_append_of: std::sync::Mutex<Option<AgentIdentity>>,
 }
 
 #[cfg(test)]
@@ -272,6 +277,8 @@ impl Default for InMemoryMobEventStore {
             broadcast_gate: std::sync::Mutex::new(None),
             #[cfg(any(test, feature = "test-support"))]
             fail_next_terminal_append: AtomicBool::new(false),
+            #[cfg(any(test, feature = "test-support"))]
+            fail_next_retirement_started_append_of: std::sync::Mutex::new(None),
         }
     }
 }
@@ -295,6 +302,16 @@ impl InMemoryMobEventStore {
     pub fn fail_member_retired_appends(&self) {
         self.fail_member_retired_appends
             .store(true, Ordering::Relaxed);
+    }
+
+    /// Refuse the next append of `agent_identity`'s `MemberRetirementStarted`,
+    /// once.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fail_next_retirement_started_append_of(&self, agent_identity: &AgentIdentity) {
+        *self
+            .fail_next_retirement_started_append_of
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(agent_identity.clone());
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -365,6 +382,18 @@ impl InMemoryMobEventStore {
                 "forced mob event store terminal append failure".to_string(),
             ));
         }
+        if let MobEventKind::MemberRetirementStarted { agent_identity, .. } = &event.kind {
+            let mut armed = self
+                .fail_next_retirement_started_append_of
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if armed.as_ref() == Some(agent_identity) {
+                *armed = None;
+                return Some(MobStoreError::Internal(
+                    "forced mob event store member retirement started append failure".to_string(),
+                ));
+            }
+        }
         if self.fail_member_retired_appends.load(Ordering::Relaxed)
             && matches!(event.kind, MobEventKind::MemberRetired { .. })
         {
@@ -431,8 +460,9 @@ impl private::MobEventStoreSealed for InMemoryMobEventStore {
                 actual: current_epoch,
             });
         }
+        let record_head = aggregate.record_head();
         let events = &mut aggregate.events;
-        let cursor = events.last().map_or(1, |existing| existing.cursor + 1);
+        let cursor = next_journal_cursor(events, record_head);
         let stored = MobEvent {
             cursor,
             timestamp: event.timestamp.unwrap_or_else(Utc::now),
@@ -454,21 +484,28 @@ impl private::MobEventStoreSealed for InMemoryMobEventStore {
     async fn append_creation(
         &self,
         event: NewMobEvent,
+        owner_binding: Option<NewMobEvent>,
         incarnation: meerkat_core::service::MobIncarnationId,
         provenance: &crate::MobProvenance,
     ) -> Result<MobEvent, MobStoreError> {
         let mut aggregate = self.aggregate.write().await;
         let aggregate = &mut *aggregate;
-        let stored = append_creation_in_memory(
+        let record_head = aggregate.record_head();
+        let (stored, bound) = append_creation_in_memory(
             &mut aggregate.events,
             &mut aggregate.creation,
             event,
+            owner_binding,
+            record_head,
             incarnation,
             provenance,
         )?;
         // Broadcast under the write lock so live subscribers see appends in
         // cursor order; `send` never blocks.
         let _ = self.event_tx.send(stored.clone());
+        if let Some(bound) = bound {
+            let _ = self.event_tx.send(bound);
+        }
         Ok(stored)
     }
 
@@ -616,6 +653,10 @@ fn created_row_observation(
 #[derive(Debug, Default)]
 pub(super) struct InMemoryMobAggregateState {
     pub(super) events: Vec<MobEvent>,
+    /// The journal's host records, in cursor order. They share the events'
+    /// cursor sequence: an append of either takes one past the journal's
+    /// last row.
+    pub(super) records: Vec<MobJournalRecord>,
     /// The store's creation record, written with its `MobCreated` under this
     /// one lock.
     pub(super) creation: Option<MobCreationRecord>,
@@ -630,6 +671,40 @@ pub(super) struct InMemoryMobAggregateState {
     /// can show that a reader of the scan stops on it.
     #[cfg(test)]
     pub(super) created_scan_repeats_cursor: std::sync::atomic::AtomicBool,
+}
+
+impl InMemoryMobAggregateState {
+    /// The cursor of the journal's last host record, 0 when it holds none.
+    pub(super) fn record_head(&self) -> u64 {
+        self.records.last().map_or(0, |record| record.cursor)
+    }
+
+    /// The cursor of the journal's last row, an event or a host's record;
+    /// 0 for an empty journal.
+    pub(super) fn journal_head(&self) -> u64 {
+        self.events
+            .last()
+            .map_or(0, |event| event.cursor)
+            .max(self.record_head())
+    }
+
+    /// The journal's next cursor: one past its last row, an event or a
+    /// host's record. `None` when the cursor is exhausted.
+    pub(super) fn checked_next_journal_cursor(&self) -> Option<u64> {
+        self.journal_head().checked_add(1)
+    }
+}
+
+/// The journal's next cursor for an append that holds the log's events:
+/// one past the last event or past `record_head`, the cursor of the last
+/// host record ([`InMemoryMobAggregateState::record_head`]), whichever is
+/// later.
+fn next_journal_cursor(events: &[MobEvent], record_head: u64) -> u64 {
+    events
+        .last()
+        .map_or(0, |existing| existing.cursor)
+        .max(record_head)
+        + 1
 }
 
 /// In-memory runtime metadata store for tests and ephemeral mobs.
@@ -2049,10 +2124,7 @@ impl MobIdentityMemberStore for InMemoryMobIdentityStore {
         }
         validate_initial_mob_created_events(&aggregate.events, &write.events)?;
         refuse_raw_creation_over_record(aggregate.creation.as_ref(), &write.events)?;
-        let mut cursor = aggregate
-            .events
-            .last()
-            .map_or(Some(1), |existing| existing.cursor.checked_add(1));
+        let mut cursor = aggregate.checked_next_journal_cursor();
         let mut stored = Vec::with_capacity(write.events.len());
         for event in &write.events {
             let Some(at) = cursor else {
@@ -2409,11 +2481,7 @@ impl MobIdentityMemberStore for InMemoryMobIdentityStore {
             });
         }
 
-        let Some(cursor) = aggregate
-            .events
-            .last()
-            .map_or(Some(1), |existing| existing.cursor.checked_add(1))
-        else {
+        let Some(cursor) = aggregate.checked_next_journal_cursor() else {
             return Ok(IdentityMemberEventCommitOutcome::RepairBlocked {
                 evidence_digest: None,
                 detail: "mob event cursor is exhausted".to_string(),
@@ -2530,11 +2598,7 @@ impl MobIdentityMemberStore for InMemoryMobIdentityStore {
             });
         }
 
-        let Some(cursor) = aggregate
-            .events
-            .last()
-            .map_or(Some(1), |existing| existing.cursor.checked_add(1))
-        else {
+        let Some(cursor) = aggregate.checked_next_journal_cursor() else {
             return Ok(IdentityWiringEventCommitOutcome::RepairBlocked {
                 evidence_digest: None,
                 detail: "mob event cursor is exhausted".to_string(),
@@ -3820,8 +3884,9 @@ impl MobEventStore for InMemoryMobEventStore {
         let mut aggregate = self.aggregate.write().await;
         validate_initial_mob_created_events(&aggregate.events, std::slice::from_ref(&event))?;
         refuse_raw_creation_over_record(aggregate.creation.as_ref(), std::slice::from_ref(&event))?;
+        let record_head = aggregate.record_head();
         let events = &mut aggregate.events;
-        let cursor = events.last().map_or(1, |existing| existing.cursor + 1);
+        let cursor = next_journal_cursor(events, record_head);
         let stored = MobEvent {
             cursor,
             timestamp: event.timestamp.unwrap_or_else(Utc::now),
@@ -3862,6 +3927,7 @@ impl MobEventStore for InMemoryMobEventStore {
         let mob_id = event.mob_id.clone();
 
         let mut aggregate = self.aggregate.write().await;
+        let record_head = aggregate.record_head();
         let events = &mut aggregate.events;
         if events.iter().any(|existing| {
             existing.mob_id == mob_id
@@ -3874,7 +3940,7 @@ impl MobEventStore for InMemoryMobEventStore {
             return Ok(None);
         }
 
-        let cursor = events.last().map_or(1, |existing| existing.cursor + 1);
+        let cursor = next_journal_cursor(events, record_head);
         let stored = MobEvent {
             cursor,
             timestamp: event.timestamp.unwrap_or_else(Utc::now),
@@ -3904,6 +3970,7 @@ impl MobEventStore for InMemoryMobEventStore {
         let mob_id = event.mob_id.clone();
 
         let mut aggregate = self.aggregate.write().await;
+        let record_head = aggregate.record_head();
         let events = &mut aggregate.events;
         let mut exact_replay = false;
         for existing in events.iter() {
@@ -3928,7 +3995,7 @@ impl MobEventStore for InMemoryMobEventStore {
             return Ok(None);
         }
 
-        let cursor = events.last().map_or(1, |existing| existing.cursor + 1);
+        let cursor = next_journal_cursor(events, record_head);
         let stored = MobEvent {
             cursor,
             timestamp: event.timestamp.unwrap_or_else(Utc::now),
@@ -3949,6 +4016,7 @@ impl MobEventStore for InMemoryMobEventStore {
     ) -> Result<Option<MobEvent>, MobStoreError> {
         validate_mob_event_write_authority(&event.kind)?;
         let mut aggregate = self.aggregate.write().await;
+        let record_head = aggregate.record_head();
         let events = &mut aggregate.events;
         let mut scan = super::ForkJobTerminalScan::new(&event)?;
         for existing in events.iter() {
@@ -3958,7 +4026,7 @@ impl MobEventStore for InMemoryMobEventStore {
             return Ok(None);
         }
 
-        let cursor = events.last().map_or(1, |existing| existing.cursor + 1);
+        let cursor = next_journal_cursor(events, record_head);
         let stored = MobEvent {
             cursor,
             timestamp: event.timestamp.unwrap_or_else(Utc::now),
@@ -3989,10 +4057,11 @@ impl MobEventStore for InMemoryMobEventStore {
         let mut aggregate = self.aggregate.write().await;
         validate_initial_mob_created_events(&aggregate.events, &batch)?;
         refuse_raw_creation_over_record(aggregate.creation.as_ref(), &batch)?;
+        let record_head = aggregate.record_head();
         let events = &mut aggregate.events;
         let mut results = Vec::with_capacity(batch.len());
         for event in batch {
-            let cursor = events.last().map_or(1, |existing| existing.cursor + 1);
+            let cursor = next_journal_cursor(events, record_head);
             let stored = MobEvent {
                 cursor,
                 timestamp: event.timestamp.unwrap_or_else(Utc::now),
@@ -4020,16 +4089,48 @@ impl MobEventStore for InMemoryMobEventStore {
         }
         let aggregate = self.aggregate.read().await;
         let events = &aggregate.events;
-        // Cursors only grow along the log (an append takes the last cursor
-        // plus one; prune and clear keep the order), so the first event after
-        // the cursor is found by binary search instead of a scan from the
-        // start.
+        // Cursors only grow along the log (an append takes the journal's
+        // last cursor plus one; prune and clear keep the order), so the
+        // first event after the cursor is found by binary search instead of
+        // a scan from the start. The log holds events only, so the limit
+        // counts events: a host's record in the range takes a cursor and is
+        // not in this vector.
         let start = events.partition_point(|event| event.cursor <= after_cursor);
         Ok(events[start..].iter().take(limit).cloned().collect())
     }
 
     async fn replay_all(&self) -> Result<Vec<MobEvent>, MobStoreError> {
         Ok(self.aggregate.read().await.events.clone())
+    }
+
+    async fn append_record(
+        &self,
+        record: NewMobJournalRecord,
+    ) -> Result<MobJournalRecord, MobStoreError> {
+        let mut aggregate = self.aggregate.write().await;
+        // A record takes the journal's next cursor, as an event does.
+        let Some(cursor) = aggregate.checked_next_journal_cursor() else {
+            return Err(MobStoreError::Internal(
+                "mob event cursor is exhausted".to_string(),
+            ));
+        };
+        let stored = MobJournalRecord {
+            cursor,
+            timestamp: record.timestamp.unwrap_or_else(Utc::now),
+            mob_id: record.mob_id,
+            kind: record.kind,
+        };
+        aggregate.records.push(stored.clone());
+        // A record is not an event: nothing is sent to event subscribers.
+        Ok(stored)
+    }
+
+    async fn replay_journal(&self) -> Result<MobJournal, MobStoreError> {
+        let aggregate = self.aggregate.read().await;
+        Ok(MobJournal::new(
+            aggregate.events.clone(),
+            aggregate.records.clone(),
+        ))
     }
 
     async fn latest_cursor(&self) -> Result<u64, MobStoreError> {
@@ -4039,13 +4140,8 @@ impl MobEventStore for InMemoryMobEventStore {
                 "forced mob event store reconciliation latest-cursor failure".to_string(),
             ));
         }
-        Ok(self
-            .aggregate
-            .read()
-            .await
-            .events
-            .last()
-            .map_or(0, |event| event.cursor))
+        let aggregate = self.aggregate.read().await;
+        Ok(aggregate.journal_head())
     }
 
     fn subscribe(&self) -> Result<super::MobEventReceiver, MobStoreError> {
@@ -4062,12 +4158,15 @@ impl MobEventStore for InMemoryMobEventStore {
 
         let mut aggregate = self.aggregate.write().await;
         aggregate.events.clear();
+        aggregate.records.clear();
         finalize_creation_in_memory(&mut aggregate.creation);
         Ok(())
     }
 
     async fn prune(&self, older_than: DateTime<Utc>) -> Result<u64, MobStoreError> {
         let mut aggregate = self.aggregate.write().await;
+        // A host's record is never pruned: it is replayed into the mob's
+        // machine state at every start.
         let events = &mut aggregate.events;
         let before = events.len();
         events.retain(|event| {

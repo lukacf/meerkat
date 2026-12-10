@@ -125,12 +125,12 @@ pub(crate) const PEER_NOT_FOUND_CONSTRUCTIONS: &[SiteAllowance] = &[
     ),
     settled(
         "crates/meerkat-comms/src/router.rs",
-        "send_with_id_and_origin",
+        "send_with_extras_observed",
         "trust miss, unreachable for a seated, wired member with an endpoint. A seated member with no durable endpoint has no key and no trust row yet; the owed boot retry records its endpoint and publishes its wake route, and until then a peer cannot address it",
     ),
     settled(
         "crates/meerkat-comms/src/runtime/comms_runtime.rs",
-        "send_peer_command_with_id",
+        "send_peer_command_reading",
         "maps the router PeerNotFound to the public SendError, nothing else",
     ),
     settled(
@@ -140,7 +140,7 @@ pub(crate) const PEER_NOT_FOUND_CONSTRUCTIONS: &[SiteAllowance] = &[
     ),
     settled(
         "crates/meerkat-comms/src/mcp/tools.rs",
-        "dispatch",
+        "dispatch_marked",
         "maps the runtime PeerNotFound to the tool text, nothing else",
     ),
     settled(
@@ -313,11 +313,6 @@ pub(crate) const MOB_MEMBER_SESSION_DISCARDS: &[SiteAllowance] = &[
         "crates/meerkat-mob/src/runtime/provisioner.rs",
         "reload_degraded_runtime_registration",
         "durability reload keeps the registration: the reload's drift classification (ClassifyMemberLiveMaterialization, a counted fault path) moves the Live member to Waking under its own attempt",
-    ),
-    settled(
-        "crates/meerkat-mob/src/runtime/provisioner.rs",
-        "create_dormant_member_session",
-        "fresh-seat create: the empty session's agent is built standalone, with no runtime registration, and discarded at once; it never was a member materialization (the identity is not seated yet, or a rotation seats it on this session later), so a release has nothing to release; the seat or rotation commit seats it Dormant",
     ),
 ];
 

@@ -38,14 +38,33 @@ use tokio_with_wasm::alias::sync::{oneshot, watch};
 #[cfg(target_arch = "wasm32")]
 use tokio_with_wasm::alias::task::JoinHandle;
 
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "wait_host.rs"]
+mod wait_host;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "wait_host_tests.rs"]
+mod wait_host_tests;
+#[cfg(not(target_arch = "wasm32"))]
+pub use wait_host::{WORKGRAPH_WAIT_CARRIER_RUNNABLE, WORKGRAPH_WAIT_RUNNABLE, WorkGraphWaitClock};
+
 pub struct ScheduleHostHandle {
     shutdown_tx: Option<oneshot::Sender<()>>,
     worker_shutdown: ScheduleHostWorkerShutdown,
     join: Option<JoinHandle<()>>,
+    /// The wait host this schedule host serves WorkGraph waits with, if its
+    /// adapter composed one.
+    #[cfg(not(target_arch = "wasm32"))]
+    workgraph_waits: Option<wait_host::RunningWorkGraphWaits>,
 }
 
 impl ScheduleHostHandle {
     fn request_shutdown(&mut self) {
+        // A host that stops fires no deadline: its timer leaves the store
+        // first, so no wait is opened that nothing would fire.
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(waits) = &self.workgraph_waits {
+            waits.take_timer_back();
+        }
         if let Some(shutdown_tx) = self.shutdown_tx.take() {
             let _ = shutdown_tx.send(());
         }
@@ -71,6 +90,10 @@ impl ScheduleHostHandle {
             tracing::error!(%error, "schedule host supervisor task terminated");
         }
         drop(self.join.take());
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(waits) = self.workgraph_waits.as_mut() {
+            waits.ended().await;
+        }
     }
 }
 
@@ -205,6 +228,95 @@ pub struct ScheduledEventDispatch {
     pub materialized_session_id: Option<SessionId>,
 }
 
+/// The first line of the request-only context of the turn a fired
+/// occurrence wakes: the wake's typed facts
+/// ([`meerkat_schedule::ScheduleWake::turn_context_line`]), written from the
+/// occurrence and never from the authored prompt or the event. It is the
+/// same text for every delivery of the same occurrence.
+fn scheduled_wake_line(occurrence: &Occurrence) -> Result<String, ScheduleDomainError> {
+    meerkat_schedule::ScheduleWake::for_occurrence(occurrence)
+        .turn_context_line()
+        .map_err(|error| {
+            ScheduleDomainError::Internal(format!(
+                "wake facts of occurrence {} could not be written: {error}",
+                occurrence.occurrence_id
+            ))
+        })
+}
+
+/// The request-only context a schedule host admits a scheduled event beside
+/// (`MeerkatMachine::accept_queued_external_event_with_turn_context`): the
+/// wake's own line ([`meerkat_schedule::ScheduleWake::turn_context_line`])
+/// and nothing after it. What a
+/// schedule's wake reads is written for the turn a prompt starts, by the
+/// shared adapter, which is the one writer of
+/// [`ScheduledPromptDispatch::transient_turn_context`].
+pub fn scheduled_turn_context(
+    occurrence: &Occurrence,
+) -> Result<meerkat_core::lifecycle::run_primitive::TurnRequestContext, ScheduleDomainError> {
+    meerkat_core::lifecycle::run_primitive::TurnRequestContext::new(scheduled_wake_line(
+        occurrence,
+    )?)
+    .map_err(|error| ScheduleDomainError::Internal(error.to_string()))
+}
+
+/// The label of the line a WorkGraph wait's wake puts into the request-only
+/// context of the turn it wakes.
+#[cfg(not(target_arch = "wasm32"))]
+const WORK_WAIT_WAKE_TURN_CONTEXT_LABEL: &str = "Work wait wake: ";
+
+/// The typed facts of one wake a WorkGraph wait owes, as the woken turn
+/// reads them.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Serialize)]
+struct WorkWaitWakeFacts<'a> {
+    wait_id: &'a meerkat_workgraph::WorkWaitId,
+    item_id: &'a meerkat_workgraph::WorkItemId,
+    realm_id: &'a str,
+    namespace: &'a meerkat_workgraph::WorkNamespace,
+    reason: meerkat_workgraph::WorkWaitWakeReason,
+    recipient: meerkat_workgraph::WorkWaitWakeRecipientKind,
+    deadline_at: chrono::DateTime<chrono::Utc>,
+    /// When the wait ended. Omitted whenever the cause is withheld, including
+    /// a checklist wait whose recipient may read the parent but not its entries' facts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ended_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// The request-only context of the turn a WorkGraph wait's wake wakes: one
+/// line, the label and one JSON object of the wake's typed facts, written
+/// from the store's own record of the wait and the judgment of the wake's
+/// recipient at the read that owes it. Two deliveries of the same wake carry
+/// the same text while that judgment is the same; a wake read again after
+/// the item's audience or the recipient's membership changed carries the
+/// facts as they are judged then. The facts are for the model to read;
+/// nothing reads them back.
+#[cfg(not(target_arch = "wasm32"))]
+fn work_wait_wake_turn_context(
+    owed: &meerkat_workgraph::WorkWaitOwedWake,
+) -> Result<meerkat_core::lifecycle::run_primitive::TurnRequestContext, ScheduleDomainError> {
+    let facts = serde_json::to_string(&WorkWaitWakeFacts {
+        wait_id: &owed.wake.wait_id,
+        item_id: &owed.wake.item_id,
+        realm_id: &owed.realm_id,
+        namespace: &owed.namespace,
+        reason: owed.wake.reason,
+        recipient: owed.wake.recipient.kind(),
+        deadline_at: owed.deadline_at,
+        ended_at: (!owed.wake.reason.withholds_cause()).then_some(owed.ended_at),
+    })
+    .map_err(|error| {
+        ScheduleDomainError::Internal(format!(
+            "wake facts of {} could not be written: {error}",
+            owed.wake.wake_key
+        ))
+    })?;
+    meerkat_core::lifecycle::run_primitive::TurnRequestContext::new(format!(
+        "{WORK_WAIT_WAKE_TURN_CONTEXT_LABEL}{facts}"
+    ))
+    .map_err(|error| ScheduleDomainError::Internal(error.to_string()))
+}
+
 #[derive(Serialize)]
 struct MobMemberScheduleIdentityKey<'a> {
     schema: &'static str,
@@ -304,12 +416,204 @@ pub fn recover_mob_member_identity_from_session_target(
     ))
 }
 
+/// What a session host states about a session a wake is owed to
+/// ([`SurfaceScheduleSessionHost::wake_session_standing`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum WakeSessionStanding {
+    /// The session is durably gone: its archive is committed, or its
+    /// runtime is retired or destroyed. The wake can never be delivered.
+    Ended { detail: String },
+    /// The session is stored or live: a wake is delivered to it as a
+    /// scheduled prompt is.
+    Present,
+    /// The session is stored and this host will never deliver a wake to it,
+    /// by a typed fact this host holds about the session's record. It is a
+    /// statement about this host alone: another host that serves the same
+    /// store may still deliver the wake, and nothing says the session ended.
+    /// A session that cannot be woken right now, and one this host cannot
+    /// find, are not this case.
+    ///
+    /// The wait host asks no delivery for such a wake. The wake stays owed,
+    /// and the wait is told at every pass, with the time the pass observes:
+    /// once the wait's deadline plus its fixed age has passed the wait ends
+    /// the wake as undeliverable, and the wait's carrier is armed for that
+    /// time.
+    ///
+    /// A host whose schedule mandate gate refuses the wake does none of
+    /// that: there the wake stays owed for the refusal, the wait is told
+    /// nothing and the wake does not age.
+    ///
+    /// The default telling of a schedule's expiry reads this standing as
+    /// the host's statement that it cannot tell: no wake is asked for, and
+    /// the telling is not asked for again. It is the one answer of this
+    /// name that ends that telling: the delivery's answer
+    /// ([`WakePromptDelivery::NeverDeliveredHere`]) leaves it owed.
+    NeverDeliveredHere { detail: String },
+    /// This host states no such fact about the session.
+    Unclassified,
+}
+
+/// What a session host answers a wake it was asked to deliver
+/// ([`SurfaceScheduleSessionHost::deliver_wake_prompt`]).
+///
+/// Build a value through [`Self::admitted`] and
+/// [`Self::never_delivered_here`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum WakePromptDelivery {
+    /// The wake's input was admitted under the wake's key: accepted now, or
+    /// found as the admission an earlier delivery under the same key made.
+    Admitted(ScheduleAdmissionOutcome),
+    /// This host does not deliver the wake to this session: the delivery's
+    /// own readying of the session found so, and nothing was admitted. It is
+    /// the fact [`WakeSessionStanding::NeverDeliveredHere`] names, learned by
+    /// asking the delivery where the standing states it before one is
+    /// asked: a statement about this host alone. Another host that serves
+    /// the same store may still deliver the wake, and nothing says the
+    /// session ended.
+    ///
+    /// A host answers it for a cause that no later pass of this host mends
+    /// by itself: another runtime owner serves the session (that owner's
+    /// host delivers the wake), or the session's record is one this host
+    /// does not make live. A cause that can be mended is not this case: a
+    /// session that cannot be readied right now, and a stored session whose
+    /// durable run is withheld from resume until an operator lifts the
+    /// hold, are an error of the delivery
+    /// ([`ScheduleDomainError::DeliveryRepairDeferred`] where the host types
+    /// the cause, else the error the readying gave), and such a wake
+    /// stays owed, is asked for again and does not age out. A session this
+    /// host cannot find is not this case either.
+    ///
+    /// The wait host leaves such a wake owed and tells the wait at every
+    /// pass, with the time the pass observes: once the wait's deadline plus
+    /// its fixed age has passed the wait ends the wake as undeliverable, and
+    /// the wait's carrier is armed for that time. Until then the delivery is
+    /// asked again after the wait host's pause, by its own task, until it
+    /// admits the wake or the wake ends: a host that delivers after all
+    /// (the session's other owner let go of it) delivers the wake before it
+    /// ends.
+    ///
+    /// The telling of a schedule's expiry has no such end to wait for. It
+    /// reads this answer as a delivery that admitted nothing: the telling
+    /// stays owed and is asked for again, with no end while the delivery
+    /// keeps answering so, and is made once the delivery admits the wake.
+    /// Only the standing's statement
+    /// ([`WakeSessionStanding::NeverDeliveredHere`]), where one is read
+    /// before a delivery is asked (the default telling), ends that telling
+    /// with nobody told.
+    NeverDeliveredHere { detail: String },
+}
+
+impl WakePromptDelivery {
+    /// The wake's input was admitted, with what the admission answered.
+    pub fn admitted(outcome: ScheduleAdmissionOutcome) -> Self {
+        Self::Admitted(outcome)
+    }
+
+    /// This host does not deliver the wake to this session; `detail` says
+    /// why, in the host's words.
+    pub fn never_delivered_here(detail: impl Into<String>) -> Self {
+        Self::NeverDeliveredHere {
+            detail: detail.into(),
+        }
+    }
+}
+
+/// What a mob host answers a wake it was asked to deliver to an identity it
+/// owns, outside any fired occurrence
+/// ([`SurfaceScheduleMobHost::deliver_identity_wake`]).
+///
+/// Build a value through [`Self::admitted`], [`Self::ended`],
+/// [`Self::never_delivered_here`], [`Self::delivery_failed`] and
+/// [`Self::refused`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum IdentityWakeDelivery {
+    /// The wake was delivered under the wake's key: now, or by an earlier
+    /// delivery under the same key that this one found.
+    Admitted(ScheduleAdmissionOutcome),
+    /// The identity's life has ended, by a typed fact its mob holds. The
+    /// wake can never be delivered.
+    Ended { detail: String },
+    /// This host does not deliver the wake to this identity, by a typed
+    /// fact it holds about the identity as it stands (the identity is
+    /// archived, the mob holds nothing for the name). Nothing says the
+    /// identity ended, and the fact may change. An identity that takes no
+    /// delivery right now is not this case: that is an error of the
+    /// delivery, and the wake is asked for again.
+    NeverDeliveredHere { detail: String },
+    /// The delivery under the wake's key ended as failed, by the record the
+    /// mob holds of it. Every later ask under the key is answered from that
+    /// record, so asking again changes nothing.
+    DeliveryFailed { detail: String },
+    /// The host will not deliver the wake, by a fact that no later ask
+    /// changes: a host that judges a delivery to a name by its schedule and
+    /// holds nothing that will ever let it decide this one. It is not the
+    /// deferral of a wake the host cannot decide right now: that is an
+    /// error of the delivery, and the wake is asked for again.
+    Refused { detail: String },
+}
+
+impl IdentityWakeDelivery {
+    /// The wake was delivered, with what its admission answered.
+    pub fn admitted(outcome: ScheduleAdmissionOutcome) -> Self {
+        Self::Admitted(outcome)
+    }
+
+    /// The identity's life has ended; `detail` says how, in the mob's
+    /// words.
+    pub fn ended(detail: impl Into<String>) -> Self {
+        Self::Ended {
+            detail: detail.into(),
+        }
+    }
+
+    /// This host does not deliver the wake to this identity; `detail` says
+    /// why, in the host's words.
+    pub fn never_delivered_here(detail: impl Into<String>) -> Self {
+        Self::NeverDeliveredHere {
+            detail: detail.into(),
+        }
+    }
+
+    /// The delivery under the wake's key ended as failed, by the mob's own
+    /// record of it; `detail` is what that record says.
+    pub fn delivery_failed(detail: impl Into<String>) -> Self {
+        Self::DeliveryFailed {
+            detail: detail.into(),
+        }
+    }
+
+    /// The host will not deliver the wake and no later ask changes that;
+    /// `detail` says why, in the host's words.
+    pub fn refused(detail: impl Into<String>) -> Self {
+        Self::Refused {
+            detail: detail.into(),
+        }
+    }
+}
+
 #[async_trait]
 pub trait SurfaceScheduleSessionHost: Send + Sync {
     async fn probe_session_target(
         &self,
         binding: &SessionTargetBinding,
     ) -> Result<TargetProbeOutcome, ScheduleDomainError>;
+
+    /// Whether the session a wake is owed to is durably gone, as this host's
+    /// session service states it. Only a positive fact answers
+    /// [`WakeSessionStanding::Ended`]: a session this host merely cannot
+    /// find is not ended.
+    ///
+    /// The default states no fact.
+    async fn wake_session_standing(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<WakeSessionStanding, ScheduleDomainError> {
+        let _ = session_id;
+        Ok(WakeSessionStanding::Unclassified)
+    }
 
     async fn probe_identity_target(
         &self,
@@ -401,6 +705,119 @@ pub trait SurfaceScheduleSessionHost: Send + Sync {
         identity: &ScheduleDeliveryIdentity,
         dispatch: ScheduledEventDispatch,
     ) -> Result<DeliveryDispatch, ScheduleDomainError>;
+
+    /// Admit a wake the host itself writes, outside any fired occurrence
+    /// (the wake a WorkGraph wait owes its waiter or the item's owner),
+    /// under `identity.idempotency_key` before returning. It is the session
+    /// delivery [`Self::deliver_prompt`] makes, without an occurrence: an
+    /// exact replay answers the first admission
+    /// ([`ScheduleAdmissionOutcome::Deduplicated`]) and admits no second
+    /// input, so a caller that repeats a wake under its key wakes the
+    /// session at most once.
+    ///
+    /// The answer is a [`WakePromptDelivery`]: the admission, or the typed
+    /// statement that this host does not deliver the wake to this session,
+    /// for a cause no later pass of this host mends. A cause that can be
+    /// mended (a session that cannot be readied right now, a stored session
+    /// whose durable run is withheld from resume) is an error of the delivery
+    /// ([`ScheduleDomainError::DeliveryRepairDeferred`] where the host types
+    /// the cause, else the error the readying gave): the wake stays
+    /// owed and is asked for again under its key.
+    ///
+    /// The default refuses: a session host that delivers no such wake leaves
+    /// each wake of a wait owed. The telling of a schedule's expiry reads
+    /// the refusal as the host's statement that it cannot tell: it is asked
+    /// once, the expiry stays recorded with nobody told, and it is not
+    /// asked again.
+    async fn deliver_wake_prompt(
+        &self,
+        session_id: &SessionId,
+        identity: &ScheduleDeliveryIdentity,
+        dispatch: ScheduledPromptDispatch,
+    ) -> Result<WakePromptDelivery, ScheduleDomainError> {
+        let _ = (session_id, identity, dispatch);
+        Err(ScheduleDomainError::InvalidSchedule(
+            "this session host delivers no wake outside a fired occurrence".to_string(),
+        ))
+    }
+
+    /// Make the session a fired wake is about to be delivered to live in
+    /// this host, before the adapter reads what the wake refers to
+    /// ([`SharedScheduleTargetAdapter::with_wake_reader`]): a work item is
+    /// read as the wake's target, by the tools its live session holds. The
+    /// adapter asks only for a wake of its own session delivery whose
+    /// schedule names a work item, on a host that attached a reader.
+    ///
+    /// A host implements it with the step its own [`Self::deliver_prompt`]
+    /// runs for a session it only stores. It loads nothing that delivery
+    /// would not load, authors nothing, and is safe to repeat: the delivery
+    /// runs the step again.
+    ///
+    /// An error is the host's refusal to make this session live now. It
+    /// fails no wake: the adapter logs it, the wake's work items answer as
+    /// they do for a target that is not live (unavailable), and the
+    /// delivery is made and answers as it does without this method.
+    ///
+    /// The default does nothing: a target that is stored and not live in
+    /// the delivering process has no tools to read, and its work items
+    /// answer as unavailable.
+    async fn make_wake_target_live(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<(), ScheduleDomainError> {
+        let _ = session_id;
+        Ok(())
+    }
+}
+
+/// What a mob host states about the mob of a member's identity
+/// ([`SurfaceScheduleMobHost::identity_holding`]). It is a fact for the
+/// host's own composition, asked around a delivery: no caller, tool or
+/// wire answer carries it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum MobIdentityHolding {
+    /// This host answers for the identity's mob: it holds the mob, running
+    /// or stopped, loaded or stored and not loaded, or it holds the record
+    /// that it destroyed the mob. The delivery is asked and decides: what
+    /// became of a member of a destroyed mob is the delivery's to say, on
+    /// that record.
+    HeldHere,
+    /// This host holds no mob of that id and no record that it destroyed
+    /// one, and no mob it has yet to learn of can turn up. Nothing says the
+    /// member ended.
+    NotHeldHere,
+    /// This host states no such fact: it has not yet learned every mob it
+    /// holds, the identity is no mob member's, or it does not answer this
+    /// question. The delivery is asked exactly as without the question.
+    CannotSay,
+}
+
+/// Which member of a mob a holder's key names, as the mob's host states it
+/// from the mob's recorded membership: the member a name alone names
+/// ([`SurfaceScheduleMobHost::member_named`]), or the member the id of a
+/// member owner key names ([`SurfaceScheduleMobHost::member_keyed`]). It
+/// is a fact for the host's own composition, asked for the delivery of one
+/// wake: no caller, tool or wire answer carries it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum MobMemberNamed {
+    /// Exactly one member of the mob is named: `member_id` is its id as the
+    /// mob's roster holds it. A delivery is asked next, and decides as it
+    /// does for a member named by its id: for a name, a delivery for that
+    /// id; for a member owner key, the delivery by the key itself.
+    Member { member_id: String },
+    /// This host answers for the mob, and the mob's membership holds no
+    /// member the name or the id names that this host wakes as a holder, or
+    /// two. Nobody is woken for it.
+    NoMember,
+    /// This host answers for the mob and cannot read its membership now: the
+    /// mob is stopped, or it could not be read. That is no statement about
+    /// the name or the id: the question is put again.
+    NotNow,
+    /// This host states no such fact: it does not answer for the mob, or it
+    /// does not answer this question.
+    CannotSay,
 }
 
 #[async_trait]
@@ -450,6 +867,163 @@ pub trait SurfaceScheduleMobHost: Send + Sync {
     ) -> Result<Option<DeliveryDispatch>, ScheduleDomainError> {
         let _ = (occurrence, identity, binding);
         Ok(None)
+    }
+
+    /// Whether this host holds the mob of the member `binding` names: held
+    /// includes a mob this host holds stored and has not loaded, and the
+    /// record that it destroyed the mob
+    /// ([`MobIdentityHolding::HeldHere`]).
+    ///
+    /// Answering loads nothing and starts nothing: it reads what the host
+    /// already knows. A host that wraps another answers from its own set
+    /// first and asks the host it wraps only about a mob it does not know.
+    /// A host that wraps several answers `HeldHere` when any of them does,
+    /// `NotHeldHere` only when every one does, and `CannotSay` otherwise.
+    ///
+    /// The host's own composition asks this before a delivery, and once more
+    /// after a delivery that took nothing for the member: what that
+    /// delivery read may let a host say what it could not say before. It is
+    /// not a way to learn whether a mob exists: an implementation writes no
+    /// log line that names the mob or the member beside its answer, and no
+    /// caller is answered with it.
+    ///
+    /// The default states no fact.
+    async fn identity_holding(&self, binding: &IdentityTargetBinding) -> MobIdentityHolding {
+        let _ = binding;
+        MobIdentityHolding::CannotSay
+    }
+
+    /// Which member of the mob `mob_id` the name `name` names.
+    ///
+    /// An agent that claims a work item as itself can name itself by its
+    /// name alone: an agent owner key that holds a name and no mob. The
+    /// wait host asks this for such a key, with the mob whose WorkGraph
+    /// realm the wait is in, inside the fired occurrence that would deliver
+    /// the wake, and for nothing else. The mob's host answers from the
+    /// mob's recorded membership, by the rule a mob reads a name by: a name
+    /// names the member whose id it is, and the member whose id is the name
+    /// in the mob's encoding of a name into a member id. A name that names
+    /// two members names none ([`MobMemberNamed::NoMember`]).
+    ///
+    /// The name is what an agent wrote. The answer decides which member of
+    /// that one mob is asked to take the wake the item's holder is owed,
+    /// and nothing else: it grants nothing, and it is read from the mob's
+    /// own record alone. Answering may load the mob as a delivery to one of
+    /// its members would; it starts no member and delivers nothing.
+    ///
+    /// An implementation writes no log line that names the mob or the name
+    /// beside its answer, and no caller is answered with it. A host that
+    /// wraps another forwards this method, or the wrapped host is never
+    /// asked and the wake of a holder named by its name stays owed.
+    ///
+    /// The default states no fact.
+    async fn member_named(&self, mob_id: &str, name: &str) -> MobMemberNamed {
+        let _ = (mob_id, name);
+        MobMemberNamed::CannotSay
+    }
+
+    /// Which member of the mob `mob_id` the id `member_id` of a holder's
+    /// member owner key names, among the members this host wakes as the
+    /// holder of a work item.
+    ///
+    /// A claim can name the holder of a work item by a member owner key,
+    /// which holds a mob and a member id. The wait host asks this for such
+    /// a key, for the wake a wait owes the holder of its item, in the realm
+    /// of the key's own mob, inside the fired occurrence that would deliver
+    /// the wake and before that delivery, and for nothing else: a waiter
+    /// named by such a key is not asked for.
+    ///
+    /// A host that answers states whom it wakes as a holder under the id.
+    /// [`MobMemberNamed::Member`]: a member, and the wake is then delivered
+    /// by the key itself, whatever id the answer names, exactly as without
+    /// the question. [`MobMemberNamed::NoMember`]: the mob holds no member
+    /// under the id that this host wakes as a holder; nobody is woken, the
+    /// wait is told, and the wake ends as undeliverable once the wait's
+    /// deadline plus the fixed age has passed, as for a holder's name that
+    /// names no member. [`MobMemberNamed::NotNow`]: it cannot read the
+    /// mob's membership now, and the question is put again. A host that
+    /// gives one answer for every id it wakes nobody under, whatever the
+    /// reason, tells a reader of the wait nothing about which ids the mob
+    /// holds.
+    ///
+    /// Answering may load the mob as a delivery to one of its members
+    /// would; it starts no member and delivers nothing. An implementation
+    /// writes no log line that names the mob or the id beside its answer,
+    /// and no caller is answered with it. A host that wraps another
+    /// forwards this method, or the wrapped host is never asked.
+    ///
+    /// The default states no fact, and the wake is delivered by the key
+    /// exactly as without the question: what a delivery finds of a member
+    /// that ended, or of an id the mob never held, is then the delivery's
+    /// to say.
+    async fn member_keyed(&self, mob_id: &str, member_id: &str) -> MobMemberNamed {
+        let _ = (mob_id, member_id);
+        MobMemberNamed::CannotSay
+    }
+
+    /// Deliver a wake the host itself writes, outside any fired occurrence
+    /// (the telling of a schedule's expiry to the member it targets), to
+    /// the identity `binding` names, under `identity.idempotency_key`,
+    /// before returning. The wake's words are the prompt of the binding's
+    /// action. It is the delivery [`Self::deliver_identity_target`] makes,
+    /// without an occurrence: the same lane reaches the member's current
+    /// session, and an exact replay under the key finds the first delivery
+    /// and makes no second.
+    ///
+    /// `schedule_id` is the schedule the wake is about. A host that judges
+    /// a fired occurrence by its schedule before it delivers to a name
+    /// judges this wake by the same schedule: the id is the typed fact it
+    /// reads, never the delivery key.
+    ///
+    /// `None` says this host does not own the identity: the caller resolves
+    /// it ([`Self::resolve_identity_target`], then the session host) and
+    /// wakes the session it resolves to. An identity that takes no delivery
+    /// right now is an error
+    /// ([`ScheduleDomainError::DeliveryRepairDeferred`]): the wake is asked
+    /// for again under its key.
+    ///
+    /// The default owns no identity. A host that wraps another forwards
+    /// this method, or the wrapped host never sees the wake.
+    async fn deliver_identity_wake(
+        &self,
+        schedule_id: &meerkat_schedule::ScheduleId,
+        identity: &ScheduleDeliveryIdentity,
+        binding: &IdentityTargetBinding,
+    ) -> Result<Option<IdentityWakeDelivery>, ScheduleDomainError> {
+        let _ = (schedule_id, identity, binding);
+        Ok(None)
+    }
+
+    /// Deliver `occurrence` to the mob-owned target it names, with its wake
+    /// ([`ScheduledWake`]). The shared adapter calls this for every mob
+    /// target and every identity target of a fired occurrence; `None` says
+    /// this host does not own the identity (the session host delivers it).
+    ///
+    /// A host that starts the member's turn itself asks the wake for the
+    /// turn's request-only context, as the session of the member its
+    /// delivery resolves, and carries it unchanged where its lane has a
+    /// carrier. The default is the released delivery
+    /// ([`Self::deliver_mob_target`], [`Self::deliver_identity_target`]):
+    /// the wake's context is not carried. A host that wraps another
+    /// forwards this method, or the wrapped host never sees the wake.
+    async fn deliver_owned_occurrence_with_wake(
+        &self,
+        occurrence: &Occurrence,
+        identity: &ScheduleDeliveryIdentity,
+        wake: &ScheduledWake<'_>,
+    ) -> Result<Option<DeliveryDispatch>, ScheduleDomainError> {
+        let _ = wake;
+        match &occurrence.target_snapshot {
+            TargetBinding::Mob(binding) => self
+                .deliver_mob_target(occurrence, identity, binding)
+                .await
+                .map(Some),
+            TargetBinding::Identity(binding) => {
+                self.deliver_identity_target(occurrence, identity, binding)
+                    .await
+            }
+            TargetBinding::Session(_) | TargetBinding::HostRunnable(_) => Ok(None),
+        }
     }
 
     /// Redeliver a mob target whose earlier attempt recorded its dispatch,
@@ -553,6 +1127,11 @@ impl SurfaceScheduleMobHost for NoopScheduleMobHost {
     ) -> Result<Option<DeliveryDispatch>, ScheduleDomainError> {
         Ok(None)
     }
+
+    /// A host that has no mobs holds no member of any name.
+    async fn member_named(&self, _mob_id: &str, _name: &str) -> MobMemberNamed {
+        MobMemberNamed::NoMember
+    }
 }
 
 /// The agent a governed host's scheduled sessions act as, and its binding
@@ -586,6 +1165,586 @@ pub trait ScheduledSessionAgentBinding: Send + Sync {
     ) -> Result<(), ScheduleDomainError>;
 }
 
+/// The schedule mandate gate of one host: whether it may fire a schedule,
+/// from the agent its session host binds onto scheduled sessions (if any)
+/// and the agent its schedule service commissions schedules for (if any).
+///
+/// It is the one place the rule is written. The adapter asks it for every
+/// occurrence it is given, the wait host asks it before it lends its
+/// timer and before it delivers a session's wake, and the default telling
+/// of an expiry asks it before anything of the schedule's target, so
+/// neither a wait nor an expiry is a way around it.
+struct ScheduleMandateGate<'a> {
+    session_agent_binding: Option<Arc<dyn ScheduledSessionAgentBinding>>,
+    schedule_service: &'a ScheduleService,
+}
+
+impl ScheduleMandateGate<'_> {
+    /// Why this host does not fire `schedule`, which records
+    /// `commissioned_by` as its commissioning agent; `None` when it fires
+    /// it. A host that binds no agent fires every schedule when its service
+    /// commissions for none (an ungoverned realm) and none when it does: it
+    /// cannot bind that agent, whatever the schedule records. A host that
+    /// binds an agent fires exactly the schedules that record that agent.
+    fn refusal(
+        &self,
+        schedule: &dyn std::fmt::Display,
+        commissioned_by: Option<&meerkat_core::PrincipalRef>,
+    ) -> Option<String> {
+        match (
+            &self.session_agent_binding,
+            self.schedule_service.commissioning_agent(),
+        ) {
+            (None, None) => None,
+            (None, Some(commissioning)) => Some(format!(
+                "{schedule} cannot fire: this host cannot bind agent {} onto its sessions",
+                commissioning.id
+            )),
+            (Some(binding), _) => {
+                let agent = binding.agent();
+                match commissioned_by {
+                    Some(commissioning) if commissioning == agent => None,
+                    Some(commissioning) => Some(format!(
+                        "{schedule} was commissioned by agent {} and this host acts as agent {}",
+                        commissioning.id, agent.id
+                    )),
+                    None => Some(format!(
+                        "{schedule} records no commissioning agent and this host acts as agent {}",
+                        agent.id
+                    )),
+                }
+            }
+        }
+    }
+
+    /// Whether the answer for a schedule depends on what that schedule
+    /// records: only a host that binds an agent reads it. For every other
+    /// host the answer is the same for every schedule, the one it gives for
+    /// a schedule of its own service.
+    fn judges_by_the_schedules_record(&self) -> bool {
+        self.session_agent_binding.is_some()
+    }
+
+    /// Why this host would not fire a schedule its own service creates now
+    /// (such a schedule records the agent the service commissions for);
+    /// `None` when it would.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn refuses_own_schedules(&self) -> Option<String> {
+        self.refusal(
+            &"a schedule this host's own service creates",
+            self.schedule_service.commissioning_agent(),
+        )
+    }
+
+    /// Why this host does not fire `schedule`, as it is stored; `None` when
+    /// it fires it.
+    fn refuses_stored(&self, schedule: &meerkat_schedule::Schedule) -> Option<String> {
+        self.refusal(
+            &format_args!("schedule {}", schedule.schedule_id),
+            schedule.config.commissioning_agent.as_ref(),
+        )
+    }
+
+    /// Why this host does not fire the schedule `schedule_id`; `None` when
+    /// it fires it. The schedule is read only where its record decides.
+    async fn refuses_schedule(
+        &self,
+        schedule_id: &meerkat_schedule::ScheduleId,
+    ) -> Result<Option<String>, ScheduleDomainError> {
+        let commissioned_by = if self.judges_by_the_schedules_record() {
+            self.schedule_service
+                .get(schedule_id)
+                .await?
+                .config
+                .commissioning_agent
+        } else {
+            None
+        };
+        Ok(self.refusal(
+            &format_args!("schedule {schedule_id}"),
+            commissioned_by.as_ref(),
+        ))
+    }
+}
+
+/// The label that opens the line of an expiry's facts in the request-only
+/// context of the turn the host's fallback wake starts.
+const SCHEDULE_EXPIRED_TURN_CONTEXT_LABEL: &str = "Schedule expired: ";
+
+/// What the host's fallback wake says, as the authored part of the turn.
+const SCHEDULE_EXPIRED_PROMPT: &str =
+    "A schedule expired and names no successor. Its facts are in this turn's context.";
+
+/// What the default wake says to the target of an expired schedule. It
+/// states what the schedule's record holds, that the schedule targets the
+/// session it wakes, and nothing about who made the schedule: the record
+/// holds no maker.
+const SCHEDULE_TARGET_EXPIRED_PROMPT: &str = "A schedule that targets this session expired and names no successor. Its facts are in this turn's context.";
+
+/// What the default wake says to an identity an expired schedule targets
+/// (a mob member, or another agent the hosts resolve), where the wake is
+/// delivered to the session the identity resolves to. Like the session's
+/// wake it names nobody as the schedule's maker.
+const SCHEDULE_AGENT_TARGET_EXPIRED_PROMPT: &str = "A schedule that targets this agent expired and names no successor. Its facts are in this turn's context.";
+
+/// The same where a mob host delivers the wake itself: the expired
+/// schedule's facts follow as the last line of the wake's words.
+const SCHEDULE_AGENT_TARGET_EXPIRED_WORDS: &str = "A schedule that targets this agent expired and names no successor. Its facts are on the next line.";
+
+/// The typed facts of one expired schedule, as the woken turn reads them.
+#[derive(Serialize)]
+struct ScheduleExpiredFacts<'a> {
+    schedule_id: &'a meerkat_schedule::ScheduleId,
+    schedule_revision: meerkat_schedule::ScheduleRevision,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expires_at_utc: Option<chrono::DateTime<chrono::Utc>>,
+    expired_at_utc: chrono::DateTime<chrono::Utc>,
+}
+
+/// The host's telling of an expiry: a wake for the session the host
+/// configured ([`SharedScheduleTargetAdapter::with_expiry_fallback`]),
+/// delivered through the adapter's session host under a key of the
+/// schedule and its revision.
+struct ExpiryFallbackWake {
+    session_host: Arc<dyn SurfaceScheduleSessionHost>,
+    session_id: SessionId,
+}
+
+#[async_trait]
+impl meerkat_schedule::ScheduleExpiryHost for ExpiryFallbackWake {
+    async fn schedule_expired(
+        &self,
+        schedule: &meerkat_schedule::Schedule,
+    ) -> Result<(), meerkat_schedule::ScheduleExpiryNotTold> {
+        deliver_expiry_wake(
+            self.session_host.as_ref(),
+            &self.session_id,
+            schedule,
+            SCHEDULE_EXPIRED_PROMPT,
+        )
+        .await
+    }
+}
+
+/// The telling of an expiry where the host configured nothing: a wake for
+/// the target of the expired schedule, under the same key a configured
+/// telling uses.
+///
+/// A target the schedule's own record names as a session is woken through
+/// the adapter's session host, where that host does not state that the
+/// session has ended
+/// ([`SurfaceScheduleSessionHost::wake_session_standing`], asked before
+/// any wake). A mob member the schedule targets, and an identity, are woken
+/// through the adapter's mob host
+/// ([`SurfaceScheduleMobHost::deliver_identity_wake`]), which reaches the
+/// member's current session as a scheduled prompt for the member does; an
+/// identity no mob host owns is woken as the session it resolves to. A
+/// target that has ended, and a target that names nobody to wake (a session
+/// each occurrence makes for itself, a flow, a helper a fire spawns, a host
+/// runnable), have nobody to tell: the expiry stays recorded with nobody
+/// told.
+///
+/// The telling is never a way around the schedule mandate gate
+/// ([`ScheduleMandateGate`]): a host that would not fire the schedule
+/// starts no turn for its expiry. The gate is asked first, before anything
+/// of the target, and its refusal is the host's statement that it cannot
+/// tell. So is a host's typed statement that it never delivers a wake to
+/// the target.
+struct TargetExpiryWake {
+    session_host: Arc<dyn SurfaceScheduleSessionHost>,
+    mob_host: Arc<dyn SurfaceScheduleMobHost>,
+    schedule_service: ScheduleService,
+    /// The agent the adapter's session host binds onto its scheduled
+    /// sessions, as the adapter's builders tell it; `None` for a session
+    /// host that binds none.
+    session_agent_binding: std::sync::Mutex<Option<Arc<dyn ScheduledSessionAgentBinding>>>,
+}
+
+impl TargetExpiryWake {
+    fn session_host_binds(&self, binding: Option<Arc<dyn ScheduledSessionAgentBinding>>) {
+        *self
+            .session_agent_binding
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = binding;
+    }
+
+    /// Why the adapter this host serves does not fire `schedule`; `None`
+    /// when it fires it. The same binding and the same schedule service as
+    /// the adapter's gate, so the same answers.
+    fn mandate_refusal(&self, schedule: &meerkat_schedule::Schedule) -> Option<String> {
+        ScheduleMandateGate {
+            session_agent_binding: self
+                .session_agent_binding
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone(),
+            schedule_service: &self.schedule_service,
+        }
+        .refuses_stored(schedule)
+    }
+
+    /// Tell the session `session_id` of the expiry, with `prompt` as the
+    /// wake's words. The session host's typed standing of the session is
+    /// asked before any wake.
+    async fn tell_session(
+        &self,
+        schedule: &meerkat_schedule::Schedule,
+        session_id: &SessionId,
+        prompt: &str,
+    ) -> Result<(), meerkat_schedule::ScheduleExpiryNotTold> {
+        use meerkat_schedule::ScheduleExpiryNotTold;
+        match self.session_host.wake_session_standing(session_id).await {
+            Ok(WakeSessionStanding::Ended { detail }) => {
+                return Err(ScheduleExpiryNotTold::nobody_to_tell(format!(
+                    "the schedule's target has ended: {detail}"
+                )));
+            }
+            Ok(WakeSessionStanding::NeverDeliveredHere { detail }) => {
+                return Err(ScheduleExpiryNotTold::host_cannot_tell(detail));
+            }
+            Ok(_) => {}
+            Err(error) => {
+                return Err(ScheduleExpiryNotTold::new(format!(
+                    "the standing of the schedule's target could not be read: {error}"
+                )));
+            }
+        }
+        deliver_expiry_wake(self.session_host.as_ref(), session_id, schedule, prompt).await
+    }
+
+    /// Tell the identity `identity` (a mob member's, or another the hosts
+    /// of this composition resolve) of the expiry.
+    ///
+    /// The mob host is asked first. One that states it holds no mob of the
+    /// identity is not asked to deliver. One that owns the identity
+    /// delivers the wake itself, with the expiry's facts as the last line
+    /// of the wake's words: its lanes take a prompt and no request-only
+    /// context of the host's. An identity no mob host owns is told as the
+    /// session it resolves to.
+    async fn tell_identity(
+        &self,
+        schedule: &meerkat_schedule::Schedule,
+        identity: &str,
+    ) -> Result<(), meerkat_schedule::ScheduleExpiryNotTold> {
+        use meerkat_schedule::ScheduleExpiryNotTold;
+        let wake = ExpiryWake::of(schedule)?;
+        let binding = IdentityTargetBinding::resumable(
+            identity,
+            ScheduledSessionAction::Prompt {
+                prompt: ContentInput::Text(format!(
+                    "{SCHEDULE_AGENT_TARGET_EXPIRED_WORDS}\n{}",
+                    wake.facts_line
+                )),
+                system_prompt: None,
+                render_metadata: None,
+                skill_refs: Vec::new(),
+                additional_instructions: Vec::new(),
+            },
+        );
+        if self.mob_host.identity_holding(&binding).await == MobIdentityHolding::NotHeldHere {
+            return Err(ScheduleExpiryNotTold::host_cannot_tell(
+                "this host holds no mob of the schedule's target",
+            ));
+        }
+        match self
+            .mob_host
+            .deliver_identity_wake(&schedule.schedule_id, &wake.identity, &binding)
+            .await
+        {
+            Ok(Some(IdentityWakeDelivery::Admitted(_))) => Ok(()),
+            Ok(Some(IdentityWakeDelivery::Ended { detail })) => {
+                Err(ScheduleExpiryNotTold::nobody_to_tell(format!(
+                    "the schedule's target has ended: {detail}"
+                )))
+            }
+            // A delivery's answer that this host does not deliver the wake
+            // here stays owed and is asked again: another host of the same
+            // store may deliver it. Only the refusal of the wake as one the
+            // host does not deliver at all ends the telling.
+            Ok(Some(IdentityWakeDelivery::NeverDeliveredHere { detail })) => {
+                Err(ScheduleExpiryNotTold::new(detail))
+            }
+            // The mob host will not deliver the wake, by a fact no later
+            // ask changes: the telling ends with nobody told and is not
+            // asked for again.
+            Ok(Some(IdentityWakeDelivery::Refused { detail })) => {
+                Err(ScheduleExpiryNotTold::host_cannot_tell(detail))
+            }
+            // The mob's record of the delivery under the wake's key says
+            // failed: every later ask is answered from that record, so the
+            // telling ends with nobody told and is not asked for again.
+            Ok(Some(IdentityWakeDelivery::DeliveryFailed { detail })) => {
+                Err(ScheduleExpiryNotTold::host_cannot_tell(format!(
+                    "the wake's delivery to the schedule's target ended as failed: {detail}"
+                )))
+            }
+            Err(ScheduleDomainError::InvalidSchedule(detail)) => {
+                Err(ScheduleExpiryNotTold::host_cannot_tell(detail))
+            }
+            Ok(None) => self.tell_resolved_identity(schedule, &binding).await,
+            Err(error) => Err(ScheduleExpiryNotTold::new(error.to_string())),
+        }
+    }
+
+    /// Tell an identity no mob host of this composition owns: it is told as
+    /// the session it resolves to, by the mob host first and then by the
+    /// session host, as a fired occurrence for it is delivered.
+    async fn tell_resolved_identity(
+        &self,
+        schedule: &meerkat_schedule::Schedule,
+        binding: &IdentityTargetBinding,
+    ) -> Result<(), meerkat_schedule::ScheduleExpiryNotTold> {
+        use meerkat_schedule::ScheduleExpiryNotTold;
+        let resolved = match self.mob_host.resolve_identity_target(binding).await {
+            Ok(None) => self.session_host.resolve_identity_target(binding).await,
+            answered => answered,
+        };
+        match resolved {
+            Ok(Some(session_id)) => {
+                self.tell_session(schedule, &session_id, SCHEDULE_AGENT_TARGET_EXPIRED_PROMPT)
+                    .await
+            }
+            Ok(None) => Err(ScheduleExpiryNotTold::host_cannot_tell(
+                "no host of this composition holds the schedule's target",
+            )),
+            Err(ScheduleDomainError::InvalidSchedule(detail)) => {
+                Err(ScheduleExpiryNotTold::host_cannot_tell(detail))
+            }
+            Err(error) => Err(ScheduleExpiryNotTold::new(format!(
+                "the schedule's target could not be resolved: {error}"
+            ))),
+        }
+    }
+}
+
+#[async_trait]
+impl meerkat_schedule::ScheduleExpiryHost for TargetExpiryWake {
+    async fn schedule_expired(
+        &self,
+        schedule: &meerkat_schedule::Schedule,
+    ) -> Result<(), meerkat_schedule::ScheduleExpiryNotTold> {
+        use meerkat_schedule::ScheduleExpiryNotTold;
+        if let Some(refusal) = self.mandate_refusal(schedule) {
+            return Err(ScheduleExpiryNotTold::host_cannot_tell(refusal));
+        }
+        match &schedule.target {
+            TargetBinding::Session(binding) => {
+                let Some(session_id) = binding.resolved_session_id() else {
+                    return Err(ScheduleExpiryNotTold::nobody_to_tell(
+                        "the schedule's target names no session to wake",
+                    ));
+                };
+                self.tell_session(schedule, session_id, SCHEDULE_TARGET_EXPIRED_PROMPT)
+                    .await
+            }
+            TargetBinding::Identity(binding) => {
+                self.tell_identity(schedule, binding.identity()).await
+            }
+            TargetBinding::Mob(binding) => match binding.as_ref() {
+                MobTargetBinding::Member {
+                    mob_id, member_id, ..
+                } => {
+                    let identity = mob_member_schedule_identity(&meerkat_core::MobMemberBinding {
+                        mob_id: mob_id.clone(),
+                        role: String::new(),
+                        member: member_id.clone(),
+                    });
+                    self.tell_identity(schedule, &identity).await
+                }
+                _ => Err(ScheduleExpiryNotTold::nobody_to_tell(
+                    "the schedule's mob target names no member to tell",
+                )),
+            },
+            TargetBinding::HostRunnable(_) => Err(ScheduleExpiryNotTold::nobody_to_tell(
+                "the schedule's target is a host runnable",
+            )),
+        }
+    }
+}
+
+/// The parts every wake of one schedule's expiry shares: the identity it
+/// is delivered under, a key of the schedule and its revision, and the
+/// line of the expired schedule's typed facts.
+struct ExpiryWake {
+    identity: ScheduleDeliveryIdentity,
+    facts_line: String,
+}
+
+impl ExpiryWake {
+    fn of(
+        schedule: &meerkat_schedule::Schedule,
+    ) -> Result<Self, meerkat_schedule::ScheduleExpiryNotTold> {
+        let not_told = |detail: String| meerkat_schedule::ScheduleExpiryNotTold::new(detail);
+        let Some(ended) = schedule.ended() else {
+            return Err(not_told("the schedule has not ended".to_string()));
+        };
+        let facts = serde_json::to_string(&ScheduleExpiredFacts {
+            schedule_id: &schedule.schedule_id,
+            schedule_revision: schedule.revision,
+            name: schedule.config.name.as_deref(),
+            expires_at_utc: schedule.expires_at_utc(),
+            expired_at_utc: ended.at_utc,
+        })
+        .map_err(|error| not_told(format!("the expiry's facts could not be written: {error}")))?;
+        let wake_key = format!(
+            "schedule-expired:{}:{}",
+            schedule.schedule_id, schedule.revision.0
+        );
+        Ok(Self {
+            identity: ScheduleDeliveryIdentity {
+                correlation_id: uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, wake_key.as_bytes())
+                    .to_string(),
+                idempotency_key: wake_key,
+            },
+            facts_line: format!("{SCHEDULE_EXPIRED_TURN_CONTEXT_LABEL}{facts}"),
+        })
+    }
+}
+
+/// Wake `session_id` for the expiry of `schedule`: the wake is the host's
+/// own, outside any fired occurrence, with `prompt` as its authored part
+/// and the expired schedule's typed facts in the turn's request-only
+/// context, admitted under a key of the schedule and its revision. Told
+/// only where the wake's input was admitted.
+async fn deliver_expiry_wake(
+    session_host: &dyn SurfaceScheduleSessionHost,
+    session_id: &SessionId,
+    schedule: &meerkat_schedule::Schedule,
+    prompt: &str,
+) -> Result<(), meerkat_schedule::ScheduleExpiryNotTold> {
+    let not_told = |detail: String| meerkat_schedule::ScheduleExpiryNotTold::new(detail);
+    let ExpiryWake {
+        identity,
+        facts_line,
+    } = ExpiryWake::of(schedule)?;
+    let context = meerkat_core::lifecycle::run_primitive::TurnRequestContext::new(facts_line)
+        .map_err(|error| not_told(error.to_string()))?;
+    let dispatch = ScheduledPromptDispatch {
+        prompt: ContentInput::Text(prompt.to_string()),
+        transient_turn_context: Some(context),
+        system_prompt: None,
+        render_metadata: None,
+        skill_refs: Vec::new(),
+        additional_instructions: Vec::new(),
+        materialized_session_id: None,
+    };
+    // Told only where the wake's input was admitted. A delivery that
+    // admitted nothing leaves the telling owed, and it is asked for again:
+    // a delivery that failed (a target held from resume defers it), and a
+    // delivery that answers that this host does not deliver the wake to
+    // this session, which is about this host now (another runtime owner
+    // serves the session) and may change. Only a host that refuses the
+    // wake as one it does not deliver is not asked again (the answer the
+    // trait itself gives for a wake outside a fired occurrence, and the one
+    // the stock hosts give for a session they do not find or one that is
+    // archived; read by its variant, as the wait host reads it): that
+    // states that the host cannot tell. The standing's statement that this
+    // host never delivers a wake to the session ends the telling too,
+    // where one is read before this delivery is asked (the default
+    // telling; the configured fallback reads none).
+    match session_host
+        .deliver_wake_prompt(session_id, &identity, dispatch)
+        .await
+    {
+        Ok(WakePromptDelivery::Admitted(_)) => Ok(()),
+        Ok(WakePromptDelivery::NeverDeliveredHere { detail }) => Err(not_told(detail)),
+        Err(ScheduleDomainError::InvalidSchedule(detail)) => Err(
+            meerkat_schedule::ScheduleExpiryNotTold::host_cannot_tell(detail),
+        ),
+        Err(error) => Err(not_told(error.to_string())),
+    }
+}
+
+/// The wake of one fired occurrence, as the shared adapter hands it to a
+/// mob host that makes the delivery itself
+/// ([`SurfaceScheduleMobHost::deliver_owned_occurrence_with_wake`]).
+///
+/// The adapter stays the one writer of a wake's request-only context: a
+/// mob host asks for it here and carries what it gets, unchanged.
+pub struct ScheduledWake<'a> {
+    adapter: &'a SharedScheduleTargetAdapter,
+    occurrence: &'a Occurrence,
+    /// The wake's one read of its schedule, made by the first question
+    /// that needs it and kept for the next. `None` inside: the schedule
+    /// could not be read.
+    schedule: std::sync::OnceLock<Option<meerkat_schedule::Schedule>>,
+}
+
+impl<'a> ScheduledWake<'a> {
+    fn new(adapter: &'a SharedScheduleTargetAdapter, occurrence: &'a Occurrence) -> Self {
+        Self {
+            adapter,
+            occurrence,
+            schedule: std::sync::OnceLock::new(),
+        }
+    }
+}
+
+impl ScheduledWake<'_> {
+    /// The schedule of this wake as it is now, read once for the wake.
+    async fn schedule(&self) -> Option<&meerkat_schedule::Schedule> {
+        if let Some(read) = self.schedule.get() {
+            return read.as_ref();
+        }
+        let read = self.adapter.schedule_for_wake(self.occurrence).await;
+        self.schedule.get_or_init(|| read).as_ref()
+    }
+
+    /// Whether this wake reads a work item on this host: its schedule
+    /// refers to one and the host has a reader for it. A mob host asks
+    /// before it makes a member that is not live ready for the read; a
+    /// wake that reads none needs nothing of the member before its
+    /// delivery. The schedule is read here once and
+    /// [`Self::turn_context`] uses the same read.
+    pub async fn reads_a_work_item(&self) -> bool {
+        let schedule = self.schedule().await;
+        self.adapter.wake_reads_a_work_item(schedule)
+    }
+
+    /// The request-only context of the turn this wake starts: the wake's
+    /// own line and after it one section for each reference the schedule
+    /// holds, as the adapter's own session delivery writes them.
+    ///
+    /// `target` is the session of the member the delivery resolves: the
+    /// schedule's work items are read as that session, never as the host.
+    /// The member's session is the mob host's to keep live; the adapter
+    /// does not ask its session host to make it live. With no session to
+    /// name, the line is written and each work item answers as
+    /// unavailable.
+    pub async fn turn_context(
+        &self,
+        target: Option<&SessionId>,
+    ) -> Result<meerkat_core::lifecycle::run_primitive::TurnRequestContext, ScheduleDomainError>
+    {
+        let schedule = self.schedule().await;
+        self.adapter
+            .scheduled_turn_context_of(
+                self.occurrence,
+                schedule,
+                match target {
+                    Some(session_id) => WakeReadTarget::Named(session_id),
+                    None => WakeReadTarget::Unnamed,
+                },
+            )
+            .await
+    }
+}
+
+/// The session a wake's references are read as.
+#[derive(Clone, Copy)]
+enum WakeReadTarget<'a> {
+    /// The session the adapter's own session delivery is about to be made
+    /// to. The session host is asked to make it live before a work item is
+    /// read for it ([`SurfaceScheduleSessionHost::make_wake_target_live`]).
+    Delivered(&'a SessionId),
+    /// The session a mob host named for the member it delivers to itself.
+    Named(&'a SessionId),
+    /// No session can be named: nothing is read.
+    Unnamed,
+}
+
 pub struct SharedScheduleTargetAdapter {
     /// The governed agent this host fires schedules for, if any; see
     /// [`ScheduledSessionAgentBinding`].
@@ -594,6 +1753,27 @@ pub struct SharedScheduleTargetAdapter {
     session_host: Arc<dyn SurfaceScheduleSessionHost>,
     mob_host: Arc<dyn SurfaceScheduleMobHost>,
     runnable_host: Option<Arc<dyn ScheduleRunnableHost>>,
+    /// The host's read of what a schedule's wake refers to, if it attached
+    /// one; see [`Self::with_wake_reader`].
+    wake_reader: Option<Arc<dyn meerkat_schedule::ScheduleWakeReader>>,
+    /// The host's conditions, kept here for the schedule service that
+    /// holds them weakly; see [`Self::with_condition_host`].
+    _condition_host: Option<Arc<dyn meerkat_schedule::ScheduleConditionHost>>,
+    /// The host told of an expiry, kept here for the schedule service
+    /// that holds it weakly; see [`Self::with_expiry_fallback`].
+    _expiry_host: Option<Arc<dyn meerkat_schedule::ScheduleExpiryHost>>,
+    /// The session the host configured for that telling.
+    _expiry_fallback_session: Option<SessionId>,
+    /// The telling of an expiry where the host configured none
+    /// ([`TargetExpiryWake`]): the expired schedule's own target is woken.
+    /// Kept here for the schedule service, which holds it weakly and asks
+    /// it only while no host's own expiry host is attached, and told the
+    /// agent this adapter's session host binds: it asks the mandate gate.
+    default_expiry_wake: Arc<TargetExpiryWake>,
+    /// The wait host of the WorkGraph store this adapter serves, if one is
+    /// composed; see [`Self::with_workgraph_waits`].
+    #[cfg(not(target_arch = "wasm32"))]
+    workgraph_waits: Option<Arc<wait_host::WorkGraphWaitHost>>,
     /// The create-time identity-target probe attached to `schedule_service`.
     /// The service holds it weakly, so it judges for as long as this adapter
     /// (and with it the schedule host that delivers through it) lives.
@@ -677,13 +1857,222 @@ impl SharedScheduleTargetAdapter {
                 mob_host: Arc::clone(&mob_host),
             });
         schedule_service.attach_identity_target_probe(&identity_target_probe);
+        // With no configuration of the host, an expiry that names no
+        // successor is told to the schedule's own target. A host's own
+        // expiry host ([`Self::with_expiry_fallback`]) is asked in its
+        // place: the service asks this one only while none is attached.
+        let default_expiry_wake = Arc::new(TargetExpiryWake {
+            session_host: Arc::clone(&session_host),
+            mob_host: Arc::clone(&mob_host),
+            schedule_service: schedule_service.clone(),
+            session_agent_binding: std::sync::Mutex::new(None),
+        });
+        let default_expiry_host: Arc<dyn meerkat_schedule::ScheduleExpiryHost> =
+            Arc::clone(&default_expiry_wake) as Arc<dyn meerkat_schedule::ScheduleExpiryHost>;
+        schedule_service.attach_default_expiry_host(&default_expiry_host);
         Self {
             session_agent_binding: None,
             schedule_service,
             session_host,
             mob_host,
             runnable_host: None,
+            wake_reader: None,
+            _condition_host: None,
+            _expiry_host: None,
+            _expiry_fallback_session: None,
+            default_expiry_wake,
+            #[cfg(not(target_arch = "wasm32"))]
+            workgraph_waits: None,
             _identity_target_probe: identity_target_probe,
+        }
+    }
+
+    /// Serve the waits of `store`: the schedule host this adapter delivers
+    /// for becomes the timer and the deliverer of every wait opened over
+    /// that store.
+    ///
+    /// While that host runs, its timer sits in the store's
+    /// [`meerkat_workgraph::WorkWaitTimerSlot`], so `workgraph_wait` is
+    /// offered by every tool surface over the same store handle, each
+    /// deadline is armed as a one-off schedule on
+    /// [`WORKGRAPH_WAIT_RUNNABLE`] in this adapter's schedule service, and
+    /// each wake a wait owes is delivered once under the wake's own key:
+    /// to a session through this adapter's session host, to a mob member
+    /// through this adapter's mob host, by its identity delivery
+    /// ([`SurfaceScheduleMobHost::deliver_identity_target`]) inside a fired
+    /// occurrence of that runnable. When the host stops, its timer
+    /// leaves the slot. An adapter built without this step serves no waits,
+    /// and the slot of its store stays as it was.
+    ///
+    /// A wait is never a way around the schedule mandate gate (see
+    /// [`Self::with_session_agent_binding`]). A host that would refuse the
+    /// fire of a schedule its own service creates lends no timer, so
+    /// `workgraph_wait` is not offered over the store and no wait is opened
+    /// through it; it arms no carrier either. A session's wake is judged
+    /// before it is delivered, as an occurrence of the wait's own timer
+    /// schedule is judged; a refused wake readies and admits nothing and
+    /// stays owed in the store. A host that binds an agent judges a mob
+    /// member's wake by the same timer, so it arms no carrier for a wake
+    /// the gate refuses and asks no mob host for it.
+    ///
+    /// What a host that offers the wait checks itself: the WorkGraph
+    /// service opens a wait under the caller's realm and namespace. On a
+    /// store that keeps named audiences it opens a wait only on an item
+    /// the caller is given, and a wait on a checklist only for a reader of
+    /// every audience of the namespace; it checks nothing else per item.
+    /// A wait on a checklist speaks of the item's
+    /// entries: its receipt carries their evidence count
+    /// (`evidence_count_at_open`), and its two refusals at open say that
+    /// the item has no entries or that its checklist is already complete.
+    /// A host that hides some items of a namespace from some callers at a
+    /// door of its own must apply that door to the item before it serves
+    /// `workgraph_wait` for it.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[must_use]
+    pub fn with_workgraph_waits(self, store: Arc<dyn meerkat_workgraph::WorkGraphStore>) -> Self {
+        self.with_workgraph_waits_observed_by(store, Arc::new(chrono::Utc::now))
+    }
+
+    /// [`Self::with_workgraph_waits`] with the time source the wait host's
+    /// passes observe the waits at. A host has no use for it: it reads the
+    /// system clock. A test supplies a time of its own, to reach what
+    /// depends on a wait's age without waiting for it.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_workgraph_waits_observed_by(
+        self,
+        store: Arc<dyn meerkat_workgraph::WorkGraphStore>,
+        clock: WorkGraphWaitClock,
+    ) -> Self {
+        self.compose_workgraph_waits(store, clock, None)
+    }
+
+    /// [`Self::with_workgraph_waits`] for a host that gives its callers
+    /// named audiences: the waits of `host`'s store, with the recipient of
+    /// every wake judged by the audiences `host` gives it.
+    ///
+    /// `host` is the host's own WorkGraph service value, the one that holds
+    /// its membership source
+    /// ([`meerkat_workgraph::WorkGraphService::with_audience_membership`])
+    /// and its session resolver. A wake's recipient is bound on a copy of
+    /// it as the recipient's own tool calls are, and a recipient that is
+    /// not given the wake's item or the facts of its checklist is told
+    /// that the wait on that item ID ended, without the stored cause or end
+    /// timestamp. With [`Self::with_workgraph_waits`]
+    /// every recipient is judged as belonging to no audience: the right
+    /// answer for a host that installs no membership source, and too
+    /// little for one that does.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[must_use]
+    pub fn with_workgraph_waits_judged_by(
+        self,
+        host: &meerkat_workgraph::WorkGraphService,
+    ) -> Self {
+        self.with_workgraph_waits_judged_by_observed_by(host, Arc::new(chrono::Utc::now))
+    }
+
+    /// [`Self::with_workgraph_waits_judged_by`] with the time source the
+    /// wait host's passes observe the waits at; for a test, as
+    /// [`Self::with_workgraph_waits_observed_by`] is.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_workgraph_waits_judged_by_observed_by(
+        self,
+        host: &meerkat_workgraph::WorkGraphService,
+        clock: WorkGraphWaitClock,
+    ) -> Self {
+        self.compose_workgraph_waits(Arc::clone(host.store()), clock, Some(host))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn compose_workgraph_waits(
+        mut self,
+        store: Arc<dyn meerkat_workgraph::WorkGraphStore>,
+        clock: WorkGraphWaitClock,
+        recipients: Option<&meerkat_workgraph::WorkGraphService>,
+    ) -> Self {
+        // Both runnables are the host's own: a caller's schedule on the
+        // wait runnable would be read as a wait's deadline, and a timer or
+        // a carrier the host armed is a host object a caller neither makes
+        // nor sees. The names are kept before the wait host exists, and a
+        // host that cannot keep them serves no waits.
+        let names = meerkat_schedule::HostRunnableName::parse(wait_host::WORKGRAPH_WAIT_RUNNABLE)
+            .and_then(|timer| {
+                meerkat_schedule::HostRunnableName::parse(
+                    wait_host::WORKGRAPH_WAIT_CARRIER_RUNNABLE,
+                )
+                .map(|carrier| (timer, carrier))
+            });
+        let (timer, carrier) = match names {
+            Ok(names) => names,
+            Err(error) => {
+                tracing::error!(
+                    %error,
+                    "the wait runnables' names cannot be kept; this schedule host serves no waits"
+                );
+                self.workgraph_waits = None;
+                return self;
+            }
+        };
+        self.workgraph_waits = wait_host::WorkGraphWaitHost::compose(
+            store,
+            recipients,
+            self.schedule_service.clone(),
+            Arc::clone(&self.session_host),
+            Arc::clone(&self.mob_host),
+            clock,
+        );
+        if let Some(waits) = &self.workgraph_waits {
+            // Neither a timer nor a carrier is a caller's to see or write.
+            // Every schedule service keeps both names from its
+            // construction; the host keeps them again here.
+            self.schedule_service.reserve_host_owned_runnable(timer);
+            self.schedule_service.reserve_host_owned_runnable(carrier);
+            // The wait host asks this adapter's mandate gate.
+            waits.session_host_binds(self.session_agent_binding.clone());
+        }
+        self
+    }
+
+    /// One delivery pass over the wakes the served store owes, as the host
+    /// runs it; `None` when this adapter serves no waits.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) async fn deliver_owed_workgraph_wakes(
+        &self,
+    ) -> Option<wait_host::WorkWaitDeliveryPass> {
+        match &self.workgraph_waits {
+            Some(waits) => Some(waits.deliver_owed().await),
+            None => None,
+        }
+    }
+
+    /// One delivery pass as a run of the reserved runnable makes it, inside
+    /// the fired occurrence `occurrence`; `None` when this adapter serves no
+    /// waits.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) async fn deliver_owed_workgraph_wakes_within(
+        &self,
+        occurrence: &Occurrence,
+    ) -> Option<wait_host::WorkWaitDeliveryPass> {
+        match &self.workgraph_waits {
+            Some(waits) => Some(waits.deliver_owed_within(occurrence).await),
+            None => None,
+        }
+    }
+
+    /// One pass as a timer's run makes it: observe the waits due at
+    /// `observed_at`, then deliver what the store owes; `None` when this
+    /// adapter serves no waits.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) async fn observe_and_deliver_workgraph_wakes(
+        &self,
+        observed_at: chrono::DateTime<chrono::Utc>,
+    ) -> Option<wait_host::WorkWaitDeliveryPass> {
+        match &self.workgraph_waits {
+            Some(waits) => Some(waits.observe_and_deliver(observed_at).await),
+            None => None,
         }
     }
 
@@ -694,6 +2083,76 @@ impl SharedScheduleTargetAdapter {
     pub fn with_runnable_host(mut self, runnable_host: Arc<dyn ScheduleRunnableHost>) -> Self {
         self.runnable_host = Some(runnable_host);
         self
+    }
+
+    /// Attach the host's read of what a schedule's wake refers to
+    /// ([`meerkat_schedule::Schedule::read_at_wake`]).
+    ///
+    /// At each delivery of a prompt to a session this adapter resolved, it
+    /// asks the reader for every work item the schedule refers to as the
+    /// schedule is then, with that session as the target, and writes what
+    /// the reader answers after the wake's own line in the turn's
+    /// request-only context. Default is no reader: a work item then
+    /// answers as unavailable in its own section and the wake fires.
+    #[must_use]
+    pub fn with_wake_reader(
+        mut self,
+        wake_reader: Arc<dyn meerkat_schedule::ScheduleWakeReader>,
+    ) -> Self {
+        self.wake_reader = Some(wake_reader);
+        self
+    }
+
+    /// Attach the host's conditions
+    /// ([`meerkat_schedule::ScheduleConditionHost`]) to the schedule
+    /// service this adapter delivers for: the names a schedule may name as
+    /// its condition, and the check the driver asks for before an
+    /// occurrence of such a schedule fires. The adapter keeps the host and
+    /// the service holds it weakly, so the conditions answer for as long
+    /// as this adapter lives. Default is none: a write that names a
+    /// condition is then refused.
+    #[must_use]
+    pub fn with_condition_host(
+        mut self,
+        condition_host: Arc<dyn meerkat_schedule::ScheduleConditionHost>,
+    ) -> Self {
+        self.schedule_service.attach_condition_host(&condition_host);
+        self._condition_host = Some(condition_host);
+        self
+    }
+
+    /// Wake `session_id` when a schedule of this adapter's service expires
+    /// naming no successor ([`meerkat_schedule::ScheduleExpiryHost`]).
+    ///
+    /// The session is the host's own choice, made here in its
+    /// composition: no schedule, tool argument or agent names it. The
+    /// wake is the host's own, outside any fired occurrence: a short
+    /// prompt, and in the turn's request-only context one line with the
+    /// expired schedule's typed facts (its id, revision and name, its
+    /// expiry and when the end was recorded). It is admitted under a key
+    /// of the schedule and its revision, so a telling that is repeated
+    /// wakes the session once. Without it the default applies: an expiry
+    /// is told to the expired schedule's own target, where that target is
+    /// a session the schedule names and the session has not ended (the
+    /// wake then says that a schedule targeting the session expired); a
+    /// schedule with any other target tells nobody. With it, the configured
+    /// session is woken in the target's place.
+    #[must_use]
+    pub fn with_expiry_fallback(mut self, session_id: SessionId) -> Self {
+        let host: Arc<dyn meerkat_schedule::ScheduleExpiryHost> = Arc::new(ExpiryFallbackWake {
+            session_host: Arc::clone(&self.session_host),
+            session_id: session_id.clone(),
+        });
+        self.schedule_service.attach_expiry_host(&host);
+        self._expiry_host = Some(host);
+        self._expiry_fallback_session = Some(session_id);
+        self
+    }
+
+    /// Whether a host attached its wake reader to this adapter.
+    #[cfg(test)]
+    pub(crate) fn has_wake_reader(&self) -> bool {
+        self.wake_reader.is_some()
     }
 
     /// Fire schedules only under `binding`'s agent: a governed host's
@@ -721,8 +2180,24 @@ impl SharedScheduleTargetAdapter {
         mut self,
         binding: Arc<dyn ScheduledSessionAgentBinding>,
     ) -> Self {
+        // The wait host asks this adapter's mandate gate.
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(waits) = &self.workgraph_waits {
+            waits.session_host_binds(Some(Arc::clone(&binding)));
+        }
+        // So does the default telling of an expiry.
+        self.default_expiry_wake
+            .session_host_binds(Some(Arc::clone(&binding)));
         self.session_agent_binding = Some(binding);
         self
+    }
+
+    /// This host's schedule mandate gate.
+    fn mandate_gate(&self) -> ScheduleMandateGate<'_> {
+        ScheduleMandateGate {
+            session_agent_binding: self.session_agent_binding.clone(),
+            schedule_service: &self.schedule_service,
+        }
     }
 
     /// The occurrence's failure when its schedule may not fire under this
@@ -733,30 +2208,12 @@ impl SharedScheduleTargetAdapter {
         occurrence: &Occurrence,
         identity: &ScheduleDeliveryIdentity,
     ) -> Result<Option<DeliveryDispatch>, ScheduleDomainError> {
-        let detail = match (
-            &self.session_agent_binding,
-            self.schedule_service.commissioning_agent(),
-        ) {
-            (None, None) => return Ok(None),
-            (None, Some(commissioning)) => format!(
-                "schedule {} cannot fire: this host cannot bind agent {} onto its sessions",
-                occurrence.schedule_id, commissioning.id
-            ),
-            (Some(binding), _) => {
-                let agent = binding.agent();
-                let schedule = self.schedule_service.get(&occurrence.schedule_id).await?;
-                match schedule.config.commissioning_agent.as_ref() {
-                    Some(commissioning) if commissioning == agent => return Ok(None),
-                    Some(commissioning) => format!(
-                        "schedule {} was commissioned by agent {} and this host acts as agent {}",
-                        occurrence.schedule_id, commissioning.id, agent.id
-                    ),
-                    None => format!(
-                        "schedule {} records no commissioning agent and this host acts as agent {}",
-                        occurrence.schedule_id, agent.id
-                    ),
-                }
-            }
+        let Some(detail) = self
+            .mandate_gate()
+            .refuses_schedule(&occurrence.schedule_id)
+            .await?
+        else {
+            return Ok(None);
         };
         // The driver requires every dispatch for the occurrence, a refusal
         // included, to name the session an earlier fire bound to its target.
@@ -1008,6 +2465,161 @@ impl SharedScheduleTargetAdapter {
         Ok(migrated)
     }
 
+    /// The request-only context of the turn a fired occurrence wakes in the
+    /// session `target`. This is the one writer of
+    /// [`ScheduledPromptDispatch::transient_turn_context`]: its first line
+    /// is the wake's typed facts ([`scheduled_wake_line`]), and after it
+    /// comes one section for each reference the schedule holds
+    /// ([`Self::read_at_wake_sections`]). A wake of a schedule that holds
+    /// no reference is that first line alone.
+    async fn scheduled_turn_context(
+        &self,
+        occurrence: &Occurrence,
+        target: WakeReadTarget<'_>,
+    ) -> Result<meerkat_core::lifecycle::run_primitive::TurnRequestContext, ScheduleDomainError>
+    {
+        let schedule = self.schedule_for_wake(occurrence).await;
+        self.scheduled_turn_context_of(occurrence, schedule.as_ref(), target)
+            .await
+    }
+
+    /// [`Self::scheduled_turn_context`] over a read of the schedule its
+    /// caller already made for this wake ([`Self::schedule_for_wake`]).
+    async fn scheduled_turn_context_of(
+        &self,
+        occurrence: &Occurrence,
+        schedule: Option<&meerkat_schedule::Schedule>,
+        target: WakeReadTarget<'_>,
+    ) -> Result<meerkat_core::lifecycle::run_primitive::TurnRequestContext, ScheduleDomainError>
+    {
+        let mut context = scheduled_wake_line(occurrence)?;
+        for section in self
+            .read_at_wake_sections(occurrence, schedule, target)
+            .await?
+        {
+            context.push('\n');
+            context.push_str(&section);
+        }
+        meerkat_core::lifecycle::run_primitive::TurnRequestContext::new(context)
+            .map_err(|error| ScheduleDomainError::Internal(error.to_string()))
+    }
+
+    /// The schedule of `occurrence` as it is now, read for its wake: the
+    /// one store read a wake makes. `None` when it cannot be read, which
+    /// is logged here.
+    async fn schedule_for_wake(
+        &self,
+        occurrence: &Occurrence,
+    ) -> Option<meerkat_schedule::Schedule> {
+        match self.schedule_service.get(&occurrence.schedule_id).await {
+            Ok(schedule) => Some(schedule),
+            Err(error) => {
+                tracing::warn!(
+                    schedule_id = %occurrence.schedule_id,
+                    occurrence_id = %occurrence.occurrence_id,
+                    error = %error,
+                    "the references of a schedule could not be read at its wake; the wake says so"
+                );
+                None
+            }
+        }
+    }
+
+    /// Whether a wake of `schedule` reads a work item on this host: the
+    /// schedule refers to one and a reader is attached
+    /// ([`Self::with_wake_reader`]).
+    fn wake_reads_a_work_item(&self, schedule: Option<&meerkat_schedule::Schedule>) -> bool {
+        self.wake_reader.is_some()
+            && schedule.is_some_and(|schedule| {
+                schedule.read_at_wake().iter().any(|reference| {
+                    matches!(
+                        reference,
+                        meerkat_schedule::ScheduleWakeReference::WorkItem { .. }
+                    )
+                })
+            })
+    }
+
+    /// What the wake of `occurrence` reads for the turn it starts in
+    /// `target`: one section for each reference of the schedule as the
+    /// schedule is now, in the schedule's order
+    /// ([`meerkat_schedule::Schedule::read_at_wake`]). Nothing here was
+    /// read when the occurrence was planned and nothing read is stored: a
+    /// redelivery reads again.
+    ///
+    /// A work item is read by the host's reader as `target`
+    /// ([`Self::with_wake_reader`]); without a reader it answers as
+    /// unavailable. A file is named and not read: this host opens no file
+    /// for a wake, and the path goes to the turn as it was given. A
+    /// reference of a kind this build does not answer says so. Each
+    /// outcome is its own section's, so one item that cannot be
+    /// read costs only itself and the wake fires. When the schedule itself
+    /// could not be read (`schedule` is `None`), the wake fires with one
+    /// line that says its references are not known. With no `target` to
+    /// read as (a mob host
+    /// that cannot name the member's session), nothing is read: each
+    /// reference answers as it does where no reader is attached.
+    ///
+    /// The target of the adapter's own session delivery may be a session
+    /// the host only stores, whose tools the reader cannot read. Before a
+    /// work item is read for it, the session host is asked to make it live
+    /// ([`SurfaceScheduleSessionHost::make_wake_target_live`]). A refusal
+    /// is logged and fails nothing: the items then answer as they do for a
+    /// target that is not live, and the delivery is made as before.
+    async fn read_at_wake_sections(
+        &self,
+        occurrence: &Occurrence,
+        schedule: Option<&meerkat_schedule::Schedule>,
+        target: WakeReadTarget<'_>,
+    ) -> Result<Vec<String>, ScheduleDomainError> {
+        let written = |section: Result<String, serde_json::Error>| {
+            section.map_err(|error| {
+                ScheduleDomainError::Internal(format!(
+                    "what the wake of occurrence {} read could not be written: {error}",
+                    occurrence.occurrence_id
+                ))
+            })
+        };
+        let Some(schedule) = schedule else {
+            return Ok(vec![written(
+                meerkat_schedule::ScheduleWakeReference::unreadable_list_section(chrono::Utc::now()),
+            )?]);
+        };
+        if let WakeReadTarget::Delivered(session_id) = target
+            && self.wake_reads_a_work_item(Some(schedule))
+            && let Err(error) = self.session_host.make_wake_target_live(session_id).await
+        {
+            tracing::warn!(
+                schedule_id = %occurrence.schedule_id,
+                occurrence_id = %occurrence.occurrence_id,
+                session_id = %session_id,
+                error = %error,
+                "the target of a wake was not made live before its work items were read; they answer as unavailable unless it is live already"
+            );
+        }
+        let read_as = match target {
+            WakeReadTarget::Delivered(session_id) | WakeReadTarget::Named(session_id) => {
+                Some(session_id)
+            }
+            WakeReadTarget::Unnamed => None,
+        };
+        let mut sections = Vec::with_capacity(schedule.read_at_wake().len());
+        for reference in schedule.read_at_wake() {
+            let answer = match read_as {
+                Some(target) => {
+                    reference
+                        .answer_for_wake(self.wake_reader.as_deref(), target)
+                        .await
+                }
+                None => reference.answer_without_a_reader(),
+            };
+            sections.push(written(
+                reference.turn_context_section(&answer, chrono::Utc::now()),
+            )?);
+        }
+        Ok(sections)
+    }
+
     async fn deliver_session_action(
         &self,
         occurrence: &Occurrence,
@@ -1023,6 +2635,13 @@ impl SharedScheduleTargetAdapter {
                 skill_refs,
                 additional_instructions,
             } => {
+                let transient_turn_context = Some(
+                    self.scheduled_turn_context(
+                        occurrence,
+                        WakeReadTarget::Delivered(&resolved.session_id),
+                    )
+                    .await?,
+                );
                 self.session_host
                     .deliver_prompt(
                         &resolved.session_id,
@@ -1030,7 +2649,7 @@ impl SharedScheduleTargetAdapter {
                         identity,
                         ScheduledPromptDispatch {
                             prompt: prompt.clone(),
-                            transient_turn_context: None,
+                            transient_turn_context,
                             system_prompt: system_prompt.clone(),
                             render_metadata: render_metadata.clone(),
                             skill_refs: skill_refs.clone(),
@@ -1081,6 +2700,16 @@ impl SharedScheduleTargetAdapter {
         identity: &ScheduleDeliveryIdentity,
         binding: &HostRunnableTargetBinding,
     ) -> DeliveryDispatch {
+        // A wait deadline and a wait's carrier are this adapter's own
+        // runnables, handled before the host's registry so that no registry
+        // can shadow them. Without a wait host each name is a runnable like
+        // any other.
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(waits) = &self.workgraph_waits
+            && wait_host::WorkGraphWaitHost::is_wait_runnable(&binding.runnable)
+        {
+            return waits.deliver_reserved_occurrence(occurrence, identity, binding);
+        }
         let Some(runnable_host) = &self.runnable_host else {
             return immediate_delivery_failure(
                 occurrence,
@@ -1167,6 +2796,15 @@ impl ScheduleTargetProbe for SharedScheduleTargetAdapter {
             }
             TargetBinding::Mob(binding) => self.mob_host.probe_mob_target(binding).await,
             TargetBinding::HostRunnable(binding) => {
+                // The runnables of wait deadlines and of carriers are this
+                // adapter's own: they are answered before the host's
+                // registry is looked at.
+                #[cfg(not(target_arch = "wasm32"))]
+                if self.workgraph_waits.is_some()
+                    && wait_host::WorkGraphWaitHost::is_wait_runnable(&binding.runnable)
+                {
+                    return Ok(TargetProbeOutcome::Ready);
+                }
                 let Some(runnable_host) = &self.runnable_host else {
                     return Ok(TargetProbeOutcome::Missing {
                         detail: Some(format!(
@@ -1213,9 +2851,10 @@ impl ScheduleTargetDelivery for SharedScheduleTargetAdapter {
                     .await
             }
             TargetBinding::Identity(binding) => {
+                let wake = ScheduledWake::new(self, occurrence);
                 if let Some(dispatch) = self
                     .mob_host
-                    .deliver_identity_target(occurrence, identity, binding)
+                    .deliver_owned_occurrence_with_wake(occurrence, identity, &wake)
                     .await?
                 {
                     return Ok(dispatch);
@@ -1228,9 +2867,21 @@ impl ScheduleTargetDelivery for SharedScheduleTargetAdapter {
                     .await
             }
             TargetBinding::Mob(binding) => {
-                self.mob_host
-                    .deliver_mob_target(occurrence, identity, binding)
-                    .await
+                let wake = ScheduledWake::new(self, occurrence);
+                match self
+                    .mob_host
+                    .deliver_owned_occurrence_with_wake(occurrence, identity, &wake)
+                    .await?
+                {
+                    Some(dispatch) => Ok(dispatch),
+                    // A host that answers none for a mob target leaves it
+                    // to its released delivery.
+                    None => {
+                        self.mob_host
+                            .deliver_mob_target(occurrence, identity, binding)
+                            .await
+                    }
+                }
             }
             TargetBinding::HostRunnable(binding) => {
                 Ok(self.deliver_host_runnable(occurrence, identity, binding))
@@ -1326,10 +2977,21 @@ impl ScheduleTargetDelivery for SharedScheduleTargetAdapter {
             }
             // An in-process callback keeps no admission record: an admitted
             // one runs as before, an unproven late one is never run fresh.
+            // A wait deadline and a carrier are the exception: such a run only
+            // observes the store at the host's own time and delivers each
+            // owed wake under the wake's own key, so running it again,
+            // however late, wakes nobody twice.
             TargetBinding::HostRunnable(binding) => match existing {
                 ExistingDelivery::Admitted => Ok(ExistingDeliveryAnswer::Dispatch(
                     self.deliver_host_runnable(occurrence, identity, binding),
                 )),
+                _ if self.workgraph_waits.is_some()
+                    && wait_host::WorkGraphWaitHost::is_wait_runnable(&binding.runnable) =>
+                {
+                    Ok(ExistingDeliveryAnswer::Dispatch(
+                        self.deliver_host_runnable(occurrence, identity, binding),
+                    ))
+                }
                 _ => Ok(ExistingDeliveryAnswer::NotAdmittedPastDeadline),
             },
         }
@@ -2296,6 +3958,14 @@ pub fn spawn_schedule_host(
     adapter: Arc<SharedScheduleTargetAdapter>,
     owner_id: impl Into<String>,
 ) -> ScheduleHostHandle {
+    let worker_shutdown = ScheduleHostWorkerShutdown::default();
+    // A host that serves WorkGraph waits lends its timer from now until it
+    // stops, and runs its start-up pass over what the store already owes.
+    #[cfg(not(target_arch = "wasm32"))]
+    let workgraph_waits = adapter
+        .workgraph_waits
+        .as_ref()
+        .map(|waits| waits.start(worker_shutdown.subscribe()));
     let driver = Arc::new(ScheduleDriver::new(
         schedule_service.clone(),
         schedule_service.store(),
@@ -2332,7 +4002,6 @@ pub fn spawn_schedule_host(
         stable_window,
     };
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
-    let worker_shutdown = ScheduleHostWorkerShutdown::default();
     let join = schedule_host_tokio::task::spawn(supervise_schedule_host(
         schedule_service,
         driver,
@@ -2345,6 +4014,8 @@ pub fn spawn_schedule_host(
         shutdown_tx: Some(shutdown_tx),
         worker_shutdown,
         join: Some(join),
+        #[cfg(not(target_arch = "wasm32"))]
+        workgraph_waits,
     }
 }
 
@@ -3614,6 +5285,8 @@ pub fn schedule_runtime_correlation_id(
 mod tests {
     use super::*;
 
+    mod expiry_member_rows;
+
     #[tokio::test]
     async fn unpolled_schedule_host_shutdown_stops_blocked_supervisor() {
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -3642,6 +5315,7 @@ mod tests {
             shutdown_tx: Some(shutdown_tx),
             worker_shutdown: ScheduleHostWorkerShutdown::default(),
             join: Some(join),
+            workgraph_waits: None,
         };
 
         let shutdown = handle.shutdown();
@@ -3693,6 +5367,7 @@ mod tests {
             shutdown_tx: Some(shutdown_tx),
             worker_shutdown,
             join: Some(join),
+            workgraph_waits: None,
         };
 
         let shutdown_task = schedule_host_tokio::task::spawn(handle.shutdown());
@@ -6491,7 +8166,10 @@ mod tests {
             "misfire_policy": { "type": "skip" },
             "overlap_policy": "skip_if_running",
             "missing_target_policy": "mark_misfired",
-            "planning_horizon_occurrences": 1
+            "planning_horizon_occurrences": 1,
+            // The stored target is read out of the answer of an agent's
+            // write, which answers a receipt otherwise.
+            "answer": "full"
         });
         let raw = serde_json::value::RawValue::from_string(request.to_string())
             .expect("encode tool arguments");
@@ -6842,6 +8520,2497 @@ mod tests {
                 .expect("dispatch prompt lock")
                 .as_deref(),
             Some("ordinary scheduled system")
+        );
+    }
+
+    /// What one scheduled prompt delivery hands the session host: the
+    /// authored prompt and the host's request-only context for the turn.
+    struct RecordingWakeHost {
+        deliveries: Arc<Mutex<Vec<(String, Option<String>)>>>,
+        /// The sessions the adapter asked this host to make live, in order.
+        made_live: Arc<Mutex<Vec<SessionId>>>,
+        /// Whether this host refuses to make a session live.
+        refuses_to_make_live: bool,
+    }
+
+    #[async_trait]
+    impl SurfaceScheduleSessionHost for RecordingWakeHost {
+        async fn probe_session_target(
+            &self,
+            _binding: &SessionTargetBinding,
+        ) -> Result<TargetProbeOutcome, ScheduleDomainError> {
+            Ok(TargetProbeOutcome::Ready)
+        }
+
+        async fn materialize_session(
+            &self,
+            occurrence: &Occurrence,
+            _create: &SessionMaterializationSpec,
+        ) -> Result<SessionId, ScheduleDomainError> {
+            Ok(occurrence.materialized_session_id())
+        }
+
+        async fn deliver_prompt(
+            &self,
+            _session_id: &SessionId,
+            occurrence: &Occurrence,
+            identity: &ScheduleDeliveryIdentity,
+            dispatch: ScheduledPromptDispatch,
+        ) -> Result<DeliveryDispatch, ScheduleDomainError> {
+            let prompt = match dispatch.prompt {
+                ContentInput::Text(text) => text,
+                ContentInput::Blocks(_) => panic!("the scheduled prompt of this row is text"),
+            };
+            self.deliveries.lock().expect("deliveries lock").push((
+                prompt,
+                dispatch
+                    .transient_turn_context
+                    .map(|context| context.as_str().to_string()),
+            ));
+            Ok(immediate_completed_dispatch(
+                occurrence,
+                Some(identity.correlation_id.clone()),
+            ))
+        }
+
+        async fn deliver_event(
+            &self,
+            _session_id: &SessionId,
+            occurrence: &Occurrence,
+            identity: &ScheduleDeliveryIdentity,
+            _dispatch: ScheduledEventDispatch,
+        ) -> Result<DeliveryDispatch, ScheduleDomainError> {
+            Ok(immediate_completed_dispatch(
+                occurrence,
+                Some(identity.correlation_id.clone()),
+            ))
+        }
+
+        async fn make_wake_target_live(
+            &self,
+            session_id: &SessionId,
+        ) -> Result<(), ScheduleDomainError> {
+            self.made_live
+                .lock()
+                .expect("made live lock")
+                .push(session_id.clone());
+            if self.refuses_to_make_live {
+                return Err(ScheduleDomainError::Internal(
+                    "this host makes no session live".to_string(),
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    /// A fired occurrence tells the turn which trigger woke it: the schedule,
+    /// the revision the occurrence was planned under, its ordinal and its due
+    /// time. The host says it, from the occurrence's own typed fields, in the
+    /// turn's request-only context; the authored prompt stays as written, so
+    /// an agent never has to put an id into its own schedule text to tell two
+    /// wakes apart.
+    #[tokio::test]
+    async fn a_fired_occurrence_tells_the_turn_its_schedule_revision_ordinal_and_due_time() {
+        let store =
+            Arc::new(meerkat_schedule::MemoryScheduleStore::new()) as Arc<dyn ScheduleStore>;
+        let service = ScheduleService::new(store);
+        let created = service
+            .create(meerkat_schedule::CreateScheduleRequest {
+                name: Some("wake-names-its-trigger".to_string()),
+                description: None,
+                trigger: meerkat_schedule::TriggerSpec::Interval(
+                    meerkat_schedule::IntervalTriggerSpec {
+                        start_at_utc: chrono::Utc::now(),
+                        every_seconds: 60,
+                        end_at_utc: None,
+                    },
+                ),
+                target: materialize_on_demand_target(),
+                misfire_policy: meerkat_schedule::MisfirePolicy::Skip,
+                overlap_policy: meerkat_schedule::OverlapPolicy::AllowConcurrent,
+                missing_target_policy: meerkat_schedule::MissingTargetPolicy::Skip,
+                labels: BTreeMap::new(),
+                planning_horizon_days: Some(1),
+                planning_horizon_occurrences: Some(2),
+            })
+            .await
+            .expect("schedule create");
+        // A redefinition, so the occurrences that fire belong to a later
+        // revision than the first and the row cannot pass on a constant.
+        let redefined = service
+            .update(
+                &created.schedule_id,
+                UpdateScheduleRequest {
+                    expected_revision: Some(created.revision),
+                    trigger: Some(meerkat_schedule::TriggerSpec::Interval(
+                        meerkat_schedule::IntervalTriggerSpec {
+                            start_at_utc: chrono::Utc::now(),
+                            every_seconds: 120,
+                            end_at_utc: None,
+                        },
+                    )),
+                    ..UpdateScheduleRequest::default()
+                },
+            )
+            .await
+            .expect("schedule update");
+        assert_ne!(
+            redefined.revision, created.revision,
+            "the redefinition is a new revision"
+        );
+        let mut current: Vec<Occurrence> = service
+            .list_occurrences(&created.schedule_id)
+            .await
+            .expect("list occurrences")
+            .into_iter()
+            .filter(|occurrence| occurrence.schedule_revision == redefined.revision)
+            .collect();
+        current.sort_by_key(|occurrence| occurrence.due_at_utc);
+        assert_eq!(
+            current.len(),
+            2,
+            "the redefinition planned its own two occurrences"
+        );
+        let occurrence = current.remove(1);
+
+        let deliveries = Arc::new(Mutex::new(Vec::new()));
+        let session_host: Arc<dyn SurfaceScheduleSessionHost> = Arc::new(RecordingWakeHost {
+            deliveries: Arc::clone(&deliveries),
+            made_live: Arc::default(),
+            refuses_to_make_live: false,
+        });
+        let mob_host: Arc<dyn SurfaceScheduleMobHost> = Arc::new(NoopScheduleMobHost::new(
+            "mob targets unsupported in this test",
+        ));
+        let adapter = SharedScheduleTargetAdapter::new(service, session_host, mob_host);
+        let identity = ScheduleDeliveryIdentity::for_occurrence(&occurrence);
+        let dispatch = adapter
+            .deliver_occurrence(&occurrence, &identity)
+            .await
+            .expect("delivery dispatch");
+        dispatch.completion.await.expect("delivery completion");
+
+        let deliveries = deliveries.lock().expect("deliveries lock").clone();
+        assert_eq!(deliveries.len(), 1, "one occurrence is one delivery");
+        let (prompt, turn_context) = &deliveries[0];
+        assert_eq!(
+            prompt, "scheduled prompt",
+            "the authored prompt is delivered as written"
+        );
+        let turn_context = turn_context
+            .as_deref()
+            .expect("a fired occurrence carries the host's wake facts in the turn's context");
+        // The wake facts are one JSON object after a short label, written from
+        // the occurrence's typed fields in the form the schedule tools print
+        // them, so an agent can match a wake against what it reads there.
+        let facts_start = turn_context
+            .find('{')
+            .expect("the wake context holds its facts as one JSON object");
+        let facts: serde_json::Value = serde_json::from_str(&turn_context[facts_start..])
+            .expect("the wake facts are one JSON object to the end of the context");
+        assert_eq!(
+            facts,
+            serde_json::json!({
+                "schedule_id": occurrence.schedule_id,
+                "schedule_revision": occurrence.schedule_revision,
+                "occurrence_id": occurrence.occurrence_id,
+                "occurrence_ordinal": occurrence.occurrence_ordinal,
+                "due_at_utc": occurrence.due_at_utc,
+            }),
+            "the wake names its schedule, revision, occurrence, ordinal and due time: \
+             {turn_context}"
+        );
+    }
+
+    /// The label that opens the line of one reference a wake read, in the
+    /// turn's request-only context.
+    const READ_AT_WAKE_LABEL: &str = "Read at wake: ";
+
+    /// The wake reader of these rows: it answers each work item from a map
+    /// the row changes, as missing when the map holds none, and records
+    /// every read it was asked for.
+    struct MapWakeReader {
+        items: Arc<Mutex<BTreeMap<String, String>>>,
+        reads: Arc<Mutex<Vec<(SessionId, String)>>>,
+    }
+
+    #[async_trait]
+    impl meerkat_schedule::ScheduleWakeReader for MapWakeReader {
+        async fn read_work_item(
+            &self,
+            target: &SessionId,
+            id: &str,
+        ) -> meerkat_schedule::ScheduleWakeRead {
+            self.reads
+                .lock()
+                .expect("reads lock")
+                .push((target.clone(), id.to_string()));
+            match self.items.lock().expect("items lock").get(id) {
+                Some(text) => meerkat_schedule::ScheduleWakeRead::Current { text: text.clone() },
+                None => meerkat_schedule::ScheduleWakeRead::Missing,
+            }
+        }
+    }
+
+    /// What a row of the wake reads holds: the schedule service, the map
+    /// its reader answers from, the reads the reader was asked for and the
+    /// deliveries the session host took.
+    struct WakeReadRow {
+        service: ScheduleService,
+        items: Arc<Mutex<BTreeMap<String, String>>>,
+        reads: Arc<Mutex<Vec<(SessionId, String)>>>,
+        deliveries: Arc<Mutex<Vec<(String, Option<String>)>>>,
+        made_live: Arc<Mutex<Vec<SessionId>>>,
+        adapter: SharedScheduleTargetAdapter,
+    }
+
+    impl WakeReadRow {
+        fn new() -> Self {
+            Self::composed(true)
+        }
+
+        /// The row over a host that attached no wake reader.
+        fn without_a_reader() -> Self {
+            Self::composed(false)
+        }
+
+        /// The row over a session host that refuses to make a session
+        /// live, with a reader.
+        fn refusing_to_make_live() -> Self {
+            Self::composed_with(
+                Arc::new(NoopScheduleMobHost::new(
+                    "mob targets unsupported in this test",
+                )),
+                true,
+                true,
+            )
+        }
+
+        fn composed(with_a_reader: bool) -> Self {
+            Self::composed_over(
+                Arc::new(NoopScheduleMobHost::new(
+                    "mob targets unsupported in this test",
+                )),
+                with_a_reader,
+            )
+        }
+
+        /// The row over `mob_host`, with a reader.
+        fn over_mob_host(mob_host: Arc<dyn SurfaceScheduleMobHost>) -> Self {
+            Self::composed_over(mob_host, true)
+        }
+
+        fn composed_over(mob_host: Arc<dyn SurfaceScheduleMobHost>, with_a_reader: bool) -> Self {
+            Self::composed_with(mob_host, with_a_reader, false)
+        }
+
+        fn composed_with(
+            mob_host: Arc<dyn SurfaceScheduleMobHost>,
+            with_a_reader: bool,
+            refuses_to_make_live: bool,
+        ) -> Self {
+            let store =
+                Arc::new(meerkat_schedule::MemoryScheduleStore::new()) as Arc<dyn ScheduleStore>;
+            let service = ScheduleService::new(store);
+            let items = Arc::new(Mutex::new(BTreeMap::new()));
+            let reads = Arc::new(Mutex::new(Vec::new()));
+            let deliveries = Arc::new(Mutex::new(Vec::new()));
+            let made_live = Arc::new(Mutex::new(Vec::new()));
+            let session_host: Arc<dyn SurfaceScheduleSessionHost> = Arc::new(RecordingWakeHost {
+                deliveries: Arc::clone(&deliveries),
+                made_live: Arc::clone(&made_live),
+                refuses_to_make_live,
+            });
+            let adapter = SharedScheduleTargetAdapter::new(service.clone(), session_host, mob_host);
+            let adapter = if with_a_reader {
+                adapter.with_wake_reader(Arc::new(MapWakeReader {
+                    items: Arc::clone(&items),
+                    reads: Arc::clone(&reads),
+                }))
+            } else {
+                adapter
+            };
+            Self {
+                service,
+                items,
+                reads,
+                deliveries,
+                made_live,
+                adapter,
+            }
+        }
+
+        /// The sessions the adapter asked the session host to make live.
+        fn made_live(&self) -> Vec<SessionId> {
+            self.made_live.lock().expect("made live lock").clone()
+        }
+
+        fn set_item(&self, id: &str, text: &str) {
+            self.items
+                .lock()
+                .expect("items lock")
+                .insert(id.to_string(), text.to_string());
+        }
+
+        /// Create a schedule whose wakes read `references`, with its two
+        /// first occurrences planned by the create.
+        async fn create(
+            &self,
+            references: Vec<meerkat_schedule::ScheduleWakeReference>,
+        ) -> meerkat_schedule::Schedule {
+            self.service
+                .create_with_options(
+                    meerkat_schedule::CreateScheduleRequest {
+                        name: Some("wake-reads-the-current-item".to_string()),
+                        description: None,
+                        trigger: meerkat_schedule::TriggerSpec::Interval(
+                            meerkat_schedule::IntervalTriggerSpec {
+                                start_at_utc: chrono::Utc::now(),
+                                every_seconds: 60,
+                                end_at_utc: None,
+                            },
+                        ),
+                        target: materialize_on_demand_target(),
+                        misfire_policy: meerkat_schedule::MisfirePolicy::Skip,
+                        overlap_policy: meerkat_schedule::OverlapPolicy::AllowConcurrent,
+                        missing_target_policy: meerkat_schedule::MissingTargetPolicy::Skip,
+                        labels: BTreeMap::new(),
+                        planning_horizon_days: Some(1),
+                        planning_horizon_occurrences: Some(2),
+                    },
+                    &meerkat_schedule::ScheduleDefinitionOptions::default()
+                        .with_read_at_wake(references),
+                )
+                .await
+                .expect("schedule create")
+        }
+
+        /// The occurrence of `schedule` that is due first, as the store
+        /// holds it now.
+        async fn first_occurrence(&self, schedule: &meerkat_schedule::Schedule) -> Occurrence {
+            let mut occurrences = self
+                .service
+                .list_occurrences(&schedule.schedule_id)
+                .await
+                .expect("list occurrences");
+            occurrences.sort_by_key(|occurrence| occurrence.due_at_utc);
+            occurrences
+                .into_iter()
+                .next()
+                .expect("the create planned an occurrence")
+        }
+
+        /// Deliver `occurrence` and answer the one delivery the session
+        /// host took: the authored prompt and the turn's request-only
+        /// context.
+        async fn deliver(&self, occurrence: &Occurrence) -> (String, String) {
+            let identity = ScheduleDeliveryIdentity::for_occurrence(occurrence);
+            let dispatch = self
+                .adapter
+                .deliver_occurrence(occurrence, &identity)
+                .await
+                .expect("delivery dispatch");
+            dispatch.completion.await.expect("delivery completion");
+            let mut deliveries = self.deliveries.lock().expect("deliveries lock").clone();
+            assert_eq!(deliveries.len(), 1, "one occurrence is one delivery");
+            let (prompt, turn_context) = deliveries.remove(0);
+            (
+                prompt,
+                turn_context.expect("a fired occurrence carries the host's context for the turn"),
+            )
+        }
+
+        fn reads(&self) -> Vec<(SessionId, String)> {
+            self.reads.lock().expect("reads lock").clone()
+        }
+    }
+
+    /// A mob host of the wake rows. It owns every identity and every mob
+    /// target. `carries` says whether it takes the wake (the provided
+    /// method) or only makes the released deliveries; `member_session` is
+    /// the session of the member its delivery resolves, where it can name
+    /// one; `resolves_only` leaves the delivery to the session host after
+    /// naming that session.
+    struct WakeRowMobHost {
+        carries: bool,
+        resolves_only: bool,
+        member_session: Option<SessionId>,
+        /// What the wake answered each time this host asked it.
+        carried: Arc<Mutex<Vec<String>>>,
+        /// Whether the wake said it reads a work item on this host, each
+        /// time this host asked before it asked for the context.
+        asked: Arc<Mutex<Vec<bool>>>,
+        /// The released deliveries this host was asked for, by kind.
+        released: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl WakeRowMobHost {
+        fn new(carries: bool, member_session: Option<SessionId>) -> Arc<Self> {
+            Arc::new(Self {
+                carries,
+                resolves_only: false,
+                member_session,
+                carried: Arc::new(Mutex::new(Vec::new())),
+                asked: Arc::new(Mutex::new(Vec::new())),
+                released: Arc::new(Mutex::new(Vec::new())),
+            })
+        }
+
+        /// A host like the mob crate's member host: it names the member's
+        /// session and leaves the delivery to the session host.
+        fn resolving_only(member_session: SessionId) -> Arc<Self> {
+            Arc::new(Self {
+                carries: false,
+                resolves_only: true,
+                member_session: Some(member_session),
+                carried: Arc::new(Mutex::new(Vec::new())),
+                asked: Arc::new(Mutex::new(Vec::new())),
+                released: Arc::new(Mutex::new(Vec::new())),
+            })
+        }
+
+        fn carried(&self) -> Vec<String> {
+            self.carried.lock().expect("carried lock").clone()
+        }
+
+        fn asked(&self) -> Vec<bool> {
+            self.asked.lock().expect("asked lock").clone()
+        }
+
+        fn released(&self) -> Vec<&'static str> {
+            self.released.lock().expect("released lock").clone()
+        }
+    }
+
+    /// The same host without the provided method: what a mob host written
+    /// against the released trait is.
+    struct ReleasedOnlyMobHost(Arc<WakeRowMobHost>);
+
+    #[async_trait]
+    impl SurfaceScheduleMobHost for ReleasedOnlyMobHost {
+        async fn probe_mob_target(
+            &self,
+            binding: &MobTargetBinding,
+        ) -> Result<TargetProbeOutcome, ScheduleDomainError> {
+            self.0.probe_mob_target(binding).await
+        }
+
+        async fn deliver_mob_target(
+            &self,
+            occurrence: &Occurrence,
+            identity: &ScheduleDeliveryIdentity,
+            binding: &MobTargetBinding,
+        ) -> Result<DeliveryDispatch, ScheduleDomainError> {
+            self.0
+                .deliver_mob_target(occurrence, identity, binding)
+                .await
+        }
+
+        async fn deliver_identity_target(
+            &self,
+            occurrence: &Occurrence,
+            identity: &ScheduleDeliveryIdentity,
+            binding: &IdentityTargetBinding,
+        ) -> Result<Option<DeliveryDispatch>, ScheduleDomainError> {
+            self.0
+                .deliver_identity_target(occurrence, identity, binding)
+                .await
+        }
+    }
+
+    #[async_trait]
+    impl SurfaceScheduleMobHost for WakeRowMobHost {
+        async fn probe_mob_target(
+            &self,
+            _binding: &MobTargetBinding,
+        ) -> Result<TargetProbeOutcome, ScheduleDomainError> {
+            Ok(TargetProbeOutcome::Ready)
+        }
+
+        async fn deliver_mob_target(
+            &self,
+            occurrence: &Occurrence,
+            identity: &ScheduleDeliveryIdentity,
+            _binding: &MobTargetBinding,
+        ) -> Result<DeliveryDispatch, ScheduleDomainError> {
+            self.released.lock().expect("released lock").push("mob");
+            Ok(immediate_completed_dispatch(
+                occurrence,
+                Some(identity.correlation_id.clone()),
+            ))
+        }
+
+        async fn resolve_identity_target(
+            &self,
+            _binding: &IdentityTargetBinding,
+        ) -> Result<Option<SessionId>, ScheduleDomainError> {
+            Ok(self.member_session.clone())
+        }
+
+        async fn deliver_identity_target(
+            &self,
+            occurrence: &Occurrence,
+            identity: &ScheduleDeliveryIdentity,
+            _binding: &IdentityTargetBinding,
+        ) -> Result<Option<DeliveryDispatch>, ScheduleDomainError> {
+            if self.resolves_only {
+                return Ok(None);
+            }
+            self.released
+                .lock()
+                .expect("released lock")
+                .push("identity");
+            Ok(Some(immediate_completed_dispatch(
+                occurrence,
+                Some(identity.correlation_id.clone()),
+            )))
+        }
+
+        async fn deliver_owned_occurrence_with_wake(
+            &self,
+            occurrence: &Occurrence,
+            identity: &ScheduleDeliveryIdentity,
+            wake: &ScheduledWake<'_>,
+        ) -> Result<Option<DeliveryDispatch>, ScheduleDomainError> {
+            if !self.carries {
+                // The trait's own default, spelled here because this one
+                // fixture stands for both kinds of host.
+                return match &occurrence.target_snapshot {
+                    TargetBinding::Mob(binding) => self
+                        .deliver_mob_target(occurrence, identity, binding)
+                        .await
+                        .map(Some),
+                    TargetBinding::Identity(binding) => {
+                        self.deliver_identity_target(occurrence, identity, binding)
+                            .await
+                    }
+                    _ => Ok(None),
+                };
+            }
+            let reads_a_work_item = wake.reads_a_work_item().await;
+            self.asked
+                .lock()
+                .expect("asked lock")
+                .push(reads_a_work_item);
+            let context = wake.turn_context(self.member_session.as_ref()).await?;
+            self.carried
+                .lock()
+                .expect("carried lock")
+                .push(context.as_str().to_string());
+            Ok(Some(immediate_completed_dispatch(
+                occurrence,
+                Some(identity.correlation_id.clone()),
+            )))
+        }
+    }
+
+    /// `occurrence` as one that names a mob member by its stable identity.
+    fn for_a_member_identity(mut occurrence: Occurrence) -> Occurrence {
+        occurrence.target_snapshot = TargetBinding::identity(IdentityTargetBinding::resumable(
+            "mob_member:ops:reviewer",
+            ScheduledSessionAction::Prompt {
+                prompt: ContentInput::Text("scheduled prompt".to_string()),
+                system_prompt: None,
+                render_metadata: None,
+                skill_refs: Vec::new(),
+                additional_instructions: Vec::new(),
+            },
+        ));
+        occurrence
+    }
+
+    /// `occurrence` as one that names a mob member by a mob target.
+    fn for_a_mob_member(mut occurrence: Occurrence) -> Occurrence {
+        occurrence.target_snapshot = TargetBinding::Mob(Box::new(MobTargetBinding::Member {
+            mob_id: "ops".to_string(),
+            member_id: "reviewer".to_string(),
+            action: meerkat_schedule::ScheduledMobAction::Send {
+                content: ContentInput::Text("scheduled prompt".to_string()),
+                render_metadata: None,
+            },
+        }));
+        occurrence
+    }
+
+    /// Deliver `occurrence` through the row's adapter to its end.
+    async fn deliver_to_its_end(row: &WakeReadRow, occurrence: &Occurrence) {
+        let identity = ScheduleDeliveryIdentity::for_occurrence(occurrence);
+        let dispatch = row
+            .adapter
+            .deliver_occurrence(occurrence, &identity)
+            .await
+            .expect("delivery dispatch");
+        dispatch.completion.await.expect("delivery completion");
+    }
+
+    /// A mob host that delivers a member's wake itself carries what the one
+    /// writer composed: for a member named by its identity and for one
+    /// named by a mob target, the host is handed the wake, and the context
+    /// the wake answers is the wake's own line and the schedule's work
+    /// item as it is now, read as the session of the member the host
+    /// resolved and never as another. The session host delivers nothing.
+    #[tokio::test]
+    async fn a_mob_host_that_delivers_a_member_itself_carries_the_wake_the_one_writer_composed() {
+        for name_the_member in [for_a_member_identity, for_a_mob_member] {
+            let member_session = SessionId::new();
+            let mob_host = WakeRowMobHost::new(true, Some(member_session.clone()));
+            let row = WakeReadRow::over_mob_host(mob_host.clone());
+            row.set_item("item-1", "status: as the member reads it at the wake");
+            let schedule = row
+                .create(vec![meerkat_schedule::ScheduleWakeReference::work_item(
+                    "item-1",
+                )])
+                .await;
+            let occurrence = name_the_member(row.first_occurrence(&schedule).await);
+
+            deliver_to_its_end(&row, &occurrence).await;
+
+            let carried = mob_host.carried();
+            assert_eq!(
+                carried.len(),
+                1,
+                "the mob host is handed the wake once: released {:?}",
+                mob_host.released()
+            );
+            let turn_context = &carried[0];
+            let wake_line = turn_context.lines().next().expect("the wake's own line");
+            let facts_start = wake_line
+                .find('{')
+                .expect("the wake's line holds its facts as one JSON object");
+            let wake_facts: serde_json::Value = serde_json::from_str(&wake_line[facts_start..])
+                .expect("the wake facts are one JSON object to the end of the first line");
+            assert_eq!(
+                wake_facts["occurrence_id"],
+                serde_json::json!(occurrence.occurrence_id),
+                "{turn_context}"
+            );
+            let sections = read_at_wake_sections(turn_context);
+            assert_eq!(sections.len(), 1, "{turn_context}");
+            assert_eq!(sections[0].0["outcome"], "current", "{turn_context}");
+            assert_eq!(sections[0].1, "status: as the member reads it at the wake");
+            assert_eq!(
+                row.reads(),
+                vec![(member_session, "item-1".to_string())],
+                "the item is read once, as the member the delivery resolves"
+            );
+            assert!(
+                mob_host.released().is_empty(),
+                "the released delivery is not made beside it"
+            );
+            assert!(
+                row.deliveries.lock().expect("deliveries lock").is_empty(),
+                "the session host delivers nothing"
+            );
+        }
+    }
+
+    /// A wake answers its mob host whether it reads a work item on this
+    /// host: yes where its schedule refers to one and the host has a
+    /// reader, no for a schedule that names only a file or nothing, and no
+    /// on a host without a reader. The context it then answers is the one
+    /// the same schedule read composes.
+    #[tokio::test]
+    async fn a_wake_answers_whether_it_reads_a_work_item_on_this_host() {
+        let work_item = || meerkat_schedule::ScheduleWakeReference::work_item("item-1");
+        let file = || meerkat_schedule::ScheduleWakeReference::file("notes/today.md");
+        for (with_a_reader, references, reads) in [
+            (true, vec![work_item()], true),
+            (true, vec![file(), work_item()], true),
+            (true, vec![file()], false),
+            (true, Vec::new(), false),
+            (false, vec![work_item()], false),
+        ] {
+            let mob_host = WakeRowMobHost::new(true, Some(SessionId::new()));
+            let row = WakeReadRow::composed_over(mob_host.clone(), with_a_reader);
+            row.set_item("item-1", "status: as it is at the wake");
+            let schedule = row.create(references.clone()).await;
+            let occurrence = for_a_mob_member(row.first_occurrence(&schedule).await);
+
+            deliver_to_its_end(&row, &occurrence).await;
+
+            assert_eq!(
+                mob_host.asked(),
+                vec![reads],
+                "a reader attached: {with_a_reader}; references: {references:?}"
+            );
+            let carried = mob_host.carried();
+            assert_eq!(carried.len(), 1, "the host is handed the wake once");
+            assert_eq!(
+                read_at_wake_sections(&carried[0]).len(),
+                references.len(),
+                "one section for each reference: {}",
+                carried[0]
+            );
+        }
+    }
+
+    /// A mob host that cannot name the member's session still carries the
+    /// wake's own line; nothing is read for it, and each work item answers
+    /// as unavailable.
+    #[tokio::test]
+    async fn a_wake_with_no_session_to_read_as_names_its_items_and_reads_none() {
+        let mob_host = WakeRowMobHost::new(true, None);
+        let row = WakeReadRow::over_mob_host(mob_host.clone());
+        row.set_item("item-1", "status: nobody may read this for the wake");
+        let schedule = row
+            .create(vec![meerkat_schedule::ScheduleWakeReference::work_item(
+                "item-1",
+            )])
+            .await;
+        let occurrence = for_a_member_identity(row.first_occurrence(&schedule).await);
+
+        deliver_to_its_end(&row, &occurrence).await;
+
+        let carried = mob_host.carried();
+        assert_eq!(carried.len(), 1, "the mob host is handed the wake once");
+        let sections = read_at_wake_sections(&carried[0]);
+        assert_eq!(sections.len(), 1, "{}", carried[0]);
+        assert_eq!(sections[0].0["id"], "item-1", "{}", carried[0]);
+        assert_eq!(sections[0].0["outcome"], "unavailable", "{}", carried[0]);
+        assert!(
+            !carried[0].contains("nobody may read this"),
+            "nothing of the item reaches the turn: {}",
+            carried[0]
+        );
+        assert!(row.reads().is_empty(), "the reader is not asked");
+    }
+
+    /// A mob host written against the released trait gets the released
+    /// delivery, for an identity and for a mob target: the wake's context
+    /// is not carried and nothing is read for it.
+    #[tokio::test]
+    async fn a_mob_host_without_the_wake_method_gets_the_released_delivery() {
+        for (name_the_member, kind) in [
+            (
+                for_a_member_identity as fn(Occurrence) -> Occurrence,
+                "identity",
+            ),
+            (for_a_mob_member, "mob"),
+        ] {
+            let inner = WakeRowMobHost::new(false, Some(SessionId::new()));
+            let row = WakeReadRow::over_mob_host(Arc::new(ReleasedOnlyMobHost(inner.clone())));
+            row.set_item("item-1", "status: not read");
+            let schedule = row
+                .create(vec![meerkat_schedule::ScheduleWakeReference::work_item(
+                    "item-1",
+                )])
+                .await;
+            let occurrence = name_the_member(row.first_occurrence(&schedule).await);
+
+            deliver_to_its_end(&row, &occurrence).await;
+
+            assert_eq!(
+                inner.released(),
+                vec![kind],
+                "the released delivery is made"
+            );
+            assert!(inner.carried().is_empty());
+            assert!(
+                row.reads().is_empty(),
+                "nothing is read for a wake nobody carries"
+            );
+        }
+    }
+
+    /// A mob host that names the member's session and leaves the delivery
+    /// to the session host (the mob crate's member host) gets the wake
+    /// from the one writer already: the session delivery carries the
+    /// wake's line and the schedule's work item, read as the member's
+    /// session.
+    #[tokio::test]
+    async fn a_member_left_to_the_session_delivery_gets_the_wake_read_as_its_own_session() {
+        let member_session = SessionId::new();
+        let mob_host = WakeRowMobHost::resolving_only(member_session.clone());
+        let row = WakeReadRow::over_mob_host(mob_host.clone());
+        row.set_item("item-1", "status: as the member reads it at the wake");
+        let schedule = row
+            .create(vec![meerkat_schedule::ScheduleWakeReference::work_item(
+                "item-1",
+            )])
+            .await;
+        let occurrence = for_a_member_identity(row.first_occurrence(&schedule).await);
+
+        let (prompt, turn_context) = row.deliver(&occurrence).await;
+
+        assert_eq!(prompt, "scheduled prompt");
+        let sections = read_at_wake_sections(&turn_context);
+        assert_eq!(sections.len(), 1, "{turn_context}");
+        assert_eq!(sections[0].0["outcome"], "current", "{turn_context}");
+        assert_eq!(sections[0].1, "status: as the member reads it at the wake");
+        assert_eq!(
+            row.reads(),
+            vec![(member_session, "item-1".to_string())],
+            "the item is read once, as the member's session"
+        );
+        assert!(mob_host.carried().is_empty() && mob_host.released().is_empty());
+    }
+
+    /// The sections a wake wrote after its own line: for each reference the
+    /// typed facts of its header line and the text that follows it up to
+    /// the next header.
+    fn read_at_wake_sections(turn_context: &str) -> Vec<(serde_json::Value, String)> {
+        let mut sections: Vec<(serde_json::Value, Vec<&str>)> = Vec::new();
+        for line in turn_context.lines().skip(1) {
+            match line.strip_prefix(READ_AT_WAKE_LABEL) {
+                Some(facts) => sections.push((
+                    serde_json::from_str(facts)
+                        .expect("a reference's header holds its facts as one JSON object"),
+                    Vec::new(),
+                )),
+                None => {
+                    if let Some((_, body)) = sections.last_mut() {
+                        body.push(line);
+                    }
+                }
+            }
+        }
+        sections
+            .into_iter()
+            .map(|(facts, body)| (facts, body.join("\n")))
+            .collect()
+    }
+
+    /// A wake reads the work item its schedule refers to as the item is
+    /// when the wake is delivered, not as it was when the occurrence was
+    /// planned: the turn's request-only context holds the changed text
+    /// after the wake's own line, the reader was asked once and as the
+    /// session the wake is delivered to, and the authored prompt stays as
+    /// written.
+    #[tokio::test]
+    async fn a_wake_reads_the_work_item_as_it_is_when_the_wake_is_delivered() {
+        let row = WakeReadRow::new();
+        row.set_item(
+            "item-1",
+            "status: as it was when the occurrence was planned",
+        );
+        let schedule = row
+            .create(vec![meerkat_schedule::ScheduleWakeReference::work_item(
+                "item-1",
+            )])
+            .await;
+        assert_eq!(
+            schedule.read_at_wake(),
+            [meerkat_schedule::ScheduleWakeReference::work_item("item-1")],
+            "the schedule holds the reference it was created with"
+        );
+        let occurrence = row.first_occurrence(&schedule).await;
+        assert!(
+            row.reads().is_empty(),
+            "nothing is read when an occurrence is planned"
+        );
+        // The item changes between the planning and the wake.
+        row.set_item("item-1", "status: changed after the occurrence was planned");
+
+        let (prompt, turn_context) = row.deliver(&occurrence).await;
+
+        assert_eq!(
+            prompt, "scheduled prompt",
+            "the authored prompt is delivered as written"
+        );
+        let wake_line = turn_context.lines().next().expect("the wake's own line");
+        let facts_start = wake_line
+            .find('{')
+            .expect("the wake's line holds its facts as one JSON object");
+        let wake_facts: serde_json::Value = serde_json::from_str(&wake_line[facts_start..])
+            .expect("the wake facts are one JSON object to the end of the first line");
+        assert_eq!(
+            wake_facts["occurrence_id"],
+            serde_json::json!(occurrence.occurrence_id),
+            "the first line is still the wake's own facts: {turn_context}"
+        );
+        let sections = read_at_wake_sections(&turn_context);
+        assert_eq!(
+            sections.len(),
+            1,
+            "the wake wrote one section for its one reference: {turn_context}"
+        );
+        let (facts, body) = &sections[0];
+        assert_eq!(facts["kind"], "work_item", "{turn_context}");
+        assert_eq!(facts["id"], "item-1", "{turn_context}");
+        assert_eq!(facts["outcome"], "current", "{turn_context}");
+        assert_eq!(
+            body, "status: changed after the occurrence was planned",
+            "the turn reads the item as it is at the wake: {turn_context}"
+        );
+        assert!(
+            !turn_context.contains("as it was when the occurrence was planned"),
+            "nothing of the item as it was at planning reaches the turn: {turn_context}"
+        );
+        assert_eq!(
+            row.reads(),
+            vec![(occurrence.materialized_session_id(), "item-1".to_string())],
+            "the item was read once, as the session the wake is delivered to"
+        );
+    }
+
+    /// Before the adapter reads a work item for the session its own
+    /// delivery is about to be made to, it asks the session host to make
+    /// that session live, once for the wake and before the read: the stock
+    /// reader reads as the target, by the tools its live session holds. A
+    /// wake that names no work item, and a wake on a host that attached no
+    /// reader, asks for nothing.
+    #[tokio::test]
+    async fn the_target_of_a_wake_is_made_live_before_its_work_items_are_read() {
+        let row = WakeReadRow::new();
+        row.set_item("item-1", "the first item");
+        row.set_item("item-2", "the second item");
+        let schedule = row
+            .create(vec![
+                meerkat_schedule::ScheduleWakeReference::work_item("item-1"),
+                meerkat_schedule::ScheduleWakeReference::work_item("item-2"),
+            ])
+            .await;
+        let occurrence = row.first_occurrence(&schedule).await;
+        let (_prompt, turn_context) = row.deliver(&occurrence).await;
+        let target = occurrence.materialized_session_id();
+        assert_eq!(
+            row.made_live(),
+            vec![target.clone()],
+            "the delivery's target is made live once for the wake: {turn_context}"
+        );
+        assert_eq!(
+            row.reads(),
+            vec![
+                (target.clone(), "item-1".to_string()),
+                (target, "item-2".to_string())
+            ],
+            "both items are read as that session"
+        );
+
+        let files_only = WakeReadRow::new();
+        let schedule = files_only
+            .create(vec![meerkat_schedule::ScheduleWakeReference::file(
+                "notes/today.md",
+            )])
+            .await;
+        let occurrence = files_only.first_occurrence(&schedule).await;
+        files_only.deliver(&occurrence).await;
+        assert!(
+            files_only.made_live().is_empty(),
+            "a wake that names no work item asks for nothing"
+        );
+
+        let no_reader = WakeReadRow::without_a_reader();
+        let schedule = no_reader
+            .create(vec![meerkat_schedule::ScheduleWakeReference::work_item(
+                "item-1",
+            )])
+            .await;
+        let occurrence = no_reader.first_occurrence(&schedule).await;
+        no_reader.deliver(&occurrence).await;
+        assert!(
+            no_reader.made_live().is_empty(),
+            "a host with no reader reads nothing, so it asks for nothing"
+        );
+    }
+
+    /// A session host's refusal to make the target live fails no wake: the
+    /// delivery is made, the wake's own line is written, and the item
+    /// answers as the reader answers it for that target.
+    #[tokio::test]
+    async fn a_refusal_to_make_the_target_live_fails_no_wake() {
+        let row = WakeReadRow::refusing_to_make_live();
+        row.set_item("item-1", "the item as the reader answers it");
+        let schedule = row
+            .create(vec![meerkat_schedule::ScheduleWakeReference::work_item(
+                "item-1",
+            )])
+            .await;
+        let occurrence = row.first_occurrence(&schedule).await;
+
+        let (prompt, turn_context) = row.deliver(&occurrence).await;
+
+        assert_eq!(prompt, "scheduled prompt", "the wake is delivered");
+        assert_eq!(
+            row.made_live(),
+            vec![occurrence.materialized_session_id()],
+            "the host was asked and refused"
+        );
+        let sections = read_at_wake_sections(&turn_context);
+        assert_eq!(sections.len(), 1, "{turn_context}");
+        assert_eq!(sections[0].0["id"], "item-1", "{turn_context}");
+        assert_eq!(
+            row.reads(),
+            vec![(occurrence.materialized_session_id(), "item-1".to_string())],
+            "the reader is still asked, and answers as it does for that target"
+        );
+    }
+
+    /// The references a wake reads are the schedule's as it is when the
+    /// wake is delivered. A change of them is no redefinition (the revision
+    /// stays and the occurrence planned before it stands), and that
+    /// occurrence's wake reads the new list, not the one the schedule held
+    /// when the occurrence was planned.
+    #[tokio::test]
+    async fn a_wake_reads_the_references_the_schedule_holds_when_it_is_delivered() {
+        let row = WakeReadRow::new();
+        row.set_item("item-1", "the item the schedule first referred to");
+        row.set_item("item-2", "the item the schedule refers to now");
+        let schedule = row
+            .create(vec![meerkat_schedule::ScheduleWakeReference::work_item(
+                "item-1",
+            )])
+            .await;
+        let occurrence = row.first_occurrence(&schedule).await;
+
+        let updated = row
+            .service
+            .update_with_options(
+                &schedule.schedule_id,
+                UpdateScheduleRequest::default(),
+                &meerkat_schedule::ScheduleDefinitionOptions::default().with_read_at_wake(vec![
+                    meerkat_schedule::ScheduleWakeReference::work_item("item-2"),
+                ]),
+            )
+            .await
+            .expect("schedule update");
+        assert_eq!(
+            updated.revision, schedule.revision,
+            "a change of the references is no redefinition"
+        );
+        assert_eq!(
+            updated.read_at_wake(),
+            [meerkat_schedule::ScheduleWakeReference::work_item("item-2")],
+            "the named list replaced the schedule's references"
+        );
+        let standing = row.first_occurrence(&updated).await;
+        assert_eq!(
+            (standing.occurrence_id.clone(), standing.phase),
+            (occurrence.occurrence_id.clone(), occurrence.phase),
+            "the occurrence planned before the change stands as it was"
+        );
+        // An update that names no list keeps the one the schedule has.
+        let renamed = row
+            .service
+            .update(
+                &schedule.schedule_id,
+                UpdateScheduleRequest {
+                    name: Some("renamed".to_string()),
+                    ..UpdateScheduleRequest::default()
+                },
+            )
+            .await
+            .expect("schedule rename");
+        assert_eq!(
+            renamed.read_at_wake(),
+            updated.read_at_wake(),
+            "an update that names no list keeps the schedule's references"
+        );
+
+        let (_, turn_context) = row.deliver(&occurrence).await;
+
+        let sections = read_at_wake_sections(&turn_context);
+        assert_eq!(
+            sections.len(),
+            1,
+            "the wake wrote one section, for the one reference the schedule holds now: \
+             {turn_context}"
+        );
+        let (facts, body) = &sections[0];
+        assert_eq!(facts["id"], "item-2", "{turn_context}");
+        assert_eq!(facts["outcome"], "current", "{turn_context}");
+        assert_eq!(
+            body, "the item the schedule refers to now",
+            "{turn_context}"
+        );
+        assert_eq!(
+            row.reads(),
+            vec![(occurrence.materialized_session_id(), "item-2".to_string())],
+            "only the reference the schedule holds at the wake was read"
+        );
+    }
+
+    /// One item that cannot be read costs only itself: the wake fires, the
+    /// missing item says so in its own section and holds no text, and the
+    /// other item is whole. The references are answered in the order the
+    /// schedule holds them.
+    #[tokio::test]
+    async fn a_missing_item_among_two_leaves_the_other_whole_and_the_wake_fires() {
+        let row = WakeReadRow::new();
+        row.set_item("item-kept", "the item that is still there");
+        let schedule = row
+            .create(vec![
+                meerkat_schedule::ScheduleWakeReference::work_item("item-gone"),
+                meerkat_schedule::ScheduleWakeReference::work_item("item-kept"),
+            ])
+            .await;
+        let occurrence = row.first_occurrence(&schedule).await;
+
+        let (prompt, turn_context) = row.deliver(&occurrence).await;
+
+        assert_eq!(
+            prompt, "scheduled prompt",
+            "the wake fires with the authored prompt as written"
+        );
+        let sections = read_at_wake_sections(&turn_context);
+        assert_eq!(
+            sections
+                .iter()
+                .map(|(facts, body)| (
+                    facts["id"].as_str().unwrap_or_default().to_string(),
+                    facts["outcome"].as_str().unwrap_or_default().to_string(),
+                    body.clone(),
+                ))
+                .collect::<Vec<_>>(),
+            vec![
+                (
+                    "item-gone".to_string(),
+                    "missing".to_string(),
+                    String::new()
+                ),
+                (
+                    "item-kept".to_string(),
+                    "current".to_string(),
+                    "the item that is still there".to_string()
+                ),
+            ],
+            "each reference has its own section, in the schedule's order: {turn_context}"
+        );
+    }
+
+    /// A file reference names a file; it does not carry it. The wake hands
+    /// the path to the turn as it was given, and the host reads nothing: a
+    /// path that does not exist, one that leaves any root and an ordinary
+    /// one are delivered alike, each in its own section with no text, and
+    /// no reader is asked. The woken agent opens the file with its own
+    /// tools, where its own root and policy apply.
+    #[tokio::test]
+    async fn a_file_reference_reaches_the_wake_as_it_was_given_and_the_host_reads_nothing() {
+        let row = WakeReadRow::new();
+        let paths = [
+            "notes/today.md",
+            "/no/such/directory/anywhere/report.txt",
+            "../../outside/the/root/../secrets.env",
+            "name with spaces and \"quotes\".md",
+        ];
+        let schedule = row
+            .create(
+                paths
+                    .iter()
+                    .map(|path| meerkat_schedule::ScheduleWakeReference::file(*path))
+                    .collect(),
+            )
+            .await;
+        let occurrence = row.first_occurrence(&schedule).await;
+
+        let (prompt, turn_context) = row.deliver(&occurrence).await;
+
+        assert_eq!(
+            prompt, "scheduled prompt",
+            "the wake fires with the authored prompt as written"
+        );
+        let sections = read_at_wake_sections(&turn_context);
+        assert_eq!(
+            sections,
+            paths
+                .iter()
+                .map(|path| (
+                    serde_json::json!({"kind": "file", "path": path, "outcome": "named"}),
+                    String::new()
+                ))
+                .collect::<Vec<_>>(),
+            "each path reaches the turn as it was given, named and not read: {turn_context}"
+        );
+        assert!(row.reads().is_empty(), "no reader was asked for a file");
+    }
+
+    /// A host that attached no wake reader cannot tell what a work item
+    /// holds: the item answers as unavailable in its own section, never as
+    /// missing, and the wake fires with the authored prompt as written.
+    #[tokio::test]
+    async fn a_work_item_on_a_host_without_a_reader_is_unavailable_and_the_wake_fires() {
+        let row = WakeReadRow::without_a_reader();
+        row.set_item("item-1", "an item no reader of this host can answer");
+        let schedule = row
+            .create(vec![meerkat_schedule::ScheduleWakeReference::work_item(
+                "item-1",
+            )])
+            .await;
+        let occurrence = row.first_occurrence(&schedule).await;
+
+        let (prompt, turn_context) = row.deliver(&occurrence).await;
+
+        assert_eq!(prompt, "scheduled prompt");
+        let sections = read_at_wake_sections(&turn_context);
+        assert_eq!(sections.len(), 1, "{turn_context}");
+        let (facts, body) = &sections[0];
+        assert_eq!(facts["id"], "item-1", "{turn_context}");
+        assert_eq!(facts["outcome"], "unavailable", "{turn_context}");
+        assert_eq!(body, "", "{turn_context}");
+        assert!(row.reads().is_empty(), "no reader was asked");
+    }
+
+    /// When the schedule cannot be read at the wake, the host does not know
+    /// which references it holds. The wake still fires, with the authored
+    /// prompt as written, and its context says after the wake's own line
+    /// that the references are not known; no reader is asked for anything.
+    #[tokio::test]
+    async fn a_wake_whose_schedule_cannot_be_read_fires_and_says_its_references_are_not_known() {
+        // A store that refuses every schedule read.
+        let store: Arc<dyn ScheduleStore> = Arc::new(BusyExecutorLeaseStore {
+            holder: BusyLeaseHolder::AnotherExecutor,
+            lease_requests: AtomicUsize::new(0),
+        });
+        let service = ScheduleService::new(store);
+        let reads = Arc::new(Mutex::new(Vec::new()));
+        let deliveries = Arc::new(Mutex::new(Vec::new()));
+        let session_host: Arc<dyn SurfaceScheduleSessionHost> = Arc::new(RecordingWakeHost {
+            deliveries: Arc::clone(&deliveries),
+            made_live: Arc::default(),
+            refuses_to_make_live: false,
+        });
+        let mob_host: Arc<dyn SurfaceScheduleMobHost> = Arc::new(NoopScheduleMobHost::new(
+            "mob targets unsupported in this test",
+        ));
+        let adapter = SharedScheduleTargetAdapter::new(service, session_host, mob_host)
+            .with_wake_reader(Arc::new(MapWakeReader {
+                items: Arc::new(Mutex::new(BTreeMap::new())),
+                reads: Arc::clone(&reads),
+            }));
+        let session_id = SessionId::new();
+        let occurrence = exact_session_occurrence(&session_id, 0);
+        let identity = ScheduleDeliveryIdentity::for_occurrence(&occurrence);
+
+        let dispatch = adapter
+            .deliver_occurrence(&occurrence, &identity)
+            .await
+            .expect("delivery dispatch");
+        dispatch.completion.await.expect("delivery completion");
+
+        let deliveries = deliveries.lock().expect("deliveries lock").clone();
+        assert_eq!(deliveries.len(), 1, "the wake fires");
+        let (prompt, turn_context) = &deliveries[0];
+        assert_eq!(prompt, "scheduled prompt");
+        let turn_context = turn_context
+            .as_deref()
+            .expect("the wake carries the host's context for the turn");
+        let lines: Vec<&str> = turn_context.lines().collect();
+        assert_eq!(
+            lines.len(),
+            2,
+            "the wake's own line and one line for its references: {turn_context}"
+        );
+        let facts: serde_json::Value = serde_json::from_str(
+            lines[1]
+                .strip_prefix(READ_AT_WAKE_LABEL)
+                .expect("the second line opens with the label of a wake read"),
+        )
+        .expect("the line holds its facts as one JSON object");
+        assert_eq!(facts["references"], "unavailable", "{turn_context}");
+        assert_eq!(facts.get("kind"), None, "the line names no reference");
+        assert!(
+            reads.lock().expect("reads lock").is_empty(),
+            "no reader was asked"
+        );
+    }
+
+    /// A session host that takes the host's own wakes and records each: the
+    /// session, the key it was admitted under, the prompt and the turn's
+    /// request-only context. With `not_delivered_here` it records the wake
+    /// it was asked for and answers that this host does not deliver it.
+    /// It records each session whose standing it was asked for, and with
+    /// `ended` it states that every such session is durably gone, with
+    /// `never_delivered_here_standing` that this host never delivers a wake
+    /// to it. With `delivery_fails` it records the wake it was asked for and
+    /// answers that the session cannot be readied now.
+    #[derive(Default)]
+    struct RecordingFallbackHost {
+        wakes: Mutex<Vec<(SessionId, String, String, Option<String>)>>,
+        not_delivered_here: bool,
+        standing_asks: Mutex<Vec<SessionId>>,
+        ended: bool,
+        never_delivered_here_standing: bool,
+        delivery_fails: bool,
+    }
+
+    impl RecordingFallbackHost {
+        fn wakes(&self) -> Vec<(SessionId, String, String, Option<String>)> {
+            self.wakes.lock().expect("wakes lock").clone()
+        }
+
+        fn standing_asks(&self) -> Vec<SessionId> {
+            self.standing_asks.lock().expect("standing lock").clone()
+        }
+    }
+
+    #[async_trait]
+    impl SurfaceScheduleSessionHost for RecordingFallbackHost {
+        async fn probe_session_target(
+            &self,
+            _binding: &SessionTargetBinding,
+        ) -> Result<TargetProbeOutcome, ScheduleDomainError> {
+            Ok(TargetProbeOutcome::Ready)
+        }
+
+        async fn wake_session_standing(
+            &self,
+            session_id: &SessionId,
+        ) -> Result<WakeSessionStanding, ScheduleDomainError> {
+            self.standing_asks
+                .lock()
+                .expect("standing lock")
+                .push(session_id.clone());
+            Ok(if self.ended {
+                WakeSessionStanding::Ended {
+                    detail: "the session's archive is committed".to_string(),
+                }
+            } else if self.never_delivered_here_standing {
+                WakeSessionStanding::NeverDeliveredHere {
+                    detail: "this host never makes the session live".to_string(),
+                }
+            } else {
+                WakeSessionStanding::Unclassified
+            })
+        }
+
+        async fn materialize_session(
+            &self,
+            occurrence: &Occurrence,
+            _create: &SessionMaterializationSpec,
+        ) -> Result<SessionId, ScheduleDomainError> {
+            Ok(occurrence.materialized_session_id())
+        }
+
+        async fn deliver_prompt(
+            &self,
+            _session_id: &SessionId,
+            occurrence: &Occurrence,
+            identity: &ScheduleDeliveryIdentity,
+            _dispatch: ScheduledPromptDispatch,
+        ) -> Result<DeliveryDispatch, ScheduleDomainError> {
+            Ok(immediate_completed_dispatch(
+                occurrence,
+                Some(identity.correlation_id.clone()),
+            ))
+        }
+
+        async fn deliver_event(
+            &self,
+            _session_id: &SessionId,
+            occurrence: &Occurrence,
+            identity: &ScheduleDeliveryIdentity,
+            _dispatch: ScheduledEventDispatch,
+        ) -> Result<DeliveryDispatch, ScheduleDomainError> {
+            Ok(immediate_completed_dispatch(
+                occurrence,
+                Some(identity.correlation_id.clone()),
+            ))
+        }
+
+        async fn deliver_wake_prompt(
+            &self,
+            session_id: &SessionId,
+            identity: &ScheduleDeliveryIdentity,
+            dispatch: ScheduledPromptDispatch,
+        ) -> Result<WakePromptDelivery, ScheduleDomainError> {
+            let prompt = match dispatch.prompt {
+                ContentInput::Text(text) => text,
+                ContentInput::Blocks(_) => panic!("the host's wake of this row is text"),
+            };
+            self.wakes.lock().expect("wakes lock").push((
+                session_id.clone(),
+                identity.idempotency_key.clone(),
+                prompt,
+                dispatch
+                    .transient_turn_context
+                    .map(|context| context.as_str().to_string()),
+            ));
+            if self.not_delivered_here {
+                return Ok(WakePromptDelivery::never_delivered_here(
+                    "this host does not deliver to the session",
+                ));
+            }
+            if self.delivery_fails {
+                return Err(ScheduleDomainError::DeliveryRepairDeferred {
+                    detail: "the session cannot be readied now".to_string(),
+                });
+            }
+            Ok(WakePromptDelivery::admitted(
+                ScheduleAdmissionOutcome::Accepted,
+            ))
+        }
+    }
+
+    /// The arguments of a schedule tool call for a watch: an hourly
+    /// schedule whose first due time is an hour away and whose expiry is a
+    /// moment away, so it expires with nothing fired.
+    fn watch_arguments(name: &str) -> serde_json::Value {
+        let now_utc = chrono::Utc::now();
+        let mut arguments = serde_json::to_value(meerkat_schedule::CreateScheduleRequest {
+            name: Some(name.to_string()),
+            description: None,
+            trigger: meerkat_schedule::TriggerSpec::Interval(
+                meerkat_schedule::IntervalTriggerSpec {
+                    start_at_utc: now_utc + ChronoDuration::seconds(3600),
+                    every_seconds: 3600,
+                    end_at_utc: None,
+                },
+            ),
+            target: materialize_on_demand_target(),
+            misfire_policy: meerkat_schedule::MisfirePolicy::Skip,
+            overlap_policy: meerkat_schedule::OverlapPolicy::AllowConcurrent,
+            missing_target_policy: meerkat_schedule::MissingTargetPolicy::Skip,
+            labels: BTreeMap::new(),
+            planning_horizon_days: Some(1),
+            planning_horizon_occurrences: Some(1),
+        })
+        .expect("the request encodes");
+        arguments["expires_at_utc"] = serde_json::json!(now_utc + ChronoDuration::milliseconds(60));
+        arguments
+    }
+
+    /// The watch's id from the reply of the tool that created it.
+    fn created_schedule_id(reply: &serde_json::Value) -> meerkat_schedule::ScheduleId {
+        meerkat_schedule::ScheduleId::parse(
+            reply["schedule_id"]
+                .as_str()
+                .expect("the reply holds the schedule's id"),
+        )
+        .expect("a schedule id")
+    }
+
+    /// A watch that expires naming no successor wakes the session the host
+    /// configured, once: the wake is the host's own, with the expired
+    /// schedule's typed facts in the turn's request-only context, and
+    /// later visits wake nobody again.
+    #[tokio::test]
+    async fn an_expired_watch_wakes_the_session_the_host_configured_once() {
+        let store =
+            Arc::new(meerkat_schedule::MemoryScheduleStore::new()) as Arc<dyn ScheduleStore>;
+        let service = ScheduleService::new(store);
+        let sessions = Arc::new(RecordingFallbackHost::default());
+        let session_host: Arc<dyn SurfaceScheduleSessionHost> = sessions.clone();
+        let mob_host: Arc<dyn SurfaceScheduleMobHost> = Arc::new(NoopScheduleMobHost::new(
+            "mob targets unsupported in this test",
+        ));
+        let fallback = SessionId::new();
+        let _adapter = SharedScheduleTargetAdapter::new(service.clone(), session_host, mob_host)
+            .with_expiry_fallback(fallback.clone());
+        let created = meerkat_schedule::handle_schedule_tools_call(
+            &service,
+            "meerkat_schedule_create",
+            &watch_arguments("watch"),
+        )
+        .await
+        .expect("the watch is created");
+        let schedule_id = created_schedule_id(&created);
+
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        for _visit in 0..4 {
+            service
+                .refill_horizon(&schedule_id)
+                .await
+                .expect("a refill visit");
+        }
+
+        let expired = service.get(&schedule_id).await.expect("read the watch");
+        let end = expired.ended().expect("the watch ended");
+        let wakes = sessions.wakes();
+        assert_eq!(
+            wakes.len(),
+            1,
+            "the host's session is woken once: {wakes:?}"
+        );
+        let (session, key, prompt, context) = &wakes[0];
+        assert_eq!(
+            session, &fallback,
+            "the wake goes to the configured session"
+        );
+        assert!(
+            key.contains(&schedule_id.to_string()),
+            "the wake is admitted under a key of the schedule: {key}"
+        );
+        assert!(!prompt.is_empty(), "the wake has its own prompt");
+        let context = context
+            .as_deref()
+            .expect("the wake carries the expiry's facts in the turn's context");
+        let facts_start = context
+            .find('{')
+            .expect("the context holds the facts as one JSON object");
+        let facts: serde_json::Value = serde_json::from_str(&context[facts_start..])
+            .expect("the facts are one JSON object to the end of the context");
+        assert_eq!(
+            facts,
+            serde_json::json!({
+                "schedule_id": schedule_id,
+                "schedule_revision": expired.revision,
+                "name": "watch",
+                "expires_at_utc": expired.expires_at_utc(),
+                "expired_at_utc": end.at_utc,
+            }),
+            "the wake names the schedule, its revision, its expiry and its end: {context}"
+        );
+        assert!(expired.expiry_told(), "the telling is recorded");
+    }
+
+    /// A session host that answers that it does not deliver the host's wake
+    /// to the configured session admitted nothing: the expiry is recorded
+    /// and the telling is not.
+    #[tokio::test]
+    async fn an_expiry_wake_the_host_does_not_deliver_here_is_not_recorded_as_told() {
+        let store =
+            Arc::new(meerkat_schedule::MemoryScheduleStore::new()) as Arc<dyn ScheduleStore>;
+        let service = ScheduleService::new(store);
+        let sessions = Arc::new(RecordingFallbackHost {
+            not_delivered_here: true,
+            ..RecordingFallbackHost::default()
+        });
+        let session_host: Arc<dyn SurfaceScheduleSessionHost> = sessions.clone();
+        let mob_host: Arc<dyn SurfaceScheduleMobHost> = Arc::new(NoopScheduleMobHost::new(
+            "mob targets unsupported in this test",
+        ));
+        let _adapter = SharedScheduleTargetAdapter::new(service.clone(), session_host, mob_host)
+            .with_expiry_fallback(SessionId::new());
+        let created = meerkat_schedule::handle_schedule_tools_call(
+            &service,
+            "meerkat_schedule_create",
+            &watch_arguments("watch nobody takes"),
+        )
+        .await
+        .expect("the watch is created");
+        let schedule_id = created_schedule_id(&created);
+
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        for _visit in 0..4 {
+            service
+                .refill_horizon(&schedule_id)
+                .await
+                .expect("a refill visit");
+        }
+
+        let expired = service.get(&schedule_id).await.expect("read the watch");
+        assert!(expired.ended().is_some(), "the watch ended");
+        assert!(
+            !sessions.wakes().is_empty(),
+            "the host's session host was asked for the wake"
+        );
+        assert!(
+            !expired.expiry_told(),
+            "a wake no host admitted is not a telling"
+        );
+    }
+
+    /// The session an expiry wakes is the host's own configuration. No
+    /// argument of a create or an update names it: arguments that try to
+    /// are no members of the schedule tools and leave no trace, and the
+    /// expiry wakes the configured session and nobody else.
+    #[tokio::test]
+    async fn the_session_an_expiry_wakes_cannot_be_named_by_a_create_or_an_update() {
+        let store =
+            Arc::new(meerkat_schedule::MemoryScheduleStore::new()) as Arc<dyn ScheduleStore>;
+        let service = ScheduleService::new(store);
+        let sessions = Arc::new(RecordingFallbackHost::default());
+        let session_host: Arc<dyn SurfaceScheduleSessionHost> = sessions.clone();
+        let mob_host: Arc<dyn SurfaceScheduleMobHost> = Arc::new(NoopScheduleMobHost::new(
+            "mob targets unsupported in this test",
+        ));
+        let fallback = SessionId::new();
+        let other = SessionId::new();
+        let _adapter = SharedScheduleTargetAdapter::new(service.clone(), session_host, mob_host)
+            .with_expiry_fallback(fallback.clone());
+        // Every spelling an author might try, on the create and on an update.
+        let naming_another = serde_json::json!({
+            "expiry_fallback": { "session_id": other.to_string() },
+            "expiry_fallback_session": other.to_string(),
+            "fallback_target": { "kind": "session", "session_id": other.to_string() },
+            "fallback_session_id": other.to_string(),
+        });
+        let mut arguments = watch_arguments("watch");
+        for (name, value) in naming_another.as_object().expect("an object") {
+            arguments[name] = value.clone();
+        }
+        let created = meerkat_schedule::handle_schedule_tools_call(
+            &service,
+            "meerkat_schedule_create",
+            &arguments,
+        )
+        .await
+        .expect("the watch is created");
+        let schedule_id = created_schedule_id(&created);
+        let mut update = naming_another.clone();
+        update["schedule_id"] = serde_json::json!(schedule_id);
+        update["description"] = serde_json::json!("updated");
+        let updated = meerkat_schedule::handle_schedule_tools_call(
+            &service,
+            "meerkat_schedule_update",
+            &update,
+        )
+        .await
+        .expect("the watch is updated");
+        for reply in [&created, &updated] {
+            let printed = reply.to_string();
+            assert!(
+                !printed.contains(&other.to_string()),
+                "nothing of the named session is kept: {printed}"
+            );
+        }
+
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        for _visit in 0..4 {
+            service
+                .refill_horizon(&schedule_id)
+                .await
+                .expect("a refill visit");
+        }
+
+        let woken: Vec<SessionId> = sessions
+            .wakes()
+            .into_iter()
+            .map(|(session, ..)| session)
+            .collect();
+        assert_eq!(
+            woken,
+            vec![fallback],
+            "the expiry wakes the session the host configured and no other"
+        );
+    }
+
+    /// The arguments of a schedule tool call for a watch that targets one
+    /// stored session: [`watch_arguments`] with that session as its target.
+    fn watch_for_session_arguments(name: &str, session_id: &SessionId) -> serde_json::Value {
+        let mut arguments = watch_arguments(name);
+        arguments["target"] =
+            serde_json::to_value(TargetBinding::session(SessionTargetBinding::ExactSession {
+                session_id: session_id.clone(),
+                action: ScheduledSessionAction::Prompt {
+                    prompt: ContentInput::Text("the watch's prompt".to_string()),
+                    system_prompt: None,
+                    render_metadata: None,
+                    skill_refs: Vec::new(),
+                    additional_instructions: Vec::new(),
+                },
+            }))
+            .expect("the target encodes");
+        arguments
+    }
+
+    /// Create the watch through the schedule tool, wait past its expiry and
+    /// make the refill visits that record the expiry and tell it.
+    async fn expire_the_watch(
+        service: &ScheduleService,
+        arguments: &serde_json::Value,
+    ) -> meerkat_schedule::ScheduleId {
+        let created = meerkat_schedule::handle_schedule_tools_call(
+            service,
+            "meerkat_schedule_create",
+            arguments,
+        )
+        .await
+        .expect("the watch is created");
+        let schedule_id = created_schedule_id(&created);
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        visit(service, &schedule_id).await;
+        schedule_id
+    }
+
+    /// Four refill visits of one schedule.
+    async fn visit(service: &ScheduleService, schedule_id: &meerkat_schedule::ScheduleId) {
+        for _visit in 0..4 {
+            service
+                .refill_horizon(schedule_id)
+                .await
+                .expect("a refill visit");
+        }
+    }
+
+    fn no_mobs() -> Arc<dyn SurfaceScheduleMobHost> {
+        Arc::new(NoopScheduleMobHost::new(
+            "mob targets unsupported in this test",
+        ))
+    }
+
+    fn expiry_telling_driver(
+        service: &ScheduleService,
+        store: &Arc<dyn ScheduleStore>,
+        adapter: SharedScheduleTargetAdapter,
+    ) -> ScheduleDriver {
+        let adapter = Arc::new(adapter);
+        ScheduleDriver::new(
+            service.clone(),
+            Arc::clone(store),
+            Arc::clone(&adapter) as Arc<dyn ScheduleTargetProbe>,
+            adapter as Arc<dyn ScheduleTargetDelivery>,
+            "expiry-telling-driver",
+            ScheduleDriverConfig {
+                claim_limit: 8,
+                lease_duration: ChronoDuration::seconds(30),
+            },
+        )
+    }
+
+    /// Only a driver visit can settle the deadline under which the store
+    /// offered the schedule; an explicit refill has no such deadline.
+    async fn a_visit_is_still_asked_after_the_drivers_ticks(
+        service: &ScheduleService,
+        store: &Arc<dyn ScheduleStore>,
+        adapter: SharedScheduleTargetAdapter,
+    ) -> bool {
+        let driver = expiry_telling_driver(service, store, adapter);
+        for _tick in 0..3 {
+            driver.tick_once().await.expect("the tick runs");
+        }
+        store
+            .next_action_time_utc()
+            .await
+            .expect("the store answers its next action time")
+            .next_action_at_utc
+            .is_some()
+    }
+
+    /// With no host configuration, a watch that expires naming no successor
+    /// is told to its own target: the session the schedule targets is woken
+    /// once, under a key of the schedule and its revision, with the expired
+    /// schedule's typed facts in the turn's request-only context. The wake
+    /// says that a schedule targeting this session expired and names nobody
+    /// as its maker. Later visits wake nobody again, and the telling is
+    /// recorded.
+    #[tokio::test]
+    async fn an_expired_watch_with_no_host_configuration_wakes_its_target_once() {
+        let store =
+            Arc::new(meerkat_schedule::MemoryScheduleStore::new()) as Arc<dyn ScheduleStore>;
+        let service = ScheduleService::new(store);
+        let sessions = Arc::new(RecordingFallbackHost::default());
+        let session_host: Arc<dyn SurfaceScheduleSessionHost> = sessions.clone();
+        let _adapter = SharedScheduleTargetAdapter::new(service.clone(), session_host, no_mobs());
+        let target = SessionId::new();
+        let schedule_id = expire_the_watch(
+            &service,
+            &watch_for_session_arguments("watch of a session", &target),
+        )
+        .await;
+
+        let expired = service.get(&schedule_id).await.expect("read the watch");
+        let end = expired.ended().expect("the watch ended");
+        let wakes = sessions.wakes();
+        assert_eq!(wakes.len(), 1, "the target is woken once: {wakes:?}");
+        let (session, key, prompt, context) = &wakes[0];
+        assert_eq!(session, &target, "the wake goes to the schedule's target");
+        assert_eq!(
+            key,
+            &format!("schedule-expired:{schedule_id}:{}", expired.revision.0),
+            "the wake is admitted under a key of the schedule and its revision"
+        );
+        assert!(
+            prompt.contains("targets this session"),
+            "the wake says the schedule targets the session it wakes: {prompt}"
+        );
+        for word in ["you made", "you created", "your schedule", "made by"] {
+            assert!(
+                !prompt.to_lowercase().contains(word),
+                "the wake names nobody as the schedule's maker: {prompt}"
+            );
+        }
+        let context = context
+            .as_deref()
+            .expect("the wake carries the expiry's facts in the turn's context");
+        let facts_start = context
+            .find('{')
+            .expect("the context holds the facts as one JSON object");
+        let facts: serde_json::Value = serde_json::from_str(&context[facts_start..])
+            .expect("the facts are one JSON object to the end of the context");
+        assert_eq!(
+            facts,
+            serde_json::json!({
+                "schedule_id": schedule_id,
+                "schedule_revision": expired.revision,
+                "name": "watch of a session",
+                "expires_at_utc": expired.expires_at_utc(),
+                "expired_at_utc": end.at_utc,
+            }),
+            "the wake names the schedule, its revision, its expiry and its end: {context}"
+        );
+        assert!(expired.expiry_told(), "the telling is recorded");
+        assert_eq!(
+            sessions.standing_asks().first(),
+            Some(&target),
+            "the host states no standing of the target and delivers the wake all the same"
+        );
+
+        visit(&service, &schedule_id).await;
+        assert_eq!(sessions.wakes().len(), 1, "later visits wake nobody again");
+    }
+
+    /// The telling to the target is owed across a restart and made once.
+    /// A first host's delivery of the wake fails, so the telling stays owed;
+    /// a second host over the same store, with no configuration of its own,
+    /// wakes the target once and records the telling; a third host over the
+    /// same store wakes nobody.
+    #[tokio::test]
+    async fn the_default_telling_is_owed_across_a_restart_and_made_once() {
+        let store =
+            Arc::new(meerkat_schedule::MemoryScheduleStore::new()) as Arc<dyn ScheduleStore>;
+        let target = SessionId::new();
+
+        let schedule_id = {
+            let service = ScheduleService::new(Arc::clone(&store));
+            let sessions = Arc::new(RecordingFallbackHost {
+                delivery_fails: true,
+                ..RecordingFallbackHost::default()
+            });
+            let session_host: Arc<dyn SurfaceScheduleSessionHost> = sessions.clone();
+            let adapter =
+                SharedScheduleTargetAdapter::new(service.clone(), session_host, no_mobs());
+            let schedule_id = expire_the_watch(
+                &service,
+                &watch_for_session_arguments("watch across a restart", &target),
+            )
+            .await;
+            assert!(
+                !sessions.wakes().is_empty(),
+                "the first host was asked for the wake of the target"
+            );
+            let expired = service.get(&schedule_id).await.expect("read the watch");
+            assert!(expired.ended().is_some(), "the watch ended");
+            assert!(
+                !expired.expiry_told(),
+                "nothing was admitted: it stays owed"
+            );
+            assert!(
+                a_visit_is_still_asked_after_the_drivers_ticks(&service, &store, adapter).await,
+                "a delivery that failed keeps a visit for the telling"
+            );
+            schedule_id
+        };
+
+        {
+            let service = ScheduleService::new(Arc::clone(&store));
+            let sessions = Arc::new(RecordingFallbackHost::default());
+            let session_host: Arc<dyn SurfaceScheduleSessionHost> = sessions.clone();
+            let _adapter =
+                SharedScheduleTargetAdapter::new(service.clone(), session_host, no_mobs());
+            visit(&service, &schedule_id).await;
+            let woken: Vec<SessionId> = sessions
+                .wakes()
+                .into_iter()
+                .map(|(session, ..)| session)
+                .collect();
+            assert_eq!(
+                woken,
+                vec![target.clone()],
+                "the host after the restart wakes the target once"
+            );
+            let told = service.get(&schedule_id).await.expect("read the watch");
+            assert!(told.expiry_told(), "the telling is recorded");
+        }
+
+        let service = ScheduleService::new(store);
+        let sessions = Arc::new(RecordingFallbackHost::default());
+        let session_host: Arc<dyn SurfaceScheduleSessionHost> = sessions.clone();
+        let _adapter = SharedScheduleTargetAdapter::new(service.clone(), session_host, no_mobs());
+        visit(&service, &schedule_id).await;
+        assert!(
+            sessions.wakes().is_empty(),
+            "a recorded telling is not made again after another restart"
+        );
+    }
+
+    /// A target that has ended is not told. The session host states the
+    /// target's standing as a typed fact, asked before any wake: for a
+    /// session that is durably gone no wake is asked for, the expiry stays
+    /// recorded with nobody told, and the schedule asks for no further
+    /// visit.
+    #[tokio::test]
+    async fn an_expired_watch_whose_target_has_ended_tells_nobody() {
+        let store =
+            Arc::new(meerkat_schedule::MemoryScheduleStore::new()) as Arc<dyn ScheduleStore>;
+        let service = ScheduleService::new(Arc::clone(&store));
+        let sessions = Arc::new(RecordingFallbackHost {
+            ended: true,
+            ..RecordingFallbackHost::default()
+        });
+        let session_host: Arc<dyn SurfaceScheduleSessionHost> = sessions.clone();
+        let adapter = SharedScheduleTargetAdapter::new(service.clone(), session_host, no_mobs());
+        let target = SessionId::new();
+        let schedule_id = expire_the_watch(
+            &service,
+            &watch_for_session_arguments("watch of an ended session", &target),
+        )
+        .await;
+
+        let expired = service.get(&schedule_id).await.expect("read the watch");
+        assert!(expired.ended().is_some(), "the watch ended");
+        assert_eq!(
+            sessions.standing_asks().first(),
+            Some(&target),
+            "the target's standing is asked before any wake"
+        );
+        assert!(
+            sessions.wakes().is_empty(),
+            "no wake is asked for a target that has ended"
+        );
+        assert!(
+            !expired.expiry_told(),
+            "the expiry is recorded and nobody was told"
+        );
+        assert!(
+            !a_visit_is_still_asked_after_the_drivers_ticks(&service, &store, adapter).await,
+            "the schedule asks for no further visit"
+        );
+        assert!(
+            sessions.wakes().is_empty(),
+            "the driver's visits ask no wake either"
+        );
+    }
+
+    /// A host's own choice wins over the default. Where the host configured
+    /// a session for the telling, a watch that targets another session
+    /// wakes the configured session and not its target.
+    #[tokio::test]
+    async fn a_hosts_own_expiry_session_wins_over_the_schedules_target() {
+        let store =
+            Arc::new(meerkat_schedule::MemoryScheduleStore::new()) as Arc<dyn ScheduleStore>;
+        let service = ScheduleService::new(store);
+        let sessions = Arc::new(RecordingFallbackHost::default());
+        let session_host: Arc<dyn SurfaceScheduleSessionHost> = sessions.clone();
+        let configured = SessionId::new();
+        let _adapter = SharedScheduleTargetAdapter::new(service.clone(), session_host, no_mobs())
+            .with_expiry_fallback(configured.clone());
+        let target = SessionId::new();
+        let schedule_id = expire_the_watch(
+            &service,
+            &watch_for_session_arguments("watch with a configured host", &target),
+        )
+        .await;
+
+        let woken: Vec<SessionId> = sessions
+            .wakes()
+            .into_iter()
+            .map(|(session, ..)| session)
+            .collect();
+        assert_eq!(
+            woken,
+            vec![configured],
+            "the host's configured session is woken, and the target is not"
+        );
+        let expired = service.get(&schedule_id).await.expect("read the watch");
+        assert!(expired.expiry_told(), "the telling is recorded");
+    }
+
+    /// A watch whose target names no session to wake (a session that each
+    /// occurrence makes for itself) has nobody to tell without host
+    /// configuration: its expiry is recorded, nobody is told and nothing
+    /// asks again.
+    #[tokio::test]
+    async fn an_expired_watch_whose_target_names_no_session_tells_nobody() {
+        let store =
+            Arc::new(meerkat_schedule::MemoryScheduleStore::new()) as Arc<dyn ScheduleStore>;
+        let service = ScheduleService::new(Arc::clone(&store));
+        let sessions = Arc::new(RecordingFallbackHost::default());
+        let session_host: Arc<dyn SurfaceScheduleSessionHost> = sessions.clone();
+        let adapter = SharedScheduleTargetAdapter::new(service.clone(), session_host, no_mobs());
+        let schedule_id = expire_the_watch(&service, &watch_arguments("watch of no session")).await;
+
+        let expired = service.get(&schedule_id).await.expect("read the watch");
+        assert!(expired.ended().is_some(), "the watch ended");
+        assert!(sessions.wakes().is_empty(), "nobody is woken");
+        assert!(!expired.expiry_told(), "nobody was told");
+        assert!(
+            !a_visit_is_still_asked_after_the_drivers_ticks(&service, &store, adapter).await,
+            "the schedule asks for no further visit"
+        );
+        assert!(sessions.wakes().is_empty(), "nobody is woken by a tick");
+        assert!(
+            sessions.standing_asks().is_empty(),
+            "no session's standing is asked: the target names none"
+        );
+    }
+
+    /// A session host that delivers no wake outside a fired occurrence: it
+    /// leaves the trait's own refusal of such a wake in place. It states no
+    /// standing of a session either, and counts each time it is asked for
+    /// one, which is once for each telling it is asked to take.
+    #[derive(Default)]
+    struct NoWakeSessionHost {
+        standing_asks: Mutex<Vec<SessionId>>,
+    }
+
+    #[async_trait]
+    impl SurfaceScheduleSessionHost for NoWakeSessionHost {
+        async fn probe_session_target(
+            &self,
+            _binding: &SessionTargetBinding,
+        ) -> Result<TargetProbeOutcome, ScheduleDomainError> {
+            Ok(TargetProbeOutcome::Ready)
+        }
+
+        async fn wake_session_standing(
+            &self,
+            session_id: &SessionId,
+        ) -> Result<WakeSessionStanding, ScheduleDomainError> {
+            self.standing_asks
+                .lock()
+                .expect("standing lock")
+                .push(session_id.clone());
+            Ok(WakeSessionStanding::Unclassified)
+        }
+
+        async fn materialize_session(
+            &self,
+            occurrence: &Occurrence,
+            _create: &SessionMaterializationSpec,
+        ) -> Result<SessionId, ScheduleDomainError> {
+            Ok(occurrence.materialized_session_id())
+        }
+
+        async fn deliver_prompt(
+            &self,
+            _session_id: &SessionId,
+            occurrence: &Occurrence,
+            identity: &ScheduleDeliveryIdentity,
+            _dispatch: ScheduledPromptDispatch,
+        ) -> Result<DeliveryDispatch, ScheduleDomainError> {
+            Ok(immediate_completed_dispatch(
+                occurrence,
+                Some(identity.correlation_id.clone()),
+            ))
+        }
+
+        async fn deliver_event(
+            &self,
+            _session_id: &SessionId,
+            occurrence: &Occurrence,
+            identity: &ScheduleDeliveryIdentity,
+            _dispatch: ScheduledEventDispatch,
+        ) -> Result<DeliveryDispatch, ScheduleDomainError> {
+            Ok(immediate_completed_dispatch(
+                occurrence,
+                Some(identity.correlation_id.clone()),
+            ))
+        }
+    }
+
+    /// A session host that states it delivers no wake outside a fired
+    /// occurrence is not asked again and again. The target's standing is
+    /// asked and the wake is asked for; the host's answer is the trait's
+    /// own refusal, which is a statement and not a failed delivery, so the
+    /// expiry stays recorded with nobody told and the schedule asks for no
+    /// further visit.
+    #[tokio::test]
+    async fn an_expired_watch_on_a_host_that_delivers_no_wake_is_not_asked_for_again() {
+        let store =
+            Arc::new(meerkat_schedule::MemoryScheduleStore::new()) as Arc<dyn ScheduleStore>;
+        let service = ScheduleService::new(Arc::clone(&store));
+        let sessions = Arc::new(NoWakeSessionHost::default());
+        let session_host: Arc<dyn SurfaceScheduleSessionHost> = sessions.clone();
+        let adapter = SharedScheduleTargetAdapter::new(service.clone(), session_host, no_mobs());
+        let target = SessionId::new();
+        let schedule_id = expire_the_watch(
+            &service,
+            &watch_for_session_arguments("watch on a host with no wake", &target),
+        )
+        .await;
+
+        let expired = service.get(&schedule_id).await.expect("read the watch");
+        assert!(expired.ended().is_some(), "the watch ended");
+        assert_eq!(
+            sessions
+                .standing_asks
+                .lock()
+                .expect("standing lock")
+                .first(),
+            Some(&target),
+            "the host was asked to take the telling for the target"
+        );
+        assert!(
+            !expired.expiry_told(),
+            "a wake the host does not deliver is no telling"
+        );
+        assert!(
+            !a_visit_is_still_asked_after_the_drivers_ticks(&service, &store, adapter).await,
+            "a host that states it delivers no such wake is not asked again: \
+             the schedule asks for no further visit"
+        );
+        let after = service.get(&schedule_id).await.expect("read the watch");
+        assert!(!after.expiry_told(), "nobody was told by a tick either");
+    }
+
+    /// A session host that states, as the target's typed standing, that it
+    /// never delivers a wake to that session is not asked again and again:
+    /// no wake is asked for, the expiry stays recorded with nobody told,
+    /// and the schedule asks for no further visit.
+    #[tokio::test]
+    async fn an_expired_watch_whose_target_this_host_never_wakes_is_not_asked_for_again() {
+        let store =
+            Arc::new(meerkat_schedule::MemoryScheduleStore::new()) as Arc<dyn ScheduleStore>;
+        let service = ScheduleService::new(Arc::clone(&store));
+        let sessions = Arc::new(RecordingFallbackHost {
+            never_delivered_here_standing: true,
+            ..RecordingFallbackHost::default()
+        });
+        let session_host: Arc<dyn SurfaceScheduleSessionHost> = sessions.clone();
+        let adapter = SharedScheduleTargetAdapter::new(service.clone(), session_host, no_mobs());
+        let target = SessionId::new();
+        let schedule_id = expire_the_watch(
+            &service,
+            &watch_for_session_arguments("watch of a session never woken here", &target),
+        )
+        .await;
+
+        let expired = service.get(&schedule_id).await.expect("read the watch");
+        assert!(expired.ended().is_some(), "the watch ended");
+        assert_eq!(
+            sessions.standing_asks().first(),
+            Some(&target),
+            "the target's standing is asked"
+        );
+        assert!(
+            sessions.wakes().is_empty(),
+            "no wake is asked for a session this host states it never wakes"
+        );
+        assert!(!expired.expiry_told(), "nobody was told");
+        assert!(
+            !a_visit_is_still_asked_after_the_drivers_ticks(&service, &store, adapter).await,
+            "a host that states it never wakes the session is not asked again: \
+             the schedule asks for no further visit"
+        );
+    }
+
+    /// What a [`SwitchingWakeHost`] answers a wake it is asked to deliver.
+    #[derive(Clone, Copy)]
+    enum WakeAnswer {
+        /// Another runtime owner serves the session: this host does not
+        /// deliver the wake to it, and nothing is admitted.
+        ServedByAnotherOwner,
+        /// The session's durable run is withheld from resume: the delivery
+        /// is deferred, and nothing is admitted.
+        HeldFromResume,
+        /// The wake's input is admitted.
+        Admits,
+    }
+
+    /// A session host whose answer to a wake the row changes while a
+    /// telling is owed. It states no standing of a session, and records the
+    /// session and the key of every wake it is asked for.
+    struct SwitchingWakeHost {
+        answer: Mutex<WakeAnswer>,
+        asked: Mutex<Vec<(SessionId, String)>>,
+    }
+
+    impl SwitchingWakeHost {
+        fn answering(answer: WakeAnswer) -> Self {
+            Self {
+                answer: Mutex::new(answer),
+                asked: Mutex::new(Vec::new()),
+            }
+        }
+
+        /// From now on the host answers a wake with `answer`.
+        fn answer(&self, answer: WakeAnswer) {
+            *self.answer.lock().expect("answer lock") = answer;
+        }
+
+        fn asked(&self) -> Vec<(SessionId, String)> {
+            self.asked.lock().expect("asked lock").clone()
+        }
+    }
+
+    #[async_trait]
+    impl SurfaceScheduleSessionHost for SwitchingWakeHost {
+        async fn probe_session_target(
+            &self,
+            _binding: &SessionTargetBinding,
+        ) -> Result<TargetProbeOutcome, ScheduleDomainError> {
+            Ok(TargetProbeOutcome::Ready)
+        }
+
+        async fn wake_session_standing(
+            &self,
+            _session_id: &SessionId,
+        ) -> Result<WakeSessionStanding, ScheduleDomainError> {
+            Ok(WakeSessionStanding::Unclassified)
+        }
+
+        async fn materialize_session(
+            &self,
+            occurrence: &Occurrence,
+            _create: &SessionMaterializationSpec,
+        ) -> Result<SessionId, ScheduleDomainError> {
+            Ok(occurrence.materialized_session_id())
+        }
+
+        async fn deliver_prompt(
+            &self,
+            _session_id: &SessionId,
+            occurrence: &Occurrence,
+            identity: &ScheduleDeliveryIdentity,
+            _dispatch: ScheduledPromptDispatch,
+        ) -> Result<DeliveryDispatch, ScheduleDomainError> {
+            Ok(immediate_completed_dispatch(
+                occurrence,
+                Some(identity.correlation_id.clone()),
+            ))
+        }
+
+        async fn deliver_event(
+            &self,
+            _session_id: &SessionId,
+            occurrence: &Occurrence,
+            identity: &ScheduleDeliveryIdentity,
+            _dispatch: ScheduledEventDispatch,
+        ) -> Result<DeliveryDispatch, ScheduleDomainError> {
+            Ok(immediate_completed_dispatch(
+                occurrence,
+                Some(identity.correlation_id.clone()),
+            ))
+        }
+
+        async fn deliver_wake_prompt(
+            &self,
+            session_id: &SessionId,
+            identity: &ScheduleDeliveryIdentity,
+            _dispatch: ScheduledPromptDispatch,
+        ) -> Result<WakePromptDelivery, ScheduleDomainError> {
+            self.asked
+                .lock()
+                .expect("asked lock")
+                .push((session_id.clone(), identity.idempotency_key.clone()));
+            let answer = *self.answer.lock().expect("answer lock");
+            match answer {
+                WakeAnswer::ServedByAnotherOwner => Ok(WakePromptDelivery::never_delivered_here(
+                    "another runtime owner serves the session",
+                )),
+                WakeAnswer::HeldFromResume => Err(ScheduleDomainError::DeliveryRepairDeferred {
+                    detail: "the session's durable run is withheld from resume".to_string(),
+                }),
+                WakeAnswer::Admits => Ok(WakePromptDelivery::admitted(
+                    ScheduleAdmissionOutcome::Accepted,
+                )),
+            }
+        }
+    }
+
+    /// Whether the store still asks for a visit after a driver over
+    /// `adapter` made the visits that are due. The adapter stays the
+    /// row's: the telling's host it attached is asked by later visits too.
+    async fn a_visit_is_still_asked_after_ticks_over(
+        service: &ScheduleService,
+        store: &Arc<dyn ScheduleStore>,
+        adapter: &Arc<SharedScheduleTargetAdapter>,
+    ) -> bool {
+        let driver = ScheduleDriver::new(
+            service.clone(),
+            Arc::clone(store),
+            Arc::clone(adapter) as Arc<dyn ScheduleTargetProbe>,
+            Arc::clone(adapter) as Arc<dyn ScheduleTargetDelivery>,
+            "expiry-telling-driver",
+            ScheduleDriverConfig {
+                claim_limit: 8,
+                lease_duration: ChronoDuration::seconds(30),
+            },
+        );
+        for _tick in 0..3 {
+            driver.tick_once().await.expect("the tick runs");
+        }
+        store
+            .next_action_time_utc()
+            .await
+            .expect("the store answers its next action time")
+            .next_action_at_utc
+            .is_some()
+    }
+
+    /// A watch whose telling is owed on a host that was asked for the wake
+    /// and admitted nothing: the watch has ended, the host was asked for
+    /// the wake of `target`, nobody is told, and the schedule asks for a
+    /// further visit, also after a driver's ticks.
+    async fn a_watch_whose_telling_stays_owed(
+        answer: WakeAnswer,
+        name: &str,
+    ) -> (
+        ScheduleService,
+        Arc<SwitchingWakeHost>,
+        Arc<SharedScheduleTargetAdapter>,
+        SessionId,
+        meerkat_schedule::ScheduleId,
+    ) {
+        let store =
+            Arc::new(meerkat_schedule::MemoryScheduleStore::new()) as Arc<dyn ScheduleStore>;
+        let service = ScheduleService::new(Arc::clone(&store));
+        let sessions = Arc::new(SwitchingWakeHost::answering(answer));
+        let session_host: Arc<dyn SurfaceScheduleSessionHost> = sessions.clone();
+        let adapter = Arc::new(SharedScheduleTargetAdapter::new(
+            service.clone(),
+            session_host,
+            no_mobs(),
+        ));
+        let target = SessionId::new();
+        let schedule_id =
+            expire_the_watch(&service, &watch_for_session_arguments(name, &target)).await;
+
+        let expired = service.get(&schedule_id).await.expect("read the watch");
+        assert!(expired.ended().is_some(), "the watch ended");
+        assert!(
+            !sessions.asked().is_empty(),
+            "the host was asked for the wake of the target"
+        );
+        assert!(
+            !expired.expiry_told(),
+            "nothing was admitted: nobody was told"
+        );
+        assert!(
+            a_visit_is_still_asked_after_ticks_over(&service, &store, &adapter).await,
+            "a delivery that admitted nothing leaves the telling owed: \
+             the schedule asks for a further visit"
+        );
+        let after = service.get(&schedule_id).await.expect("read the watch");
+        assert!(!after.expiry_told(), "nobody was told by a tick either");
+        (service, sessions, adapter, target, schedule_id)
+    }
+
+    /// The telling `schedule_id` owes is made once the host's delivery
+    /// admits the wake: the target is told, every ask was for the target
+    /// under the key of the schedule and its revision, and a later visit
+    /// asks for nothing more.
+    async fn the_owed_telling_is_made_once_the_delivery_admits(
+        service: &ScheduleService,
+        sessions: &SwitchingWakeHost,
+        target: &SessionId,
+        schedule_id: &meerkat_schedule::ScheduleId,
+    ) {
+        sessions.answer(WakeAnswer::Admits);
+        visit(service, schedule_id).await;
+        let told = service.get(schedule_id).await.expect("read the watch");
+        assert!(
+            told.expiry_told(),
+            "the telling is made once the delivery admits the wake"
+        );
+        let asked = sessions.asked();
+        let key = format!("schedule-expired:{schedule_id}:{}", told.revision.0);
+        assert!(
+            asked
+                .iter()
+                .all(|(session, asked_key)| session == target && asked_key == &key),
+            "every ask is for the target, under the key of the schedule and its revision: {asked:?}"
+        );
+        visit(service, schedule_id).await;
+        assert_eq!(
+            sessions.asked().len(),
+            asked.len(),
+            "a recorded telling is not asked for again"
+        );
+    }
+
+    /// Where the host learns only when asked for the wake that it does not
+    /// deliver it to the session (another runtime owner serves the
+    /// session), the telling stays owed: the delivery's answer is about
+    /// this host now, not a statement that ends the telling, so the
+    /// schedule asks for a further visit. Once the other owner lets go of
+    /// the session the delivery admits the wake and the target is told.
+    #[tokio::test]
+    async fn an_expiry_wake_this_host_does_not_deliver_stays_owed_and_is_told_once_it_is_admitted()
+    {
+        let (service, sessions, _adapter, target, schedule_id) = a_watch_whose_telling_stays_owed(
+            WakeAnswer::ServedByAnotherOwner,
+            "watch whose wake is not delivered here",
+        )
+        .await;
+        the_owed_telling_is_made_once_the_delivery_admits(
+            &service,
+            &sessions,
+            &target,
+            &schedule_id,
+        )
+        .await;
+    }
+
+    /// A target whose durable run is withheld from resume defers the
+    /// delivery: the telling stays owed, the schedule asks for a further
+    /// visit, and the visit after the hold is lifted tells the target.
+    #[tokio::test]
+    async fn an_expiry_telling_stays_owed_while_its_target_is_held_from_resume() {
+        let (service, sessions, _adapter, target, schedule_id) = a_watch_whose_telling_stays_owed(
+            WakeAnswer::HeldFromResume,
+            "watch of a session held from resume",
+        )
+        .await;
+        the_owed_telling_is_made_once_the_delivery_admits(
+            &service,
+            &sessions,
+            &target,
+            &schedule_id,
+        )
+        .await;
+    }
+
+    /// The default telling is never a way around the schedule mandate gate.
+    /// A host that would not fire a schedule starts no turn in its target
+    /// for its expiry either: the gate is asked before anything of the
+    /// target, the target's standing is not asked, no wake is asked for,
+    /// the expiry stays recorded with nobody told, and the schedule asks
+    /// for no further visit. A schedule the same host does fire is told to
+    /// its target.
+    #[tokio::test]
+    async fn an_expired_watch_a_host_would_not_fire_wakes_nobody() {
+        let store =
+            Arc::new(meerkat_schedule::MemoryScheduleStore::new()) as Arc<dyn ScheduleStore>;
+        let another_agents =
+            ScheduleService::new_commissioned(Arc::clone(&store), mandate_agent("agent-b"));
+        let host_service =
+            ScheduleService::new_commissioned(Arc::clone(&store), mandate_agent("agent-a"));
+        let sessions = Arc::new(RecordingFallbackHost::default());
+        let session_host: Arc<dyn SurfaceScheduleSessionHost> = sessions.clone();
+        let adapter =
+            SharedScheduleTargetAdapter::new(host_service.clone(), session_host, no_mobs())
+                .with_session_agent_binding(Arc::new(FixedAgentBinding(mandate_agent("agent-a"))));
+
+        let foreign_target = SessionId::new();
+        let foreign = created_schedule_id(
+            &meerkat_schedule::handle_schedule_tools_call(
+                &another_agents,
+                "meerkat_schedule_create",
+                &watch_for_session_arguments("watch of another agent", &foreign_target),
+            )
+            .await
+            .expect("the other agent's watch is created"),
+        );
+        let own_target = SessionId::new();
+        let own = created_schedule_id(
+            &meerkat_schedule::handle_schedule_tools_call(
+                &host_service,
+                "meerkat_schedule_create",
+                &watch_for_session_arguments("watch of the host's agent", &own_target),
+            )
+            .await
+            .expect("the host's own watch is created"),
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        visit(&host_service, &foreign).await;
+        visit(&host_service, &own).await;
+
+        let foreign_watch = host_service.get(&foreign).await.expect("read the watch");
+        assert!(
+            foreign_watch.ended().is_some(),
+            "the other agent's watch ended"
+        );
+        assert!(
+            !foreign_watch.expiry_told(),
+            "a schedule this host would not fire is told to nobody by it"
+        );
+        let woken: Vec<SessionId> = sessions
+            .wakes()
+            .into_iter()
+            .map(|(session, ..)| session)
+            .collect();
+        assert_eq!(
+            woken,
+            vec![own_target.clone()],
+            "only the target of the schedule this host fires is woken"
+        );
+        assert_eq!(
+            sessions.standing_asks(),
+            vec![own_target],
+            "the standing of the other schedule's target is not asked"
+        );
+        let own_watch = host_service.get(&own).await.expect("read the watch");
+        assert!(own_watch.expiry_told(), "the host's own watch is told");
+        assert!(
+            !a_visit_is_still_asked_after_the_drivers_ticks(&host_service, &store, adapter).await,
+            "neither schedule asks for a further visit"
+        );
+        assert_eq!(
+            sessions.wakes().len(),
+            1,
+            "the driver's visits wake nobody for the schedule this host would not fire"
         );
     }
 

@@ -22,6 +22,7 @@ pub mod runtime_authority_bypass;
 pub mod seam_inventory;
 pub mod storage_ambient_gate;
 pub mod typed_carrier;
+pub mod wrapper_forwarding;
 
 use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
@@ -86,6 +87,11 @@ enum Commands {
     /// state (dirs::* / HOME / XDG reads outside the allowlist).
     #[command(name = "storage-ambient-gate")]
     StorageAmbientGate,
+    /// Wrapper forwarding gate: every production wrapper of a trait declared
+    /// in `ci/trait-wrapper-forwarding.toml` names every method of the
+    /// trait, or lists the method with the reason it keeps the default.
+    #[command(name = "wrapper-forwarding")]
+    WrapperForwarding,
     /// Structural queue-to-run pilot bypass gate: raw accepted enqueue,
     /// dequeue, and stage calls must stay behind explicit generated
     /// authority/capability wrappers.
@@ -146,6 +152,11 @@ pub fn run() -> Result<()> {
         }
         Commands::StorageAmbientGate => {
             run_machine_authority_task(storage_ambient_gate::run_storage_ambient_gate)
+        }
+        // The session service files are tens of thousands of lines each:
+        // the same deep stack as the other whole-source parses.
+        Commands::WrapperForwarding => {
+            run_machine_authority_task(wrapper_forwarding::run_wrapper_forwarding_gate)
         }
         Commands::RuntimeAuthorityBypass => {
             run_machine_authority_task(runtime_authority_bypass::run_runtime_authority_bypass)

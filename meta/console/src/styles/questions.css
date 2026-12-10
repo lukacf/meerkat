@@ -76,6 +76,17 @@
   cursor: default;
 }
 .cc-question:disabled .cc-question__choice:hover { background: none; }
+/* The question whose answer the gateway named in a reply it refused: its
+   choices in the negative border, and under the prompt what to correct. */
+.cc-question[data-refused="true"] .cc-question__choices { border-color: var(--_cc-negative); }
+.cc-question__refused {
+  margin: 0 0 6px;
+  font-size: var(--_cc-text-xs);
+  font-weight: 500;
+  line-height: 1.4;
+  color: var(--_cc-negative-ink);
+  overflow-wrap: anywhere;
+}
 
 /* The person's own answer: shown once "Something else" is chosen. */
 .cc-question__free {
@@ -180,6 +191,34 @@
   border-radius: var(--_cc-radius-xs);
 }
 
+/* A set of questions that was answered or dismissed, where its conversation
+   keeps it: one line that opens to the questions and the answers given. */
+.cc-question-set__receipt {
+  margin: 8px 0 0;
+  padding: 6px 10px;
+  border: 1px solid var(--_cc-border-soft);
+  border-radius: var(--_cc-radius-xs);
+  background: var(--_cc-surface-canvas);
+}
+.cc-question-set__receipt-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 8px;
+  font-size: var(--_cc-text-xs);
+  color: var(--_cc-foreground-muted);
+  cursor: pointer;
+}
+.cc-question-set__receipt-line:focus-visible {
+  outline: 2px solid var(--_cc-focus-ring);
+  outline-offset: 2px;
+  border-radius: var(--_cc-radius-xs);
+}
+.cc-question-set__receipt-state { font-weight: 600; }
+.cc-question-set__receipt-title { color: var(--_cc-foreground-meta); overflow-wrap: anywhere; }
+.cc-question-set__receipt-count { color: var(--_cc-foreground-meta); }
+.cc-question-set__receipt .cc-question-set__summary { margin-top: 8px; }
+
 /* In the inbox the question sets head the Pending tab, above the approvals.
    The list itself takes the focus when a card that held it left and no line
    is shown for it. */
@@ -189,4 +228,20 @@
   outline: 2px solid var(--_cc-focus-ring);
   outline-offset: 2px;
   border-radius: var(--_cc-radius-xs);
+}
+
+/* Alert card: an alert an agent raised to a person, in the same frame as a
+   question set. It adds the alert's own words, which keep their line breaks,
+   above the sentence that says what acknowledging does. */
+.cc-alert__text {
+  margin: 12px 0 0;
+  padding: 8px 10px;
+  border: 1px solid var(--_cc-border-soft);
+  border-radius: var(--_cc-radius-sm);
+  background: var(--_cc-surface-canvas);
+  font-size: var(--_cc-text-sm);
+  line-height: 1.45;
+  color: var(--_cc-foreground);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }

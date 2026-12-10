@@ -1987,8 +1987,7 @@ async fn an_unregister_after_a_restart_succeeds_with_a_terminal_carrier(
         .register_session(fixture.session_id.clone())
         .await
         .expect("the next start registers the session");
-    machine
-        .unregister_session(&fixture.session_id)
+    crate::meerkat_machine::tests::unregister_until_terminal(&machine, &fixture.session_id)
         .await
         .expect("the registered session unregisters while its completion is still carried");
     assert!(!machine.contains_session(&fixture.session_id).await);

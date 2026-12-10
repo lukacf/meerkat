@@ -2412,6 +2412,7 @@ impl NativeDelivery for AnnouncementNativeDelivery {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 #[allow(clippy::unwrap_used)]
 mod reading_tests {
     use meerkat_core::lifecycle::InputId;

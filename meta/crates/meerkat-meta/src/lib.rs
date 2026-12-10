@@ -5,6 +5,25 @@
 //! persistence projections, SDK transport, console projection, and operator
 //! surfaces.
 
+// A unit-test build in parts (`unit-split` with fewer than all parts, see
+// Cargo.toml) leaves the other parts' test modules out, so an import or a
+// helper only they use is unused in that build alone. Every other build
+// keeps the lints: a build without `unit-split`, and a build with every
+// feature (Clippy's), which compiles every part.
+// Where a file's last test module is another part's, only items follow an
+// earlier one in that build alone: `clippy::items_after_test_module` there.
+#![cfg_attr(
+    all(
+        feature = "unit-split",
+        not(all(
+            feature = "unit-part-1",
+            feature = "unit-part-2",
+            feature = "unit-part-3"
+        ))
+    ),
+    allow(unused_imports, dead_code, clippy::items_after_test_module)
+)]
+
 pub(crate) mod boxed_future;
 pub(crate) mod identity_control_target;
 pub mod identity_creation;
@@ -47,9 +66,11 @@ pub(crate) mod console_spawn;
 pub mod console_voice;
 pub mod contact_directory;
 pub mod council_wiring;
+pub(crate) mod cross_mob_source;
 pub mod decisions;
 pub mod detached_completion;
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 mod detached_delivery_route_tests;
 pub(crate) mod document_mcp_marker;
 pub mod durable_decisions;
@@ -64,8 +85,11 @@ pub mod gateway_mcp_composition;
 pub mod gateway_wiring;
 pub(crate) mod gating_persistence;
 pub mod governance;
+pub(crate) mod host_blob_stores;
 pub mod host_store;
 pub(crate) mod host_store_documents;
+pub(crate) mod host_tool_call;
+pub(crate) mod hosted_mob_state;
 pub mod http_auth;
 pub mod http_console;
 pub mod http_flow_editor;
@@ -75,6 +99,7 @@ pub mod live_wiring;
 pub mod mcp_apps_sandbox;
 pub mod member_comms_id;
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 mod member_identity_guard_tests;
 pub mod member_key;
 #[cfg(not(target_arch = "wasm32"))]
@@ -91,15 +116,18 @@ pub mod mob_composition_manifest;
 pub mod mob_handle_runtime;
 pub(crate) mod mob_memory_release;
 pub(crate) mod mob_schedules_release;
+pub(crate) mod mob_status_read;
 pub mod mobpack;
 pub mod mocks;
 pub(crate) mod native_realm;
 pub mod native_startup;
+pub(crate) mod operator_notice;
 pub mod personal_accounts;
 pub(crate) mod private_owners;
 pub mod process;
 pub mod protocol;
 pub mod public_live_config;
+pub mod reserved_json_keys;
 pub mod rpc;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod rpc_gateway;
@@ -113,6 +141,7 @@ pub mod shutdown_signal;
 pub(crate) mod side_chat;
 pub mod spec_update_ceremony;
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 mod sqlite_lock_profile_tests;
 pub mod state_dir_claim;
 pub mod storage_doctor;
@@ -125,6 +154,8 @@ pub mod storage_provider;
 #[cfg(test)]
 mod test_diagnostics;
 #[cfg(test)]
+mod test_store_dump;
+#[cfg(test)]
 mod test_wait;
 #[cfg(test)]
 mod tool_application_test_support;
@@ -135,9 +166,19 @@ pub mod topology_control;
 pub mod types;
 pub mod unified_runtime;
 pub mod unobserved;
+// The host's work order exchange declaration: its form, its rules and their
+// rows. The launch options, the exchange doors, the capability, the
+// host's answers and its carrier of orders between two of its mobs reach
+// it; the crate exports none of it. What nothing but the module's own rows
+// calls is compiled for tests only or carries its own allowance there.
+mod work_order_exchange;
+pub(crate) mod work_register_declaration;
 pub mod workgraph_admission;
 pub mod workgraph_events;
+pub mod workgraph_pursuit;
 pub mod workgraph_realm;
+pub mod workgraph_reconcile;
+pub mod workgraph_restore;
 pub(crate) mod workgraph_resume_gate;
 pub mod workgraph_wiring;
 
@@ -195,6 +236,11 @@ pub use console_aggregator::{
     SourceIngestionEffect, SourceIngestionState, SourceIngestionTransition, SqliteConsoleLogStore,
     stock_console_visibility_policy,
 };
+pub use console_aggregator::{
+    CONSOLE_LOG_PRUNED_FRAME_KIND, ConsoleLogPrune, ConsoleLogPruneMarker, ConsoleLogPruned,
+    ConsoleLogRetention, ConsoleLogRetentionError, ConsoleLogRetentionMode, ConsoleLogRetentionRun,
+    retention_keeps as console_log_retention_keeps,
+};
 pub use console_audit::ConsoleAuditLimits;
 pub use console_config::{
     ConsoleActionsUiConfig, ConsoleAgentBadgeConfig, ConsoleAgentListConfig,
@@ -217,9 +263,9 @@ pub use decisions::{
 };
 pub use durable_decisions::{
     DecisionAttestationRequest, DecisionIngressDeclaration, DecisionIngressDeclarations,
-    DecisionIngressError, DecisionNoticeSink, MetaDecisionDecideParams, MetaDecisionListResult,
-    MetaDecisionNotice, MetaDecisionNoticeEvent, MetaDecisionStatus, MetaDecisionView,
-    RuntimeDecisions, StdioDecisionConnection,
+    DecisionIngressError, DecisionNoticeSink, DecisionOpeningsAtStart, MetaDecisionDecideParams,
+    MetaDecisionListResult, MetaDecisionNotice, MetaDecisionNoticeEvent, MetaDecisionStatus,
+    MetaDecisionView, RuntimeDecisions, StdioDecisionConnection,
 };
 #[allow(deprecated)]
 pub use governance::validate_phase0_governance_contracts;
@@ -227,6 +273,7 @@ pub use governance::{
     GovernanceValidationError, STRICT_TRACEABILITY_STATUSES, validate_governance_contracts,
     validate_governance_state, validate_traceability_statuses,
 };
+pub use host_blob_stores::HostBlobStores;
 pub use host_store::{
     HostStoreMetaStorageProvider, HostStoreMetaStores, HostStoreOpenError, HostStoreReadiness,
     HostStoreRealm, ROOT_MOB_STORAGE_KEY,
@@ -256,7 +303,7 @@ pub use identity_first::{
     AgentMemoryOperatorScope, AgentMemoryPerTurnInjection, AgentMemoryProvider,
     AgentMemoryRecallFailurePolicy, AgentMemoryRecallRequest, AgentMemoryRecord,
     AgentMemoryRuntimeInjector, AgentMemorySelection, AuthoredWriteReceipt, MEMORY_TOOL_NAME,
-    NewAgentMemory,
+    NewAgentMemory, RecordReviewBy, ReviewByOutcome,
 };
 pub use live_contracts::{
     ActiveLiveChannelHandle, ExperimentalLiveChannelStatus, FeatureCapability,
@@ -276,15 +323,17 @@ pub use member_mcp_custody::{
 };
 pub use memory::{
     CompactionResetSink, ContentTrustConfig, DispatchTaintSlot, DistillCause, DistillerConfig,
-    DistillerEngine, DreamOutcome, DreamRun, HygieneCause, HygieneOutcome, HygienistConfig,
-    HygienistEngine, ManifestTier, MemberAgentEventSink, MemoryConflictBridge, MemoryEventSink,
-    MemoryGatingBridge, MemoryKind, MemoryPanelStore, MemoryRecord, MemoryScope,
+    DistillerEngine, DistillerOptions, DreamOutcome, DreamRun, HygieneCause, HygieneOutcome,
+    HygienistConfig, HygienistEngine, ManifestTier, MemberAgentEventSink, MemoryConflictBridge,
+    MemoryEventSink, MemoryGatingBridge, MemoryKind, MemoryPanelStore, MemoryRecord, MemoryScope,
     MemorySpawnCustomizer, MemoryTimelineEvent, MobPurposeSource, NewMemoryRecord,
-    PromotionGateResolver, QuarantineDecision, QuarantineReviewError, QuarantineReviewOutcome,
-    QuarantineReviewRefusal, QuarantineReviewRequest, QuarantineReviewer, RecordMeta,
-    ReviewDecision, ReviewedRecordReceipt, SessionStoreEvidenceResolver, SessionTaintTracker,
-    SqliteAgentMemoryStore, StagedMemoryStore, StagedMutationBatch, StagedOp, StewardConfig,
-    StewardEngine, StewardStore, StewardTriggers, TaintLlmWriteGate, TaintObserverGuard,
+    PendingMemoryPromotion, PendingMemoryPromotions, PendingPromotionGate, PendingPromotionSource,
+    PromotionGateResolver, PromotionSourceForm, QuarantineDecision, QuarantineReviewError,
+    QuarantineReviewOutcome, QuarantineReviewRefusal, QuarantineReviewRequest, QuarantineReviewer,
+    RecordMeta, ReviewDecision, ReviewedRecordReceipt, SessionStoreEvidenceResolver,
+    SessionTaintTracker, SqliteAgentMemoryStore, StageGuidance, StageGuidanceError,
+    StagedMemoryStore, StagedMutationBatch, StagedOp, StewardConfig, StewardEngine, StewardOptions,
+    StewardStore, StewardTriggers, StewardWriteScopes, TaintLlmWriteGate, TaintObserverGuard,
     TaintableStore, TrustTier, spawn_member_event_observer, spawn_taint_observer,
 };
 pub use mob_handle_runtime::{

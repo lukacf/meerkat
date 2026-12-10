@@ -2660,6 +2660,53 @@ mod tests {
             wait_for_durable_turn(&service, &session_id, text.trim()).await;
         }
 
+        /// Wait until the maintenance turn of a `meta/compact_member` call
+        /// that compacted is durable end to end. That turn has no input row
+        /// to name: its compaction folds the conversation, the turn's own
+        /// input included, into the summary row. What names it is that
+        /// summary row with the turn's reply as the one row after it, last
+        /// in the transcript. A compaction that kept rows after its summary
+        /// never satisfies this, so the wait fails by name where a count
+        /// would read short.
+        async fn wait_for_durable_maintenance_turn(&self) {
+            let service: Arc<dyn crate::memory::hygienist::TranscriptEditSessionService> =
+                Arc::clone(&self.concrete) as _;
+            let session_id = self
+                .identity_runtime
+                .status(&self.identity)
+                .await
+                .expect("identity status")
+                .session_id
+                .expect("identity session");
+            crate::test_wait::poll_until(
+                "the maintenance turn is durable (its compaction's summary row, then its reply, \
+                 last)",
+                crate::test_wait::STRUCTURAL_BACKSTOP,
+                async || {
+                    let page = service
+                        .read_history(
+                            &session_id,
+                            meerkat_core::service::SessionHistoryQuery {
+                                offset: 0,
+                                limit: None,
+                            },
+                        )
+                        .await
+                        .expect("read durable transcript");
+                    matches!(
+                        page.messages.as_slice(),
+                        [.., Message::User(summary), Message::BlockAssistant(_)]
+                            if summary.content.iter().any(|block| matches!(
+                                block,
+                                meerkat_core::types::ContentBlock::Text { text }
+                                    if text.starts_with(COMPACTED_SUMMARY)
+                            ))
+                    )
+                },
+            )
+            .await;
+        }
+
         /// Wait (bounded) until the runtime holds no work for the identity's
         /// session: no accepted input queued, held or running, and no run it
         /// records as current. A retire is Core's release, which goes ahead
@@ -2703,6 +2750,14 @@ mod tests {
             }
         }
     }
+
+    /// How the row a compaction's rewrite leaves in the durable transcript
+    /// begins: the summary that stands for what the rewrite folded.
+    const COMPACTED_SUMMARY: &str = "[Context compacted]";
+
+    /// The work text of the exact-input test's maintenance work, which names
+    /// its turn in the durable transcript.
+    const EXACT_INPUT_WORK: &str = "exact input compaction maintenance";
 
     /// Message count on the DURABLE session surface - the one the operator
     /// verbs read, which is not the same clock as the identity's completion
@@ -3201,7 +3256,10 @@ comms = true
         // own and satisfy the comparison without an append; the growth itself
         // is then polled under the structural backstop, so a build that really
         // does re-compact never satisfies it and fails naming what never
-        // happened.
+        // happened. The baseline is taken after the turn before it, named:
+        // the verb's maintenance turn, whose rows can still be landing when
+        // the verb answers and would otherwise count as the probe's growth.
+        harness.wait_for_durable_maintenance_turn().await;
         let count_after_verb = harness.settled_transcript_count().await;
         harness.run_turn("post-verb probe turn".to_string()).await;
         crate::test_wait::poll_until(
@@ -3401,7 +3459,11 @@ comms = true
         );
 
         // The next delivery is taken with no restart, by a build without
-        // the floor: it appends instead of compacting again.
+        // the floor: it appends instead of compacting again. The baseline
+        // is taken after the verb's maintenance turn, named: its rows can
+        // still be landing when the verb answers and would otherwise count
+        // as the probe's growth.
+        harness.wait_for_durable_maintenance_turn().await;
         let count_after_verb = harness.settled_transcript_count().await;
         harness.run_turn("post-verb probe turn".to_string()).await;
         crate::test_wait::poll_until(
@@ -3504,6 +3566,23 @@ comms = true
         harness
             .wait_for_runtime_settled("the failed maintenance run before the respawn's retire")
             .await;
+        // The failed maintenance turn has no last turn to name: it ended at
+        // the request after its compaction and left no assistant row. Its
+        // last durable write is the compaction's rewrite, so the count is
+        // taken once that rewrite is durable, with the runtime holding no
+        // work for the session.
+        crate::test_wait::poll_until(
+            "the failed maintenance turn's compaction rewrite is durable",
+            crate::test_wait::STRUCTURAL_BACKSTOP,
+            async || {
+                harness
+                    .transcript_facts()
+                    .await
+                    .1
+                    .is_some_and(|reason| reason.to_lowercase().contains("compact"))
+            },
+        )
+        .await;
         let rows_after = harness.settled_transcript_count().await;
         let (_, last_rewrite) = harness.transcript_facts().await;
         assert!(
@@ -4193,10 +4272,7 @@ comms = true
             .submit_work_with_mode_and_delivery_identity(
                 runtime_id.clone(),
                 fence,
-                meerkat_mob::WorkSpec::new(
-                    "exact input compaction maintenance",
-                    meerkat_mob::WorkOrigin::Internal,
-                ),
+                meerkat_mob::WorkSpec::new(EXACT_INPUT_WORK, meerkat_mob::WorkOrigin::Internal),
                 meerkat_core::types::HandlingMode::Queue,
                 delivery,
             )
@@ -4270,6 +4346,10 @@ comms = true
             .await
             .expect("restore only after rich exact input completion");
         assert_eq!(restored, session_id);
+        // The baseline is taken after the turn before it, named: the exact
+        // input's turn, whose completion the test read on the runtime's
+        // terminal record, which leads the durable transcript.
+        harness.wait_for_durable_turn(EXACT_INPUT_WORK).await;
         let before = harness.settled_transcript_count().await;
         harness.run_turn("post-exact-input probe".to_string()).await;
         crate::test_wait::poll_until(
@@ -4992,6 +5072,10 @@ comms = true
             crate::identity_first::IdentityLifecycleState::Active,
             "rollback must leave the member usable: {response:#?}; status={restored:#?}"
         );
+        // The baseline is taken after the turn before it, named: the verb's
+        // maintenance turn, which completed after the observation deadline
+        // and whose rows can still be landing when the verb answers.
+        harness.wait_for_durable_maintenance_turn().await;
         let count_before_probe = harness.settled_transcript_count().await;
         harness
             .run_turn("post-timeout probe turn".to_string())

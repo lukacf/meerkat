@@ -2879,6 +2879,224 @@ mod tests {
             .expect("discard fixture session");
     }
 
+    /// Whose member's session a stored session is, as the runtime host
+    /// answers it from the session's stored record. Asked with a resumable
+    /// session target, a session a mob seated a member in is answered with
+    /// that member's identity target and the binding's action. A session
+    /// whose record names no member, a session the service holds no record
+    /// of, and a session target of the exact form are answered nothing, and
+    /// none of them is an error.
+    #[cfg(all(
+        feature = "session-store",
+        feature = "comms",
+        feature = "jsonl-store",
+        not(target_arch = "wasm32")
+    ))]
+    #[tokio::test]
+    async fn the_runtime_host_says_whose_members_session_a_stored_session_is() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let service_runtime = Arc::new(
+            crate::CommsRuntime::inproc_only("schedule-member-session-recovery-runtime")
+                .expect("service comms runtime"),
+        );
+        let (service, runtime_adapter) =
+            build_comms_test_service(&temp, Arc::clone(&service_runtime)).await;
+
+        let mut of_a_member = make_runtime_backed_request("a-members-session", true);
+        of_a_member
+            .build
+            .as_mut()
+            .expect("fixture request carries build options")
+            .mob_member_binding = Some(meerkat_core::MobMemberBinding {
+            mob_id: "crew".to_string(),
+            role: "worker".to_string(),
+            member: "scout".to_string(),
+        });
+        let members = service
+            .create_session(of_a_member)
+            .await
+            .expect("persist the member's session")
+            .session_id;
+        let nobodys = service
+            .create_session(make_runtime_backed_request("a-session-of-its-own", true))
+            .await
+            .expect("persist a session of no member")
+            .session_id;
+
+        let host = RuntimeBackedScheduleSessionHost::new(
+            Arc::clone(&service),
+            Arc::clone(&runtime_adapter),
+            SessionBuildOptions::default(),
+            None,
+        );
+        let action = meerkat_schedule::ScheduledSessionAction::Prompt {
+            prompt: ContentInput::Text("a wake".to_string()),
+            system_prompt: None,
+            render_metadata: None,
+            skill_refs: Vec::new(),
+            additional_instructions: Vec::new(),
+        };
+        let resumable = |session_id: &SessionId| SessionTargetBinding::ResumableSession {
+            session_id: session_id.clone(),
+            action: action.clone(),
+        };
+
+        let recovered = host
+            .recover_session_target_identity(&resumable(&members))
+            .await
+            .expect("the record of the member's session is read")
+            .expect("the record names a member");
+        let member = crate::surface::parse_mob_member_schedule_identity(recovered.identity())
+            .expect("the identity the record names is a mob member's");
+        assert_eq!(
+            (member.mob_id.as_str(), member.member.as_str()),
+            ("crew", "scout"),
+            "the member the session's record names"
+        );
+        assert_eq!(recovered.action(), &action, "with the binding's action");
+
+        for (what, binding) in [
+            (
+                "a session whose record names no member",
+                resumable(&nobodys),
+            ),
+            (
+                "a session the service holds no record of",
+                resumable(&SessionId::new()),
+            ),
+            (
+                "a session target of the exact form",
+                SessionTargetBinding::ExactSession {
+                    session_id: members.clone(),
+                    action: action.clone(),
+                },
+            ),
+        ] {
+            let answered = host.recover_session_target_identity(&binding).await;
+            assert!(
+                matches!(answered, Ok(None)),
+                "{what} is answered nothing, without an error: {answered:?}"
+            );
+        }
+
+        for session_id in [&members, &nobodys] {
+            service
+                .discard_live_session(session_id)
+                .await
+                .expect("discard fixture session");
+        }
+    }
+
+    /// A member's session that was archived. As a session it has ended: the
+    /// runtime host states that it is durably gone. Its stored record still
+    /// says whose member's session it was: asked with a resumable session
+    /// target, the host answers the member, as it did before the archive.
+    #[cfg(all(
+        feature = "session-store",
+        feature = "comms",
+        feature = "jsonl-store",
+        not(target_arch = "wasm32")
+    ))]
+    #[tokio::test]
+    async fn the_runtime_host_says_whose_members_session_an_archived_session_was() {
+        use crate::surface::WakeSessionStanding;
+        let temp = tempfile::tempdir().expect("tempdir");
+        let service_runtime = Arc::new(
+            crate::CommsRuntime::inproc_only("schedule-archived-member-session-runtime")
+                .expect("service comms runtime"),
+        );
+        let (service, runtime_adapter) =
+            build_comms_test_service(&temp, Arc::clone(&service_runtime)).await;
+
+        let mut of_a_member = make_runtime_backed_request("an-archived-members-session", true);
+        of_a_member
+            .build
+            .as_mut()
+            .expect("fixture request carries build options")
+            .mob_member_binding = Some(meerkat_core::MobMemberBinding {
+            mob_id: "crew".to_string(),
+            role: "worker".to_string(),
+            member: "scout".to_string(),
+        });
+        let members = service
+            .create_session(of_a_member)
+            .await
+            .expect("persist the member's session")
+            .session_id;
+
+        let host = RuntimeBackedScheduleSessionHost::new(
+            Arc::clone(&service),
+            Arc::clone(&runtime_adapter),
+            SessionBuildOptions::default(),
+            None,
+        );
+        let resumable = SessionTargetBinding::ResumableSession {
+            session_id: members.clone(),
+            action: meerkat_schedule::ScheduledSessionAction::Prompt {
+                prompt: ContentInput::Text("a wake".to_string()),
+                system_prompt: None,
+                render_metadata: None,
+                skill_refs: Vec::new(),
+                additional_instructions: Vec::new(),
+            },
+        };
+        let whose = |recovered: Option<IdentityTargetBinding>| {
+            recovered
+                .as_ref()
+                .and_then(|identity| {
+                    crate::surface::parse_mob_member_schedule_identity(identity.identity())
+                })
+                .map(|member| (member.mob_id, member.member))
+        };
+        let the_member = Some(("crew".to_string(), "scout".to_string()));
+
+        let standing = host
+            .wake_session_standing(&members)
+            .await
+            .expect("the standing of the member's session is read");
+        assert!(
+            !matches!(standing, WakeSessionStanding::Ended { .. }),
+            "before its archive the session has not ended: {standing:?}"
+        );
+        assert_eq!(
+            whose(
+                host.recover_session_target_identity(&resumable)
+                    .await
+                    .expect("the record of the member's session is read")
+            ),
+            the_member,
+            "before its archive the record names the member"
+        );
+
+        service
+            .archive_with_machine_protocol(
+                &members,
+                meerkat_session::MachineSessionArchiveProtocol::from_machine(
+                    runtime_adapter.as_ref(),
+                ),
+            )
+            .await
+            .expect("archive the member's session through machine authority");
+
+        let standing = host
+            .wake_session_standing(&members)
+            .await
+            .expect("the standing of an archived session is read");
+        assert!(
+            matches!(standing, WakeSessionStanding::Ended { .. }),
+            "an archived session has ended as a session: {standing:?}"
+        );
+        assert_eq!(
+            whose(
+                host.recover_session_target_identity(&resumable)
+                    .await
+                    .expect("the record of an archived session is read")
+            ),
+            the_member,
+            "the record of an archived session still names the member"
+        );
+    }
+
     #[cfg(all(
         feature = "session-store",
         feature = "comms",

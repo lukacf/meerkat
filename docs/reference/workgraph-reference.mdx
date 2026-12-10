@@ -768,11 +768,12 @@ A wait leaves `waiting` once, for one of three states:
 - `item_closed`: it waited for evidence (on the item or on a checklist) and
   the item closed first, with no evidence above the count the wait was
   opened at. The wait ended, and its condition was not met.
-- `timed_out`: a host observed the deadline first. `owner` is the owner who
-  held the item then, or `null` when nobody held it.
+- `timed_out`: its deadline was observed first, by a host or by the call
+  that opened the wait. `owner` is the owner who held the item then, or
+  `null` when nobody held it.
 
 There is no cancel: a wait ends when its condition is met, when its item
-closes or when a host observes its deadline.
+closes or when its deadline is observed.
 
 ### What a wait waits for
 
@@ -840,6 +841,17 @@ Refused when the wait is opened, with nothing recorded and no deadline
 armed: a wait on an item that is already closed; a wait on the checklist of
 an item without entries; a wait for the close of a checklist that is already
 complete.
+
+The call that opens a wait judges its deadline too. `workgraph_wait` arms
+the wait's timer, stores the wait and then reads the store's clock once
+more. A wait whose deadline has passed by then (a `deadline_at` only
+milliseconds ahead, or a stall between the two steps) is observed at once,
+because its timer may have run before the wait was stored and a timer has
+one run. The receipt then holds the wait as that observation left it:
+`timed_out`, unless its condition was met meanwhile. Its wakes are owed from
+then on, and a host delivers them as it delivers any owed wake. A wait
+counts as due from its deadline in whole milliseconds, rounded up, and its
+timer is due at that instant.
 
 On a store that keeps named audiences, a wait on a checklist is opened by,
 and its status row answered to, a reader of every audience of the namespace
@@ -1205,7 +1217,7 @@ promised to stay the same in a later release.
 
 | Schedule | Name | Host runnable | A caller's schedule tools |
 |----------|------|---------------|---------------------------|
-| The timer: one per wait, a one-off due at the deadline | `workgraph wait <wait id>` | `meerkat.workgraph.wait.v1` | Not listed; its id reads as an id that names nothing; cannot be updated, paused, resumed or deleted |
+| The timer: one per wait, a one-off due at the deadline, rounded up to the millisecond | `workgraph wait <wait id>` | `meerkat.workgraph.wait.v1` | Not listed; its id reads as an id that names nothing; cannot be updated, paused, resumed or deleted |
 | The carrier: at most one per wait, armed only when needed | `workgraph wait wake <wait id>` | `meerkat.workgraph.wait.carrier.v1` | Not listed; its id reads as an id that names nothing; cannot be updated, paused, resumed or deleted |
 
 Both are schedules of the host's own. The id of the timer is in the wait's
@@ -1376,36 +1388,26 @@ schedule on it or retarget one to it`.
 - **A store without hosting claims.** It stops none of `rkat-rpc`,
   `rkat-rest` and `rkat-mcp`: they deliver there; only the host of an `rkat`
   run refuses such a store, and states it.
-- **A deadline with a part below the millisecond.** The timer of a wait is
-  due at its deadline rounded down to the millisecond, and the wait counts
-  as due at its deadline rounded up, so a timer run that reads the clock
-  inside the deadline's own millisecond finds no wait due and completes: the
-  wait stays `waiting` with no wake owed, although it is stored and nothing
-  stalled, until its condition is met, or until a host starts or another
-  wait schedule of the same store runs and times it out. On one host this
-  left 2 of 300 such waits waiting on a release build with in-memory stores
-  and none of 300 over SQLite stores; no other host was measured. Until
-  this is repaired (it applies from 0.9.20), send `deadline_at` at
-  whole-millisecond precision, which is not affected, and read the item
-  when a wait still reads `waiting` after its `deadline_at`.
-- **A timer that runs before its wait is stored.** `workgraph_wait` arms
-  the wait's timer and then stores the wait, so a `deadline_at` only
-  milliseconds ahead, or a stall of the process between the two steps that
-  lasts past the deadline, lets the timer's one run complete first: the call
-  still returns its receipt, and the wait stays `waiting` with no wake owed
-  until its condition is met, or until a host starts or another wait
-  schedule of the same store runs and times it out, later than its
-  deadline. Until this is repaired (it applies from 0.9.20, the first
-  release with waits), open no wait with a deadline only milliseconds ahead
-  and read the item when a wait still reads `waiting` after its
-  `deadline_at`; where the timer was deleted before the wait was stored, a
-  host that binds an agent refuses the wait's wakes, as the limit of a timer
-  that is gone says below.
+- **A caller that goes away while its wait is being stored.**
+  `workgraph_wait` arms the wait's timer, stores the wait and then judges
+  the deadline once more, so that a wait whose timer ran before the wait
+  was stored is timed out by the call itself. A caller that is dropped
+  while the wait is being stored (a tool call that reaches its time limit,
+  for one) gets no receipt, and the SQLite store completes a write whose
+  caller is gone: the wait is then stored without that last step. Its timer
+  fires its deadline as for any wait. Where the timer had already run, the
+  wait stays `waiting` past its deadline, with no wake owed, until a host
+  starts or another wait schedule of the same store runs, and is timed out
+  then.
 - **A timer that is gone, on a host that binds an agent.** A caller's door
   deletes no timer, and the host's own pass deletes one only when its wait
   owes no wake any more or, for a timer that has run, when the store holds
-  no wait under its name (the limit above); a host's own call on its
-  schedule service can delete one earlier. A host
+  no wait under its name; a host's own call on its schedule service can
+  delete one earlier. The second case is a wait whose timer became due
+  before the wait was stored (a `deadline_at` only milliseconds ahead, or a
+  stall between the two steps of `workgraph_wait`): the timer ran, found no
+  wait and was deleted, and the wait stored after that, which its own call
+  times out, has no timer. A host
   whose session
   host binds an agent onto its scheduled sessions judges a session's wake by
   the wait's timer schedule; a wait whose timer was deleted has no schedule

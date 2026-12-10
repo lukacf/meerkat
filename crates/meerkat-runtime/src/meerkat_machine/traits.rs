@@ -4905,10 +4905,16 @@ mod tests {
             .expect("the stored state has an archive lease");
         let routed = registry_of_the_archives_registration(&machine, &session_id, &awaited).await;
 
-        machine
-            .retire_session_with_archive_lease_before(lease, archive_row_deadline())
-            .await
-            .expect("the archive retires the runtime and removes the registration it recovered");
+        // Bounded: a removal that joined the persistence worker of a registry
+        // it had not sealed would wait for as long as this row holds that
+        // registry.
+        crate::tokio::time::timeout(
+            ARCHIVE_ROW_BOUND,
+            machine.retire_session_with_archive_lease_before(lease, archive_row_deadline()),
+        )
+        .await
+        .expect("the archive's removal ends while a caller still holds the registry")
+        .expect("the archive retires the runtime and removes the registration it recovered");
         assert!(
             !machine.contains_session(&session_id).await,
             "the archive left no registration"
@@ -5092,6 +5098,141 @@ mod tests {
             }),
             Err(OpsLifecycleError::OwnerRetired),
             "the registry takes no operation once its registration is removed"
+        );
+    }
+
+    /// A grant deadline no row meets: 2100-01-01T00:00:00Z, as UNIX
+    /// milliseconds.
+    const A_GRANT_DEADLINE_NO_ROW_MEETS_MS: u64 = 4_102_444_800_000;
+
+    /// What the archive's removal owes the registration it removes is done
+    /// before the removal waits for anything: the registration's agent
+    /// binding is retired and the session's grant deadlines are disarmed, as
+    /// for every registration that leaves the machine. A caller that drops
+    /// the archive's call while the removal waits for the registration's
+    /// persistence worker to end therefore leaves no removed registration
+    /// whose binding still answers as current or whose session still has a
+    /// deadline armed.
+    ///
+    /// The row takes the archive's release of a quiescent lease, which runs
+    /// the removal in the caller's own future. (An archive's retire runs in a
+    /// task of its own, which a dropped caller only detaches.) It polls the
+    /// release until the registration is gone from the session table while
+    /// the call still waits, and drops the call there. A call that ended in
+    /// the poll that removed the registration is not dropped, and the same
+    /// facts hold for it.
+    #[tokio::test]
+    async fn an_archive_release_dropped_while_its_removal_waits_leaves_the_registration_retired() {
+        use std::future::Future as _;
+        use std::task::Poll;
+
+        use meerkat_core::tool_grant::ToolGrantSubject;
+
+        use crate::meerkat_machine::AgentBindingUnavailable;
+
+        let store = Arc::new(crate::store::InMemoryRuntimeStore::new());
+        let session_id = SessionId::new();
+        leave_a_running_job_wait_for_an_archive(store.as_ref(), &session_id).await;
+        let machine = MeerkatMachine::persistent(
+            store.clone(),
+            Arc::new(meerkat_store::MemoryBlobStore::new()),
+        )
+        .expect("persistent machine");
+        let lease = machine
+            .prepare_session_archive_lease_before(&session_id, archive_row_deadline())
+            .await
+            .expect("the archive lease is prepared")
+            .expect("the stored state has an archive lease");
+
+        // While the archive's registration stands the session is served
+        // here: a grant issued for it arms its deadline, and the
+        // registration's agent binding is current (no host bound a mandate).
+        let subject = ToolGrantSubject::session(session_id.clone());
+        machine
+            .arm_tool_grant_deadline(&subject, None, A_GRANT_DEADLINE_NO_ROW_MEETS_MS)
+            .await;
+        assert_eq!(
+            machine
+                .tool_grant_deadlines()
+                .armed_deadline(&session_id, &subject.key()),
+            Some(A_GRANT_DEADLINE_NO_ROW_MEETS_MS),
+            "a grant deadline is armed for the session while the archive's registration stands"
+        );
+        let binding = machine
+            .sessions
+            .read()
+            .await
+            .get(&session_id)
+            .map(|entry| entry.agent_binding.clone())
+            .expect("the archive recovered a registration");
+        assert!(
+            matches!(binding.current(), Err(AgentBindingUnavailable::Unbound)),
+            "the binding of the archive's registration is current while the registration stands"
+        );
+
+        // The runtime is quiescent, as an archive's committed retire leaves
+        // it: a release removes the recovered registration of a retired
+        // runtime only.
+        {
+            let mut driver = lease.driver.lock().await;
+            let authority_handle = driver.shared_dsl_authority();
+            let mut authority = authority_handle
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            crate::meerkat_machine::dsl::MeerkatMachineMutator::apply(
+                &mut *authority,
+                crate::meerkat_machine::dsl::MeerkatMachineInput::Retire {
+                    session_id: crate::meerkat_machine::dsl::SessionId::from_domain(&session_id),
+                },
+            )
+            .expect("the recovered runtime retires");
+            drop(authority);
+            driver.set_control_projection(crate::RuntimeState::Retired, None, None);
+        }
+        assert!(
+            matches!(binding.current(), Err(AgentBindingUnavailable::Unbound)),
+            "the binding of the archive's registration is current until the registration leaves"
+        );
+
+        let mut release = Box::pin(machine.release_quiescent_session_archive_lease(lease));
+        let ended = crate::tokio::time::timeout(
+            ARCHIVE_ROW_BOUND,
+            std::future::poll_fn(|cx| match release.as_mut().poll(cx) {
+                Poll::Ready(released) => Poll::Ready(Some(released)),
+                Poll::Pending => {
+                    let removed = machine
+                        .sessions
+                        .try_read()
+                        .is_ok_and(|sessions| !sessions.contains_key(&session_id));
+                    if removed {
+                        Poll::Ready(None)
+                    } else {
+                        Poll::Pending
+                    }
+                }
+            }),
+        )
+        .await
+        .expect("the archive's release removes its registration");
+        drop(release);
+        let dropped_while_waiting = ended.is_none();
+        if let Some(released) = ended {
+            released.expect("the archive releases its lease and removes the registration");
+        }
+
+        assert!(
+            !machine.contains_session(&session_id).await,
+            "the archive left no registration"
+        );
+        let armed = machine
+            .tool_grant_deadlines()
+            .armed_deadline(&session_id, &subject.key());
+        let retired = matches!(binding.current(), Err(AgentBindingUnavailable::Retired));
+        assert!(
+            armed.is_none() && retired,
+            "the archive's release removed its registration (the call was dropped while the \
+             removal waited: {dropped_while_waiting}); the session's grant deadline is armed as \
+             {armed:?} and the removed registration's agent binding is retired: {retired}"
         );
     }
 }

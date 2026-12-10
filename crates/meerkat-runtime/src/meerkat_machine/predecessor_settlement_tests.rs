@@ -3588,14 +3588,20 @@ impl Host {
             "the settlement's registry holds the wait the predecessor left, still running"
         );
 
-        self.machine
-            .finish_predecessor_settlement_before(
+        // Bounded: a removal that joined the persistence worker of a registry
+        // it had not sealed would wait for as long as this row holds that
+        // registry.
+        crate::tokio::time::timeout(
+            BOUND,
+            self.machine.finish_predecessor_settlement_before(
                 lease,
                 Arc::new(RecordingPublisher::default()),
                 deadline(),
-            )
-            .await
-            .expect("the task finds every row closed and removes its registration");
+            ),
+        )
+        .await
+        .expect("the settlement's removal ends while a caller still holds the registry")
+        .expect("the task finds every row closed and removes its registration");
         assert!(!self.machine.contains_session(&session_id).await);
 
         // The successor: a registration with an executor, whose registry

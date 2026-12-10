@@ -133,6 +133,11 @@ _GATEWAY_CASES = {
     "test_schedule_fire_bootstrap_real_gateway.py": (
         "test_stored_schedule_completes_before_public_build_returns",
     ),
+    "test_terminal_usage_real_gateway.py": (
+        "test_a_run_of_two_model_calls_reports_each_call_and_the_session_total",
+        "test_the_mob_stream_carries_the_same_typed_usage",
+        "test_a_model_that_reports_no_usage_leaves_every_call_without_usage",
+    ),
     "test_work_orders_real_gateway.py": (
         "test_the_host_declares_reads_offers_is_refused_by_code_and_accepts",
         "test_an_apply_and_the_read_say_that_this_run_declared_the_table",

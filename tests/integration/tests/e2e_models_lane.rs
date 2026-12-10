@@ -209,14 +209,17 @@ async fn chat_roundtrip_all_models() {
 /// `reasoning.effort` on the Responses API.
 /// Gemini: `{ thinking_level: <level> }` → client forwards into
 /// `generationConfig.thinkingConfig.thinkingLevel`; Gemini rows record the
-/// thinking levels the model accepts in `effort_levels`.
+/// thinking levels the model accepts in `effort_levels`. A row's `xhigh` is
+/// no value of the tag's thinking level: it goes in the tag's request-local
+/// level, as the provider-neutral reasoning effort writes it for the Gemini
+/// API route this lane sends on, and reaches the same wire field.
 fn effort_provider_params(
     provider: &str,
     level: &str,
 ) -> Option<meerkat_core::lifecycle::run_primitive::ProviderTag> {
     use meerkat_core::lifecycle::run_primitive::{
-        AnthropicEffort, AnthropicProviderTag, GeminiProviderTag, GeminiThinkingLevel,
-        OpenAiProviderTag, ProviderTag, ReasoningEffort,
+        AnthropicEffort, AnthropicProviderTag, GeminiProviderTag, GeminiResolvedThinkingLevel,
+        GeminiThinkingLevel, OpenAiProviderTag, ProviderTag, ReasoningEffort,
     };
     match provider {
         "anthropic" => {
@@ -249,6 +252,12 @@ fn effort_provider_params(
             }))
         }
         "gemini" => {
+            if level == "xhigh" {
+                return Some(ProviderTag::Gemini(GeminiProviderTag {
+                    resolved_thinking_level: Some(GeminiResolvedThinkingLevel::Xhigh),
+                    ..Default::default()
+                }));
+            }
             let thinking_level = match level {
                 "minimal" => GeminiThinkingLevel::Minimal,
                 "low" => GeminiThinkingLevel::Low,

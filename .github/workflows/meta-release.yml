@@ -1227,10 +1227,12 @@ jobs:
       # scripts/run-memory-limited can set no limit, and the macOS legs have
       # no /proc for scripts/sample-build-memory to read. The readings are
       # for the next sizing of these legs. The build step is as it was, and
-      # neither step around it can fail the leg. The Windows leg is not read.
+      # neither step around it can fail the leg or hold it: both continue on
+      # error and end at their own limit. The Windows leg is not read.
       - name: Start the build memory readings
         if: runner.os != 'Windows'
         continue-on-error: true
+        timeout-minutes: 2
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
@@ -1276,6 +1278,7 @@ jobs:
       - name: Report the build memory readings
         if: always() && runner.os != 'Windows'
         continue-on-error: true
+        timeout-minutes: 5
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
@@ -1289,9 +1292,14 @@ jobs:
           readings="${RUNNER_TEMP}/gateway-memory.log"
           # Only the sampler is stopped. Its number was written an hour or
           # more ago and may be another process's by now, so the process
-          # behind it is asked what it runs first.
+          # behind it is ended only when its command line is the one the
+          # start step ran.
           pid="$(cat "${RUNNER_TEMP}/gateway-memory.pid" 2>/dev/null || true)"
-          if [[ "${pid}" =~ ^[0-9]+$ ]] && ps -p "${pid}" -o args= 2>/dev/null | grep -q "sample-build-memory"; then
+          running=""
+          if [[ "${pid}" =~ ^[0-9]+$ ]]; then
+            running="$(ps -ww -p "${pid}" -o args= 2>/dev/null || true)"
+          fi
+          if [[ "${running}" == "bash ${sampler} run Gateway build ${TARGET} ${samples} 60"* ]]; then
             kill -KILL "${pid}" 2>/dev/null || true
           fi
           # The reading for the moment the build ended.

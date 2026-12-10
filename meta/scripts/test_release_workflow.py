@@ -3759,12 +3759,15 @@ class MetaBuildMemoryReadingsTests(unittest.TestCase):
         at = names.index("Build gateway binaries")
         self.assertEqual(names[at - 1:at + 2], [READINGS_START, "Build gateway binaries", READINGS_REPORT])
         build = step_block("Build gateway binaries", "build_binaries", META_RELEASE_WORKFLOW)
-        for step, condition in ((READINGS_START, "runner.os != 'Windows'"),
-                                (READINGS_REPORT, "always() && runner.os != 'Windows'")):
+        # Neither step can fail the leg, and neither can hold it past its
+        # own limit: a step that the runner ends at its limit has failed.
+        for step, condition, minutes in ((READINGS_START, "runner.os != 'Windows'", "2"),
+                                         (READINGS_REPORT, "always() && runner.os != 'Windows'", "5")):
             with self.subTest(step=step):
                 text = step_block(step, "build_binaries", META_RELEASE_WORKFLOW)
                 self.assertEqual(scalar(text, "if", "        "), condition)
                 self.assertEqual(scalar(text, "continue-on-error", "        "), "true")
+                self.assertEqual(scalar(text, "timeout-minutes", "        "), minutes)
                 self.assertEqual(scalar(text, "TARGET", "          "), "${{ matrix.target }}")
                 # GitHub substitutes nothing into either script.
                 self.assertNotIn("${{", step_script(step, "build_binaries", META_RELEASE_WORKFLOW))
@@ -3815,17 +3818,32 @@ class MetaBuildMemoryReadingsTests(unittest.TestCase):
 
     def test_the_report_step_stops_nothing_but_the_sampler(self):
         """The sampler's number is an hour old when the build ends: the
-        process that holds it then may be any other."""
+        process that holds it then may be any other. It is ended only when
+        its command line is the one the start step ran: not a process that
+        names the sampler among its arguments, and not a sampler started
+        for another target."""
         with readings_leg() as root:
-            other = subprocess.Popen(["sleep", "30"])
-            try:
-                (root / "temp" / "gateway-memory.pid").write_text(f"{other.pid}\n")
-                result = run_readings_step(READINGS_REPORT, root, "Linux")
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertIsNone(other.poll(), "the report step ended a process that is not the sampler")
-            finally:
-                other.kill()
-                other.wait(timeout=10)
+            samples = root / "temp" / "gateway-memory.samples"
+            others = {
+                "another process": ["sleep", "30"],
+                # (Two commands, so that bash stays and does not become sleep.)
+                "a process that names the sampler": ["bash", "-c", "sleep 30; true", "scripts/sample-build-memory",
+                                                     "run"],
+                "another target's sampler": ["bash", "scripts/sample-build-memory", "run",
+                                             "Gateway build aarch64-unknown-linux-gnu", str(samples), "60"],
+            }
+            for label, command in others.items():
+                with self.subTest(holder=label):
+                    other = subprocess.Popen(command, cwd=root, stdout=subprocess.DEVNULL)
+                    try:
+                        self.assertTrue(wait_until(lambda: command_of(other.pid) == " ".join(command)))
+                        (root / "temp" / "gateway-memory.pid").write_text(f"{other.pid}\n")
+                        result = run_readings_step(READINGS_REPORT, root, "Linux")
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertIsNone(other.poll(), f"the report step ended {label}")
+                    finally:
+                        other.kill()
+                        other.wait(timeout=10)
 
     def test_the_report_step_fails_nothing_when_no_sampler_was_started(self):
         for pid_text in (None, "", "not a number\n", "1 2\n"):

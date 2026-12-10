@@ -148,6 +148,25 @@ class SampleBuildMemoryMacosTests(unittest.TestCase):
                                      "52428800"])
         self.assertEqual(row[11], "500")
 
+    def test_a_reading_names_no_directory_and_no_argument_of_a_process(self):
+        """`ps` gives the path of every process, and the sampler asks for the
+        whole command line of a rustc. A reading keeps the file name of each
+        process and, of a rustc's command line, the crate's name alone."""
+        (self.machine.root / "ps.txt").write_text(
+            " 3145728  4242 /Users/runner/.rustup/toolchains/x/bin/rustc\n"
+            "  524288   777 /Users/runner/runners/2.330.0/.credentials-holder/bin/Runner.Worker\n"
+            "   20480   123 /private/var/secret place/helper\n"
+        )
+        result = self.machine.run("once", LABEL, str(self.machine.samples))
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        line = result.stdout.strip()
+        self.assertTrue(line.endswith("largest: rustc meerkat_meta 3.0 GiB | Runner.Worker 0.5 GiB | helper 0.0 GiB"),
+                        line)
+        written = result.stdout + self.machine.samples.read_text()
+        for text in ("/", "rustup", "credentials", "secret", "--", "edition", "lib.rs"):
+            with self.subTest(text=text):
+                self.assertNotIn(text, written)
+
     def test_the_last_reading_counts_swapped_out_pages_from_where_the_sampler_began(self):
         sampler = subprocess.Popen(["bash", str(SCRIPT), "run", LABEL, str(self.machine.samples), "600"],
                                    env=self.machine.env(), cwd=self.machine.root, stdout=subprocess.PIPE, text=True)

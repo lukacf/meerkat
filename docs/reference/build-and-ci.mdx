@@ -1231,7 +1231,9 @@ a summary of the extremes, also when the build failed. The Linux legs use
 `scripts/sample-build-memory` and the macOS legs
 `scripts/sample-build-memory-macos`, which reads `vm_stat`, `sysctl`, `ps`
 and `df` and whose contract is `scripts/test_sample_build_memory_macos.py`.
-Neither step can fail a leg, and the Windows leg is not read.
+Neither step can fail a leg or hold it beyond its own limit of a few
+minutes. A reading names a process by its file name and a compiler by its
+crate, never by a command line. The Windows leg is not read.
 
 `rkat`'s docs-examples test parses
 `crates/meerkat-cli/tests/fixtures/doc_examples.txt`, which the package

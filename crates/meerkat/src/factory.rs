@@ -12555,6 +12555,10 @@ impl AgentFactory {
                 ),
             ));
             builder = builder.compactor(compactor);
+            // The host's `[compaction] near_notice` goes to the agent, not
+            // to the compactor: how near a compaction is stays a measure,
+            // and the handover tool below is mounted either way.
+            builder = builder.compaction_near_notice(config.compaction.tells_near_compaction());
             let handover_dispatcher =
                 meerkat_session::CompactionHandoverDispatcher::for_session(session_id.clone());
             let gateway = meerkat_core::ToolGatewayBuilder::new()

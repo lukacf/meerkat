@@ -16888,6 +16888,9 @@ mod tests {
             max_summary_tokens: _,
             min_turns_between_compactions: _,
             history_retained_rewrites: _,
+            // A switch: whether a session is told that a compaction is
+            // near. It names no program and feeds no launch.
+            near_notice: _,
         } = config.compaction;
         // Model names and capabilities.
         let ModelDefaults {

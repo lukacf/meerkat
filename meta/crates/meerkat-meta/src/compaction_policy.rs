@@ -38,6 +38,16 @@
 //! 2. this host-level policy (per runtime / per gateway),
 //! 3. meerkat's model-aware default (`context_window * 4 / 5`).
 //!
+//! # The near-compaction notice
+//!
+//! One key of the declaration is not about when compaction fires.
+//! `near_notice` says whether a member whose context nears a compaction is
+//! told (meerkat's one system notice that names `memory_handover`). A host
+//! that asks its agents for the handover itself declares `false`; the tool
+//! stays offered and a recorded handover is carried through every
+//! compaction either way. The key is composed on its own when a policy is
+//! applied ([`apply_compaction_policy`]).
+//!
 //! # Vocabulary
 //!
 //! There is deliberately no Meta-owned config type here. The declaration IS
@@ -83,12 +93,13 @@ pub fn with_meta_compaction_defaults(mut config: Config) -> Config {
 /// unknown keys, so a typo would silently inherit the model-aware default —
 /// the exact failure mode this module exists to remove. Meta's config
 /// surfaces reject the typo instead.
-pub const COMPACTION_POLICY_KEYS: [&str; 5] = [
+pub const COMPACTION_POLICY_KEYS: [&str; 6] = [
     "auto_compact_threshold",
     "recent_turn_budget",
     "max_summary_tokens",
     "min_turns_between_compactions",
     "history_retained_rewrites",
+    "near_notice",
 ];
 
 /// Parse a JSON host-level compaction declaration.
@@ -97,7 +108,9 @@ pub const COMPACTION_POLICY_KEYS: [&str; 5] = [
 /// `"auto_compact_threshold must be greater than 0"`, ...) so each config
 /// surface can prefix them with the path the operator actually typed. Absent
 /// keys inherit meerkat's defaults; a present `auto_compact_threshold` pins
-/// the threshold against model-aware scaling.
+/// the threshold against model-aware scaling. A present `near_notice` (a
+/// boolean) states whether members are told that a compaction is near; an
+/// absent one states nothing ([`apply_compaction_policy`]).
 ///
 /// # Errors
 ///
@@ -154,6 +167,14 @@ pub fn validate_compaction_policy(policy: &CompactionRuntimeConfig) -> Result<()
 /// `meerkat::FactoryAgentBuilder`, so this is the moment the policy becomes
 /// the compactor every session on that host is built with.
 ///
+/// The policy replaces `config`'s compaction section as a whole, with one
+/// exception: the near-compaction switch (`near_notice`) is composed the way
+/// Meerkat composes it across its own layers
+/// ([`CompactionRuntimeConfig::near_notice_over`]). A policy that states the
+/// switch wins; one that says nothing of it keeps what `config` (the host's
+/// Meerkat config) states, so declaring a threshold does not hand the notice
+/// back to a host that switched it off.
+///
 /// # Errors
 ///
 /// Fails when [`validate_compaction_policy`] rejects the declaration; `config`
@@ -163,6 +184,7 @@ pub fn apply_compaction_policy(
     policy: &CompactionRuntimeConfig,
 ) -> Result<(), String> {
     validate_compaction_policy(policy)?;
+    let near_notice = policy.near_notice_over(&config.compaction);
     tracing::info!(
         auto_compact_threshold = policy.auto_compact_threshold,
         threshold_pinned = policy.auto_compact_threshold_explicit,
@@ -170,9 +192,11 @@ pub fn apply_compaction_policy(
         max_summary_tokens = policy.max_summary_tokens,
         min_turns_between_compactions = policy.min_turns_between_compactions,
         history_retained_rewrites = policy.history_retained_rewrites,
+        near_notice = ?near_notice,
         "host compaction policy applied to the session-build config"
     );
     config.compaction = policy.clone();
+    config.compaction.near_notice = near_notice;
     Ok(())
 }
 

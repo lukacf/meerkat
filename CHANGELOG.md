@@ -35,6 +35,20 @@ them.
 
 ## [Unreleased]
 
+### Breaking
+
+- **Rust hosts that write `CompactionRuntimeConfig` in full, or match it
+  field by field:** `meerkat_core::config::CompactionRuntimeConfig` gains
+  the public field `near_notice`, an `Option<bool>`: the `near_notice` key
+  of the `[compaction]` section (see Added). A struct literal that names
+  every field no longer compiles until it names the new one
+  (`near_notice: None` states nothing) or ends in `..Default::default()`,
+  and a pattern that names every field needs the new one or `..`. The field
+  is left out of a serialized configuration that states nothing, so a
+  stored document and a `config get` answer keep their bytes until the key
+  is written. `CompactionConfig`, the compactor's own configuration, and the
+  `Compactor` trait are unchanged.
+
 ### Added
 
 - One controller restart is exercised with two recoveries at once: a turn
@@ -45,6 +59,46 @@ them.
   written, and that, once the member host records again, the member's
   refused run is reported once and no remote turn outcome is owed. Tests
   only; no product line changes.
+
+- **A host can switch the near-compaction notice off and keep the handover
+  tool.** A session whose context nears a compaction is told once, by a
+  system notice that names `memory_handover`. A host that asks its agents
+  for the handover itself, for example with a prepare step of its own
+  before a compaction it requests, had two choices: the tool with the
+  notice, or neither. The `[compaction]` section of the realm configuration
+  now takes `near_notice`, a boolean. With `near_notice = false` no notice
+  is given, and nothing else changes: the session is offered
+  `memory_handover` as before, a call records the handover, every
+  compaction carries it, and compaction triggers as before. A configuration
+  that does not state the key behaves as before.
+  - Every surface that writes configuration takes the key and hands it
+    back: `rkat config set`, `patch` and `get`; `config/set`, `config/patch`
+    and `config/get` over JSON-RPC; `PATCH /config` and `GET /config` over
+    REST; the MCP server's `meerkat_config` tool; and the configuration
+    methods of the Python and TypeScript SDKs (`patch_config`, `set_config`
+    and `get_config`; `patchConfig`, `setConfig` and `getConfig`), which
+    carry the mapping as given.
+  - Rust: a host states the key on the `Config` its factory is built with
+    (`CompactionRuntimeConfig::near_notice`, `Some(false)` for off). New
+    beside the field: `CompactionRuntimeConfig::tells_near_compaction()`,
+    `CompactionRuntimeConfig::near_notice_over()`, and
+    `AgentBuilder::compaction_near_notice(bool)`, by which the factory hands
+    the choice to the agent it builds.
+  - This key is inherited by itself down a realm chain; the section's other
+    keys are replaced together, as before. A child realm that states
+    `near_notice` wins. A child that does not state it keeps its parent's
+    choice, also when it states other keys of `[compaction]`. A child that
+    states only `near_notice` keeps its parent's other compaction keys.
+    `near_notice = true` states the default, for a child under a parent
+    that switched the notice off.
+  - It takes effect when a session's agent is built. A session whose agent
+    is already built when the key is written keeps its choice until its
+    agent is built again.
+  - It is the host's choice. An agent cannot set it, a mob profile has no
+    such key, and a mobpack's deployment policy does not carry it.
+
+  See "Compaction settings" in `docs/concepts/configuration.mdx` and "The
+  notice that a compaction is near" in `docs/guides/memory.mdx`. (#3507)
 
 - Recovery controls cover terminal supervisor rotations alongside
   distinct-ID terminal history and verify rejection of malformed stored
@@ -68,6 +122,15 @@ them.
   field names with different payload types, including terminal-operation
   receipts. Distinct variant markers prevent TLC comparison errors without
   dropping samples; Rust kernels and stored formats are unchanged.
+
+### Upgrade notes
+
+- Hosts that state `[compaction] near_notice` and later go back to 0.9.22.
+  A 0.9.22 process ignores the key: its sessions are told again when a
+  compaction is near, and a configuration write it makes (`config set`,
+  `config patch`) writes the document back without the key. State the key
+  again after returning to this release. Nothing a session stores depends
+  on the key, so sessions resume either way.
 
 ## [0.9.22] - 2026-12-10
 

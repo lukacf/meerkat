@@ -73,6 +73,9 @@ pub struct AgentBuilder {
     pub(super) hook_run_overrides: HookRunOverrides,
     pub(super) post_commit_hooks: Option<Arc<crate::hooks::PostCommitHookDispatcher>>,
     pub(super) compactor: Option<Arc<dyn crate::compact::Compactor>>,
+    /// The host's stated choice of whether the model is told that a
+    /// compaction is near. `None` states nothing, and the model is told.
+    pub(super) compaction_near_notice: Option<bool>,
     pub(super) compaction_curator: Option<Arc<dyn crate::compact::CompactionCurator>>,
     pub(super) memory_store: Option<Arc<dyn crate::memory::MemoryStore>>,
     pub(super) compaction_commit_coordinator:
@@ -261,6 +264,7 @@ impl AgentBuilder {
             hook_run_overrides: HookRunOverrides::default(),
             post_commit_hooks: None,
             compactor: None,
+            compaction_near_notice: None,
             compaction_curator: None,
             memory_store: None,
             compaction_commit_coordinator: None,
@@ -478,6 +482,19 @@ impl AgentBuilder {
     /// Set the context compactor.
     pub fn compactor(mut self, compactor: Arc<dyn crate::compact::Compactor>) -> Self {
         self.compactor = Some(compactor);
+        self
+    }
+
+    /// State whether the model is told that a compaction is near (a host's
+    /// `[compaction] near_notice`). A builder that is told nothing here
+    /// tells the model, as an agent with a compactor always has.
+    ///
+    /// `false` withholds the built-in notice and nothing else: the
+    /// handover tool stays in the session's surface, what the model
+    /// records with it is carried through the next compaction, and the
+    /// compactor's own trigger is not touched.
+    pub fn compaction_near_notice(mut self, tell: bool) -> Self {
+        self.compaction_near_notice = Some(tell);
         self
     }
 
@@ -787,6 +804,7 @@ impl AgentBuilder {
             admitted_hook_topology: crate::hooks::HookMandatoryTopology::none(),
             post_commit_hooks,
             compactor: self.compactor,
+            tells_compaction_is_near: self.compaction_near_notice.unwrap_or(true),
             compaction_curator: self.compaction_curator,
             last_input_tokens: 0,
             run_usage_baseline: crate::types::Usage::default(),

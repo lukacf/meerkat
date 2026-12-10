@@ -338,7 +338,10 @@ impl Config {
     /// - Scalar/option fields: last non-default wins.
     /// - Structured sections (`provider`, `providers`, `store`, `comms`, `compaction`, etc.):
     ///   whole-section replace when incoming value is non-default, except
-    ///   `mob_host`, whose optional startup facts inherit field by field.
+    ///   `mob_host`, whose optional startup facts inherit field by field,
+    ///   and `compaction.near_notice`, which is inherited on its own: an
+    ///   incoming section that states it wins, and one that does not leaves
+    ///   it as it was.
     /// - Hook entries: append/extend.
     ///
     /// JSON merge-patch semantics are handled separately by `ConfigStore::patch`.
@@ -461,9 +464,21 @@ impl Config {
         if other.mob_host.pairing_password.is_some() {
             self.mob_host.pairing_password = other.mob_host.pairing_password;
         }
-        if other.compaction != CompactionRuntimeConfig::default() {
-            self.compaction = other.compaction;
+        // The section's keys replace as a whole, as before, and the
+        // near-compaction switch is inherited on its own: a layer that
+        // states it wins, a layer that does not keeps the choice made below
+        // it, whatever else either says in the section. So tuning another
+        // key does not hand the notice back to a host that switched it off,
+        // and stating the switch alone resets no other key.
+        let near_notice = other.compaction.near_notice_over(&self.compaction);
+        let incoming = CompactionRuntimeConfig {
+            near_notice: None,
+            ..other.compaction
+        };
+        if incoming != CompactionRuntimeConfig::default() {
+            self.compaction = incoming;
         }
+        self.compaction.near_notice = near_notice;
         // Per-field child-wins so a child tightens one limit while inheriting
         // the rest of the caps.
         if other.limits.budget.is_some() {
@@ -2313,6 +2328,44 @@ pub struct CompactionRuntimeConfig {
     /// go, so the document stays bounded however long the session runs.
     /// Fork, rewind and restore targets older than the window are refused.
     pub history_retained_rewrites: usize,
+    /// Whether a session is told that a compaction is near (the document
+    /// key `near_notice`, a boolean). `None` is a document that states
+    /// nothing: the session is told. `Some(false)` is a host that asks for
+    /// the handover itself: no notice is given, while the handover tool
+    /// stays mounted and a recorded handover is carried through a
+    /// compaction as before. `Some(true)` states the default, which a
+    /// child realm needs to say over a parent that switched the notice
+    /// off. Read it with [`Self::tells_near_compaction`].
+    ///
+    /// This key is inherited by itself; the section's other keys are
+    /// replaced together ([`Self::near_notice_over`]). A child realm that
+    /// states it wins, and one that does not keeps its parent's choice,
+    /// whatever else either states in the section. A child that states only
+    /// this key keeps its parent's other keys.
+    ///
+    /// The agent factory reads the key when it builds a session's agent, so
+    /// a session built before a write keeps the choice it was built with
+    /// until it is built again.
+    pub near_notice: Option<bool>,
+}
+
+impl CompactionRuntimeConfig {
+    /// Whether a session built from this configuration is told that a
+    /// compaction is near: the stated [`Self::near_notice`], or the default
+    /// (told) where the document states nothing.
+    #[must_use]
+    pub fn tells_near_compaction(&self) -> bool {
+        self.near_notice.unwrap_or(true)
+    }
+
+    /// The near-compaction switch of this section layered over `below`'s:
+    /// the one this section states, or else `below`'s. Every layering of
+    /// the section composes the switch with this, so a layer that tunes
+    /// other keys does not undo a choice made below it.
+    #[must_use]
+    pub fn near_notice_over(&self, below: &Self) -> Option<bool> {
+        self.near_notice.or(below.near_notice)
+    }
 }
 
 impl Default for CompactionRuntimeConfig {
@@ -2325,6 +2378,7 @@ impl Default for CompactionRuntimeConfig {
             max_summary_tokens: 4096,
             min_turns_between_compactions: 3,
             history_retained_rewrites: crate::TranscriptHistoryRetention::DEFAULT_RETAINED_REWRITES,
+            near_notice: None,
         }
     }
 }
@@ -2349,6 +2403,11 @@ impl Serialize for CompactionRuntimeConfig {
         if include_retention {
             len += 1;
         }
+        // A stated switch is written back, the default included: the
+        // statement is what a later read and a child realm go by.
+        if self.near_notice.is_some() {
+            len += 1;
+        }
 
         let mut state = serializer.serialize_struct("CompactionRuntimeConfig", len)?;
         if include_threshold {
@@ -2365,6 +2424,9 @@ impl Serialize for CompactionRuntimeConfig {
         )?;
         if include_retention {
             state.serialize_field("history_retained_rewrites", &self.history_retained_rewrites)?;
+        }
+        if let Some(near_notice) = self.near_notice {
+            state.serialize_field("near_notice", &near_notice)?;
         }
         state.end()
     }
@@ -2383,6 +2445,7 @@ impl<'de> Deserialize<'de> for CompactionRuntimeConfig {
             max_summary_tokens: Option<u32>,
             min_turns_between_compactions: Option<u32>,
             history_retained_rewrites: Option<usize>,
+            near_notice: Option<bool>,
         }
 
         let seed = Seed::deserialize(deserializer)?;
@@ -2405,10 +2468,15 @@ impl<'de> Deserialize<'de> for CompactionRuntimeConfig {
             history_retained_rewrites: seed
                 .history_retained_rewrites
                 .unwrap_or(defaults.history_retained_rewrites),
+            near_notice: seed.near_notice,
         })
     }
 }
 
+/// The compactor's own configuration. The near-compaction switch
+/// ([`CompactionRuntimeConfig::near_notice`]) is not part of it: whether a
+/// session is told is the agent's (`AgentBuilder::compaction_near_notice`),
+/// and how close a compaction is stays the compactor's measure.
 impl From<CompactionRuntimeConfig> for crate::CompactionConfig {
     fn from(value: CompactionRuntimeConfig) -> Self {
         Self {

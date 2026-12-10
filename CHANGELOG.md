@@ -415,6 +415,34 @@ them.
   archive is written again after its read by `tar` in any spelling or by
   `zip`. The release guide lists what a pass of the check does not say.
 
+- An approval file store that holds no record is opened without a sync
+  call once it exists. Up to 0.9.22 every open of `approvals.json` synced
+  each directory from the filesystem root down to the store, then the store
+  file and its directory, also for a realm that had never stored an
+  approval: 13 sync calls at every host start for a realm directory 11
+  levels deep. The open that creates the store still does that, once. A
+  later open that finds the store file without a record, and without the
+  marker of an unfinished commit, still resolves the path and opens every
+  directory of it, and syncs none: that store was published behind those
+  barriers, and a record is only ever added or replaced, never removed. A
+  host that opened the store this way syncs the chain of directories once:
+  before the first record it stores is acknowledged, and before it serves
+  a record or settles an unfinished commit of another owner of the file. A
+  store that holds a record is opened as before, at every open. The
+  chain's directory syncs are now issued together: each is still made,
+  also after another has failed, and each must succeed. A directory on the
+  path that cannot be opened is reported at the start, as before. What
+  moves is the report of a directory that opens and cannot be synced, for a
+  store that exists without a record: it fails the first approval the host
+  stores, or the first read that would serve a record, with nothing
+  written, where it used to leave the approval service unavailable from
+  the start. `rkat realm delete` and `rkat realm prune` now sync the realms
+  root after each realm they remove, and report a removal whose sync fails
+  as failed; until now a removal reached the disk only when something else
+  synced that directory, which the walk at a sibling realm's open did by
+  the way. The file's format and the store's files are unchanged, and on a
+  platform without a directory barrier the store still refuses to open.
+
 - Canonical TLC exclusivity checks evaluate proved guard prefixes before
   unrelated bindings and order independent inputs by first guard use. The
   compiler stays private to `xtask`; digest manifests and drift checks guard

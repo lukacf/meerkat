@@ -1437,6 +1437,9 @@ export class MetaBuilder {
    *   .build();
    * ```
    *
+   * If the wait ends with `InitOutcomeUnknownError`, the error's `lastPhase`
+   * is the last phase the handler was given.
+   *
    * The handler only observes. Its return value is ignored; what it throws,
    * or a promise it returns that rejects, is reported with `console.warn` and
    * dropped, and the init goes on. The gateway never waits for it: a handler

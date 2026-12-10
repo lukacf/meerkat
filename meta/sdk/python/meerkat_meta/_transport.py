@@ -127,7 +127,8 @@ class InitWatch:
 
     def __init__(self, init_id: str, loop: asyncio.AbstractEventLoop):
         self.init_id = init_id
-        #: The last ``meta/init_progress`` phase seen, for diagnostics.
+        #: The last ``meta/init_progress`` phase seen, for diagnostics. With
+        #: an observer it is the last phase handed to it.
         self.last_phase: str | None = None
         self._loop = loop
         self._settlement: asyncio.Future[dict[str, Any]] = loop.create_future()
@@ -141,7 +142,10 @@ class InitWatch:
 
         The handler is called on the watch's loop, in the gateway's order,
         and only until the watch is closed. It observes: its return value is
-        ignored, and an exception it raises is logged and dropped.
+        ignored, and an exception it raises is logged and dropped. With a
+        handler, ``last_phase`` is recorded in the same loop step that hands
+        the phase over, so an error raised on that loop names exactly the
+        last phase the handler was given.
         """
         self._progress_handler = checked_init_progress_handler(handler)
 
@@ -149,6 +153,7 @@ class InitWatch:
         handler = self._progress_handler
         if handler is None or not self._observing:
             return
+        self.last_phase = progress.phase
         try:
             handler(progress)
         except Exception:
@@ -173,18 +178,22 @@ class InitWatch:
         if method == _INIT_PROGRESS_METHOD:
             phase = params.get("phase")
             if isinstance(phase, str):
-                self.last_phase = phase
-                if self._progress_handler is not None:
-                    # Queued on the host loop like the settlement, so the
-                    # handler sees every phase, in order, before the wait for
-                    # the settlement ends.
-                    try:
-                        self._loop.call_soon_threadsafe(
-                            self._notify_progress, InitProgress(self.init_id, phase)
-                        )
-                    except RuntimeError:
-                        # The host loop is closed; nobody observes any more.
-                        pass
+                if self._progress_handler is None:
+                    self.last_phase = phase
+                    return
+                # Queued on the host loop like the settlement, so the handler
+                # sees every phase, in order, before the wait for the
+                # settlement ends. The phase is recorded there, with the
+                # hand-over, and not here on the reader thread: an error
+                # composed on the loop between the two would otherwise name a
+                # phase the handler never got.
+                try:
+                    self._loop.call_soon_threadsafe(
+                        self._notify_progress, InitProgress(self.init_id, phase)
+                    )
+                except RuntimeError:
+                    # The host loop is closed; nobody observes any more.
+                    self.last_phase = phase
         elif method == _INIT_SETTLED_METHOD:
             self._resolve(lambda future: future.set_result(params))
 

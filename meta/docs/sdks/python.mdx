@@ -2122,7 +2122,9 @@ before a failed settlement. Each call gets an `InitProgress` with `init_id`
 and `phase` exactly as the gateway sent them, in the gateway's order. A later
 gateway may name more phases, so treat a name you do not know as one more
 phase. Every call happens on the event loop that runs `connect()`, before
-`connect()` returns or raises, and none afterwards.
+`connect()` returns or raises, and none afterwards. If the wait ends with
+`InitOutcomeUnknownError`, the error's `last_phase` is the last phase the
+handler was given.
 
 The handler only observes. Its return value is ignored, an exception it
 raises is logged as a warning and dropped, and the init goes on. The gateway

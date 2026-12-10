@@ -930,6 +930,36 @@ async def test_the_deadline_error_names_the_last_phase_the_handler_saw(tmp_path)
 
 
 @pytest.mark.asyncio
+async def test_with_a_handler_the_last_phase_is_recorded_where_it_is_handed_over():
+    # The reader thread delivers a phase while the host loop is at work. An
+    # error composed on the loop at that moment must not name a phase the
+    # handler never got, so the watch records it in the step that hands it
+    # over.
+    transport = PersistentTransport("unused")
+    seen: list[InitProgress] = []
+    watch = transport.open_init_watch("init-observed")
+    watch.observe_progress(seen.append)
+    watch._deliver("meta/init_progress", {"init_id": "init-observed", "phase": "restore"})
+    assert (watch.last_phase, seen) == (None, []), "queued, not yet handed over"
+    await asyncio.sleep(0)
+    assert watch.last_phase == "restore"
+    assert seen == [InitProgress("init-observed", "restore")]
+    # A phase still queued when the watch is closed is neither handed over
+    # nor recorded.
+    watch._deliver("meta/init_progress", {"init_id": "init-observed", "phase": "serve"})
+    transport.close_init_watch(watch)
+    await asyncio.sleep(0)
+    assert watch.last_phase == "restore"
+    assert seen == [InitProgress("init-observed", "restore")]
+
+    # Without a handler the reader records the phase at once, as before.
+    plain = transport.open_init_watch("init-plain")
+    plain._deliver("meta/init_progress", {"init_id": "init-plain", "phase": "storage"})
+    assert plain.last_phase == "storage"
+    transport.close_init_watch(plain)
+
+
+@pytest.mark.asyncio
 async def test_foreign_and_malformed_progress_lines_never_reach_the_handler(tmp_path):
     script = _gateway(tmp_path, "foreign_progress", """
         accepted()

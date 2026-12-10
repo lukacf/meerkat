@@ -17,13 +17,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `activate`, `restore`, `schedules`, `serve`, and `cleanup` before a failed
   settlement). The handler gets an `InitProgress` with the init id and the
   phase as the gateway sent them, in the gateway's order, and every call
-  happens before `connect()` returns or raises. The handler only observes:
-  its return value is ignored, an exception it raises is logged as a warning
-  and dropped, and the gateway never waits for it. A config built without
-  the builder takes the same value as `init_progress_handler` (Python) or
-  `initProgressHandler` (TypeScript). Nothing changes on the wire or in the
-  gateway, which has sent these notifications since Meta 0.9.0; an older
-  gateway that answers `meta/init` once never calls the handler.
+  happens before `connect()` returns or raises. If the wait ends with
+  `InitOutcomeUnknownError`, the error's last phase is the last one the
+  handler was given. The handler only observes: its return value is ignored,
+  an exception it raises is logged as a warning and dropped, and the gateway
+  never waits for it. A config built without the builder takes the same
+  value as `init_progress_handler` (Python) or `initProgressHandler`
+  (TypeScript). Nothing changes on the wire or in the gateway, which has
+  sent these notifications since Meta 0.9.0; an older gateway that answers
+  `meta/init` once never calls the handler.
 
 ## [0.9.22] - 2026-12-10
 

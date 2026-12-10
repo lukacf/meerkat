@@ -1286,6 +1286,9 @@ class MetaBuilder:
 
             rt = await Meta.builder().mob("mob.toml").on_init_progress(started).build()
 
+        If the wait ends with ``InitOutcomeUnknownError``, the error's
+        ``last_phase`` is the last phase the handler was given.
+
         The handler only observes. Its return value is ignored; an exception
         it raises is logged as a warning and dropped, and the init goes on.
         The gateway never waits for it: a handler that blocks holds up only

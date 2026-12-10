@@ -2606,7 +2606,8 @@ before a failed settlement. Each call gets an `InitProgress` with `initId` and
 `phase` exactly as the gateway sent them, in the gateway's order. A later
 gateway may name more phases, so treat a name you do not know as one more
 phase. Every call happens before `connect()` resolves or rejects, and none
-afterwards.
+afterwards. If the wait ends with `InitOutcomeUnknownError`, the error's
+`lastPhase` is the last phase the handler was given.
 
 The handler only observes. Its return value is ignored; what it throws, or a
 promise it returns that rejects, is reported with `console.warn` and dropped,

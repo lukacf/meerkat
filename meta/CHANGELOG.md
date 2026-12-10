@@ -60,23 +60,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   Nothing changes on the wire or in the gateway, which has sent these
   notifications since Meta 0.9.0; an older gateway that answers `meta/init`
   once never calls the handler.
-- Forge: the terminal command drives only the server of its own folder's
-  build. Forge's local `/api/capabilities` answer gains `guide_runtime`, the
-  runtime selected for Forge's own setup team: its Meta and Core versions
-  and, for a selected gateway file, the file's digest; `null` without a
-  selection; never a path. The browser pages do not read it. `meta-forge
-  version` shows the Forge release, the agent team runtime and the guide
-  runtime of its folder and of the server. Every other command that drives
-  the server stops with exit code 80 and names both sides when one of the
-  three differs. A server that does not report its guide runtime is served,
-  and the command says so on standard error.
-- Forge: `meta-forge`, a terminal command beside `start.sh` in the Forge
-  folder, drives a running Forge from the same computer, over SSH too: talk
-  to the guide, accept a plan, install an agent team on this computer and
-  operate it, with text, JSON or JSON Lines output, typed exit codes and
-  digests for approvals. It never takes or shows a secret value. It is in
-  Forge's source tree and in Forge packages built from it; a package built
-  earlier does not have it.
 
 - **A host can switch Meerkat's near-compaction notice off for its
   members.** A member whose context nears a compaction is told once, by a
@@ -99,6 +82,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   does not either, behaves as before. The key takes effect for the members
   built after the gateway starts with it. It needs Meerkat Core of this
   release. (#3507)
+
+- Forge: the terminal command drives only the server of its own folder's
+  build. Forge's local `/api/capabilities` answer gains `guide_runtime`, the
+  runtime selected for Forge's own setup team: its Meta and Core versions
+  and, for a selected gateway file, the file's digest; `null` without a
+  selection; never a path. The browser pages do not read it. `meta-forge
+  version` shows the Forge release, the agent team runtime and the guide
+  runtime of its folder and of the server. Every other command that drives
+  the server stops with exit code 80 and names both sides when one of the
+  three differs. A server that does not report its guide runtime is served,
+  and the command says so on standard error.
+- Forge: `meta-forge`, a terminal command beside `start.sh` in the Forge
+  folder, drives a running Forge from the same computer, over SSH too: talk
+  to the guide, accept a plan, install an agent team on this computer and
+  operate it, with text, JSON or JSON Lines output, typed exit codes and
+  digests for approvals. It never takes or shows a secret value. It is in
+  Forge's source tree and in Forge packages built from it; a package built
+  earlier does not have it.
 
 ### Changed
 

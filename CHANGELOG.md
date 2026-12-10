@@ -82,11 +82,13 @@ them.
   that does not state the key behaves as before.
   - Every surface that writes configuration takes the key and hands it
     back: `rkat config set`, `patch` and `get`; `config/set`, `config/patch`
-    and `config/get` over JSON-RPC; `PATCH /config` and `GET /config` over
-    REST; the MCP server's `meerkat_config` tool; and the configuration
-    methods of the Python and TypeScript SDKs (`patch_config`, `set_config`
-    and `get_config`; `patchConfig`, `setConfig` and `getConfig`), which
-    carry the mapping as given.
+    and `config/get` over JSON-RPC; `PUT /config`, `PATCH /config` and
+    `GET /config` over REST; the MCP server's `meerkat_config` tool; and the
+    configuration methods of the Python and TypeScript SDKs (`patch_config`,
+    `set_config` and `get_config`; `patchConfig`, `setConfig` and
+    `getConfig`), which carry the mapping as given. A whole-document write
+    (a `set`, `PUT /config`) replaces the document, as for every key: one
+    that leaves `near_notice` out holds no switch afterwards.
   - Rust: a host states the key on the `Config` its factory is built with
     (`CompactionRuntimeConfig::near_notice`, `Some(false)` for off). New
     beside the field: `CompactionRuntimeConfig::tells_near_compaction()`,
@@ -217,10 +219,14 @@ them.
 
 - Hosts that state `[compaction] near_notice` and later go back to 0.9.22.
   A 0.9.22 process ignores the key: its sessions are told again when a
-  compaction is near, and a configuration write it makes (`config set`,
-  `config patch`) writes the document back without the key. State the key
-  again after returning to this release. Nothing a session stores depends
-  on the key, so sessions resume either way.
+  compaction is near. A configuration patch it makes (`rkat config patch`,
+  `config/patch`, `PATCH /config`, the MCP tool's patch) keeps the key in
+  the document, because a patch edits the document as stored. A
+  whole-document write it makes (`rkat config set`, `config/set`,
+  `PUT /config`) writes the document back without the key. After returning
+  to this release, read the realm's configuration and state the key again
+  if it is gone. Nothing a session stores depends on the key, so sessions
+  resume either way.
 
 ### Known issues
 

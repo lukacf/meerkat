@@ -15623,6 +15623,67 @@ mod tests {
         }
     }
 
+    /// `config/set` carries the near-compaction switch as part of the whole
+    /// document. The document a read answered, with the switch stated, is
+    /// set as a whole, the write answers the switch as it is stored, and
+    /// the next read hands it back. The write replaces the document: one
+    /// that leaves the switch out holds no such key afterwards.
+    #[tokio::test]
+    async fn config_set_takes_the_near_compaction_switch_with_the_whole_document() {
+        let llm = Arc::new(SkillResourceScriptLlmClient::default());
+        let (router, _notif_rx, _temp) = test_router_reading_the_config_store(llm).await;
+        let read_document = || async {
+            skill_resource_call(&router, "config/get", serde_json::json!({})).await["config"]
+                .clone()
+        };
+
+        for stated in [false, true] {
+            let mut document = read_document().await;
+            document["compaction"]["near_notice"] = serde_json::json!(stated);
+            let written = skill_resource_call(
+                &router,
+                "config/set",
+                serde_json::json!({ "config": document }),
+            )
+            .await;
+            assert_eq!(
+                written["config"]["compaction"]["near_notice"],
+                serde_json::json!(stated),
+                "the whole-document write answers the switch as it is stored: {}",
+                written["config"]["compaction"]
+            );
+            assert_eq!(
+                read_document().await["compaction"]["near_notice"],
+                serde_json::json!(stated),
+                "a read hands the switch back after a whole-document write"
+            );
+        }
+
+        let mut document = read_document().await;
+        let left_out = document["compaction"]
+            .as_object_mut()
+            .expect("the document has a compaction section")
+            .remove("near_notice");
+        assert_eq!(
+            left_out,
+            Some(serde_json::json!(true)),
+            "the document read holds the switch the last write stated"
+        );
+        skill_resource_call(
+            &router,
+            "config/set",
+            serde_json::json!({ "config": document }),
+        )
+        .await;
+        let replaced = read_document().await;
+        assert_eq!(
+            replaced["compaction"].get("near_notice"),
+            None,
+            "a whole document that leaves the switch out replaces one that stated it: {}",
+            replaced["compaction"]
+        );
+    }
+
     /// `config/patch` declares skill resources, and a session created after
     /// it has the two skill resource tools and reads what is declared under
     /// each named key. A session built before the write keeps the tools it

@@ -6748,6 +6748,45 @@ max_request_bytes = 9000000
         assert_eq!(config.compaction.max_summary_tokens, 2048);
     }
 
+    /// The mixed case: a child document that states the switch and another
+    /// key of the section, over a parent that states the switch the other
+    /// way and tunes a key the child does not state. The child's switch is
+    /// taken, in either direction; its own key is the child's; and the
+    /// section's other keys are replaced together, so the key the parent
+    /// tuned is back at its default.
+    #[test]
+    fn test_compaction_near_notice_stated_with_another_key_takes_both_and_replaces_the_rest() {
+        for (parents, childs) in [(false, true), (true, false)] {
+            let mut config = Config::default();
+            config
+                .merge_toml_str(&format!(
+                    "[compaction]\nnear_notice = {parents}\nrecent_turn_budget = 6\n"
+                ))
+                .expect("the parent document should merge");
+            assert_eq!(config.compaction.recent_turn_budget, 6);
+            config
+                .merge_toml_str(&format!(
+                    "[compaction]\nnear_notice = {childs}\nmax_summary_tokens = 2048\n"
+                ))
+                .expect("the child document should merge");
+
+            assert_eq!(
+                written_near_notice(&config),
+                Some(childs),
+                "the child's switch is taken over its parent's ({parents})"
+            );
+            assert_eq!(
+                config.compaction.max_summary_tokens, 2048,
+                "the child's own key is the child's"
+            );
+            assert_eq!(
+                config.compaction.recent_turn_budget,
+                CompactionRuntimeConfig::default().recent_turn_budget,
+                "a key the parent tuned and the child does not state is back at its default"
+            );
+        }
+    }
+
     #[test]
     fn test_validate_rejects_zero_compaction_max_request_bytes() {
         let config = Config {

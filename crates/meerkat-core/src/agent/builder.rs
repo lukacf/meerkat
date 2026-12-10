@@ -2061,6 +2061,36 @@ mod tests {
         ));
     }
 
+    /// The builder's own default for the near-compaction notice. A builder
+    /// that is told nothing tells the model, `compaction_near_notice(true)`
+    /// states the same, and `compaction_near_notice(false)` withholds the
+    /// notice. The factory always states the choice, so this is the row for
+    /// a host that composes an agent with the builder itself.
+    #[tokio::test]
+    async fn test_builder_tells_near_compaction_unless_told_not_to() {
+        let mut built = Vec::new();
+        for stated in [None, Some(true), Some(false)] {
+            let builder = AgentBuilder::new();
+            let builder = match stated {
+                Some(tell) => builder.compaction_near_notice(tell),
+                None => builder,
+            };
+            let agent = builder
+                .build_standalone(
+                    Arc::new(MockClient),
+                    Arc::new(MockTools),
+                    Arc::new(MockStore),
+                )
+                .await;
+            built.push(agent.tells_compaction_is_near);
+        }
+        assert_eq!(
+            built,
+            vec![true, true, false],
+            "nothing stated, stated on, stated off"
+        );
+    }
+
     /// A resume whose explicit prompt is exactly the newest prompt row the
     /// model reads appends nothing: the transcript stays as it was.
     #[tokio::test]

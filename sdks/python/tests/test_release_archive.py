@@ -373,6 +373,31 @@ def test_a_destination_that_cannot_be_written_is_not_reported_as_the_archive(
     assert isinstance(error.error, OSError)
 
 
+@pytest.mark.skipif(not os.path.exists("/dev/full"), reason="needs /dev/full")
+@pytest.mark.parametrize(
+    "file",
+    [
+        # A short binary stays in the writer's buffer and fails when the file
+        # is closed; a long one fails at a write.
+        "tar-root-member.tar.gz",
+        "zip-root-member.zip",
+        "tar-long-member.tar.gz",
+        "zip-long-member.zip",
+    ],
+)
+def test_a_full_disk_is_not_reported_as_the_archive(file):
+    row = next(r for r in ARCHIVES if r["file"] == file)
+    destination = Path("/dev/full")
+
+    with pytest.raises(_release_archive.ReleaseBinaryWriteError) as excinfo:
+        extract_release_binary(
+            FIXTURES / file, row["kind"], row["binary_name"], destination, row["member_cap"]
+        )
+
+    assert excinfo.value.destination == destination
+    assert excinfo.value.error.errno == errno.ENOSPC
+
+
 def _full_disk(_archive, _archive_ext, _binary_name, destination, _max_bytes):
     raise _release_archive.ReleaseBinaryWriteError(
         destination, OSError(errno.ENOSPC, "No space left on device")
@@ -441,6 +466,33 @@ async def test_a_refusal_is_not_replaced_by_a_staging_directory_that_cannot_be_r
     assert excinfo.value.code == "BINARY_DOWNLOAD_FAILED"
     assert served.asset in excinfo.value.message
     assert "Nothing was installed" in excinfo.value.message
+
+
+@pytest.mark.asyncio
+async def test_the_removal_of_the_staging_directory_is_tried_again(monkeypatch, tmp_path, caplog):
+    # On Windows another program can hold a file that was just written for a
+    # moment. A removal that fails twice and then succeeds leaves nothing
+    # behind and warns of nothing.
+    row = next(r for r in ARCHIVES if r["file"] == "tar-root-member.tar.gz")
+    served = Served(monkeypatch, tmp_path, row)
+    remove = client_module.shutil.rmtree
+    tried: list[str] = []
+
+    def held_twice(path, *args, **kwargs):
+        tried.append(str(path))
+        if len(tried) < 3:
+            raise PermissionError(errno.EACCES, "a file in it is still held", str(path))
+        return remove(path, *args, **kwargs)
+
+    monkeypatch.setattr(client_module.shutil, "rmtree", held_twice)
+
+    with caplog.at_level(logging.WARNING, logger="meerkat.client"):
+        path = await MeerkatClient._download_rkat_rpc_binary()
+
+    assert sha256(Path(path).read_bytes()) == row["binary_sha256"]
+    assert len(tried) == 3 and len(set(tried)) == 1, tried
+    assert served.cache_entries() == [row["binary_name"]], "no staging leftovers"
+    assert [r for r in caplog.records if r.name == "meerkat.client"] == []
 
 
 # -- A host that cannot run the release binary is told so, before any download --

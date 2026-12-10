@@ -119,6 +119,7 @@ _GATEWAY_CASES = {
     ),
     "test_init_protocol_real_gateway.py": (
         "test_reentrant_rpc_from_a_startup_callback_is_refused_at_once",
+        "test_the_gateway_names_its_startup_phases_to_the_init_progress_handler",
     ),
     "test_mob_announcements.py": (
         "test_announcement_sources_round_trip",

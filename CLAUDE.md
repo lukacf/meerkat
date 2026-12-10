@@ -874,8 +874,7 @@ release's product does not depend on (`require_ci_green`):
   a workflow whose `on:` names `pull_request_target` (GitHub blocks that
   event by default in a public repository with no Actions policy that allows
   it, so each run ends as a startup failure with no job; `pull_request` is
-  the event to use; the one workflow still started by it is the lint's one
-  named exception). That configuration may hold no ignore: the lint fails
+  the event to use). That configuration may hold no ignore: the lint fails
   on a `paths` or `ignore` entry in it, and a finding is settled in the
   workflow file. The events of `on:` and the configuration are read as
   lines, so each has one spelling and any other fails: an event as a plain

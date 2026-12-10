@@ -35062,19 +35062,17 @@ macro_rules! meerkat_catalog_machine_dsl {
         // machine: an end told while the runtime is stopped is refused, and
         // nothing tells it again. This arm takes the new start and abandons
         // the held turn's interaction. Abandoned, not finished: no assistant
-        // answer is awaited for it, and the arms that narrate a delegation,
-        // release its result or authorize its effect refuse an abandoned
-        // interaction. The held turn's own end, arriving late, is refused by
-        // `provider_turn_is_exact`, and a replayed start of the held turn is
-        // no fresh turn (`interaction_unique`).
+        // answer is awaited for it. The held turn's own end, arriving late,
+        // is refused by `provider_turn_is_exact`, and a replayed start of the
+        // held turn is no fresh turn (`interaction_unique`).
         //
-        // Two states stay refused as before. While a worker of the held
-        // interaction may start or is running, abandoning the interaction
-        // would mean cancelling the work the user asked for
-        // (`AbandonLiveInteractionWithDelegationCancellation`), which a turn
-        // start does not decide. And an interaction other than the held
-        // turn's own that is active on the channel is not this arm's to
-        // replace; the invariant
+        // Two states stay refused as before. A held turn whose interaction
+        // carries a delegation is not superseded: abandoning that
+        // interaction would cancel or leave behind work the user asked for
+        // (`AbandonLiveInteractionWithDelegationCancellation` decides the
+        // first), which a turn start does not decide. And an interaction
+        // other than the held turn's own that is active on the channel is
+        // not this arm's to replace; the invariant
         // `live_provider_turn_occupancy_has_exact_interaction` excludes that
         // state, and the guards on the held turn's interaction restate it
         // here so that the arm reads no absent value on its own terms.
@@ -35116,20 +35114,10 @@ macro_rules! meerkat_catalog_machine_dsl {
                     == self.live_provider_interaction_by_turn.get_cloned(
                         self.live_provider_turn_by_channel.get_cloned(channel_id).get("value"))
             }
-            guard "held_interaction_has_no_live_worker" {
+            guard "held_interaction_has_no_delegation" {
                 !self.live_delegation_operation_by_interaction.contains_key(
                     self.live_provider_interaction_by_turn.get_cloned(
                         self.live_provider_turn_by_channel.get_cloned(channel_id).get("value")).get("value"))
-                || (self.live_delegation_worker_phase_by_operation.get_copied(
-                        self.live_delegation_operation_by_interaction.get_cloned(
-                            self.live_provider_interaction_by_turn.get_cloned(
-                                self.live_provider_turn_by_channel.get_cloned(channel_id).get("value")).get("value")).get("value"))
-                        != Some(LiveDelegationWorkerPhase::Running)
-                    && self.live_delegation_worker_phase_by_operation.get_copied(
-                        self.live_delegation_operation_by_interaction.get_cloned(
-                            self.live_provider_interaction_by_turn.get_cloned(
-                                self.live_provider_turn_by_channel.get_cloned(channel_id).get("value")).get("value")).get("value"))
-                        != Some(LiveDelegationWorkerPhase::StartAuthorized))
             }
             update {
                 // First, while the channel still names the held turn.

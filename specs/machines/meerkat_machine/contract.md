@@ -18517,7 +18517,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `channel_holds_a_provider_turn`
   - `held_turn_has_an_interaction`
   - `no_other_interaction_is_active`
-  - `held_interaction_has_no_live_worker`
+  - `held_interaction_has_no_delegation`
 - Emits: `LiveProviderTurnStarted`, `LiveHeldProviderTurnAbandoned`
 - To: `Idle`
 
@@ -18533,7 +18533,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `channel_holds_a_provider_turn`
   - `held_turn_has_an_interaction`
   - `no_other_interaction_is_active`
-  - `held_interaction_has_no_live_worker`
+  - `held_interaction_has_no_delegation`
 - Emits: `LiveProviderTurnStarted`, `LiveHeldProviderTurnAbandoned`
 - To: `Attached`
 
@@ -18549,7 +18549,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `channel_holds_a_provider_turn`
   - `held_turn_has_an_interaction`
   - `no_other_interaction_is_active`
-  - `held_interaction_has_no_live_worker`
+  - `held_interaction_has_no_delegation`
 - Emits: `LiveProviderTurnStarted`, `LiveHeldProviderTurnAbandoned`
 - To: `Running`
 

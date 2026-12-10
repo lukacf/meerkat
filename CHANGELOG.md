@@ -630,12 +630,9 @@ them.
   arriving: the earlier turn is abandoned, its end is refused if it still
   arrives, and the channel goes on taking turns. One warning in the log names
   the channel when this happens. Earlier releases with the GPT Live channel
-  are affected. Not covered: a request the earlier turn had handed off and
-  that no worker had taken up is not run (it was not run before either,
-  since its turn never ended), and the user is not told; and while a worker
-  for the earlier turn is starting or running, the new turn's start is still
-  refused as before, because abandoning that turn would cancel work the user
-  asked for.
+  are affected. Not covered: an earlier turn that had already handed off a
+  request is not replaced, and while it is recorded as open the start of a
+  later turn is still refused as before.
 
 - A job's end is no longer told to the operations registry of a
   registration its session no longer has, and that registry no longer

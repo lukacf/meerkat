@@ -2468,3 +2468,118 @@ async fn nested_reporter_uses_the_reloaded_middle_members_published_registry() {
     })
     .await;
 }
+
+/// Degrade the member `pair` seats under its owner's session: one commit of
+/// the seated member's own session fails, its registration asks for a
+/// reload, and the store takes that session's commits again.
+async fn degrade_the_seated_member(pair: &ReportingSessions) {
+    pair.mob.store.fail_commit(&pair.reporter_session, true);
+    pair.send_reporter("degrade the seated member")
+        .await
+        .expect("the delivery before the degradation is admitted");
+    wait_until(
+        "the seated member's registration asks for a reload",
+        Duration::from_secs(10),
+        || async {
+            pair.mob
+                .adapter
+                .durability_reload_required(&pair.reporter_session)
+                .await
+                .is_some()
+        },
+    )
+    .await;
+    pair.mob.store.fail_commit(&pair.reporter_session, false);
+}
+
+/// A member seated under another member's session is degraded by a failed
+/// commit of its own session, and the store takes commits again. Its reload
+/// answers, its registration no longer asks for one, and it is served on
+/// the SAME session, its work reporting to the session it is seated under.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_degraded_member_seated_under_another_members_session_is_reloaded_and_served() {
+    let pair = ReportingSessions::seated().await;
+    let owner = pair
+        .mob
+        .adapter
+        .ops_lifecycle_registry_if_current_registration(&pair.stranded_registration)
+        .await
+        .expect("the owner's registry");
+    degrade_the_seated_member(&pair).await;
+
+    let reloaded = tokio::time::timeout(
+        Duration::from_secs(15),
+        pair.mob.handle.reload_member_registration(&pair.reporter),
+    )
+    .await
+    .expect("the reload settles");
+    let outcome = match reloaded {
+        Ok(outcome) => outcome,
+        Err(error) => panic!(
+            "the reload of a degraded member seated under another member's session answered \
+             {error:?}"
+        ),
+    };
+    assert_eq!(outcome.disposition, MemberReloadDisposition::Discarded);
+    assert_eq!(
+        outcome.session_id, pair.reporter_session,
+        "the reload keeps the SAME session"
+    );
+    assert!(
+        pair.mob
+            .adapter
+            .durability_reload_required(&pair.reporter_session)
+            .await
+            .is_none(),
+        "the reloaded registration asks for no reload"
+    );
+
+    let reported = reporter_progress(owner.as_ref(), &pair.reporter_session);
+    pair.send_reporter("the seated member after its reload")
+        .await
+        .expect("a delivery to the reloaded member is admitted");
+    pair.wait_for_reporter_prompt("the seated member after its reload")
+        .await;
+    assert!(
+        reporter_progress(owner.as_ref(), &pair.reporter_session) > reported,
+        "the reloaded member's work reports to the registry of the session it is seated under"
+    );
+    assert_eq!(
+        pair.reporting().await,
+        vec![pair.reporter.clone()],
+        "the reloaded member still reports to its owner's session"
+    );
+}
+
+/// A member seated under another member's session is degraded by a failed
+/// commit of its own session, and the store takes commits again. Its
+/// retirement answers, it leaves the roster, and the member that seated it
+/// is still served.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_degraded_member_seated_under_another_members_session_is_retired() {
+    let pair = ReportingSessions::seated().await;
+    degrade_the_seated_member(&pair).await;
+
+    let retired = tokio::time::timeout(
+        Duration::from_secs(30),
+        pair.mob.handle.retire(pair.reporter.clone()),
+    )
+    .await
+    .expect("the retirement settles");
+    if let Err(error) = retired {
+        panic!(
+            "the retirement of a degraded member seated under another member's session \
+             answered {error:?}"
+        );
+    }
+    wait_until(
+        "the retired member left the roster",
+        Duration::from_secs(10),
+        || async { matches!(pair.mob.handle.get_member(&pair.reporter).await, Ok(None)) },
+    )
+    .await;
+    pair.mob
+        .send(0, "the owner after the retirement")
+        .await
+        .expect("the member that seated it is served after the retirement");
+}

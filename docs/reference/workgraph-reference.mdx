@@ -1376,10 +1376,36 @@ schedule on it or retarget one to it`.
 - **A store without hosting claims.** It stops none of `rkat-rpc`,
   `rkat-rest` and `rkat-mcp`: they deliver there; only the host of an `rkat`
   run refuses such a store, and states it.
+- **A deadline with a part below the millisecond.** The timer of a wait is
+  due at its deadline rounded down to the millisecond, and the wait counts
+  as due at its deadline rounded up, so a timer run that reads the clock
+  inside the deadline's own millisecond finds no wait due and completes: the
+  wait stays `waiting` with no wake owed, although it is stored and nothing
+  stalled, until its condition is met, or until a host starts or another
+  wait schedule of the same store runs and times it out. On one host this
+  left 2 of 300 such waits waiting on a release build with in-memory stores
+  and none of 300 over SQLite stores; no other host was measured. Until
+  this is repaired (it applies from 0.9.20), send `deadline_at` at
+  whole-millisecond precision, which is not affected, and read the item
+  when a wait still reads `waiting` after its `deadline_at`.
+- **A timer that runs before its wait is stored.** `workgraph_wait` arms
+  the wait's timer and then stores the wait, so a `deadline_at` only
+  milliseconds ahead, or a stall of the process between the two steps that
+  lasts past the deadline, lets the timer's one run complete first: the call
+  still returns its receipt, and the wait stays `waiting` with no wake owed
+  until its condition is met, or until a host starts or another wait
+  schedule of the same store runs and times it out, later than its
+  deadline. Until this is repaired (it applies from 0.9.20, the first
+  release with waits), open no wait with a deadline only milliseconds ahead
+  and read the item when a wait still reads `waiting` after its
+  `deadline_at`; where the timer was deleted before the wait was stored, a
+  host that binds an agent refuses the wait's wakes, as the limit of a timer
+  that is gone says below.
 - **A timer that is gone, on a host that binds an agent.** A caller's door
   deletes no timer, and the host's own pass deletes one only when its wait
-  owes no wake any more; a host's own call on its schedule service can
-  delete one earlier. A host
+  owes no wake any more or, for a timer that has run, when the store holds
+  no wait under its name (the limit above); a host's own call on its
+  schedule service can delete one earlier. A host
   whose session
   host binds an agent onto its scheduled sessions judges a session's wake by
   the wait's timer schedule; a wait whose timer was deleted has no schedule
@@ -2366,7 +2392,7 @@ operation.
 The Memory store and the SQLite store serve orders. A store that does not
 answers every order tool `capability_unavailable`.
 
-On main after 0.9.21, a SQLite list that names a party filters candidate
+In 0.9.22, a SQLite list that names a party filters candidate
 orders before decoding them. The decoded parties still decide which orders
 match; visibility and stored data are unchanged. An incompatible order
 that the filter excludes cannot break the list. Errors in candidate rows,
@@ -3536,7 +3562,7 @@ get, pending, accept, decline, close and list for orders, plus
 is not enough. A host callback with the same name as a missing native tool
 does not substitute for it.
 
-On main after 0.9.21 the model must also be shown at least one of the nine
+In 0.9.22 the model must also be shown at least one of the nine
 order tools. Two facts of the build are read for that:
 
 - **The build's own tool policy.** A profile's `tools.deny` or a launch's
@@ -3556,7 +3582,7 @@ has none of them. A build that mounts the eight tools named above and shows
 the model at least one of the nine is matched as before, and its session is
 told as the rest of this section says.
 
-Version 5 of the skill (on main after 0.9.21) bounds repeated reads. An offerer reads its
+Version 5 of the skill (in 0.9.22) bounds repeated reads. An offerer reads its
 order again when it is told of it or asked about it. An acceptor reads the
 offers made to it (`workgraph_order_pending`) once when its turn begins and
 when a party tells it of an order. Neither read is made in a loop: an offer

@@ -367,7 +367,7 @@ and `decisionsDecide(decisionId, {approve, presentedDigest, reason,
 attestation})`. Each resolves to the gateway's result object.
 
 ```typescript
-import { Meta } from "@rkat/meta-sdk";
+import { DecisionPresentation, Meta } from "@rkat/meta-sdk";
 
 const rt = await Meta.builder()
   .mob("config/mob.toml")
@@ -402,14 +402,12 @@ await mob.decisionsDecide(decisionId, {
     scope: "chat-session-1",
     eventRef: "chat:event-1",
     observedAtMs,
-    presentation: {
-      audience: { kind: "approver", approver_id: decision.approver_id },
-      subject_digest: subjectDigest,
-      parts_shown: rendering.parts,
-      channel_ref: "chat:owners",
-      message_ref: "chat:message-1",
-      at_ms: shownAtMs,
-    },
+    presentation: DecisionPresentation.fromRendering(rendering, {
+      audience: { kind: "approver", approverId: decision.approver_id },
+      channelRef: "chat:owners",
+      messageRef: "chat:message-1",
+      atMs: shownAtMs,
+    }),
   },
 });
 ```
@@ -418,12 +416,80 @@ The approver map of `config/access.toml` lists `U123` on the `chat` ingress
 for the decision's approver id. An attested decide is accepted only for a
 decision that was presented to its approver: by the `presentation` the
 attestation carries, as here; by one recorded before with
-`decisionsPresent(decisionId, presentation)`, which takes the same object;
+`decisionsPresent(decisionId, presentation)`, which takes the same value;
 or by the gateway's own showing to the stdio operator (its `presented`
 notice), where the approver map lists the operator for that approver id.
-With none of these, the decide is refused `presentation_incomplete`. The
-keys of a presentation are the gateway's own (snake_case) and are listed
-under [`meta/decisions/decide`](/api/rpc#meta%2Fdecisions%2Fdecide).
+With none of these, the decide is refused `presentation_incomplete`.
+
+### Typed presentations
+
+A `DecisionPresentation` says what the host showed. It is built from a
+`DecisionPresentationOptions` object in camelCase: the `audience`
+(`{ kind: "approver", approverId }` or `{ kind: "reviewer", reviewer }`), the
+`subjectDigest`, the `partsShown` (each `{ index, count, partDigest }`), the
+`channelRef`, the `messageRef` and the time `atMs`, with the two options
+`maxPartBytes` and `link` (`{ reference, servedDigest }`), which are left out
+of the request when they are not given or `null`. `toDict()` returns the
+request object the gateway reads, in the gateway's own snake_case names; they
+are listed under [`meta/decisions/decide`](/api/rpc#meta%2Fdecisions%2Fdecide).
+
+`DecisionPresentation.fromRendering(rendering, { audience, channelRef,
+messageRef, atMs, link })` builds the presentation of a rendering that was
+shown whole, from the answer of `decisionsRendering`. The answer's
+`subject_digest`, its `max_part_bytes` and its `parts` are carried over as
+they are, and none of the three is taken beside the answer, so they cannot
+disagree with what was read. It adds nothing to the answer: one that holds no
+part builds a presentation that shows none. For a summary that showed no
+part, build the presentation with the constructor, `partsShown: []` and its
+`link`.
+
+The typed value is checked when it is built, before anything is sent, and
+cannot be changed afterwards. Each fault is a `TypeError` whose message
+begins with the member at fault as a camelCase path from the presentation,
+such as `partsShown[0].partDigest`; for a value `fromRendering` read it is
+the answer's own member under `rendering`, such as
+`rendering.parts[1].part_digest`. Refused are a member that is missing,
+unknown or of the wrong type; an integer outside the range the request
+carries; a digest that is not `sha256:` and 64 lowercase hex digits; an empty
+`approverId`, `reviewer`, `channelRef`, `messageRef` or link `reference` (a
+text of spaces is not empty); and a `maxPartBytes` of `0`.
+
+A time above 2^53 - 1 milliseconds (`Number.MAX_SAFE_INTEGER`) cannot be
+given as a number, so `atMs` stops there. That is the bound of a JavaScript
+number, not a rule of the gateway; the Python form takes the gateway's whole
+range.
+
+Everything else is the gateway's to say, and it answers with an `RpcError`
+(`-32602`). The length and the characters of a text, and the form of a
+reviewer's principal key, are refused with no `data` and a message such as
+`invalid decision request: invalid reference`. A presentation that does not
+count for the held decision (another audience, another digest, parts that are
+not the rendering's, a time of `0`) is refused with the decision's own
+refusal in the error's data:
+
+```typescript
+import { RpcError } from "@rkat/meta-sdk";
+
+type Refused = { kind?: string; decision_refusal?: { kind: string } };
+
+try {
+  await mob.decisionsPresent(decisionId, presentation);
+} catch (error) {
+  const data = error instanceof RpcError ? (error.data as Refused | undefined) : undefined;
+  if (data?.kind !== "decision_refused") throw error;
+  console.log(data.decision_refusal?.kind); // presentation_incomplete, wrong_audience, ...
+}
+```
+
+A record in the gateway's own request shape is accepted as before by
+`decisionsPresent` and as a `DecisionAttestation`'s `presentation`. It is
+sent as it is, with none of these checks. The calls take the typed path for
+an instance of `DecisionPresentation` only: a camelCase object that was not
+passed through its constructor is such a record, and the gateway refuses its
+members. `DecisionAttestation.presentation` is therefore a
+`DecisionPresentation` or a record: code that reads it back from an
+attestation it built narrows it first (`presentation instanceof
+DecisionPresentation`).
 
 `decisionIngresses` declares the ingresses as `runtime_options.decisions`.
 `MetaRuntime.onDecisionNotice(handler)` receives each `meta/decisions/notice`.
@@ -550,7 +616,7 @@ retiring or deleted identity, or gateway shutdown) rejects with the typed
 
 ## Token usage on completion events
 
-The typed `usage` fields below are on main, after Meta 0.9.21. The 0.9.21 SDK does not expose them on its typed completion events, even when the gateway sends `usage` on the wire.
+The typed `usage` fields below are in Meta 0.9.22. The 0.9.21 SDK does not expose them on its typed completion events, even when the gateway sends `usage` on the wire.
 
 The `usage` of `run_completed` is the session's total to date, not this
 run's share, and the `usage` of `turn_completed` is one model call's
@@ -1251,11 +1317,11 @@ could not be stored, the record write stands and the result's
 `reviewByNotStored` says why, with `reviewByNotStoredKind` as its token (the
 [RPC reference](/api/rpc#review-by-times) lists the tokens).
 
-A record of a shared scope is retired with `handle.forgetAgentMemoryInScope({ kind: "mob", key: mobId }, memoryId, { realm })` (or `{ kind: "realm" }`), and the content of a retired record is blanked for good with `handle.purgeAgentMemory({ kind: "identity", key: identity }, memoryId, { realm })`, which answers `{ memoryId, purged, purgedIds }`. The memory steward's write limit is `agentMemory({ steward: { writeScopes: "all" | "identity" | "own_identity" } })`. On main after 0.9.21, a deployment's guidance to a memory stage is `agentMemory({ distiller: { guidance: "..." }, steward: { guidance: "..." } })`. See [Removing and purging records](/concepts/memory#removing-and-purging-records), [Where the memory steward writes](/concepts/memory#where-the-memory-steward-writes) and [Deployment guidance for the distiller and the steward](/concepts/memory#deployment-guidance-for-the-distiller-and-the-steward).
+A record of a shared scope is retired with `handle.forgetAgentMemoryInScope({ kind: "mob", key: mobId }, memoryId, { realm })` (or `{ kind: "realm" }`), and the content of a retired record is blanked for good with `handle.purgeAgentMemory({ kind: "identity", key: identity }, memoryId, { realm })`, which answers `{ memoryId, purged, purgedIds }`. The memory steward's write limit is `agentMemory({ steward: { writeScopes: "all" | "identity" | "own_identity" } })`. In 0.9.22, a deployment's guidance to a memory stage is `agentMemory({ distiller: { guidance: "..." }, steward: { guidance: "..." } })`. See [Removing and purging records](/concepts/memory#removing-and-purging-records), [Where the memory steward writes](/concepts/memory#where-the-memory-steward-writes) and [Deployment guidance for the distiller and the steward](/concepts/memory#deployment-guidance-for-the-distiller-and-the-steward).
 
-On main after 0.9.21, the records of an identity that an open usage-audit verdict stands against are read in pages with `handle.listAgentMemoryVerdicts(identity, { cursor, limit, realm })`, which answers `{ records, nextCursor }` (each record whole, with its `usage` and its open `verdicts`), and a record is answered as kept with `handle.keepAgentMemory(identity, recordId, { reason, resolver, realm })`, which answers `{ recordId, memoryId, kept, settled, notApplied }`. A keep recorded as the member's (`resolver: "member"`) is not applied while what that identity writes is held for review: `kept` is `false`, nothing is settled and `notApplied` is `{ kind, reason }` (`kind` is `"writes_held"`; the kinds may grow, and a keep with a `kind` you do not know was not applied either). See [Usage-audit verdicts](/concepts/memory#usage-audit-verdicts).
+In 0.9.22, the records of an identity that an open usage-audit verdict stands against are read in pages with `handle.listAgentMemoryVerdicts(identity, { cursor, limit, realm })`, which answers `{ records, nextCursor }` (each record whole, with its `usage` and its open `verdicts`), and a record is answered as kept with `handle.keepAgentMemory(identity, recordId, { reason, resolver, realm })`, which answers `{ recordId, memoryId, kept, settled, notApplied }`. A keep recorded as the member's (`resolver: "member"`) is not applied while what that identity writes is held for review: `kept` is `false`, nothing is settled and `notApplied` is `{ kind, reason }` (`kind` is `"writes_held"`; the kinds may grow, and a keep with a `kind` you do not know was not applied either). See [Usage-audit verdicts](/concepts/memory#usage-audit-verdicts).
 
-On main after 0.9.21, who decides the steward's promotion gates and how long one stays open is `agentMemory({ steward: { promotionGate: { requestedApprover: "archivist", approvalTimeoutMs: 1_800_000 } } })`, and `handle.pendingAgentMemoryPromotions({ realm })` lists the promotions that wait, each with its gate (`requestedApprover`, `deadlineAtMs`), the steward's rationale and the source whole. The texts are untrusted content: show them as data. See [Promotion gates](/concepts/memory#promotion-gates).
+In 0.9.22, who decides the steward's promotion gates and how long one stays open is `agentMemory({ steward: { promotionGate: { requestedApprover: "archivist", approvalTimeoutMs: 1_800_000 } } })`, and `handle.pendingAgentMemoryPromotions({ realm })` lists the promotions that wait, each with its gate (`requestedApprover`, `deadlineAtMs`), the steward's rationale and the source whole. The texts are untrusted content: show them as data. See [Promotion gates](/concepts/memory#promotion-gates).
 
 ## Type definitions
 
@@ -2410,7 +2476,7 @@ The builder exposes no `roleMigrations(...)` setter and sends no `role_migration
 
 The builder forwards `consoleConfig(path)` as `runtime_options.console_config_path`, which lets the bundled console consume the same `console_config` contract projected by `/console/experience`. The console default is fail-closed: with neither `auth(...)` nor `consoleAuthRequired(false)` the gateway trusts no signing key and refuses every console request with 401 (it logs a startup warning naming this). `consoleAuthRequired(false)` is the explicit opt-out; use it only for a local or host-protected console. The Python twin is `.console_auth_required(False)`.
 
-After 0.9.21, `consoleLog({ retentionMs })` declares how long the console log keeps the frames retention removes (`runtime_options.console_log.retention_ms`, a whole number of milliseconds, at least 3600000): the gateway removes older frames and keeps send records, private replies, agent lifecycle records and app locators however old. Without the call nothing is sent and the log keeps every frame. See [Console log retention](/reference/configuration#console-log-retention). The Python twin is `.console_log(retention_ms=N)`.
+In 0.9.22, `consoleLog({ retentionMs })` declares how long the console log keeps the frames retention removes (`runtime_options.console_log.retention_ms`, a whole number of milliseconds, at least 3600000): the gateway removes older frames and keeps send records, private replies, agent lifecycle records and app locators however old. Without the call nothing is sent and the log keeps every frame. See [Console log retention](/reference/configuration#console-log-retention). The Python twin is `.console_log(retention_ms=N)`.
 
 `DurableAgentSpec` carries the two per-identity knobs the Rust type deserializes: `runtimeModeOverride` (`"autonomous_host"` or `"turn_driven"`; `null` defers to the profile's `runtime_mode`, whose meerkat default is `autonomous_host`) and `initialMessage` (the first turn a fresh `autonomous_host` member runs on: a string or `DispatchContentBlock[]`, Rust `ContentInput`; `null` leaves meerkat's fallback spawn prompt). Both are omitted from the roster payload when unset. `durableAgentSpecToDict` and `parseDurableAgentSpec` translate them (`runtime_mode_override`, `initial_message`). The Python twins are `runtime_mode_override` and `initial_message` on `DurableAgentSpec`.
 

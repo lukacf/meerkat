@@ -3521,8 +3521,7 @@ that asked for the change withdraws it, and so does the host's operator on
 the stdio gateway, for any held change. A requester's own change that has
 ended answers `decision_closed` with its `state`. Another requester's
 change, named by its operation id, answers `decision_not_found` whatever
-became of it, to every caller but the host's operator: on main after Meta
-0.9.21 whose the change is is asked before anything of its decision is
+became of it, to every caller but the host's operator: in Meta 0.9.22 whose the change is is asked before anything of its decision is
 read. In 0.9.15 through 0.9.21 such a withdrawal answered `decision_closed`
 with the state, or the kind of the refusal the change ended with, once the
 change had ended, and `decision_not_found` while it was still held. Whose
@@ -4287,7 +4286,7 @@ labels, so a rule about a role or a label holds for an agent no member is
 seated for as it holds for a seated one. A read-only Console refuses the
 changes.
 
-On main after Meta 0.9.21, the Console's `meta/capabilities` list accounts
+In Meta 0.9.22, the Console's `meta/capabilities` list accounts
 for scoped allow rules when it advertises `get`, `tools`, `update`,
 `archive`, `unarchive`, `remove` and `adopt`. In 0.9.21 the list could omit
 a method even when a direct call on the selected agent was allowed. The
@@ -4302,7 +4301,7 @@ no agent, for one) is listed the change, and each such call is answered as
 for a name no agent holds, as said above. See
 [What gets enforced](/concepts/access-control#what-gets-enforced).
 
-On main after Meta 0.9.21, the four methods that name no agent (`list`,
+In Meta 0.9.22, the four methods that name no agent (`list`,
 `directory`, `operation` and `withdraw`) are served, for the mob a request
 is for, to a caller who holds `agent.view` on some agent of that mob as far
 as the rules tell: by a rule with no resource selector, or by an allow rule
@@ -5091,7 +5090,7 @@ This operational method is served over SDK/stdin, not `POST /console/rpc`.
 `allowed_with_audit`, `pending_approval`, or `safe_draft`; `pending_id` and
 `fallback_reason` are nullable.
 
-On main after Meta 0.9.21, a candidate launch (`mob_composition.authority =
+In Meta 0.9.22, a candidate launch (`mob_composition.authority =
 "candidate"`) refuses this method in every risk tier, before its params are read, with `-32047`
 `candidate_launch`: the record of an evaluation is the authoritative
 launch's to make, so send the evaluation there. In 0.9.21 a candidate
@@ -5426,7 +5425,7 @@ not a rejection.
 
 List all pending gated actions awaiting approval.
 
-On main after Meta 0.9.21, on a candidate launch this list
+In Meta 0.9.22, on a candidate launch this list
 and `meta/gating/audit` show the stored gating state as it is. A candidate
 applies no deadline, so a request whose deadline has passed is still listed,
 with no timeout row in the audit, until the authoritative launch applies it.
@@ -6351,7 +6350,7 @@ Blank the content of one retired (tombstoned) record, for good. The record must 
 
 ### `meta/agent_memory/verdicts`
 
-`verdicts` and `keep` below are stdio gateway methods on main after Meta 0.9.21, not Console RPC methods.
+`verdicts` and `keep` below are stdio gateway methods in Meta 0.9.22, not Console RPC methods.
 
 List the records of an identity's scope that an open usage-audit verdict stands against. The memory steward's usage audit queues a `dead_weight` verdict on a record that was put into turns while no reply depended on it; a verdict stays open until its record is updated or forgotten, or its keeper answers `keep` (see [Usage-audit verdicts](/concepts/memory#usage-audit-verdicts)). The records come in pages, the one that has waited longest first, each whole with its usage figures and its open verdicts. The call marks no recall on a record it lists, and it names an identity's scope whether or not the identity is still registered. It is a host call: the stdio gateway serves it and the Console does not; a member reads its own records with the `verdicts` action of its `memory` tool. Advertised in `meta/capabilities` when the provider keeps such verdicts.
 
@@ -6403,7 +6402,7 @@ A keep recorded as the member's (`resolver: "member"`) follows the rule of that 
 
 ### `meta/agent_memory/pending_promotions`
 
-`pending_promotions` below is a stdio gateway method on main after Meta 0.9.21, not a Console RPC method.
+`pending_promotions` below is a stdio gateway method in Meta 0.9.22, not a Console RPC method.
 
 List the promotions into shared memory that wait on a gating decision, oldest first, each with the gate it waits on and the source it would publish (see [Promotion gates](/concepts/memory#promotion-gates)). A gate's own text names little more than a note's title; this read gives the host that decides the steward's promotion gates what it takes to judge one. It is served over SDK/stdin and through `UnifiedRuntime::pending_agent_memory_promotions`, not on `POST /console/rpc` (the Console reviews the same queue in its Memory panel), and no agent reaches it. Advertised in `meta/capabilities`, after the methods earlier releases named, when the memory provider keeps gated promotions (the bundled SQLite store does).
 

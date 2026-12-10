@@ -376,7 +376,9 @@ deferred schemas:
   it answers `access_denied`.
 - `tool_catalog_load {names: [...]}`. Accepted names become callable at the
   next boundary. Rejections: `unknown_key`, `not_deferred_eligible`,
-  `not_filterable`, `temporarily_unavailable`.
+  `not_filterable`, `temporarily_unavailable`, `held_by_another_source` (the
+  session holds a load of that name from another source: the name cannot be
+  loaded in this session, do not retry it).
 
 A deferred tool called before it is loaded fails `access_denied` ("Tool
 '<name>' is not allowed by policy"). Both control tools are read-only.

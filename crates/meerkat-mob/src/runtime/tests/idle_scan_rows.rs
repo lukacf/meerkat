@@ -1272,7 +1272,15 @@ async fn a_member_of_another_mob_seated_under_a_members_session_is_unknown() {
 
     let observed = scene
         .observed_when("unknown by another mob's member", |observed| {
-            observed.unread.owned_mob_members_unread == 1 && observed.accounted.is_none()
+            // An attempt whose read of a member was not available, or whose
+            // two passes differ, names a second cause beside this one for
+            // that observation. Wait for the settled state this row
+            // asserts: the seated member is the only unknown, and the
+            // released read answers idle.
+            observed.unread.owned_mob_members_unread == 1
+                && observed.accounted.is_none()
+                && causes_of(observed) == [MobUnknownCause::OwnedMobMembersUnread]
+                && observed.is_idle()
         })
         .await;
     eprintln!("ROW another mob's member is seated under a member's session: {observed:?}");
@@ -1354,7 +1362,14 @@ async fn the_second_word_leaves_out_the_members_a_session_seats_in_every_phase()
         .expect("register the other mob's member");
     let seating = scene
         .observed_when("busy by a member being seated", |observed| {
+            // An observation whose two passes differ, or one that saw work
+            // of the session's own in a pass, also counts one member with
+            // work. Wait for the settled state this step asserts: the only
+            // work is the member being seated, and the second word stands
+            // idle.
             observed.accounted.member_work == 1
+                && observed.accounted.member_work_seating_only == 1
+                && observed.without_seated_members(0).standing() == MobStanding::Idle
         })
         .await;
     eprintln!("ROW a member being seated: {}", words(&seating));
@@ -1372,7 +1387,15 @@ async fn the_second_word_leaves_out_the_members_a_session_seats_in_every_phase()
         .expect("the other mob's member is seated");
     let seated = scene
         .observed_when("unknown by a seated member", |observed| {
-            observed.unread.owned_mob_members_unread == 1 && observed.accounted.is_none()
+            // An attempt whose read of a member was not available, or whose
+            // two passes differ, names a second cause beside this one for
+            // that observation. Wait for the settled state this step
+            // asserts: the seated member is the only unknown, and the
+            // second word stands idle.
+            observed.unread.owned_mob_members_unread == 1
+                && observed.accounted.is_none()
+                && causes_of(observed) == [MobUnknownCause::OwnedMobMembersUnread]
+                && observed.without_seated_members(0).standing() == MobStanding::Idle
         })
         .await;
     eprintln!("ROW the member seated: {}", words(&seated));

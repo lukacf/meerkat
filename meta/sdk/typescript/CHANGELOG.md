@@ -2,6 +2,90 @@
 
 ## Unreleased
 
+### Added
+
+- `DecisionPresentation`: what a host showed of a durable decision, as a
+  typed value built from a camelCase `DecisionPresentationOptions` (with the
+  types `DecisionAudience`, `DecisionApproverAudience`,
+  `DecisionReviewerAudience`, `DecisionCanonicalPart` and
+  `DecisionPresentationLink`). `MobHandle.decisionsPresent` and
+  `DecisionAttestation.presentation` take it beside the record they took
+  before; `toDict()` gives the request object in the gateway's snake_case
+  names.
+  - `DecisionPresentation.fromRendering(rendering, { audience, channelRef,
+    messageRef, atMs, link })` builds the presentation of a rendering that
+    was shown whole from the answer of `decisionsRendering` (its second
+    argument is a `DecisionRenderingShown`). The answer's `subject_digest`,
+    `max_part_bytes` and `parts` are carried over as they are, and none of
+    the three is taken beside the answer. It adds nothing: an answer that
+    holds no part builds a presentation that shows none.
+  - The value is checked when it is built, before anything is sent, and
+    cannot be changed afterwards. Each fault is a `TypeError` whose message
+    begins with the member at fault: a member that is missing, unknown or
+    of the wrong type, an integer outside the range the request carries, a
+    digest that is not `sha256:` and 64 lowercase hex digits, an empty
+    `approverId`, `reviewer`, `channelRef`, `messageRef` or link
+    `reference`, and a `maxPartBytes` of `0`.
+  - `atMs` stops at `Number.MAX_SAFE_INTEGER` (2^53 - 1): a later time
+    cannot be given as a number. That is the bound of a JavaScript number,
+    not a rule of the gateway.
+  - The gateway decides the rest, as before, and answers with an `RpcError`:
+    the length and the characters of a text, the form of a reviewer's
+    principal key, and whether the presentation counts for the held decision
+    (`data.decision_refusal.kind`).
+  - A record is sent as it is, with none of these checks. The calls take
+    the typed path for an instance of `DecisionPresentation` only: a
+    camelCase object that was not passed through its constructor is a
+    record, and the gateway refuses its members.
+- `MetaBuilder.onInitProgress(handler)`, with the types `InitProgress` and
+  `InitProgressHandler`: a host observes the gateway's startup phases while
+  `connect()` waits. The handler is called once for each
+  `meta/init_progress` phase the gateway names (`storage`,
+  `owner_publication`, `prepare`, `roster`, `register_owners`, `activate`,
+  `restore`, `schedules`, `serve`, and `cleanup` before a failed settlement)
+  with an `InitProgress` holding `initId` and `phase` as the gateway sent
+  them. Calls come in the gateway's order, all before `connect()` resolves
+  or rejects.
+  - The handler only observes. Its return value is ignored, and what it
+    throws, or a promise it returns that rejects, is reported with
+    `console.warn` and dropped. The gateway asks for no answer to a progress
+    line, so it never waits for the handler itself.
+  - Keep it short: a handler that blocks holds up the process's event loop.
+    That loop also runs the provider callbacks the gateway makes during
+    startup, so one that arrives meanwhile starts only when the handler
+    returns, while the gateway's bound on it keeps running. It also notices
+    `initDeadline`: a deadline that passes meanwhile is noticed when the
+    handler returns, and an init that has settled by then is reported as it
+    settled, not as `InitOutcomeUnknownError`.
+  - If the wait ends with `InitOutcomeUnknownError`, the error's `lastPhase`
+    is the last phase the handler was given.
+  - `null` removes it. A config written by hand takes the same value as the
+    optional `initProgressHandler`, and `connect()` refuses a value that is
+    no function before it starts a gateway.
+  - An older gateway that answers `meta/init` once sends no phases, so the
+    handler is never called.
+
+### Changed
+
+- `DecisionAttestation.presentation` is typed
+  `DecisionPresentation | Record<string, unknown>`. Passing a record is
+  unchanged, and nothing changes at run time. Code that reads `presentation`
+  back from an attestation it built narrows it first, for example with
+  `presentation instanceof DecisionPresentation`: under `strict` the
+  compiler refuses the read of a record member without that.
+
+### Fixed
+
+- `initDeadline(ms)` no longer fails an init that the gateway settled while
+  the process's event loop was busy. The deadline is noticed on that loop.
+  Held by blocking work in an I/O callback or what follows one (or by an
+  `onInitProgress` handler), the loop noticed it late, after the settlement
+  line had arrived, and `connect()` still rejected with
+  `InitOutcomeUnknownError` and asked the gateway to shut down. A settlement
+  that is waiting to be read when the deadline is noticed is now reported as
+  it settled, `ready` or `failed`. Work that held the thread from a timer
+  callback did not show the old behaviour.
+
 ## 0.9.22
 
 ### Added

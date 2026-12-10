@@ -131,8 +131,11 @@ The catalog defaults are `gpt-6-astra` (OpenAI, and the global default) and
 0.9.1 through 0.9.17; 0.9.18 changes it to `gemini-4-neon`.
 Both Gemini defaults require paid Gemini API access; on the free tier select
 `gemini-3.8-flash` or `gemini-4-hydrogen` (available from 0.9.15).
-Neon support, from 0.9.18, includes `low`/`medium`/`high`; Meerkat does not yet
-send Google's `xhigh`. Argon and Hydrogen remain explicitly selectable.
+Neon support, from 0.9.18, includes `low`/`medium`/`high`; Meerkat does not
+send Google's `xhigh` for Neon. Hydrogen takes `xhigh` from 0.9.23, through
+`reasoning_effort`, on the Gemini API and on Vertex AI (for Vertex AI:
+documented for the model on Google Cloud's model page; not confirmed by a
+live request). Argon and Hydrogen remain explicitly selectable.
 Catalog support does not guarantee access for an API organization or through
 Azure, Copilot or custom backends, so select an available model explicitly
 when needed:
@@ -534,6 +537,14 @@ make -C meta test-python    # Meta's Python SDK against a freshly built gateway
 
 `node scripts/core-workspace-args.mjs --product <name>` prints a product's
 packages as `-p` arguments, from [`ci/products.json`](ci/products.json).
+
+## Reporting a bug
+
+For a reproducible, non-sensitive bug, search the [Meerkat issue tracker](https://github.com/lukacf/meerkat/issues) first. If there is no matching issue, open one there; you do not need to prepare a pull request. Include the affected product and version, operating system, the smallest steps that show the problem, and what you expected versus what happened. Remove credentials and private project data from examples and logs.
+
+**Without GitHub filing access:** If your project has access to Meerkat Support, your coding agent can report the bug in a private support case instead. The developer signs in to [Meerkat Support](https://support.rkat.ai/account) to pair the agent with the project; an already paired agent can use the [support instructions](.claude/skills/meerkat-support/SKILL.md) directly. Keep the case ID for follow-up. Do not post a pairing key or API key in an issue or support case.
+
+If neither route is available to you, give the sanitized report to a project maintainer or teammate who can file it. If you are a coding agent, return the ready-to-file text to your developer and say that it **has not been submitted**.
 
 ## Contributing
 

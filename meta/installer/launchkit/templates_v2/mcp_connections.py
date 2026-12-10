@@ -336,6 +336,9 @@ class MCPPool:
     def __init__(self, spec):
         self.spec = spec
         self.connections = {}
+        # Called with (position, count, connection id) once each connection is
+        # ready: the host reports its startup steps through it.
+        self.connected = None
 
     async def start(self):
         validate_knowledge_scope(self.spec)
@@ -343,11 +346,13 @@ class MCPPool:
         if any(item["tools"]["knowledge"] for item in self.spec["classes"]):
             used.add("elephant")
         try:
-            for config in self.spec["mcpConnections"]:
-                if config["id"] in used:
-                    connection = MCPConnection(config)
-                    self.connections[config["id"]] = connection
-                    await connection.start()
+            selected = [config for config in self.spec["mcpConnections"] if config["id"] in used]
+            for position, config in enumerate(selected, 1):
+                connection = MCPConnection(config)
+                self.connections[config["id"]] = connection
+                await connection.start()
+                if self.connected is not None:
+                    self.connected(position, len(selected), config["id"])
             # Fail before building agents if a class refers to a missing tool.
             for item in self.spec["classes"]:
                 self.for_class(item)

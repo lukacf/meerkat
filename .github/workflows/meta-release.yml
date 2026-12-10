@@ -720,10 +720,19 @@ jobs:
                     // limit is cancelled (no matrix of ci.yml cancels its
                     // other rows, each sets fail-fast: false), and so is a
                     // row of a cancelled attempt whose gate ran in a later
-                    // one.
+                    // one. A matrix job listed without its rows is no row:
+                    // GitHub lists it under its name with the matrix
+                    // expression still in it (a dollar sign and two braces,
+                    // put together here so that this workflow does not hold
+                    // such an expression itself). It ran nothing and reached
+                    // no limit, and the record names the rows it stood for
+                    // one by one as rows that did not run.
+                    const unexpanded = "$" + "{{";
                     const jobs = attestation.product_evidence && attestation.product_evidence.jobs;
                     cancelled = Array.isArray(jobs)
-                      ? jobs.filter((job) => job.conclusion === "cancelled").map((job) => job.name)
+                      ? jobs
+                          .filter((job) => job.conclusion === "cancelled" && !String(job.name).includes(unexpanded))
+                          .map((job) => job.name)
                       : [];
                   }
                 }
@@ -1093,10 +1102,10 @@ jobs:
               break
             fi
             if (( $(date +%s) >= deadline )); then
-              echo "::error::${#missing[@]} of ${#crates[@]} Core crates are not on crates.io at ${CORE_VERSION} after 60 minutes (${missing[*]}); release Core first (lockstep: tag v${CORE_VERSION} before meta-v)" >&2
+              echo "::error::${#missing[@]} of the ${#crates[@]} awaited Core crates are not on crates.io at ${CORE_VERSION} after 60 minutes (${missing[*]}); release Core first (lockstep: tag v${CORE_VERSION} before meta-v)" >&2
               exit 1
             fi
-            echo "waiting for ${#missing[@]} of ${#crates[@]} Core crates at ${CORE_VERSION} in the crates.io index: ${missing[*]}"
+            echo "waiting for ${#missing[@]} of the ${#crates[@]} awaited Core crates at ${CORE_VERSION} in the crates.io index: ${missing[*]}"
             pending=("${missing[@]}")
             sleep 30
           done
@@ -1136,10 +1145,17 @@ jobs:
       # checkout; the build just resolved against crates.io and its report
       # lists what that resolution took. At a released commit the two are one
       # list (at 0.9.22, 38 of Core's 47 crates). This step says so, or says
-      # which crates only one of them names. It fails nothing: the build has
-      # resolved and compiled by now, so a difference costs this release
-      # nothing, and it is a warning to correct the wait's list before the
-      # next one (a tree that names too few would wait too briefly then).
+      # which crates only one of them names. A crate only the tree names is
+      # no defect and is only printed: the report lists the resolution of
+      # the default features, which leaves out a Meta crate's own optional
+      # dependency that no default feature enables, while the lock holds it.
+      # A crate the resolution took and the tree does not name is the
+      # defect, since the wait did not read it (a dependency's optional
+      # dependency that only a weak dependency feature refers to is such a
+      # crate). Even that fails nothing: the build has resolved and compiled
+      # by now, so it costs this release nothing, and it is a warning to
+      # correct the wait's list before the next one (a tree that names too
+      # few would wait too briefly then).
       - name: Compare the wait's crates with the crates the floor check resolved
         if: >-
           (needs.resolve_release.outputs.mode == 'candidate' &&
@@ -1149,7 +1165,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if verdict="$(python3 .release-tools/scripts/published_crates_standalone.py floor-needs --product meta --root "${PWD}" --equals-report "${RUNNER_TEMP}/meta-floor/floor.json" 2>&1)"; then
+          if verdict="$(python3 .release-tools/scripts/published_crates_standalone.py floor-needs --product meta --root "${PWD}" --covers-report "${RUNNER_TEMP}/meta-floor/floor.json" 2>&1)"; then
             echo "${verdict}"
           else
             echo "${verdict}"
@@ -1232,6 +1248,37 @@ jobs:
           tar --extract --gzip --file "/tmp/${cmake_tarball}" --directory /opt/cmake --strip-components=1
           echo "/opt/cmake/bin" >> "${GITHUB_PATH}"
 
+      # What the build holds in memory, read beside the build step and
+      # printed by the step after it. These legs are the long ones of a
+      # candidate (at 0.9.22: 75 to 111 minutes for the Meta crate and its
+      # three binaries, and the two macOS legs 147 and 178 minutes in all,
+      # on a runner of 3 CPUs and 7 GB), and until now they printed nothing
+      # about memory: the Linux legs build in a container, where
+      # scripts/run-memory-limited can set no limit, and the macOS legs have
+      # no /proc for scripts/sample-build-memory to read. The readings are
+      # for the next sizing of these legs. The build step is as it was, and
+      # neither step around it can fail the leg or hold it: both continue on
+      # error and end at their own limit. The Windows leg is not read.
+      - name: Start the build memory readings
+        if: runner.os != 'Windows'
+        continue-on-error: true
+        timeout-minutes: 2
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -u
+          sampler=scripts/sample-build-memory
+          if [[ "${RUNNER_OS}" == "macOS" ]]; then
+            sampler=scripts/sample-build-memory-macos
+          fi
+          # Detached from this step: it keeps no stream of the step open and
+          # runs on when the step has ended.
+          nohup bash "${sampler}" run "Gateway build ${TARGET}" "${RUNNER_TEMP}/gateway-memory.samples" 60 \
+            >"${RUNNER_TEMP}/gateway-memory.log" 2>&1 </dev/null &
+          echo "$!" >"${RUNNER_TEMP}/gateway-memory.pid"
+          echo "${sampler} reads the memory every 60 seconds; the step after the build prints the readings"
+
       # The named profile carries Meta's former [profile.release] (opt-level 1;
       # opt-level 0 for meerkat-core, meerkat-runtime, meerkat-mob,
       # meerkat-live and meerkat-machine-schema). Core's own release profile
@@ -1255,6 +1302,40 @@ jobs:
           fi
           "${cargo_cmd[@]}" build -p meerkat-meta --bin meta_gateway --bin rpc_gateway --bin meta_repair \
             --features openai-live --locked --profile release-meta --target "${{ matrix.target }}"
+
+      # Also after a build that failed or was cancelled: that is the build
+      # whose readings are wanted most.
+      - name: Report the build memory readings
+        if: always() && runner.os != 'Windows'
+        continue-on-error: true
+        timeout-minutes: 5
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -u
+          sampler=scripts/sample-build-memory
+          if [[ "${RUNNER_OS}" == "macOS" ]]; then
+            sampler=scripts/sample-build-memory-macos
+          fi
+          samples="${RUNNER_TEMP}/gateway-memory.samples"
+          readings="${RUNNER_TEMP}/gateway-memory.log"
+          # Only the sampler is stopped. Its number was written an hour or
+          # more ago and may be another process's by now, so the process
+          # behind it is ended only when its command line is the one the
+          # start step ran.
+          pid="$(cat "${RUNNER_TEMP}/gateway-memory.pid" 2>/dev/null || true)"
+          running=""
+          if [[ "${pid}" =~ ^[0-9]+$ ]]; then
+            running="$(ps -ww -p "${pid}" -o args= 2>/dev/null || true)"
+          fi
+          if [[ "${running}" == "bash ${sampler} run Gateway build ${TARGET} ${samples} 60"* ]]; then
+            kill -KILL "${pid}" 2>/dev/null || true
+          fi
+          # The reading for the moment the build ended.
+          bash "${sampler}" once "Gateway build ${TARGET}" "${samples}" >>"${readings}" 2>&1 || true
+          cat "${readings}" 2>/dev/null || echo "no memory reading was taken"
+          bash "${sampler}" summary "Gateway build ${TARGET}" "${samples}" >>"${GITHUB_STEP_SUMMARY}" 2>/dev/null || true
 
       - name: Check Linux binary portability
         if: runner.os == 'Linux'

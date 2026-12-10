@@ -486,8 +486,8 @@ for at most 60 minutes, until the Core crates Meta's own crates depend on are
 in the crates.io index (the crates cargo's dependency tree of the release
 commit names, `scripts/published_crates_standalone.py floor-needs --product
 meta`; every crate Core publishes when that tree cannot be read), and after
-its build it says whether those were the crates the build resolved. Told the
-trailing candidate's run (`TRAILING_CANDIDATE_RUN=<run id>` to
+its build it says whether that tree named every crate the build resolved.
+Told the trailing candidate's run (`TRAILING_CANDIDATE_RUN=<run id>` to
 `make -C meta release-promote`, with `TRAILING_CANDIDATE_ATTEMPT=<n>` when it
 is not the run's first attempt), the promotion also adds the trailing tier
 once its core tier is public: it waits at most 20 minutes for that attempt
@@ -573,7 +573,9 @@ SHA, CI workflow run and attempt, branch, and event to backend
 from the successful exact-main workflow run (for a maintenance release, the
 push run on its release branch), or from a failed run of that kind whose
 attestation's `product_evidence` shows every failure in rows Core does not
-depend on, and verifies every required field
+depend on (a row of the plan that the run's job listing lacks is in that
+record as a row that did not run, and counts as a failure of its product),
+and verifies every required field
 before tag-triggered publication starts. Its `validation_result` is `success`
 only when every step of the CI gate before the attestation succeeded. The
 failed run is judged by the release commit's first parent's copy of

@@ -182,7 +182,15 @@ from .models import (
 from .agent_builder import SessionAgentBuilder
 
 # Durable decisions
-from .decisions import DecisionAttestation
+from .decisions import (
+    DecisionApproverAudience,
+    DecisionAttestation,
+    DecisionAudience,
+    DecisionCanonicalPart,
+    DecisionPresentation,
+    DecisionPresentationLink,
+    DecisionReviewerAudience,
+)
 
 # Errors
 from .errors import (
@@ -339,8 +347,9 @@ from .work_orders import (
     work_order_member,
     work_order_reason,
 )
-# What a stop observed for a gateway process
-from ._transport import TransportTermination
+# What a stop observed for a gateway process, and one startup phase a gateway
+# names while its init runs (MetaBuilder.on_init_progress)
+from ._transport import InitProgress, TransportTermination
 # A gateway child the host started and keeps, adopted without a spawn
 from ._adopted_gateway import (
     AdoptedGatewayChild,
@@ -736,13 +745,20 @@ __all__ = [
     "DecideInsideToolCallbackError",
     "DECIDE_INSIDE_TOOL_CALLBACK_KIND",
     # Durable decisions
+    "DecisionApproverAudience",
     "DecisionAttestation",
+    "DecisionAudience",
+    "DecisionCanonicalPart",
+    "DecisionPresentation",
+    "DecisionPresentationLink",
+    "DecisionReviewerAudience",
     "TransportError",
     "TransportReaderFailedError",
     "GatewayChildEndedError",
     "GatewayCleanup",
     "GatewayStartupCleanupError",
     "TransportTermination",
+    "InitProgress",
     "AdoptedGatewayChild",
     "AdoptedGatewayTransport",
     "GatewayChildExit",

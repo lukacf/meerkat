@@ -2011,6 +2011,20 @@ impl MeerkatMachine {
     /// must not rewrite that terminal truth. The exact runtime and driver
     /// identity prevent cleanup from removing a registration that predated the
     /// archive or replaced its recovered incarnation.
+    ///
+    /// The registration leaves no writer behind. Its operations registry is
+    /// sealed before the entry goes, so a caller that was handed the
+    /// registry is refused every change from then on and can replace no
+    /// stored row; and its persistence worker is joined while T is held, so
+    /// it has ended before the session can register again.
+    ///
+    /// An archive's retire runs this in a task of its own. The release of a
+    /// quiescent lease and the convergence of a lease's terminals run it in
+    /// the caller's future, so the caller can drop it during the join. What
+    /// the removed registration is owed is therefore done before the join,
+    /// in one stretch with the removal. A call dropped during the join lets
+    /// T go before the join is seen to end: the worker has neither a
+    /// producer nor a queued write by then, and ends with nothing written.
     async fn remove_archive_recovered_registration_exact(
         &self,
         session_id: &SessionId,
@@ -2062,15 +2076,33 @@ impl MeerkatMachine {
                     "archive-recovered quiescent runtime {runtime_id} acquired a live attachment before cleanup"
                 )));
             }
+            // The entry goes next. Seal its operations registry first, under
+            // this lock: whoever kept the registry meets the seal, never a
+            // registry that still takes a change for a registration the
+            // session no longer has.
+            super::session_management::seal_ops_lifecycle_for_registration_removal(
+                entry, session_id,
+            )
+            .map_err(|error| RuntimeControlPlaneError::Internal(error.to_string()))?;
             sessions.remove(session_id)
         };
-        if let Some(entry) = removed.as_ref() {
+        if let Some(mut entry) = removed {
+            // What the removed registration is owed comes first and waits
+            // for nothing, in one stretch with the removal: a caller that
+            // drops this call during the join below leaves no removed
+            // entry whose binding and gates still answer as current, whose
+            // waiters were not woken or whose session still has a grant
+            // deadline armed.
             entry.post_commit_hooks.shutdown();
             entry.notify_registration_removed();
             // The session is no longer served here.
             self.tool_grant_deadlines.disarm(session_id);
+            let joined =
+                super::session_management::join_removed_registration_ops_persistence(&mut entry)
+                    .await;
+            drop(entry);
+            joined.map_err(|error| RuntimeControlPlaneError::Internal(error.to_string()))?;
         }
-        drop(removed);
         Ok(())
     }
 
@@ -3584,7 +3616,7 @@ mod tests {
     }
 
     async fn seed_durable_attached_archive_authority(
-        store: &crate::store::InMemoryRuntimeStore,
+        store: &dyn crate::store::RuntimeStore,
         session_id: &SessionId,
     ) {
         let runtime_id = LogicalRuntimeId::for_session(session_id);
@@ -4739,6 +4771,482 @@ mod tests {
                 }
             ),
             "not-found must not be laundered into NotReady{{Destroyed}}"
+        );
+    }
+
+    /// How long an archive row gives a call that is meant to answer.
+    const ARCHIVE_ROW_BOUND: std::time::Duration = std::time::Duration::from_secs(30);
+
+    fn archive_row_deadline() -> meerkat_core::time_compat::Instant {
+        meerkat_core::time_compat::Instant::now()
+            + meerkat_core::time_compat::Duration::from_secs(30)
+    }
+
+    /// The store holds what a predecessor left of `session_id` for an archive
+    /// to find: a runtime that is attached and bound, and an operations row
+    /// with one wait on a detached job that still runs. Answers the wait.
+    async fn leave_a_running_job_wait_for_an_archive(
+        store: &dyn crate::store::RuntimeStore,
+        session_id: &SessionId,
+    ) -> meerkat_core::ops::OperationId {
+        use meerkat_core::ops_lifecycle::{
+            OperationKind, OperationSource, OperationSpec, OpsLifecycleRegistry,
+        };
+
+        seed_durable_attached_archive_authority(store, session_id).await;
+        let awaited = meerkat_core::ops::OperationId::for_detached_job_wait(
+            session_id,
+            "archived-realm",
+            "job",
+        );
+        let (registry, epoch_id, cursor_state) = MeerkatMachine::fresh_ops_state();
+        registry
+            .register_operation(OperationSpec {
+                id: awaited.clone(),
+                kind: OperationKind::DetachedJobWait,
+                owner_session_id: session_id.clone(),
+                display_name: "await detached job".into(),
+                source_label: "await_job".into(),
+                operation_source: Some(OperationSource::detached_job("archived-realm", "job")),
+                child_session_id: None,
+                expect_peer_channel: false,
+            })
+            .expect("the wait is registered");
+        registry
+            .provisioning_succeeded(&awaited)
+            .expect("the wait runs");
+        let snapshot = registry
+            .capture_persistence_snapshot(epoch_id, cursor_state.as_ref())
+            .expect("the predecessor's registry is captured");
+        crate::store::RuntimeStore::persist_ops_lifecycle(
+            store,
+            &LogicalRuntimeId::for_session(session_id),
+            &snapshot,
+        )
+        .await
+        .expect("the predecessor's operations row is written");
+        awaited
+    }
+
+    /// The ends the session's stored operations row holds, as operation ids.
+    async fn stored_ends_of(
+        store: &dyn crate::store::RuntimeStore,
+        session_id: &SessionId,
+    ) -> Vec<String> {
+        crate::store::RuntimeStore::load_ops_lifecycle(
+            store,
+            &LogicalRuntimeId::for_session(session_id),
+        )
+        .await
+        .expect("the operations row is read")
+        .expect("the session has an operations row")
+        .completion_entries
+        .iter()
+        .map(|entry| entry.operation_id.to_string())
+        .collect()
+    }
+
+    /// What a delivery routed now is handed: the operations registry of the
+    /// registration the archive recovered, which holds the wait the
+    /// predecessor left, still running.
+    async fn registry_of_the_archives_registration(
+        machine: &MeerkatMachine,
+        session_id: &SessionId,
+        awaited: &meerkat_core::ops::OperationId,
+    ) -> Arc<crate::ops_lifecycle::RuntimeOpsLifecycleRegistry> {
+        use meerkat_core::ops_lifecycle::{OperationStatus, OpsLifecycleRegistry};
+
+        let routed = machine
+            .sessions
+            .read()
+            .await
+            .get(session_id)
+            .map(|entry| Arc::clone(&entry.ops_lifecycle))
+            .expect("the archive recovered a registration");
+        assert_eq!(
+            routed
+                .snapshot(awaited)
+                .expect("the registry answers")
+                .map(|wait| wait.status),
+            Some(OperationStatus::Running),
+            "the recovered registry holds the wait the predecessor left, still running"
+        );
+        routed
+    }
+
+    /// The end a delivery tells a wait whose job succeeded.
+    fn the_job_succeeded(
+        awaited: &meerkat_core::ops::OperationId,
+    ) -> meerkat_core::ops::OperationResult {
+        meerkat_core::ops::OperationResult {
+            id: awaited.clone(),
+            content: "the job succeeded".into(),
+            is_error: false,
+            duration_ms: 1,
+            tokens_used: 0,
+        }
+    }
+
+    /// An archive that finds no registration recovers one from the stored
+    /// state, retires the runtime under its lease and removes that
+    /// registration again. A caller that was handed the registration's
+    /// operations registry meanwhile (a job's delivery is, when it is routed)
+    /// still holds it after the removal. The registry is then no longer the
+    /// session's: it is sealed, a change told to it is refused, and the
+    /// session's stored operations row is as the archive left it.
+    ///
+    /// The rows below run this over each store. On a store that fences a
+    /// writer by nothing the removal changes, the seal is all that keeps the
+    /// removed registration's registry from writing.
+    async fn a_change_told_after_the_archives_removal_is_refused_and_stores_nothing(
+        store: Arc<dyn crate::store::RuntimeStore>,
+    ) {
+        use meerkat_core::ops_lifecycle::{
+            OpsLifecycleError, OpsLifecycleRegistry, OpsOwnerAdmission,
+        };
+
+        let session_id = SessionId::new();
+        let awaited = leave_a_running_job_wait_for_an_archive(store.as_ref(), &session_id).await;
+        let machine = MeerkatMachine::persistent(
+            store.clone(),
+            Arc::new(meerkat_store::MemoryBlobStore::new()),
+        )
+        .expect("persistent machine");
+        let lease = machine
+            .prepare_session_archive_lease_before(&session_id, archive_row_deadline())
+            .await
+            .expect("the archive lease is prepared")
+            .expect("the stored state has an archive lease");
+        let routed = registry_of_the_archives_registration(&machine, &session_id, &awaited).await;
+
+        // Bounded: a removal that joined the persistence worker of a registry
+        // it had not sealed would wait for as long as this row holds that
+        // registry.
+        crate::tokio::time::timeout(
+            ARCHIVE_ROW_BOUND,
+            machine.retire_session_with_archive_lease_before(lease, archive_row_deadline()),
+        )
+        .await
+        .expect("the archive's removal ends while a caller still holds the registry")
+        .expect("the archive retires the runtime and removes the registration it recovered");
+        assert!(
+            !machine.contains_session(&session_id).await,
+            "the archive left no registration"
+        );
+        let before = stored_ends_of(store.as_ref(), &session_id).await;
+
+        let told = {
+            let routed = Arc::clone(&routed);
+            let awaited = awaited.clone();
+            crate::tokio::time::timeout(
+                ARCHIVE_ROW_BOUND,
+                crate::tokio::task::spawn_blocking(move || {
+                    routed.complete_operation(&awaited, the_job_succeeded(&awaited))
+                }),
+            )
+            .await
+            .expect("the registry answers the late caller")
+            .expect("the late caller's call returns")
+        };
+        let after = stored_ends_of(store.as_ref(), &session_id).await;
+        let admission = routed.owner_admission();
+
+        assert!(
+            told == Err(OpsLifecycleError::OwnerRetired)
+                && admission == Ok(OpsOwnerAdmission::Sealed)
+                && after == before,
+            "the registry of the registration the archive removed answered a late end {told:?} \
+             and says its owner is {admission:?}; the stored operations row held the ends \
+             {before:?} before that call and holds {after:?} after it (the awaited job's wait \
+             is {awaited})"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_change_told_after_the_archives_removal_is_refused_in_memory() {
+        a_change_told_after_the_archives_removal_is_refused_and_stores_nothing(Arc::new(
+            crate::store::InMemoryRuntimeStore::new(),
+        ))
+        .await;
+    }
+
+    #[cfg(all(not(target_arch = "wasm32"), feature = "sqlite-store"))]
+    #[tokio::test]
+    async fn a_change_told_after_the_archives_removal_is_refused_on_sqlite() {
+        let dir = tempfile::TempDir::new().expect("a directory for the database");
+        let store = crate::store::SqliteRuntimeStore::new(dir.path().join("runtime.sqlite3"))
+            .expect("the SQLite runtime store opens");
+        a_change_told_after_the_archives_removal_is_refused_and_stores_nothing(Arc::new(store))
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_change_told_after_the_archives_removal_is_refused_on_a_host_store() {
+        let host = Arc::new(crate::store::spi::test_host::TestHost::new());
+        let realm = crate::store::spi::SpiRealm::open(
+            Arc::clone(&host) as _,
+            crate::store::spi::SpiRealmConfig::default(),
+        )
+        .await
+        .expect("the host store's realm opens");
+        let store = crate::store::spi::SpiRuntimeStore::open(Arc::clone(&realm))
+            .await
+            .expect("the host store's runtime store opens");
+        a_change_told_after_the_archives_removal_is_refused_and_stores_nothing(Arc::new(store))
+            .await;
+    }
+
+    /// How long the row below keeps the store from answering a write while
+    /// the archive runs. An archive that does not wait for the write retires
+    /// the runtime and removes its registration well inside this.
+    const WRITE_HELD: std::time::Duration = std::time::Duration::from_secs(1);
+
+    /// A change that reaches the registry before the archive removes its
+    /// registration is a change of the session's own registration. Its write
+    /// is with the store when the removal comes, and the removal waits for
+    /// it: a registration whose registry is still writing has not left the
+    /// session. Once the store has answered, the change stands and is
+    /// stored, the removal ends, and the registry is sealed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_archives_removal_waits_for_a_write_of_its_registry_in_flight() {
+        use meerkat_core::ops_lifecycle::{
+            OperationKind, OperationSource, OperationSpec, OpsLifecycleError, OpsLifecycleRegistry,
+            OpsOwnerAdmission,
+        };
+
+        let store = Arc::new(crate::store::InMemoryRuntimeStore::new());
+        let session_id = SessionId::new();
+        let awaited = leave_a_running_job_wait_for_an_archive(store.as_ref(), &session_id).await;
+        let machine = Arc::new(
+            MeerkatMachine::persistent(
+                store.clone(),
+                Arc::new(meerkat_store::MemoryBlobStore::new()),
+            )
+            .expect("persistent machine"),
+        );
+        let lease = machine
+            .prepare_session_archive_lease_before(&session_id, archive_row_deadline())
+            .await
+            .expect("the archive lease is prepared")
+            .expect("the stored state has an archive lease");
+        let routed = registry_of_the_archives_registration(&machine, &session_id, &awaited).await;
+
+        // The job's end is told while the registration stands. The store
+        // takes its write and does not answer yet.
+        let entered = Arc::new(crate::tokio::sync::Notify::new());
+        let release = Arc::new(crate::tokio::sync::Notify::new());
+        store.block_next_ops_lifecycle_persist(Arc::clone(&entered), Arc::clone(&release));
+        let told = {
+            let routed = Arc::clone(&routed);
+            let awaited = awaited.clone();
+            crate::tokio::task::spawn_blocking(move || {
+                routed.complete_operation(&awaited, the_job_succeeded(&awaited))
+            })
+        };
+        crate::tokio::time::timeout(ARCHIVE_ROW_BOUND, entered.notified())
+            .await
+            .expect("the store takes the write of the job's end");
+
+        // The archive retires the runtime and comes to remove its
+        // registration while that write is with the store.
+        let mut retire = {
+            let machine = Arc::clone(&machine);
+            crate::tokio::spawn(async move {
+                machine
+                    .retire_session_with_archive_lease_before(lease, archive_row_deadline())
+                    .await
+            })
+        };
+        let early = crate::tokio::time::timeout(WRITE_HELD, &mut retire).await;
+        let removed_while_writing = early.is_ok();
+        release.notify_one();
+        let told = crate::tokio::time::timeout(ARCHIVE_ROW_BOUND, told)
+            .await
+            .expect("the store answers the write of the job's end")
+            .expect("the call that told the job's end returns");
+        let retired = match early {
+            Ok(joined) => joined,
+            Err(_still_removing) => crate::tokio::time::timeout(ARCHIVE_ROW_BOUND, retire)
+                .await
+                .expect("the removal ends once the store has answered"),
+        };
+        retired
+            .expect("the archive's task returns")
+            .expect("the archive retires the runtime and removes the registration it recovered");
+
+        assert!(
+            !removed_while_writing,
+            "the archive removed its registration while a write of that registration's \
+             operations registry was with the store"
+        );
+        assert_eq!(
+            told,
+            Ok(()),
+            "an end told while the registration stood is the session's own"
+        );
+        assert_eq!(
+            stored_ends_of(store.as_ref(), &session_id).await,
+            vec![awaited.to_string()],
+            "the end told while the registration stood is stored"
+        );
+        assert!(
+            !machine.contains_session(&session_id).await,
+            "the archive left no registration"
+        );
+        assert_eq!(routed.owner_admission(), Ok(OpsOwnerAdmission::Sealed));
+        let later = meerkat_core::ops::OperationId::for_detached_job_wait(
+            &session_id,
+            "archived-realm",
+            "later",
+        );
+        assert_eq!(
+            routed.register_operation(OperationSpec {
+                id: later,
+                kind: OperationKind::DetachedJobWait,
+                owner_session_id: session_id.clone(),
+                display_name: "await detached job".into(),
+                source_label: "await_job".into(),
+                operation_source: Some(OperationSource::detached_job("archived-realm", "later")),
+                child_session_id: None,
+                expect_peer_channel: false,
+            }),
+            Err(OpsLifecycleError::OwnerRetired),
+            "the registry takes no operation once its registration is removed"
+        );
+    }
+
+    /// A grant deadline no row meets: 2100-01-01T00:00:00Z, as UNIX
+    /// milliseconds.
+    const A_GRANT_DEADLINE_NO_ROW_MEETS_MS: u64 = 4_102_444_800_000;
+
+    /// What the archive's removal owes the registration it removes is done
+    /// before the removal waits for anything: the registration's agent
+    /// binding is retired and the session's grant deadlines are disarmed, as
+    /// for every registration that leaves the machine. A caller that drops
+    /// the archive's call while the removal waits for the registration's
+    /// persistence worker to end therefore leaves no removed registration
+    /// whose binding still answers as current or whose session still has a
+    /// deadline armed.
+    ///
+    /// The row takes the archive's release of a quiescent lease, which runs
+    /// the removal in the caller's own future. (An archive's retire runs in a
+    /// task of its own, which a dropped caller only detaches.) It polls the
+    /// release until the registration is gone from the session table while
+    /// the call still waits, and drops the call there. A call that ended in
+    /// the poll that removed the registration is not dropped, and the same
+    /// facts hold for it.
+    #[tokio::test]
+    async fn an_archive_release_dropped_while_its_removal_waits_leaves_the_registration_retired() {
+        use std::future::Future as _;
+        use std::task::Poll;
+
+        use meerkat_core::tool_grant::ToolGrantSubject;
+
+        use crate::meerkat_machine::AgentBindingUnavailable;
+
+        let store = Arc::new(crate::store::InMemoryRuntimeStore::new());
+        let session_id = SessionId::new();
+        leave_a_running_job_wait_for_an_archive(store.as_ref(), &session_id).await;
+        let machine = MeerkatMachine::persistent(
+            store.clone(),
+            Arc::new(meerkat_store::MemoryBlobStore::new()),
+        )
+        .expect("persistent machine");
+        let lease = machine
+            .prepare_session_archive_lease_before(&session_id, archive_row_deadline())
+            .await
+            .expect("the archive lease is prepared")
+            .expect("the stored state has an archive lease");
+
+        // While the archive's registration stands the session is served
+        // here: a grant issued for it arms its deadline, and the
+        // registration's agent binding is current (no host bound a mandate).
+        let subject = ToolGrantSubject::session(session_id.clone());
+        machine
+            .arm_tool_grant_deadline(&subject, None, A_GRANT_DEADLINE_NO_ROW_MEETS_MS)
+            .await;
+        assert_eq!(
+            machine
+                .tool_grant_deadlines()
+                .armed_deadline(&session_id, &subject.key()),
+            Some(A_GRANT_DEADLINE_NO_ROW_MEETS_MS),
+            "a grant deadline is armed for the session while the archive's registration stands"
+        );
+        let binding = machine
+            .sessions
+            .read()
+            .await
+            .get(&session_id)
+            .map(|entry| entry.agent_binding.clone())
+            .expect("the archive recovered a registration");
+        assert!(
+            matches!(binding.current(), Err(AgentBindingUnavailable::Unbound)),
+            "the binding of the archive's registration is current while the registration stands"
+        );
+
+        // The runtime is quiescent, as an archive's committed retire leaves
+        // it: a release removes the recovered registration of a retired
+        // runtime only.
+        {
+            let mut driver = lease.driver.lock().await;
+            let authority_handle = driver.shared_dsl_authority();
+            let mut authority = authority_handle
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            crate::meerkat_machine::dsl::MeerkatMachineMutator::apply(
+                &mut *authority,
+                crate::meerkat_machine::dsl::MeerkatMachineInput::Retire {
+                    session_id: crate::meerkat_machine::dsl::SessionId::from_domain(&session_id),
+                },
+            )
+            .expect("the recovered runtime retires");
+            drop(authority);
+            driver.set_control_projection(crate::RuntimeState::Retired, None, None);
+        }
+        assert!(
+            matches!(binding.current(), Err(AgentBindingUnavailable::Unbound)),
+            "the binding of the archive's registration is current until the registration leaves"
+        );
+
+        let mut release = Box::pin(machine.release_quiescent_session_archive_lease(lease));
+        let ended = crate::tokio::time::timeout(
+            ARCHIVE_ROW_BOUND,
+            std::future::poll_fn(|cx| match release.as_mut().poll(cx) {
+                Poll::Ready(released) => Poll::Ready(Some(released)),
+                Poll::Pending => {
+                    let removed = machine
+                        .sessions
+                        .try_read()
+                        .is_ok_and(|sessions| !sessions.contains_key(&session_id));
+                    if removed {
+                        Poll::Ready(None)
+                    } else {
+                        Poll::Pending
+                    }
+                }
+            }),
+        )
+        .await
+        .expect("the archive's release removes its registration");
+        drop(release);
+        let dropped_while_waiting = ended.is_none();
+        if let Some(released) = ended {
+            released.expect("the archive releases its lease and removes the registration");
+        }
+
+        assert!(
+            !machine.contains_session(&session_id).await,
+            "the archive left no registration"
+        );
+        let armed = machine
+            .tool_grant_deadlines()
+            .armed_deadline(&session_id, &subject.key());
+        let retired = matches!(binding.current(), Err(AgentBindingUnavailable::Retired));
+        assert!(
+            armed.is_none() && retired,
+            "the archive's release removed its registration (the call was dropped while the \
+             removal waited: {dropped_while_waiting}); the session's grant deadline is armed as \
+             {armed:?} and the removed registration's agent binding is retired: {retired}"
         );
     }
 }

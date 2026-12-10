@@ -714,6 +714,16 @@ const LANE_WRAPPERS: [&str; 2] = [
 /// follows, then a backtick, a colon and the reason.
 const KEEPS_DEFAULT: &str = "// Keeps the trait's default for `";
 
+/// What follows a method's name in the name of the helper that holds its
+/// body, where an implementor writes `#[async_trait]`'s expansion out by
+/// hand: the method in the trait's block is then
+/// `fn <method><'life0, .., 'async_trait>(..)` and its one line hands on to
+/// `self.<method>_boxed(..)`, a method of an inherent block of the
+/// implementor that boxes the body. (Boxed where no lifetime bound of the
+/// trait's method is in scope, a body's `Send` proof is made once for the
+/// crate and not once for each method.)
+const BOXED_HELPER_SUFFIX: &str = "_boxed";
+
 /// One implementor of a trait in a text: its name, the indentation of its
 /// `impl` line, and where its block stands in the text, from the
 /// implementor's name to the end of the line before the closing brace at
@@ -868,7 +878,9 @@ fn schedule_mob_host_faults(
 }
 
 /// The definition of `method` in this implementation, from the method line
-/// through its closing brace one level in, as rustfmt writes it.
+/// through its closing brace one level in, as rustfmt writes it. After the
+/// name stand the parameters, or the generics of a method written out by
+/// hand ([`BOXED_HELPER_SUFFIX`]).
 fn method_range(
     production: &str,
     found: &TraitImpl<'_>,
@@ -880,6 +892,7 @@ fn method_range(
         + [
             format!("\n{indentation}    async fn {method}("),
             format!("\n{indentation}    fn {method}("),
+            format!("\n{indentation}    fn {method}<"),
         ]
         .iter()
         .find_map(|line| block.find(line.as_str()))?
@@ -887,6 +900,38 @@ fn method_range(
     let close = format!("\n{indentation}    }}\n");
     let end = start + production[start..].find(close.as_str())? + close.len();
     (end <= found.block.end + 1).then_some(start..end)
+}
+
+/// Where the body of `method` stands for this implementation: in the
+/// method's own definition ([`method_range`]), or, when that definition
+/// hands on to the implementor's `<method>_boxed` helper
+/// ([`BOXED_HELPER_SUFFIX`]), in the helper's definition, read like a
+/// method's from an inherent block of the implementor (`impl <name> {` at
+/// the implementation's indentation). `None` when the method is not
+/// defined, or hands on to a helper that no such block defines.
+fn method_body_range(
+    production: &str,
+    found: &TraitImpl<'_>,
+    method: &str,
+) -> Option<std::ops::Range<usize>> {
+    let own = method_range(production, found, method)?;
+    let helper = format!("{method}{BOXED_HELPER_SUFFIX}");
+    if !production[own.clone()].contains(format!("self.{helper}(").as_str()) {
+        return Some(own);
+    }
+    let indentation = found.indentation;
+    let header = format!("\n{indentation}impl {} {{\n", found.name);
+    let block_close = format!("\n{indentation}}}\n");
+    let line = format!("\n{indentation}    fn {helper}<");
+    let close = format!("\n{indentation}    }}\n");
+    production
+        .match_indices(header.as_str())
+        .find_map(|(at, _)| {
+            let block_end = at + production[at..].find(block_close.as_str())?;
+            let start = at + production[at..block_end].find(line.as_str())? + 1;
+            let end = start + production[start..].find(close.as_str())? + close.len();
+            (end <= block_end + 1).then_some(start..end)
+        })
 }
 
 /// `production` without the definition of `method` in `implementor`'s block.
@@ -1471,6 +1516,86 @@ fn a_schedule_mob_host_is_read_with_what_it_leaves_undecided() {
     assert_eq!(without_method(&production, "Absent", "probe"), None);
 }
 
+/// An implementor that writes `#[async_trait]`'s expansion out by hand is
+/// read like any other: a method it defines with generics is a definition,
+/// a copy without it is refused for that method, and a method's body is
+/// read from the helper its one line hands on to. A method that hands on to
+/// a helper no inherent block of the implementor defines has no body to
+/// read, and neither has a method the implementor does not define.
+#[test]
+fn a_schedule_mob_host_written_out_by_hand_is_read_through_to_its_helpers() {
+    let declared = ["probe", "holding", "redeliver"];
+    let wiring = concat!(
+        "impl SurfaceScheduleMobHost for WrittenOut {\n",
+        "    fn probe<'life0, 'life1, 'async_trait>(\n        &'life0 self,\n",
+        "        binding: &'life1 Binding,\n    ) -> Boxed<'async_trait, Probe>\n    where\n",
+        "        'life0: 'async_trait,\n        'life1: 'async_trait,\n",
+        "        Self: 'async_trait,\n    {\n        self.probe_boxed(binding)\n    }\n\n",
+        "    fn holding<'life0, 'async_trait>(&'life0 self) -> Boxed<'async_trait, Holding>\n",
+        "    where\n        'life0: 'async_trait,\n        Self: 'async_trait,\n",
+        "    {\n        self.holding_boxed()\n    }\n\n",
+        "    fn redeliver(&self) -> Answer {\n        self.inner.redeliver()\n    }\n}\n\n",
+        "impl WrittenOut {\n    fn new(inner: Inner) -> Self {\n        Self { inner }\n    }\n}\n\n",
+        "impl WrittenOut {\n",
+        "    fn probe_boxed<'a>(&'a self, binding: &'a Binding) -> Boxed<'a, Probe> {\n",
+        "        Box::pin(async move { self.inner.probe(binding).await })\n    }\n\n",
+        "    fn holding_boxed<'a>(&'a self) -> Boxed<'a, Holding> {\n",
+        "        Box::pin(async move { self.inner.holding().await })\n    }\n}\n\n",
+        "impl SurfaceScheduleMobHost for HandsOnToNothing {\n",
+        "    fn probe<'life0, 'life1, 'async_trait>(\n        &'life0 self,\n",
+        "        binding: &'life1 Binding,\n    ) -> Boxed<'async_trait, Probe>\n    where\n",
+        "        'life0: 'async_trait,\n        'life1: 'async_trait,\n",
+        "        Self: 'async_trait,\n    {\n        self.probe_boxed(binding)\n    }\n",
+        "    // Keeps the trait's default for `holding`: this host holds no mob.\n",
+        "    // Keeps the trait's default for `redeliver`: it admits no delivery.\n}\n",
+    );
+    let production = production_source(wiring);
+    assert_eq!(
+        schedule_mob_host_faults(&production, &declared),
+        vec![
+            ("WrittenOut".to_string(), vec![]),
+            ("HandsOnToNothing".to_string(), vec![]),
+        ]
+    );
+    let cut = without_method(&production, "WrittenOut", "probe").expect("WrittenOut's probe");
+    assert_eq!(
+        schedule_mob_host_faults(&cut, &declared)[0],
+        (
+            "WrittenOut".to_string(),
+            vec![MethodFault::Undecided("probe".to_string())]
+        )
+    );
+    assert!(
+        cut.contains("fn probe_boxed<'a>("),
+        "the copy is without the trait's method, not without the helper"
+    );
+    let implementors = trait_impls(&production, SCHEDULE_MOB_HOST_TRAIT);
+    let body = |implementor: usize, method: &str| {
+        method_body_range(&production, &implementors[implementor], method)
+            .map(|span| &production[span])
+    };
+    assert_eq!(
+        body(0, "probe"),
+        Some(concat!(
+            "    fn probe_boxed<'a>(&'a self, binding: &'a Binding) -> Boxed<'a, Probe> {\n",
+            "        Box::pin(async move { self.inner.probe(binding).await })\n    }\n",
+        ))
+    );
+    assert_eq!(
+        body(0, "holding"),
+        Some(concat!(
+            "    fn holding_boxed<'a>(&'a self) -> Boxed<'a, Holding> {\n",
+            "        Box::pin(async move { self.inner.holding().await })\n    }\n",
+        ))
+    );
+    assert_eq!(
+        body(0, "redeliver"),
+        Some("    fn redeliver(&self) -> Answer {\n        self.inner.redeliver()\n    }\n")
+    );
+    assert_eq!(body(0, "absent"), None);
+    assert_eq!(body(1, "probe"), None);
+}
+
 /// The two production lane wrappers of the schedule mob host (the launch
 /// mob's lane and the lanes of the host's other mobs) hand on to the host
 /// they wrap the three
@@ -1495,6 +1620,12 @@ fn a_schedule_mob_host_is_read_with_what_it_leaves_undecided() {
 /// behavioral rows are the lane rows beside the wait rows
 /// (`the_launch_mobs_lane_...`, `a_served_mobs_lane_...`) and, for a fire
 /// with its wake, `a_wake_of_a_form_no_lane_delivers_resolves_no_mob_of_the_host`.
+///
+/// A wrapper that writes `#[async_trait]`'s expansion out by hand keeps its
+/// methods' bodies in `_boxed` helpers ([`BOXED_HELPER_SUFFIX`]). What is
+/// counted in a wrapper is then the trait's block together with the helper
+/// of each of its methods, and a method's selector is counted where the
+/// method's body stands ([`method_body_range`]).
 #[test]
 fn both_schedule_mob_host_wrappers_forward_the_resolution_and_the_two_redeliveries() {
     const FORWARDS: [&str; 3] = [
@@ -1510,7 +1641,16 @@ fn both_schedule_mob_host_wrappers_forward_the_resolution_and_the_two_redeliveri
             .iter()
             .find(|implementor| implementor.name == wrapper)
             .unwrap_or_else(|| panic!("the schedule mob host implementation of {wrapper}"));
-        let implementation = &production[implementor.block.clone()];
+        let block = &production[implementor.block.clone()];
+        let mut implementation = block.to_string();
+        for method in methods_at(block, &format!("{}    ", implementor.indentation)) {
+            let body = method_body_range(&production, implementor, method)
+                .unwrap_or_else(|| panic!("the body of {wrapper}::{method}"));
+            if body.start >= implementor.block.end || body.end <= implementor.block.start {
+                implementation.push_str(&production[body]);
+            }
+        }
+        let implementation = implementation.as_str();
         for forward in FORWARDS {
             assert_eq!(
                 occurrences(implementation, forward),
@@ -1551,7 +1691,7 @@ fn both_schedule_mob_host_wrappers_forward_the_resolution_and_the_two_redeliveri
                 "{wrapper} must use {selector} only in {methods:?}"
             );
             for method in methods {
-                let span = method_range(&production, implementor, method)
+                let span = method_body_range(&production, implementor, method)
                     .unwrap_or_else(|| panic!("{wrapper} must define {method}"));
                 assert_eq!(
                     occurrences(&production[span], selector),

@@ -314,7 +314,10 @@ settings before the turn, so REST can change build settings that RPC refuses.
   spec, at its first fresh run, on a governed runtime too; a session that
   already exists is given it once, at its next fresh run, as one typed
   skill-context block (`skills_resolved` names it); a compaction that
-  folds the block away, and a new version of the text, give it once more.
+  folds the block away gives it once more, and so does each build by a
+  release whose text has another version than the session records (an
+  upgrade across a change of the text, an earlier release started again,
+  the return from it).
   Where a session stands is typed state in its document
   (`Session::guidance_state()`), read without waking anything by JSON-RPC
   `session/guidance_status`

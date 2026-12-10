@@ -2869,9 +2869,9 @@ fn frame_result_text(frame: &Value) -> &str {
 
 /// One turn_driven member whose every turn is a tool-only step and then a
 /// text reply, driven by two console sends with distinct idempotency keys.
-/// Returns the member's conversation timeline after both turns completed and
-/// the session-history backfill had a chance to run behind the last one,
-/// together with the interaction id each send was accepted under.
+/// Returns the member's conversation timeline once both turns completed and
+/// the session-history backfill behind the last one has written its saved
+/// reply, together with the interaction id each send was accepted under.
 ///
 /// `drain_live_events` selects the projection source under test exactly as
 /// in `run_outgoing_comms_console_scenario`: `true` is the gateway mode (live
@@ -2972,14 +2972,40 @@ comms = true
         })
         .await;
     }
-    // Every session-bearing console event and every identity query forces a
-    // history refresh; keep querying so the refresh behind the last turn has
-    // landed before the timeline is read.
-    let mut frames = Vec::new();
-    for _ in 0..10 {
-        frames = query_conversation_frames(&app, TOOL_STEP_MEMBER).await;
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    // Every console event that ends a stretch of a session's work and every
+    // identity query asks for the session's history to be read again, and
+    // the reads of one session run one at a time: after a read the next one
+    // waits four times as long as that read took, five seconds at most, and
+    // longer when the console log changed under a read and it has to be made
+    // again. What the last turn left can therefore land that long after the
+    // turn's last event, however fast the host is. So the timeline is read
+    // until it holds what is written last: the saved reply of each turn,
+    // which a read of the history writes after the turn's other messages,
+    // and with live events each turn's live terminal, which may be stored
+    // after the saved reply.
+    let frames = wait_for_timeline(
+        &app,
+        TOOL_STEP_MEMBER,
+        "the saved reply of both turns",
+        |frames| {
+            let saved_replies = frames
+                .iter()
+                .filter(|frame| {
+                    frame["kind"] == json!("text_complete")
+                        && frame["source"]["kind"] == json!("session_history")
+                })
+                .count();
+            let live_terminals = frames
+                .iter()
+                .filter(|frame| {
+                    frame["kind"] == json!("interaction_complete")
+                        && frame["source"]["kind"] == json!("console_event")
+                })
+                .count();
+            saved_replies >= 2 && (!drain_live_events || live_terminals >= 2)
+        },
+    )
+    .await;
 
     if let Some(event_drain) = event_drain {
         event_drain.abort();

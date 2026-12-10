@@ -494,6 +494,7 @@ pub struct AgentMobToolSurface {
     effective_authority: Arc<std::sync::RwLock<MobToolAuthorityContext>>,
     parent_tool_access_policy_source: ParentToolAccessPolicySource,
     tools: Arc<[Arc<ToolDef>]>,
+    tool_discovery: meerkat_core::ToolDiscovery,
     owner_bridge_session_id: SessionId,
     /// The model the owning agent was built on. A `delegate` runs its helper
     /// on the session's current route ([`Self::current_route`]); this one
@@ -779,6 +780,7 @@ impl AgentMobToolSurface {
             effective_authority,
             parent_tool_access_policy_source,
             tools,
+            tool_discovery: Default::default(),
             owner_bridge_session_id,
             model,
             provider,
@@ -792,6 +794,12 @@ impl AgentMobToolSurface {
             // v2 injection seam, not an ambient default at call sites.
             control_principal: meerkat_mob::MobControlPrincipal::Owner,
         }
+    }
+
+    /// Configure this source before the factory composes it for the member.
+    fn with_tool_discovery(mut self, discovery: meerkat_core::ToolDiscovery) -> Self {
+        self.tool_discovery = discovery;
+        self
     }
 
     /// Usage instructions for agent mob tools to be added to the system prompt.
@@ -2371,16 +2379,125 @@ impl AgentMobToolSurface {
         result["retirement_error"] = json!(execution.retirement_error());
         wait.describe(&mut result);
 
+        let mut notices = Vec::new();
         if first_delegate {
-            let notice = "Implicit delegation mob created. The exact helper result was captured \
-                          before retirement; the implicit mob persists across turns.";
-            result["system_notice"] = json!(notice);
+            notices.push(
+                "Implicit delegation mob created. The exact helper result was captured before \
+                 retirement; the implicit mob persists across turns."
+                    .to_string(),
+            );
+        }
+        // The helper's turn completed, and its retirement had not ended when
+        // the call had to answer. The result is the helper's all the same;
+        // it says that the helper's end is still under way, and what the
+        // caller can do about the helper. No other result says anything of
+        // the helper's end.
+        let pending =
+            execution.helper_retirement() == meerkat_mob::DelegationHelperRetirement::Pending;
+        if pending {
+            result["helper"] = json!(meerkat_mob::DelegationHelperEnd::EndPending.as_str());
+            // What the mob's member tool audience said of the helper when
+            // it was seated, with the labels of its roster row. The helper
+            // may have left the roster by now, and the call's wait is over:
+            // nothing is asked again.
+            let shown = execution.helper_hidden_from_caller() != Some(true);
+            notices.push(Self::delegate_result_end_pending_notice(
+                mob_id, identity, shown,
+            ));
+        }
+        if !notices.is_empty() {
+            result["system_notice"] = json!(notices.join(" "));
         }
 
-        self.record_successful_operator_action(&handle, call.name)
-            .await;
+        if pending {
+            // The call's wait is over, and the record of the call goes
+            // through the mob's actor, which a mob that is slow to retire a
+            // helper may be slow to answer: the call does not wait for it.
+            self.record_successful_operator_action_after_the_answer(&handle, call.name, identity);
+        } else {
+            self.record_successful_operator_action(&handle, call.name)
+                .await;
+        }
 
         Self::encode_result_with_effects(call, result, session_effects)
+    }
+
+    /// [`Self::record_successful_operator_action`] for a call that answers
+    /// without waiting for its record: the append runs to its end on a task
+    /// the state owns (a stand-down joins it), and one that fails is one
+    /// warning that names the member the call was about and the operation.
+    fn record_successful_operator_action_after_the_answer(
+        &self,
+        handle: &meerkat_mob::MobHandle,
+        tool_name: &str,
+        member: &AgentIdentity,
+    ) {
+        let authority_context = self.authority_context_snapshot();
+        let handle = handle.clone();
+        let mob_id = handle.definition().id.clone();
+        let operation = tool_name.to_string();
+        let member = member.clone();
+        let record = {
+            let (mob_id, operation, member) = (mob_id.clone(), operation.clone(), member.clone());
+            async move {
+                if let Err(error) = handle
+                    .record_operator_action_provenance(&operation, &authority_context)
+                    .await
+                {
+                    tracing::warn!(
+                        tool_name = %operation,
+                        mob_id = %mob_id,
+                        member = %member,
+                        error = %error,
+                        "agent mob operator provenance projection append failed after its \
+                         call was answered"
+                    );
+                }
+            }
+        };
+        let admitted = self.state.state_tasks.spawn(
+            crate::state_tasks::StateTaskKind::Owned,
+            "delegate operator provenance",
+            record,
+        );
+        if admitted.is_none() {
+            tracing::warn!(
+                tool_name = %operation,
+                mob_id = %mob_id,
+                member = %member,
+                "agent mob operator provenance projection was not appended: the state admits \
+                 no more work"
+            );
+        }
+    }
+
+    /// What a `delegate` result says about a helper whose retirement had not
+    /// ended when the call had to answer (`helper` is `end_pending`): the
+    /// retirement goes on without the call, and how the caller looks at the
+    /// helper. A result brings the calling session the manage scope over its
+    /// implicit mob, so the member tools reach the helper unless the host's
+    /// member tool audience hides it from the caller (`shown` is false).
+    fn delegate_result_end_pending_notice(
+        mob_id: &MobId,
+        identity: &AgentIdentity,
+        shown: bool,
+    ) -> String {
+        if shown {
+            format!(
+                "The helper's retirement had not finished when this result was returned and goes \
+                 on without this call: mob_check_member with mob_id `{mob_id}` and member_id \
+                 `{identity}` answers member_retired once the helper is gone, and \
+                 mob_retire_member with the same ids retires it if it stays."
+            )
+        } else {
+            format!(
+                "The helper's retirement had not finished when this result was returned and goes \
+                 on without this call: mob_check_member and mob_retire_member do not reach the \
+                 helper for this session (the host's member tool audience does not show it the \
+                 helper), and mob_id `{mob_id}` and member_id `{identity}` are for the host, \
+                 which can retire the helper if it stays."
+            )
+        }
     }
 
     /// The answer of a `delegate` whose run in the mob `handle` serves has
@@ -4663,7 +4780,8 @@ impl meerkat_core::service::MobToolsFactory for AgentMobToolSurfaceFactory {
             comms_peer_id,
             args.comms_runtime,
             args.snapshot_context,
-        );
+        )
+        .with_tool_discovery(args.tool_discovery);
         Ok(Arc::new(surface))
     }
 }
@@ -4688,6 +4806,13 @@ impl AgentToolDispatcher for EmptyAgentToolSurface {
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl AgentToolDispatcher for AgentMobToolSurface {
+    fn tool_catalog_capabilities(&self) -> meerkat_core::ToolCatalogCapabilities {
+        meerkat_core::ToolCatalogCapabilities {
+            exact_catalog: self.tool_discovery.asks_for_deferral(),
+            may_require_catalog_control_plane: false,
+        }
+    }
+
     fn tools(&self) -> Arc<[Arc<ToolDef>]> {
         Arc::clone(&self.tools)
     }
@@ -4787,6 +4912,7 @@ impl AgentToolDispatcher for AgentMobToolSurface {
             parent_tool_access_policy_source: this.parent_tool_access_policy_source,
             control_principal: this.control_principal,
             tools: this.tools,
+            tool_discovery: this.tool_discovery,
             owner_bridge_session_id,
             model: this.model,
             provider: this.provider,
@@ -4881,7 +5007,14 @@ fn build_tool_defs_with_profile_support(
              The call returns once the exact admitted helper turn reaches its committed \
              terminal boundary. result_label names the returned bounded result and \
              max_text_bytes sets its UTF-8 byte ceiling. The response includes explicit \
-             truncation state, exact session attribution, usage, and any retirement cleanup debt.\n\n\
+             truncation state, exact session attribution, usage, and any retirement cleanup debt. \
+             A helper whose turn completed is answered as a result whatever its retirement \
+             then does. When that retirement had not finished by the time the call had to \
+             answer, the result also carries helper end_pending and a system_notice (no \
+             other result has a helper field): the retirement goes on without the call, \
+             mob_check_member with the result's mob_id and the helper's member_id answers \
+             member_retired once the helper is gone, mob_retire_member with the same ids \
+             retires it if it stays, and you get no later notice of its end.\n\n\
              HOW LONG IT WAITS, AND WHAT HAPPENS THEN:\n\
              The call waits as long as the call itself may run (its tool deadline, less a \
              short margin). max_run_secs sets a shorter wait; a longer one is clamped to what \
@@ -5159,8 +5292,12 @@ fn build_tool_defs_with_profile_support(
              Each fact is {\"state\": \"observed\", \"value\": ...} or {\"state\": \
              \"not_observed\", \"cause\": \"never_observed\"}. An observed 0 is a zero; a \
              fact that was not read is never a zero. `in_flight` and `health` are as of the \
-             member's last status read: call mob_check_member on the member to read them \
-             again. `parked` is read as this call is answered.\n\n\
+             last status read that observed the member; mob_check_member is a status read: \
+             call it on the member to read them again. A status read that meets the member \
+             in a turn may answer without observing it. These two facts then stay as they \
+             were, or never_observed if no status read has observed the member, and a \
+             mob_check_member call's own `progress.run_state` says whether a run is open. \
+             `parked` is read as this call is answered.\n\n\
              WHEN TO USE:\n\
              Before you send a member more work, or to see whether a member is backed up or \
              wedged. It reads local state, sends nothing to the member and does not wake it.",
@@ -7160,6 +7297,219 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     const ED25519_PUBLIC_KEY_7: &str = "ed25519:BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=";
+
+    fn assert_agent_mob_catalog_and_deadlines(dispatcher: &dyn AgentToolDispatcher) {
+        use meerkat_core::{
+            ToolDeadlineChain, ToolDeadlineContributor, ToolDeadlineOwner,
+            ToolExecutionResolutionContext,
+        };
+        use std::time::Duration;
+        let tools = dispatcher.tools();
+        let catalog = dispatcher.tool_catalog();
+        assert_eq!(catalog.len(), tools.len());
+        assert!(!catalog.is_empty());
+        let names = catalog
+            .iter()
+            .map(|entry| entry.tool.name.as_str())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(names.len(), tools.len());
+        let args = serde_json::value::RawValue::from_string("{}".to_string()).unwrap();
+        let resolution = ToolExecutionResolutionContext::new(
+            ToolDeadlineChain::new(vec![
+                ToolDeadlineContributor::finite(
+                    ToolDeadlineOwner::CoreToolDispatch,
+                    Duration::from_secs(10),
+                ),
+                ToolDeadlineContributor::finite(
+                    ToolDeadlineOwner::GatewayWire,
+                    Duration::from_secs(15),
+                ),
+            ])
+            .unwrap(),
+        );
+        for (entry, tool) in catalog.iter().zip(tools.iter()) {
+            assert_eq!(
+                serde_json::to_value(entry.tool.as_ref()).unwrap(),
+                serde_json::to_value(tool.as_ref()).unwrap()
+            );
+            assert_eq!(entry.plane, meerkat_core::ToolPlaneClass::Session);
+            assert_eq!(entry.callability, meerkat_core::ToolCallability::Callable);
+            assert_eq!(
+                entry.deferred_eligibility,
+                meerkat_core::ToolCatalogDeferredEligibility::InlineOnly
+            );
+            let owns_deadline = matches!(
+                tool.name.as_str(),
+                TOOL_DELEGATE | TOOL_FORK_OFF | TOOL_COUNCIL
+            );
+            let expected = if owns_deadline {
+                meerkat_core::ToolExecutionContract::default().with_tool_owned_deadline()
+            } else {
+                meerkat_core::ToolExecutionContract::default()
+            };
+            assert_eq!(entry.execution, expected, "{}", tool.name);
+            let plan = dispatcher
+                .resolve_execution_plan(
+                    ToolCallView {
+                        id: "catalog-deadline",
+                        name: tool.name.as_str(),
+                        args: &args,
+                    },
+                    &meerkat_core::ToolDispatchContext::default(),
+                    &resolution,
+                )
+                .expect("resolve the owner's contract");
+            assert_eq!(
+                plan.effective_timeout(),
+                Some(Duration::from_secs(if owns_deadline { 15 } else { 10 })),
+                "{}",
+                tool.name
+            );
+        }
+        for owner in [TOOL_DELEGATE, TOOL_FORK_OFF, TOOL_COUNCIL] {
+            assert!(
+                names.contains(owner),
+                "the fixture contains each lifetime owner"
+            );
+        }
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct AgentMobCatalogSnapshot {
+        definition: String,
+        plane: meerkat_core::ToolPlaneClass,
+        callability: meerkat_core::ToolCallability,
+        eligibility: meerkat_core::ToolCatalogDeferredEligibility,
+        execution: meerkat_core::ToolExecutionContract,
+        binding: meerkat_core::EphemeralToolBindingFingerprint,
+    }
+
+    fn agent_mob_catalog_snapshot(
+        dispatcher: &dyn AgentToolDispatcher,
+    ) -> Vec<AgentMobCatalogSnapshot> {
+        let tools = dispatcher.tools();
+        let catalog = dispatcher.tool_catalog();
+        assert_eq!(tools.len(), catalog.len());
+        tools
+            .iter()
+            .zip(catalog.iter())
+            .map(|(tool, entry)| {
+                let definition = serde_json::to_string(entry.tool.as_ref()).unwrap();
+                assert_eq!(
+                    definition,
+                    serde_json::to_string(tool.as_ref()).unwrap(),
+                    "tools and catalog retain the same ordered definitions"
+                );
+                AgentMobCatalogSnapshot {
+                    definition,
+                    plane: entry.plane,
+                    callability: entry.callability,
+                    eligibility: entry.deferred_eligibility.clone(),
+                    execution: entry.execution.clone(),
+                    binding: dispatcher
+                        .execution_binding_fingerprint(tool.name.as_str())
+                        .unwrap(),
+                }
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn agent_mob_catalog_is_exact_only_for_explicit_deferred_discovery() {
+        use meerkat_core::{ToolDiscovery, ToolDiscoveryMode};
+        let state = MobMcpState::new_in_memory();
+        let legacy = AgentMobToolSurface::new(
+            Arc::clone(&state),
+            None,
+            create_only_authority(),
+            "gpt-5.5".to_string(),
+            SessionId::new(),
+            None,
+            None,
+            None,
+        );
+        let original = agent_mob_catalog_snapshot(&legacy);
+        assert!(!original.is_empty());
+        assert_eq!(legacy.tool_catalog_capabilities(), Default::default());
+        assert_agent_mob_catalog_and_deadlines(&legacy);
+        let factory = AgentMobToolSurfaceFactory::new(state);
+        let mut pins_only = ToolDiscovery::default();
+        pins_only.inline.insert(TOOL_DELEGATE);
+        let mut exactness = Vec::new();
+        for (label, discovery, expected_exact) in [
+            ("unset", ToolDiscovery::default(), false),
+            (
+                "inline",
+                ToolDiscovery::with_mode(Some(ToolDiscoveryMode::Inline)),
+                false,
+            ),
+            (
+                "deferred",
+                ToolDiscovery::with_mode(Some(ToolDiscoveryMode::Deferred)),
+                true,
+            ),
+            ("pin without mode", pins_only, false),
+        ] {
+            let owner = SessionId::new();
+            let surface = factory
+                .build_mob_tools(meerkat_core::service::MobToolsBuildArgs {
+                    session_id: owner.clone(),
+                    model: "gpt-5.5".to_string(),
+                    provider: meerkat_core::Provider::OpenAI,
+                    self_hosted_server_id: None,
+                    authority_context: Some(create_only_authority()),
+                    effective_authority: None,
+                    comms_name: None,
+                    comms_runtime: None,
+                    snapshot_context: meerkat_core::service::MobToolSnapshotContext::Standalone,
+                    tool_discovery: discovery,
+                })
+                .await
+                .expect("construct the actual source through its factory");
+            assert_eq!(
+                agent_mob_catalog_snapshot(surface.as_ref()),
+                original,
+                "{label}"
+            );
+            assert_agent_mob_catalog_and_deadlines(surface.as_ref());
+            let before_binding = surface.tool_catalog_capabilities();
+            assert!(!before_binding.may_require_catalog_control_plane);
+            let surface = surface
+                .bind_ops_lifecycle(
+                    Arc::new(meerkat_runtime::ops_lifecycle::RuntimeOpsLifecycleRegistry::new()),
+                    owner,
+                )
+                .expect("bind a uniquely held source")
+                .into_dispatcher();
+            assert_eq!(
+                agent_mob_catalog_snapshot(surface.as_ref()),
+                original,
+                "{label} after binding"
+            );
+            assert_agent_mob_catalog_and_deadlines(surface.as_ref());
+            assert_eq!(
+                surface.tool_catalog_capabilities(),
+                before_binding,
+                "ops binding retains the host's discovery choice for {label}"
+            );
+            let gateway = meerkat_core::ToolGatewayBuilder::new()
+                .add_dispatcher(surface)
+                .build()
+                .expect("compose the bound source");
+            assert_agent_mob_catalog_and_deadlines(&gateway);
+            exactness.push((
+                label,
+                before_binding.exact_catalog,
+                gateway.tool_catalog_capabilities().exact_catalog,
+                expected_exact,
+            ));
+        }
+        // Every mode has already passed the same catalogue and deadline
+        // controls before this assertion distinguishes the explicit opt-in.
+        for (label, leaf, gateway, expected) in exactness {
+            assert_eq!((leaf, gateway), (expected, expected), "{label}");
+        }
+    }
 
     /// The worker tools make workers. No worker tool's text sends a model to
     /// them for an agent that should stay: `delegate` and `mob_create` name
@@ -10882,6 +11232,66 @@ mod tests {
         }
     }
 
+    /// A completed turn is the call's answer whatever the helper's
+    /// retirement does. The description says so, says what a result carries
+    /// when that retirement was still under way, and that no other result
+    /// has a `helper` field.
+    #[test]
+    fn the_delegate_description_says_that_a_completed_turn_is_always_answered_as_a_result() {
+        let defs = build_tool_defs();
+        let delegate = defs.iter().find(|d| d.name == "delegate").unwrap();
+        let text = delegate.description.as_str();
+        for needle in [
+            "A helper whose turn completed is answered as a result whatever its retirement then \
+             does",
+            "the result also carries helper end_pending and a system_notice",
+            "no other result has a helper field",
+            "answers member_retired once the helper is gone",
+            "you get no later notice of its end",
+        ] {
+            assert!(
+                text.contains(needle),
+                "the delegate tool's description does not say `{needle}`"
+            );
+        }
+    }
+
+    /// The notice of a result whose helper's retirement was still under way
+    /// says that the retirement goes on without the call, and what the
+    /// caller can do about the helper: the member tools with the ids when
+    /// they reach the helper, and that they do not when the host's member
+    /// tool audience hides the helper from the caller.
+    #[test]
+    fn a_result_whose_helpers_end_is_pending_says_what_the_caller_can_do() {
+        let mob_id = MobId::from("implicit-example");
+        let identity = AgentIdentity::from("helper-example");
+
+        let shown =
+            AgentMobToolSurface::delegate_result_end_pending_notice(&mob_id, &identity, true);
+        for needle in [
+            "goes on without this call",
+            "mob_check_member with mob_id `implicit-example` and member_id `helper-example`",
+            "answers member_retired once the helper is gone",
+            "mob_retire_member with the same ids retires it if it stays",
+        ] {
+            assert!(shown.contains(needle), "{needle} missing from: {shown}");
+        }
+
+        let hidden =
+            AgentMobToolSurface::delegate_result_end_pending_notice(&mob_id, &identity, false);
+        for needle in [
+            "goes on without this call",
+            "mob_check_member and mob_retire_member do not reach the helper for this session",
+            "mob_id `implicit-example` and member_id `helper-example` are for the host",
+        ] {
+            assert!(hidden.contains(needle), "{needle} missing from: {hidden}");
+        }
+        assert!(
+            !hidden.contains("answers member_retired"),
+            "a caller the helper is hidden from is not sent to the member tools: {hidden}"
+        );
+    }
+
     /// The usage text keeps its released line for `delegate` and says the
     /// same of an ended wait as the description: the cleanup is started,
     /// not promised.
@@ -11242,6 +11652,7 @@ mod tests {
                 comms_name: None,
                 comms_runtime: None,
                 snapshot_context: meerkat_core::service::MobToolSnapshotContext::Standalone,
+                tool_discovery: meerkat_core::ToolDiscovery::default(),
             })
             .await
             .expect("build_mob_tools");
@@ -11271,6 +11682,7 @@ mod tests {
                 comms_name: None,
                 comms_runtime: None,
                 snapshot_context: meerkat_core::service::MobToolSnapshotContext::Standalone,
+                tool_discovery: meerkat_core::ToolDiscovery::default(),
             })
             .await
             .expect("build_mob_tools");
@@ -11308,6 +11720,7 @@ mod tests {
                 comms_name: None,
                 comms_runtime: None,
                 snapshot_context: meerkat_core::service::MobToolSnapshotContext::Standalone,
+                tool_discovery: meerkat_core::ToolDiscovery::default(),
             })
             .await
             .expect("build_mob_tools");
@@ -11365,6 +11778,7 @@ mod tests {
                 comms_name: None,
                 comms_runtime: None,
                 snapshot_context: meerkat_core::service::MobToolSnapshotContext::Standalone,
+                tool_discovery: meerkat_core::ToolDiscovery::default(),
             })
             .await
             .expect("build_mob_tools");
@@ -11841,6 +12255,7 @@ mod tests {
                 comms_name: None,
                 comms_runtime: None,
                 snapshot_context: meerkat_core::service::MobToolSnapshotContext::Standalone,
+                tool_discovery: meerkat_core::ToolDiscovery::default(),
             })
             .await
             .expect("build_mob_tools");

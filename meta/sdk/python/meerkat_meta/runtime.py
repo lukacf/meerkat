@@ -46,7 +46,7 @@ _WAKE_CONTACT_KEYS = (
 )
 
 from .agent_builder import CallbackDispatcher, SessionAgentBuilder
-from .decisions import DecisionAttestation, _refuse_inside_tool_callback
+from .decisions import DecisionAttestation, DecisionPresentation, _refuse_inside_tool_callback
 from .errors import (
     CAPABILITY_UNAVAILABLE_CODE,
     CompletionCursorUnavailableError,
@@ -64,6 +64,7 @@ from .errors import (
     SYSTEM_ROW_PRUNE_REFUSED_KIND,
     TRANSCRIPT_REVISION_CONFLICT_KIND,
     TOOL_GRANT_REQUEST_REFUSED_KIND,
+    MOB_HOST_OUTCOME_UNCERTAIN_KIND,
     REALM_MCP_OUTCOME_UNKNOWN_KIND,
     REALM_MCP_REFUSED_KIND,
     REALM_MCP_UNAVAILABLE_KIND,
@@ -89,6 +90,8 @@ from .errors import (
     SystemRowPruneRefusedError,
     TranscriptRevisionConflictError,
     ToolGrantRequestRefusedError,
+    DecisionFieldInvalidError,
+    MobHostOutcomeUncertainError,
     RealmMcpOutcomeUnknownError,
     RealmMcpRefusedError,
     RealmMcpUnavailableError,
@@ -139,6 +142,7 @@ from .identities import (
     IdentityOperationUnknown,
     IdentityRefused,
     IdentityWithdrawn,
+    LaunchPreview,
     SourceEvidence,
     UpdateAgent,
     _operation_ref,
@@ -177,17 +181,20 @@ from ._transport import (
     InitWatch,
     PersistentTransport,
     TransportTermination,
+    checked_init_progress_handler,
 )
 from .models import DiscoverySpec
 from .types import (
     MemberRunStopReceipt,
     AgentMemoryForgetResult,
+    AgentMemoryKeepResult,
     AgentMemoryManifestResult,
     AgentMemoryPurgeResult,
     AgentMemoryRecallResult,
     AgentMemoryRecord,
     AgentMemoryRecordMeta,
     AgentMemoryUpdateResult,
+    AgentMemoryVerdictsPage,
     CallToolResult,
     CapabilitiesResult,
     FLOW_ROLE_TARGETS,
@@ -196,9 +203,12 @@ from .types import (
     HostedMob,
     MOB_ADDRESSING,
     MOB_STANDING,
+    MobBindHostResult,
     MobDestroyResult,
+    MobHostStatus,
     MobLifecycleResult,
     MobRedefineResult,
+    MobRevokeHostResult,
     MobStanding,
     DeliveryHistoryResult,
     DeliveryResult,
@@ -238,6 +248,8 @@ from .types import (
     MobpackValidationResult,
     MobStructuralEvent,
     ModelsCatalogResult,
+    PendingMemoryPromotion,
+    PendingMemoryPromotionsResult,
     ReconcileEdgesReport,
     ReconcileResult,
     RediscoverReport,
@@ -275,6 +287,7 @@ from .types import (
     AnnouncementDeclarationsView,
     AnnouncementRoleSelector,
     AnnouncementRoleTemplate,
+    mob_hosts_from_dict,
     supports_flow_role_targets,
     supports_flow_run_idempotency_key,
 )
@@ -297,6 +310,13 @@ from ._client import _build_request as _rpc_request
 
 _request_counter = itertools.count(1)
 _IDENTITY_BOOTSTRAP_WAIT_TRANSPORT_HEADROOM_SECONDS = 5.0
+# A bind or a revoke of a member host has the gateway wait for the host's
+# answer before it answers: up to a minute for a bind, and up to two for a
+# revoke, which has the host end the members placed on it first. The
+# transport is told to wait at least this long for the answer: a caller that
+# gives up first cannot tell a change that committed from one that did not.
+_MOB_HOST_BIND_TRANSPORT_FLOOR_SECONDS = 90.0
+_MOB_HOST_REVOKE_TRANSPORT_FLOOR_SECONDS = 150.0
 # JSON-RPC 2.0 "method not found": an older gateway without the method.
 _JSONRPC_METHOD_NOT_FOUND = -32601
 # The feature capability of a keyed ``meta/send`` that takes ``handling_mode``.
@@ -479,6 +499,13 @@ def _rpc_error_from_payload(
         )
     if code == -32602 and data_kind == REALM_MCP_REFUSED_KIND:
         return RealmMcpRefusedError(
+            message,
+            request_id=request_id,
+            method=method,
+            data=data,
+        )
+    if code == -32602 and data_kind == MOB_HOST_OUTCOME_UNCERTAIN_KIND:
+        return MobHostOutcomeUncertainError(
             message,
             request_id=request_id,
             method=method,
@@ -702,6 +729,10 @@ def _rpc_error_from_payload(
         method=method,
         data=data,
     )
+    # A field or a rule this SDK does not list stays the plain error.
+    field_invalid = DecisionFieldInvalidError.from_rpc_error(base)
+    if field_invalid is not None:
+        return field_invalid
     if code == MOB_EVENTS_STALE_CURSOR_CODE:
         return MobEventsStaleError.from_rpc_error(base)
     return base
@@ -1459,6 +1490,32 @@ class IdentitiesHandle:
             await self._runtime._rpc("meta/identity/tools", params)
         )
 
+    async def launch_preview(self) -> LaunchPreview:
+        """What the next start of the mob would do with each of its agents,
+        read without starting anything
+        (:class:`~meerkat_meta.identities.LaunchPreview`).
+
+        The preview promises nothing about a later start, which decides
+        again on the state it finds. It previews the roster this launch was
+        given (the call takes no roster) over the mob as it is stored, and
+        names the agents that roster lists only: a stored agent the roster
+        no longer lists is not in it. For each agent it says whether the
+        start would ``create`` it, ``keep`` it or ``change_role``, or that
+        the start would refuse it or cannot tell yet, with the reason; and
+        whether its session looks ``resumable``, ``fresh``, ``unrestorable``
+        or ``unknown_until_launch``, with the reason.
+
+        A mob that is stopped is previewed as after its resume and stays
+        stopped. A candidate launch
+        (``mob_composition.authority = "candidate"``) answers it too, which
+        is how a host reads what an authoritative launch of the same roster
+        would do before it starts one. It wakes no agent, builds nothing and
+        writes nothing.
+        """
+        return LaunchPreview.from_dict(
+            await self._runtime._rpc("meta/identity/launch_preview", {})
+        )
+
 
 class MetaRuntime:
     """Running Meta runtime instance.
@@ -1773,6 +1830,8 @@ class MetaRuntime:
         # Resolve the builder before anything is spawned: a refusal here costs
         # nothing to clean up.
         session_builder = self._session_builder_to_register()
+        # The same for an init progress observer a config was given directly.
+        checked_init_progress_handler(getattr(self._config, "init_progress_handler", None))
         if self._gateway_configured():
             transport = self._make_gateway_transport()
             self._transport = transport
@@ -1877,6 +1936,11 @@ class MetaRuntime:
         params["init_id"] = init_id
         watch = transport.open_init_watch(init_id)
         try:
+            # The observer is attached to the watch the transport returned,
+            # before the request is written: no phase can precede it.
+            progress_handler = getattr(self._config, "init_progress_handler", None)
+            if progress_handler is not None:
+                watch.observe_progress(progress_handler)
             return await self._init_with_watch(transport, watch, params)
         finally:
             transport.close_init_watch(watch)
@@ -2044,6 +2108,10 @@ class MetaRuntime:
             runtime_options["console_list_nested_mobs"] = (
                 self._config.console_list_nested_mobs
             )
+        if self._config.console_log_retention_ms is not None:
+            runtime_options["console_log"] = {
+                "retention_ms": self._config.console_log_retention_ms
+            }
         if self._config.console_fetch_timeout_ms is not None:
             runtime_options["console_fetch_timeout_ms"] = (
                 self._config.console_fetch_timeout_ms
@@ -3512,6 +3580,20 @@ class MetaRuntime:
         """
         return getattr(self._transport, "advertised_shutdown_horizon_ms", None)
 
+    @property
+    def host_tool_call_time_limit_ms(self) -> int | None:
+        """How long this runtime's gateway waits for the answer to one host
+        tool call, as it advertised it.
+
+        Milliseconds: 120000 with the stock gateway. A tool handler that
+        outlasts it is cut: the agent is given a tool timeout and the
+        handler's task is cancelled (see :class:`HostToolCall`). One call
+        can have less, for one under a shorter ``tools.tool_timeouts`` entry;
+        :attr:`HostToolCall.time_limit_ms` is what that call has. ``None``
+        without a running gateway or when the gateway advertised none.
+        """
+        return getattr(self._transport, "advertised_host_tool_call_time_limit_ms", None)
+
     async def wait_gateway_ended(
         self, timeout: float | None = None
     ) -> GatewayChildEndedError | None:
@@ -4708,8 +4790,19 @@ class MobHandle:
         body: str,
         tags: list[str] | None = None,
         realm: str | None = None,
+        review_by_ms: int | None = None,
     ) -> AgentMemoryRecord:
-        """Persist a durable memory record for an identity-scoped agent."""
+        """Persist a durable memory record for an identity-scoped agent.
+
+        ``review_by_ms`` gives the record a review-by time, in milliseconds
+        since the Unix epoch: the time after which the record is due for a
+        second look. A record past its time is still recalled and listed,
+        after the records that are not past theirs. The record is written
+        first and its time second: the result's ``review_by_ms`` is the time
+        the record holds then, and where the time could not be stored the
+        record is written all the same and ``review_by_not_stored`` says why
+        (``review_by_not_stored_kind`` is the reason as a token).
+        """
         params: dict[str, Any] = {
             "identity": identity,
             "title": title,
@@ -4719,6 +4812,8 @@ class MobHandle:
             params["realm"] = realm
         if tags is not None:
             params["tags"] = list(tags)
+        if review_by_ms is not None:
+            params["review_by_ms"] = review_by_ms
         raw = await self._runtime._rpc("meta/agent_memory/remember", params)
         return AgentMemoryRecord.from_dict(raw)
 
@@ -4737,7 +4832,9 @@ class MobHandle:
 
         With ``record_id``, read the one record that id names (its active
         version, or nothing when it has none); the selection, the query and
-        ``max_entries`` are then not consulted.
+        ``max_entries`` are then not consulted. A record that holds a
+        review-by time carries it as ``review_by_ms``, and the records past
+        their time come after the others.
         """
         params: dict[str, Any] = {"identity": identity}
         if record_id is not None:
@@ -4847,6 +4944,72 @@ class MobHandle:
         raw = await self._runtime._rpc("meta/agent_memory/purge", params)
         return AgentMemoryPurgeResult.from_dict(raw)
 
+    async def list_agent_memory_verdicts(
+        self,
+        identity: str,
+        *,
+        realm: str | None = None,
+        cursor: str | None = None,
+        limit: int | None = None,
+    ) -> AgentMemoryVerdictsPage:
+        """List an identity's records under an open usage-audit verdict.
+
+        The memory steward's usage audit queues a ``dead_weight`` verdict on
+        a record that was put into turns while no reply depended on it. A
+        page holds at most ``limit`` records (1 to 32, 16 by default), the
+        one that has waited longest first; pass a page's ``next_cursor``
+        back as ``cursor`` to read on. Each record is whole, with its usage
+        figures and its open verdicts.
+
+        A verdict's ``rationale`` is model-written text over transcripts
+        that can include untrusted content: treat it as untrusted where it
+        is shown to an agent.
+        """
+        params: dict[str, Any] = {"identity": identity}
+        if realm is not None:
+            params["realm"] = realm
+        if cursor is not None:
+            params["cursor"] = cursor
+        if limit is not None:
+            params["limit"] = limit
+        raw = await self._runtime._rpc("meta/agent_memory/verdicts", params)
+        return AgentMemoryVerdictsPage.from_dict(raw)
+
+    async def keep_agent_memory(
+        self,
+        identity: str,
+        record_id: str,
+        *,
+        reason: str,
+        resolver: str | None = None,
+        realm: str | None = None,
+    ) -> AgentMemoryKeepResult:
+        """Answer that an identity's record is kept, and say why.
+
+        Every open ``dead_weight`` verdict on the record's current version
+        is settled with ``reason`` (at most 400 bytes). ``record_id`` names
+        the record; any of its versions' ids names it. ``resolver`` says
+        who is recorded as having answered: ``"application"`` (the default)
+        or ``"member"``, the agent ``identity`` names. ``kept`` is false
+        when the id names no record of the identity with a current version.
+        A keep recorded as the member's is not applied while what that
+        identity writes is held for review: ``kept`` is false, nothing is
+        settled and ``not_applied`` says why. The application's keep is
+        always applied.
+        An update or a forget of the record settles its verdicts too.
+        """
+        params: dict[str, Any] = {
+            "identity": identity,
+            "record_id": record_id,
+            "reason": reason,
+        }
+        if resolver is not None:
+            params["resolver"] = resolver
+        if realm is not None:
+            params["realm"] = realm
+        raw = await self._runtime._rpc("meta/agent_memory/keep", params)
+        return AgentMemoryKeepResult.from_dict(raw)
+
     async def update_agent_memory(
         self,
         identity: str,
@@ -4857,6 +5020,8 @@ class MobHandle:
         tags: list[str] | None = None,
         realm: str | None = None,
         record_id: str | None = None,
+        review_by_ms: int | None = None,
+        clear_review_by: bool = False,
     ) -> AgentMemoryUpdateResult:
         """Supersede a durable memory record within its lineage.
 
@@ -4873,9 +5038,22 @@ class MobHandle:
         ``memory_id`` to name it by ``record_id`` alone. The result's
         ``memory_id`` is the new version's id and its ``record_id`` the
         record's, which stays the same across updates.
+
+        The record's review-by time stays as it is unless the call names
+        it: ``review_by_ms`` sets or moves it (milliseconds since the Unix
+        epoch) and ``clear_review_by=True`` clears it; naming both is
+        refused before anything is sent. The record is updated first and its
+        time second: the result's ``review_by_ms`` is the time the record
+        holds after a call that set or moved it, and where the time could
+        not be stored the update stands and ``review_by_not_stored`` says
+        why (``review_by_not_stored_kind`` is the reason as a token).
         """
         if memory_id is None and record_id is None:
             raise ValueError("update_agent_memory needs a memory_id or a record_id")
+        if review_by_ms is not None and clear_review_by:
+            raise ValueError(
+                "update_agent_memory takes a review_by_ms or clear_review_by, not both"
+            )
         params: dict[str, Any] = {
             "identity": identity,
             "title": title,
@@ -4889,6 +5067,10 @@ class MobHandle:
             params["realm"] = realm
         if tags is not None:
             params["tags"] = list(tags)
+        if review_by_ms is not None:
+            params["review_by_ms"] = review_by_ms
+        elif clear_review_by:
+            params["review_by_ms"] = None
         raw = await self._runtime._rpc("meta/agent_memory/update", params)
         return AgentMemoryUpdateResult.from_dict(raw)
 
@@ -4905,6 +5087,9 @@ class MobHandle:
 
         ``tier`` is ``"working_set"`` (default; top-K ranked plus the
         recent/unranked slice) or ``"full"``; ``k`` bounds the working set.
+        A row of a record that holds a review-by time carries it as
+        ``review_by_ms``, and the rows of records past their time come after
+        the others.
         """
         params: dict[str, Any] = {"identity": identity}
         if realm is not None:
@@ -4915,6 +5100,30 @@ class MobHandle:
             params["k"] = k
         raw = await self._runtime._rpc("meta/agent_memory/manifest", params)
         return list(AgentMemoryManifestResult.from_dict(raw).records)
+
+    async def pending_agent_memory_promotions(
+        self,
+        *,
+        realm: str | None = None,
+    ) -> list[PendingMemoryPromotion]:
+        """List the promotions into shared memory that wait on a gate.
+
+        A steward dream that judges a note fit for a mob's shared memory
+        raises a gate; the promotion is committed only when the gate is
+        approved (:meth:`gating_decide`, as the approver the gate names
+        where it names one). Each entry carries the gate's id, the approver
+        it names and its deadline, the steward's rationale and the source
+        whole, oldest first. A timeout approves nothing.
+
+        The sources and rationales are content agents wrote, possibly from
+        sessions that read untrusted material: show them as data, and do
+        not paste them into an agent's ordinary input.
+        """
+        params: dict[str, Any] = {}
+        if realm is not None:
+            params["realm"] = realm
+        raw = await self._runtime._rpc("meta/agent_memory/pending_promotions", params)
+        return list(PendingMemoryPromotionsResult.from_dict(raw).promotions)
 
     async def call_tool(
         self, module_id: str, tool: str, arguments: dict[str, Any] | None = None
@@ -5764,7 +5973,13 @@ class MobHandle:
         approver_id: str,
         **kwargs: Any,
     ) -> GatingDecisionResult:
-        """Approve or reject a pending gating action."""
+        """Approve or reject a pending gating action.
+
+        A request that names an approver takes that approver's decision
+        only. A decision made as another id is refused with an
+        :class:`RpcError` whose ``data`` is ``{"kind": "approver_mismatch"}``:
+        tell the refusal apart by that kind, not by the message.
+        """
         params: dict[str, Any] = {
             "pending_id": pending_id,
             "decision": decision,
@@ -5825,8 +6040,12 @@ class MobHandle:
         holds one entry per answered question, a :class:`GatingQuestionAnswer`
         or its wire form ``{"question_id", "answer"}``; at least one is
         needed, and a question left out reaches the agent as ``unanswered``.
-        The gateway refuses an invalid answer set and a set that is no longer
-        open as invalid params.
+        The gateway refuses a set that is no longer open as invalid params.
+        A request for an open set that is at fault in one field raises
+        :class:`DecisionFieldInvalidError`, which names the field (for one
+        answer, the question it answers) and the rule it breaks: nothing
+        was decided, and the same ``pending_id`` takes the corrected
+        request.
         """
         wire_answers = [
             answer.to_wire() if isinstance(answer, GatingQuestionAnswer) else dict(answer)
@@ -5896,7 +6115,9 @@ class MobHandle:
 
         ``presented_digest`` is the alert's ``subject_digest``. An alert
         takes no other decision: there is no call that rejects one. The
-        gateway refuses an alert that is no longer open as invalid params.
+        gateway refuses an alert that is no longer open as invalid params,
+        and a request for an open alert that is at fault in one field with
+        :class:`DecisionFieldInvalidError`.
         """
         raw = await self._runtime._rpc(
             "meta/gating/decide",
@@ -5972,14 +6193,25 @@ class MobHandle:
         return await self._runtime._rpc("meta/decisions/rendering", params)
 
     async def decisions_present(
-        self, decision_id: str, presentation: Mapping[str, Any]
+        self, decision_id: str, presentation: DecisionPresentation | Mapping[str, Any]
     ) -> dict[str, Any]:
         """Record what the host presenter showed on its channel: the
         audience, the subject digest, the parts shown, the channel and
-        message references, and the host clock reading ``at_ms``."""
+        message references, and the host clock reading ``at_ms``.
+
+        ``presentation`` is a :class:`DecisionPresentation`, which was
+        checked when it was built, or a mapping in the gateway's own request
+        shape, which is sent as it is and read by the gateway alone."""
         return await self._runtime._rpc(
             "meta/decisions/present",
-            {"decision_id": decision_id, "presentation": dict(presentation)},
+            {
+                "decision_id": decision_id,
+                "presentation": (
+                    presentation.to_dict()
+                    if isinstance(presentation, DecisionPresentation)
+                    else dict(presentation)
+                ),
+            },
         )
 
     async def decisions_withdraw(self, decision_id: str) -> dict[str, Any]:
@@ -8615,6 +8847,150 @@ class MobHandle:
     async def delete_run_labels(self, run_id: str) -> None:
         """Remove the label set for ``run_id``."""
         await self._runtime._rpc("meta/run_labels/delete", {"run_id": run_id})
+
+    # -----------------------------------------------------------------
+    # Member hosts: bind, list and revoke on the running mob
+    # -----------------------------------------------------------------
+
+    def _host_answer_transport_timeout(self, floor: float) -> float:
+        """How long the transport waits for the answer of a bind or a
+        revoke: its own request timeout, and never less than ``floor``, the
+        time the gateway may wait for the member host and a margin."""
+        configured = getattr(self._runtime._transport, "request_timeout", None)
+        if (
+            isinstance(configured, (int, float))
+            and not isinstance(configured, bool)
+            and configured > floor
+        ):
+            return float(configured)
+        return floor
+
+    async def hosts(self) -> list[MobHostStatus]:
+        """List the member hosts this mob tracks (``meta/mob_hosts/list``).
+
+        One :class:`MobHostStatus` for each host a bind was started for: a
+        bound host with its endpoint, authority epoch and declared
+        capabilities, and a host whose bind is open, was refused or is
+        unfinished (``bind_phase == "requested"``) with none of them. The
+        read asks no host anything, changes nothing, and is served by a
+        candidate launch. A mob no host was bound to answers an empty list.
+        """
+        raw = await self._runtime._rpc("meta/mob_hosts/list", {})
+        return mob_hosts_from_dict(raw)
+
+    async def bind_host(self, descriptor: Mapping[str, Any]) -> MobBindHostResult:
+        """Bind a member host to this running mob (``meta/mob_hosts/bind``).
+
+        ``descriptor`` is the binding descriptor the member host wrote when
+        it started (``rkat mob host --descriptor-out``), as the object its
+        JSON holds: ``kind`` (``"host"``), ``address``, ``identity``,
+        ``bootstrap_token`` and, for a host that serves live channels,
+        ``live_endpoint``. The mob and its members are left as they are:
+        nothing is stopped, recreated or built again. The answer's
+        ``host_id`` is the ``placement`` of an agent to be placed on the
+        host, and what :meth:`revoke_host` takes.
+
+        The descriptor holds the host's one-time bootstrap token. It is
+        sent once, in this request, and nothing of it is kept: no
+        attribute, no cache, no log record. Read it from the host's file
+        when you call this and do not store it elsewhere.
+
+        The call reaches what the gateway's own connection may do and no
+        more. What the mob answers is raised as the
+        :class:`~meerkat_meta.errors.RpcError` the gateway answered, with
+        the mob's code, data and message. A candidate launch refuses every
+        bind (``-32047``, ``kind`` ``candidate_launch``).
+
+        A refusal binds nothing, and the mob keeps running. ``-32026`` with
+        ``data == {"host": host_id}``: the bind made no connection to the
+        descriptor's address and nothing was sent. ``-32602`` with no data:
+        the host rejected it (a token that is not the host's or that an
+        earlier bind used, or a host another mob of the same id holds).
+        ``-32028``: the host has since ended the binding the mob's entry was
+        made against. After each the host is listed as ``requested``, and
+        :meth:`revoke_host` clears it. The host writes a new descriptor once
+        a bind has used its token, so read the file again for a bind after
+        a revoke. Binding a host that is already bound to this mob answers
+        the same binding.
+
+        An outcome that is not known is not a refusal: when the host's
+        address took the bind and no usable answer came, this raises
+        :class:`~meerkat_meta.errors.MobHostOutcomeUncertainError`, the
+        mob's actor has stopped, and the gateway has to be started again
+        before the mob takes any work. A bind of the same host at the same
+        address then settles it.
+
+        The gateway waits for the member host before it answers, so the
+        transport waits at least 90 seconds for this answer. A caller
+        whose wait ends first reads :meth:`hosts` to learn what the mob
+        holds.
+        """
+        if not isinstance(descriptor, Mapping):
+            # Nothing of the argument is quoted: a caller may have passed
+            # the descriptor's text, which holds the token.
+            raise TypeError(
+                "descriptor must be the object of a member host's binding descriptor "
+                "(parse the file's JSON first)"
+            )
+        raw = await self._runtime._rpc(
+            "meta/mob_hosts/bind",
+            {"descriptor": dict(descriptor)},
+            transport_timeout=self._host_answer_transport_timeout(
+                _MOB_HOST_BIND_TRANSPORT_FLOOR_SECONDS
+            ),
+        )
+        return MobBindHostResult.from_dict(raw)
+
+    async def revoke_host(self, host_id: str) -> MobRevokeHostResult:
+        """Revoke a member host of this running mob
+        (``meta/mob_hosts/revoke``).
+
+        ``host_id`` is the host's id, as :meth:`bind_host` and
+        :meth:`hosts` answer it. A bound host is told first and ends the
+        members the mob placed on it; the answer names them
+        (``released_members``). Their placement stays recorded: the mob
+        does not move them to another host. A host that is only
+        ``requested`` is cleared without a word to any host. The mob's
+        other members are left as they are.
+
+        A candidate launch refuses every revoke (``-32047``, ``kind``
+        ``candidate_launch``), and what the mob answers is raised as the
+        :class:`~meerkat_meta.errors.RpcError` the gateway answered.
+
+        A bound host that is down cannot be revoked: the mob ends a binding
+        only with the host's answer. The revoke is refused ``-32026`` with
+        ``data == {"host": host_id}``, nothing was sent, the host stays
+        ``bound`` and the mob keeps running. The revoke is then owed: a bind
+        of that host is refused until it has gone through. Call this again
+        once the host serves at its address again. A gateway that is started
+        again sends the owed revoke itself, and tries again while nothing
+        takes a connection at the host's address: started while the host is
+        down, it still lists the host as bound, and the revoke is still
+        owed.
+
+        When the host's address took the revoke and no usable answer came,
+        the outcome is not known and this raises
+        :class:`~meerkat_meta.errors.MobHostOutcomeUncertainError`: the
+        mob's actor has stopped. The gateway that is started again sends
+        the revoke again itself, and the mob runs once the host answers it
+        or nothing listens at the host's address. While the host takes
+        connections and does not answer, the mob does not run.
+
+        The gateway waits for a bound host to end its members before it
+        answers, so the transport waits at least 150 seconds for this
+        answer. A caller whose wait ends first reads :meth:`hosts` to
+        learn whether the mob still tracks the host.
+        """
+        if not isinstance(host_id, str) or host_id == "":
+            raise TypeError("host_id must be a non-empty string: a host's id")
+        raw = await self._runtime._rpc(
+            "meta/mob_hosts/revoke",
+            {"host_id": host_id},
+            transport_timeout=self._host_answer_transport_timeout(
+                _MOB_HOST_REVOKE_TRANSPORT_FLOOR_SECONDS
+            ),
+        )
+        return MobRevokeHostResult.from_dict(raw)
 
     # -----------------------------------------------------------------
     # Batch

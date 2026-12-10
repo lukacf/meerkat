@@ -1,0 +1,16 @@
+# Workflow lint fixture: a step uses a local action the tree does not hold.
+# The linter skips a step whose action it cannot find, without a word and
+# with the step's inputs; its debug output says that it looked the action
+# up and did not find it, and the lint reports that at the step.
+# Expected finding: is no local action of this tree.
+name: Missing local action
+on:
+  workflow_dispatch: {}
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Use an action that does not exist
+        uses: ./scripts/tests/fixtures/workflow-lint/support/no-such-action
+        with:
+          component: clippy

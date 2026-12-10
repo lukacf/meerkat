@@ -19,6 +19,18 @@ repos:
         types: [rust]
         pass_filenames: false
 
+      # cargo fmt goes from each crate's root through `mod` declarations
+      # only: it never visits a Rust source that a crate mounts with
+      # `include!`. This hook formats those sources. The script names them,
+      # and stops before formatting anything when a mounted source is missing
+      # from its list or a listed one is mounted no more.
+      - id: fmt-included-sources-fix
+        name: rustfmt of the sources mounted with include! (auto-fix)
+        entry: node scripts/fmt-included-sources.mjs
+        language: system
+        files: '(\.rs|^Cargo\.toml|^scripts/fmt-included-sources\.mjs)$'
+        pass_filenames: false
+
   # On commit: regenerate Bazel BUILD files when the commit changes an input
   # of the generator: Cargo metadata, a Rust source under crates/ or tests/
   # (a test's data and srcs follow its source text, and a new module file
@@ -140,6 +152,16 @@ repos:
         pass_filenames: false
         stages: [pre-push]
 
+      # The same check for the Rust sources mounted with `include!`, which
+      # cargo fmt does not reach (fmt-included-sources-fix, above).
+      - id: fmt-included-sources
+        name: rustfmt --check of the sources mounted with include!
+        entry: node scripts/fmt-included-sources.mjs --check
+        language: system
+        files: '(\.rs|^Cargo\.toml|^scripts/fmt-included-sources\.mjs)$'
+        pass_filenames: false
+        stages: [pre-push]
+
   # Manual: machine file codegen + verify for the exact pushed refs (run
   # them with --from-ref/--to-ref). CI runs both before merge on a
   # machine-authority change: the ratchets job's machine-check-drift and
@@ -223,6 +245,18 @@ repos:
         language: script
         pass_filenames: false
         always_run: true
+        stages: [pre-push]
+
+      # The retention contract above runs on every push: in whatever shell
+      # pushes, and beside whatever else the host is doing. This one runs it
+      # in a shell that holds the pruner's two settings and twice at once
+      # (16 to 28 s here), when a push changes the test or the pruner.
+      - id: pre-push-lane-retention-shared-host-contract
+        name: pre-push lane retention contract holds under a caller's settings and beside another run
+        entry: scripts/test-pre-push-lane-retention-shared-host.sh
+        language: script
+        pass_filenames: false
+        files: '^scripts/(test-pre-push-lane-retention(-shared-host)?|pre-push-prune-lanes)\.sh$'
         stages: [pre-push]
 
       - id: pre-push-machine-status-contract

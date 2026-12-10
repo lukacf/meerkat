@@ -1022,7 +1022,9 @@ async fn unknown_input_reads_the_same_through_read_and_wait_with_or_without_regi
     let before_close = attached.session_input_states(&session_id).await.unwrap();
     assert_eq!(before_close.report.len(), 1);
     assert_eq!(before_close.report[0].state.input_id, queued_id);
-    attached.unregister_session(&session_id).await.unwrap();
+    super::tests::unregister_until_terminal(&attached, &session_id)
+        .await
+        .unwrap();
     let closed_inputs = attached.session_input_states(&session_id).await.unwrap();
     assert_eq!(closed_inputs.source, TerminalWitnessSource::DurableStore);
     assert_eq!(closed_inputs.report.len(), 1);
@@ -1062,9 +1064,7 @@ async fn finalized_receipt_is_read_from_the_store_after_restart() {
     assert_eq!(live_inputs.report.len(), 1);
     assert_eq!(live_inputs.report[0].state.input_id, x);
     let session_id = harness.session_id.clone();
-    harness
-        .machine
-        .unregister_session(&session_id)
+    super::tests::unregister_until_terminal(&harness.machine, &session_id)
         .await
         .unwrap();
     drop(harness);
@@ -1465,9 +1465,7 @@ async fn the_observation_survives_restart_and_refuses_a_broken_batch_as_the_rece
         .expect("a second recipient")
         .clone();
     let session_id = harness.session_id.clone();
-    harness
-        .machine
-        .unregister_session(&session_id)
+    super::tests::unregister_until_terminal(&harness.machine, &session_id)
         .await
         .expect("unregister");
     drop(harness);
@@ -1718,8 +1716,7 @@ async fn a_finished_level_turns_stored_row_verifies_without_its_report() {
         ),
         other => panic!("expected a completed outcome, got {other:?}"),
     }
-    machine
-        .unregister_session(&session_id)
+    super::tests::unregister_until_terminal(&machine, &session_id)
         .await
         .expect("unregister the session");
     drop(machine);

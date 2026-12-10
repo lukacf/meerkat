@@ -1153,8 +1153,8 @@ impl AgentBuilder {
         self
     }
 
-    /// The product guidance the build matched to this agent's session by
-    /// its composed tools. A fresh run start gives the session each one
+    /// The product guidance the build matched to this agent's session. A
+    /// fresh run start gives the session each one
     /// that the session's guidance state holds as due, as one typed
     /// skill-context block at the head of the run's input. `road` is what
     /// the build says of the run-start road: the agent states it to the
@@ -2781,6 +2781,107 @@ mod tests {
             agent.tool_scope.visible_tool_names().unwrap(),
             names(&["echo", "kept"]),
             "the witnessed tool lists once a projection from its own source arrives"
+        );
+    }
+
+    /// A build on a generated owner that an earlier build of the session
+    /// left in place, as a runtime registration that outlived its session's
+    /// task holds it, is not refused for a tool the session loaded from the
+    /// catalog. The earlier build loaded `echo` while it waited behind the
+    /// catalog; this build mounts no tool of that name. The owner keeps the
+    /// load, and the tool is offered again once a boundary mounts it.
+    #[cfg(feature = "workspace-tests")]
+    #[tokio::test]
+    async fn a_build_on_a_kept_owner_is_not_refused_for_a_tool_the_session_loaded() {
+        let kept = test_tool_with_provenance("kept", "kept-source");
+        let loaded = test_tool_with_provenance("echo", "echo-source");
+        let owner = Arc::new(crate::tool_scope::GeneratedTestToolVisibilityOwner::new());
+        let names = |list: &[&str]| -> BTreeSet<crate::types::ToolName> {
+            list.iter()
+                .map(|name| crate::types::ToolName::from(*name))
+                .collect()
+        };
+        {
+            let earlier: Arc<[Arc<ToolDef>]> = vec![Arc::clone(&kept), Arc::clone(&loaded)].into();
+            let scope = crate::tool_scope::ToolScope::new_with_visibility_owner(
+                Arc::clone(&earlier),
+                std::collections::HashSet::new(),
+                [loaded.name.clone()].into_iter().collect(),
+                generated_visibility_owner_from(owner.clone()),
+            )
+            .expect("the earlier build installs its catalogs");
+            scope
+                .add_requested_deferred_authorities(&[crate::DeferredToolLoadAuthority::new(
+                    "echo",
+                    crate::ToolVisibilityWitness {
+                        last_seen_provenance: loaded.provenance.clone(),
+                    },
+                )])
+                .expect("the load is accepted");
+            scope
+                .apply_staged(earlier)
+                .expect("the boundary applies the load");
+        }
+        assert_eq!(
+            owner
+                .visibility_state()
+                .unwrap()
+                .active_requested_deferred_names,
+            names(&["echo"]),
+            "the kept owner holds the load"
+        );
+        // The session stored what its owner holds, as a persisted session
+        // does, so this build runs its first step and then the restore of
+        // that state.
+        let mut session = Session::new();
+        session
+            .set_tool_visibility_state(
+                AuthorizedSessionToolVisibilityState::from_generated_authority(
+                    owner.visibility_state().unwrap(),
+                ),
+            )
+            .expect("visibility state should serialize");
+
+        let agent = AgentBuilder::new()
+            .resume_session(session)
+            .with_epoch_cursor_state(Arc::new(crate::runtime_epoch::EpochCursorState::new()))
+            .with_runtime_test_visibility_owner(generated_visibility_owner_from(owner.clone()))
+            .build_inner(
+                Arc::new(MockClient),
+                Arc::new(StaticTools::new(vec![Arc::clone(&kept)].into())),
+                Arc::new(MockStore),
+            )
+            .await
+            .expect("the build on the kept owner is not refused for the loaded name");
+
+        assert_eq!(
+            agent.tool_scope.visible_tool_names().unwrap(),
+            names(&["kept"]),
+            "a name no tool of the build carries is not offered"
+        );
+        assert_eq!(
+            owner
+                .visibility_state()
+                .unwrap()
+                .active_requested_deferred_names,
+            names(&["echo"]),
+            "the owner still holds the load"
+        );
+
+        let current = agent.tool_scope.visibility_state().unwrap();
+        agent
+            .tool_scope
+            .apply_staged_projection(
+                vec![Arc::clone(&kept), Arc::clone(&loaded)].into(),
+                std::collections::HashSet::new(),
+                [loaded.name.clone()].into_iter().collect(),
+                &current,
+            )
+            .expect("the boundary that mounts the tool applies");
+        assert_eq!(
+            agent.tool_scope.visible_tool_names().unwrap(),
+            names(&["echo", "kept"]),
+            "the load still stands once the tool is mounted again"
         );
     }
 

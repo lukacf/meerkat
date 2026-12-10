@@ -909,10 +909,11 @@ export interface WorkGraphWireItem {
   not_before?: string;
   snoozed_until?: string;
   completion_policy?: WorkGraphWireCompletionPolicy;
-  /// The item's stored machine state. Only `unresolved_blocker_count` is
-  /// read, and only as a cross-check: the server refreshes it when it
-  /// observes readiness, so it can lag the edges (the snapshot's
-  /// `ready_item_ids` and its blocks edges are the current truth).
+  /// The item's stored machine state. The Console reads nothing of it:
+  /// `unresolved_blocker_count` is what the runtime counted when it last
+  /// checked the item (at a claim, or at a host's readiness sweep), so it
+  /// can lag the edges. The snapshot's `ready_item_ids` and its blocks
+  /// edges are the truth at the read.
   machine_state?: { unresolved_blocker_count?: number };
   created_at?: string;
   updated_at?: string;
@@ -964,8 +965,17 @@ export interface WorkGraphSnapshotResult {
   truncated?: boolean;
 }
 
+/// `meta/workgraph/events` result: one page of the ledger's events,
+/// ascending from `after_seq`.
 export interface WorkGraphEventsResult {
   events?: WorkGraphWireEvent[];
+  /// Events exist after the last one returned (the page was cut at its
+  /// limit or at the runtime's size budget). Absent from a runtime that
+  /// predates the field, which does not mean the page is complete.
+  truncated?: boolean;
+  /// Where the next page starts: pass back as `after_seq`.
+  next_after_seq?: number;
+  event_high_water_mark?: number;
 }
 
 export interface ConsoleModulesResponse {

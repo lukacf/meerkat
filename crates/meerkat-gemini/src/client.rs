@@ -478,6 +478,24 @@ impl GeminiClient {
         }) {
             return Err(LlmError::InvalidRequest { message });
         }
+        // The request-local level is sent only on a backend the provider
+        // documents it for. The provider-neutral `reasoning_effort` never
+        // resolves it for another backend, so a copy that carries it there
+        // was built by hand: refused here, typed, and never as a provider
+        // error.
+        if let Some(level) = gemini_tag(request).and_then(|tag| tag.resolved_thinking_level)
+            && !self
+                .google_backend_kind
+                .documents_extended_thinking_levels()
+        {
+            return Err(LlmError::InvalidRequest {
+                message: format!(
+                    "Gemini thinking level '{}' is not documented for the {} backend",
+                    level.as_str(),
+                    self.google_backend_kind.as_str()
+                ),
+            });
+        }
         let mut contents = Vec::new();
         let mut system_instruction_parts = Vec::new();
         let mut leading_system_prefix = true;
@@ -688,12 +706,20 @@ impl GeminiClient {
 
         if let Some(tag) = gemini_tag(request) {
             // Thinking: Gemini 3 uses thinking_level; legacy rows may still
-            // supply thinking_budget through the nested or flat shape.
+            // supply thinking_budget through the nested or flat shape. A
+            // level the provider-neutral `reasoning_effort` resolved beyond
+            // the thinking level's own values (`xhigh`) is the tag's
+            // request-local level, sent in the same field.
             let thinking_level = tag
-                .thinking
-                .as_ref()
-                .and_then(|cfg| cfg.thinking_level)
-                .or(tag.thinking_level);
+                .resolved_thinking_level
+                .map(|level| level.as_str())
+                .or_else(|| {
+                    tag.thinking
+                        .as_ref()
+                        .and_then(|cfg| cfg.thinking_level)
+                        .or(tag.thinking_level)
+                        .map(|level| level.as_str())
+                });
             let thinking_budget = tag
                 .thinking
                 .as_ref()
@@ -703,8 +729,7 @@ impl GeminiClient {
             if thinking_level.is_some() || thinking_budget.is_some() {
                 let mut thinking_config = Map::new();
                 if let Some(level) = thinking_level {
-                    thinking_config
-                        .insert("thinkingLevel".into(), Value::String(level.as_str().into()));
+                    thinking_config.insert("thinkingLevel".into(), Value::String(level.into()));
                 } else if let Some(budget) = thinking_budget {
                     thinking_config.insert(
                         "thinkingBudget".into(),
@@ -2395,11 +2420,18 @@ impl GeminiClient {
                                                     })),
                                                     None => meta,
                                                 };
+                                                let args = match fc.args {
+                                                    Some(arguments) => serde_json::from_str::<Value>(arguments.get())
+                                                        .map_err(|error| LlmError::StreamParseError {
+                                                            message: format!("invalid Gemini function call arguments JSON: {error}"),
+                                                        })?,
+                                                    None => json!({}),
+                                                };
                                                 chunk_yielded.set(true);
                                                 yield LlmEvent::ToolCallComplete {
                                                     id,
                                                     name: fc.name,
-                                                    args: fc.args.unwrap_or(json!({})),
+                                                    args,
                                                     meta,
                                                 };
                                             }
@@ -2742,7 +2774,18 @@ struct GeminiFileResource {
 struct FunctionCall {
     id: Option<String>,
     name: String,
-    args: Option<Value>,
+    /// The call's arguments, kept as the JSON text the response holds.
+    ///
+    /// The text is read as a value where the call is handed on, and that
+    /// value goes to the stream adapter, which refuses arguments in which an
+    /// object uses a key the JSON layer reserves for itself
+    /// (`meerkat_core::ToolArgumentsRefusal`): such a key stays a key of the
+    /// value. The layer's own token as the first key of an object never
+    /// reaches the value: read as a value with the response, the layer
+    /// would put the JSON that key's string holds in the object's place;
+    /// kept as text, the layer refuses such an object, and the response
+    /// fails as one that is not JSON.
+    args: Option<Box<serde_json::value::RawValue>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -5084,10 +5127,12 @@ mod tests {
     }
 
     /// Google documents a fourth thinking level, `xhigh`, for Gemini 4
-    /// Hydrogen and Neon. The Gemini thinking level has no such value in this
-    /// release: a Gemini provider tag that names it does not parse, in the
-    /// flat field or in the nested config, so no request can carry it. The
-    /// levels the type has parse and are sent in lower case.
+    /// Hydrogen and Neon. The Gemini provider tag's thinking level has no
+    /// such value: a tag that names it does not parse, in the flat field or
+    /// in the nested config, so no stored or sent tag can carry it. (On
+    /// Hydrogen the level is asked for with the provider-neutral
+    /// `reasoning_effort`.) The levels the type has parse and are sent in
+    /// lower case.
     #[test]
     fn the_gemini_tag_has_no_xhigh_thinking_level() {
         for tag in [
@@ -5123,12 +5168,133 @@ mod tests {
         }
     }
 
+    /// The tag's request-local level, which the provider-neutral
+    /// `reasoning_effort` writes on a request's own copy for `xhigh`, is
+    /// sent as `thinkingLevel: "xhigh"` on the backends Google documents
+    /// the level for (the Gemini API and Vertex AI), in place of any
+    /// thinking level the same copy carries, and no thinking budget is
+    /// written with it. A model whose row does not record the level, and a
+    /// backend Google does not document it for, refuse it locally with a
+    /// typed error before anything is sent. A model without a catalog row
+    /// keeps the pass-through.
+    #[test]
+    fn the_request_local_thinking_level_is_sent_where_google_documents_it() {
+        use meerkat_core::lifecycle::run_primitive::{
+            GeminiResolvedThinkingLevel, GeminiThinkingConfig,
+        };
+
+        let request = |model: &str, tag: GeminiProviderTag| {
+            let mut request = LlmRequest::new(
+                model,
+                vec![Message::User(UserMessage::text("test".to_string()))],
+            );
+            request.provider_params = Some(ProviderTag::Gemini(GeminiProviderTag {
+                resolved_thinking_level: Some(GeminiResolvedThinkingLevel::Xhigh),
+                ..tag
+            }));
+            request
+        };
+        let with_thinking_levels = GeminiProviderTag {
+            thinking: Some(GeminiThinkingConfig {
+                include_thoughts: None,
+                thinking_level: Some(GeminiThinkingLevel::Low),
+                thinking_budget: None,
+            }),
+            thinking_level: Some(GeminiThinkingLevel::Medium),
+            ..Default::default()
+        };
+
+        for backend in [GoogleBackendKind::GoogleGenAi, GoogleBackendKind::VertexAi] {
+            let client =
+                GeminiClient::new("test-key".to_string()).with_google_backend_kind(backend);
+            for (model, tag) in [
+                ("gemini-4-hydrogen", GeminiProviderTag::default()),
+                ("gemini-4-hydrogen", with_thinking_levels.clone()),
+                ("gemini-uncatalogued-preview", GeminiProviderTag::default()),
+            ] {
+                let body = client
+                    .build_request_body(&request(model, tag))
+                    .unwrap_or_else(|error| panic!("{backend:?} {model}: {error}"));
+                assert_eq!(
+                    body["generationConfig"]["thinkingConfig"],
+                    serde_json::json!({"thinkingLevel": "xhigh"}),
+                    "{backend:?} {model}"
+                );
+            }
+
+            // A row that does not record the level refuses it.
+            for model in ["gemini-4-neon", "gemini-4-argon", "gemini-3.8-flash"] {
+                match client.build_request_body(&request(model, GeminiProviderTag::default())) {
+                    Err(LlmError::InvalidRequest { message }) => assert!(
+                        message.contains(model) && message.contains("'xhigh'"),
+                        "{backend:?} {model}: {message}"
+                    ),
+                    other => {
+                        panic!("{backend:?} {model}: expected a typed local refusal, got {other:?}")
+                    }
+                }
+            }
+        }
+
+        // A backend Google does not document the level for refuses it,
+        // whatever the row records: on the public wire and on the Code
+        // Assist wire.
+        for (client, backend) in [
+            (
+                GeminiClient::new("test-key".to_string())
+                    .with_google_backend_kind(GoogleBackendKind::GoogleCodeAssist),
+                "google_code_assist",
+            ),
+            (
+                GeminiClient::new("test-key".to_string()).with_code_assist_wire(),
+                "google_code_assist",
+            ),
+            (
+                GeminiClient::new("test-key".to_string())
+                    .with_google_backend_kind(GoogleBackendKind::Copilot),
+                "copilot",
+            ),
+        ] {
+            match client
+                .build_request_body(&request("gemini-4-hydrogen", GeminiProviderTag::default()))
+            {
+                Err(LlmError::InvalidRequest { message }) => assert!(
+                    message.contains("'xhigh'") && message.contains(backend),
+                    "{backend}: {message}"
+                ),
+                other => panic!("{backend}: expected a typed local refusal, got {other:?}"),
+            }
+            // The thinking level's own values are sent there as before.
+            let mut high = LlmRequest::new(
+                "gemini-4-hydrogen",
+                vec![Message::User(UserMessage::text("test".to_string()))],
+            );
+            high.provider_params = Some(ProviderTag::Gemini(GeminiProviderTag {
+                thinking_level: Some(GeminiThinkingLevel::High),
+                ..Default::default()
+            }));
+            let body = client
+                .build_request_body(&high)
+                .unwrap_or_else(|error| panic!("{backend}: {error}"));
+            let generation_config = if body.get("request").is_some() {
+                &body["request"]["generationConfig"]
+            } else {
+                &body["generationConfig"]
+            };
+            assert_eq!(
+                generation_config["thinkingConfig"],
+                serde_json::json!({"thinkingLevel": "high"}),
+                "{backend}"
+            );
+        }
+    }
+
     /// Gemini 4 Argon and Gemini 4 Carbon ignore sampling parameters, do not
     /// support explicit context caching, and think at their default level
     /// (`medium`) unless the caller picks one. Gemini 4 Hydrogen's row is
-    /// theirs under its own identity. Hydrogen and Neon default to `high`. A
-    /// default request carries none of those fields and keeps the caller's
-    /// output budget.
+    /// theirs under its own identity, with a fourth thinking level. Hydrogen
+    /// and Neon default to `high`. A default request carries none of those
+    /// fields and keeps the caller's output budget.
     #[test]
     fn test_gemini_4_default_request_sends_no_sampling_caching_or_thinking_override()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -5358,7 +5524,10 @@ mod tests {
             .ok_or("missing parts")?;
         let fc = parts[0].function_call.as_ref().ok_or("missing fc")?;
         assert_eq!(fc.name, "get_weather");
-        assert_eq!(fc.args.as_ref().ok_or("missing args")?["city"], "Tokyo");
+        assert_eq!(
+            fc.args.as_ref().ok_or("missing args")?.get(),
+            r#"{"city":"Tokyo"}"#
+        );
         Ok(())
     }
 
@@ -5744,6 +5913,83 @@ mod tests {
             done_success(&events),
             Some((StopReason::EndTurn, None)),
             "a STOP with no function call stays an end of turn: {:?}",
+            events.last()
+        );
+    }
+
+    /// Where a function call's arguments go: the value read of them is
+    /// handed to the stream adapter, which refuses arguments that use a key
+    /// the JSON layer reserves for itself. The call is reported as refused,
+    /// with the size of its arguments, and its block holds neither the
+    /// arguments nor an empty object.
+    ///
+    /// Arguments in which the layer's own token is the first key of an
+    /// object never reach that value: the response fails as one that is
+    /// not JSON.
+    #[tokio::test]
+    async fn a_function_call_with_a_reserved_key_in_its_arguments_is_reported_refused() {
+        use meerkat_core::AgentLlmClient as _;
+
+        fn payload(arguments: &str) -> String {
+            format!(
+                "data: {{\"candidates\":[{{\"content\":{{\"parts\":[{{\"functionCall\":{{\"name\":\"weather\",\"args\":{arguments}}}}}]}},\"finishReason\":\"STOP\"}}],\"usageMetadata\":{{\"promptTokenCount\":3,\"candidatesTokenCount\":4}}}}\n"
+            )
+        }
+
+        let refused = r#"{"city":"Oslo","$serde_json::private::RawValue":"{}"}"#;
+        let (base_url, handle) = spawn_gemini_stream_stub(
+            "gemini-3.5-flash",
+            payload(refused),
+            Arc::new(Mutex::new(Vec::new())),
+        )
+        .await;
+        let client = GeminiClient::new_with_base_url("test-key".to_string(), base_url);
+        let result = meerkat_llm_core::LlmClientAdapter::new(
+            Arc::new(client),
+            "gemini-3.5-flash".to_string(),
+        )
+        .stream_response(
+            &[Message::User(UserMessage::text("hello".to_string()))],
+            &[],
+            1024,
+            None,
+            None,
+        )
+        .await
+        .expect("the response is assembled");
+        handle.abort();
+        let [reported] = result.refused_tool_arguments() else {
+            panic!("one refused call: {:?}", result.refused_tool_arguments());
+        };
+        assert_eq!(
+            reported.refusal(),
+            &meerkat_core::ToolArgumentsRefusal::ReservedKey
+        );
+        assert_eq!(reported.arguments_bytes(), refused.len());
+        let [AssistantBlock::ToolUse { id, args, .. }] = result.blocks() else {
+            panic!("one tool-use block: {:?}", result.blocks());
+        };
+        assert_eq!(reported.tool_use_id(), id.as_str());
+        assert_eq!(args.get(), "null");
+
+        let own_token = r#"{"$serde_json::private::RawValue":"{\"city\":\"Oslo\"}"}"#;
+        let events = gemini_stream_events(payload(own_token)).await;
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, LlmEvent::ToolCallComplete { .. })),
+            "no call is handed on: {events:?}"
+        );
+        assert!(
+            matches!(
+                events.last(),
+                Some(LlmEvent::Done {
+                    outcome: LlmDoneOutcome::Error {
+                        error: LlmError::StreamParseError { message },
+                    },
+                }) if message.contains("invalid Gemini SSE data event JSON")
+            ),
+            "the response fails as one that is not JSON: {:?}",
             events.last()
         );
     }

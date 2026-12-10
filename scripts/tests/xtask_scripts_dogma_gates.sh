@@ -3,18 +3,68 @@
 # #296, #266, #221). These are pure shell/make behaviors that do not require a
 # cargo build, so they run as a standalone, self-contained gate.
 #
-# Run: ./scripts/tests/xtask_scripts_dogma_gates.sh
+# Run: ./scripts/tests/xtask_scripts_dogma_gates.sh [--lane-rows witness|parts|all]
+#
+# The rows that run the TLC lane over a stand-in tlc are nearly all of this
+# script's time: one run of the whole lane is about two thousand stand-in
+# runs with the audit runners' own work around each, and those rows run the
+# lane five times over. They are two groups, each selected by --lane-rows:
+#   witness  the two rows that run the whole lane under a caller's JVM
+#            options (two runs of the lane);
+#   parts    the rows from "The lane runs as parts" to the end of the audit
+#            shards' rows: the lane whole and by part, the census, the
+#            exactly-once rows, the runners' own refusals and the watchdog
+#            rows (the lane three times over).
+# Without the option, or with `all`, both groups run. Every other row runs
+# whatever the option says. CI runs the groups as two jobs
+# (`make path-classifier-selftest` and `make tlc-lane-selftest`): the two
+# together are more than one hosted runner works off in the time a job that
+# runs on every pull request should take.
+# Within a group the lane's runs are independent processes and run at once.
 
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$ROOT"
 
+lane_rows_mode=all
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --lane-rows)
+      case "${2:-}" in
+        witness | parts | all) lane_rows_mode="$2" ;;
+        *) echo "usage: $0 [--lane-rows witness|parts|all]" >&2; exit 2 ;;
+      esac
+      shift 2
+      ;;
+    *) echo "usage: $0 [--lane-rows witness|parts|all]" >&2; exit 2 ;;
+  esac
+done
+# lane_rows <group>: whether this run runs that group of lane rows.
+lane_rows() { [ "$lane_rows_mode" = all ] || [ "$lane_rows_mode" = "$1" ]; }
+
 pass=0
 fail=0
 
 ok()  { printf '  OK:   %s\n' "$*"; pass=$((pass + 1)); }
 bad() { printf '  FAIL: %s\n' "$*"; fail=$((fail + 1)); }
+
+# The synthetic receipts below exercise wiring, not model reachability. The
+# parser's independent negative controls must still reject a wrong observation,
+# a missing receipt and an action label that is not the operator invoked.
+if python3 specs/machines/meerkat_machine/test_audit_admission_trace.py; then
+  ok "admission witness receipt parser refuses missing and mismatched evidence"
+else
+  bad "admission witness receipt parser controls failed"
+fi
+
+# pipe_has ARGS...: `grep -q ARGS` for the end of a pipe. It reads its input
+# to the end. A `grep -q` there leaves at the first match while the command
+# before it may still be writing; that command then dies of SIGPIPE, and
+# under `set -o pipefail` the pipeline fails although grep matched, or
+# passes behind a `!`. A grep that reads a file or a here-string has no such
+# writer and stays `grep -q`.
+pipe_has() { grep -c "$@" >/dev/null; }
 
 # ── #285: schema freshness gate must not mutate artifacts while validating ───
 # The emitter receives an explicit temp output directory and the
@@ -149,19 +199,19 @@ else
   ok "an action without TLC (.github/actions/setup-rust-ci/action.yml) stays out of the machine lanes"
 fi
 edge_out=$(printf 'crates/xtask/src/rmat_policy.rs\n' | scripts/buildbuddy-edge-changes --paths-from-stdin)
-if printf '%s' "$edge_out" | grep -Fq 'changed=true'; then
+if printf '%s' "$edge_out" | pipe_has -F 'changed=true'; then
   ok "buildbuddy-edge-changes marks rmat_policy.rs as changed"
 else
   bad "buildbuddy-edge-changes ignored rmat_policy.rs"
 fi
 edge_dogma=$(printf 'docs/architecture/meerkat-dogma.md\n' | scripts/buildbuddy-edge-changes --paths-from-stdin)
-if printf '%s' "$edge_dogma" | grep -Fq 'wasm_changed=true'; then
+if printf '%s' "$edge_dogma" | pipe_has -F 'wasm_changed=true'; then
   ok "buildbuddy-edge-changes mark_all triggers on a dogma doc"
 else
   bad "buildbuddy-edge-changes did not mark_all on a dogma doc"
 fi
 edge_internal_dogma=$(printf 'docs/internal/dogma-audits/PR759-final-ledger.md\n' | scripts/buildbuddy-edge-changes --paths-from-stdin)
-if printf '%s' "$edge_internal_dogma" | grep -Fq 'wasm_changed=true'; then
+if printf '%s' "$edge_internal_dogma" | pipe_has -F 'wasm_changed=true'; then
   ok "buildbuddy-edge-changes mark_all triggers on internal dogma audit docs"
 else
   bad "buildbuddy-edge-changes did not mark_all on internal dogma audit docs"
@@ -173,7 +223,7 @@ else
   bad "machine-authority-changed did not flag finite ownership ledger"
 fi
 edge_finite_ledger=$(printf '%s\n' "$finite_ledger" | scripts/buildbuddy-edge-changes --paths-from-stdin)
-if printf '%s' "$edge_finite_ledger" | grep -Fq 'changed=true'; then
+if printf '%s' "$edge_finite_ledger" | pipe_has -F 'changed=true'; then
   ok "buildbuddy-edge-changes marks finite ownership ledger as changed"
 else
   bad "buildbuddy-edge-changes ignored finite ownership ledger"
@@ -187,7 +237,7 @@ for baseline in crates/xtask/rmat-baseline.toml crates/xtask/ownership-baseline.
     bad "machine-authority-changed did not flag $baseline"
   fi
   edge_baseline=$(printf '%s\n' "$baseline" | scripts/buildbuddy-edge-changes --paths-from-stdin)
-  if printf '%s' "$edge_baseline" | grep -Fq 'changed=true'; then
+  if printf '%s' "$edge_baseline" | pipe_has -F 'changed=true'; then
     ok "buildbuddy-edge-changes marks $baseline as changed"
   else
     bad "buildbuddy-edge-changes ignored $baseline"
@@ -205,15 +255,15 @@ fi
 # Behavioral: a governance-only change is not reported as "no changes" and is
 # routed to the governance gate (dry-run avoids invoking cargo/make work).
 docs_gate_out=$(scripts/buildbuddy-agent-gate --dry-run -- docs/reference/machine-authority.mdx 2>&1 || true)
-if printf '%s' "$docs_gate_out" | grep -Fq 'machine-check-drift machine-authority-docs-gate runtime-authority-bypass seam-inventory rmat-audit' \
-  && ! printf '%s' "$docs_gate_out" | grep -Fq 'no build-relevant changes detected.'; then
+if printf '%s' "$docs_gate_out" | pipe_has -F 'machine-check-drift machine-authority-docs-gate runtime-authority-bypass seam-inventory rmat-audit' \
+  && ! printf '%s' "$docs_gate_out" | pipe_has -F 'no build-relevant changes detected.'; then
   ok "buildbuddy-agent-gate dry-run routes machine-authority docs to governance gate"
 else
   bad "buildbuddy-agent-gate dry-run did not route machine-authority docs"
 fi
 generated_buildbuddy_gate_out=$(scripts/buildbuddy-agent-gate --dry-run -- crates/meerkat-core/src/generated/protocol_runtime.rs 2>&1 || true)
-if printf '%s' "$generated_buildbuddy_gate_out" | grep -Fq 'machine-check-drift machine-authority-docs-gate seam-inventory rmat-audit' \
-  && ! printf '%s' "$generated_buildbuddy_gate_out" | grep -Fq 'no build-relevant changes detected.'; then
+if printf '%s' "$generated_buildbuddy_gate_out" | pipe_has -F 'machine-check-drift machine-authority-docs-gate seam-inventory rmat-audit' \
+  && ! printf '%s' "$generated_buildbuddy_gate_out" | pipe_has -F 'no build-relevant changes detected.'; then
   ok "buildbuddy-agent-gate dry-run routes generated protocol changes to governance gate"
 else
   bad "buildbuddy-agent-gate dry-run did not route generated protocol changes"
@@ -225,15 +275,15 @@ else
   bad "BuildBuddy machine-authority lanes omit machine-authority docs alignment"
 fi
 sdk_gate_out=$(scripts/buildbuddy-agent-gate --dry-run -- sdks/typescript/src/generated/types.ts sdks/python/meerkat/generated/types.py 2>&1 || true)
-if printf '%s' "$sdk_gate_out" | grep -Fq 'verify-schema-freshness verify-sdk-codegen-freshness verify-sdk-event-inventory verify-rpc-surface-alignment verify-rest-surface-alignment' \
-  && ! printf '%s' "$sdk_gate_out" | grep -Fq 'no build-relevant changes detected.'; then
+if printf '%s' "$sdk_gate_out" | pipe_has -F 'verify-schema-freshness verify-sdk-codegen-freshness verify-sdk-event-inventory verify-rpc-surface-alignment verify-rest-surface-alignment' \
+  && ! printf '%s' "$sdk_gate_out" | pipe_has -F 'no build-relevant changes detected.'; then
   ok "buildbuddy-agent-gate dry-run routes SDK generated artifacts to generated contract ratchets"
 else
   bad "buildbuddy-agent-gate dry-run did not route SDK generated artifacts"
 fi
 rest_gate_out=$(scripts/buildbuddy-agent-gate --dry-run -- crates/meerkat-rest/src/lib.rs crates/meerkat-rpc/src/session_runtime.rs 2>&1 || true)
-if printf '%s' "$rest_gate_out" | grep -Fq 'verify-schema-freshness verify-sdk-codegen-freshness verify-sdk-event-inventory verify-rpc-surface-alignment verify-rest-surface-alignment' \
-  && ! printf '%s' "$rest_gate_out" | grep -Fq 'no build-relevant changes detected.'; then
+if printf '%s' "$rest_gate_out" | pipe_has -F 'verify-schema-freshness verify-sdk-codegen-freshness verify-sdk-event-inventory verify-rpc-surface-alignment verify-rest-surface-alignment' \
+  && ! printf '%s' "$rest_gate_out" | pipe_has -F 'no build-relevant changes detected.'; then
   ok "buildbuddy-agent-gate dry-run routes RPC/REST surface changes to generated contract ratchets"
 else
   bad "buildbuddy-agent-gate dry-run did not route RPC/REST surface changes"
@@ -241,8 +291,8 @@ fi
 
 # ── #266: dogma doctrine mirror is a CI gate ─────────────────────────────────
 echo "#266 dogma skill doctrine mirror is gated in CI:"
-if grep -E '^ci:' Makefile | grep -Fq 'sync-meerkat-dogma-skill-docs' \
-  && grep -E '^ci-smoke:' Makefile | grep -Fq 'sync-meerkat-dogma-skill-docs'; then
+if grep -E '^ci:' Makefile | pipe_has -F 'sync-meerkat-dogma-skill-docs' \
+  && grep -E '^ci-smoke:' Makefile | pipe_has -F 'sync-meerkat-dogma-skill-docs'; then
   ok "ci and ci-smoke both depend on sync-meerkat-dogma-skill-docs"
 else
   bad "ci/ci-smoke do not both depend on sync-meerkat-dogma-skill-docs"
@@ -251,6 +301,32 @@ if grep -E '^sync-meerkat-dogma-skill-docs:' Makefile >/dev/null; then
   ok "sync-meerkat-dogma-skill-docs Makefile target exists"
 else
   bad "sync-meerkat-dogma-skill-docs Makefile target missing"
+fi
+
+# The lane rows' two groups are both run.
+# --lane-rows selects one group of the rows that run the TLC lane, and a
+# group no target ran would drop its rows with every check green. The
+# Makefile runs `witness` in path-classifier-selftest (its gates group) and
+# `parts` in tlc-lane-selftest; `make ci` and `make ci-smoke` run both
+# targets; and CI runs each target in a job of its own (that the CI gate
+# requires both jobs is held by the gate's own self-tests).
+echo "lane row groups are both run:"
+# make_recipe <target>: the recipe lines of that Makefile target.
+make_recipe() {
+  awk -v target="$1:" '$0 == target || index($0, target " ") == 1 { on = 1; next } on && /^\t/ { print; next } on { exit }' Makefile
+}
+if make_recipe path-classifier-selftest-gates | pipe_has -F 'scripts/tests/xtask_scripts_dogma_gates.sh --lane-rows witness' \
+  && make_recipe tlc-lane-selftest | pipe_has -F 'scripts/tests/xtask_scripts_dogma_gates.sh --lane-rows parts' \
+  && make_recipe path-classifier-selftest | pipe_has -E '(^| )path-classifier-selftest-gates( |$)' \
+  && grep -E '^ci:' Makefile | pipe_has -E ' path-classifier-selftest( |$)' \
+  && grep -E '^ci:' Makefile | pipe_has -E ' tlc-lane-selftest( |$)' \
+  && grep -E '^ci-smoke:' Makefile | pipe_has -E ' path-classifier-selftest( |$)' \
+  && grep -E '^ci-smoke:' Makefile | pipe_has -E ' tlc-lane-selftest( |$)' \
+  && grep -Fxq '        run: make path-classifier-selftest' .github/workflows/ci.yml \
+  && grep -Fxq '        run: make tlc-lane-selftest' .github/workflows/ci.yml; then
+  ok "the witness and parts groups of the lane rows each have a Make target, make ci and ci-smoke run both, and CI runs each in a job"
+else
+  bad "a group of the lane rows has no Make target, is left out of make ci or ci-smoke, or runs in no CI job"
 fi
 
 # ── #221: TLC lane fails closed when tlc is absent ───────────────────────────
@@ -510,11 +586,11 @@ trap 'rm -rf "$tlc_env_tmp"' EXIT
 # AuditLateNeverBesideJoinedEarly, AuditLateNeverQueued twice,
 # AuditNeverBothLost, AuditChainNeverAllLost and
 # AuditLateNeverTakenBesideWaitingEarly four times) violated, and with
-# --mutants each of its thirteen seeded defects' invariant or action property
+# --mutants each of its fourteen seeded defects' invariant or action property
 # violated (AuditPlanOnlyForUnreadTracked, AuditNoPlanForTracked,
 # AuditTakenNeverSuperseded, AuditSupersedeOnlyPlanned,
 # AuditJoinedNeverSuperseded, AuditSupersededOnlyAtAccept,
-# AuditGhostNeverTracked, AuditNothingSuperseded).
+# AuditGhostNeverTracked, AuditNothingSuperseded, AuditAdmissionRuntimeMatchesPhase).
 # operator_notice_audit.sh requires the success line for its safety run, its
 # eight witnesses violated, and with --mutants one violation for each of its
 # eight seeded defects: AuditNoticeOrigin (a notice admitted whatever its
@@ -552,6 +628,21 @@ trap 'rm -rf "$tlc_env_tmp"' EXIT
 # guidance_state_maps_lockstep among them).
 printf '%s\n' \
   '#!/bin/sh' \
+  'case "$*" in *"finite_admission_audit.tla")' \
+  '  cfg=""; prev=""' \
+  '  for arg in "$@"; do if [ "$prev" = "-config" ]; then cfg="$arg"; fi; prev="$arg"; done' \
+  '  printf "%s\n" "$JAVA_TOOL_OPTIONS" > "$TLC_JAVA_OPTIONS_CAPTURE"' \
+  '  printf "%s\n" "$JDK_JAVA_OPTIONS" > "$TLC_JDK_JAVA_OPTIONS_CAPTURE"' \
+  '  case "$cfg" in */*-inputs/audit.cfg) cfg="${cfg%/audit.cfg}"; cfg="${cfg%-inputs}.cfg" ;; esac' \
+  '  case "$cfg" in' \
+  '    */safety.cfg) echo "Model checking completed. No error has been found."; exit 0 ;;' \
+  '    */witness-*.cfg) echo "Error: Invariant NotAuditCoexistence is violated."; exit 12 ;;' \
+  '    */terminal-*.cfg) echo "Error: Action property NotAuditTerminalSettlement is violated."; exit 13 ;;' \
+  '    */mutant-terminal-*.cfg) echo "Error: Action property AuditTerminalContract is violated."; exit 13 ;;' \
+  '    */mutant-*.cfg) echo "Error: Invariant finite_pending_switch_excludes_active_turn is violated."; exit 12 ;;' \
+  '    *) echo "stand-in tlc: unknown finite admission config $cfg" >&2; exit 2 ;;' \
+  '  esac ;;' \
+  'esac' \
   'case "$*" in *"/continuity_witness_audit.tla")' \
   '  cfg=""; prev=""' \
   '  for arg in "$@"; do if [ "$prev" = "-config" ]; then cfg="$arg"; fi; prev="$arg"; done' \
@@ -615,6 +706,7 @@ printf '%s\n' \
   'echo "Error: Action property AuditSupersededOnlyAtAccept is violated."' \
   'echo "Error: Invariant AuditGhostNeverTracked is violated."' \
   'echo "Error: Invariant AuditNothingSuperseded is violated."' \
+  'echo "Error: Invariant AuditAdmissionRuntimeMatchesPhase is violated."' \
   'echo "Error: Invariant AuditNeverReopensAfterFailedRealization is violated."' \
   'echo "Error: Invariant NotGoalDeliveredConfirmed is violated."' \
   'echo "Error: Invariant NotGoalNotDelivered is violated."' \
@@ -1858,6 +1950,14 @@ printf '%s\n' \
   'echo "Error: Invariant AuditACreatedSessionIsOwedAtItsFirstRun is violated."' \
   'echo "Error: Invariant AuditFirstRunIsOwedOnlyToACreatedSession is violated."' \
   'echo "State 1: <Initial predicate>"' \
+  'case "$*" in *peer_message_supersede_audit.tla|*starter_continuation_chain_audit*.tla)' \
+  '  echo '\''/\ phase = "Idle"'\''' \
+  '  echo '\''/\ audit_admission = [tag |-> "none", value |-> "none"]'\''' \
+  '  echo "State 2: <Synthetic admission receipt for the harness contract only>"' \
+  '  echo '\''/\ phase = "Idle"'\''' \
+  '  echo '\''/\ audit_admission = [arm |-> "ResolveAdmissionPlanDefaultQueueKindIdle", phase |-> "Idle", running |-> FALSE, boundary |-> FALSE]'\''' \
+  '  ;;' \
+  'esac' \
   > "$tlc_env_tmp/tlc"
 chmod +x "$tlc_env_tmp/tlc"
 
@@ -1867,45 +1967,74 @@ true_bin="$(type -P true)"
 # show_tail <label> <output>: the end of a failed run's output, so a failure
 # names its cause in the log.
 show_tail() { printf '%s\n' "$2" | tail -n 12 | sed "s/^/    $1| /"; }
-if witness_out="$(PATH="$tlc_env_tmp:$PATH" \
-    TLC_JAVA_OPTIONS_CAPTURE="$capture" \
-    TLC_JDK_JAVA_OPTIONS_CAPTURE="$jdk_capture" \
-    JAVA_TOOL_OPTIONS='-Dmeerkat.sentinel=true' \
-    bash crates/xtask/tests/machine_verify_all_tlc_test.sh "$true_bin" 2>&1)" \
-  && grep -Fqw -- '-Dmeerkat.sentinel=true' "$capture" \
-  && [ "$(tr ' ' '\n' < "$capture" | grep -Fxc -- '-Xss256m')" -eq 1 ] \
-  && [ "$(tr ' ' '\n' < "$capture" | grep -Fxc -- '-XX:+UseParallelGC')" -eq 1 ]; then
-  ok "direct TLC witness preserves caller JVM options and adds canonical stack/GC defaults"
-else
-  bad "direct TLC witness did not merge caller JVM options with canonical stack/GC defaults"
-  show_tail witness "$witness_out"
+# The witness rows (--lane-rows witness). Each row is one whole run of the
+# lane over the stand-in tlc under a caller's JAVA_TOOL_OPTIONS, judged by
+# the run's status and by the JVM options the lane's last tlc saw. The two
+# runs are independent, so they run at once, each with its own output and
+# its own two capture files, and are judged in turn when both have ended.
+# witness_run <name> <the caller's JAVA_TOOL_OPTIONS>: the run's output in
+# $witness_runs/<name>.out, its status in <name>.rc, what its last tlc saw
+# in <name>.captured and <name>.captured-jdk.
+witness_run() {
+  local name="$1" options="$2" rc=0
+  PATH="$tlc_env_tmp:$PATH" \
+    TLC_JAVA_OPTIONS_CAPTURE="$witness_runs/$name.captured" \
+    TLC_JDK_JAVA_OPTIONS_CAPTURE="$witness_runs/$name.captured-jdk" \
+    JAVA_TOOL_OPTIONS="$options" \
+    bash crates/xtask/tests/machine_verify_all_tlc_test.sh "$true_bin" > "$witness_runs/$name.out" 2>&1 || rc=$?
+  echo "$rc" > "$witness_runs/$name.rc"
+}
+if lane_rows witness; then
+  witness_runs="$tlc_env_tmp/witness-runs"
+  mkdir "$witness_runs"
+  witness_run caller '-Dmeerkat.sentinel=true' &
+  witness_caller_pid=$!
+  witness_run explicit '-Dmeerkat.sentinel=true -Xss8m -XX:+UseParallelGC' &
+  witness_explicit_pid=$!
+  wait "$witness_caller_pid" || true
+  wait "$witness_explicit_pid" || true
+
+  witness_capture="$witness_runs/caller.captured"
+  witness_jdk_capture="$witness_runs/caller.captured-jdk"
+  if [ "$(cat "$witness_runs/caller.rc" 2>/dev/null)" = 0 ] \
+    && grep -Fqw -- '-Dmeerkat.sentinel=true' "$witness_capture" \
+    && [ "$(tr ' ' '\n' < "$witness_capture" | grep -Fxc -- '-Xss256m')" -eq 1 ] \
+    && [ "$(tr ' ' '\n' < "$witness_capture" | grep -Fxc -- '-XX:+UseParallelGC')" -eq 1 ]; then
+    ok "direct TLC witness preserves caller JVM options and adds canonical stack/GC defaults"
+  else
+    bad "direct TLC witness did not merge caller JVM options with canonical stack/GC defaults"
+    show_tail witness "$(tail -n 12 "$witness_runs/caller.out" 2>/dev/null || true)"
+  fi
+
+  # The launcher sizes TLC's main thread (module parse, initial states) from
+  # JDK_JAVA_OPTIONS only; -Xss in JAVA_TOOL_OPTIONS reaches JVM-created threads.
+  # The witness must hand the same stack flag to the launcher layer.
+  if [ "$(tr ' ' '\n' < "$witness_jdk_capture" | grep -Fxc -- '-Xss256m')" -eq 1 ]; then
+    ok "direct TLC witness gives the launcher main thread the canonical stack through JDK_JAVA_OPTIONS"
+  else
+    bad "direct TLC witness leaves the launcher main thread on the default stack (JDK_JAVA_OPTIONS lacks -Xss256m)"
+  fi
+
+  witness_capture="$witness_runs/explicit.captured"
+  witness_jdk_capture="$witness_runs/explicit.captured-jdk"
+  if [ "$(cat "$witness_runs/explicit.rc" 2>/dev/null)" = 0 ] \
+    && [ "$(tr ' ' '\n' < "$witness_capture" | grep -Fxc -- '-Xss8m')" -eq 1 ] \
+    && ! grep -Fqw -- '-Xss256m' "$witness_capture" \
+    && [ "$(tr ' ' '\n' < "$witness_capture" | grep -Fxc -- '-XX:+UseParallelGC')" -eq 1 ] \
+    && [ "$(tr ' ' '\n' < "$witness_jdk_capture" | grep -Fxc -- '-Xss8m')" -eq 1 ] \
+    && ! grep -Fqw -- '-Xss256m' "$witness_jdk_capture"; then
+    ok "direct TLC witness preserves explicit stack policy on both JVM layers without duplicating defaults"
+  else
+    bad "direct TLC witness replaced explicit stack policy, duplicated JVM defaults, or left the launcher layer inconsistent"
+    show_tail witness "$(tail -n 12 "$witness_runs/explicit.out" 2>/dev/null || true)"
+  fi
+  rm -rf "$witness_runs"
 fi
 
-# The launcher sizes TLC's main thread (module parse, initial states) from
-# JDK_JAVA_OPTIONS only; -Xss in JAVA_TOOL_OPTIONS reaches JVM-created threads.
-# The witness must hand the same stack flag to the launcher layer.
-if [ "$(tr ' ' '\n' < "$jdk_capture" | grep -Fxc -- '-Xss256m')" -eq 1 ]; then
-  ok "direct TLC witness gives the launcher main thread the canonical stack through JDK_JAVA_OPTIONS"
-else
-  bad "direct TLC witness leaves the launcher main thread on the default stack (JDK_JAVA_OPTIONS lacks -Xss256m)"
-fi
-
-if witness_out="$(PATH="$tlc_env_tmp:$PATH" \
-    TLC_JAVA_OPTIONS_CAPTURE="$capture" \
-    TLC_JDK_JAVA_OPTIONS_CAPTURE="$jdk_capture" \
-    JAVA_TOOL_OPTIONS='-Dmeerkat.sentinel=true -Xss8m -XX:+UseParallelGC' \
-    bash crates/xtask/tests/machine_verify_all_tlc_test.sh "$true_bin" 2>&1)" \
-  && [ "$(tr ' ' '\n' < "$capture" | grep -Fxc -- '-Xss8m')" -eq 1 ] \
-  && ! grep -Fqw -- '-Xss256m' "$capture" \
-  && [ "$(tr ' ' '\n' < "$capture" | grep -Fxc -- '-XX:+UseParallelGC')" -eq 1 ] \
-  && [ "$(tr ' ' '\n' < "$jdk_capture" | grep -Fxc -- '-Xss8m')" -eq 1 ] \
-  && ! grep -Fqw -- '-Xss256m' "$jdk_capture"; then
-  ok "direct TLC witness preserves explicit stack policy on both JVM layers without duplicating defaults"
-else
-  bad "direct TLC witness replaced explicit stack policy, duplicated JVM defaults, or left the launcher layer inconsistent"
-  show_tail witness "$witness_out"
-fi
-
+# The lane parts rows (--lane-rows parts), down to the audit shards' last
+# row ("TLC lane: audit shards run without an xtask argument"). The lines
+# of this group are not indented under its condition.
+if lane_rows parts; then
 # The lane runs as parts (Bazel runs each as its own target). Every part
 # runs here over the stand-in tlc and keeps its output whatever the others
 # do: a failed part fails this check by name, and no later check reads an
@@ -1919,12 +2048,57 @@ lane_part_output() {
 }
 audit_shards="audits-a audits-b audits-c audits-d audits-e audits-f audits-g audits-h audits-i audits-j audits-k audits-l audits-m audits-n audits-o audits-q audits-r audits-s audits-t audits-u audits-v audits-w audits-x audits-y audits-z audits-aa audits-ab audits-ac audits-ad audits-ae audits-af audits-ag audits-ah audits-ai audits-aj audits-ak audits-al audits-am audits-an audits-ao audits-ap audits-aq audits-as audits-at audits-au audits-av audits-ax audits-ay audits-az audits-ba audits-bb audits-bc audits-bd"
 shard_outputs="$(mktemp -d)"
-failed_parts=""
-all_out="$(lane_part_output)" || failed_parts+=" all"
-for shard in $audit_shards; do
-  lane_part_output --part "$shard" > "$shard_outputs/$shard" || failed_parts+=" $shard"
-done
-mv_out="$(lane_part_output --part machine-verify)" || failed_parts+=" machine-verify"
+# Kept runs. A run over the stand-in tlc whose output a row reads is run
+# once and kept: its output in a file, its exit status beside it in
+# <file>.rc. The runs are independent processes, so most of them run ahead
+# of the rows, in background streams (lane_streams_start, once the census
+# has named them): every stream works off the same list, and a run belongs
+# to the process that claims it first (a directory <file>.claim, which only
+# one process can make). A row asks for a run when it reads it: a run
+# nobody claimed is run there and then, as every run was before; a run a
+# stream has is waited for; and a run whose stream is gone without a status
+# is run there after all. So the streams change when a run happens, never
+# whether it happens or with what: with no stream
+# (DOGMA_GATES_LANE_STREAMS=0) every run happens at its row, one after
+# another.
+# lane_kept now|ahead <file> <command...>: `now` for a row, `ahead` for a
+# stream, which leaves a claimed run alone.
+lane_stream_pids=""
+lane_streams_alive() {
+  local pid
+  for pid in $lane_stream_pids; do
+    if kill -0 "$pid" 2>/dev/null; then return 0; fi
+  done
+  return 1
+}
+lane_kept() {
+  local mode="$1" file="$2" rc=0
+  shift 2
+  [ ! -e "$file.rc" ] || return 0
+  if ! mkdir "$file.claim" 2>/dev/null; then
+    [ "$mode" = now ] || return 0
+    while [ ! -e "$file.rc" ] && lane_streams_alive; do sleep 0.1; done
+    [ ! -e "$file.rc" ] || return 0
+  fi
+  "$@" > "$file" 2>&1 || rc=$?
+  echo "$rc" > "$file.rc.tmp"
+  mv "$file.rc.tmp" "$file.rc"
+}
+# lane_part_command <part>: the lane's <part> ("all": the whole lane).
+lane_part_command() {
+  if [ "$1" = all ]; then lane_part_output; else lane_part_output --part "$1"; fi
+}
+# lane_part_run <part>: the part's kept run, its output in
+# $shard_outputs/<part>; the part's exit status.
+lane_part_run() {
+  lane_kept now "$shard_outputs/$1" lane_part_command "$1"
+  return "$(cat "$shard_outputs/$1.rc")"
+}
+
+# The rows from here to the exactly-once rows are a function, called where
+# those rows' helpers are defined (before the exactly-once rows): the
+# streams start in it, after the census, and take those rows' runs too.
+lane_first_rows() {
 
 # The census of the lane: what a part runs is learned by running it, not by
 # reading the lines it prints (a pattern over those lines once left an audit
@@ -2122,16 +2296,27 @@ lane_census_findings "$census_tmp/main"
 # The shard runs of the lane itself, kept for the exactly-once rows below
 # (the census cases judge other records).
 cp "$census_tmp/main/shard-runs" "$census_tmp/lane-shard-runs"
+# The lane's own runs over the stand-in tlc. The streams take the audit
+# shards, the machine-verify part and the exactly-once rows' runs; this
+# process runs the whole lane, the longest run, and then reads the others.
+lane_streams_start "$census_tmp/lane-shard-runs"
+failed_parts=""
+lane_part_run all || failed_parts+=" all"
+for shard in $audit_shards; do
+  lane_part_run "$shard" || failed_parts+=" $shard"
+done
+lane_part_run machine-verify || failed_parts+=" machine-verify"
+mv_out="$(cat "$shard_outputs/machine-verify")"
 if [ -z "$failed_parts" ] && [ ! -s "$census_tmp/main/findings" ] \
-  && printf '%s\n' "$mv_out" | grep -Fq 'running bounded adaptive_mob_bundle layer_terminal_feedback TLC witness' \
-  && ! (for shard in $audit_shards; do cat "$shard_outputs/$shard"; done) | grep -Fq 'running bounded adaptive_mob_bundle'; then
+  && printf '%s\n' "$mv_out" | pipe_has -F 'running bounded adaptive_mob_bundle layer_terminal_feedback TLC witness' \
+  && ! (for shard in $audit_shards; do cat "$shard_outputs/$shard"; done) | pipe_has -F 'running bounded adaptive_mob_bundle'; then
   ok "TLC lane parts: each hand audit runs in exactly one shard, every shard runs one, machine-verify runs none, and the shards cover the whole lane ($(cat "$census_tmp/main/counts"))"
 else
   bad "TLC lane parts drop, duplicate, or misplace a hand audit, leave a shard without one, or the machine-verify part runs one${failed_parts:+ (failed parts over the stand-in tlc:${failed_parts})}"
   sed 's/^/    census| /' "$census_tmp/main/findings"
   for part in $failed_parts; do
     case "$part" in
-      all) show_tail all "$all_out" ;;
+      all) show_tail all "$(tail -n 12 "$shard_outputs/all")" ;;
       machine-verify) show_tail machine-verify "$mv_out" ;;
       *) show_tail "$part" "$(cat "$shard_outputs/$part")" ;;
     esac
@@ -2307,8 +2492,8 @@ PATH="$tlc_env_tmp:$PATH" \
   || decision_unknown_part_rc=$?
 if [ "$decision_whole_rc" = 0 ] \
   && [ "$(printf '%s\n' "$decision_whole_runs" | grep -cx 'safety')" -eq 1 ] \
-  && printf '%s\n' "$decision_whole_runs" | grep -q '^witness ' \
-  && printf '%s\n' "$decision_whole_runs" | grep -q '^mutant ' \
+  && printf '%s\n' "$decision_whole_runs" | pipe_has '^witness ' \
+  && printf '%s\n' "$decision_whole_runs" | pipe_has '^mutant ' \
   && [ -z "$(printf '%s\n' "$decision_shard_runs" | uniq -d)" ] \
   && [ "$decision_shard_runs" = "$decision_whole_runs" ] \
   && [ "$decision_unknown_part_rc" = 2 ]; then
@@ -2317,6 +2502,7 @@ else
   bad "TLC lane parts drop or repeat a durable decision run, or the runner accepts an unknown part (whole runner rc=$decision_whole_rc, unknown part rc=$decision_unknown_part_rc; runs only the whole runner has:$(comm -23 <(printf '%s\n' "$decision_whole_runs") <(printf '%s\n' "$decision_shard_runs") | tr '\n' ';'); runs only the shards have or repeat:$(comm -13 <(printf '%s\n' "$decision_whole_runs" | sort -u) <(printf '%s\n' "$decision_shard_runs") | tr '\n' ';'))"
   [ "$decision_whole_rc" = 0 ] || show_tail durable-decision-whole "$decision_whole_out"
 fi
+}
 
 # The exactly-once rows. Where the shards run one runner more than once
 # (under --part, or in two modes), each of the runner's runs is run exactly
@@ -2445,19 +2631,24 @@ split_tmp="$(mktemp -d)"
 # on stdout; its exit status beside it in <file>.rc. A runner's temporary
 # directories go under the rows' own directory (the attention runner
 # keeps every config and model copy it makes and removes nothing).
+# It is a kept run (see "Kept runs" above): split_runner_file names its
+# file, split_runner_command is the run.
+split_runner_file() {
+  printf '%s\n' "$split_tmp/$(basename "$1" .sh)/$(printf '%s' "${2:-whole}" | tr -c 'A-Za-z0-9,_-' '_')"
+}
+split_runner_command() {
+  # shellcheck disable=SC2086
+  PATH="$tlc_env_tmp:$PATH" \
+    TLC_JAVA_OPTIONS_CAPTURE="$capture" \
+    TLC_JDK_JAVA_OPTIONS_CAPTURE="$jdk_capture" \
+    TMPDIR="$split_tmp" TLC_WORKERS=1 bash "$1" $2
+}
 split_runner_output() {
   local runner="$1" arguments="$2"
-  local file rc=0
-  file="$split_tmp/$(basename "$runner" .sh)/$(printf '%s' "${arguments:-whole}" | tr -c 'A-Za-z0-9,_-' '_')"
-  if [ ! -e "$file.rc" ]; then
-    mkdir -p "$(dirname "$file")"
-    # shellcheck disable=SC2086
-    PATH="$tlc_env_tmp:$PATH" \
-      TLC_JAVA_OPTIONS_CAPTURE="$capture" \
-      TLC_JDK_JAVA_OPTIONS_CAPTURE="$jdk_capture" \
-      TMPDIR="$split_tmp" TLC_WORKERS=1 bash "$runner" $arguments > "$file" 2>&1 || rc=$?
-    echo "$rc" > "$file.rc"
-  fi
+  local file
+  file="$(split_runner_file "$runner" "$arguments")"
+  mkdir -p "$(dirname "$file")"
+  lane_kept now "$file" split_runner_command "$runner" "$arguments"
   printf '%s\n' "$file"
 }
 # split_runner_findings <runner> <run lines function> <reference function>
@@ -2479,6 +2670,14 @@ split_runner_findings() {
   fi
   if [ "$(grep -c '' "$work/lists")" = 1 ] && cmp -s "$work/reference" "$work/lists"; then
     echo "$runner has an exactly-once row and the shards run it once, under its reference arguments"
+    return 0
+  fi
+  if [ "${split_units_only:-}" = 1 ]; then
+    # Asked for its runs only (lane_split_units): one line for each kept
+    # run the row reads below, and nothing run.
+    cat "$work/reference" "$work/lists" | while IFS= read -r arguments; do
+      printf 'split\t%s\t%s\n' "$runner" "$arguments"
+    done
     return 0
   fi
   : > "$work/reference-runs.unsorted"
@@ -2532,6 +2731,50 @@ lane_split_findings() {
   split_runner_findings "$attention_runner" attention_run_lines part_reference_arguments "space witness mutant" "$shard_runs"
   split_runner_findings "$work_order_lifecycle_runner" work_order_lifecycle_run_lines part_reference_arguments "space witness" "$shard_runs"
 }
+# The streams (see "Kept runs" above).
+# lane_split_units <shard runs>: the kept runs the exactly-once rows read
+# for those shard runs, one line each, as the rows' own code names them
+# when it is asked for its runs only.
+lane_split_units() {
+  (split_units_only=1; lane_split_findings "$1") | grep "^split$(printf '\t')" || true
+}
+# lane_stream <list>: the runs of the list that no other process has.
+lane_stream() {
+  local kind first rest file
+  while IFS="$(printf '\t')" read -r kind first rest; do
+    case "$kind" in
+      part) lane_kept ahead "$shard_outputs/$first" lane_part_command "$first" ;;
+      split)
+        file="$(split_runner_file "$first" "$rest")"
+        mkdir -p "$(dirname "$file")"
+        lane_kept ahead "$file" split_runner_command "$first" "$rest"
+        ;;
+    esac
+  done < "$1"
+}
+# lane_streams_start <shard runs>: the list (the audit shards, the
+# machine-verify part, the exactly-once rows' runs) and the streams: one for
+# each CPU beside the one this process uses, at most seven.
+# DOGMA_GATES_LANE_STREAMS sets the number; 0 starts none.
+lane_streams_start() {
+  local cpus streams started=0
+  cpus="$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 1)"
+  streams="${DOGMA_GATES_LANE_STREAMS:-$((cpus > 8 ? 7 : cpus - 1))}"
+  case "$streams" in
+    '' | *[!0-9]*) echo "DOGMA_GATES_LANE_STREAMS must be a number of streams, not '$streams'" >&2; exit 2 ;;
+  esac
+  {
+    for shard in $audit_shards; do printf 'part\t%s\n' "$shard"; done
+    printf 'part\tmachine-verify\n'
+    lane_split_units "$1"
+  } > "$shard_outputs/kept-runs"
+  while [ "$started" -lt "$streams" ]; do
+    lane_stream "$shard_outputs/kept-runs" &
+    lane_stream_pids+=" $!"
+    started=$((started + 1))
+  done
+}
+lane_first_rows
 split_findings="$(lane_split_findings "$census_tmp/lane-shard-runs")"
 if [ -z "$split_findings" ]; then
   ok "TLC lane parts: the audit shards run exactly once each run of the created identity runner ($(cat "$split_tmp/created_identity_audit-judged/counts")), of the identity entry runner ($(cat "$split_tmp/identity_entry_audit-judged/counts")), of the member residency runner ($(cat "$split_tmp/member_residency_audit-judged/counts")), of the durable in-turn steer runner ($(cat "$split_tmp/durable_in_turn_steer_audit-judged/counts")), of the attention turn start runner ($(cat "$split_tmp/attention_turn_start_audit-judged/counts")) and of the work order lifecycle runner ($(cat "$split_tmp/work_order_lifecycle_audit-judged/counts")), and every runner the shards run more than once has such a row"
@@ -2662,7 +2905,7 @@ split_case() {
     return 0
   fi
   found="$(lane_split_findings "$split_tmp/runs-$name")"
-  if ! printf '%s\n' "$found" | grep -F -- "$expected" | grep -qF -- "$run"; then
+  if ! printf '%s\n' "$found" | grep -F -- "$expected" | pipe_has -F -- "$run"; then
     split_case_failures+=" $name"
     printf '%s\n' "$found" | cut -c1-600 | sed "s/^/    split-case-$name| /"
   fi
@@ -2760,6 +3003,9 @@ if [ -z "$split_case_failures" ] && [ -z "$split_cases_not_set_up" ]; then
 else
   bad "TLC lane parts: an exactly-once case did not get its own finding${split_case_failures:+ (not refused, or refused by another finding:${split_case_failures})}${split_cases_not_set_up:+ (not set up, the runs of the lane already differ where the case changes them:${split_cases_not_set_up})}"
 fi
+# Every kept run has been read by now, so the streams have nothing left.
+for lane_stream_pid in $lane_stream_pids; do wait "$lane_stream_pid" || true; done
+lane_stream_pids=""
 rm -rf "$split_tmp" "$census_tmp"
 
 # The member residency runner counts an arm printed with TLC's location
@@ -2777,7 +3023,7 @@ absent_out="$(PATH="$absent_tlc_tmp:$PATH" \
   TLC_WORKERS=1 bash specs/machines/mob_machine/member_residency_audit.sh 2>&1)" || absent_rc=$?
 if [ "$absent_rc" != 0 ] \
   && printf '%s\n' "$absent_out" \
-    | grep -Fq "wake run: ResolveMemberRevivalBoundStaleRunning never fired (coverage 'absent')"; then
+    | pipe_has -F "wake run: ResolveMemberRevivalBoundStaleRunning never fired (coverage 'absent')"; then
   ok "member residency audit refuses a covered arm absent from TLC's coverage block"
 else
   bad "member residency audit accepted a coverage block without one of its covered arms (rc=$absent_rc)"
@@ -2820,7 +3066,7 @@ for alias_case in "scan:C1RecoverInBootOrder:RecoverRosterMemberRunning" \
     TLC_WORKERS=1 bash specs/machines/mob_machine/created_identity_audit.sh --part "$alias_run" 2>&1)" || alias_rc=$?
   if [ "$alias_rc" = 0 ] \
     || ! printf '%s\n' "$alias_out" \
-      | grep -Fq "${alias_run} run: ${alias_arm} never fired (coverage of ${alias_wrapper}: 'absent')"; then
+      | pipe_has -F "${alias_run} run: ${alias_arm} never fired (coverage of ${alias_wrapper}: 'absent')"; then
     alias_failures+=" ${alias_run}"
     show_tail "created-identity-alias-${alias_run}" "$alias_out"
   fi
@@ -2831,6 +3077,39 @@ else
   bad "created identity audit accepted a coverage block without a wrapper its alias table names (runs:${alias_failures})"
 fi
 rm -rf "$alias_tlc_tmp"
+
+# The steer runner holds its premise that the audit module names
+# input_is_prompt in comments only by reading the module's text (the rows
+# above run it over the module as it is, which names the flag in a comment,
+# and it makes its runs). A copy of the runner beside a copy of the module
+# that names the flag in a definition near its start must stop on exactly
+# that finding and start no TLC run, and the module's length after the
+# definition must not change that: the copy is longer there than a pipe
+# holds. A reader that leaves at its first match ends the command that is
+# still writing such a module to it, and under pipefail the runner then
+# takes the module for one that does not name the flag.
+steer_flag_tmp="$(mktemp -d)"
+mkdir "$steer_flag_tmp/spec" "$steer_flag_tmp/bin"
+cp "$durable_steer_runner" "$steer_flag_tmp/spec/"
+for steer_flag_input in ci.cfg model.tla tlc_run_cap.sh; do
+  ln -s "$ROOT/specs/machines/meerkat_machine/$steer_flag_input" "$steer_flag_tmp/spec/$steer_flag_input"
+done
+awk 'NR == 2 { print "FlagNamedOutsideAComment == input_is_prompt"; for (i = 0; i < 12000; i++) print "FillerDefinition" i " == TRUE" } { print }' \
+  specs/machines/meerkat_machine/durable_in_turn_steer_audit.tla > "$steer_flag_tmp/spec/durable_in_turn_steer_audit.tla"
+printf '#!/bin/sh\n: > "%s/tlc-ran"\nexit 1\n' "$steer_flag_tmp" > "$steer_flag_tmp/bin/tlc"
+chmod +x "$steer_flag_tmp/bin/tlc"
+steer_flag_rc=0
+steer_flag_out="$(PATH="$steer_flag_tmp/bin:$PATH" TMPDIR="$steer_flag_tmp" TLC_WORKERS=1 \
+  bash "$steer_flag_tmp/spec/durable_in_turn_steer_audit.sh" 9 2>&1)" || steer_flag_rc=$?
+if [ "$steer_flag_rc" = 1 ] && [ ! -e "$steer_flag_tmp/tlc-ran" ] \
+  && printf '%s\n' "$steer_flag_out" \
+    | pipe_has -F "error: the audit module now names input_is_prompt outside a comment"; then
+  ok "durable in-turn steer audit refuses an audit module that names input_is_prompt outside a comment before any TLC run, however much of the module follows the naming"
+else
+  bad "durable in-turn steer audit took an audit module that names input_is_prompt outside a comment, with more of the module after the naming than a pipe holds, for one that does not name it (rc=$steer_flag_rc, $([ -e "$steer_flag_tmp/tlc-ran" ] && echo "a TLC run was started" || echo "no TLC run was started"))"
+  show_tail steer-flag-guard "$steer_flag_out"
+fi
+rm -rf "$steer_flag_tmp"
 
 # tlc_run_cap.sh: the per-run watchdog must never outlive a run that ended
 # first, or hold a caller's `$(...)` capture open. A sleep orphaned between
@@ -2952,6 +3231,7 @@ else
   bad "TLC lane: an audit shard needs an xtask argument, or machine-verify runs without one"
 fi
 rm -rf "$shard_outputs"
+fi
 
 # Three places list the audit shards in prose: the Makefile's comment at the
 # machine-verify target, the tlc-audits row of docs/reference/build-and-ci.mdx
@@ -3055,7 +3335,7 @@ shard_list_disagreement() {
   if [ "$named" != "$(printf '%s\n' "$ends" | sort -u)" ]; then
     echo "${place} names the shards $(printf '%s\n' "${named:-none}" | on_one_line), the lane's runs end at $(printf '%s\n' "$ends" | on_one_line);"
   fi
-  if [ "$counted" = yes ] && ! printf '%s\n' "$text" | grep -Fq "the ${word} hand-written TLC"; then
+  if [ "$counted" = yes ] && ! printf '%s\n' "$text" | pipe_has -F "the ${word} hand-written TLC"; then
     echo "${place} does not say \"the ${word} hand-written TLC\" audit shards, the lane has ${count};"
   fi
 }

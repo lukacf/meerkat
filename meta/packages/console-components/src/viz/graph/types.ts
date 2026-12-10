@@ -260,6 +260,16 @@ export interface GraphViewProps {
   /** Lanes, top to bottom. Nodes in no listed lane go to a last, unlabelled band. */
   lanes?: readonly VizLane[];
   frames?: readonly VizFrame[];
+  /**
+   * Layered: cards with no link to another card of their frame wrap into a
+   * grid at the view's width instead of stacking in one column.
+   */
+  wrapLoose?: boolean;
+  /**
+   * Layered: a link that skips ranks runs straight, and the cards of the
+   * ranks between leave its row free.
+   */
+  clearSkippedRows?: boolean;
   /** Radial: the node at the centre. */
   center?: string;
   density?: "comfortable" | "compact";
@@ -302,11 +312,14 @@ export interface GraphViewProps {
   controls?: boolean;
   /**
    * The mouse wheel. `always` (default): zooms at the pointer, Shift pans.
+   * `scroll`: scrolls the picture (down and up, sideways with Shift or a
+   * sideways wheel) and zooms only on a trackpad pinch or Ctrl/Cmd + wheel,
+   * for a picture that reads top to bottom like a page (WorkGraph).
    * `pinch`: zooms only on a trackpad pinch or Ctrl/Cmd + wheel and leaves
    * plain scrolling to the page (a small graph inside a scrolling drawer).
    * `off`: leaves every wheel event to the page.
    */
-  wheelZoom?: "always" | "pinch" | "off";
+  wheelZoom?: "always" | "scroll" | "pinch" | "off";
   /**
    * Room the fit keeps clear on each side, in px: default 24 for layered,
    * 32 for the others. The bottom also clears the legend and the controls.
@@ -347,6 +360,12 @@ export interface GraphViewProps {
 /** Imperative handle (`ref`) for panels: return focus, reveal, fit. */
 export interface GraphViewHandle {
   fit(): void;
+  /**
+   * Shows the whole picture, however far that zooms out (down to the
+   * smallest zoom), and keeps it there: unlike `fit`, which a layered
+   * picture never takes below the scale its cards read at.
+   */
+  fitAll(): void;
   /** Zooms to show these nodes; a goal shows its whole frame (double-click a goal header). */
   fitTo(ids: readonly string[]): void;
   zoomBy(factor: number): void;

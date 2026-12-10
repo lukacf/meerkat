@@ -619,6 +619,44 @@ console.log(updated.config);
 await client.close();
 ```
 
+## Skill Resources Example
+
+A realm's `skills.resources` configuration states which filesystem skills
+serve resources to its sessions (`skill_list_resources`,
+`skill_read_resource`): a skill's own `references/*.md`, and one shared
+Markdown document of a plugin for the skills an entry names. Write it with
+`patchConfig` as a plain object; a skill is named by its key in the wire form
+`{ source_uuid, skill_name }`, as `listSkills()` returns it:
+
+```ts
+const keys = Object.fromEntries(
+  (await client.listSkills()).map((entry) => [entry.key.skill_name, entry.key]),
+);
+await client.patchConfig({
+  skills: {
+    resources: {
+      skills: [keys["release-notes"]],
+      shared_documents: [
+        {
+          plugin_root: "/opt/plugins/team",
+          document: "docs/conventions.md",
+          skills: [keys["release-notes"], keys["changelog"]],
+        },
+      ],
+    },
+  },
+});
+```
+
+Each named skill then lists the document as `shared/docs/conventions.md`
+under its own key; a skill the entry does not name is refused. The
+declaration is in force for the next session, with no restart. The two tools
+are builtin tools, which `rkat-rpc` offers a session unless it is created
+with `enableBuiltins: false`. A declaration that cannot be
+served is refused at the write: `MeerkatError` with code `"-32602"`, whose
+`details` name the refused entry (`key`) and the `reason`. See the
+[TypeScript SDK guide](https://docs.rkat.ai/sdks/typescript/overview#skill-resources).
+
 ## Structured Output Example
 
 ```ts

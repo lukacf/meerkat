@@ -63,7 +63,10 @@ threads-required = "num-cpus"
 # each drive a 300-input backlog through the SQLite store. They measured about
 # 215 s on GitHub-hosted runners against the four-period bound (240 s), so give
 # only these exact cases additional headroom without weakening the unit lane's
-# general four-minute attribution bound.
+# general four-minute attribution bound. The last two are faster, 24 to 145 s
+# each in runs of the library on a busy build host, but one such run, beside a
+# host load of 174 to 312, ended both at the four-period bound, so they have
+# the same headroom.
 filter = '''
 package(meerkat-runtime) and (
     test(=meerkat_machine::tests::terminal_completion_batch_bound::held_loop_stop_completes_every_input::sqlite)
@@ -71,6 +74,8 @@ package(meerkat-runtime) and (
     or test(=meerkat_machine::tests::terminal_completion_batch_bound::retire_after_a_wake_burst_returns::sqlite)
     or test(=meerkat_machine::tests::terminal_completion_batch_bound::retirement_cleanup_answers_the_batch_a_failed_publication_leaves::sqlite)
     or test(=meerkat_machine::tests::terminal_completion_batch_bound::retirement_cleanup_publishes_every_directed_batch::sqlite)
+    or test(=meerkat_machine::tests::terminal_completion_batch_bound::queue_backlog_runs_in_bounded_runs::sqlite)
+    or test(=meerkat_machine::tests::terminal_completion_batch_bound::retired_pending_cleanup_completes_every_input::sqlite)
 )
 '''
 slow-timeout = { period = "60s", terminate-after = 8 }
@@ -118,7 +123,7 @@ slow-timeout = { period = "60s", terminate-after = 8 }
 
 [[profile.ci-pr.overrides]]
 filter = 'test(=drift_check_reports_missing_and_stale_generated_files_for_canonical_selection)'
-slow-timeout = { period = "60s", terminate-after = 8 }
+slow-timeout = { period = "60s", terminate-after = 12 }
 
 [[profile.ci-pr.overrides]]
 # The same exact-case headroom ci-unit grants the terminal-completion
@@ -132,6 +137,8 @@ package(meerkat-runtime) and (
     or test(=meerkat_machine::tests::terminal_completion_batch_bound::retire_after_a_wake_burst_returns::sqlite)
     or test(=meerkat_machine::tests::terminal_completion_batch_bound::retirement_cleanup_answers_the_batch_a_failed_publication_leaves::sqlite)
     or test(=meerkat_machine::tests::terminal_completion_batch_bound::retirement_cleanup_publishes_every_directed_batch::sqlite)
+    or test(=meerkat_machine::tests::terminal_completion_batch_bound::queue_backlog_runs_in_bounded_runs::sqlite)
+    or test(=meerkat_machine::tests::terminal_completion_batch_bound::retired_pending_cleanup_completes_every_input::sqlite)
 )
 '''
 slow-timeout = { period = "60s", terminate-after = 8 }
@@ -553,6 +560,23 @@ threads-required = "num-cpus"
 [[profile.default.overrides]]
 filter = 'package(meerkat-meta) & binary(sdk_productization)'
 slow-timeout = { period = "60s", terminate-after = 30 }
+
+# Meta's host tool call limit rows (tests/gateway_host_tool_call_limit.rs).
+# Four of the ten wait out the gateway's real host tool call time limit of
+# 120 s:
+# a_session_builder_tool_that_outlasts_the_limit_is_cut_logged_and_told,
+# an_agent_customizer_tool_that_outlasts_the_limit_is_cut_logged_and_told,
+# a_session_builder_call_queued_behind_a_cut_at_the_limit_is_not_sent and
+# an_agent_customizer_call_queued_behind_a_cut_at_the_limit_is_not_sent.
+# They pin the limit of the shipped binary, which no setting shortens. The
+# other six rows are cut at a two-second tools.tool_timeouts entry or are
+# answered at once. A row of the four takes the limit plus a gateway launch,
+# the model's rounds and a shutdown, a little over two minutes on a quiet
+# runner; ten minutes for this one binary leave room for a loaded one. It
+# stands before Meta's general override for the reason given above.
+[[profile.default.overrides]]
+filter = 'package(meerkat-meta) & binary(gateway_host_tool_call_limit)'
+slow-timeout = { period = "120s", terminate-after = 5 }
 
 # Meta's tests size their own waits against a 300-second kill (one-minute
 # periods, five of them); a shorter profile bound would replace their

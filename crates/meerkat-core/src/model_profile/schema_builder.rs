@@ -388,15 +388,24 @@ const GEMINI_THINKING_LEVELS: &[EffortLevel] = &[
 ];
 
 /// The `thinking_level` enum a Gemini row advertises: the levels the row
-/// records in `effort_levels` (a model may refuse some, e.g. `minimal`), or
-/// every Gemini level when the row records none.
+/// records in `effort_levels` (a model may refuse some, e.g. `minimal`) that
+/// the Gemini thinking level has a value for, or every Gemini level when the
+/// row records none. A level a row records beyond those values (`xhigh`) is
+/// not a value of the tag's `thinking_level`: it is asked for with the
+/// provider-neutral `reasoning_effort`.
 fn gemini_thinking_level_schema(levels: &[EffortLevel]) -> Value {
-    let levels = if levels.is_empty() {
-        GEMINI_THINKING_LEVELS
-    } else {
-        levels
-    };
-    effort_enum_schema("Gemini 3 reasoning level.", levels)
+    if levels.is_empty() {
+        return effort_enum_schema("Gemini 3 reasoning level.", GEMINI_THINKING_LEVELS);
+    }
+    let named: Vec<EffortLevel> = levels
+        .iter()
+        .copied()
+        .filter(|level| {
+            crate::lifecycle::run_primitive::GeminiThinkingLevel::from_effort_level(*level)
+                .is_some()
+        })
+        .collect();
+    effort_enum_schema("Gemini 3 reasoning level.", &named)
 }
 
 /// Project a typed [`EffortLevel`] set into a JSON Schema string-enum.
@@ -655,6 +664,24 @@ mod tests {
         assert_eq!(
             unrecorded["properties"]["thinking_level"]["enum"],
             json!(["minimal", "low", "medium", "high"])
+        );
+
+        // A level a row records beyond the thinking level's own values is
+        // not advertised for the tag, flat or nested: the tag cannot name it.
+        let with_xhigh = ModelCapabilities {
+            effort_levels: &[
+                EffortLevel::Low,
+                EffortLevel::Medium,
+                EffortLevel::High,
+                EffortLevel::Xhigh,
+            ],
+            ..*base
+        };
+        let schema = build_params_schema(&with_xhigh);
+        assert_eq!(schema["properties"]["thinking_level"]["enum"], expected);
+        assert_eq!(
+            schema["properties"]["thinking"]["properties"]["thinking_level"]["enum"],
+            expected
         );
     }
 

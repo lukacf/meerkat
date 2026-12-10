@@ -247,6 +247,9 @@ pub struct HostMobMemory {
 pub struct HostMobEngines {
     pub(crate) config: crate::memory_wiring::MemoryEnginesConfig,
     steward_write_scopes: crate::memory::StewardWriteScopes,
+    /// What each engine of every such mob is given beside its config
+    /// ([`Self::with_options`]).
+    options: crate::memory_wiring::MemoryEnginesOptions,
     pub(crate) persistent_state: std::path::PathBuf,
     pub(crate) sessions: Arc<dyn meerkat::SessionStore>,
     pub(crate) provider_auth: Option<meerkat::ProviderAuthPersistence>,
@@ -268,6 +271,7 @@ impl HostMobEngines {
         Self {
             config,
             steward_write_scopes: crate::memory::StewardWriteScopes::All,
+            options: crate::memory_wiring::MemoryEnginesOptions::default(),
             persistent_state,
             sessions,
             provider_auth: None,
@@ -280,6 +284,16 @@ impl HostMobEngines {
     #[must_use]
     pub fn with_steward_write_scopes(mut self, scopes: crate::memory::StewardWriteScopes) -> Self {
         self.steward_write_scopes = scopes;
+        self
+    }
+
+    /// Give the launch's engine options, such as each stage's deployment
+    /// guidance, to the engines of every hosted mob as they are built: a
+    /// hosted mob's distiller and steward then run under the guidance the
+    /// launch mob's do.
+    #[must_use]
+    pub fn with_options(mut self, options: crate::memory_wiring::MemoryEnginesOptions) -> Self {
+        self.options = options;
         self
     }
 
@@ -505,6 +519,9 @@ impl HostMobMemory {
                 crate::memory_wiring::MemoryStackOver {
                     steward_write_scopes: engines
                         .map(|engines| engines.steward_write_scopes)
+                        .unwrap_or_default(),
+                    engines_options: engines
+                        .map(|engines| engines.options.clone())
                         .unwrap_or_default(),
                     taint: self
                         .slots
@@ -873,6 +890,12 @@ pub(crate) fn mob_memory_resolver(
 /// memory only, read through the records of the mob these agents are of:
 /// each mob's customizer gets a rule over that mob's own records, never
 /// another mob's.
+///
+/// Where a memory steward runs over this memory, the composition says so on
+/// the customizer this answers
+/// ([`crate::identity_first::AgentMemoryCustomizer::with_verdict_review`]):
+/// only a steward's usage audit queues a verdict on a record, so only then
+/// is the agents' `memory` tool given the two actions over those verdicts.
 pub(crate) fn mob_memory_customizer(
     base: Option<Arc<dyn AgentCustomizer>>,
     provider: Arc<dyn crate::identity_first::agent_memory::AgentMemoryProvider>,
@@ -1180,21 +1203,27 @@ impl crate::unified_runtime::HostMobIdentityComposer for HostMobIdentities {
                 .map(|of_the_mob| (of_the_launch, of_the_mob))
         });
         let customizer: Option<Arc<dyn AgentCustomizer>> = match &memory {
-            Some((of_the_launch, of_the_mob)) => Some(Arc::new(mob_memory_customizer(
-                of_this_mob,
-                Arc::clone(&of_the_mob.provider),
-                of_the_mob.config.clone(),
-                of_the_launch.profile_memory_policy.clone(),
-                Some(&handle),
-                // Who is listed its own memory only in this mob is read
-                // from this mob's own records, through its own identity
-                // runtime: the launch mob's records are never asked for an
-                // agent of this mob, whatever name it shares.
-                crate::memory::own_memory_only::OwnMemoryOnly::listing(
-                    of_the_launch.own_memory_only_profiles.clone(),
-                    crate::memory::own_memory_only::RecordedLineage::of(&identity_runtime),
-                ),
-            ))),
+            Some((of_the_launch, of_the_mob)) => Some(Arc::new(
+                mob_memory_customizer(
+                    of_this_mob,
+                    Arc::clone(&of_the_mob.provider),
+                    of_the_mob.config.clone(),
+                    of_the_launch.profile_memory_policy.clone(),
+                    Some(&handle),
+                    // Who is listed its own memory only in this mob is read
+                    // from this mob's own records, through its own identity
+                    // runtime: the launch mob's records are never asked for
+                    // an agent of this mob, whatever name it shares.
+                    crate::memory::own_memory_only::OwnMemoryOnly::listing(
+                        of_the_launch.own_memory_only_profiles.clone(),
+                        crate::memory::own_memory_only::RecordedLineage::of(&identity_runtime),
+                    ),
+                )
+                // The mob's own steward, where the launch runs one, dreams
+                // over this mob's store: its usage audit queues the verdicts
+                // this mob's agents answer.
+                .with_verdict_review(of_the_mob.dream.is_some()),
+            )),
             None => of_this_mob,
         };
         // A member materialized outside the roster pass (its first

@@ -849,6 +849,35 @@ async fn the_probe_answers_ready_between_the_retire_and_the_spawn_of_a_respawn()
     );
 }
 
+/// Between the retirement and the spawn of a respawn a member is still the
+/// member its name names. The mob host reads a name through the standing a
+/// delivery to the member reads, so in that window, where the roster holds
+/// no entry for the member, the name is not answered as naming no member:
+/// the wake of a holder named by it is not told to its wait as one nobody
+/// is woken for. After the respawn the name names the member as before.
+#[tokio::test]
+async fn a_name_names_its_member_between_the_retire_and_the_spawn_of_a_respawn() {
+    use meerkat::surface::MobMemberNamed;
+
+    let hosted = hosted("naming-respawn").await;
+    hosted.seat("worker-1").await;
+    let the_member = MobMemberNamed::Member {
+        member_id: "worker-1".to_string(),
+    };
+    let named = || hosted.host.member_named(hosted.mob_id.as_str(), "worker-1");
+    assert_eq!(named().await, the_member, "while the member is seated");
+
+    let (gate, respawn) = held_respawn(&hosted).await;
+    assert_eq!(
+        named().await,
+        the_member,
+        "between the retirement and the spawn of its respawn"
+    );
+
+    finish_respawn(&hosted, &gate, respawn).await;
+    assert_eq!(named().await, the_member, "after the respawn");
+}
+
 /// An identity entry outlives its member's retirement by its host: it stays
 /// unseated, owed its seat. Its probe answers ready, not missing, and a
 /// scheduled prompt to it is deferred with nothing recorded.
@@ -1609,5 +1638,103 @@ async fn an_occurrence_the_driver_claims_in_the_respawn_window_is_deferred_then_
         hosted.svc.start_turn_call_count(),
         before + 1,
         "the respawned member receives the occurrence once"
+    );
+}
+
+/// An identity entry with no seated member is still the member its name
+/// names. The mob host reads a name through the standing a delivery to the
+/// member reads, so an entry that outlived its member's retirement, owed
+/// its seat, is not answered as naming no member: the wake of a holder
+/// named by it is asked of its delivery, which defers it, and is not told
+/// to its wait as one nobody is woken for.
+#[tokio::test]
+async fn a_name_names_an_identity_entry_with_no_seated_member() {
+    use meerkat::surface::MobMemberNamed;
+
+    let hosted = hosted("naming-unseated").await;
+    let entry = AgentIdentity::from("entry-1");
+    let mut spec = SpawnMemberSpec::new("worker", entry.clone());
+    spec.runtime_mode = Some(meerkat_mob::MobRuntimeMode::TurnDriven);
+    hosted
+        .state
+        .mob_spawn_spec(&hosted.mob_id, spec.with_entry_custody(true))
+        .await
+        .expect("the host seats its identity entry");
+    let handle = hosted.handle().await;
+    handle
+        .retire(entry.clone())
+        .await
+        .expect("the host retires its entry's member");
+    let read = handle.identity_entry(&entry);
+    assert!(
+        matches!(
+            &read,
+            Ok(meerkat_mob::IdentityEntryRead::Entry(view))
+                if matches!(view.standing, meerkat_mob::EntryStanding::Unseated(_))
+        ),
+        "the row holds an unseated identity entry: {read:?}"
+    );
+
+    assert_eq!(
+        hosted
+            .host
+            .member_named(hosted.mob_id.as_str(), "entry-1")
+            .await,
+        MobMemberNamed::Member {
+            member_id: "entry-1".to_string(),
+        },
+        "an identity entry with no seated member is the member its name names"
+    );
+}
+
+/// An archived identity entry is still the member its name names: an
+/// operator's record that the identity has no member until it is
+/// unarchived is not a record that it ended. The wake of a holder named by
+/// it is asked of its delivery, which defers it, and is not told to its
+/// wait as one nobody is woken for.
+#[tokio::test]
+async fn a_name_names_an_archived_identity_entry() {
+    use meerkat::surface::MobMemberNamed;
+
+    let hosted = hosted_with_identity_seats("naming-archived").await;
+    create_identity(&hosted, "desk-1", false).await;
+    let handle = hosted.handle().await;
+    let archived = settled_change(&handle, "desk-1", || {
+        handle.archive_identity(
+            meerkat_mob::IdentityArchiveChange::new(
+                operation("archive-desk-1"),
+                console(),
+                "desk-1",
+            ),
+            ALLOW,
+        )
+    })
+    .await;
+    assert!(
+        archived.is_ok(),
+        "the host archives the identity: {archived:?}"
+    );
+    let read = entry_read(&handle, "desk-1");
+    assert!(
+        matches!(
+            &read,
+            meerkat_mob::IdentityEntryRead::Entry(view)
+                if view.standing
+                    == meerkat_mob::EntryStanding::Unseated(
+                        meerkat_mob::UnseatedEntryCause::Archived
+                    )
+        ),
+        "the row holds an archived identity entry: {read:?}"
+    );
+
+    assert_eq!(
+        hosted
+            .host
+            .member_named(hosted.mob_id.as_str(), "desk-1")
+            .await,
+        MobMemberNamed::Member {
+            member_id: "desk-1".to_string(),
+        },
+        "an archived identity entry is the member its name names"
     );
 }

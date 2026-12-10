@@ -1027,10 +1027,17 @@ async fn a_neighbour_sessions_turn_succeeds_after_another_sessions_live_switch_t
 #[tokio::test]
 async fn a_neighbour_sessions_turn_succeeds_after_the_runtime_is_rebuilt_in_the_same_process() {
     let (stage, host, b) = neighbours_after_a_left("rebuilt_runtime", Departure::Fallback).await;
+    // Rebuilding the host requires terminal teardown of B's exact current
+    // registration. The bounded unregister may return UnregisterInProgress
+    // while its independently owned teardown is still running.
     host.adapter
-        .unregister_session(&b)
+        .unregister_current_session_registration_until_terminal(&b)
         .await
         .expect("tear down B's runtime attachment");
+    assert!(
+        !host.adapter.contains_session(&b).await,
+        "B's runtime attachment must be gone before rebuilding the host"
+    );
     drop(host);
 
     let rebuilt = stage.host();

@@ -83,7 +83,8 @@ use crate::identity_first::agent_memory::{
     AgentMemoryError, compact_whitespace, truncate_utf8_boundary,
 };
 use crate::memory::capabilities::{
-    EvidenceRefResolver, PendingHarvest, PendingPromotion, PendingProposal, StewardStore,
+    EvidenceRefResolver, GatedPromotionCommit, GatedPromotionEnd, PendingHarvest, PendingPromotion,
+    PendingProposal, StewardStore,
 };
 use crate::memory::completion::{CompletionStop, UNTERMINATED_STREAM, completion_stop};
 use crate::memory::coordinator::DEFAULT_INSTRUCTION_HEADER;
@@ -91,6 +92,7 @@ use crate::memory::distiller::TranscriptSource;
 use crate::memory::events::{MemoryEventSink, MemoryTimelineEvent};
 use crate::memory::factory_handle::FactoryModelClientHandle;
 use crate::memory::guards::{BackgroundBudget, BackgroundBudgetConfig};
+use crate::memory::guidance::{StageGuidance, with_guidance};
 use crate::memory::records::{
     EvidenceRef, ManifestTier, MemoryAuthor, MemoryKind, MemoryRecord, MemoryScope,
     NewMemoryRecord, RecordMeta, RecordStatus, TrustTier,
@@ -127,7 +129,13 @@ const MAX_EVIDENCE_MESSAGES_PER_REQUEST: usize = 32;
 const MAX_GATHERED_TOTAL_BYTES: usize = 48 * 1024;
 
 /// Queue caps per dream.
-const MAX_PROPOSALS_PER_DREAM: usize = 32;
+pub(crate) const MAX_PROPOSALS_PER_DREAM: usize = 32;
+/// How many of the realm's most recently updated records are read for the
+/// record a gated promotion's batch created
+/// ([`StewardEngine::record_promoted_from`]). It is read for a batch that
+/// was applied right before a process ended, and nothing is written while a
+/// gateway is down, so that record is among the newest.
+const PROMOTED_RECORD_LOOKBACK: usize = 256;
 const MAX_QUARANTINE_PER_DREAM: usize = 16;
 const MAX_HARVESTS_PER_DREAM: usize = 4;
 /// How many waiting exit interviews one dream looks at, oldest first, to
@@ -567,6 +575,29 @@ pub struct StewardConfig {
     /// [`DistillerConfig`]: crate::memory::distiller::DistillerConfig
     /// [`HygienistConfig`]: crate::memory::hygienist::HygienistConfig
     pub max_output_tokens: Option<u32>,
+}
+
+/// What a Steward is given beside its [`StewardConfig`] and its write
+/// limit. The default is a Steward with none of it; a new option is a new
+/// member here, set with a method of its own.
+#[derive(Debug, Clone, Default, PartialEq)]
+#[non_exhaustive]
+pub struct StewardOptions {
+    /// The deployment's guidance for this stage: what belongs in agent
+    /// memory in this deployment and what belongs elsewhere. Placed as the
+    /// last section of the two prompts in which a dream judges what to
+    /// keep: consolidation, and the exit interview of a retired identity.
+    /// `None`: both are the prompts a Steward without options sends.
+    pub guidance: Option<StageGuidance>,
+}
+
+impl StewardOptions {
+    /// These options with `guidance` as the stage's guidance.
+    #[must_use]
+    pub fn with_guidance(mut self, guidance: StageGuidance) -> Self {
+        self.guidance = Some(guidance);
+        self
+    }
 }
 
 /// The steward's write limit (`agent_memory.steward.write_scopes`): a
@@ -1225,6 +1256,9 @@ pub struct StewardEngine {
     profile: StewardProfile,
     config: StewardConfig,
     write_scopes: StewardWriteScopes,
+    /// What the engine was given beside its config and its write limit
+    /// ([`Self::with_options`]).
+    options: StewardOptions,
     handle: Arc<dyn StewardClientHandle>,
     store: Arc<dyn StewardStore>,
     transcripts: Arc<dyn TranscriptSource>,
@@ -1280,6 +1314,7 @@ impl StewardEngine {
             realm: realm.into(),
             operator_routing: false,
             write_scopes: StewardWriteScopes::All,
+            options: StewardOptions::default(),
             signals: AtomicU64::new(0),
             run_counter: AtomicU64::new(0),
         }
@@ -1310,6 +1345,33 @@ impl StewardEngine {
     pub fn with_write_scopes(mut self, write_scopes: StewardWriteScopes) -> Self {
         self.write_scopes = write_scopes;
         self
+    }
+
+    /// This engine with `options` in the place of the ones it has. An
+    /// engine that is given none runs as [`Self::new`] made it. The write
+    /// limit is no part of the options ([`Self::with_write_scopes`]).
+    #[must_use]
+    pub fn with_options(mut self, options: StewardOptions) -> Self {
+        self.options = options;
+        self
+    }
+
+    /// The deployment's guidance the consolidation prompt and the exit
+    /// interview prompt of this engine's dreams end with, if it was given
+    /// one.
+    pub fn guidance(&self) -> Option<&StageGuidance> {
+        self.options.guidance.as_ref()
+    }
+
+    /// The detail a dream's run sheet and its completed event hold: the
+    /// run's own, and under guidance the guidance the dream ran under, by
+    /// version and size. A dream without guidance has no such member.
+    fn run_detail(&self, run: &DreamRun) -> serde_json::Value {
+        let mut detail = run.detail();
+        if let (Some(guidance), Some(members)) = (self.guidance(), detail.as_object_mut()) {
+            members.insert("guidance".to_string(), guidance.run_detail());
+        }
+        detail
     }
 
     pub fn with_gating(mut self, gating: Arc<dyn MemoryGatingBridge>) -> Self {
@@ -1530,13 +1592,14 @@ impl StewardEngine {
                     run_id = %run.run_id,
                     ops_committed = run.ops_committed,
                     skips = run.skips.len(),
+                    guidance_version = self.guidance().map(StageGuidance::version),
                     "agent memory steward: dream completed"
                 );
                 self.emit(MemoryTimelineEvent::DreamCompleted {
                     realm: self.realm.clone(),
                     run_id: run.run_id.clone(),
                     ops_committed: run.ops_committed,
-                    detail: run.detail(),
+                    detail: self.run_detail(run),
                 });
             }
         }
@@ -1694,7 +1757,7 @@ impl StewardEngine {
             realm: self.realm.clone(),
             run_id: run.run_id.clone(),
             ops_committed: run.ops_committed,
-            detail: run.detail(),
+            detail: self.run_detail(run),
         });
     }
 
@@ -1885,25 +1948,29 @@ impl StewardEngine {
                 .push(format!("audit-verdict persistence failed: {err}"));
         }
 
-        // Consolidate.
+        // Consolidate. The deployment's guidance, where the engine was given
+        // one, is the last section of this prompt.
         let mob_context_text = self.render_mob_context_for(partition);
         let consolidate_template = self.profile.phase_template("consolidate")?;
-        let consolidate_prompt = crate::memory::prompt_render::fill(
-            &consolidate_template,
-            &[
-                ("{{mob_context}}", mob_context_text.as_str()),
-                ("{{overview}}", orient.text.as_str()),
-                ("{{signals}}", signals_text.as_str()),
-                ("{{usage_verdicts}}", usage_text.as_str()),
-                (
-                    "{{gathered}}",
-                    if gathered.is_empty() {
-                        "(nothing gathered)"
-                    } else {
-                        gathered.as_str()
-                    },
-                ),
-            ],
+        let consolidate_prompt = with_guidance(
+            self.guidance(),
+            crate::memory::prompt_render::fill(
+                &consolidate_template,
+                &[
+                    ("{{mob_context}}", mob_context_text.as_str()),
+                    ("{{overview}}", orient.text.as_str()),
+                    ("{{signals}}", signals_text.as_str()),
+                    ("{{usage_verdicts}}", usage_text.as_str()),
+                    (
+                        "{{gathered}}",
+                        if gathered.is_empty() {
+                            "(nothing gathered)"
+                        } else {
+                            gathered.as_str()
+                        },
+                    ),
+                ],
+            ),
         );
         let reply: ConsolidateReply = self
             .structured_call(
@@ -2132,7 +2199,7 @@ impl StewardEngine {
                     started_at_ms,
                     completed_at_ms: now_ms(),
                     ops_committed: run.ops_committed as u64,
-                    detail: run.detail().to_string(),
+                    detail: self.run_detail(run).to_string(),
                 },
             )
             .await
@@ -2155,15 +2222,7 @@ impl StewardEngine {
             if now.saturating_sub(promotion.created_at_ms) < PROMOTION_EXPIRY_MS {
                 continue;
             }
-            let token = crate::memory::staged::StageToken {
-                realm: self.realm.clone(),
-                token: promotion.stage_token.clone(),
-            };
-            let _ = self.store.discard_stage(token).await;
-            if self
-                .settle_promotion(&promotion.pending_id, "expired")
-                .await
-            {
+            if self.end_promotion(&promotion, "expired").await {
                 run.skips.push(format!(
                     "gated promotion '{}' expired unresolved after {}d",
                     promotion.pending_id,
@@ -2787,16 +2846,41 @@ impl StewardEngine {
             ));
             return Ok(Vec::new());
         }
+        // A revision whose keeper answered that it is kept is not judged
+        // again: the answer stands while that revision is the record's
+        // content, and a record that is rewritten is a new revision.
+        let mut turn_injected: Vec<String> = Vec::new();
+        let mut listed = HashSet::new();
+        for entry in &turn_ledger {
+            if listed.insert(entry.record_id.as_str()) {
+                turn_injected.push(entry.record_id.clone());
+            }
+        }
+        let kept = self
+            .store
+            .kept_revisions(&self.realm, &turn_injected)
+            .await
+            .map_err(store_err)?;
         // Deterministic sample: most-recently-turn-injected records first.
         let mut seen = HashSet::new();
         let mut sampled: Vec<&crate::memory::records::InjectionLogEntry> = Vec::new();
         for entry in turn_ledger.iter().copied() {
+            if kept.contains(&entry.record_id) {
+                continue;
+            }
             if seen.insert(entry.record_id.clone()) {
                 sampled.push(entry);
             }
             if sampled.len() >= USAGE_RECORDS_JUDGED {
                 break;
             }
+        }
+        if sampled.is_empty() {
+            run.phases.push((
+                "usage_audit".to_string(),
+                "every turn-injected record was answered as kept, skipped".to_string(),
+            ));
+            return Ok(Vec::new());
         }
         let ids: Vec<String> = sampled
             .iter()
@@ -3860,7 +3944,8 @@ impl StewardEngine {
                         && !self.operator_routing =>
                 {
                     run.skips.push(format!(
-                        "proposal '{}' targets operator scope while operator_scope is off;                          held for re-dream",
+                        "proposal '{}' targets operator scope while operator_scope is off; \
+                         held for re-dream",
                         proposal.proposal_id
                     ));
                     if self
@@ -4372,8 +4457,9 @@ impl StewardEngine {
     }
 
     /// Resolve a gating decision for one of this realm's staged
-    /// promotions. Called by [`PromotionGateResolver`]; unknown pending
-    /// ids are not ours and are ignored.
+    /// promotions. Called by [`PromotionGateResolver`], and by a gateway's
+    /// start for the ends no steward heard; unknown pending ids are not
+    /// ours and are ignored.
     pub async fn resolve_gating_notice(&self, notice: GatingResolutionNotice) {
         // A pre-epoch sequential pending ID was reissued by every restart, so
         // a decision under one (including a gate restored from such a
@@ -4405,14 +4491,11 @@ impl StewardEngine {
             }
         };
         if notice.approved {
-            let token = crate::memory::staged::StageToken {
-                realm: self.realm.clone(),
-                token: promotion.stage_token.clone(),
-            };
             // The write limit wins over an approval: a promotion staged
             // while the steward had no limit is not committed into a scope
             // the limit now excludes. Its batch is discarded and it is
-            // settled as expired.
+            // settled as expired (one whose batch was applied before is
+            // published already, and is settled committed).
             if self.write_scopes != StewardWriteScopes::All
                 && matches!(promotion.scope_kind.as_str(), "mob" | "realm")
             {
@@ -4424,43 +4507,110 @@ impl StewardEngine {
                     "agent memory steward: approved promotion not committed: the steward's \
                      write_scopes excludes its target scope; marking expired"
                 );
-                let _ = self.store.discard_stage(token).await;
-                self.settle_promotion(&notice.pending_id, "expired").await;
+                self.end_promotion(&promotion, "expired").await;
                 return;
             }
-            match self.store.commit(token).await {
-                Ok(receipt) => {
-                    self.settle_promotion(&notice.pending_id, "committed").await;
-                    // Proposal-sourced gates (record_id carries the "prop-"
-                    // token minted by `propose`) resolve their proposal on
-                    // approval — otherwise the proposal re-enters every
-                    // later dream forever and mints duplicates.
-                    self.resolve_gated_proposal(&promotion.record_id, "accepted")
-                        .await;
+            // An approval is three writes: the staged batch, the resolution
+            // of the proposal the promotion was made from (an open proposal
+            // is judged again by every later dream, and a second approval
+            // would publish its record twice) and the promotion's
+            // settlement. They are the store's one unit
+            // ([`StewardStore::commit_gated_promotion`]).
+            match self
+                .store
+                .commit_gated_promotion(&self.realm, &notice.pending_id)
+                .await
+            {
+                Ok(GatedPromotionCommit::Committed(receipt)) => {
                     tracing::info!(
                         pending_id = %notice.pending_id,
                         record_id = %promotion.record_id,
                         applied_ops = receipt.applied_ops,
                         "agent memory steward: gated promotion committed on approval"
                     );
-                    self.emit(MemoryTimelineEvent::RecordPromoted {
-                        realm: self.realm.clone(),
-                        record_id: receipt
-                            .memory_ids
-                            .first()
-                            .cloned()
-                            .unwrap_or_else(|| promotion.record_id.clone()),
-                        source_record_id: Some(promotion.record_id.clone()),
-                        scope_kind: promotion.scope_kind.clone(),
-                        scope_key: promotion.scope_key.clone(),
-                        proposal_id: None,
-                        gated: true,
-                    });
+                    self.emit(
+                        self.promoted(
+                            &promotion,
+                            receipt
+                                .memory_ids
+                                .into_iter()
+                                .next()
+                                .unwrap_or_else(|| promotion.record_id.clone()),
+                        ),
+                    );
+                }
+                Ok(GatedPromotionCommit::AlreadyApplied { memory_ids }) => {
+                    // A process ended after the batch was applied and
+                    // before the promotion was settled; the store told the
+                    // batch by what its own transaction left.
+                    tracing::warn!(
+                        pending_id = %notice.pending_id,
+                        record_id = %promotion.record_id,
+                        "agent memory steward: gated promotion was committed before it was \
+                         settled; settled committed"
+                    );
+                    self.emit(
+                        self.promoted(
+                            &promotion,
+                            memory_ids
+                                .into_iter()
+                                .next()
+                                .unwrap_or_else(|| promotion.record_id.clone()),
+                        ),
+                    );
+                }
+                Ok(GatedPromotionCommit::NotPending) => {
+                    tracing::info!(
+                        pending_id = %notice.pending_id,
+                        "agent memory steward: gated promotion was already resolved; left as it is"
+                    );
+                }
+                Err(err @ (AgentMemoryError::Io(_) | AgentMemoryError::Timeout(_))) => {
+                    // The store could not write now, and it applies an
+                    // approval whole or not at all: nothing was published
+                    // and the promotion still waits. The gating audit keeps
+                    // the approval, and the gateway's next start applies it.
+                    tracing::warn!(
+                        pending_id = %notice.pending_id,
+                        record_id = %promotion.record_id,
+                        error = %err,
+                        "agent memory steward: the approval of a gated promotion could not be \
+                         written; the promotion still waits, and the approval is applied when \
+                         the gateway next starts"
+                    );
                 }
                 Err(err) => {
-                    // Nothing was published: the batch is gone (expired, or
-                    // invalidated by an operator's tombstone) or no longer
-                    // validates against its origin.
+                    // The batch cannot be applied: its token is spent or
+                    // unknown, or the batch no longer validates against its
+                    // origin. The bundled store tells a batch that was
+                    // applied before by what the batch's own transaction
+                    // left and answers `AlreadyApplied`, so only a store
+                    // that keeps the trait's own `commit_gated_promotion`
+                    // comes here with one: a process that ended between its
+                    // commit and the writes that follow left an applied
+                    // batch, its token spent, behind a promotion that still
+                    // waits. For a promotion made from a record the lineage
+                    // the batch wrote shows it, and the promotion is settled
+                    // as what it is.
+                    if let Some(promoted) = self.record_promoted_from(&promotion).await {
+                        tracing::warn!(
+                            pending_id = %notice.pending_id,
+                            record_id = %promotion.record_id,
+                            promoted_id = %promoted,
+                            "agent memory steward: gated promotion was committed before it was \
+                             settled; marking committed"
+                        );
+                        if self.settle_promotion(&notice.pending_id, "committed").await {
+                            self.emit(self.promoted(&promotion, promoted));
+                        }
+                        return;
+                    }
+                    // Nothing was published, as far as the records tell: the
+                    // batch is gone (expired, or invalidated by an operator's
+                    // tombstone) or no longer validates against its origin.
+                    // (An applied batch of a promotion made from a proposal
+                    // leaves no lineage, so in such a store that one reads
+                    // as gone too.)
                     tracing::warn!(
                         pending_id = %notice.pending_id,
                         error = %err,
@@ -4491,20 +4641,20 @@ impl StewardEngine {
                 ),
             }
         } else {
-            let token = crate::memory::staged::StageToken {
-                realm: self.realm.clone(),
-                token: promotion.stage_token.clone(),
-            };
-            let _ = self.store.discard_stage(token).await;
             // A withdrawal (`meta/gating/withdraw`) is the requester's, not an
             // operator verdict: like a timeout it leaves the proposal held and
-            // re-dreamable instead of rejecting it.
-            let status = if notice.cause == "timeout_fallback" || notice.cause == "withdrawn" {
+            // re-dreamable instead of rejecting it. So does a gate the gating
+            // owner no longer knows ([`GATE_NOT_KNOWN_CAUSE`]): nobody decided
+            // it.
+            let status = if matches!(
+                notice.cause.as_str(),
+                "timeout_fallback" | "withdrawn" | GATE_NOT_KNOWN_CAUSE
+            ) {
                 "expired"
             } else {
                 "denied"
             };
-            if !self.settle_promotion(&notice.pending_id, status).await {
+            if !self.end_promotion(&promotion, status).await {
                 return;
             }
             // An explicit operator denial rejects a proposal-sourced gate's
@@ -4522,6 +4672,127 @@ impl StewardEngine {
                 "agent memory steward: gated promotion discarded"
             );
         }
+    }
+
+    /// The record a gated promotion's batch created, where the lineage the
+    /// batch wrote shows that it was applied. Asked only of a store that
+    /// keeps the trait's own [`StewardStore::commit_gated_promotion`]: the
+    /// bundled store tells an applied batch by its audit rows and never
+    /// leaves one behind a promotion that waits.
+    ///
+    /// The batch of a promotion made from a record creates the promoted
+    /// record, which names the source in its `derived_from`, and tombstones
+    /// the source, in one transaction: a tombstoned source together with a
+    /// record of the target scope that names it is that batch's doing. A
+    /// promotion made from a proposal leaves no such lineage (the record
+    /// its batch creates names no source), and `None` is answered for it:
+    /// a write is not recognised by its content.
+    async fn record_promoted_from(&self, promotion: &PendingPromotion) -> Option<String> {
+        let source = self
+            .store
+            .records_by_ids(&self.realm, std::slice::from_ref(&promotion.record_id))
+            .await
+            .ok()?
+            .into_iter()
+            .next()?;
+        if source.status != RecordStatus::Tombstoned {
+            return None;
+        }
+        self.store
+            .recent_records(&self.realm, PROMOTED_RECORD_LOOKBACK)
+            .await
+            .ok()?
+            .into_iter()
+            .find(|record| {
+                record.scope.kind_str() == promotion.scope_kind
+                    && record.scope.key() == promotion.scope_key
+                    && record.derived_from.contains(&promotion.record_id)
+            })
+            .map(|record| record.id)
+    }
+
+    /// The timeline's word of a gated promotion that is published: the
+    /// record `record_id` its batch created, from the source the promotion
+    /// was made from.
+    fn promoted(&self, promotion: &PendingPromotion, record_id: String) -> MemoryTimelineEvent {
+        MemoryTimelineEvent::RecordPromoted {
+            realm: self.realm.clone(),
+            record_id,
+            source_record_id: Some(promotion.record_id.clone()),
+            scope_kind: promotion.scope_kind.clone(),
+            scope_key: promotion.scope_key.clone(),
+            proposal_id: None,
+            gated: true,
+        }
+    }
+
+    /// End a gated promotion with no approval applied: its gate ran out,
+    /// was withdrawn, rejected or is no longer known, the store's own
+    /// expiry came, or the steward may not write where an approval would
+    /// publish. Its staged batch is discarded and it is settled `status`
+    /// (`denied` or `expired`), as the store's one unit
+    /// ([`StewardStore::end_gated_promotion`]). True where this call
+    /// settled it so.
+    ///
+    /// A promotion the store shows as published already (a process ended
+    /// between its batch and its settlement, in a release that made the
+    /// writes one after the other) is published whatever became of its
+    /// gate: the store settles it committed, and its publication is told on
+    /// the timeline. That is no settlement as `status`, and false is
+    /// answered.
+    async fn end_promotion(&self, promotion: &PendingPromotion, status: &str) -> bool {
+        match self
+            .store
+            .end_gated_promotion(&self.realm, &promotion.pending_id, status)
+            .await
+        {
+            Ok(GatedPromotionEnd::Ended) => true,
+            Ok(GatedPromotionEnd::AlreadyApplied { memory_ids }) => {
+                tracing::warn!(
+                    pending_id = %promotion.pending_id,
+                    record_id = %promotion.record_id,
+                    status,
+                    "agent memory steward: gated promotion was committed before it was \
+                     settled; settled committed, whatever end its gate had"
+                );
+                self.emit(
+                    self.promoted(
+                        promotion,
+                        memory_ids
+                            .into_iter()
+                            .next()
+                            .unwrap_or_else(|| promotion.record_id.clone()),
+                    ),
+                );
+                false
+            }
+            Ok(GatedPromotionEnd::NotPending) => {
+                tracing::info!(
+                    pending_id = %promotion.pending_id,
+                    status,
+                    "agent memory steward: gated promotion was already resolved; left as it is"
+                );
+                false
+            }
+            Err(err) => {
+                tracing::warn!(
+                    pending_id = %promotion.pending_id,
+                    status,
+                    error = %err,
+                    "agent memory steward: gated promotion resolution failed"
+                );
+                false
+            }
+        }
+    }
+
+    /// This realm's promotions that wait on a gate, oldest first: what a
+    /// gateway reads at its start to settle the ones whose gate ended while
+    /// no steward listened.
+    pub(crate) async fn waiting_promotions(
+        &self,
+    ) -> Result<Vec<PendingPromotion>, AgentMemoryError> {
+        self.store.pending_promotions(&self.realm).await
     }
 
     /// Resolve a gated promotion's mapping if it is still pending. False
@@ -4739,13 +5010,18 @@ impl StewardEngine {
             "identity '{}' (retired: {})",
             harvest.identity, harvest.cause
         );
-        let prompt = crate::memory::prompt_render::fill(
-            template,
-            &[
-                ("{{mob_context}}", mob_context_text),
-                ("{{identity}}", identity_text.as_str()),
-                ("{{records}}", records_text.as_str()),
-            ],
+        // The deployment's guidance, where the engine was given one, is the
+        // last section of the interview's prompt.
+        let prompt = with_guidance(
+            self.guidance(),
+            crate::memory::prompt_render::fill(
+                template,
+                &[
+                    ("{{mob_context}}", mob_context_text),
+                    ("{{identity}}", identity_text.as_str()),
+                    ("{{records}}", records_text.as_str()),
+                ],
+            ),
         );
         let verdicts: Vec<HarvestVerdict> = self
             .structured_call(
@@ -4893,27 +5169,67 @@ impl MemberAgentEventSink for StewardTriggers {
     }
 }
 
+/// The cause of the notice a gateway replays, at its start, for a promotion
+/// whose gate the gating owner neither holds nor kept an end of (a gate
+/// dropped at the owner's bound on pending requests, or one whose end has
+/// left its bounded audit): nobody can decide such a gate.
+/// [`StewardEngine::resolve_gating_notice`] settles it as a timeout: the
+/// promotion is expired, and its source may be proposed again.
+pub(crate) const GATE_NOT_KNOWN_CAUSE: &str = "gate_not_known";
+
 /// Wires gating decisions back to staged promotion commits (§10.2). The
 /// runtime notifies synchronously from inside its handle lock; this
 /// resolver defers the store work onto the runtime.
+///
+/// It settles the ends it is told one at a time, in the order it is told
+/// them: an escalation re-keys its promotion to the successor gate before
+/// the end of that successor is settled, also where the two are told one
+/// right after the other. Registered through
+/// `UnifiedRuntime::register_gating_resolution_observer` on a runtime that
+/// keeps its gating state across restarts, it is told of an end once the
+/// state that records it is written, in the order the ends were decided,
+/// so no approval is applied whose record a restart would not find.
 pub struct PromotionGateResolver {
-    engine: Arc<StewardEngine>,
-    handle: tokio::runtime::Handle,
+    /// The ends this resolver was told, on their way to the one task that
+    /// settles them in that order.
+    ends: tokio::sync::mpsc::UnboundedSender<GatingResolutionNotice>,
 }
 
 impl PromotionGateResolver {
     pub fn new(engine: Arc<StewardEngine>, handle: tokio::runtime::Handle) -> Self {
-        Self { engine, handle }
+        let (ends, mut told) = tokio::sync::mpsc::unbounded_channel::<GatingResolutionNotice>();
+        handle.spawn(async move {
+            while let Some(notice) = told.recv().await {
+                let pending_id = notice.pending_id.clone();
+                let engine = Arc::clone(&engine);
+                // Each settlement runs in a task of its own, so that one
+                // that fails does not end the ones after it, and is awaited
+                // here, so that the next end is settled after this one.
+                let settled =
+                    tokio::spawn(async move { engine.resolve_gating_notice(notice).await }).await;
+                if let Err(error) = settled {
+                    tracing::error!(
+                        %pending_id,
+                        %error,
+                        "agent memory steward: the settlement of the end of a gate did not \
+                         complete"
+                    );
+                }
+            }
+        });
+        Self { ends }
     }
 }
 
 impl GatingResolutionObserver for PromotionGateResolver {
     fn on_gating_resolution(&self, notice: &GatingResolutionNotice) {
-        let engine = self.engine.clone();
-        let notice = notice.clone();
-        self.handle.spawn(async move {
-            engine.resolve_gating_notice(notice).await;
-        });
+        if self.ends.send(notice.clone()).is_err() {
+            tracing::warn!(
+                pending_id = %notice.pending_id,
+                "agent memory steward: the task that settles the ends of gates is gone; this \
+                 end is not settled here"
+            );
+        }
     }
 }
 
@@ -5383,6 +5699,10 @@ pub mod eval {
         ))
     }
 }
+
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
+mod kept_revision_tests;
 
 #[cfg(test)]
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
@@ -9625,13 +9945,13 @@ mod tests {
         };
         assert_eq!(run.verdicts.proposals_held, 1, "{:?}", run.skips);
         assert_eq!(run.verdicts.proposals_accepted, 0);
-        assert!(
-            run.skips
-                .iter()
-                .any(|skip| skip.contains("operator scope while operator_scope is off")),
-            "{:?}",
-            run.skips
+        // The skip is shown to a reader as it is written: its whole text
+        // is pinned, with single spaces between the words.
+        let held = format!(
+            "proposal '{proposal_id}' targets operator scope while operator_scope is off; held \
+             for re-dream"
         );
+        assert!(run.skips.contains(&held), "{:?}", run.skips);
         let manifest = fixture
             .store
             .manifest(&[operator_scope()], ManifestTier::Full)
@@ -12228,3 +12548,8 @@ mod tests {
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 mod render_once_tests;
+
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
+#[allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
+mod stage_guidance_tests;

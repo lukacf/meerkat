@@ -54,11 +54,15 @@ const BASELINE: &str = r#"(version 1)
 // What a launch with IP access needs to turn a name into an address and to
 // verify a server certificate: the system resolver's socket and service name
 // (a lookup is answered by that daemon, not by an IP socket of the process)
-// and the system certificate authority files. No other Unix socket, service
-// or keychain. Whether Seatbelt asks for the socket, the service name or both
-// differs between macOS versions, so both are named.
+// and the system certificate authority files. Apple's native TLS verification
+// also calls TrustEvaluationAgent (observed by the native acceptance lane);
+// CA files alone do not enable that
+// backend. No keychain service or other Unix socket is granted. Whether the
+// resolver asks for its socket, service name or both differs between macOS
+// versions, so both are named.
 const RESOLVER_SOCKET_PATH: &str = "/private/var/run/mDNSResponder";
 const RESOLVER_SERVICE_NAME: &str = "com.apple.dnssd.service";
+const TRUST_SERVICE_NAME: &str = "com.apple.TrustEvaluationAgent";
 const SYSTEM_CA_DIRECTORY: &str = "/private/etc/ssl";
 
 fn quote(value: &str) -> Result<String, ConfinementRefusal> {
@@ -340,12 +344,14 @@ pub(super) fn lower(
     policy.push_str("(deny mach-lookup (xpc-service-name-prefix \"\"))\n");
     if resolves_names {
         // After the service denial above: the later rule is the one that holds.
-        writeln!(
-            policy,
-            "(allow mach-lookup (global-name {}))",
-            quote(RESOLVER_SERVICE_NAME)?
-        )
-        .map_err(|_| ConfinementRefusal::PreparationFailed)?;
+        for service in [RESOLVER_SERVICE_NAME, TRUST_SERVICE_NAME] {
+            writeln!(
+                policy,
+                "(allow mach-lookup (global-name {}))",
+                quote(service)?
+            )
+            .map_err(|_| ConfinementRefusal::PreparationFailed)?;
+        }
     }
     if !protected_executables.is_empty()
         || !matches!(spec.write, FilesystemAccess::Unrestricted)
@@ -534,15 +540,17 @@ mod tests {
     const RESOLVER_SOCKET: &str = "(allow network-outbound (remote unix-socket (literal \"/private/var/run/mDNSResponder\")))\n";
     const RESOLVER_SERVICE: &str =
         "(allow mach-lookup (global-name \"com.apple.dnssd.service\"))\n";
+    const TRUST_SERVICE: &str =
+        "(allow mach-lookup (global-name \"com.apple.TrustEvaluationAgent\"))\n";
     const SYSTEM_CA_FILES: &str = "(allow file-read* (require-any (literal \"/private/etc/ssl\") (subpath \"/private/etc/ssl\")))\n";
 
     /// IP access without name resolution reaches addresses only. A launch
     /// with IP access also reaches the system resolver (its socket and its
-    /// service name, nothing else of either kind) and reads the system
-    /// certificate authority files. The service allowance follows the
-    /// general service denial, so it is the one that holds.
+    /// service name) and the native trust evaluator, and reads the system
+    /// certificate authority files. Both exact service allowances follow the
+    /// general service denial, so they are the rules that hold.
     #[test]
-    fn unrestricted_network_reaches_the_system_resolver_and_ca_files() {
+    fn unrestricted_network_reaches_the_system_resolver_trust_service_and_ca_files() {
         let policy = policy(
             subtrees(&[]),
             subtrees(&[]),
@@ -553,18 +561,22 @@ mod tests {
             "(allow system-socket (socket-domain AF_UNIX))\n",
             RESOLVER_SOCKET,
             RESOLVER_SERVICE,
+            TRUST_SERVICE,
             SYSTEM_CA_FILES,
         ] {
             assert_eq!(policy.matches(rule).count(), 1, "{rule}: {policy}");
         }
         assert_eq!(policy.matches("unix-socket").count(), 1, "{policy}");
-        assert_eq!(policy.matches("(allow mach-lookup").count(), 1, "{policy}");
+        assert_eq!(policy.matches("(allow mach-lookup").count(), 2, "{policy}");
+        assert!(!policy.contains("com.apple.SecurityServer"), "{policy}");
         let denial = policy.find("(deny mach-lookup (xpc-service-name-prefix \"\"))\n");
-        let service = policy.find(RESOLVER_SERVICE);
-        assert!(
-            matches!((denial, service), (Some(denial), Some(service)) if denial < service),
-            "{policy}"
-        );
+        for allowed in [RESOLVER_SERVICE, TRUST_SERVICE] {
+            let service = policy.find(allowed);
+            assert!(
+                matches!((denial, service), (Some(denial), Some(service)) if denial < service),
+                "{policy}"
+            );
+        }
     }
 
     /// Without IP access a launch reaches no resolver, no service and no

@@ -1,7 +1,9 @@
 //! InMemoryRuntimeStore — in-memory implementation for testing/ephemeral.
 //!
-//! Uses `tokio::sync::Mutex` per the in-memory concurrency rule.
-//! All mutations complete inside one lock acquisition (no lock held across .await).
+//! The image is behind `image_lock::ImageLock`, a std mutex taken for one
+//! step at a time. All mutations complete inside one step, and no step
+//! awaits: the step's guard is not `Send`, so a step that awaited would not
+//! compile.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -11,10 +13,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use indexmap::IndexMap;
 use meerkat_core::lifecycle::{InputId, RunBoundaryReceipt, RunId};
-#[cfg(not(target_arch = "wasm32"))]
-use tokio::sync::Mutex;
-#[cfg(target_arch = "wasm32")]
-use tokio_with_wasm::alias::sync::Mutex;
 
 use super::recovery_obligation::{BootFactsV1, runtime_has_recovery_obligation};
 use super::{
@@ -43,10 +41,12 @@ use crate::identifiers::{IdempotencyKey, LogicalRuntimeId};
 use crate::input_state::{InputStatePersistenceRecord, StoredInputState};
 use crate::ops_lifecycle::PersistedOpsSnapshot;
 
+mod image_lock;
 pub(crate) mod journal;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod journal_image;
 
+use image_lock::{ImageCustody, ImageLock};
 use journal::{Group, Narrow, Tracked, TrackedSet, touch_runtime_entry};
 
 /// Receipt key: (runtime_id, run_id, sequence).
@@ -168,8 +168,10 @@ impl Default for Inner {
     }
 }
 
+/// A controller custody of the in-memory image: a state of its lock, kept
+/// until this is dropped. Every call waits meanwhile.
 struct MemoryControllerCustody<'a> {
-    inner: crate::tokio::sync::MutexGuard<'a, Inner>,
+    inner: ImageCustody<'a, Inner>,
 }
 
 impl super::RuntimeStoreControllerCustody for MemoryControllerCustody<'_> {
@@ -177,70 +179,74 @@ impl super::RuntimeStoreControllerCustody for MemoryControllerCustody<'_> {
         &self,
         visit: &mut dyn FnMut(&super::RuntimeStoreControllerRuntime) -> bool,
     ) -> Result<bool, RuntimeStoreError> {
-        // Scan canonical owners while retaining the same lock used by every
+        // Scan canonical owners under the custody, which keeps out every
         // lifecycle/input commit. Input-only owners must remain visible; the
         // listing catalog and accumulated receipts are not absence evidence.
-        let owners =
-            self.inner
-                .runtime_lifecycle
-                .keys()
-                .chain(self.inner.input_states.iter().filter_map(|(id, rows)| {
-                    (!rows.is_empty() && !self.inner.runtime_lifecycle.contains_key(id))
-                        .then_some(id)
-                }));
-        for id in owners {
-            let lifecycle = self
-                .inner
-                .runtime_lifecycle
-                .get(id)
-                .map_or(MachineLifecycleObservation::Missing, |bytes| {
-                    classify_machine_lifecycle_record(bytes)
-                });
-            // A session runtime's binding names the mob runtime it serves,
-            // which has its own id; any other runtime must name itself.
-            let session_runtime = LogicalRuntimeId::new(id.clone()).session_id().is_some();
-            let run =
-                match &lifecycle {
-                    MachineLifecycleObservation::Decoded { record, .. }
-                        if record
-                            .binding()
-                            .agent_runtime_id()
-                            .is_none_or(|bound| session_runtime || bound == id) =>
-                    {
-                        record.run().current_run_id()
-                    }
-                    MachineLifecycleObservation::Missing => None,
-                    _ => return Err(RuntimeStoreError::ReadFailed(
-                        "controller custody lifecycle is undecodable or bound to another runtime"
-                            .into(),
-                    )),
-                };
-            let mut input_states = Vec::new();
-            if let Some(rows) = self.inner.input_states.get(id) {
-                for (input_id, stored) in rows {
-                    if input_id != &stored.state.input_id {
-                        return Err(RuntimeStoreError::ReadFailed(
-                            "controller custody input identity differs from its physical key"
-                                .into(),
-                        ));
-                    }
-                    if super::input_state_is_recovery_nonterminal(stored)
-                        || (run.is_some() && stored.seed.last_run_id.as_ref() == run)
-                    {
-                        input_states.push(stored.clone());
-                    }
+        self.inner.read(|inner| visit_runtimes_of(inner, visit))
+    }
+}
+
+fn visit_runtimes_of(
+    inner: &Inner,
+    visit: &mut dyn FnMut(&super::RuntimeStoreControllerRuntime) -> bool,
+) -> Result<bool, RuntimeStoreError> {
+    let owners = inner
+        .runtime_lifecycle
+        .keys()
+        .chain(inner.input_states.iter().filter_map(|(id, rows)| {
+            (!rows.is_empty() && !inner.runtime_lifecycle.contains_key(id)).then_some(id)
+        }));
+    for id in owners {
+        let lifecycle = inner
+            .runtime_lifecycle
+            .get(id)
+            .map_or(MachineLifecycleObservation::Missing, |bytes| {
+                classify_machine_lifecycle_record(bytes)
+            });
+        // A session runtime's binding names the mob runtime it serves,
+        // which has its own id; any other runtime must name itself.
+        let session_runtime = LogicalRuntimeId::new(id.clone()).session_id().is_some();
+        let run = match &lifecycle {
+            MachineLifecycleObservation::Decoded { record, .. }
+                if record
+                    .binding()
+                    .agent_runtime_id()
+                    .is_none_or(|bound| session_runtime || bound == id) =>
+            {
+                record.run().current_run_id()
+            }
+            MachineLifecycleObservation::Missing => None,
+            _ => {
+                return Err(RuntimeStoreError::ReadFailed(
+                    "controller custody lifecycle is undecodable or bound to another runtime"
+                        .into(),
+                ));
+            }
+        };
+        let mut input_states = Vec::new();
+        if let Some(rows) = inner.input_states.get(id) {
+            for (input_id, stored) in rows {
+                if input_id != &stored.state.input_id {
+                    return Err(RuntimeStoreError::ReadFailed(
+                        "controller custody input identity differs from its physical key".into(),
+                    ));
+                }
+                if super::input_state_is_recovery_nonterminal(stored)
+                    || (run.is_some() && stored.seed.last_run_id.as_ref() == run)
+                {
+                    input_states.push(stored.clone());
                 }
             }
-            if visit(&super::RuntimeStoreControllerRuntime::new(
-                LogicalRuntimeId::new(id.clone()),
-                lifecycle,
-                input_states,
-            )) {
-                return Ok(true);
-            }
         }
-        Ok(false)
+        if visit(&super::RuntimeStoreControllerRuntime::new(
+            LogicalRuntimeId::new(id.clone()),
+            lifecycle,
+            input_states,
+        )) {
+            return Ok(true);
+        }
     }
+    Ok(false)
 }
 
 fn sync_runtime_session_catalog_lifecycle(
@@ -796,15 +802,15 @@ impl HeldMachineLifecycleCommit {
     }
 }
 
-/// In-memory runtime store. Thread-safe via `tokio::sync::Mutex`, except the
-/// ops lifecycle state, which is behind its own std mutex (see
-/// `OpsLifecycleState`).
+/// In-memory runtime store. Thread-safe: the image is behind its
+/// `ImageLock`, taken for one step at a time, and the ops lifecycle state
+/// is behind its own std mutex (see `OpsLifecycleState`).
 #[derive(Debug, Clone)]
 pub struct InMemoryRuntimeStore {
     // Created once with the actual shared memory backend. Derived Clone keeps
     // this same mechanical owner along with the same row-state Inner.
     execution_custody: super::RuntimeStoreExecutionCustody,
-    inner: Arc<Mutex<Inner>>,
+    inner: Arc<ImageLock<Inner>>,
     ops_lifecycle: Arc<StdMutex<OpsLifecycleState>>,
     auth_oauth_flow_snapshot: Arc<StdMutex<Option<Vec<u8>>>>,
     /// The service-call audit log: each key's rows, oldest first, so a
@@ -1145,11 +1151,12 @@ impl InMemoryRuntimeStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = fence;
     }
 
-    /// Hold the store's shared state lock, as any store operation does while
-    /// it runs. Test support for the persistence-wait deadlock shape (#1654).
+    /// Keep every store operation out of the shared state, as a controller
+    /// custody does, until the answer is dropped. Test support for the
+    /// persistence-wait deadlock shape (#1654).
     #[cfg(test)]
     pub(crate) async fn hold_state_lock_for_test(&self) -> impl Drop + '_ {
-        self.inner.lock().await
+        self.inner.custody().await
     }
 
     /// Point `key` of `runtime_id`'s input idempotency index at `input_id`,
@@ -1200,7 +1207,7 @@ impl InMemoryRuntimeStore {
     pub fn new() -> Self {
         Self {
             execution_custody: super::RuntimeStoreExecutionCustody::new(),
-            inner: Arc::new(Mutex::new(Inner::default())),
+            inner: Arc::new(ImageLock::new(Inner::default())),
             ops_lifecycle: Arc::new(StdMutex::new(OpsLifecycleState::default())),
             auth_oauth_flow_snapshot: Arc::new(StdMutex::new(None)),
             service_call_audit: Arc::new(StdMutex::new(ServiceCallAuditLog::new())),
@@ -2478,7 +2485,7 @@ impl super::RuntimeSessionAuthorityOps for InMemoryRuntimeStore {
                 "controller administration requires this backend's governed execution claim".into(),
             ));
         }
-        let inner = self.inner.try_lock().map_err(|_| {
+        let inner = self.inner.try_custody().ok_or_else(|| {
             RuntimeStoreError::WriteFailed("controller administration memory writer is busy".into())
         })?;
         Ok(Box::new(MemoryControllerCustody { inner }))
@@ -2572,28 +2579,29 @@ impl super::RuntimeSessionAuthorityOps for InMemoryRuntimeStore {
                 let mut pending = Some(prepared);
                 let mut retry = super::FenceBackoffRetry::for_fence(write_fence.as_deref());
                 loop {
-                    let mut inner = self.inner.lock().await;
-                    let session = pending
-                        .as_ref()
-                        .map(|prepared| prepared.session())
-                        .ok_or_else(|| prepared_snapshot_taken(runtime_id))?;
-                    ensure_compaction_intents_already_outboxed(&inner, runtime_id, session)?;
-                    let committed = super::execute_optional_runtime_store_target_write(
-                        write_fence.as_deref(),
-                        || {
-                            let prepared = pending
-                                .take()
-                                .ok_or_else(|| prepared_snapshot_taken(runtime_id))?;
-                            commit_prepared_whole_blob_snapshot_locked(
-                                &mut inner, runtime_id, prepared,
-                            )
-                        },
-                    );
+                    let committed = {
+                        let mut inner = self.inner.lock().await;
+                        let session = pending
+                            .as_ref()
+                            .map(|prepared| prepared.session())
+                            .ok_or_else(|| prepared_snapshot_taken(runtime_id))?;
+                        ensure_compaction_intents_already_outboxed(&inner, runtime_id, session)?;
+                        super::execute_optional_runtime_store_target_write(
+                            write_fence.as_deref(),
+                            || {
+                                let prepared = pending
+                                    .take()
+                                    .ok_or_else(|| prepared_snapshot_taken(runtime_id))?;
+                                commit_prepared_whole_blob_snapshot_locked(
+                                    &mut inner, runtime_id, prepared,
+                                )
+                            },
+                        )
+                    };
                     match committed {
                         Err(RuntimeStoreError::WriteFenceBackoff { reason })
                             if pending.is_some() =>
                         {
-                            drop(inner);
                             if !retry.pause().await {
                                 return Err(RuntimeStoreError::WriteFenceBackoff { reason });
                             }
@@ -4359,42 +4367,43 @@ impl RuntimeStore for InMemoryRuntimeStore {
             released.await;
         }
 
-        let mut inner = self.inner.lock().await;
-        let Some(states) = inner.input_states.get(&runtime_id.0) else {
-            return Ok(InputStateBatchCasOutcome::Stale);
-        };
-        let mut all_expected = true;
-        let mut all_replacements = true;
-        for row in &prepared {
-            let Some(current) = states.get(&row.input_id) else {
+        {
+            let mut inner = self.inner.lock().await;
+            let Some(states) = inner.input_states.get(&runtime_id.0) else {
                 return Ok(InputStateBatchCasOutcome::Stale);
             };
-            let current_json = serde_json::to_vec(current)
-                .map_err(|error| RuntimeStoreError::ReadFailed(error.to_string()))?;
-            if current_json != row.expected_json {
-                all_expected = false;
+            let mut all_expected = true;
+            let mut all_replacements = true;
+            for row in &prepared {
+                let Some(current) = states.get(&row.input_id) else {
+                    return Ok(InputStateBatchCasOutcome::Stale);
+                };
+                let current_json = serde_json::to_vec(current)
+                    .map_err(|error| RuntimeStoreError::ReadFailed(error.to_string()))?;
+                if current_json != row.expected_json {
+                    all_expected = false;
+                }
+                if current_json != row.replacement_json {
+                    all_replacements = false;
+                }
             }
-            if current_json != row.replacement_json {
-                all_replacements = false;
+            if all_replacements {
+                return Ok(InputStateBatchCasOutcome::Swapped);
             }
+            if !all_expected {
+                return Ok(InputStateBatchCasOutcome::Stale);
+            }
+            let _ = states;
+            let prepared = prepare_memory_input_state_mutations(
+                &inner,
+                &runtime_id.0,
+                prepared
+                    .into_iter()
+                    .map(|row| MemoryInputStateMutation::Upsert(row.replacement))
+                    .collect(),
+            )?;
+            apply_prepared_memory_input_state_mutations(&mut inner, &runtime_id.0, prepared);
         }
-        if all_replacements {
-            return Ok(InputStateBatchCasOutcome::Swapped);
-        }
-        if !all_expected {
-            return Ok(InputStateBatchCasOutcome::Stale);
-        }
-        let _ = states;
-        let prepared = prepare_memory_input_state_mutations(
-            &inner,
-            &runtime_id.0,
-            prepared
-                .into_iter()
-                .map(|row| MemoryInputStateMutation::Upsert(row.replacement))
-                .collect(),
-        )?;
-        apply_prepared_memory_input_state_mutations(&mut inner, &runtime_id.0, prepared);
-        drop(inner);
 
         #[cfg(test)]
         let after_commit_block = {
@@ -4429,46 +4438,52 @@ impl RuntimeStore for InMemoryRuntimeStore {
                 return Ok(FencedInputStateBatchCasOutcome::Swapped);
             }
 
-            let mut inner = self.inner.lock().await;
-            let Some(states) = inner.input_states.get(&runtime_id.0) else {
-                return Ok(FencedInputStateBatchCasOutcome::Stale);
-            };
-            let mut all_expected = true;
-            let mut all_replacements = true;
-            for row in &prepared {
-                let Some(current) = states.get(&row.input_id) else {
+            let fence_outcome = {
+                let mut inner = self.inner.lock().await;
+                let Some(states) = inner.input_states.get(&runtime_id.0) else {
                     return Ok(FencedInputStateBatchCasOutcome::Stale);
                 };
-                let current_json = serde_json::to_vec(current)
-                    .map_err(|error| RuntimeStoreError::ReadFailed(error.to_string()))?;
-                if current_json != row.expected_json {
-                    all_expected = false;
+                let mut all_expected = true;
+                let mut all_replacements = true;
+                for row in &prepared {
+                    let Some(current) = states.get(&row.input_id) else {
+                        return Ok(FencedInputStateBatchCasOutcome::Stale);
+                    };
+                    let current_json = serde_json::to_vec(current)
+                        .map_err(|error| RuntimeStoreError::ReadFailed(error.to_string()))?;
+                    if current_json != row.expected_json {
+                        all_expected = false;
+                    }
+                    if current_json != row.replacement_json {
+                        all_replacements = false;
+                    }
                 }
-                if current_json != row.replacement_json {
-                    all_replacements = false;
+                if !all_replacements && !all_expected {
+                    return Ok(FencedInputStateBatchCasOutcome::Stale);
                 }
-            }
-            if !all_replacements && !all_expected {
-                return Ok(FencedInputStateBatchCasOutcome::Stale);
-            }
 
-            let _ = states;
-            let prepared = if all_replacements {
-                Vec::new()
-            } else {
-                prepare_memory_input_state_mutations(
-                    &inner,
-                    &runtime_id.0,
-                    prepared
-                        .into_iter()
-                        .map(|row| MemoryInputStateMutation::Upsert(row.replacement))
-                        .collect(),
-                )?
+                let _ = states;
+                let prepared = if all_replacements {
+                    Vec::new()
+                } else {
+                    prepare_memory_input_state_mutations(
+                        &inner,
+                        &runtime_id.0,
+                        prepared
+                            .into_iter()
+                            .map(|row| MemoryInputStateMutation::Upsert(row.replacement))
+                            .collect(),
+                    )?
+                };
+                execute_runtime_store_write_fence(write_fence.as_ref(), || {
+                    apply_prepared_memory_input_state_mutations(
+                        &mut inner,
+                        &runtime_id.0,
+                        prepared,
+                    );
+                    Ok(())
+                })?
             };
-            let fence_outcome = execute_runtime_store_write_fence(write_fence.as_ref(), || {
-                apply_prepared_memory_input_state_mutations(&mut inner, &runtime_id.0, prepared);
-                Ok(())
-            })?;
             match fence_outcome {
                 RuntimeStoreWriteFenceOutcome::Applied => {
                     return Ok(FencedInputStateBatchCasOutcome::Swapped);
@@ -4477,7 +4492,6 @@ impl RuntimeStore for InMemoryRuntimeStore {
                     return Ok(FencedInputStateBatchCasOutcome::FenceConflict { reason });
                 }
                 RuntimeStoreWriteFenceOutcome::Backoff { reason } => {
-                    drop(inner);
                     if !retry.pause().await {
                         return Ok(FencedInputStateBatchCasOutcome::FenceBackoff { reason });
                     }
@@ -4559,62 +4573,71 @@ impl RuntimeStore for InMemoryRuntimeStore {
         let mut retry = super::FenceBackoffRetry::for_fence(Some(write_fence.as_ref()));
         loop {
             let prepared = prepare_recovery_input_state_mutations(mutations)?;
-            let mut inner = self.inner.lock().await;
-            let current_revision = inner
-                .recovery_input_set_revisions
-                .get(&runtime_id.0)
-                .copied()
-                .unwrap_or(0);
-            if current_revision != expected_revision.store_generation() {
-                return Ok(FencedInputStateBatchCasOutcome::Stale);
-            }
-
-            let states = inner.input_states.get(&runtime_id.0);
-            let mut changed = Vec::new();
-            for mutation in prepared {
-                let Some(current) = states.and_then(|states| states.get(mutation.input_id()))
-                else {
-                    return Ok(FencedInputStateBatchCasOutcome::Stale);
-                };
-                if memory_input_row_version_digest(current)? != mutation.expected_row_digest() {
+            let fence_outcome = {
+                let mut inner = self.inner.lock().await;
+                let current_revision = inner
+                    .recovery_input_set_revisions
+                    .get(&runtime_id.0)
+                    .copied()
+                    .unwrap_or(0);
+                if current_revision != expected_revision.store_generation() {
                     return Ok(FencedInputStateBatchCasOutcome::Stale);
                 }
-                match &mutation {
-                    PreparedRecoveryInputStateMutation::Upsert { replacement, .. } => {
-                        let current_bytes = serde_json::to_vec(current)
-                            .map_err(|error| RuntimeStoreError::ReadFailed(error.to_string()))?;
-                        let replacement_bytes = serde_json::to_vec(replacement)
-                            .map_err(|error| RuntimeStoreError::WriteFailed(error.to_string()))?;
-                        if current_bytes != replacement_bytes {
+
+                let states = inner.input_states.get(&runtime_id.0);
+                let mut changed = Vec::new();
+                for mutation in prepared {
+                    let Some(current) = states.and_then(|states| states.get(mutation.input_id()))
+                    else {
+                        return Ok(FencedInputStateBatchCasOutcome::Stale);
+                    };
+                    if memory_input_row_version_digest(current)? != mutation.expected_row_digest() {
+                        return Ok(FencedInputStateBatchCasOutcome::Stale);
+                    }
+                    match &mutation {
+                        PreparedRecoveryInputStateMutation::Upsert { replacement, .. } => {
+                            let current_bytes = serde_json::to_vec(current).map_err(|error| {
+                                RuntimeStoreError::ReadFailed(error.to_string())
+                            })?;
+                            let replacement_bytes =
+                                serde_json::to_vec(replacement).map_err(|error| {
+                                    RuntimeStoreError::WriteFailed(error.to_string())
+                                })?;
+                            if current_bytes != replacement_bytes {
+                                changed.push(mutation);
+                            }
+                        }
+                        PreparedRecoveryInputStateMutation::Delete { .. } => {
+                            super::refuse_recovery_delete_of_a_kept_input_row(runtime_id, current)?;
                             changed.push(mutation);
                         }
                     }
-                    PreparedRecoveryInputStateMutation::Delete { .. } => {
-                        super::refuse_recovery_delete_of_a_kept_input_row(runtime_id, current)?;
-                        changed.push(mutation);
-                    }
                 }
-            }
-            let prepared = prepare_memory_input_state_mutations(
-                &inner,
-                &runtime_id.0,
-                changed
-                    .into_iter()
-                    .map(|mutation| match mutation {
-                        PreparedRecoveryInputStateMutation::Upsert { replacement, .. } => {
-                            MemoryInputStateMutation::Upsert(replacement)
-                        }
-                        PreparedRecoveryInputStateMutation::Delete { input_id, .. } => {
-                            MemoryInputStateMutation::Delete(input_id)
-                        }
-                    })
-                    .collect(),
-            )?;
+                let prepared = prepare_memory_input_state_mutations(
+                    &inner,
+                    &runtime_id.0,
+                    changed
+                        .into_iter()
+                        .map(|mutation| match mutation {
+                            PreparedRecoveryInputStateMutation::Upsert { replacement, .. } => {
+                                MemoryInputStateMutation::Upsert(replacement)
+                            }
+                            PreparedRecoveryInputStateMutation::Delete { input_id, .. } => {
+                                MemoryInputStateMutation::Delete(input_id)
+                            }
+                        })
+                        .collect(),
+                )?;
 
-            let fence_outcome = execute_runtime_store_write_fence(write_fence.as_ref(), || {
-                apply_prepared_memory_input_state_mutations(&mut inner, &runtime_id.0, prepared);
-                Ok(())
-            })?;
+                execute_runtime_store_write_fence(write_fence.as_ref(), || {
+                    apply_prepared_memory_input_state_mutations(
+                        &mut inner,
+                        &runtime_id.0,
+                        prepared,
+                    );
+                    Ok(())
+                })?
+            };
             match fence_outcome {
                 RuntimeStoreWriteFenceOutcome::Applied => {
                     return Ok(FencedInputStateBatchCasOutcome::Swapped);
@@ -4623,7 +4646,6 @@ impl RuntimeStore for InMemoryRuntimeStore {
                     return Ok(FencedInputStateBatchCasOutcome::FenceConflict { reason });
                 }
                 RuntimeStoreWriteFenceOutcome::Backoff { reason } => {
-                    drop(inner);
                     if !retry.pause().await {
                         return Ok(FencedInputStateBatchCasOutcome::FenceBackoff { reason });
                     }
@@ -4842,44 +4864,52 @@ impl RuntimeStore for InMemoryRuntimeStore {
         let mut retry = super::FenceBackoffRetry::for_fence(Some(write_fence.as_ref()));
         loop {
             let replacement = prepare_machine_lifecycle_replacement(replacement.clone())?;
-            let mut inner = self.inner.lock().await;
-            let current_raw = inner.runtime_lifecycle.get(&runtime_id.0).cloned();
-            let current = current_raw.as_deref().map_or(
-                MachineLifecycleObservation::Missing,
-                classify_machine_lifecycle_record,
-            );
-            let matches = match (&expected, &current) {
-                (
-                    MachineLifecycleExpectedVersion::Missing,
+            let (fence_outcome, already_exact, record, version) = {
+                let mut inner = self.inner.lock().await;
+                let current_raw = inner.runtime_lifecycle.get(&runtime_id.0).cloned();
+                let current = current_raw.as_deref().map_or(
                     MachineLifecycleObservation::Missing,
-                ) => true,
-                (MachineLifecycleExpectedVersion::Version(expected), current) => {
-                    current.version().is_some_and(|actual| actual == expected)
+                    classify_machine_lifecycle_record,
+                );
+                let matches = match (&expected, &current) {
+                    (
+                        MachineLifecycleExpectedVersion::Missing,
+                        MachineLifecycleObservation::Missing,
+                    ) => true,
+                    (MachineLifecycleExpectedVersion::Version(expected), current) => {
+                        current.version().is_some_and(|actual| actual == expected)
+                    }
+                    _ => false,
+                };
+                if !matches {
+                    return Ok(FencedMachineLifecycleCasOutcome::Conflict { current });
                 }
-                _ => false,
+                let replacement = replacement.preserve_observed_custody(&current)?;
+                validate_machine_lifecycle_replacement(
+                    &current,
+                    current_raw.as_deref(),
+                    &replacement.snapshot,
+                )?;
+                let already_exact = current_raw.as_deref() == Some(replacement.bytes.as_slice());
+                let record = decoded_prepared_machine_lifecycle_replacement(&replacement)?;
+                let version = replacement.version.clone();
+                let runtime_state = replacement.snapshot.runtime_state();
+                let fence_outcome =
+                    execute_runtime_store_write_fence(write_fence.as_ref(), || {
+                        if !already_exact {
+                            inner
+                                .runtime_lifecycle
+                                .insert(runtime_id.0.clone(), replacement.bytes.clone());
+                        }
+                        sync_runtime_session_catalog_lifecycle(
+                            &mut inner,
+                            &runtime_id.0,
+                            runtime_state,
+                        );
+                        Ok(())
+                    })?;
+                (fence_outcome, already_exact, record, version)
             };
-            if !matches {
-                return Ok(FencedMachineLifecycleCasOutcome::Conflict { current });
-            }
-            let replacement = replacement.preserve_observed_custody(&current)?;
-            validate_machine_lifecycle_replacement(
-                &current,
-                current_raw.as_deref(),
-                &replacement.snapshot,
-            )?;
-            let already_exact = current_raw.as_deref() == Some(replacement.bytes.as_slice());
-            let record = decoded_prepared_machine_lifecycle_replacement(&replacement)?;
-            let version = replacement.version.clone();
-            let runtime_state = replacement.snapshot.runtime_state();
-            let fence_outcome = execute_runtime_store_write_fence(write_fence.as_ref(), || {
-                if !already_exact {
-                    inner
-                        .runtime_lifecycle
-                        .insert(runtime_id.0.clone(), replacement.bytes.clone());
-                }
-                sync_runtime_session_catalog_lifecycle(&mut inner, &runtime_id.0, runtime_state);
-                Ok(())
-            })?;
             match fence_outcome {
                 RuntimeStoreWriteFenceOutcome::Applied if already_exact => {
                     return Ok(FencedMachineLifecycleCasOutcome::AlreadyExact { record, version });
@@ -4891,7 +4921,6 @@ impl RuntimeStore for InMemoryRuntimeStore {
                     return Ok(FencedMachineLifecycleCasOutcome::FenceConflict { reason });
                 }
                 RuntimeStoreWriteFenceOutcome::Backoff { reason } => {
-                    drop(inner);
                     if !retry.pause().await {
                         return Ok(FencedMachineLifecycleCasOutcome::FenceBackoff { reason });
                     }
@@ -4990,22 +5019,23 @@ impl RuntimeStore for InMemoryRuntimeStore {
         }
         let runtime_state = commit.runtime_state();
         let record = commit.store_record().encode()?;
-        let mut inner = self.inner.lock().await;
         let rid = runtime_id.0.clone();
-        let prepared_input_mutations = prepare_memory_input_state_mutations(
-            &inner,
-            &rid,
-            input_states
-                .iter()
-                .map(|record| MemoryInputStateMutation::Upsert(record.clone_stored()))
-                .collect(),
-        )?;
+        {
+            let mut inner = self.inner.lock().await;
+            let prepared_input_mutations = prepare_memory_input_state_mutations(
+                &inner,
+                &rid,
+                input_states
+                    .iter()
+                    .map(|record| MemoryInputStateMutation::Upsert(record.clone_stored()))
+                    .collect(),
+            )?;
 
-        // Single lock acquisition — atomic for in-memory
-        inner.runtime_lifecycle.insert(rid.clone(), record);
-        sync_runtime_session_catalog_lifecycle(&mut inner, &rid, runtime_state);
-        apply_prepared_memory_input_state_mutations(&mut inner, &rid, prepared_input_mutations);
-        drop(inner);
+            // Single lock acquisition - atomic for in-memory
+            inner.runtime_lifecycle.insert(rid.clone(), record);
+            sync_runtime_session_catalog_lifecycle(&mut inner, &rid, runtime_state);
+            apply_prepared_memory_input_state_mutations(&mut inner, &rid, prepared_input_mutations);
+        }
 
         #[cfg(test)]
         {
@@ -5274,23 +5304,20 @@ pub(crate) mod tests {
         let mut first = pin!(submit(10));
         let mut second = pin!(submit(20));
 
-        // The store mutex is FIFO. Let the first caller miss the key, then
-        // hold the mutex with its authority read next and the second caller's
-        // key lookup behind it. Neither future runs unless polled here.
-        let held = store.inner.lock().await;
+        // The two claims take the image a step at a time, each store call
+        // one step. Neither future runs unless polled here.
+        store.inner.allow_steps_for_test(0);
         assert!(poll!(first.as_mut()).is_pending());
-        let mut gate = pin!(store.inner.lock());
-        assert!(poll!(gate.as_mut()).is_pending());
-        drop(held);
+        // First misses the key and reads empty authority.
+        store.inner.allow_steps_for_test(2);
         assert!(poll!(first.as_mut()).is_pending());
-        let held = gate.now_or_never().expect("gate follows the first lookup");
+        // Second misses the key.
+        store.inner.allow_steps_for_test(1);
         assert!(poll!(second.as_mut()).is_pending());
-        drop(held);
 
-        // First reads empty authority; second misses the key; first commits
-        // both facts. Second now reads authority containing that same ID.
-        assert!(poll!(first.as_mut()).is_pending());
-        assert!(poll!(second.as_mut()).is_pending());
+        // First commits both facts. Second now reads authority containing
+        // that same ID.
+        store.inner.allow_steps_for_test(1);
         let KeyedSubmitOutcome::Committed { binding, .. } = first
             .now_or_never()
             .expect("the first claim can commit")
@@ -5298,6 +5325,7 @@ pub(crate) mod tests {
         else {
             panic!("the first claim must bind the key");
         };
+        store.inner.allow_every_step_for_test();
         let replay = second
             .now_or_never()
             .expect("no writer is holding the store")
@@ -5434,10 +5462,7 @@ pub(crate) mod tests {
         drop(held);
         let clone = store.clone();
         let guard = clone.try_controller_mutation_custody(&claim).unwrap();
-        assert!(
-            store.inner.try_lock().is_err(),
-            "actual writer remains held"
-        );
+        assert!(store.inner.in_custody(), "actual writer remains held");
         let mut visited = 0;
         assert!(!guard.visit_runtimes(&mut |owner| {
             assert_eq!(owner.runtime_id(), &runtime_id);
@@ -5449,7 +5474,7 @@ pub(crate) mod tests {
         }).unwrap());
         assert_eq!(visited, 1);
         drop(guard);
-        assert!(store.inner.try_lock().is_ok());
+        assert!(!store.inner.in_custody());
     }
 
     #[tokio::test]
@@ -6065,7 +6090,7 @@ pub(crate) mod tests {
             operation: Box<dyn FnOnce() -> Result<(), RuntimeStoreError> + '_>,
         ) -> Result<RuntimeStoreWriteFenceOutcome, RuntimeStoreError> {
             assert!(
-                self.store.inner.try_lock().is_err(),
+                self.store.inner.in_step(),
                 "session write fence must execute while the target store lock is held"
             );
             match self.decision {

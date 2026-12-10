@@ -18,6 +18,11 @@ use serde_json::value::RawValue;
 
 use crate::{GoalAttentionTarget, WorkOwnerKey};
 
+#[cfg(target_arch = "wasm32")]
+use crate::tokio::sync::RwLock;
+#[cfg(not(target_arch = "wasm32"))]
+use tokio::sync::RwLock;
+
 /// The tools whose waiter this adapter binds: the wait, which names who is
 /// woken, and the status read, which names whose waits are read.
 const WAIT_TOOL: &str = "workgraph_wait";
@@ -50,9 +55,60 @@ const WAITER_ARGUMENT: &str = "waiter";
 /// stays. The composition that builds a member's session binds the waiter to
 /// the member's owner key with [`Self::for_owner`]; the wait then records
 /// that owner and no session id, and everything else is the same.
+///
+/// The calls of one session are made in order. The tool calls of one model
+/// response are polled by one task in the response's order, and a call
+/// through this adapter is made only once every earlier call through it has
+/// its answer. So a later call of a response reads what an earlier one
+/// wrote, and a write that names the revision an earlier write of the same
+/// response leaves is admitted. The calls of another session, which has an
+/// adapter of its own, and the tools outside the wrapped ones wait for none
+/// of this. A call that is dropped (its deadline passed, its run was
+/// aborted) lets the next one start at once, unless a write of it is under
+/// way in the store: that write keeps the call's place until it has been
+/// made and told, so the session's next call is applied after it. A write
+/// that waits for the file's write lock when its caller is dropped is such
+/// a write, and the next call then waits with it.
 pub struct CurrentSessionWorkGraphToolDispatcher {
     inner: Arc<dyn AgentToolDispatcher>,
     waiter: BoundWaiter,
+    /// The place of a call among this session's calls: taken at the call's
+    /// first poll, kept until the call has its answer, and given to the
+    /// calls that wait in the order they asked for it (the lock is fair,
+    /// and only its write side is ever taken). A write whose caller is
+    /// dropped keeps the place it was made in until it has ended
+    /// ([`crate::write_unit`]), which is why the place is owned and not
+    /// borrowed from this adapter.
+    in_order: Arc<RwLock<()>>,
+    /// The definitions built for the wrapped tools' wait and status read
+    /// of the latest listing ([`BoundDefinitions`]).
+    bound_definitions: BoundDefinitions,
+}
+
+/// The wait and the status read as a [`CurrentSessionWorkGraphToolDispatcher`]
+/// has built them from the wrapped tools' own, for the wrapped definitions
+/// of its latest listing.
+///
+/// A shown definition is read from the wrapped definition and from whether
+/// the adapter is bound to a session or to an owner, which is set when the
+/// adapter is built and never changes. So it is built once for a wrapped
+/// definition and listed for as long as the wrapped tools list that same
+/// definition. Each entry holds the wrapped definition it was built from,
+/// which is how the next listing recognises it: while the entry lives no
+/// other definition can be that object.
+///
+/// Every listing keeps the entries of the definitions it listed and no
+/// other: nothing is kept of a wrapped definition that is listed no more.
+/// The entries go with the adapter.
+#[derive(Default)]
+struct BoundDefinitions {
+    of_latest_listing: std::sync::Mutex<Vec<BoundDefinition>>,
+}
+
+struct BoundDefinition {
+    /// The wrapped tools' definition `shown` was built from.
+    wrapped: Arc<ToolDef>,
+    shown: Arc<ToolDef>,
 }
 
 /// Who the waits opened through one adapter wake. Set by the composition
@@ -89,6 +145,8 @@ impl CurrentSessionWorkGraphToolDispatcher {
         Self {
             inner,
             waiter: BoundWaiter::Session(current_session_id),
+            in_order: Arc::new(RwLock::new(())),
+            bound_definitions: BoundDefinitions::default(),
         }
     }
 
@@ -101,7 +159,15 @@ impl CurrentSessionWorkGraphToolDispatcher {
         Self {
             inner,
             waiter: BoundWaiter::Owner(owner_key),
+            in_order: Arc::new(RwLock::new(())),
+            bound_definitions: BoundDefinitions::default(),
         }
+    }
+
+    /// The place of one call among this session's calls, once every earlier
+    /// call through this adapter has given its own back.
+    async fn place(&self) -> crate::write_unit::PlaceOfACall {
+        crate::write_unit::PlaceOfACall::held(Arc::clone(&self.in_order).write_owned().await)
     }
 
     /// The arguments a `workgraph_wait` call reaches the wrapped tools with:
@@ -175,6 +241,43 @@ impl CurrentSessionWorkGraphToolDispatcher {
         }
         Arc::new(rewritten)
     }
+
+    /// The definitions an agent is shown for `wrapped`, in its order: the
+    /// wait and the status read as this adapter built them from these same
+    /// wrapped definitions at an earlier listing, built now where it has
+    /// not, and every other tool as it is.
+    fn shown_tool_defs<'a>(
+        &self,
+        wrapped: impl Iterator<Item = &'a Arc<ToolDef>>,
+    ) -> Vec<Arc<ToolDef>> {
+        let mut kept = self
+            .bound_definitions
+            .of_latest_listing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut listed = Vec::new();
+        let shown = wrapped
+            .map(|tool| {
+                if !binds_waiter(tool.name.as_str()) {
+                    return Arc::clone(tool);
+                }
+                let shown = kept
+                    .iter()
+                    .find(|known| Arc::ptr_eq(&known.wrapped, tool))
+                    .map_or_else(
+                        || self.shown_tool_def(tool),
+                        |known| Arc::clone(&known.shown),
+                    );
+                listed.push(BoundDefinition {
+                    wrapped: Arc::clone(tool),
+                    shown: Arc::clone(&shown),
+                });
+                shown
+            })
+            .collect();
+        *kept = listed;
+        shown
+    }
 }
 
 fn plan_refusal(tool_name: &str, error: ToolError) -> ToolExecutionResolutionError {
@@ -196,12 +299,7 @@ fn plan_refusal(tool_name: &str, error: ToolError) -> ToolExecutionResolutionErr
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl AgentToolDispatcher for CurrentSessionWorkGraphToolDispatcher {
     fn tools(&self) -> Arc<[Arc<ToolDef>]> {
-        self.inner
-            .tools()
-            .iter()
-            .map(|tool| self.shown_tool_def(tool))
-            .collect::<Vec<_>>()
-            .into()
+        self.shown_tool_defs(self.inner.tools().iter()).into()
     }
 
     async fn resolve_tool_application(
@@ -221,12 +319,14 @@ impl AgentToolDispatcher for CurrentSessionWorkGraphToolDispatcher {
     }
 
     fn tool_catalog(&self) -> Arc<[ToolCatalogEntry]> {
-        self.inner
-            .tool_catalog()
+        let wrapped = self.inner.tool_catalog();
+        let shown = self.shown_tool_defs(wrapped.iter().map(|entry| &entry.tool));
+        wrapped
             .iter()
-            .map(|entry| {
+            .zip(shown)
+            .map(|(entry, tool)| {
                 let mut shown = entry.clone();
-                shown.tool = self.shown_tool_def(&entry.tool);
+                shown.tool = tool;
                 shown
             })
             .collect::<Vec<_>>()
@@ -331,15 +431,20 @@ impl AgentToolDispatcher for CurrentSessionWorkGraphToolDispatcher {
     }
 
     async fn dispatch(&self, call: ToolCallView<'_>) -> Result<ToolDispatchOutcome, ToolError> {
-        if !binds_waiter(call.name) {
-            return self.inner.dispatch(call).await;
-        }
-        let bound = self.bound_wait_arguments(&call)?;
-        self.inner
-            .dispatch(ToolCallView {
-                id: call.id,
-                name: call.name,
-                args: &bound,
+        let place = self.place().await;
+        place
+            .while_calling(async {
+                if !binds_waiter(call.name) {
+                    return self.inner.dispatch(call).await;
+                }
+                let bound = self.bound_wait_arguments(&call)?;
+                self.inner
+                    .dispatch(ToolCallView {
+                        id: call.id,
+                        name: call.name,
+                        args: &bound,
+                    })
+                    .await
             })
             .await
     }
@@ -349,19 +454,24 @@ impl AgentToolDispatcher for CurrentSessionWorkGraphToolDispatcher {
         call: ToolCallView<'_>,
         context: &ToolDispatchContext,
     ) -> Result<ToolDispatchOutcome, ToolError> {
-        if !binds_waiter(call.name) {
-            return self.inner.dispatch_with_context(call, context).await;
-        }
-        let bound = self.bound_wait_arguments(&call)?;
-        self.inner
-            .dispatch_with_context(
-                ToolCallView {
-                    id: call.id,
-                    name: call.name,
-                    args: &bound,
-                },
-                context,
-            )
+        let place = self.place().await;
+        place
+            .while_calling(async {
+                if !binds_waiter(call.name) {
+                    return self.inner.dispatch_with_context(call, context).await;
+                }
+                let bound = self.bound_wait_arguments(&call)?;
+                self.inner
+                    .dispatch_with_context(
+                        ToolCallView {
+                            id: call.id,
+                            name: call.name,
+                            args: &bound,
+                        },
+                        context,
+                    )
+                    .await
+            })
             .await
     }
 
@@ -371,23 +481,28 @@ impl AgentToolDispatcher for CurrentSessionWorkGraphToolDispatcher {
         context: &ToolDispatchContext,
         plan: &meerkat_core::ResolvedToolExecutionPlan,
     ) -> Result<ToolDispatchOutcome, ToolError> {
-        if !binds_waiter(call.name) {
-            return self
-                .inner
-                .dispatch_resolved_with_context(call, context, plan)
-                .await;
-        }
-        let bound = self.bound_wait_arguments(&call)?;
-        self.inner
-            .dispatch_resolved_with_context(
-                ToolCallView {
-                    id: call.id,
-                    name: call.name,
-                    args: &bound,
-                },
-                context,
-                plan,
-            )
+        let place = self.place().await;
+        place
+            .while_calling(async {
+                if !binds_waiter(call.name) {
+                    return self
+                        .inner
+                        .dispatch_resolved_with_context(call, context, plan)
+                        .await;
+                }
+                let bound = self.bound_wait_arguments(&call)?;
+                self.inner
+                    .dispatch_resolved_with_context(
+                        ToolCallView {
+                            id: call.id,
+                            name: call.name,
+                            args: &bound,
+                        },
+                        context,
+                        plan,
+                    )
+                    .await
+            })
             .await
     }
 
@@ -424,6 +539,11 @@ impl AgentToolDispatcher for CurrentSessionWorkGraphToolDispatcher {
         let rewrapped = Arc::new(Self {
             inner: outcome.into_dispatcher(),
             waiter: owned.waiter,
+            // The same session's place: this value is the only owner of
+            // the adapter here, so no call holds or waits for it.
+            in_order: owned.in_order,
+            // Built again from what the rebound tools list.
+            bound_definitions: BoundDefinitions::default(),
         });
         Ok(if bound {
             BindOutcome::Bound(rewrapped)
@@ -463,6 +583,9 @@ impl AgentToolDispatcher for CurrentSessionWorkGraphToolDispatcher {
         self.inner.observes_bindings_only()
     }
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod kept_definition_rows;
 
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]

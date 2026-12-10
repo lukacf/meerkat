@@ -10,7 +10,9 @@ use tokio::sync::watch;
 
 use super::engine::{
     AccessDecision, AccessPrincipal, AccessResource, AccessResourceMob, AttributeKnowledge,
-    KnownResource, evaluate_access, groups_for_subject, principal_may_perform,
+    KnownResource, agents_listed_by_allows, evaluate_access, groups_for_subject,
+    name_no_rule_lists, principal_may_perform, principal_may_perform_on_some_agent,
+    principal_may_perform_on_some_agent_of_mob,
 };
 use super::model::{
     ACTION_AGENT_VIEW, AccessConfigError, AccessControlConfig, AccessGroup, AccessRule,
@@ -2789,6 +2791,88 @@ impl AccessView {
         self.is_admin || principal_may_perform(&self.config, &self.principal, action)
     }
 
+    /// Whether this caller could perform `action` on at least one agent, as
+    /// far as the rules alone tell: some allow rule names the action for it
+    /// and no deny rule without a resource selector does. A list of methods
+    /// (`meta/capabilities`) asks this of a method that acts on the agent
+    /// its request names. A deny that has a selector, `mobs = ["*"]`
+    /// included, is not read, so the answer over-lists and never
+    /// under-lists; per-resource enforcement still applies per call. An
+    /// administrator is never denied, and the answer is true while the
+    /// rules are not enforced.
+    pub(crate) fn may_perform_on_some_agent(&self, action: &str) -> bool {
+        self.is_admin || principal_may_perform_on_some_agent(&self.config, &self.principal, action)
+    }
+
+    /// Whether this caller could perform `action` on at least one agent of
+    /// this view's mob, as far as the rules alone tell
+    /// ([`principal_may_perform_on_some_agent_of_mob`]): some allow rule
+    /// names the action for it and selects the mob, and no deny rule
+    /// without a resource selector names the action.
+    ///
+    /// A request door asks this of a method that names no agent and whose
+    /// answer is cut to its caller by its handler: the agents the caller
+    /// views of the mob the request is for, or the caller's own change. The
+    /// answer admits the request and decides nothing of an agent. A deny
+    /// that has a selector is not read, so the answer over-admits and never
+    /// under-admits. An administrator is never denied, and the answer is
+    /// true while the rules are not enforced.
+    pub(crate) fn may_perform_on_some_agent_of_its_mob(&self, action: &str) -> bool {
+        self.is_admin
+            || principal_may_perform_on_some_agent_of_mob(
+                &self.config,
+                &self.principal,
+                action,
+                &self.mob.resource(),
+            )
+    }
+
+    /// Whether the rules give this caller the spawn of a member under a
+    /// name no rule lists: the door's own decision
+    /// ([`Self::decide_name_no_entry_describes`]) for `agent.spawn` on such
+    /// a name ([`name_no_rule_lists`]).
+    ///
+    /// A spawn names an agent that does not exist yet and is decided by the
+    /// name alone, so every name no rule lists is decided alike. It is given
+    /// by an allow with no resource selector, by one whose `agents` lists
+    /// `"*"` and by one whose `mobs` selects this view's mob, unless a deny
+    /// reaches the name in one of those ways. An allow for another name, for
+    /// a role or for a label gives no such spawn: a new member has none of
+    /// them when the spawn is judged.
+    ///
+    /// A console says with it whether its caller may make members under
+    /// names of the caller's own choosing, which a side chat needs. An
+    /// administrator may, and every caller may while the rules are not
+    /// enforced.
+    pub(crate) fn may_spawn_under_a_new_name(&self) -> bool {
+        self.is_admin || self.spawn_is_given_under(&name_no_rule_lists(&self.config))
+    }
+
+    /// Whether the rules give this caller the spawn of a member under some
+    /// name: a name no rule lists ([`Self::may_spawn_under_a_new_name`]), or
+    /// a name an allow rule that gives the caller the spawn lists in
+    /// `agents` ([`agents_listed_by_allows`]), each decided by the name
+    /// alone, as the door decides a spawn under a name no member holds.
+    ///
+    /// The rules decide no other bare name differently, so the answer is
+    /// exact for the names no entry describes, and reads the rules alone: no
+    /// record of an agent. A list of methods (`meta/capabilities`) asks it
+    /// of a method that makes the member its request names. A name a member
+    /// already holds is judged on that member's record when the spawn is
+    /// called, which this does not read.
+    pub(crate) fn may_spawn_under_some_name(&self) -> bool {
+        self.may_spawn_under_a_new_name()
+            || agents_listed_by_allows(&self.config, &self.principal, super::ACTION_AGENT_SPAWN)
+                .any(|name| self.spawn_is_given_under(name))
+    }
+
+    /// Whether the door would let this caller spawn a member under `name`,
+    /// a name no member holds.
+    fn spawn_is_given_under(&self, name: &str) -> bool {
+        self.decide_name_no_entry_describes(super::ACTION_AGENT_SPAWN, name)
+            .is_allow()
+    }
+
     /// Check an action against an agent identity, resolving cached
     /// attributes (role/labels) when available.
     pub fn allows_agent(&self, action: &str, identity: &str) -> bool {
@@ -4448,6 +4532,431 @@ mod tests {
         let root = controller.view_for_subject(Some("root@example.test"));
         assert!(root.is_admin());
         assert!(root.allows("access.admin"));
+    }
+
+    /// The view's coarse answer for a method that acts on the agent its
+    /// request names: an allow with a selector gives its action on some
+    /// agent, a deny with no selector takes the action on every agent, a
+    /// deny with a selector is not read, an administrator is never denied,
+    /// and rules that are not enforced take nothing.
+    #[test]
+    fn a_view_tells_whether_its_caller_could_act_on_some_agent() {
+        let of_ops =
+            |id: &str, effect: AccessEffect, actions: &[&str], agents: &[&str]| AccessRule {
+                id: id.to_string(),
+                effect,
+                groups: vec!["ops".to_string()],
+                actions: actions.iter().map(ToString::to_string).collect(),
+                agents: agents.iter().map(ToString::to_string).collect(),
+                ..AccessRule::default()
+            };
+        let mut config = enabled_config();
+        config.rules = vec![
+            of_ops(
+                "ops-act-on-the-scout",
+                AccessEffect::Allow,
+                &["agent.view", "agent.send", "agent.retire"],
+                &["identity:scout-1"],
+            ),
+            of_ops("ops-send-nothing", AccessEffect::Deny, &["agent.send"], &[]),
+            of_ops(
+                "ops-retire-no-ledger",
+                AccessEffect::Deny,
+                &["agent.retire"],
+                &["identity:ledger-1"],
+            ),
+        ];
+        let controller = AccessController::new(config).expect("controller");
+
+        let alice = controller.view_for_subject(Some("alice@example.test"));
+        assert!(
+            !alice.allows("agent.view"),
+            "an allow with a selector passes no check that names no agent"
+        );
+        assert!(alice.may_perform_on_some_agent("agent.view"));
+        assert!(
+            !alice.may_perform_on_some_agent("agent.send"),
+            "a deny with no selector takes the action on every agent"
+        );
+        assert!(
+            alice.may_perform_anywhere("agent.send"),
+            "the answer that reads no deny is as it was"
+        );
+        assert!(
+            alice.may_perform_on_some_agent("agent.retire"),
+            "a deny with a selector is not read"
+        );
+        assert!(
+            !alice.may_perform_on_some_agent("agent.spawn"),
+            "no allow names the action"
+        );
+
+        let bob = controller.view_for_subject(Some("bob@example.test"));
+        assert!(!bob.may_perform_on_some_agent("agent.view"));
+        let anonymous = controller.view_for_subject(None);
+        assert!(!anonymous.may_perform_on_some_agent("agent.view"));
+        let root = controller.view_for_subject(Some("root@example.test"));
+        for action in ["agent.view", "agent.send", "agent.spawn"] {
+            assert!(root.may_perform_on_some_agent(action), "{action}");
+        }
+
+        let not_enforced =
+            AccessController::new(AccessControlConfig::default()).expect("controller");
+        assert!(
+            not_enforced
+                .view_for_subject(Some("bob@example.test"))
+                .may_perform_on_some_agent("agent.send")
+        );
+    }
+
+    /// The view's answer for a method that names no agent and answers what
+    /// its caller views of one mob. An allow gives its action on some agent
+    /// of the mobs it selects, whatever else it selects: one that lists no
+    /// mob selects the default mob. A deny with no selector takes the
+    /// action in every mob, and a deny with a selector is not read. A view
+    /// taken for another mob answers for that mob, and the default mob
+    /// named by its id is the default mob. An administrator is never
+    /// denied, and rules that are not enforced take nothing.
+    #[test]
+    fn a_view_tells_whether_its_caller_could_act_on_some_agent_of_its_mob() {
+        const VIEW: &str = crate::access::ACTION_AGENT_VIEW;
+        const LAUNCH: &str = "launch";
+        const ELSEWHERE: &str = "elsewhere";
+        let allow = |person: &str| AccessRule {
+            id: format!("{person}-views"),
+            subjects: vec![person.to_string()],
+            actions: vec![VIEW.to_string()],
+            ..AccessRule::default()
+        };
+        let deny = |person: &str| AccessRule {
+            id: format!("{person}-is-kept-from-viewing"),
+            effect: AccessEffect::Deny,
+            ..allow(person)
+        };
+        let naming = |agents: &[&str], rule: AccessRule| AccessRule {
+            agents: agents.iter().map(ToString::to_string).collect(),
+            ..rule
+        };
+        let of_the_mobs = |mobs: &[&str], rule: AccessRule| AccessRule {
+            mobs: mobs.iter().map(ToString::to_string).collect(),
+            ..rule
+        };
+        // Each person with its rules, and whether it could view some agent
+        // of the launch mob and of the mob elsewhere.
+        let people: Vec<(&str, Vec<AccessRule>, bool, bool)> = vec![
+            ("no-selector", vec![allow("no-selector")], true, false),
+            (
+                "one-name",
+                vec![naming(&["scout"], allow("one-name"))],
+                true,
+                false,
+            ),
+            (
+                "a-role",
+                vec![AccessRule {
+                    roles: vec!["worker".to_string()],
+                    ..allow("a-role")
+                }],
+                true,
+                false,
+            ),
+            (
+                "a-label",
+                vec![AccessRule {
+                    match_labels: BTreeMap::from([("team".to_string(), "blue".to_string())]),
+                    ..allow("a-label")
+                }],
+                true,
+                false,
+            ),
+            (
+                "the-launch-mob",
+                vec![of_the_mobs(&[LAUNCH], allow("the-launch-mob"))],
+                true,
+                false,
+            ),
+            (
+                ELSEWHERE,
+                vec![of_the_mobs(&[ELSEWHERE], allow(ELSEWHERE))],
+                false,
+                true,
+            ),
+            (
+                "every-mob",
+                vec![of_the_mobs(&["*"], allow("every-mob"))],
+                true,
+                true,
+            ),
+            (
+                "barred",
+                vec![of_the_mobs(&["*"], allow("barred")), deny("barred")],
+                false,
+                false,
+            ),
+            (
+                "kept-from-every-name",
+                vec![
+                    of_the_mobs(&["*"], allow("kept-from-every-name")),
+                    naming(&["*"], deny("kept-from-every-name")),
+                ],
+                true,
+                true,
+            ),
+            (
+                "another-action",
+                vec![AccessRule {
+                    actions: vec!["agent.send".to_string()],
+                    ..allow("another-action")
+                }],
+                false,
+                false,
+            ),
+            ("no-rule", vec![], false, false),
+        ];
+        let controller = AccessController::new(AccessControlConfig {
+            enabled: true,
+            admins: vec!["root@example.test".to_string()],
+            rules: people
+                .iter()
+                .flat_map(|(_, rules, _, _)| rules.clone())
+                .collect(),
+            ..AccessControlConfig::default()
+        })
+        .expect("controller");
+        controller.bind_default_mob(&DefaultMob::new(MobId::from(LAUNCH)));
+
+        for (person, _, in_the_launch_mob, elsewhere) in &people {
+            let view = controller.view_for_subject(Some(person));
+            assert_eq!(
+                view.may_perform_on_some_agent_of_its_mob(VIEW),
+                *in_the_launch_mob,
+                "{person}: the launch mob"
+            );
+            assert_eq!(
+                view.in_mob(&MobId::from(LAUNCH))
+                    .may_perform_on_some_agent_of_its_mob(VIEW),
+                *in_the_launch_mob,
+                "{person}: the launch mob, named by its id"
+            );
+            assert_eq!(
+                view.in_mob(&MobId::from(ELSEWHERE))
+                    .may_perform_on_some_agent_of_its_mob(VIEW),
+                *elsewhere,
+                "{person}: the mob elsewhere"
+            );
+        }
+
+        // The check that names no agent is as it was: a rule with no
+        // selector gives it, in whichever mob's view, and a rule with a
+        // selector does not.
+        let by_no_selector = controller.view_for_subject(Some("no-selector"));
+        assert!(by_no_selector.allows(VIEW));
+        assert!(by_no_selector.in_mob(&MobId::from(ELSEWHERE)).allows(VIEW));
+        assert!(!controller.view_for_subject(Some("one-name")).allows(VIEW));
+        assert!(
+            !controller
+                .view_for_subject(Some(ELSEWHERE))
+                .in_mob(&MobId::from(ELSEWHERE))
+                .allows(VIEW)
+        );
+
+        let root = controller.view_for_subject(Some("root@example.test"));
+        assert!(root.may_perform_on_some_agent_of_its_mob(VIEW));
+        assert!(
+            root.in_mob(&MobId::from(ELSEWHERE))
+                .may_perform_on_some_agent_of_its_mob(VIEW)
+        );
+        let not_enforced =
+            AccessController::new(AccessControlConfig::default()).expect("controller");
+        assert!(
+            not_enforced
+                .view_for_subject(Some("no-rule"))
+                .in_mob(&MobId::from(ELSEWHERE))
+                .may_perform_on_some_agent_of_its_mob(VIEW)
+        );
+    }
+
+    /// What a view says of making members. A spawn names an agent that does
+    /// not exist yet, so it is judged by its name alone. The spawn under a
+    /// new name (one no rule lists) is given by an allow with no selector,
+    /// by one whose `agents` lists `"*"` and by one whose `mobs` selects the
+    /// view's mob, unless a deny reaches every name; not by an allow for a
+    /// name, for a role, for a label or for another mob. The spawn under
+    /// some name is given also by an allow that lists a name a deny does
+    /// not take. The first answer is the door's own decision for a name no
+    /// rule lists and no record holds. An administrator is given both, and
+    /// rules that are not enforced take neither.
+    #[test]
+    fn a_view_tells_whether_its_caller_may_spawn_under_a_new_name_and_under_some_name() {
+        const SPAWN: &str = crate::access::ACTION_AGENT_SPAWN;
+        const LAUNCH: &str = "launch";
+        const ELSEWHERE: &str = "elsewhere";
+        let allow = |person: &str| AccessRule {
+            id: format!("{person}-spawns"),
+            subjects: vec![person.to_string()],
+            actions: vec![SPAWN.to_string()],
+            ..AccessRule::default()
+        };
+        let deny = |person: &str| AccessRule {
+            id: format!("{person}-is-kept-from-spawning"),
+            effect: AccessEffect::Deny,
+            ..allow(person)
+        };
+        let naming = |agents: &[&str], rule: AccessRule| AccessRule {
+            agents: agents.iter().map(ToString::to_string).collect(),
+            ..rule
+        };
+        let of_the_mobs = |mobs: &[&str], rule: AccessRule| AccessRule {
+            mobs: mobs.iter().map(ToString::to_string).collect(),
+            ..rule
+        };
+        // Each person with its rules, whether it may spawn under a new
+        // name, and whether it may under some name.
+        let people: Vec<(&str, Vec<AccessRule>, bool, bool)> = vec![
+            ("no-selector", vec![allow("no-selector")], true, true),
+            (
+                "every-name",
+                vec![naming(&["*"], allow("every-name"))],
+                true,
+                true,
+            ),
+            (
+                "every-mob",
+                vec![of_the_mobs(&["*"], allow("every-mob"))],
+                true,
+                true,
+            ),
+            (
+                "the-launch-mob",
+                vec![of_the_mobs(&[LAUNCH], allow("the-launch-mob"))],
+                true,
+                true,
+            ),
+            (
+                "one-name",
+                vec![naming(&["scout"], allow("one-name"))],
+                false,
+                true,
+            ),
+            (
+                "a-role",
+                vec![AccessRule {
+                    roles: vec!["worker".to_string()],
+                    ..allow("a-role")
+                }],
+                false,
+                false,
+            ),
+            (
+                "a-label",
+                vec![AccessRule {
+                    match_labels: BTreeMap::from([("team".to_string(), "blue".to_string())]),
+                    ..allow("a-label")
+                }],
+                false,
+                false,
+            ),
+            (
+                ELSEWHERE,
+                vec![of_the_mobs(&[ELSEWHERE], allow(ELSEWHERE))],
+                false,
+                false,
+            ),
+            (
+                "kept-from-every-name",
+                vec![
+                    allow("kept-from-every-name"),
+                    naming(&["*"], deny("kept-from-every-name")),
+                ],
+                false,
+                false,
+            ),
+            (
+                "kept-from-every-mob",
+                vec![
+                    allow("kept-from-every-mob"),
+                    of_the_mobs(&["*"], deny("kept-from-every-mob")),
+                ],
+                false,
+                false,
+            ),
+            (
+                "barred",
+                vec![allow("barred"), deny("barred")],
+                false,
+                false,
+            ),
+            (
+                "kept-from-one-name",
+                vec![
+                    naming(&["*"], allow("kept-from-one-name")),
+                    naming(&["scout"], deny("kept-from-one-name")),
+                ],
+                true,
+                true,
+            ),
+            (
+                "kept-from-its-one-name",
+                vec![
+                    naming(&["scout"], allow("kept-from-its-one-name")),
+                    naming(&["scout"], deny("kept-from-its-one-name")),
+                ],
+                false,
+                false,
+            ),
+            (
+                "kept-from-one-of-two-names",
+                vec![
+                    naming(&["scout", "ledger"], allow("kept-from-one-of-two-names")),
+                    naming(&["scout"], deny("kept-from-one-of-two-names")),
+                ],
+                false,
+                true,
+            ),
+            ("no-rule", vec![], false, false),
+        ];
+        let controller = AccessController::new(AccessControlConfig {
+            enabled: true,
+            admins: vec!["root@example.test".to_string()],
+            rules: people
+                .iter()
+                .flat_map(|(_, rules, _, _)| rules.clone())
+                .collect(),
+            ..AccessControlConfig::default()
+        })
+        .expect("controller");
+        controller.bind_default_mob(&DefaultMob::new(MobId::from(LAUNCH)));
+
+        for (person, _, under_a_new_name, under_some_name) in &people {
+            let view = controller.view_for_subject(Some(person));
+            assert_eq!(
+                view.may_spawn_under_a_new_name(),
+                *under_a_new_name,
+                "{person}: under a new name"
+            );
+            assert_eq!(
+                view.may_spawn_under_some_name(),
+                *under_some_name,
+                "{person}: under some name"
+            );
+            assert_eq!(
+                view.allows_agent(SPAWN, "a-name-no-rule-lists-and-no-record-holds"),
+                *under_a_new_name,
+                "{person}: the door's decision for a new name"
+            );
+        }
+
+        // A view taken for another mob reads the rule that lists that mob.
+        let elsewhere = controller
+            .view_for_subject(Some(ELSEWHERE))
+            .in_mob(&MobId::from(ELSEWHERE));
+        assert!(elsewhere.may_spawn_under_a_new_name() && elsewhere.may_spawn_under_some_name());
+        let root = controller.view_for_subject(Some("root@example.test"));
+        assert!(root.may_spawn_under_a_new_name() && root.may_spawn_under_some_name());
+        let not_enforced =
+            AccessController::new(AccessControlConfig::default()).expect("controller");
+        let anyone = not_enforced.view_for_subject(Some("no-rule"));
+        assert!(anyone.may_spawn_under_a_new_name() && anyone.may_spawn_under_some_name());
     }
 
     #[test]

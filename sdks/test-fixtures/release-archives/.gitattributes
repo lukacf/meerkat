@@ -1,0 +1,4 @@
+# The archives here are test data, read byte for byte and checked against the
+# sha256 the manifest records: no line-ending conversion on any checkout.
+*.tar.gz binary
+*.zip binary

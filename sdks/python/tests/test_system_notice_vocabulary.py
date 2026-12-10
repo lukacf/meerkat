@@ -1,0 +1,187 @@
+"""System-notice rows Core writes must parse through the client's history readers.
+
+The rows below carry the wire shape Core serializes: the block values are the
+ones Core's own serialization tests pin (``crates/meerkat-core/src/tool_process.rs``
+and ``crates/meerkat-core/src/fork_notice.rs``), and every row is checked
+against the generated TypedDicts before it is parsed, so a fixture that drifts
+from the generated wire types fails here rather than passing a parse it should
+not reach.
+"""
+
+from __future__ import annotations
+
+import copy
+from typing import Any, get_args, get_type_hints
+
+import pytest
+
+from meerkat import MeerkatClient
+from meerkat.generated import types as generated
+
+_RUN_ID = "0192f1a2-7c3d-7e4f-8a5b-6c7d8e9f0a1b"
+_CHILD_SESSION_ID = "0192f1a2-7c3d-7e4f-8a5b-6c7d8e9f0a1c"
+_SOURCE_SESSION_ID = "0192f1a2-7c3d-7e4f-8a5b-6c7d8e9f0a1d"
+
+
+def _recovery_notice_row() -> dict[str, Any]:
+    """A notice of kind tool_process_recovery, as Core's restart recovery writes it."""
+    return {
+        "role": "system_notice",
+        "kind": "tool_process_recovery",
+        "created_at": "2026-12-10T18:00:00Z",
+        "blocks": [
+            {
+                "type": "tool_process_interrupted",
+                "run_id": _RUN_ID,
+                "tool_call_id": "call-1",
+                "spawner": {"kind": "background_job", "job_id": "job-1"},
+                "cessation": {"kind": "killed_by_recovery", "members": 2},
+                "disposition": {
+                    "kind": "inputs_settled",
+                    "inputs": 2,
+                    "unrestored": ["peer"],
+                },
+            }
+        ],
+    }
+
+
+def _fork_notice_row() -> dict[str, Any]:
+    """The generic notice a fork child's transcript starts with."""
+    return {
+        "role": "system_notice",
+        "kind": "generic",
+        "created_at": "2026-12-10T18:00:00Z",
+        "blocks": [
+            {
+                "type": "fork_boundary",
+                "child_session_id": _CHILD_SESSION_ID,
+                "fork": "transcript",
+                "source": {"session_id": _SOURCE_SESSION_ID},
+                "source_system_prompt": "not_carried",
+                "summary": "This session is a fork of another session.",
+                "tools": {"comparison": "not_compared", "reason": "source_not_live"},
+            }
+        ],
+    }
+
+
+def _typed_dict_members(union: Any) -> list[Any]:
+    return [member for member in get_args(union) if hasattr(member, "__required_keys__")]
+
+
+def _assert_conforms(value: dict[str, Any], typed_dict: Any) -> None:
+    keys = set(value)
+    allowed = set(typed_dict.__annotations__)
+    assert keys <= allowed, f"{typed_dict.__name__}: fields outside the wire type {keys - allowed}"
+    missing = set(typed_dict.__required_keys__) - keys
+    assert not missing, f"{typed_dict.__name__}: required fields missing {missing}"
+
+
+def _block_type(block: dict[str, Any]) -> Any:
+    for member in _typed_dict_members(generated.SystemNoticeBlock):
+        if block["type"] in get_args_flat(get_type_hints(member)["type"]):
+            return member
+    raise AssertionError(f"no generated block type {block['type']!r}")
+
+
+def _assert_row_is_wire_shaped(row: dict[str, Any]) -> None:
+    _assert_conforms(row, generated.WireSessionMessageSystemNotice)
+    assert row["kind"] in get_args_flat(generated.SystemNoticeKind)
+    for block in row["blocks"]:
+        _assert_conforms(block, _block_type(block))
+
+
+def get_args_flat(literal_type: Any) -> set[Any]:
+    values: set[Any] = set()
+    args = get_args(literal_type)
+    for arg in args:
+        if isinstance(arg, str):
+            values.add(arg)
+        else:
+            values |= get_args_flat(arg)
+    return values
+
+
+@pytest.mark.parametrize(
+    "row_factory",
+    [_recovery_notice_row, _fork_notice_row],
+    ids=["tool_process_recovery", "fork_boundary"],
+)
+def test_a_session_message_parse_accepts_the_notice(row_factory):
+    row = row_factory()
+    _assert_row_is_wire_shaped(row)
+    message = MeerkatClient._parse_session_message(copy.deepcopy(row))
+    assert message.role == "system_notice"
+
+
+@pytest.mark.parametrize(
+    "row_factory",
+    [_recovery_notice_row, _fork_notice_row],
+    ids=["tool_process_recovery", "fork_boundary"],
+)
+def test_a_mob_member_history_page_accepts_the_notice(row_factory):
+    row = row_factory()
+    _assert_row_is_wire_shaped(row)
+    result = MeerkatClient._parse_mob_member_history_result(
+        {
+            "page": {
+                "from_index": 0,
+                "messages": [copy.deepcopy(row)],
+                "message_count": 1,
+                "complete": True,
+            },
+            "generation": 1,
+            "provenance": "controlling_host_verified",
+        }
+    )
+    assert len(result.page.messages) == 1
+
+
+def _generated_block_types() -> set[str]:
+    return {
+        tag
+        for member in _typed_dict_members(generated.SystemNoticeBlock)
+        for tag in get_args_flat(get_type_hints(member)['type'])
+    }
+
+
+def test_the_kind_list_equals_the_generated_vocabulary():
+    from meerkat.client import _SYSTEM_NOTICE_KINDS
+
+    assert set(_SYSTEM_NOTICE_KINDS) == get_args_flat(generated.SystemNoticeKind)
+
+
+def test_the_block_type_list_equals_the_generated_vocabulary():
+    from meerkat.client import _SYSTEM_NOTICE_BLOCK_TYPES
+
+    generated_types = _generated_block_types()
+    assert len(generated_types) == len(_typed_dict_members(generated.SystemNoticeBlock))
+    assert set(_SYSTEM_NOTICE_BLOCK_TYPES) == generated_types
+
+
+@pytest.mark.parametrize(
+    ('row_factory', 'field'),
+    [
+        (_recovery_notice_row, 'run_id'),
+        (_recovery_notice_row, 'cessation'),
+        (_fork_notice_row, 'child_session_id'),
+        (_fork_notice_row, 'tools'),
+    ],
+)
+def test_a_new_block_without_a_required_field_is_still_refused(row_factory, field):
+    from meerkat.errors import MeerkatError
+
+    row = row_factory()
+    del row['blocks'][0][field]
+    with pytest.raises(MeerkatError) as raised:
+        MeerkatClient._parse_session_message(row)
+    assert raised.value.code == 'INVALID_RESPONSE'
+
+
+def test_a_newer_tag_inside_an_interrupted_block_is_not_refused():
+    # Core decodes a variant it does not know as unknown; the SDK keeps the row.
+    row = _recovery_notice_row()
+    row['blocks'][0]['cessation'] = {'kind': 'a_cessation_from_a_later_release'}
+    message = MeerkatClient._parse_session_message(row)
+    assert message.role == 'system_notice'

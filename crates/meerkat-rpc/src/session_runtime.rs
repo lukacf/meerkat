@@ -716,7 +716,9 @@ struct PendingPromotionPreTurnHook {
 
 /// Test-only: holds a staged session's runtime-routed first turn after its
 /// input was admitted and before the staged promotion builds the session
-/// (see [`SessionRuntime::pause_first_turns_before_promotion`]).
+/// (see [`SessionRuntime::pause_first_turns_before_promotion`]), or a
+/// request that waits for such a turn's build, before it asks again (see
+/// [`SessionRuntime::pause_waits_for_first_turn_build`]).
 #[cfg(test)]
 pub(crate) struct PrePromotionPause {
     slot: Arc<StdMutex<Option<Arc<PendingPromotionPreTurnHook>>>>,
@@ -725,7 +727,7 @@ pub(crate) struct PrePromotionPause {
 
 #[cfg(test)]
 impl PrePromotionPause {
-    /// Resolves once a first turn waits at the pause.
+    /// Resolves once a turn or a request waits at the pause.
     pub(crate) async fn reached(&self) {
         loop {
             // A `notify_waiters` after this future exists wakes it, polled
@@ -742,7 +744,8 @@ impl PrePromotionPause {
         }
     }
 
-    /// Lets the waiting turn go on; later turns pass without a pause.
+    /// Lets what waits at the pause go on; whatever comes later passes
+    /// without a pause.
     pub(crate) fn release(&self) {
         *self
             .slot

@@ -470,6 +470,49 @@ them.
   calls and four tool rounds 1509 ms where it took 2017 ms (medians on one
   shared build machine under load).
 
+- A process that has not read a session's event log answers a bounded read
+  of the log's last rows from the end of the log. A restore reads the last
+  sixteen rows of every restored session's log, and a process that had not
+  read the log built the log's sparse index for that page, which reads and
+  validates every row: about half of the restore of a session with 1,540
+  turns (0.50 s of 0.96 s for an event log of 207 MB in 57,648 rows,
+  release build). The read relies on the log's durable head, checked
+  against the file and held to the log's last row. A log without a current
+  head, a page that ends before the log does, more than 64 rows or more
+  than 4 MiB of them, and a row that cannot be read are left to the indexed
+  read, which validates the whole log as before; non-Unix platforms always
+  take that read. The validation is not removed, it moves: it is made once
+  per process and log by the first read or exact append that needs the
+  index. For a restored session that is the publication of its first
+  interaction terminal (`InteractionComplete`, `InteractionFailed`,
+  `InteractionCallbackPending`). That terminal is appended, and only then
+  published live, after the index is built: about half a second later at
+  that size, once per session and process, and growing with the log. A
+  requester that waits for that terminal, and anything that forwards the
+  session's live events, sees it that much later, and the rows of that
+  turn reach the log that much later; the turn's own result does not wait.
+  A process that stops inside that time has appended neither the
+  terminal's row nor those rows. Whether they reach the log then depends
+  on the stop waiting for the event log's writes, as it did for the few
+  milliseconds this took before. The terminal is kept either way: the
+  runtime commits it to the interaction's outbox before it is published,
+  and the next start publishes what an outbox still holds, which appends
+  the row once. A damaged row elsewhere in a log is reported by the first
+  indexed read or exact append, and no longer by a read of the log's last
+  rows: such a read answers the last page, and the next exact append is
+  refused with the damaged row's error.
+
+- An exact append to a session's event log (an interaction terminal, a
+  batch of them, a transcript rewrite receipt) by a process that holds no
+  index of that log validates the log before it takes the event store's
+  append lock, and under the lock uses the index it built, or builds it
+  again where the log changed in between. Every session of a store shares
+  that lock. Until now such an append read the whole log under it, so the
+  appends of every other session of the store waited for the read. A
+  restore built the index, so this met a session only after the store had
+  dropped its index (it keeps those of 256 logs); with the entry above it
+  would have met the first interaction terminal of every restored session.
+
 - `meerkat-runtime`: mark the recovery fault-injection types
   `RecoveryCandidateObservation` and `RecoveryCandidateHook` with `#[doc(hidden)]`.
   These internal test-support helpers were introduced on main by #3526 and are

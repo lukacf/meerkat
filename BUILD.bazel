@@ -1382,6 +1382,7 @@ test_suite(
         "//crates/meerkat-rpc:notification_sink_per_connection_test",
         "//crates/meerkat-rpc:realm_config_ingress_test",
         "//crates/meerkat-rpc:realm_mcp_original_session_test",
+        "//crates/meerkat-rpc:refused_effect_turn_contract_test",
         "//crates/meerkat-rpc:regression_rpc_test",
         "//crates/meerkat-rpc:rpc_auth_methods_test",
         "//crates/meerkat-rpc:runtime_backed_ingress_test",

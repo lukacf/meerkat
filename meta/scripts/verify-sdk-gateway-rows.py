@@ -34,12 +34,32 @@ A file is judged by its text, not by what it runs: the JSON file's class
 ``no_gateway_row`` is for a file that names the variable and starts no
 gateway. ``--selftest`` runs the same check over small trees it writes and
 fails unless each of these defects is reported and a consistent tree passes.
+
+The limits of that reading. A test file reaches a gateway, for this check,
+when its text names the variable or the lookup, or, in Python, when it
+imports from a test file that does (``from .test_x import name``). A Python
+test file is one that pytest collects by its default patterns, ``test_*.py``
+and ``*_test.py``. The check does not see a gateway that a file reaches in
+another way:
+
+- through a helper it takes otherwise: from a module that is not a test
+  file, by ``import`` in place of ``from ... import``, or, in TypeScript,
+  from another test file;
+- through a fixture of a ``conftest.py``;
+- through a fixture host: a process the test starts, which reads the
+  variable itself;
+- through a path into the build tree that the test writes out.
+
+A file that reaches a gateway in one of these ways is named or listed by
+hand; nothing here asks for it.
 """
 
 from __future__ import annotations
 
 import argparse
 import ast
+import contextlib
+import io
 import json
 import re
 import sys
@@ -63,6 +83,9 @@ CLASSES = ("no_gateway_row", "own_runner", "needs_more", "not_named_yet")
 PYTHON_MARKER = re.compile(r"GATEWAY_BIN|gateway_lookup")
 TYPESCRIPT_MARKER = re.compile(r"META_RPC_GATEWAY_BIN|gateway-lookup")
 
+# The file names pytest collects by default; the suite sets no pattern of its own.
+PYTHON_TEST_FILES = ("test_*.py", "*_test.py")
+
 
 class Unreadable(Exception):
     """A list of named cases that this check cannot read."""
@@ -70,12 +93,15 @@ class Unreadable(Exception):
 
 def python_readers(tests: Path) -> dict[str, str]:
     """The Python test files under `tests` that reach a gateway, with their text."""
-    found = {}
-    for path in sorted(tests.rglob("test_*.py")):
-        text = path.read_text(encoding="utf-8")
-        if PYTHON_MARKER.search(text):
-            found[path.relative_to(tests).as_posix()] = text
-    return found
+    paths = {path for pattern in PYTHON_TEST_FILES for path in tests.rglob(pattern)}
+    texts = {path.relative_to(tests).as_posix(): path.read_text(encoding="utf-8") for path in sorted(paths)}
+    found = {name for name, text in texts.items() if PYTHON_MARKER.search(text)}
+    # A test file that imports from one of those reaches a gateway too,
+    # whatever the name it imports (`from .test_x import name`).
+    stems = {Path(name).stem for name in found}
+    imported = re.compile(r"^\s*from\s+[\w.]*?\b(\w+)\s+import\b", flags=re.M)
+    found |= {name for name, text in texts.items() if stems & set(imported.findall(text))}
+    return {name: texts[name] for name in sorted(found)}
 
 
 def typescript_readers(tests: Path) -> dict[str, str]:
@@ -281,11 +307,21 @@ def _base() -> dict:
             "test_named_real_gateway.py": reader.format(name="test_one"),
             "test_listed_real_gateway.py": reader.format(name="test_two"),
             # Reaches the gateway by another module's name for the variable.
-            "test_through_import.py": (
-                "from .test_named_real_gateway import _GATEWAY_BIN\n\n\nasync def test_three():\n    pass\n"
-            ),
+            "test_through_import.py": "from .shared import _GATEWAY_BIN\n\n\nasync def test_three():\n    pass\n",
             "live/test_deep.py": reader.format(name="test_four"),
             "test_plain.py": "def test_five():\n    pass\n",
+            # Reaches the gateway by the lookup, without naming the variable.
+            "test_through_lookup.py": (
+                "from .gateway_lookup import find_gateway_as_written\n\n\ndef test_six():\n    pass\n"
+            ),
+            # Not a test file: the lookup itself.
+            "gateway_lookup.py": 'import os\nNAME = os.environ.get("META_GATEWAY_BIN", "")\n',
+            # A test file by pytest's second pattern.
+            "other_real_gateway_test.py": reader.format(name="test_seven"),
+            # Reaches the gateway by a helper of a test file that reaches one.
+            "test_through_helper.py": (
+                "from .test_named_real_gateway import helper\n\n\ndef test_eight():\n    pass\n"
+            ),
         },
         "cases": {"test_named_real_gateway.py": ("test_one",)},
         "typescript": {
@@ -297,6 +333,9 @@ def _base() -> dict:
             ),
             # Reaches the gateway by the lookup, without naming the variable.
             "through-lookup.test.ts": 'import { findBuiltGateway } from "./gateway-lookup.js";\nit("looks", () => {});\n',
+            "nested/deep-real-gateway.test.ts": (
+                'const gateway = process.env.META_RPC_GATEWAY_BIN;\nit("does a deep thing", { skip: !gateway }, () => {});\n'
+            ),
             "plain.test.ts": 'it("needs nothing", () => {});\n',
             # Not a test file: the lookup itself.
             "gateway-lookup.ts": "export const NAME = process.env.META_RPC_GATEWAY_BIN;\n",
@@ -310,10 +349,14 @@ def _base() -> dict:
                 "test_listed_real_gateway.py": dict(_ENTRY),
                 "test_through_import.py": dict(_ENTRY),
                 "live/test_deep.py": {"class": "own_runner", "reason": "Run by its own runner."},
+                "test_through_lookup.py": {"class": "no_gateway_row", "reason": "Rows of the lookup."},
+                "other_real_gateway_test.py": dict(_ENTRY),
+                "test_through_helper.py": dict(_ENTRY),
             },
             "typescript": {
                 "listed-real-gateway.test.ts": dict(_ENTRY),
                 "through-lookup.test.ts": {"class": "no_gateway_row", "reason": "Rows of the lookup."},
+                "nested/deep-real-gateway.test.ts": {"class": "own_runner", "reason": "Run by its own runner."},
             },
         },
         "list_text": None,
@@ -358,6 +401,15 @@ def _defects() -> list[tuple[str, callable, str]]:
     def unlisted_deep(spec):
         del spec["list"]["python"]["live/test_deep.py"]
 
+    def unlisted_python_lookup(spec):
+        del spec["list"]["python"]["test_through_lookup.py"]
+
+    def unlisted_second_pattern(spec):
+        del spec["list"]["python"]["other_real_gateway_test.py"]
+
+    def unlisted_helper(spec):
+        del spec["list"]["python"]["test_through_helper.py"]
+
     def named_and_listed(spec):
         spec["list"]["python"]["test_named_real_gateway.py"] = dict(_ENTRY)
 
@@ -394,6 +446,9 @@ def _defects() -> list[tuple[str, callable, str]]:
     def unlisted_lookup(spec):
         del spec["list"]["typescript"]["through-lookup.test.ts"]
 
+    def unlisted_nested_typescript(spec):
+        del spec["list"]["typescript"]["nested/deep-real-gateway.test.ts"]
+
     def title_gone(spec):
         spec["check_cases"].append("does a thing no file holds")
 
@@ -429,6 +484,12 @@ def _defects() -> list[tuple[str, callable, str]]:
          "python: test_through_import.py reaches a gateway and is neither"),
         ("a Python file in a directory under the tests", unlisted_deep,
          "python: live/test_deep.py reaches a gateway and is neither"),
+        ("a Python file that imports the lookup", unlisted_python_lookup,
+         "python: test_through_lookup.py reaches a gateway and is neither"),
+        ("a Python test file by pytest's second pattern", unlisted_second_pattern,
+         "python: other_real_gateway_test.py reaches a gateway and is neither"),
+        ("a Python file that imports a helper of a test file that reaches a gateway", unlisted_helper,
+         "python: test_through_helper.py reaches a gateway and is neither"),
         ("a named file is still listed", named_and_listed,
          "python: test_named_real_gateway.py is a named case's file and is still listed"),
         ("a listed file does not exist", listed_and_gone, "python: test_gone.py is listed in scripts/sdk-gateway-rows.json and does not exist"),
@@ -437,6 +498,8 @@ def _defects() -> list[tuple[str, callable, str]]:
         ("an entry has an unknown class", unknown_class, "with the class 'later'"),
         ("an entry has no reason", no_reason, "typescript: listed-real-gateway.test.ts is listed in scripts/sdk-gateway-rows.json without a reason"),
         ("an entry has another key", extra_key, "must hold exactly `class` and `reason`"),
+        ("an entry that is not well formed does not list its file", extra_key,
+         "typescript: listed-real-gateway.test.ts reaches a gateway and is neither"),
         ("a Python named case is not a test of its file", case_not_defined,
          "python: test_named_real_gateway.py defines no test test_renamed_away"),
         ("a Python named file has no case", no_case, "python: test_named_real_gateway.py is in _GATEWAY_CASES with no case"),
@@ -447,6 +510,8 @@ def _defects() -> list[tuple[str, callable, str]]:
          "typescript: listed-real-gateway.test.ts reaches a gateway and is neither"),
         ("a TypeScript file that imports the lookup", unlisted_lookup,
          "typescript: through-lookup.test.ts reaches a gateway and is neither"),
+        ("a TypeScript file in a directory under the tests", unlisted_nested_typescript,
+         "typescript: nested/deep-real-gateway.test.ts reaches a gateway and is neither"),
         ("a TypeScript named case is a title of no file", title_gone,
          'typescript: no file of the gateway check holds a test titled "does a thing no file holds"'),
         ("a TypeScript named case is only a part of a title", title_only_in_part,
@@ -462,30 +527,41 @@ def _defects() -> list[tuple[str, callable, str]]:
     ]
 
 
+def _reported(root: Path) -> tuple[int, str, str]:
+    """What a run of the check does with the tree under `root`: its exit
+    status, what it prints, and what it prints to the error stream."""
+    printed, errors = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(printed), contextlib.redirect_stderr(errors):
+        status = report(root)
+    return status, printed.getvalue(), errors.getvalue()
+
+
 def selftest() -> int:
     failures = []
     with tempfile.TemporaryDirectory(prefix="meta-sdk-gateway-rows-") as scratch:
         root = Path(scratch) / "consistent"
         _write(root, _base())
-        problems, summary = check(root)
-        if problems:
-            failures.append(f"the consistent tree drew {len(problems)} report(s): {problems}")
+        status, printed, errors = _reported(root)
+        if status != 0 or errors:
+            failures.append(f"the consistent tree: the exit status is {status} and the reports are {errors!r}")
         expected = (
-            "Meta SDK gateway rows: python: 4 test files reach a gateway, 1 named with 1 cases, 3 listed "
-            "(1 own_runner, 2 not_named_yet); typescript: 3 test files reach a gateway, 1 named with 1 cases, "
-            "2 listed (1 no_gateway_row, 1 not_named_yet)"
+            "Meta SDK gateway rows: python: 7 test files reach a gateway, 1 named with 1 cases, 6 listed "
+            "(1 no_gateway_row, 1 own_runner, 4 not_named_yet); typescript: 4 test files reach a gateway, "
+            "1 named with 1 cases, 3 listed (1 no_gateway_row, 1 own_runner, 1 not_named_yet)\n"
         )
-        if summary != expected:
-            failures.append(f"the consistent tree's summary is {summary!r}")
+        if printed != expected:
+            failures.append(f"the consistent tree's summary is {printed!r}")
         defects = _defects()
-        for number, (name, change, report) in enumerate(defects):
+        for number, (name, change, piece) in enumerate(defects):
             spec = _base()
             change(spec)
             root = Path(scratch) / f"defect-{number}"
             _write(root, spec)
-            problems, _ = check(root)
-            if not any(report in problem for problem in problems):
-                failures.append(f"{name}: no report holds {report!r}; the reports were {problems}")
+            status, _, errors = _reported(root)
+            if status == 0:
+                failures.append(f"{name}: the exit status is 0")
+            if piece not in errors:
+                failures.append(f"{name}: no report holds {piece!r}; the reports were {errors!r}")
     for failure in failures:
         print(f"error: {failure}", file=sys.stderr)
     if failures:
@@ -494,16 +570,10 @@ def selftest() -> int:
     return 0
 
 
-def main(argv: list[str]) -> int:
-    parser = argparse.ArgumentParser(
-        description="Check that every Meta SDK test file that reaches a built rpc_gateway is a named case's "
-        f"file or is listed in meta/{LIST_NAME} with a class and a reason."
-    )
-    parser.add_argument("--selftest", action="store_true", help="run the check over trees with one defect each")
-    args = parser.parse_args(argv)
-    if args.selftest:
-        return selftest()
-    problems, summary = check(META)
+def report(meta: Path) -> int:
+    """Checks the tree under `meta`, prints its problems or its summary, and
+    returns the exit status of the check: 1 for a tree with a problem."""
+    problems, summary = check(meta)
     if problems:
         for problem in problems:
             print(f"error: {problem}", file=sys.stderr)
@@ -515,6 +585,16 @@ def main(argv: list[str]) -> int:
         return 1
     print(summary)
     return 0
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        description="Check that every Meta SDK test file that reaches a built rpc_gateway is a named case's "
+        f"file or is listed in meta/{LIST_NAME} with a class and a reason."
+    )
+    parser.add_argument("--selftest", action="store_true", help="run the check over trees with one defect each")
+    args = parser.parse_args(argv)
+    return selftest() if args.selftest else report(META)
 
 
 if __name__ == "__main__":

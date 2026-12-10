@@ -4555,6 +4555,225 @@ comms = true
         harness.teardown().await;
     }
 
+    /// A call whose maintenance turn completed and whose restoring rebuild
+    /// is refused: the host refuses the build the rebuild composes. The
+    /// member is the same member on the same session, with the threshold on
+    /// its seat, and the call answers the rebuild's failure at stage
+    /// `profile_restore`. The answer says the temporary threshold may still
+    /// be on the member, as the answer after a failed terminal does, and
+    /// the registry entry owes the removal: once the host composes builds
+    /// again, the next call takes the threshold off first and completes.
+    ///
+    /// RED when only the answer after a failed terminal names the
+    /// threshold: after a turn that completed, the message is the rebuild's
+    /// failure alone while the seat reads 256.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn compact_member_that_compacted_and_cannot_restore_says_the_threshold_may_remain() {
+        let harness = held_compaction_harness("operator-restore-refused-completed").await;
+        let caller = start_held_compaction_with_timeout(&harness, 30_000);
+        wait_for_held_compaction(&harness).await;
+        let before = harness
+            .identity_runtime
+            .status(&harness.identity)
+            .await
+            .expect("status");
+        // The first rebuild is done and the maintenance turn is held: from
+        // here the host refuses every build, the restoring rebuild's too.
+        harness
+            .identity_runtime
+            .set_agent_customizer(Some(Arc::new(RefusesBuilds)
+                as Arc<dyn crate::identity_first::contracts::AgentCustomizer>))
+            .await;
+        release_compaction_and_join(&harness).await;
+        let response = caller.await.expect("caller result");
+        let after = harness
+            .identity_runtime
+            .status(&harness.identity)
+            .await
+            .expect("status");
+        let data = &response["error"]["data"];
+        assert_eq!(
+            (
+                data["kind"].as_str(),
+                data["stage"].as_str(),
+                data["completion_type"].as_str(),
+                response["error"]["message"]
+                    .as_str()
+                    .is_some_and(|message| message
+                        .contains("the temporary threshold may still be on the member")),
+                harness.floors.get(&harness.identity).map(NonZeroU64::get),
+                harness.seat_threshold().await,
+                after.agent_runtime_id == before.agent_runtime_id,
+                after.session_id == before.session_id,
+            ),
+            (
+                Some("compact_member_rebuild_failed"),
+                Some("profile_restore"),
+                None,
+                true,
+                Some(256),
+                Some(256),
+                true,
+                true,
+            ),
+            "(kind, stage, completion type, whether the answer says the threshold may still be \
+             on the member, the registry's floor, the seat's threshold, the same member, the \
+             same session): {response:#}"
+        );
+
+        harness.identity_runtime.set_agent_customizer(None).await;
+        let later = compact_with_a_low_floor(&harness).await;
+        assert_eq!(
+            (
+                later["error"].is_null(),
+                harness.floors.get(&harness.identity).map(NonZeroU64::get),
+                harness.seat_threshold().await,
+            ),
+            (true, None, None),
+            "once the host composes builds again, the next call takes the earlier threshold \
+             off and completes: (no error, the registry's floor, the seat's threshold): \
+             {later:#}"
+        );
+        harness.teardown().await;
+    }
+
+    /// A reader of the maintenance turn's end that, once the turn has
+    /// ended, takes every place the mob's session service has before it
+    /// tells the call: the wake of the call's restoring rebuild then finds
+    /// no place, after the step that seats the member at its original
+    /// threshold was taken.
+    struct TakesEveryPlaceAtTheTerminal {
+        inner: Arc<meerkat_runtime::MeerkatMachine>,
+        harness: Arc<OperatorVerbHarness>,
+        places: tokio::sync::Mutex<Vec<meerkat_session::RuntimeContextAdmissionGuard>>,
+    }
+
+    #[async_trait::async_trait]
+    impl CompactCompletionObserver for TakesEveryPlaceAtTheTerminal {
+        async fn observe(
+            &self,
+            session_id: &meerkat_core::SessionId,
+            key: &str,
+            input_id: &mut Option<meerkat_core::lifecycle::InputId>,
+        ) -> Result<Option<meerkat_runtime::CompletionOutcome>, meerkat_runtime::RuntimeDriverError>
+        {
+            let outcome =
+                CompactCompletionObserver::observe(self.inner.as_ref(), session_id, key, input_id)
+                    .await?;
+            if outcome.is_some() {
+                let mut places = self.places.lock().await;
+                if places.is_empty() {
+                    *places = take_every_session_place(&self.harness).await;
+                }
+            }
+            Ok(outcome)
+        }
+    }
+
+    /// A definite failed terminal whose restoring rebuild seats the member
+    /// at its original threshold and then cannot wake it: every place the
+    /// mob's session service has is taken once the maintenance turn has
+    /// ended. The call answers the rebuild's failure at stage
+    /// `profile_restore` with the terminal's class. The threshold is off:
+    /// the registry entry is gone and the seat carries none, so the answer
+    /// does not say that it may still be on the member, and with a place
+    /// for the wake the next call is taken at once and completes.
+    ///
+    /// RED when every failed restoring rebuild is answered as a threshold
+    /// that may remain: the message names a threshold no seat carries.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn compact_member_whose_restoring_wake_fails_does_not_say_the_threshold_remains() {
+        let harness =
+            Arc::new(operator_verb_harness("worker:main", "operator-restore-wake-refused").await);
+        seed_a_long_conversation(&harness).await;
+        harness.fail_maintenance.store(true, Ordering::SeqCst);
+        let session_before = harness
+            .identity_runtime
+            .status(&harness.identity)
+            .await
+            .expect("the identity's status")
+            .session_id;
+        let inner = meerkat_mob::MobSessionService::acquire_runtime_adapter(
+            harness.concrete.as_ref(),
+            None,
+        )
+        .expect("acquire the operator fixture runtime owner")
+        .expect("persistent owner");
+        let observer = Arc::new(TakesEveryPlaceAtTheTerminal {
+            inner,
+            harness: Arc::clone(&harness),
+            places: tokio::sync::Mutex::new(Vec::new()),
+        });
+        let operation = CompactOperation {
+            ctx: harness.identity_ctx(),
+            identity: harness.identity.clone(),
+            expected_alias: None,
+            observer: Arc::clone(&observer) as Arc<dyn CompactCompletionObserver>,
+            admission: Arc::new(IdentityCompactionAdmission),
+            floors: harness.floors.clone(),
+            floor: NonZeroU64::new(256).expect("floor"),
+            timeout_ms: 30_000,
+            response_id: serde_json::json!(1),
+            operation_id: meerkat_core::SessionId::new().to_string(),
+        };
+        let (sender, _early) = tokio::sync::oneshot::channel();
+
+        let response = harness
+            .identity_runtime
+            .run_tracked_foreground(async move { Ok(operation.run(sender).await) })
+            .await
+            .expect("the call answers");
+
+        let places_taken = observer.places.lock().await.len();
+        let error = response.error.expect("the call answers a failure");
+        let message = error.message.clone();
+        let data = error.data.expect("the failure's data");
+        assert_eq!(
+            (
+                data["kind"].as_str(),
+                data["stage"].as_str(),
+                data["completion_type"].as_str(),
+                message.contains("the temporary threshold may still be on the member"),
+                harness.floors.get(&harness.identity).map(NonZeroU64::get),
+                harness.seat_threshold().await,
+                harness
+                    .identity_runtime
+                    .status(&harness.identity)
+                    .await
+                    .expect("the identity's status")
+                    .session_id
+                    == session_before,
+            ),
+            (
+                Some("compact_member_rebuild_failed"),
+                Some("profile_restore"),
+                Some("abandoned_with_error"),
+                false,
+                None,
+                None,
+                true,
+            ),
+            "(kind, stage, completion type, whether the answer says a threshold may still be on \
+             the member, the registry's floor, the seat's threshold, the same session), with \
+             {places_taken} places taken: {message}"
+        );
+
+        observer.places.lock().await.clear();
+        harness.fail_maintenance.store(false, Ordering::SeqCst);
+        let later = compact_with_a_low_floor(&harness).await;
+        assert_eq!(
+            (
+                later["error"].is_null(),
+                harness.floors.get(&harness.identity).map(NonZeroU64::get),
+                harness.seat_threshold().await,
+            ),
+            (true, None, None),
+            "with a place for the wake, the next call is taken at once and completes: (no \
+             error, the registry's floor, the seat's threshold): {later:#}"
+        );
+        harness.teardown().await;
+    }
+
     /// The identity pairs Core's roster holds wired, either directed half,
     /// read off the roster itself through each member's `agent_identity`
     /// label.
@@ -5387,6 +5606,117 @@ comms = true
             "(kind, stage, whether the answer says a threshold may still be on the member, the \
              registry's floor, the seat's threshold, the same session): {message}"
         );
+        harness.teardown().await;
+    }
+
+    /// An admission of the maintenance turn that lands on another session:
+    /// the identity is reset first, and the turn is then admitted to the
+    /// member the reset seated, whatever incarnation the call captured.
+    struct AdmitsOnTheSessionAResetLeft {
+        runtime: Arc<crate::identity_first::IdentityRuntime>,
+    }
+
+    #[async_trait::async_trait]
+    impl CompactAdmission for AdmitsOnTheSessionAResetLeft {
+        async fn dispatch(
+            &self,
+            runtime: &crate::identity_first::IdentityRuntime,
+            identity: &AgentIdentity,
+            _incarnation: &crate::identity_first::runtime::CapturedIncarnation,
+            input: &crate::identity_first::DispatchInput,
+        ) -> Result<
+            crate::identity_first::runtime::DispatchOutcome,
+            crate::identity_first::IdentityRuntimeError,
+        > {
+            self.runtime.reset_tracked(identity).await?;
+            runtime
+                .dispatch_with_expected_incarnation(identity, None, None, input)
+                .await
+        }
+    }
+
+    /// `meta/compact_member` whose maintenance turn is admitted on another
+    /// session than the one its first rebuild kept: the call answers
+    /// superseded at stage `dispatch` and rebuilds nothing. The member Core
+    /// holds is the fresh life a reset seated, without the threshold, so the
+    /// answer names no threshold and no entry is kept.
+    ///
+    /// The row pins the stage `dispatch` exit, which decides as the stage
+    /// `terminal` exit does. It passes on the commits before too: an
+    /// admission cannot be made to answer another session while Core holds
+    /// the member on the captured one, so the exit's other answer has no
+    /// row here.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn compact_member_admitted_on_another_session_answers_superseded_at_dispatch() {
+        let harness =
+            operator_verb_harness("worker:main", "operator-compact-dispatch-superseded").await;
+        seed_a_long_conversation(&harness).await;
+        let session_before = harness
+            .identity_runtime
+            .status(&harness.identity)
+            .await
+            .expect("the identity's status")
+            .session_id;
+        let observer = meerkat_mob::MobSessionService::acquire_runtime_adapter(
+            harness.concrete.as_ref(),
+            None,
+        )
+        .expect("acquire the operator fixture runtime owner")
+        .expect("persistent owner");
+        let operation = CompactOperation {
+            ctx: harness.identity_ctx(),
+            identity: harness.identity.clone(),
+            expected_alias: None,
+            observer,
+            admission: Arc::new(AdmitsOnTheSessionAResetLeft {
+                runtime: harness.identity_runtime.clone(),
+            }),
+            floors: harness.floors.clone(),
+            floor: NonZeroU64::new(256).expect("floor"),
+            timeout_ms: 30_000,
+            response_id: serde_json::json!(1),
+            operation_id: meerkat_core::SessionId::new().to_string(),
+        };
+        let (sender, _early) = tokio::sync::oneshot::channel();
+
+        let response = harness
+            .identity_runtime
+            .run_tracked_foreground(async move { Ok(operation.run(sender).await) })
+            .await
+            .expect("the call answers");
+
+        let error = response.error.expect("the call answers a failure");
+        let message = error.message.clone();
+        let data = error.data.expect("the failure's data");
+        assert_eq!(
+            (
+                data["kind"].as_str(),
+                data["stage"].as_str(),
+                message.contains("the temporary threshold may still be on the member"),
+                harness.floors.get(&harness.identity).map(NonZeroU64::get),
+                harness.seat_threshold().await,
+                harness
+                    .identity_runtime
+                    .status(&harness.identity)
+                    .await
+                    .expect("the identity's status")
+                    .session_id
+                    == session_before,
+            ),
+            (
+                Some("compact_member_superseded"),
+                Some("dispatch"),
+                false,
+                None,
+                None,
+                false,
+            ),
+            "(kind, stage, whether the answer says a threshold may still be on the member, the \
+             registry's floor, the seat's threshold, the same session): {message}"
+        );
+        harness
+            .wait_for_runtime_settled("the maintenance turn admitted on the reset's session")
+            .await;
         harness.teardown().await;
     }
 

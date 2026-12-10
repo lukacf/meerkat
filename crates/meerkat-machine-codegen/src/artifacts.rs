@@ -11178,6 +11178,85 @@ fn expr_uses_binding(expr: &Expr, name: &str) -> bool {
     }
 }
 
+/// Scheduling must know every free payload dependency. A helper may conceal
+/// dependencies or partial evaluation, so it ends the movable guard prefix.
+fn guard_dependencies_known(
+    expr: &Expr,
+    inputs: &BTreeSet<&str>,
+    locals: &BTreeSet<String>,
+) -> bool {
+    let known = |expr: &Expr| guard_dependencies_known(expr, inputs, locals);
+    match expr {
+        Expr::Binding(name) => inputs.contains(name.as_str()) || locals.contains(name),
+        Expr::Call { .. } => false,
+        Expr::FieldAccess { base, .. }
+        | Expr::EnumVariantIs { value: base, .. }
+        | Expr::EnumStringSetPayload { value: base, .. }
+        | Expr::Not(base)
+        | Expr::Some(base)
+        | Expr::Len(base)
+        | Expr::Head(base)
+        | Expr::MapKeys(base)
+        | Expr::SeqElements(base) => known(base),
+        Expr::Eq(a, b)
+        | Expr::Neq(a, b)
+        | Expr::Lt(a, b)
+        | Expr::Lte(a, b)
+        | Expr::Gt(a, b)
+        | Expr::Gte(a, b)
+        | Expr::Add(a, b)
+        | Expr::Sub(a, b)
+        | Expr::MapGet { map: a, key: b }
+        | Expr::MapValue { map: a, key: b }
+        | Expr::MapContainsKey { map: a, key: b }
+        | Expr::Contains {
+            collection: a,
+            value: b,
+        }
+        | Expr::Count {
+            collection: a,
+            value: b,
+        }
+        | Expr::SeqStartsWith { seq: a, prefix: b } => known(a) && known(b),
+        Expr::And(terms) | Expr::Or(terms) | Expr::SeqLiteral(terms) => terms.iter().all(known),
+        Expr::IfElse {
+            condition,
+            then_expr,
+            else_expr,
+        } => known(condition) && known(then_expr) && known(else_expr),
+        Expr::MapLiteral(entries) => entries
+            .iter()
+            .all(|(key, value)| known(key) && known(value)),
+        Expr::Quantified {
+            binding,
+            over,
+            body,
+            ..
+        } => {
+            let mut nested = locals.clone();
+            nested.insert(binding.clone());
+            known(over) && guard_dependencies_known(body, inputs, &nested)
+        }
+        Expr::Bool(_)
+        | Expr::U64(_)
+        | Expr::U64Max
+        | Expr::String(_)
+        | Expr::NamedVariant { .. }
+        | Expr::EmptySet
+        | Expr::EmptyMap
+        | Expr::CurrentPhase
+        | Expr::Phase(_)
+        | Expr::Field(_)
+        | Expr::Variant(_)
+        | Expr::None => true,
+    }
+}
+
+struct GuardPrefixCut {
+    guard_index: usize,
+    after_bindings: usize,
+}
+
 /// New global operators and diagnostic variables must also avoid local
 /// quantifier/loop binders: TLA rejects a binder that shadows a global name.
 fn reserve_expr_bindings(expr: &Expr, names: &mut BTreeSet<String>) {
@@ -11319,6 +11398,7 @@ struct ExclusivityNames {
     vars: String,
     spec: String,
     terminal: String,
+    guard_prefixes: BTreeMap<String, Vec<String>>,
 }
 
 fn fresh_tla_name(occupied: &mut BTreeSet<String>, base: &str) -> String {
@@ -11410,6 +11490,23 @@ impl ExclusivityNames {
         let vars = fresh_tla_name(&mut occupied, "exclusivity_vars");
         let spec = fresh_tla_name(&mut occupied, "ExclusivitySpec");
         let terminal = fresh_tla_name(&mut occupied, "ExclusivityTerminalStutter");
+        let guard_prefixes = schema
+            .transitions
+            .iter()
+            .map(|arm| {
+                (
+                    arm.name.as_str().to_owned(),
+                    (0..arm.guards.len())
+                        .map(|index| {
+                            fresh_tla_name(
+                                &mut occupied,
+                                &format!("GuardPrefix_{}_{index}", arm.name),
+                            )
+                        })
+                        .collect(),
+                )
+            })
+            .collect();
         Self {
             invariant,
             ambiguity_flag,
@@ -11421,6 +11518,7 @@ impl ExclusivityNames {
             vars,
             spec,
             terminal,
+            guard_prefixes,
         }
     }
 }
@@ -11434,6 +11532,10 @@ struct MachineTlaCompiler<'a> {
     phase_symbol: Option<String>,
     field_env_override: Option<BTreeMap<String, String>>,
     unchanged_frames: UnchangedFrameInterner,
+    /// Empty for checked-in/default models. Only the three-input admission
+    /// API populates this after resolving the actual finite domain closure.
+    guard_prefix_admitted: BTreeSet<String>,
+    guard_binding_orders: BTreeMap<String, Vec<String>>,
     /// Set when an ordering comparison renders through `OptionLt` /
     /// `OptionLe`; the module then defines them. Shared by every compiler
     /// that renders into the same module.
@@ -11451,6 +11553,8 @@ impl<'a> MachineTlaCompiler<'a> {
             phase_symbol: None,
             field_env_override: None,
             unchanged_frames: UnchangedFrameInterner::default(),
+            guard_prefix_admitted: BTreeSet::new(),
+            guard_binding_orders: BTreeMap::new(),
             option_order_used: Rc::default(),
         }
     }
@@ -11465,6 +11569,8 @@ impl<'a> MachineTlaCompiler<'a> {
             phase_symbol: None,
             field_env_override: None,
             unchanged_frames: UnchangedFrameInterner::default(),
+            guard_prefix_admitted: BTreeSet::new(),
+            guard_binding_orders: BTreeMap::new(),
             option_order_used: Rc::default(),
         }
     }
@@ -11843,13 +11949,13 @@ impl<'a> MachineTlaCompiler<'a> {
         &self,
         out: &mut String,
         next_name: &str,
-        actions: Option<&BTreeMap<String, String>>,
+        exclusivity: Option<&ExclusivityNames>,
         terminal_name: &str,
     ) -> Result<(), CompositionTlaError> {
         pushln!(out, "{next_name} ==");
         for transition in &self.schema.transitions {
-            let action_name = actions
-                .and_then(|names| names.get(transition.name.as_str()))
+            let action_name = exclusivity
+                .and_then(|names| names.actions.get(transition.name.as_str()))
                 .map(String::as_str)
                 .unwrap_or(transition.name.as_str());
             let call = if transition.on.bindings().is_empty() {
@@ -11871,6 +11977,7 @@ impl<'a> MachineTlaCompiler<'a> {
                     .collect::<BTreeMap<_, _>>();
                 let mut prefix = String::new();
                 let mut forced_domains = Vec::new();
+                let mut quantified_domains = Vec::new();
                 for binding in transition.on.bindings() {
                     let ty = binding_types.get(binding.as_str()).ok_or_else(|| {
                         CompositionTlaError::InvalidTlcModel {
@@ -11906,6 +12013,7 @@ impl<'a> MachineTlaCompiler<'a> {
                         .cloned()
                         .unwrap_or_else(|| binding.as_str().to_owned());
                     prefix.push_str(&format!("\\E {local} \\in {domain} : "));
+                    quantified_domains.push((local, domain));
                 }
                 if !forced_domains.is_empty() {
                     prefix.push_str(&format!("({}) /\\ ", forced_domains.join(" /\\ ")));
@@ -11939,7 +12047,49 @@ impl<'a> MachineTlaCompiler<'a> {
                     .map(|phase| format!("phase = {}", tla_string(phase)))
                     .collect::<Vec<_>>()
                     .join(" \\/ ");
-                if prefix.is_empty() || from_guard.is_empty() {
+                let cuts = exclusivity
+                    .map(|_| self.guard_prefix_cuts(transition))
+                    .unwrap_or_default();
+                if let Some(names) = exclusivity.filter(|_| !cuts.is_empty()) {
+                    if let Some(order) = self.guard_binding_orders.get(transition.name.as_str()) {
+                        let positions = order
+                            .iter()
+                            .enumerate()
+                            .map(|(index, binding)| (self.local_binding_name(binding), index))
+                            .collect::<BTreeMap<_, _>>();
+                        quantified_domains.sort_by_key(|(local, _)| positions[local]);
+                    }
+                    let mut early_bindings = binding_env.clone();
+                    for (name, value) in &forced_bool_literals {
+                        early_bindings.insert(name.clone(), tla_bool_literal(*value).to_owned());
+                    }
+                    let mut scheduled = String::new();
+                    for index in 0..=quantified_domains.len() {
+                        for cut in cuts.iter().filter(|cut| cut.after_bindings == index) {
+                            scheduled.push_str(&format!(
+                                "({}) /\\ ",
+                                self.guard_prefix_call(
+                                    transition,
+                                    cut.guard_index,
+                                    &early_bindings,
+                                    names,
+                                )
+                            ));
+                        }
+                        if let Some((local, domain)) = quantified_domains.get(index) {
+                            scheduled.push_str(&format!("\\E {local} \\in {domain} : "));
+                        }
+                    }
+                    if !forced_domains.is_empty() {
+                        scheduled.push_str(&format!("({}) /\\ ", forced_domains.join(" /\\ ")));
+                    }
+                    scheduled.push_str(&format!("{action_name}({args})"));
+
+                    // Admission proved these exact domains total and nonempty,
+                    // and every forced membership true. No runtime preflight
+                    // may reorder a partial-domain or partial-guard error.
+                    format!("({from_guard}) /\\ {scheduled}")
+                } else if prefix.is_empty() || from_guard.is_empty() {
                     format!("{prefix}{}({})", action_name, args)
                 } else {
                     format!("({from_guard}) /\\ {prefix}{}({})", action_name, args)
@@ -11953,6 +12103,83 @@ impl<'a> MachineTlaCompiler<'a> {
         pushln!(out);
 
         Ok(())
+    }
+
+    /// Only a contiguous original guard prefix may move. Its cumulative cut
+    /// keeps every earlier guard before every later guard for each tuple, even
+    /// when the independent quantifier domains use a different nesting order.
+    fn guard_prefix_cuts(&self, transition: &TransitionSchema) -> Vec<GuardPrefixCut> {
+        if transition.from.is_empty()
+            || !self
+                .guard_prefix_admitted
+                .contains(transition.name.as_str())
+        {
+            return Vec::new();
+        }
+        let binding_types = self.binding_type_map(transition);
+        let forced = transition_forced_bool_literals(transition, &binding_types);
+        let declared = transition
+            .on
+            .bindings()
+            .iter()
+            .filter(|binding| !forced.contains_key(binding.as_str()))
+            .map(ToString::to_string)
+            .collect::<Vec<_>>();
+        let quantified = self
+            .guard_binding_orders
+            .get(transition.name.as_str())
+            .unwrap_or(&declared);
+        let inputs = transition
+            .on
+            .bindings()
+            .iter()
+            .map(|binding| binding.as_str())
+            .collect::<BTreeSet<_>>();
+        let mut cuts = Vec::new();
+        let mut after_bindings = 0;
+        for (guard_index, guard) in transition.guards.iter().enumerate() {
+            if !guard_dependencies_known(&guard.expr, &inputs, &BTreeSet::new()) {
+                break;
+            }
+            for (index, binding) in quantified.iter().enumerate() {
+                if expr_uses_binding(&guard.expr, binding.as_str()) {
+                    after_bindings = after_bindings.max(index + 1);
+                }
+            }
+            if after_bindings >= quantified.len() {
+                break;
+            }
+            cuts.push(GuardPrefixCut {
+                guard_index,
+                after_bindings,
+            });
+        }
+        cuts
+    }
+
+    fn guard_prefix_call(
+        &self,
+        transition: &TransitionSchema,
+        guard_index: usize,
+        bindings: &BTreeMap<String, String>,
+        names: &ExclusivityNames,
+    ) -> String {
+        let args = transition
+            .on
+            .bindings()
+            .iter()
+            .filter(|binding| {
+                expr_uses_binding(&transition.guards[guard_index].expr, binding.as_str())
+            })
+            .map(|binding| bindings[binding.as_str()].as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let operator = &names.guard_prefixes[transition.name.as_str()][guard_index];
+        if args.is_empty() {
+            operator.clone()
+        } else {
+            format!("{operator}({args})")
+        }
     }
 
     fn render_exclusivity(&self, names: &ExclusivityNames) -> Result<String, CompositionTlaError> {
@@ -12095,7 +12322,7 @@ impl<'a> MachineTlaCompiler<'a> {
             );
             pushln!(&mut out);
         }
-        self.render_next(&mut out, &names.next, Some(&names.actions), &names.terminal)?;
+        self.render_next(&mut out, &names.next, Some(names), &names.terminal)?;
         self.render_exclusivity_invariant(&mut out, names);
         pushln!(
             &mut out,
@@ -13842,6 +14069,36 @@ impl<'a> MachineTlaCompiler<'a> {
                 )
             })
             .collect::<BTreeMap<String, _>>();
+        let env = self
+            .schema
+            .state
+            .fields
+            .iter()
+            .map(|field| {
+                (
+                    field.name.as_str().to_owned(),
+                    field.name.as_str().to_owned(),
+                )
+            })
+            .collect::<BTreeMap<String, _>>();
+        let cuts = self.guard_prefix_cuts(transition);
+        // The schedule and the full companion guard share this text. A
+        // post-generation mutation of a prefix cannot leave an intact copy
+        // silently vetoing the intended ambiguity witness.
+        for cut in &cuts {
+            pushln!(
+                out,
+                "{} == {}",
+                self.guard_prefix_call(transition, cut.guard_index, &binding_env, names),
+                self.render_guard(
+                    &transition.guards[cut.guard_index],
+                    &env,
+                    &binding_env,
+                    &binding_types,
+                )
+            );
+            pushln!(out);
+        }
         let guard_args = transition
             .on
             .bindings()
@@ -13875,26 +14132,21 @@ impl<'a> MachineTlaCompiler<'a> {
         };
         pushln!(out, "    /\\ {}", from_guard);
 
-        let env = self
-            .schema
-            .state
-            .fields
-            .iter()
-            .map(|field| {
-                (
-                    field.name.as_str().to_owned(),
-                    field.name.as_str().to_owned(),
+        for (index, guard) in transition.guards.iter().enumerate() {
+            if cuts.iter().any(|cut| cut.guard_index == index) {
+                pushln!(
+                    out,
+                    "    /\\ {}",
+                    self.guard_prefix_call(transition, index, &binding_env, names)
+                );
+            } else {
+                writeln!(
+                    out,
+                    "    /\\ {}",
+                    self.render_guard(guard, &env, &binding_env, &binding_types)
                 )
-            })
-            .collect::<BTreeMap<String, _>>();
-
-        for guard in &transition.guards {
-            writeln!(
-                out,
-                "    /\\ {}",
-                self.render_guard(guard, &env, &binding_env, &binding_types)
-            )
-            .expect("write to string");
+                .expect("write to string");
+            }
         }
 
         pushln!(out);

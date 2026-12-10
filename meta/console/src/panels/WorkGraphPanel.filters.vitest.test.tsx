@@ -628,7 +628,11 @@ describe("WorkGraph panel, the drawer when an item's dependencies open", () => {
     expect({ onCanvas: onCanvas(wide, "first13"), focus: focusedCard() }).toEqual({ onCanvas: true, focus: "first13" });
     fireEvent.click(wide.getByRole("button", { name: "Close details" }));
     fireEvent.click(wide.getByTestId("workgraph-view-toggle:tree"));
-  });
+    // A limit of its own. The row waits seven times, on real timers, for the
+    // Graph to move its cards and its view to a new picture's places (520 ms
+    // each, 3.6 s in all) and builds two panels of 34 items: 4.1 to 4.8 s as
+    // measured, and 5.2 s on a slow runner, against the suite's 5 s.
+  }, 15_000);
 
   it("hands the keyboard focus to the item's card when the drawer that held it gives way", async () => {
     const view = panel();

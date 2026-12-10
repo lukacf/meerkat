@@ -586,6 +586,30 @@ fn machine_workflow_red_ok_detects_missing_and_stale_generated_artifacts() {
         "composition model should be generated"
     );
 
+    // A changed optimized companion must require deliberate regeneration of
+    // its committed digest, even though the original model/companion are intact.
+    let optimized_manifest = dir
+        .path()
+        .join("specs/machines/runtime_delivery")
+        .join(guard_prefix_artifacts::MANIFEST_NAME);
+    let saved_manifest = fs::read(&optimized_manifest).expect("generated optimized manifest");
+    let mut changed_manifest: serde_json::Value =
+        serde_json::from_slice(&saved_manifest).expect("manifest JSON");
+    changed_manifest["deep"]["output_companion_sha256"] = "corrupt".into();
+    fs::write(
+        &optimized_manifest,
+        serde_json::to_vec_pretty(&changed_manifest).expect("JSON"),
+    )
+    .expect("corrupt only optimized expectation");
+    let changed = collect_drift_mismatches(dir.path(), &selection).expect("optimized drift");
+    assert!(
+        changed
+            .iter()
+            .any(|mismatch| mismatch.contains(optimized_manifest.to_str().expect("manifest path"))),
+        "optimized-only corruption must fail the real drift gate: {changed:#?}"
+    );
+    fs::write(&optimized_manifest, saved_manifest).expect("restore manifest");
+
     fs::write(&machine_model, "---- MODULE stale ----\n").expect("write stale model");
     let stale = collect_drift_mismatches(dir.path(), &selection).expect("stale drift");
     let stale = stale

@@ -1,0 +1,1402 @@
+{
+  "version": 1,
+  "schema": "WorkExchangeLifecycleMachine",
+  "ci": {
+    "requested_profile": "ci",
+    "admission_profile": "ci",
+    "disposition": "optimized",
+    "model_sha256": "0b995106598f56b8a36a873914c1e004f59a40009825f7ab971af85694ad7a92",
+    "config_sha256": "88ea8b4fa48f6409653fc6806e18b1e3b08c92e6c5bd2f04e8d1e35b3bb97508",
+    "incoming_companion_sha256": "8dd1f2451181142ee20c8d6da54ef42db7577925ab35a42e78b1c76f24eba555",
+    "output_companion_sha256": "bb3278a4f3328ea763b26d8c323726eb9459ff38d5bddd98e46a1e10d7acf645",
+    "admitted_transitions": {
+      "ApplyBeforeARead": [
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ApplyByACandidate": [
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ApplyOverUnreadable": [
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ApplyRecordsKeepNothing": [
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ApplyRollback": [
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ApplyRouteNotServedCandidate": [
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ApplyRouteNotServedIdle": [
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ApplyWithoutRevision": [
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "BeginApply": [
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "BeginLaunch": [
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ClassifyOfferAppliedDeclaring": [
+        "StringValues",
+        "StringValues",
+        "StringValues"
+      ],
+      "ClassifyOfferAppliedIdle": [
+        "StringValues",
+        "StringValues",
+        "StringValues"
+      ],
+      "ClassifyOfferAppliedMarked": [
+        "StringValues",
+        "StringValues",
+        "StringValues"
+      ],
+      "ClassifyOfferAppliedSettling": [
+        "StringValues",
+        "StringValues",
+        "StringValues"
+      ],
+      "ClassifyOfferAppliedUnresolved": [
+        "StringValues",
+        "StringValues",
+        "StringValues"
+      ],
+      "ClassifyOfferMayBeNamedDeclaring": [
+        "StringValues",
+        "StringValues",
+        "StringValues"
+      ],
+      "ClassifyOfferMayBeNamedIdle": [
+        "StringValues",
+        "StringValues",
+        "StringValues"
+      ],
+      "ClassifyOfferMayBeNamedMarked": [
+        "StringValues",
+        "StringValues",
+        "StringValues"
+      ],
+      "ClassifyOfferMayBeNamedSettling": [
+        "StringValues",
+        "StringValues",
+        "StringValues"
+      ],
+      "ClassifyOfferMayBeNamedUnresolved": [
+        "StringValues",
+        "StringValues",
+        "StringValues"
+      ],
+      "ClassifyOfferNotAppliedDeclaring": [
+        "StringValues",
+        "StringValues",
+        "StringValues"
+      ],
+      "ClassifyOfferNotAppliedIdle": [
+        "StringValues",
+        "StringValues",
+        "StringValues"
+      ],
+      "ClassifyOfferNotAppliedMarked": [
+        "StringValues",
+        "StringValues",
+        "StringValues"
+      ],
+      "ClassifyOfferNotAppliedSettling": [
+        "StringValues",
+        "StringValues",
+        "StringValues"
+      ],
+      "ClassifyOfferNotAppliedUnresolved": [
+        "StringValues",
+        "StringValues",
+        "StringValues"
+      ],
+      "ClassifyOfferNotDeclaredDeclaring": [
+        "StringValues",
+        "StringValues",
+        "StringValues"
+      ],
+      "ClassifyOfferNotDeclaredIdle": [
+        "StringValues",
+        "StringValues",
+        "StringValues"
+      ],
+      "ClassifyOfferNotDeclaredMarked": [
+        "StringValues",
+        "StringValues",
+        "StringValues"
+      ],
+      "ClassifyOfferNotDeclaredSettling": [
+        "StringValues",
+        "StringValues",
+        "StringValues"
+      ],
+      "ClassifyOfferNotDeclaredUnresolved": [
+        "StringValues",
+        "StringValues",
+        "StringValues"
+      ],
+      "ClassifyOfferNotKnownDeclaring": [
+        "StringValues",
+        "StringValues",
+        "StringValues"
+      ],
+      "ClassifyOfferNotKnownIdle": [
+        "StringValues",
+        "StringValues",
+        "StringValues"
+      ],
+      "ClassifyOfferNotKnownMarked": [
+        "StringValues",
+        "StringValues",
+        "StringValues"
+      ],
+      "ClassifyOfferNotKnownSettling": [
+        "StringValues",
+        "StringValues",
+        "StringValues"
+      ],
+      "ClassifyOfferNotKnownUnresolved": [
+        "StringValues",
+        "StringValues",
+        "StringValues"
+      ],
+      "ClassifyOfferOverNoTableDeclaring": [
+        "StringValues",
+        "StringValues",
+        "StringValues"
+      ],
+      "ClassifyOfferOverNoTableIdle": [
+        "StringValues",
+        "StringValues",
+        "StringValues"
+      ],
+      "ClassifyOfferOverNoTableMarked": [
+        "StringValues",
+        "StringValues",
+        "StringValues"
+      ],
+      "ClassifyOfferOverNoTableSettling": [
+        "StringValues",
+        "StringValues",
+        "StringValues"
+      ],
+      "ClassifyOfferOverNoTableUnresolved": [
+        "StringValues",
+        "StringValues",
+        "StringValues"
+      ],
+      "ClassifyOfferPinnedUnderAnotherTableDeclaring": [
+        "StringValues",
+        "StringValues",
+        "StringValues"
+      ],
+      "ClassifyOfferPinnedUnderAnotherTableIdle": [
+        "StringValues",
+        "StringValues",
+        "StringValues"
+      ],
+      "ClassifyOfferPinnedUnderAnotherTableMarked": [
+        "StringValues",
+        "StringValues",
+        "StringValues"
+      ],
+      "ClassifyOfferPinnedUnderAnotherTableSettling": [
+        "StringValues",
+        "StringValues",
+        "StringValues"
+      ],
+      "ClassifyOfferPinnedUnderAnotherTableUnresolved": [
+        "StringValues",
+        "StringValues",
+        "StringValues"
+      ],
+      "ClassifySeverMayBeAskedDeclaring": [
+        "StringValues",
+        "StringValues",
+        "0..2"
+      ],
+      "ClassifySeverMayBeAskedIdle": [
+        "StringValues",
+        "StringValues",
+        "0..2"
+      ],
+      "ClassifySeverMayBeAskedMarked": [
+        "StringValues",
+        "StringValues",
+        "0..2"
+      ],
+      "ClassifySeverMayBeAskedSettling": [
+        "StringValues",
+        "StringValues",
+        "0..2"
+      ],
+      "ClassifySeverMayBeAskedUnresolved": [
+        "StringValues",
+        "StringValues",
+        "0..2"
+      ],
+      "EndRecordRead": [
+        "0..2",
+        "BOOLEAN"
+      ],
+      "EndRecordReadCandidate": [
+        "0..2",
+        "BOOLEAN"
+      ],
+      "EndRecordReadUnreadable": [
+        "0..2",
+        "BOOLEAN"
+      ],
+      "EndRecordReadUnreadableCandidate": [
+        "0..2",
+        "BOOLEAN"
+      ],
+      "LaunchBeforeAReadCandidate": [
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "LaunchBeforeAReadIdle": [
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "LaunchByACandidate": [
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "LaunchOlderThanApplied": [
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "LaunchOverUnreadableCandidate": [
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "LaunchOverUnreadableIdle": [
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "LaunchRouteNotServed": [
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "LaunchRouteNotServedCandidate": [
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "LaunchTakenTwiceCandidate": [
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "LaunchTakenTwiceIdle": [
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "LaunchWithoutRevision": [
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "OpenCandidate": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "0..2"
+      ],
+      "OpenSpeaking": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "0..2"
+      ],
+      "SettleBeforeARead": [
+        "StringValues",
+        "WorkExchangeGraphReadingValues",
+        "WorkExchangeGraphReadingValues"
+      ],
+      "SettleHoldsOpenHalf": [
+        "StringValues",
+        "WorkExchangeGraphReadingValues",
+        "WorkExchangeGraphReadingValues"
+      ],
+      "SettleNoSuchRow": [
+        "StringValues",
+        "WorkExchangeGraphReadingValues",
+        "WorkExchangeGraphReadingValues"
+      ],
+      "SettleOverUnreadable": [
+        "StringValues",
+        "WorkExchangeGraphReadingValues",
+        "WorkExchangeGraphReadingValues"
+      ],
+      "SettleRecordsKeepNothing": [
+        "StringValues",
+        "WorkExchangeGraphReadingValues",
+        "WorkExchangeGraphReadingValues"
+      ],
+      "SettleWithdrawn": [
+        "StringValues",
+        "WorkExchangeGraphReadingValues",
+        "WorkExchangeGraphReadingValues"
+      ]
+    },
+    "domain_recipes": {
+      "cfg:StringValues": "{\"alpha\"}",
+      "cfg:WorkExchangeGraphReadingValues": "{\"HoldsOpen\", \"Clear\", \"GoneWithItsMob\"}",
+      "cfg:WorkExchangeOfferersValues": "{\"Members\", \"EveryMember\", \"ThePair\"}",
+      "cfg:WorkExchangeRowStandingValues": "{\"InForce\", \"Withdrawn\"}",
+      "cfg:WorkExchangeUsageValues": "{\"Offers\", \"CarriedBack\", \"CarriedIn\", \"Holds\"}",
+      "cfg:WorkExchangeWriteEndValues": "{\"OutcomeNotKnown\", \"NotWritten\"}"
+    },
+    "binding_orders": {
+      "ApplyBeforeARead": [
+        "revision"
+      ],
+      "ApplyByACandidate": [
+        "revision"
+      ],
+      "ApplyOverUnreadable": [
+        "revision"
+      ],
+      "ApplyRecordsKeepNothing": [
+        "revision"
+      ],
+      "ApplyRollback": [
+        "revision"
+      ],
+      "ApplyRouteNotServedCandidate": [
+        "revision"
+      ],
+      "ApplyRouteNotServedIdle": [
+        "revision"
+      ],
+      "ApplyWithoutRevision": [
+        "revision"
+      ],
+      "BeginApply": [
+        "revision"
+      ],
+      "BeginLaunch": [
+        "revision"
+      ],
+      "ClassifyOfferAppliedDeclaring": [
+        "mob",
+        "member_ref",
+        "name"
+      ],
+      "ClassifyOfferAppliedIdle": [
+        "mob",
+        "member_ref",
+        "name"
+      ],
+      "ClassifyOfferAppliedMarked": [
+        "mob",
+        "member_ref",
+        "name"
+      ],
+      "ClassifyOfferAppliedSettling": [
+        "mob",
+        "member_ref",
+        "name"
+      ],
+      "ClassifyOfferAppliedUnresolved": [
+        "mob",
+        "member_ref",
+        "name"
+      ],
+      "ClassifyOfferMayBeNamedDeclaring": [
+        "mob",
+        "member_ref",
+        "name"
+      ],
+      "ClassifyOfferMayBeNamedIdle": [
+        "mob",
+        "member_ref",
+        "name"
+      ],
+      "ClassifyOfferMayBeNamedMarked": [
+        "mob",
+        "member_ref",
+        "name"
+      ],
+      "ClassifyOfferMayBeNamedSettling": [
+        "mob",
+        "member_ref",
+        "name"
+      ],
+      "ClassifyOfferMayBeNamedUnresolved": [
+        "mob",
+        "member_ref",
+        "name"
+      ],
+      "ClassifyOfferNotAppliedDeclaring": [
+        "mob",
+        "member_ref",
+        "name"
+      ],
+      "ClassifyOfferNotAppliedIdle": [
+        "mob",
+        "member_ref",
+        "name"
+      ],
+      "ClassifyOfferNotAppliedMarked": [
+        "mob",
+        "member_ref",
+        "name"
+      ],
+      "ClassifyOfferNotAppliedSettling": [
+        "mob",
+        "member_ref",
+        "name"
+      ],
+      "ClassifyOfferNotAppliedUnresolved": [
+        "mob",
+        "member_ref",
+        "name"
+      ],
+      "ClassifyOfferNotDeclaredDeclaring": [
+        "mob",
+        "member_ref",
+        "name"
+      ],
+      "ClassifyOfferNotDeclaredIdle": [
+        "mob",
+        "member_ref",
+        "name"
+      ],
+      "ClassifyOfferNotDeclaredMarked": [
+        "mob",
+        "member_ref",
+        "name"
+      ],
+      "ClassifyOfferNotDeclaredSettling": [
+        "mob",
+        "member_ref",
+        "name"
+      ],
+      "ClassifyOfferNotDeclaredUnresolved": [
+        "mob",
+        "member_ref",
+        "name"
+      ],
+      "ClassifyOfferNotKnownDeclaring": [
+        "mob",
+        "name",
+        "member_ref"
+      ],
+      "ClassifyOfferNotKnownIdle": [
+        "mob",
+        "name",
+        "member_ref"
+      ],
+      "ClassifyOfferNotKnownMarked": [
+        "mob",
+        "name",
+        "member_ref"
+      ],
+      "ClassifyOfferNotKnownSettling": [
+        "mob",
+        "name",
+        "member_ref"
+      ],
+      "ClassifyOfferNotKnownUnresolved": [
+        "mob",
+        "name",
+        "member_ref"
+      ],
+      "ClassifyOfferOverNoTableDeclaring": [
+        "mob",
+        "name",
+        "member_ref"
+      ],
+      "ClassifyOfferOverNoTableIdle": [
+        "mob",
+        "name",
+        "member_ref"
+      ],
+      "ClassifyOfferOverNoTableMarked": [
+        "mob",
+        "name",
+        "member_ref"
+      ],
+      "ClassifyOfferOverNoTableSettling": [
+        "mob",
+        "name",
+        "member_ref"
+      ],
+      "ClassifyOfferOverNoTableUnresolved": [
+        "mob",
+        "name",
+        "member_ref"
+      ],
+      "ClassifyOfferPinnedUnderAnotherTableDeclaring": [
+        "mob",
+        "member_ref",
+        "name"
+      ],
+      "ClassifyOfferPinnedUnderAnotherTableIdle": [
+        "mob",
+        "member_ref",
+        "name"
+      ],
+      "ClassifyOfferPinnedUnderAnotherTableMarked": [
+        "mob",
+        "member_ref",
+        "name"
+      ],
+      "ClassifyOfferPinnedUnderAnotherTableSettling": [
+        "mob",
+        "member_ref",
+        "name"
+      ],
+      "ClassifyOfferPinnedUnderAnotherTableUnresolved": [
+        "mob",
+        "member_ref",
+        "name"
+      ],
+      "ClassifySeverMayBeAskedDeclaring": [
+        "row",
+        "pair",
+        "generation"
+      ],
+      "ClassifySeverMayBeAskedIdle": [
+        "row",
+        "pair",
+        "generation"
+      ],
+      "ClassifySeverMayBeAskedMarked": [
+        "row",
+        "pair",
+        "generation"
+      ],
+      "ClassifySeverMayBeAskedSettling": [
+        "row",
+        "pair",
+        "generation"
+      ],
+      "ClassifySeverMayBeAskedUnresolved": [
+        "row",
+        "pair",
+        "generation"
+      ],
+      "EndRecordRead": [
+        "revision"
+      ],
+      "EndRecordReadCandidate": [
+        "revision"
+      ],
+      "EndRecordReadUnreadable": [
+        "revision",
+        "readable"
+      ],
+      "EndRecordReadUnreadableCandidate": [
+        "revision",
+        "readable"
+      ],
+      "LaunchBeforeAReadCandidate": [
+        "revision"
+      ],
+      "LaunchBeforeAReadIdle": [
+        "revision"
+      ],
+      "LaunchByACandidate": [
+        "revision"
+      ],
+      "LaunchOlderThanApplied": [
+        "revision"
+      ],
+      "LaunchOverUnreadableCandidate": [
+        "revision"
+      ],
+      "LaunchOverUnreadableIdle": [
+        "revision"
+      ],
+      "LaunchRouteNotServed": [
+        "revision"
+      ],
+      "LaunchRouteNotServedCandidate": [
+        "revision"
+      ],
+      "LaunchTakenTwiceCandidate": [
+        "revision",
+        "another_gateways_row"
+      ],
+      "LaunchTakenTwiceIdle": [
+        "revision",
+        "another_gateways_row"
+      ],
+      "LaunchWithoutRevision": [
+        "revision"
+      ],
+      "OpenCandidate": [
+        "keeps_document",
+        "withdrawn_limit"
+      ],
+      "OpenSpeaking": [
+        "keeps_document",
+        "withdrawn_limit"
+      ],
+      "SettleBeforeARead": [
+        "row",
+        "sending_graph",
+        "receiving_graph"
+      ],
+      "SettleHoldsOpenHalf": [
+        "row",
+        "sending_graph",
+        "receiving_graph"
+      ],
+      "SettleNoSuchRow": [
+        "row",
+        "sending_graph",
+        "receiving_graph"
+      ],
+      "SettleOverUnreadable": [
+        "row",
+        "sending_graph",
+        "receiving_graph"
+      ],
+      "SettleRecordsKeepNothing": [
+        "row",
+        "sending_graph",
+        "receiving_graph"
+      ],
+      "SettleWithdrawn": [
+        "row",
+        "sending_graph",
+        "receiving_graph"
+      ]
+    }
+  },
+  "deep": {
+    "requested_profile": "deep",
+    "admission_profile": "deep",
+    "disposition": "optimized",
+    "model_sha256": "0b995106598f56b8a36a873914c1e004f59a40009825f7ab971af85694ad7a92",
+    "config_sha256": "1c701665460c317e0f39282b5209fb6118908bde171a56a8f5f71da0db07e424",
+    "incoming_companion_sha256": "8dd1f2451181142ee20c8d6da54ef42db7577925ab35a42e78b1c76f24eba555",
+    "output_companion_sha256": "bb3278a4f3328ea763b26d8c323726eb9459ff38d5bddd98e46a1e10d7acf645",
+    "admitted_transitions": {
+      "ApplyBeforeARead": [
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ApplyByACandidate": [
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ApplyOverUnreadable": [
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ApplyRecordsKeepNothing": [
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ApplyRollback": [
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ApplyRouteNotServedCandidate": [
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ApplyRouteNotServedIdle": [
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ApplyWithoutRevision": [
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "BeginApply": [
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "BeginLaunch": [
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ClassifyOfferAppliedDeclaring": [
+        "StringValues",
+        "StringValues",
+        "StringValues"
+      ],
+      "ClassifyOfferAppliedIdle": [
+        "StringValues",
+        "StringValues",
+        "StringValues"
+      ],
+      "ClassifyOfferAppliedMarked": [
+        "StringValues",
+        "StringValues",
+        "StringValues"
+      ],
+      "ClassifyOfferAppliedSettling": [
+        "StringValues",
+        "StringValues",
+        "StringValues"
+      ],
+      "ClassifyOfferAppliedUnresolved": [
+        "StringValues",
+        "StringValues",
+        "StringValues"
+      ],
+      "ClassifyOfferMayBeNamedDeclaring": [
+        "StringValues",
+        "StringValues",
+        "StringValues"
+      ],
+      "ClassifyOfferMayBeNamedIdle": [
+        "StringValues",
+        "StringValues",
+        "StringValues"
+      ],
+      "ClassifyOfferMayBeNamedMarked": [
+        "StringValues",
+        "StringValues",
+        "StringValues"
+      ],
+      "ClassifyOfferMayBeNamedSettling": [
+        "StringValues",
+        "StringValues",
+        "StringValues"
+      ],
+      "ClassifyOfferMayBeNamedUnresolved": [
+        "StringValues",
+        "StringValues",
+        "StringValues"
+      ],
+      "ClassifyOfferNotAppliedDeclaring": [
+        "StringValues",
+        "StringValues",
+        "StringValues"
+      ],
+      "ClassifyOfferNotAppliedIdle": [
+        "StringValues",
+        "StringValues",
+        "StringValues"
+      ],
+      "ClassifyOfferNotAppliedMarked": [
+        "StringValues",
+        "StringValues",
+        "StringValues"
+      ],
+      "ClassifyOfferNotAppliedSettling": [
+        "StringValues",
+        "StringValues",
+        "StringValues"
+      ],
+      "ClassifyOfferNotAppliedUnresolved": [
+        "StringValues",
+        "StringValues",
+        "StringValues"
+      ],
+      "ClassifyOfferNotDeclaredDeclaring": [
+        "StringValues",
+        "StringValues",
+        "StringValues"
+      ],
+      "ClassifyOfferNotDeclaredIdle": [
+        "StringValues",
+        "StringValues",
+        "StringValues"
+      ],
+      "ClassifyOfferNotDeclaredMarked": [
+        "StringValues",
+        "StringValues",
+        "StringValues"
+      ],
+      "ClassifyOfferNotDeclaredSettling": [
+        "StringValues",
+        "StringValues",
+        "StringValues"
+      ],
+      "ClassifyOfferNotDeclaredUnresolved": [
+        "StringValues",
+        "StringValues",
+        "StringValues"
+      ],
+      "ClassifyOfferNotKnownDeclaring": [
+        "StringValues",
+        "StringValues",
+        "StringValues"
+      ],
+      "ClassifyOfferNotKnownIdle": [
+        "StringValues",
+        "StringValues",
+        "StringValues"
+      ],
+      "ClassifyOfferNotKnownMarked": [
+        "StringValues",
+        "StringValues",
+        "StringValues"
+      ],
+      "ClassifyOfferNotKnownSettling": [
+        "StringValues",
+        "StringValues",
+        "StringValues"
+      ],
+      "ClassifyOfferNotKnownUnresolved": [
+        "StringValues",
+        "StringValues",
+        "StringValues"
+      ],
+      "ClassifyOfferOverNoTableDeclaring": [
+        "StringValues",
+        "StringValues",
+        "StringValues"
+      ],
+      "ClassifyOfferOverNoTableIdle": [
+        "StringValues",
+        "StringValues",
+        "StringValues"
+      ],
+      "ClassifyOfferOverNoTableMarked": [
+        "StringValues",
+        "StringValues",
+        "StringValues"
+      ],
+      "ClassifyOfferOverNoTableSettling": [
+        "StringValues",
+        "StringValues",
+        "StringValues"
+      ],
+      "ClassifyOfferOverNoTableUnresolved": [
+        "StringValues",
+        "StringValues",
+        "StringValues"
+      ],
+      "ClassifyOfferPinnedUnderAnotherTableDeclaring": [
+        "StringValues",
+        "StringValues",
+        "StringValues"
+      ],
+      "ClassifyOfferPinnedUnderAnotherTableIdle": [
+        "StringValues",
+        "StringValues",
+        "StringValues"
+      ],
+      "ClassifyOfferPinnedUnderAnotherTableMarked": [
+        "StringValues",
+        "StringValues",
+        "StringValues"
+      ],
+      "ClassifyOfferPinnedUnderAnotherTableSettling": [
+        "StringValues",
+        "StringValues",
+        "StringValues"
+      ],
+      "ClassifyOfferPinnedUnderAnotherTableUnresolved": [
+        "StringValues",
+        "StringValues",
+        "StringValues"
+      ],
+      "ClassifySeverMayBeAskedDeclaring": [
+        "StringValues",
+        "StringValues",
+        "0..2"
+      ],
+      "ClassifySeverMayBeAskedIdle": [
+        "StringValues",
+        "StringValues",
+        "0..2"
+      ],
+      "ClassifySeverMayBeAskedMarked": [
+        "StringValues",
+        "StringValues",
+        "0..2"
+      ],
+      "ClassifySeverMayBeAskedSettling": [
+        "StringValues",
+        "StringValues",
+        "0..2"
+      ],
+      "ClassifySeverMayBeAskedUnresolved": [
+        "StringValues",
+        "StringValues",
+        "0..2"
+      ],
+      "EndRecordRead": [
+        "0..2",
+        "BOOLEAN"
+      ],
+      "EndRecordReadCandidate": [
+        "0..2",
+        "BOOLEAN"
+      ],
+      "EndRecordReadUnreadable": [
+        "0..2",
+        "BOOLEAN"
+      ],
+      "EndRecordReadUnreadableCandidate": [
+        "0..2",
+        "BOOLEAN"
+      ],
+      "LaunchBeforeAReadCandidate": [
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "LaunchBeforeAReadIdle": [
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "LaunchByACandidate": [
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "LaunchOlderThanApplied": [
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "LaunchOverUnreadableCandidate": [
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "LaunchOverUnreadableIdle": [
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "LaunchRouteNotServed": [
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "LaunchRouteNotServedCandidate": [
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "LaunchTakenTwiceCandidate": [
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "LaunchTakenTwiceIdle": [
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "LaunchWithoutRevision": [
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "OpenCandidate": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "0..2"
+      ],
+      "OpenSpeaking": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "0..2"
+      ],
+      "SettleBeforeARead": [
+        "StringValues",
+        "WorkExchangeGraphReadingValues",
+        "WorkExchangeGraphReadingValues"
+      ],
+      "SettleHoldsOpenHalf": [
+        "StringValues",
+        "WorkExchangeGraphReadingValues",
+        "WorkExchangeGraphReadingValues"
+      ],
+      "SettleNoSuchRow": [
+        "StringValues",
+        "WorkExchangeGraphReadingValues",
+        "WorkExchangeGraphReadingValues"
+      ],
+      "SettleOverUnreadable": [
+        "StringValues",
+        "WorkExchangeGraphReadingValues",
+        "WorkExchangeGraphReadingValues"
+      ],
+      "SettleRecordsKeepNothing": [
+        "StringValues",
+        "WorkExchangeGraphReadingValues",
+        "WorkExchangeGraphReadingValues"
+      ],
+      "SettleWithdrawn": [
+        "StringValues",
+        "WorkExchangeGraphReadingValues",
+        "WorkExchangeGraphReadingValues"
+      ]
+    },
+    "domain_recipes": {
+      "cfg:StringValues": "{\"alpha\", \"beta\"}",
+      "cfg:WorkExchangeGraphReadingValues": "{\"HoldsOpen\", \"Clear\", \"GoneWithItsMob\"}",
+      "cfg:WorkExchangeOfferersValues": "{\"Members\", \"EveryMember\", \"ThePair\"}",
+      "cfg:WorkExchangeRowStandingValues": "{\"InForce\", \"Withdrawn\"}",
+      "cfg:WorkExchangeUsageValues": "{\"Offers\", \"CarriedBack\", \"CarriedIn\", \"Holds\"}",
+      "cfg:WorkExchangeWriteEndValues": "{\"OutcomeNotKnown\", \"NotWritten\"}"
+    },
+    "binding_orders": {
+      "ApplyBeforeARead": [
+        "revision"
+      ],
+      "ApplyByACandidate": [
+        "revision"
+      ],
+      "ApplyOverUnreadable": [
+        "revision"
+      ],
+      "ApplyRecordsKeepNothing": [
+        "revision"
+      ],
+      "ApplyRollback": [
+        "revision"
+      ],
+      "ApplyRouteNotServedCandidate": [
+        "revision"
+      ],
+      "ApplyRouteNotServedIdle": [
+        "revision"
+      ],
+      "ApplyWithoutRevision": [
+        "revision"
+      ],
+      "BeginApply": [
+        "revision"
+      ],
+      "BeginLaunch": [
+        "revision"
+      ],
+      "ClassifyOfferAppliedDeclaring": [
+        "mob",
+        "member_ref",
+        "name"
+      ],
+      "ClassifyOfferAppliedIdle": [
+        "mob",
+        "member_ref",
+        "name"
+      ],
+      "ClassifyOfferAppliedMarked": [
+        "mob",
+        "member_ref",
+        "name"
+      ],
+      "ClassifyOfferAppliedSettling": [
+        "mob",
+        "member_ref",
+        "name"
+      ],
+      "ClassifyOfferAppliedUnresolved": [
+        "mob",
+        "member_ref",
+        "name"
+      ],
+      "ClassifyOfferMayBeNamedDeclaring": [
+        "mob",
+        "member_ref",
+        "name"
+      ],
+      "ClassifyOfferMayBeNamedIdle": [
+        "mob",
+        "member_ref",
+        "name"
+      ],
+      "ClassifyOfferMayBeNamedMarked": [
+        "mob",
+        "member_ref",
+        "name"
+      ],
+      "ClassifyOfferMayBeNamedSettling": [
+        "mob",
+        "member_ref",
+        "name"
+      ],
+      "ClassifyOfferMayBeNamedUnresolved": [
+        "mob",
+        "member_ref",
+        "name"
+      ],
+      "ClassifyOfferNotAppliedDeclaring": [
+        "mob",
+        "member_ref",
+        "name"
+      ],
+      "ClassifyOfferNotAppliedIdle": [
+        "mob",
+        "member_ref",
+        "name"
+      ],
+      "ClassifyOfferNotAppliedMarked": [
+        "mob",
+        "member_ref",
+        "name"
+      ],
+      "ClassifyOfferNotAppliedSettling": [
+        "mob",
+        "member_ref",
+        "name"
+      ],
+      "ClassifyOfferNotAppliedUnresolved": [
+        "mob",
+        "member_ref",
+        "name"
+      ],
+      "ClassifyOfferNotDeclaredDeclaring": [
+        "mob",
+        "member_ref",
+        "name"
+      ],
+      "ClassifyOfferNotDeclaredIdle": [
+        "mob",
+        "member_ref",
+        "name"
+      ],
+      "ClassifyOfferNotDeclaredMarked": [
+        "mob",
+        "member_ref",
+        "name"
+      ],
+      "ClassifyOfferNotDeclaredSettling": [
+        "mob",
+        "member_ref",
+        "name"
+      ],
+      "ClassifyOfferNotDeclaredUnresolved": [
+        "mob",
+        "member_ref",
+        "name"
+      ],
+      "ClassifyOfferNotKnownDeclaring": [
+        "mob",
+        "name",
+        "member_ref"
+      ],
+      "ClassifyOfferNotKnownIdle": [
+        "mob",
+        "name",
+        "member_ref"
+      ],
+      "ClassifyOfferNotKnownMarked": [
+        "mob",
+        "name",
+        "member_ref"
+      ],
+      "ClassifyOfferNotKnownSettling": [
+        "mob",
+        "name",
+        "member_ref"
+      ],
+      "ClassifyOfferNotKnownUnresolved": [
+        "mob",
+        "name",
+        "member_ref"
+      ],
+      "ClassifyOfferOverNoTableDeclaring": [
+        "mob",
+        "name",
+        "member_ref"
+      ],
+      "ClassifyOfferOverNoTableIdle": [
+        "mob",
+        "name",
+        "member_ref"
+      ],
+      "ClassifyOfferOverNoTableMarked": [
+        "mob",
+        "name",
+        "member_ref"
+      ],
+      "ClassifyOfferOverNoTableSettling": [
+        "mob",
+        "name",
+        "member_ref"
+      ],
+      "ClassifyOfferOverNoTableUnresolved": [
+        "mob",
+        "name",
+        "member_ref"
+      ],
+      "ClassifyOfferPinnedUnderAnotherTableDeclaring": [
+        "mob",
+        "member_ref",
+        "name"
+      ],
+      "ClassifyOfferPinnedUnderAnotherTableIdle": [
+        "mob",
+        "member_ref",
+        "name"
+      ],
+      "ClassifyOfferPinnedUnderAnotherTableMarked": [
+        "mob",
+        "member_ref",
+        "name"
+      ],
+      "ClassifyOfferPinnedUnderAnotherTableSettling": [
+        "mob",
+        "member_ref",
+        "name"
+      ],
+      "ClassifyOfferPinnedUnderAnotherTableUnresolved": [
+        "mob",
+        "member_ref",
+        "name"
+      ],
+      "ClassifySeverMayBeAskedDeclaring": [
+        "row",
+        "pair",
+        "generation"
+      ],
+      "ClassifySeverMayBeAskedIdle": [
+        "row",
+        "pair",
+        "generation"
+      ],
+      "ClassifySeverMayBeAskedMarked": [
+        "row",
+        "pair",
+        "generation"
+      ],
+      "ClassifySeverMayBeAskedSettling": [
+        "row",
+        "pair",
+        "generation"
+      ],
+      "ClassifySeverMayBeAskedUnresolved": [
+        "row",
+        "pair",
+        "generation"
+      ],
+      "EndRecordRead": [
+        "revision"
+      ],
+      "EndRecordReadCandidate": [
+        "revision"
+      ],
+      "EndRecordReadUnreadable": [
+        "revision",
+        "readable"
+      ],
+      "EndRecordReadUnreadableCandidate": [
+        "revision",
+        "readable"
+      ],
+      "LaunchBeforeAReadCandidate": [
+        "revision"
+      ],
+      "LaunchBeforeAReadIdle": [
+        "revision"
+      ],
+      "LaunchByACandidate": [
+        "revision"
+      ],
+      "LaunchOlderThanApplied": [
+        "revision"
+      ],
+      "LaunchOverUnreadableCandidate": [
+        "revision"
+      ],
+      "LaunchOverUnreadableIdle": [
+        "revision"
+      ],
+      "LaunchRouteNotServed": [
+        "revision"
+      ],
+      "LaunchRouteNotServedCandidate": [
+        "revision"
+      ],
+      "LaunchTakenTwiceCandidate": [
+        "revision",
+        "another_gateways_row"
+      ],
+      "LaunchTakenTwiceIdle": [
+        "revision",
+        "another_gateways_row"
+      ],
+      "LaunchWithoutRevision": [
+        "revision"
+      ],
+      "OpenCandidate": [
+        "keeps_document",
+        "withdrawn_limit"
+      ],
+      "OpenSpeaking": [
+        "keeps_document",
+        "withdrawn_limit"
+      ],
+      "SettleBeforeARead": [
+        "row",
+        "sending_graph",
+        "receiving_graph"
+      ],
+      "SettleHoldsOpenHalf": [
+        "row",
+        "sending_graph",
+        "receiving_graph"
+      ],
+      "SettleNoSuchRow": [
+        "row",
+        "sending_graph",
+        "receiving_graph"
+      ],
+      "SettleOverUnreadable": [
+        "row",
+        "sending_graph",
+        "receiving_graph"
+      ],
+      "SettleRecordsKeepNothing": [
+        "row",
+        "sending_graph",
+        "receiving_graph"
+      ],
+      "SettleWithdrawn": [
+        "row",
+        "sending_graph",
+        "receiving_graph"
+      ]
+    }
+  }
+}

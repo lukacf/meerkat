@@ -44,6 +44,21 @@ filegroup(
 
 
 
+exports_files(
+
+    [
+        "src/artifacts.rs",
+        "src/render.rs",
+    ],
+
+    visibility = [
+        "//crates/xtask:__pkg__",
+    ],
+
+)
+
+
+
 rust_library(
     name = "meerkat_machine_codegen",
     aliases = aliases(package_name = "crates/meerkat-machine-codegen"),

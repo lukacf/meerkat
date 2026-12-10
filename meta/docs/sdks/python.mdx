@@ -1012,7 +1012,7 @@ for the affected releases and what to do.
 
 ### Token usage on completion events
 
-The typed `usage` fields below are on main, after Meta 0.9.21. The 0.9.21 SDK does not expose them on its typed completion events, even when the gateway sends `usage` on the wire.
+The typed `usage` fields below are in Meta 0.9.22. The 0.9.21 SDK does not expose them on its typed completion events, even when the gateway sends `usage` on the wire.
 
 `RunCompleted.usage` is the session's total to date, not this run's share,
 and `TurnCompleted.usage` is one model call's counters. Both are typed, so a
@@ -1802,7 +1802,7 @@ rt = await (
 | `.console_auth_required(required)` | Set `runtime_options.console_require_app_auth`; `False` is the explicit opt-out from the fail-closed console default (see [Console access](#console-access)) |
 | `.console_read_only(read_only=True)` | View-only console: mutating console RPCs are denied and omitted from capabilities |
 | `.console_list_nested_mobs(listed)` | After 0.9.17. Set `runtime_options.console_list_nested_mobs`; `False` hides the mobs nested under the gateway's mob, and their members, on every console read (the default lists them) |
-| `.console_log(retention_ms=N)` | After 0.9.21. Set `runtime_options.console_log.retention_ms`: the gateway removes the console log's frames older than `N` milliseconds (at least 3600000, one hour) and keeps send records, private replies, agent lifecycle records and app locators however old. Without the call the log keeps every frame. See [Console log retention](/reference/configuration#console-log-retention) |
+| `.console_log(retention_ms=N)` | In 0.9.22. Set `runtime_options.console_log.retention_ms`: the gateway removes the console log's frames older than `N` milliseconds (at least 3600000, one hour) and keeps send records, private replies, agent lifecycle records and app locators however old. Without the call the log keeps every frame. See [Console log retention](/reference/configuration#console-log-retention) |
 | `.console_fetch_timeout_ms(ms)` | Bundled-console JSON fetch timeout override (positive integer) |
 | `.console_config(path)` | Console UI TOML (`ConsoleUiConfig`) forwarded as `runtime_options.console_config_path` |
 | `.fork_instruction_policy(policy)` | What a fork of a member with activated instructions does with them, forwarded as `runtime_options.fork_instruction_policy`: `"require_explicit_activation"` (the default when unset), `"reactivate_inherited"` or `"refuse"`. Another value raises `ValueError`. See [Fork instruction policy](/reference/configuration#fork-instruction-policy) |
@@ -1886,11 +1886,11 @@ serializes them to the gateway wire contract. Automatic injection defaults to a
 write limit is `.agent_memory(steward={"enabled": True, "write_scopes": "identity"})`
 (`"all"`, `"identity"` or `"own_identity"`); see
 [Where the memory steward writes](/concepts/memory#where-the-memory-steward-writes).
-On main after 0.9.21, a deployment's guidance to a memory stage is
+In 0.9.22, a deployment's guidance to a memory stage is
 `.agent_memory(distiller={"enabled": True, "guidance": "..."})`, and the same
 key in `steward`; see
 [Deployment guidance for the distiller and the steward](/concepts/memory#deployment-guidance-for-the-distiller-and-the-steward).
-On main after 0.9.21, who decides the steward's promotion gates and how long
+In 0.9.22, who decides the steward's promotion gates and how long
 one stays open is
 `.agent_memory(steward={"promotion_gate": {"requested_approver": "archivist", "approval_timeout_ms": 1_800_000}})`;
 `handle.pending_agent_memory_promotions()` lists the promotions that wait with
@@ -3089,9 +3089,9 @@ Most apps should use `send`, `subscribe_agent`/`subscribe_mob`, and `status`/`re
 | `forget_agent_memory(identity, memory_id)` | `AgentMemoryForgetResult` | Withdraw a record from the agent: it is no longer recalled, injected or listed. Not an erasure: the bundled store keeps the record's text until it is purged with `purge_agent_memory`, a call of its own that a release before it does not have (see [`meta/agent_memory/forget`](/api/rpc#meta%2Fagent_memory%2Fforget)) |
 | `forget_agent_memory_in_scope(scope_kind, memory_id, scope_key=...)` | `AgentMemoryForgetResult` | Retire a record of a shared scope (`"mob"` with the mob id as `scope_key`, or `"realm"`) |
 | `purge_agent_memory(scope_kind, memory_id, scope_key=...)` | `AgentMemoryPurgeResult` | Blank the content of a retired record and of the earlier versions it replaced (`"identity"`, `"mob"` or `"realm"`) |
-| `list_agent_memory_verdicts(identity, *, cursor, limit, realm)` | `AgentMemoryVerdictsPage` | On main after 0.9.21. One page of the identity's records under an open usage-audit verdict, each whole with its usage figures and its open verdicts; pass `next_cursor` back as `cursor` to read on (see [Usage-audit verdicts](/concepts/memory#usage-audit-verdicts)) |
-| `keep_agent_memory(identity, record_id, *, reason, resolver, realm)` | `AgentMemoryKeepResult` | On main after 0.9.21. Answer that a record is kept, with a reason: settles its open verdicts, recorded as the application's or, with `resolver="member"`, as the identity's. A keep recorded as the identity's is not applied while what that identity writes is held for review: `kept` is `False`, nothing is settled and `not_applied` (`AgentMemoryKeepNotApplied`: `kind`, `reason`) says why. `kind` is `"writes_held"`; the kinds may grow, and a keep with a `kind` you do not know was not applied either |
-| `pending_agent_memory_promotions(*, realm)` | `list[PendingMemoryPromotion]` | On main after 0.9.21. List the promotions into shared memory that wait on a gate, each with the gate (`requested_approver`, `deadline_at_ms`), the steward's rationale and the source whole. The texts are untrusted content: show them as data (see [Promotion gates](/concepts/memory#promotion-gates)) |
+| `list_agent_memory_verdicts(identity, *, cursor, limit, realm)` | `AgentMemoryVerdictsPage` | In 0.9.22. One page of the identity's records under an open usage-audit verdict, each whole with its usage figures and its open verdicts; pass `next_cursor` back as `cursor` to read on (see [Usage-audit verdicts](/concepts/memory#usage-audit-verdicts)) |
+| `keep_agent_memory(identity, record_id, *, reason, resolver, realm)` | `AgentMemoryKeepResult` | In 0.9.22. Answer that a record is kept, with a reason: settles its open verdicts, recorded as the application's or, with `resolver="member"`, as the identity's. A keep recorded as the identity's is not applied while what that identity writes is held for review: `kept` is `False`, nothing is settled and `not_applied` (`AgentMemoryKeepNotApplied`: `kind`, `reason`) says why. `kind` is `"writes_held"`; the kinds may grow, and a keep with a `kind` you do not know was not applied either |
+| `pending_agent_memory_promotions(*, realm)` | `list[PendingMemoryPromotion]` | In 0.9.22. List the promotions into shared memory that wait on a gate, each with the gate (`requested_approver`, `deadline_at_ms`), the steward's rationale and the source whole. The texts are untrusted content: show them as data (see [Promotion gates](/concepts/memory#promotion-gates)) |
 | `memory_stores()` | `list[MemoryStoreInfo]` | List available memory stores |
 | `memory_index(...)` | `MemoryIndexResult` | Index an operational memory assertion |
 

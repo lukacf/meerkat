@@ -87,6 +87,12 @@ them.
   the rescheduled companion, and failed checks retain exact inputs for
   reproduction.
 
+- `meerkat-runtime`: mark the recovery fault-injection types
+  `RecoveryCandidateObservation` and `RecoveryCandidateHook` with `#[doc(hidden)]`.
+  These internal test-support helpers were introduced on main by #3526 and are
+  absent from published 0.9.22. Rust accessibility, fields, method signatures
+  and callback behavior are unchanged.
+
 - Finite-routing persistence tests replay captured fixtures without waiting
   for a host lease to expire, preserving the existing recovery checks.
 

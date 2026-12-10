@@ -125,6 +125,14 @@ them.
 
 ### Added
 
+- `meerkat-machine-schema` adds `Hash`, `Serialize`, and `Deserialize` to
+  `TypeRef`, adds `Serialize` and `Deserialize` to the catalog types
+  `Provider`, `AuthBindingRef`, `SessionLlmIdentity`,
+  `SessionToolVisibilityState`, `SessionLlmCapabilitySurface`, and
+  `SessionToolVisibilityDelta`, moves `serde_json` into normal dependencies
+  and adds `sha2`, and lets `MachineSchema::validate` accept a type-checked
+  set-valued CI sample for a set-typed input.
+
 - One controller restart is exercised with two recoveries at once: a turn
   pending on a member host that lost its outcome record, and an agent record
   of a later form in the controller's identity store. A new `meerkat-mob`

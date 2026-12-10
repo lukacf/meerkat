@@ -47,34 +47,8 @@ impl MachineProductionOwnerRelation {
 
 /// The legacy schema projection, including the released String-backed carriers.
 pub fn canonical_machine_schemas() -> Vec<MachineSchema> {
-    std::iter::once(dsl::dsl_meerkat_machine())
-        .chain(remaining_canonical_machine_schemas())
-        .collect()
-}
-
-/// Explicit structural records over the same canonical transition definitions.
-#[allow(clippy::expect_used)]
-pub fn canonical_typed_machine_schemas() -> Vec<crate::TypedMachineSchema> {
-    std::iter::once(dsl::dsl_typed_meerkat_machine())
-        .chain(
-            remaining_canonical_machine_schemas()
-                .into_iter()
-                .map(|schema| {
-                    crate::TypedMachineSchema::try_new(schema, crate::TypedRecordMetadata::new())
-                        .expect("canonical schema is valid")
-                }),
-        )
-        .collect()
-}
-
-#[allow(clippy::expect_used)]
-pub fn canonical_typed_machine_catalog() -> crate::TypedMachineCatalog {
-    crate::TypedMachineCatalog::try_new(canonical_typed_machine_schemas())
-        .expect("canonical typed catalog is valid")
-}
-
-fn remaining_canonical_machine_schemas() -> Vec<MachineSchema> {
     vec![
+        dsl::dsl_meerkat_machine(),
         dsl::dsl_mob_machine(),
         dsl::dsl_schedule_lifecycle_machine(),
         dsl::dsl_occurrence_lifecycle_machine(),
@@ -104,6 +78,28 @@ fn remaining_canonical_machine_schemas() -> Vec<MachineSchema> {
         dsl::dsl_work_exchange_lifecycle_machine(),
         dsl::dsl_work_declared_rows_lifecycle_machine(),
     ]
+}
+
+/// Explicit structural records over the same canonical transition definitions.
+#[allow(clippy::expect_used)]
+pub fn canonical_typed_machine_schemas() -> Vec<crate::TypedMachineSchema> {
+    std::iter::once(dsl::dsl_typed_meerkat_machine())
+        .chain(
+            canonical_machine_schemas()
+                .into_iter()
+                .skip(1)
+                .map(|schema| {
+                    crate::TypedMachineSchema::try_new(schema, crate::TypedRecordMetadata::new())
+                        .expect("canonical schema is valid")
+                }),
+        )
+        .collect()
+}
+
+#[allow(clippy::expect_used)]
+pub fn canonical_typed_machine_catalog() -> crate::TypedMachineCatalog {
+    crate::TypedMachineCatalog::try_new(canonical_typed_machine_schemas())
+        .expect("canonical typed catalog is valid")
 }
 
 pub fn canonical_composition_schemas() -> Vec<CompositionSchema> {

@@ -1441,11 +1441,15 @@ async fn the_second_word_leaves_out_the_members_a_session_seats_in_every_phase()
         .expect("the other mob's member retires");
     let retiring = scene
         .observed_when("busy by a member being retired", |observed| {
-            // The wait before this one already saw `member_work == 1` (the
-            // session's own operation), so that count alone does not tell
-            // the two states apart: wait for the one this row is about,
-            // where the only work is the retiring member.
-            observed.accounted.member_work == 1 && observed.accounted.member_work_seating_only == 1
+            // The end of the session's own operation above wakes the
+            // session, and while that short run lasts the session has work
+            // of its own; an observation whose two passes straddle the
+            // run's start or end is unstable. Wait for the settled state
+            // this step asserts: the only work is the retiring member, and
+            // the second word stands idle.
+            observed.accounted.member_work == 1
+                && observed.accounted.member_work_seating_only == 1
+                && observed.without_seated_members(0).standing() == MobStanding::Idle
         })
         .await;
     eprintln!("ROW a member being retired: {}", words(&retiring));

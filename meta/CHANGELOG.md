@@ -137,9 +137,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Forge: a start that Forge runs follows the steps the application reports
   (an application built by this Forge reports them, and Forge shows them)
   and ends after 240 seconds without a step or 1,200 seconds in all, where
-  every start had 240 seconds in all; an application that reports no step,
-  and a package started from a terminal by its own commands, keep that one
-  limit. From `Starting the agent runtime.` to `The agent runtime is ready.`
+  every start had 240 seconds in all; an application that reports no step
+  keeps that one limit.
+  From `Starting the agent runtime.` to `The agent runtime is ready.`
   only the 1,200 seconds apply, because a restart that restores agents
   which were in the middle of a run is silent for the length of the restore
   (in one measurement with a debug gateway on one computer about 25 seconds
@@ -147,6 +147,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   one processor core), at the price that a gateway which hangs there
   without exiting is noticed only when the 1,200 seconds end; see "A start
   runs out of time" in Forge's troubleshooting page.
+  A background service is started by the support files saved when it was
+  installed, so one installed by an earlier Forge keeps the one limit, and
+  its application reports no step, until **Apply support update** under
+  **Installation support** replaces them.
+- Forge: a package installed as a background service by its own commands
+  follows the same steps under the same limits. Its service ends a start as
+  Forge does; its `start` and `restart` commands print the steps they find
+  (they look once a second) and wait 250 seconds after the last one, to at
+  most 1,210 seconds and for all of those while the agent runtime starts,
+  where they waited 250 seconds in all; until the application is ready
+  `status` shows the last step as `startup`. The update of an application
+  that runs as a background service no longer ends after 270 seconds while
+  the new version still reports its start: a start that reports steps
+  suspends that wait and the update's own 1,200 seconds, for at most 1,200
+  seconds. A service that still runs the support files of an earlier Forge
+  reports no step to the update and keeps the 270 seconds. When the new
+  version does not pass and the previous version is started again, the
+  steps of that start suspend both in the same way for up to 1,200 seconds
+  of their own, so an update can now take up to 3,600 seconds where it
+  took up to 2,400.
 - Forge: an agent team that Forge compiles installs Meta 0.9.22, where it
   installed 0.9.11: the `meerkat-meta` 0.9.22 client, pinned by its SHA-256,
   and the `rpc_gateway` and `meta_gateway` of the `meta-v0.9.22` release,
@@ -226,6 +246,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   that a type checker reports the read of a mapping member.
 
 ### Fixed
+
+- The Console shows a session's runtime notices after a restart interrupted
+  one of its tool processes. Core writes a notice of kind
+  `tool_process_recovery` for that (since Core 0.8.49), and the Console's
+  list of notice kinds lacked it, so a session notice snapshot holding one
+  was dropped whole: none of its notices were shown from it and its settled
+  attempts were lost, so a settled live notice could show again; nothing was
+  logged. The list now holds the kind, and it and the projection's other
+  wire vocabularies are held equal to Core's wire schema by a Console test,
+  so a kind Core adds fails the Console's tests until the list has it.
+  Notice blocks of type `tool_process_interrupted` and `fork_boundary` were
+  and are shown, as dividers.
 
 - A member whose own profile puts an identity tool behind a grant is no
   longer left broken by the start that follows a kill of the gateway

@@ -14184,6 +14184,71 @@ mod tests {
         ));
     }
 
+    /// No agent-facing mob tool takes a spawn's `kickoff_notices`: it is a
+    /// host's option. No tool definition this surface lists names it. A call
+    /// that states it all the same is treated like any argument its tool
+    /// does not define: `mob_spawn_member`, `delegate` and `council` do not
+    /// read it, and `fork_off`, which refuses every argument it does not
+    /// define, refuses it.
+    #[test]
+    fn no_agent_facing_mob_tool_takes_kickoff_notices() {
+        let naming: Vec<String> = build_tool_defs()
+            .iter()
+            .filter(|definition| {
+                definition
+                    .input_schema
+                    .to_string()
+                    .contains("kickoff_notices")
+                    || definition.description.contains("kickoff_notices")
+            })
+            .map(|definition| definition.name.to_string())
+            .collect();
+        assert!(
+            naming.is_empty(),
+            "agent-facing tools that name kickoff_notices: {naming:?}"
+        );
+
+        let spawn: SpawnMemberArgs = serde_json::from_value(json!({
+            "mob_id": "mob",
+            "profile": "worker",
+            "member_id": "seated",
+            "kickoff_notices": "off"
+        }))
+        .expect("mob_spawn_member does not read an argument it does not define");
+        assert_eq!(spawn.member_id, "seated");
+        let delegate: DelegateArgs = serde_json::from_value(json!({
+            "task": "review",
+            "member_id": "reviewer",
+            "result_label": "review_result",
+            "max_text_bytes": 4096,
+            "kickoff_notices": "off"
+        }))
+        .expect("delegate does not read an argument it does not define");
+        assert_eq!(delegate.member_id.as_deref(), Some("reviewer"));
+        let council: CouncilArgs = serde_json::from_value(json!({
+            "topic": "a decision",
+            "participants": [
+                {"mob_id": "mob", "member_id": "a", "role": "first", "kickoff_notices": "off"},
+                {"mob_id": "mob", "member_id": "b", "role": "second"}
+            ],
+            "kickoff_notices": "off"
+        }))
+        .expect("council does not read an argument it does not define");
+        assert_eq!(council.participants.len(), 2);
+        let refused = serde_json::from_value::<ForkOffArgs>(json!({
+            "member_id": "child",
+            "kickoff_notices": "off"
+        }))
+        .err()
+        .map(|error| error.to_string());
+        assert!(
+            refused
+                .as_deref()
+                .is_some_and(|refused| refused.contains("kickoff_notices")),
+            "fork_off refuses an argument it does not define: {refused:?}"
+        );
+    }
+
     /// Detached delivery follows the runtime's presence: a host with a
     /// runtime delivers detached; one without is declared unable, and
     /// declaring Available anyway is reported typed rather than silently

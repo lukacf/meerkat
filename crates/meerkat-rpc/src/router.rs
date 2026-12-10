@@ -34973,4 +34973,534 @@ provider_params = { provider_tag = { provider = "anthropic", cache_control = "di
             );
         }
     }
+
+    /// A host states, per spawn, whether a member's kickoff phases are told
+    /// to its wired peers: `kickoff_notices` of `mob/spawn` and of a
+    /// `mob/spawn_many` spec, `"wired_peers"` (as before, and when the member
+    /// is absent) or `"off"`. The kickoff itself is not touched: the first
+    /// message runs, and the member's status holds the phase.
+    #[cfg(feature = "mob")]
+    mod kickoff_notices_rpc {
+        use super::*;
+
+        /// Bounds a failure only; a passing row never waits for it.
+        const BOUND: Duration = Duration::from_mins(1);
+
+        /// The member these rows read. It is seated first, on the `desk`
+        /// role; the role rule wires every `worker` to it at that worker's
+        /// spawn, and wires no worker to another worker, so a worker is
+        /// woken by nothing but its own first message.
+        const LISTENER: &str = "listener";
+
+        /// The worker whose spawn states `kickoff_notices`.
+        const QUIET: &str = "quiet-one";
+        /// The worker whose spawn states nothing: the control of each row.
+        const PLAIN: &str = "plain-one";
+
+        const QUIET_FIRST_MESSAGE: &str = "first message of the quiet worker";
+        const PLAIN_FIRST_MESSAGE: &str = "first message of the plain worker";
+
+        struct Rig {
+            router: MethodRouter,
+            /// Every model request of every member, in the order made.
+            requests: Arc<std::sync::Mutex<Vec<Vec<Message>>>>,
+            _notifications: mpsc::Receiver<RpcNotification>,
+        }
+
+        async fn rig() -> Rig {
+            let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let (router, notifications) =
+                test_router_with_llm(Arc::new(RecordingMockLlmClient::new(Arc::clone(&requests))))
+                    .await;
+            Rig {
+                router,
+                requests,
+                _notifications: notifications,
+            }
+        }
+
+        async fn call(rig: &Rig, method: &str, params: serde_json::Value) -> RpcResponse {
+            rig.router
+                .dispatch(make_request(method, params))
+                .await
+                .expect("response")
+        }
+
+        /// The success result of `method`, failing the row with `what` when
+        /// the call is refused.
+        async fn ok(
+            rig: &Rig,
+            method: &str,
+            params: serde_json::Value,
+            what: &str,
+        ) -> serde_json::Value {
+            let response = call(rig, method, params).await;
+            assert!(
+                response.error.is_none(),
+                "{what}: {method} was refused: {:?}",
+                response.error
+            );
+            result_value(&response)
+        }
+
+        /// Poll `found` until it answers, failing the row with `what` past
+        /// [`BOUND`].
+        async fn until<T, F, Fut>(what: &str, mut found: F) -> T
+        where
+            F: FnMut() -> Fut,
+            Fut: std::future::Future<Output = Option<T>>,
+        {
+            tokio::time::timeout(BOUND, async {
+                loop {
+                    if let Some(value) = found().await {
+                        return value;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{what} within the bound"))
+        }
+
+        /// A mob with the listener seated: a `desk` role and a `worker`
+        /// role, wired to each other by the definition's role rule.
+        async fn mob_with_listener(rig: &Rig, mob_id: &str) {
+            let profile = serde_json::json!({
+                "model": "claude-sonnet-4-5",
+                "external_addressable": true,
+                "tools": {"comms": true},
+            });
+            ok(
+                rig,
+                "mob/create",
+                serde_json::json!({
+                    "definition": {
+                        "id": mob_id,
+                        "profiles": {"desk": profile.clone(), "worker": profile},
+                        "wiring": {"role_wiring": [{"a": "desk", "b": "worker"}]},
+                    }
+                }),
+                "the mob is created",
+            )
+            .await;
+            ok(
+                rig,
+                "mob/spawn",
+                serde_json::json!({
+                    "mob_id": mob_id,
+                    "profile": "desk",
+                    "agent_identity": LISTENER,
+                    "runtime_mode": "turn_driven",
+                }),
+                "the listener is seated",
+            )
+            .await;
+        }
+
+        /// The `mob/spawn` request of a turn-driven worker with a first
+        /// message, stating `kickoff_notices` when the row gives one.
+        fn worker_spawn(
+            mob_id: &str,
+            identity: &str,
+            first_message: &str,
+            kickoff_notices: Option<&str>,
+        ) -> serde_json::Value {
+            let mut params = worker_spec(identity, first_message, kickoff_notices);
+            params["mob_id"] = serde_json::json!(mob_id);
+            params
+        }
+
+        /// One `mob/spawn_many` spec of such a worker.
+        fn worker_spec(
+            identity: &str,
+            first_message: &str,
+            kickoff_notices: Option<&str>,
+        ) -> serde_json::Value {
+            let mut spec = serde_json::json!({
+                "profile": "worker",
+                "agent_identity": identity,
+                "runtime_mode": "turn_driven",
+                "initial_message": first_message,
+            });
+            if let Some(kickoff_notices) = kickoff_notices {
+                spec["kickoff_notices"] = serde_json::json!(kickoff_notices);
+            }
+            spec
+        }
+
+        /// The phase `member`'s kickoff resolved to, as its status holds it
+        /// (`mob/wait_kickoff`). The wait answers a turn-driven member's
+        /// status at once (it waits for autonomous members only), so it is
+        /// asked until the phase is one a kickoff ends in.
+        async fn resolved_kickoff_phase(rig: &Rig, mob_id: &str, member: &str) -> String {
+            until(&format!("{member}'s kickoff resolves"), || async {
+                let waited = ok(
+                    rig,
+                    "mob/wait_kickoff",
+                    serde_json::json!({
+                        "mob_id": mob_id,
+                        "member_ids": [member],
+                        "timeout_ms": 60_000,
+                    }),
+                    "a member's kickoff is waited for",
+                )
+                .await;
+                let members = waited["members"]
+                    .as_array()
+                    .unwrap_or_else(|| panic!("the wait answers its members: {waited}"));
+                assert_eq!(members.len(), 1, "one member was asked for: {waited}");
+                assert_eq!(members[0]["agent_identity"], member, "{waited}");
+                let phase = members[0]["kickoff"]["phase"]
+                    .as_str()
+                    .unwrap_or_else(|| panic!("{member}'s status holds its kickoff: {waited}"));
+                matches!(phase, "started" | "failed" | "cancelled").then(|| phase.to_string())
+            })
+            .await
+        }
+
+        /// Every text `value` holds, in document order.
+        fn texts_of(value: &serde_json::Value, into: &mut Vec<String>) {
+            match value {
+                serde_json::Value::String(text) => into.push(text.clone()),
+                serde_json::Value::Array(items) => {
+                    for item in items {
+                        texts_of(item, into);
+                    }
+                }
+                serde_json::Value::Object(members) => {
+                    for item in members.values() {
+                        texts_of(item, into);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        /// The kickoff notices of `from` among `texts`, by kind and in
+        /// order, read from the model-facing rendering of a peer lifecycle
+        /// notice (`format_peer_lifecycle_projection`).
+        fn kickoff_notices_of(texts: &[String], from: &str) -> Vec<String> {
+            texts
+                .iter()
+                .flat_map(|text| text.split("Peer lifecycle notice from ").skip(1))
+                .filter_map(|notice| {
+                    let (sender, rest) = notice.split_once("Kind: ")?;
+                    if !sender.contains(from) {
+                        return None;
+                    }
+                    let kind = rest
+                        .split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '.' || ch == '_'))
+                        .next()?;
+                    kind.starts_with("mob.kickoff_").then(|| kind.to_string())
+                })
+                .collect()
+        }
+
+        /// The kickoff notices of `from` that the listener's transcript
+        /// holds, in transcript order (`mob/member_history`, every page).
+        async fn listener_holds(rig: &Rig, mob_id: &str, from: &str) -> Vec<String> {
+            let mut texts = Vec::new();
+            let mut from_index = 0_u64;
+            loop {
+                let answer = ok(
+                    rig,
+                    "mob/member_history",
+                    serde_json::json!({
+                        "mob_id": mob_id,
+                        "agent_identity": LISTENER,
+                        "from_index": from_index,
+                    }),
+                    "the listener's transcript is read",
+                )
+                .await;
+                texts_of(&answer["page"]["messages"], &mut texts);
+                match answer["page"]["next_index"].as_u64() {
+                    Some(next) if next > from_index => from_index = next,
+                    _ => break,
+                }
+            }
+            kickoff_notices_of(&texts, from)
+        }
+
+        /// The kickoff notices of `from` that any model request made so far
+        /// carried: a member that was told ran a turn for what it was told.
+        fn requests_carried(rig: &Rig, from: &str) -> Vec<String> {
+            let mut texts = Vec::new();
+            for request in rig
+                .requests
+                .lock()
+                .expect("recorded requests lock poisoned")
+                .iter()
+            {
+                let request = serde_json::to_value(request).expect("a model request serializes");
+                texts_of(&request, &mut texts);
+            }
+            kickoff_notices_of(&texts, from)
+        }
+
+        /// How many model requests carried `text`.
+        fn requests_holding(rig: &Rig, text: &str) -> usize {
+            rig.requests
+                .lock()
+                .expect("recorded requests lock poisoned")
+                .iter()
+                .filter(|request| {
+                    serde_json::to_string(request)
+                        .expect("a model request serializes")
+                        .contains(text)
+                })
+                .count()
+        }
+
+        /// What a peer holds when it was told a member's kickoff once per
+        /// phase, in the order the kickoff went through them.
+        fn starting_then_started() -> Vec<String> {
+            vec![
+                "mob.kickoff_starting".to_string(),
+                "mob.kickoff_started".to_string(),
+            ]
+        }
+
+        /// Wait until the listener was told that `member`'s kickoff started
+        /// and ran a turn for it, and answer what its transcript then holds
+        /// of that member. The notice of the last phase is the last one
+        /// sent, so every notice of that member is with the listener then.
+        async fn listener_told_of(rig: &Rig, mob_id: &str, member: &str) -> Vec<String> {
+            let held = until(
+                &format!("the listener is told that {member}'s kickoff started"),
+                || async {
+                    let held = listener_holds(rig, mob_id, member).await;
+                    held.iter()
+                        .any(|kind| kind == "mob.kickoff_started")
+                        .then_some(held)
+                },
+            )
+            .await;
+            until(
+                &format!("the listener runs a turn for {member}'s started notice"),
+                || async {
+                    requests_carried(rig, member)
+                        .iter()
+                        .any(|kind| kind == "mob.kickoff_started")
+                        .then_some(())
+                },
+            )
+            .await;
+            held
+        }
+
+        /// The control of the rig, and what a deployment that states nothing
+        /// keeps: a worker spawned with a first message and no
+        /// `kickoff_notices` tells its wired peer each phase of its kickoff,
+        /// once, and the peer runs a turn for what it is told.
+        #[tokio::test]
+        async fn a_spawn_that_states_nothing_tells_its_wired_peer_of_the_kickoff() {
+            let rig = rig().await;
+            let mob = "kickoff-notices-unstated";
+            mob_with_listener(&rig, mob).await;
+
+            ok(
+                &rig,
+                "mob/spawn",
+                worker_spawn(mob, PLAIN, PLAIN_FIRST_MESSAGE, None),
+                "a worker with a first message spawns",
+            )
+            .await;
+            assert_eq!(resolved_kickoff_phase(&rig, mob, PLAIN).await, "started");
+            assert_eq!(
+                listener_told_of(&rig, mob, PLAIN).await,
+                starting_then_started(),
+                "the listener is told each phase of the worker's kickoff once"
+            );
+            assert_eq!(
+                requests_holding(&rig, PLAIN_FIRST_MESSAGE),
+                1,
+                "the worker's first message ran once"
+            );
+        }
+
+        /// The default, stated: `kickoff_notices: "wired_peers"` reads as a
+        /// spawn that states nothing.
+        #[tokio::test]
+        async fn a_spawn_that_states_wired_peers_tells_its_wired_peer_of_the_kickoff() {
+            let rig = rig().await;
+            let mob = "kickoff-notices-stated-default";
+            mob_with_listener(&rig, mob).await;
+
+            ok(
+                &rig,
+                "mob/spawn",
+                worker_spawn(mob, PLAIN, PLAIN_FIRST_MESSAGE, Some("wired_peers")),
+                "a spawn may state the default kickoff notices",
+            )
+            .await;
+            assert_eq!(resolved_kickoff_phase(&rig, mob, PLAIN).await, "started");
+            assert_eq!(
+                listener_told_of(&rig, mob, PLAIN).await,
+                starting_then_started(),
+                "the listener is told each phase of the worker's kickoff once"
+            );
+            assert_eq!(
+                requests_holding(&rig, PLAIN_FIRST_MESSAGE),
+                1,
+                "the worker's first message ran once"
+            );
+        }
+
+        /// The opt-out alone: a worker spawned with `kickoff_notices: "off"`
+        /// runs its first message once and its status holds the kickoff
+        /// started, and its wired peer is told nothing of it and runs no
+        /// turn for it. The control is in the same mob: a worker spawned
+        /// after it, stating nothing, tells the same peer both phases, so
+        /// the silence is the first worker's and not the rig's.
+        #[tokio::test]
+        async fn a_spawn_that_states_kickoff_notices_off_tells_its_wired_peer_nothing() {
+            let rig = rig().await;
+            let mob = "kickoff-notices-off";
+            mob_with_listener(&rig, mob).await;
+
+            ok(
+                &rig,
+                "mob/spawn",
+                worker_spawn(mob, QUIET, QUIET_FIRST_MESSAGE, Some("off")),
+                "a spawn may state that its kickoff is told to no peer",
+            )
+            .await;
+            assert_eq!(
+                resolved_kickoff_phase(&rig, mob, QUIET).await,
+                "started",
+                "the quiet worker's status holds its kickoff"
+            );
+            assert_eq!(
+                requests_holding(&rig, QUIET_FIRST_MESSAGE),
+                1,
+                "the quiet worker's first message ran once"
+            );
+
+            ok(
+                &rig,
+                "mob/spawn",
+                worker_spawn(mob, PLAIN, PLAIN_FIRST_MESSAGE, None),
+                "a worker with a first message spawns",
+            )
+            .await;
+            assert_eq!(resolved_kickoff_phase(&rig, mob, PLAIN).await, "started");
+            assert_eq!(
+                listener_told_of(&rig, mob, PLAIN).await,
+                starting_then_started(),
+                "the listener is told each phase of the plain worker's kickoff once"
+            );
+
+            let held = listener_holds(&rig, mob, QUIET).await;
+            let carried = requests_carried(&rig, QUIET);
+            assert!(
+                held.is_empty() && carried.is_empty(),
+                "a worker spawned with kickoff_notices off told its wired peer of its kickoff: \
+                 the peer's transcript holds {held:?} of it and model requests carried \
+                 {carried:?} (nothing expected of either)"
+            );
+            assert_eq!(
+                requests_holding(&rig, QUIET_FIRST_MESSAGE),
+                1,
+                "the quiet worker ran no second turn"
+            );
+        }
+
+        /// A batch states the choice per member: of two workers spawned by
+        /// one `mob/spawn_many`, the one whose spec states `"off"` tells the
+        /// wired peer nothing and the other tells it both phases.
+        #[tokio::test]
+        async fn a_batch_spawn_states_kickoff_notices_per_member() {
+            let rig = rig().await;
+            let mob = "kickoff-notices-batch";
+            mob_with_listener(&rig, mob).await;
+
+            let spawned = ok(
+                &rig,
+                "mob/spawn_many",
+                serde_json::json!({
+                    "mob_id": mob,
+                    "specs": [
+                        worker_spec(QUIET, QUIET_FIRST_MESSAGE, Some("off")),
+                        worker_spec(PLAIN, PLAIN_FIRST_MESSAGE, None),
+                    ],
+                }),
+                "a batch spec may state that its member's kickoff is told to no peer",
+            )
+            .await;
+            let statuses: Vec<&str> = spawned["results"]
+                .as_array()
+                .unwrap_or_else(|| panic!("the batch answers its results: {spawned}"))
+                .iter()
+                .map(|entry| entry["status"].as_str().unwrap_or("no status"))
+                .collect();
+            assert_eq!(statuses, ["spawned", "spawned"], "{spawned}");
+
+            assert_eq!(resolved_kickoff_phase(&rig, mob, QUIET).await, "started");
+            assert_eq!(resolved_kickoff_phase(&rig, mob, PLAIN).await, "started");
+            assert_eq!(
+                listener_told_of(&rig, mob, PLAIN).await,
+                starting_then_started(),
+                "the listener is told each phase of the plain worker's kickoff once"
+            );
+            let held = listener_holds(&rig, mob, QUIET).await;
+            let carried = requests_carried(&rig, QUIET);
+            assert!(
+                held.is_empty() && carried.is_empty(),
+                "a batch member spawned with kickoff_notices off told its wired peer of its \
+                 kickoff: the peer's transcript holds {held:?} of it and model requests \
+                 carried {carried:?} (nothing expected of either)"
+            );
+            assert_eq!(
+                (
+                    requests_holding(&rig, QUIET_FIRST_MESSAGE),
+                    requests_holding(&rig, PLAIN_FIRST_MESSAGE)
+                ),
+                (1, 1),
+                "each worker's first message ran once"
+            );
+        }
+
+        /// The member takes its two values and no other: a value outside
+        /// them is refused as invalid params that name the value, on both
+        /// doors, and nothing is spawned.
+        #[tokio::test]
+        async fn a_kickoff_notices_value_outside_the_two_is_refused() {
+            let rig = rig().await;
+            let mob = "kickoff-notices-refused";
+            mob_with_listener(&rig, mob).await;
+
+            let single = call(
+                &rig,
+                "mob/spawn",
+                worker_spawn(mob, QUIET, QUIET_FIRST_MESSAGE, Some("sometimes")),
+            )
+            .await;
+            let batch = call(
+                &rig,
+                "mob/spawn_many",
+                serde_json::json!({
+                    "mob_id": mob,
+                    "specs": [worker_spec(PLAIN, PLAIN_FIRST_MESSAGE, Some("sometimes"))],
+                }),
+            )
+            .await;
+            for (door, response) in [("mob/spawn", &single), ("mob/spawn_many", &batch)] {
+                assert_eq!(error_code(response), error::INVALID_PARAMS, "{door}");
+                let message = error_message(response);
+                assert!(
+                    message.contains("unknown variant `sometimes`")
+                        && message.contains("`wired_peers`")
+                        && message.contains("`off`"),
+                    "{door} names the refused value and the two it takes: {message}"
+                );
+            }
+            assert_eq!(
+                requests_holding(&rig, QUIET_FIRST_MESSAGE)
+                    + requests_holding(&rig, PLAIN_FIRST_MESSAGE),
+                0,
+                "a refused spawn runs no first message"
+            );
+        }
+    }
 }

@@ -5378,6 +5378,82 @@ async fn three_kickoff_notices_of_one_member_to_one_peer_arrive_in_order() {
     fixture.finish().await;
 }
 
+/// No agent-facing spawn tool takes the option. The operator tools
+/// `spawn_member` and `spawn_many_members` list no `kickoff_notices`
+/// argument, and a call that states one all the same is served as a call
+/// that states nothing: the argument is not read, and the spawned member's
+/// kickoff tells its wired peer both phases, once each, in order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_operator_spawn_tool_does_not_take_kickoff_notices_and_its_member_tells_its_peers() {
+    let fixture = kickoff_notice_fixture("kickoff-notices-operator-tools").await;
+    let peer = fixture.spawn("operator-tools-peer").await;
+    let tools: Arc<dyn AgentToolDispatcher> =
+        Arc::new(super::super::tools::MobOperatorToolDispatcher::new(
+            fixture.handle.clone(),
+            true,
+            generated_mob_operator_authority_with_scope(
+                fixture.handle.mob_id().as_str(),
+                fixture.handle.live_incarnation(),
+            ),
+        ));
+    let listed: Vec<String> = tools
+        .tools()
+        .iter()
+        .filter(|tool| {
+            let name = tool.name.to_string();
+            name == "spawn_member" || name == "spawn_many_members"
+        })
+        .map(|tool| tool.input_schema.to_string())
+        .collect();
+    assert_eq!(listed.len(), 2, "both operator spawn tools are listed");
+    assert!(
+        listed
+            .iter()
+            .all(|schema| !schema.contains("kickoff_notices")),
+        "neither operator spawn tool lists a kickoff_notices argument: {listed:?}"
+    );
+
+    let single = AgentIdentity::from(format!("operator-single-{}", Uuid::new_v4().simple()));
+    let batched = AgentIdentity::from(format!("operator-batched-{}", Uuid::new_v4().simple()));
+    let spec = |member: &AgentIdentity| {
+        serde_json::json!({
+            "profile": "worker",
+            "member_id": member.as_str(),
+            "runtime_mode": "autonomous_host",
+            "kickoff_notices": "off",
+        })
+    };
+    for (tool, args) in [
+        ("spawn_member", spec(&single)),
+        (
+            "spawn_many_members",
+            serde_json::json!({ "specs": [spec(&batched)] }),
+        ),
+    ] {
+        let args = serde_json::value::RawValue::from_string(args.to_string()).expect("raw args");
+        tokio::time::timeout(
+            WAIT,
+            tools.dispatch(ToolCallView {
+                id: "operator-kickoff-notices",
+                name: tool,
+                args: &args,
+            }),
+        )
+        .await
+        .expect("the spawn tool answers")
+        .expect("the spawn tool seats the member");
+    }
+    let members = [single, batched];
+    let told = kickoff_notices_settled(&fixture, std::slice::from_ref(&peer), &members).await;
+    assert_eq!(
+        told,
+        vec![starting_then_started(), starting_then_started()],
+        "the peer is told both kickoff phases of each member an operator spawn tool seated, \
+         whatever the call stated for kickoff_notices"
+    );
+    fixture.finish().await;
+}
+
 /// At the pending bound of a member and a peer the notice dropped is the
 /// oldest one still queued, never the one being sent, so the latest phase
 /// reaches the peer. With the bound at two: the starting notice is being

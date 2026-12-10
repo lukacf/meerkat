@@ -1742,6 +1742,107 @@ mod tests {
         );
     }
 
+    /// `kickoff_notices` is an argument of both public spawn tools: each
+    /// takes its two values, refuses any other as invalid params that name
+    /// it, and lists the property in the schema it advertises.
+    #[tokio::test]
+    async fn public_spawn_tools_take_kickoff_notices() {
+        let state = MobMcpState::new_in_memory();
+        handle_public_tools_call(
+            &state,
+            "meerkat_mob_create",
+            &json!({
+                "definition": {
+                    "id": "public-kickoff-notices",
+                    "profiles": {
+                        "worker": {
+                            "model": "gpt-5.4",
+                            "tools": {"comms": true}
+                        }
+                    }
+                }
+            }),
+        )
+        .await
+        .expect("create the mob");
+
+        let spawn = |identity: &str, stated: &str| {
+            json!({
+                "mob_id": "public-kickoff-notices",
+                "profile": "worker",
+                "agent_identity": identity,
+                "runtime_mode": "turn_driven",
+                "kickoff_notices": stated,
+            })
+        };
+        for (identity, stated) in [("w-default", "wired_peers"), ("w-off", "off")] {
+            let spawned =
+                handle_public_tools_call(&state, "meerkat_mob_spawn", &spawn(identity, stated))
+                    .await;
+            assert!(
+                spawned.is_ok(),
+                "meerkat_mob_spawn takes kickoff_notices {stated:?}: {spawned:?}"
+            );
+        }
+        let batch = handle_public_tools_call(
+            &state,
+            "meerkat_mob_spawn_many",
+            &json!({
+                "mob_id": "public-kickoff-notices",
+                "specs": [
+                    {
+                        "profile": "worker",
+                        "agent_identity": "w-batch-off",
+                        "runtime_mode": "turn_driven",
+                        "kickoff_notices": "off"
+                    },
+                    {
+                        "profile": "worker",
+                        "agent_identity": "w-batch-default",
+                        "runtime_mode": "turn_driven",
+                        "kickoff_notices": "wired_peers"
+                    }
+                ]
+            }),
+        )
+        .await
+        .unwrap_or_else(|refused| {
+            panic!("meerkat_mob_spawn_many takes kickoff_notices on a spec: {refused:?}")
+        });
+        let statuses: Vec<&str> = batch["results"]
+            .as_array()
+            .expect("results array")
+            .iter()
+            .map(|row| row["status"].as_str().unwrap_or("no status"))
+            .collect();
+        assert_eq!(statuses, ["spawned", "spawned"], "{batch}");
+
+        let refused =
+            handle_public_tools_call(&state, "meerkat_mob_spawn", &spawn("w-other", "sometimes"))
+                .await
+                .expect_err("a value outside the two is refused");
+        assert_eq!(refused.code, -32602, "{refused:?}");
+        assert!(
+            refused.message.contains("unknown variant `sometimes`"),
+            "the refusal names the value: {refused:?}"
+        );
+
+        for tool in ["meerkat_mob_spawn", "meerkat_mob_spawn_many"] {
+            let schema = public_tools_list()
+                .into_iter()
+                .find(|entry| entry["name"] == tool)
+                .and_then(|entry| entry.get("inputSchema").cloned())
+                .unwrap_or_else(|| panic!("{tool} is advertised with a schema"))
+                .to_string();
+            assert!(
+                schema.contains("\"kickoff_notices\"")
+                    && schema.contains("\"wired_peers\"")
+                    && schema.contains("\"off\""),
+                "{tool} advertises kickoff_notices and its two values: {schema}"
+            );
+        }
+    }
+
     /// All three public-tool surfaces must agree on the exact same name set:
     ///   (a) the [`PUBLIC_TOOLS`] source-of-truth table (via [`public_tool_names`]),
     ///   (b) the advertised catalog names from [`public_tools_list`],

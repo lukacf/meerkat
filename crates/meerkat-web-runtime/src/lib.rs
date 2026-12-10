@@ -4010,6 +4010,38 @@ capabilities = [{capability_values}]
         assert_eq!(spec.model_override.as_deref(), Some("gpt-5.4"));
     }
 
+    /// `kickoff_notices` is a member of the browser spawn spec: it takes its
+    /// two values and refuses any other, naming the value.
+    #[test]
+    fn spawn_spec_input_takes_kickoff_notices() {
+        for stated in ["wired_peers", "off"] {
+            let payload = json!([{
+                "profile": "worker",
+                "agent_identity": "worker-1",
+                "kickoff_notices": stated,
+            }]);
+            let specs: Result<Vec<super::SpawnSpecInput>, _> = serde_json::from_value(payload);
+            assert!(
+                specs.is_ok(),
+                "the browser spawn spec takes kickoff_notices {stated:?}: {:?}",
+                specs.err()
+            );
+        }
+
+        let other: Result<Vec<super::SpawnSpecInput>, _> = serde_json::from_value(json!([{
+            "profile": "worker",
+            "agent_identity": "worker-1",
+            "kickoff_notices": "sometimes",
+        }]));
+        let refusal = other
+            .expect_err("a value outside the two is refused")
+            .to_string();
+        assert!(
+            refusal.contains("unknown variant `sometimes`"),
+            "the refusal names the value: {refusal}"
+        );
+    }
+
     #[test]
     fn spawn_spec_input_accepts_placement_but_reports_typed_browser_capability_error() {
         let payload = json!([{

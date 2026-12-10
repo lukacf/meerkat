@@ -1242,8 +1242,10 @@ release's product does not depend on (`require_ci_green`):
   `product_evidence` lists each job of the attempt with its conclusion and
   product (the planner's `row_products` for matrix rows, a fixed table in
   `scripts/ci-product-evidence.mjs` for the other jobs, the gate's flagged
-  lanes and plan errors), so a release whose product depends on none of the
-  rows that did not succeed can still use a failed run, or one that
+  lanes and plan errors), and each row of the plan that the attempt's job
+  listing lacks as a row that did not run, so a release whose product
+  depends on none of the rows that did not succeed or did not run can still
+  use a failed run, or one that
   concluded cancelled at a row's time cap (see `require_ci_green` below). A
   release gate judges that evidence with the release commit's first parent's
   copy of the script, told the commit's changes against that parent (`git

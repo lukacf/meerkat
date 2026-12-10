@@ -35,14 +35,20 @@ def official_assets(module, monkeypatch):
         hashlib.sha256(payload).hexdigest() + "  " + name + "\n"
         for name, payload in assets.items()).encode()
     calls = []
-    def download(url, limit):
+    def receive(url, limit, missing=None):
         name = url.rsplit("/", 1)[-1]
         calls.append(name)
         assert url.startswith(module.RELEASE_URL + "/")
         assert len(assets[name]) <= limit
-        return assets[name]
-    monkeypatch.setattr(module, "download", download)
+        yield assets[name]
+    monkeypatch.setattr(module, "receive", receive)
     return assets, calls
+
+
+def no_network(message):
+    def receive(*args, **kwargs):
+        pytest.fail(message)
+    return receive
 
 
 def test_reinstallation_rehashes_owned_official_cache_without_network_or_rewrites(tmp_path, monkeypatch):
@@ -52,7 +58,7 @@ def test_reinstallation_rehashes_owned_official_cache_without_network_or_rewrite
     assert len(calls) == 3
     paths = list((tmp_path / ".bin").iterdir())
     saved = {path.name: (path.read_bytes(), path.stat().st_mtime_ns) for path in paths}
-    monkeypatch.setattr(module, "download", lambda *args: pytest.fail("A complete verified cache must not download again"))
+    monkeypatch.setattr(module, "receive", no_network("A complete verified cache must not download again"))
     module.main()
     assert saved == {path.name: (path.read_bytes(), path.stat().st_mtime_ns) for path in paths}
 
@@ -137,7 +143,7 @@ def test_cache_does_not_follow_a_symbolic_binary_directory(tmp_path, monkeypatch
     outside = tmp_path / "outside"
     outside.mkdir()
     (tmp_path / ".bin").symlink_to(outside, target_is_directory=True)
-    monkeypatch.setattr(module, "download", lambda *args: pytest.fail("Reject the unsafe destination before any download"))
+    monkeypatch.setattr(module, "receive", no_network("Reject the unsafe destination before any download"))
     with pytest.raises(SystemExit, match="ordinary directory"):
         module.main()
     assert not list(outside.iterdir())
@@ -167,3 +173,156 @@ def test_explicit_override_never_becomes_an_official_cached_gateway(tmp_path, mo
     assert not calls
     assert not module.verified_cache(tmp_path / ".bin", "rpc_gateway", module.platform_target())
     assert (tmp_path / ".bin/rpc_gateway").read_bytes() == selected.read_bytes()
+
+
+def file_sha256(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while chunk := handle.read(1024 * 1024):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def test_an_install_never_holds_an_archive_or_a_binary_whole(tmp_path, monkeypatch):
+    import os
+    import tracemalloc
+    module = installer(tmp_path, monkeypatch)
+    size = 24 * 1024 * 1024
+    # One random megabyte, repeated: gzip finds nothing to compress in it, so
+    # each archive is about as large as its binary.
+    block = os.urandom(1024 * 1024)
+
+    class Repeated(io.RawIOBase):
+        def __init__(self):
+            self.left = size
+        def readable(self):
+            return True
+        def readinto(self, buffer):
+            count = min(len(buffer), self.left, len(block) - (size - self.left) % len(block))
+            start = (size - self.left) % len(block)
+            buffer[:count] = block[start:start + count]
+            self.left -= count
+            return count
+
+    release = tmp_path / "release"
+    release.mkdir()
+    binary_digest = hashlib.sha256()
+    for _ in range(size // len(block)):
+        binary_digest.update(block)
+    rows = []
+    for name, prefix in module.BINARIES.items():
+        archive_name = f"{prefix}-{module.VERSION}-aarch64-apple-darwin.tar.gz"
+        with tarfile.open(release / archive_name, "w:gz", compresslevel=1) as archive:
+            member = tarfile.TarInfo(name)
+            member.size = size
+            archive.addfile(member, Repeated())
+        assert (release / archive_name).stat().st_size > size * 0.9
+        rows.append(file_sha256(release / archive_name) + "  " + archive_name + "\n")
+    (release / "checksums.sha256").write_text("".join(rows))
+
+    class Response:
+        def __init__(self, path):
+            self.file, self.headers = path.open("rb"), {"Content-Length": str(path.stat().st_size)}
+        def geturl(self):
+            return "https://release.example/asset"
+        def read(self, count):
+            return self.file.read(count)
+        def __enter__(self):
+            return self
+        def __exit__(self, *error):
+            self.file.close()
+
+    monkeypatch.setattr(module.urllib.request, "urlopen",
+        lambda request, timeout: Response(release / request.full_url.rsplit("/", 1)[-1]))
+    tracemalloc.start()
+    try:
+        module.main()
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    # Two archives and two binaries of 24 MiB each went through; a quarter of
+    # one is the most the install may have held at any moment.
+    assert peak < size // 4, f"the install held {peak:,} bytes at its peak"
+    assert sorted(path.name for path in (tmp_path / ".bin").iterdir()) == sorted(
+        entry for name in module.BINARIES for entry in (name, name + ".receipt.json"))
+    for name, prefix in module.BINARIES.items():
+        installed = tmp_path / ".bin" / name
+        assert installed.stat().st_size == size and installed.stat().st_mode & 0o777 == 0o700
+        assert file_sha256(installed) == binary_digest.hexdigest()
+        receipt = json.loads((tmp_path / ".bin" / (name + ".receipt.json")).read_text())
+        archive_name = f"{prefix}-{module.VERSION}-aarch64-apple-darwin.tar.gz"
+        assert receipt["archive_sha256"] == file_sha256(release / archive_name)
+        assert receipt["binary_sha256"] == binary_digest.hexdigest()
+        assert module.verified_cache(tmp_path / ".bin", name, module.platform_target())
+
+
+def test_a_failed_first_install_leaves_no_staged_file(tmp_path, monkeypatch):
+    module = installer(tmp_path, monkeypatch)
+    assets, calls = official_assets(module, monkeypatch)
+    # The first archive is received, verified and staged; the second is not the one the manifest names.
+    assets["mobkit-gateway-0.8.42-aarch64-apple-darwin.tar.gz"] = b"corrupted download"
+    with pytest.raises(SystemExit, match="checksum mismatch"):
+        module.main()
+    assert len(calls) == 3
+    assert list((tmp_path / ".bin").iterdir()) == []
+
+
+def test_an_archive_past_its_limit_is_refused_while_it_is_received(tmp_path, monkeypatch):
+    module = installer(tmp_path, monkeypatch)
+    assets, _ = official_assets(module, monkeypatch)
+    name = "mobkit-rpc-gateway-0.8.42-aarch64-apple-darwin.tar.gz"
+    delivered = []
+    def receive(url, limit, missing=None):
+        if not url.endswith(name):
+            yield assets[url.rsplit("/", 1)[-1]]
+            return
+        # A source that ignores the limit it was given: one piece inside it, then more.
+        for piece in (b"x" * limit, b"x", b"never asked for"):
+            delivered.append(len(piece))
+            yield piece
+    monkeypatch.setattr(module, "receive", receive)
+    monkeypatch.setattr(module, "MAX_ARCHIVE_BYTES", 4096)
+    with pytest.raises(SystemExit, match="archive exceeded its size limit"):
+        module.main()
+    # Refused at the first byte past the limit, with nothing left behind.
+    assert delivered == [4096, 1]
+    assert list((tmp_path / ".bin").iterdir()) == []
+
+
+def test_an_archive_whose_compressed_stream_is_cut_short_installs_nothing(tmp_path, monkeypatch):
+    module = installer(tmp_path, monkeypatch)
+    assets, _ = official_assets(module, monkeypatch)
+    name = "mobkit-rpc-gateway-0.8.42-aarch64-apple-darwin.tar.gz"
+    # The binary and the end of the tar are all there; only the gzip trailer is
+    # cut. The manifest names these very bytes, so the checksum passes.
+    assets[name] = assets[name][:-4]
+    assets["checksums.sha256"] = "".join(
+        hashlib.sha256(payload).hexdigest() + "  " + asset + "\n"
+        for asset, payload in assets.items() if asset != "checksums.sha256").encode()
+    with pytest.raises(SystemExit, match="could not be read"):
+        module.main()
+    assert list((tmp_path / ".bin").iterdir()) == []
+
+
+def test_what_follows_the_binary_in_an_archive_counts_toward_its_decompressed_limit(tmp_path, monkeypatch):
+    import gzip
+    module = installer(tmp_path, monkeypatch)
+    assets, _ = official_assets(module, monkeypatch)
+    name = "mobkit-rpc-gateway-0.8.42-aarch64-apple-darwin.tar.gz"
+    stream = io.BytesIO()
+    with tarfile.open(fileobj=stream, mode="w") as archive:
+        binary = b"verified official fixture rpc_gateway"
+        member = tarfile.TarInfo("rpc_gateway")
+        member.size = len(binary)
+        archive.addfile(member, io.BytesIO(binary))
+    # A whole, well-formed archive of one binary, and 15,000 more bytes after its end.
+    assert len(stream.getvalue()) == 10240
+    assets[name] = gzip.compress(stream.getvalue() + bytes(15000))
+    assets["checksums.sha256"] = "".join(
+        hashlib.sha256(payload).hexdigest() + "  " + asset + "\n"
+        for asset, payload in assets.items() if asset != "checksums.sha256").encode()
+    monkeypatch.setattr(module, "MAX_BINARY_BYTES", 100)
+    monkeypatch.setattr(module, "MAX_TAR_OVERHEAD", 20000)
+    with pytest.raises(SystemExit, match="decompressed size limit"):
+        module.main()
+    assert list((tmp_path / ".bin").iterdir()) == []

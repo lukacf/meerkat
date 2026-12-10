@@ -182,11 +182,11 @@ def official_meta_assets(module, target, monkeypatch):
     assets[module.checksum_manifest(target)] = "".join(
         hashlib.sha256(payload).hexdigest() + "  " + name + "\n" for name, payload in assets.items()).encode()
     calls = []
-    def download(url, limit, missing=None):
+    def receive(url, limit, missing=None):
         calls.append(url)
         assert url.startswith(module.RELEASE_URL + "/")
-        return assets[url.rsplit("/", 1)[-1]]
-    monkeypatch.setattr(module, "download", download)
+        yield assets[url.rsplit("/", 1)[-1]]
+    monkeypatch.setattr(module, "receive", receive)
     return calls
 
 

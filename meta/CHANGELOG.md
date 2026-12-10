@@ -49,6 +49,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Forge: installing a package's gateway and maintenance tool no longer
+  holds them in memory. The package's installer kept each downloaded
+  archive whole, asked the decompressor for its whole size limit at once (1
+  GiB and more for a Meta package, whatever the size of the binary) and
+  held both unpacked binaries until both were verified. Measured with two
+  binaries of 24 MiB each, an install held 1,120 MiB at its peak for a Meta
+  package and 608 MiB for a 0.8 package; it now holds 4.6 MiB, the same for
+  binaries of 200 MiB. Each archive goes to a file in the package's private
+  `.bin` as it is received, with its SHA-256 and its size limit kept as it
+  goes; each binary goes from there to a second file the same way; and the
+  files are renamed into place once every binary is verified. Every check
+  is as it was, and the receipts are unchanged. An install that fails
+  leaves no such file behind; one that is killed can leave one in `.bin`,
+  whose name begins with a dot.
 - The Console names the skill, and says why, when a preloaded skill does not
   resolve. Its row for a `skill_resolution_failed` event read "Skill
   resolution failed" with the bare name of the reason (`not_found`, `load`)

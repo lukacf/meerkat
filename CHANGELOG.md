@@ -379,6 +379,29 @@ them.
   deploying guide's container example and the quickstart's manual download
   now check the archive before unpacking it and take only its one binary.
 
+- **The release's archive read is held in more spellings, and an `rkat-rpc`
+  archive no SDK could download is refused.** Nothing changes for a release
+  as it is built today; the release's own checks are stricter.
+  `scripts/check-release-archive-shape`, which every build job and each
+  publisher runs on an archive before it is uploaded, now also refuses an
+  `rkat-rpc` archive larger than the 256 MiB the SDKs download at most
+  (0.9.22's are 107 to 132 MiB). Such an archive had a shape every read
+  took, and only the digest stamp refused it, after publication. The
+  contract check of the release workflow (`make release-doctor`, check
+  `archive-shape`) now refuses a workflow line it cannot read (a quoted key
+  such as `"if": false`, a space before a key's colon, a flow mapping, an
+  alias), where it used to step over the line and pass; reads an upload's
+  condition and patterns as the runner and the release action do (a status
+  function's name in any case, `success()` refused with the other three,
+  `files` split on commas); and holds that a
+  file reaches a release through the release action or the semver
+  baseline's upload alone, that a publisher's read runs this repository's
+  check from the job's one checkout under no `BASH_ENV` or `PYTHON*`
+  variable and on the runner's own search path, that a publisher's steps
+  before its read are the ones the check holds by name, and that no
+  archive is written again after its read by `tar` in any spelling or by
+  `zip`. The release guide lists what a pass of the check does not say.
+
 - Canonical TLC exclusivity checks evaluate proved guard prefixes before
   unrelated bindings and order independent inputs by first guard use. The
   compiler stays private to `xtask`; digest manifests and drift checks guard
@@ -401,6 +424,10 @@ them.
   four. The request sent to the model, the measures a
   `Compactor` is given and the observations a host reads are the same byte
   for byte, and no public type or signature changes.
+  Measured on a transcript of about 16,000 rows (92 MB), a turn with one
+  model call took 327 ms where it took 472 ms, and a turn with five model
+  calls and four tool rounds 1509 ms where it took 2017 ms (medians on one
+  shared build machine under load).
 
 - `meerkat-runtime`: mark the recovery fault-injection types
   `RecoveryCandidateObservation` and `RecoveryCandidateHook` with `#[doc(hidden)]`.
@@ -490,6 +517,31 @@ them.
 
 ### Fixed
 
+- The Python and TypeScript SDKs read history rows that hold the system
+  notices Core writes after a restart and at a fork. Their history validators
+  checked a notice's kind and its blocks' types against lists written by hand
+  that lacked the kind `tool_process_recovery` and the block types
+  `tool_process_interrupted` and `fork_boundary`, so a session history page,
+  a transcript revision or a mob member's history (Python: also one session
+  message) that held such a notice was refused as `INVALID_RESPONSE`: a
+  forked session's history from its first page, a session interrupted
+  during a tool process after its restart (the kind since 0.8.49, the fork
+  block since 0.9.5). Both lists now name every kind and
+  block type the generated wire types name, and a test in each SDK fails when
+  they differ (TypeScript also at compile time). The two new block types are
+  checked for their required fields; a variant Core does not know inside them
+  is accepted, as Core accepts it.
+
+- The Python and TypeScript SDKs read the history of a voice session that
+  holds a snapshot of an assistant turn still speaking. Both history
+  validators required a `stop_reason` on every assistant row and accepted only
+  `spoken` and `unknown` as a transcript block's source, but Core writes such a
+  snapshot with no stop reason and its transcript marked `spoken_unmeasured`
+  (both since 0.8.40), so the page that held it was refused as
+  `INVALID_RESPONSE`. A missing stop reason is now accepted (one that is
+  present is still checked), `spoken_unmeasured` is accepted, and both lists
+  are held equal to the generated wire types like the notice lists above.
+
 - TLA model generation preserves structural enum domains whose variants share
   field names with different payload types, including terminal-operation
   receipts. Distinct variant markers prevent TLC comparison errors without
@@ -543,6 +595,21 @@ them.
   in 0.9.22. The oracle follows the existing production guard: pending or
   resolved kickoff custody for the host blocks revocation, regardless of
   binding generation.
+
+- A session whose unregister is still running is no longer logged as a
+  fault. Where many sessions were stopped at once on a busy host, some logged
+  `WARN runtime-loop exit teardown did not complete; the registration is
+  detached until an explicit resume completes its unregister` with
+  `error=Unregister teardown is still in progress`, a moment before the host
+  reported its cleanup complete. Nothing had failed and nothing needed a
+  resume: the watcher of a session's runtime loop waits two seconds for the
+  unregister it joins, and the end of that wait cancels nothing. That case is
+  now one INFO line, `runtime-loop exit teardown is still in progress; the
+  unregister it joined runs on under its coordinator and needs no resume`.
+  The warning is unchanged for a teardown that failed, which does leave its
+  registration detached until a resume. That holds for one that fails after
+  the two seconds as well: the watcher goes on waiting for the unregister's
+  end and warns then. Earlier releases log the warning in both cases.
 
 - WorkGraph waits: at a wait's deadline, a holder that its claim names by
   the session owner key of a mob member's session is woken as that member,

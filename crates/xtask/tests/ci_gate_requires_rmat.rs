@@ -988,7 +988,7 @@ fn cargo_diagnostic_workflow_preserves_the_full_gate_set() {
         "cargo.yml's machine-verify job runs the lane's machine-verify part, not the whole lane"
     );
     // The limit and the per-run cap are nightly.yml's: both jobs are read
-    // here, so a change of one workflow without the other fails. 120 minutes
+    // here, so a change of one workflow without the other fails. 150 minutes
     // and 2400 s are sized for the slower kind of hosted runner (the
     // readings are in nightly.yml's job).
     let nightly = read_workflow(&workflow_yml_path("nightly.yml"));
@@ -1003,7 +1003,7 @@ fn cargo_diagnostic_workflow_preserves_the_full_gate_set() {
         assert_eq!(
             job.get("timeout-minutes")
                 .and_then(serde_json::Value::as_u64),
-            Some(120),
+            Some(150),
             "{workflow}'s machine-verify job has the limit of the sweep's step, the same in cargo.yml and nightly.yml"
         );
         assert_eq!(
@@ -1288,6 +1288,163 @@ fn nightly_covers_the_deferred_heavy_lanes() {
             .and_then(serde_json::Value::as_str),
         Some("full-fresh"),
         "nightly runs the whole Bazel graph in full-fresh mode"
+    );
+}
+
+#[test]
+fn nightly_memory_limited_lanes_stop_sccache_first_and_cannot_fail_softly() {
+    // Three nightly lanes run inside a memory limit
+    // (scripts/run-memory-limited). The limit holds what runs inside the
+    // script's control group: a compile that an sccache server left by an
+    // earlier step runs is outside it and nothing says so, so each step
+    // stops the server first, and a stop that fails (no server, no sccache)
+    // must not fail the step. The lane is the step's last command, under the
+    // runner's own shell, so its status is the step's, and neither the step
+    // nor its job may continue on error or carry a condition of its own that
+    // could skip the lane.
+    //
+    // A step is such a lane's when any command of its `run` names the
+    // script, however it is spelled, so that a new step cannot run inside
+    // the limit in another form. What follows the script's name on the
+    // lane's own line (a `|| true`, a pipe, another make target) is held by
+    // `nightly_covers_the_deferred_heavy_lanes`, which names each lane's
+    // whole line.
+    const STOP: &str = "sccache --stop-server >/dev/null 2>&1 || true";
+    const LANE: &str = "bash scripts/run-memory-limited ";
+    const SCRIPT: &str = "run-memory-limited";
+    const STRICT: &str = "set -euo pipefail";
+    let nightly_yml = workflow_yml_path("nightly.yml");
+    let doc = read_workflow(&nightly_yml);
+    assert!(
+        doc.get("defaults").is_none(),
+        "nightly sets no workflow default shell: a memory-limited step runs under the runner's"
+    );
+    let jobs = doc
+        .get("jobs")
+        .and_then(serde_json::Value::as_object)
+        .expect("nightly jobs mapping");
+    let mut limited = Vec::new();
+    for (name, job) in jobs {
+        let steps = job
+            .get("steps")
+            .and_then(serde_json::Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        for step in steps {
+            let all_lines: Vec<&str> = step
+                .get("run")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty() && !line.starts_with('#'))
+                .collect();
+            if !all_lines.iter().any(|line| line.contains(SCRIPT)) {
+                continue;
+            }
+            limited.push(name.as_str());
+            // The shell's strict mode may stand first: it cannot fail and
+            // it weakens neither the stop nor the lane.
+            let lines = all_lines
+                .strip_prefix(&[STRICT])
+                .unwrap_or(all_lines.as_slice());
+            assert_eq!(
+                lines.first().copied(),
+                Some(STOP),
+                "{name}: the step of a memory-limited lane first stops the sccache server, \
+                 and cannot fail on that: {all_lines:?}"
+            );
+            let lane = lines.iter().position(|line| line.contains(SCRIPT));
+            assert_eq!(
+                lane,
+                Some(lines.len() - 1),
+                "{name}: the memory-limited lane is its step's last command, and the only \
+                 one that names the script: {all_lines:?}"
+            );
+            let lane = lines.len() - 1;
+            assert!(
+                lines[lane].starts_with(LANE),
+                "{name}: the lane runs the script as `{LANE}...`: {all_lines:?}"
+            );
+            // Only the packaging lane's own line may stand between the two.
+            assert!(
+                lines
+                    .get(1..lane)
+                    .unwrap_or_default()
+                    .iter()
+                    .all(|line| *line == "unset CARGO_TARGET_DIR"),
+                "{name}: nothing but `unset CARGO_TARGET_DIR` stands between the stop and \
+                 the lane: {all_lines:?}"
+            );
+            for (what, holder) in [("step", step), ("job", job)] {
+                // Written out as `false` it says what its absence says; any
+                // other value, an expression included, can continue.
+                assert!(
+                    matches!(
+                        holder.get("continue-on-error"),
+                        None | Some(serde_json::Value::Bool(false))
+                    ),
+                    "{name}: the {what} of a memory-limited lane must not continue on error"
+                );
+            }
+            assert!(
+                step.get("if").is_none(),
+                "{name}: the step of a memory-limited lane has no condition of its own: a \
+                 skipped lane leaves its job green"
+            );
+            assert!(
+                step.get("shell").is_none() && job.get("defaults").is_none(),
+                "{name}: a memory-limited step runs under the runner's own shell"
+            );
+        }
+    }
+    limited.sort_unstable();
+    assert_eq!(
+        limited,
+        ["clippy-full", "release-packaging", "workspace-unit"],
+        "the nightly jobs whose lane runs inside the memory limit"
+    );
+
+    // The docs mirror lag check reads main's tree, not the run's commit (a
+    // run's own commit cannot hold the mirror that was made of it), and is
+    // told the publication workflow's state, under which a lag is a notice
+    // while that workflow is disabled.
+    let lag = jobs
+        .get("meta-docs-lag")
+        .and_then(|job| job.get("steps"))
+        .and_then(serde_json::Value::as_array)
+        .expect("nightly's meta-docs-lag job has steps");
+    let checkout = lag
+        .iter()
+        .find(|step| {
+            step.get("uses")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|uses| uses.starts_with("actions/checkout@"))
+        })
+        .expect("the docs lag job checks the repository out");
+    assert_eq!(
+        checkout
+            .pointer("/with/ref")
+            .and_then(serde_json::Value::as_str),
+        Some("main"),
+        "the docs lag job reads main's tree"
+    );
+    assert_eq!(
+        checkout
+            .pointer("/with/fetch-depth")
+            .and_then(serde_json::Value::as_u64),
+        Some(0),
+        "the docs lag job needs the whole history to place the mirrored commit"
+    );
+    let lag_commands: Vec<&str> = lag
+        .iter()
+        .filter_map(|step| step.get("run").and_then(serde_json::Value::as_str))
+        .flat_map(str::lines)
+        .map(str::trim)
+        .collect();
+    assert!(
+        lag_commands.contains(&"--publication-state \"${state:-unknown}\""),
+        "the docs lag check is told the publication workflow's state: {lag_commands:?}"
     );
 }
 

@@ -544,8 +544,10 @@ docker run -d \
   --config_file=/config.yaml \
   --server_type=buildbuddy-server
 
+# BuildBuddy answers /readyz with 200 only when the request names the server
+# type it runs as; without it the answer is 500 however ready the server is.
 for _ in {1..60}; do
-  if curl -fsS -o /dev/null --cacert "${tls}/ca.crt" "https://127.0.0.1:${HTTPS_PORT}/readyz"; then
+  if curl -fsS -o /dev/null --cacert "${tls}/ca.crt" "https://127.0.0.1:${HTTPS_PORT}/readyz?server-type=buildbuddy-server"; then
     report tls-ca "$(base64 -w0 "${tls}/ca.crt")"
     report config-sha256 "${installed_sha256}"
     report ready ok

@@ -61,6 +61,10 @@ const SELECTED = [
   "scripts/rust-source-text.mjs",
   "scripts/rust-test-selector.mjs",
   "scripts/non-shipping-features.json",
+  "scripts/ci-non-rust-readers.json",
+  "scripts/ci-non-rust-readers.mjs",
+  "scripts/ci-products.mjs",
+  "ci/products.json",
 ];
 const NOT_SELECTED = [
   "README.md",

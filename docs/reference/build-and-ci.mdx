@@ -524,6 +524,31 @@ Missing tools, failed host prerequisites, empty selections and failed launches
 fail the job; these ignored tests are not covered by a Linux test pass. This
 workflow reports separately from `ci.yml` and the release attestation.
 
+The separate `sdk-installer-rows.yml` workflow runs the rows of the Python
+and TypeScript SDKs that install `rkat-rpc` from a release archive
+(`tests/test_binary_integrity.py` and `tests/test_release_archive.py`;
+`tests/binary_integrity.test.js` and `tests/release_archive.test.js`) on
+`windows-2025-vs2026` and `macos-15`. It starts on a pull request that
+touches an installer file of either SDK (the client, the archive reader, the
+pinned digests, the module that defines the errors an install raises, the
+package manifest, the two test files and the helper they import), the shared
+archives, the release's packing script or archive check, or the workflow
+itself, and on manual dispatch; a row of the digest stamp test holds that
+list to what the rows read and nothing wider. It uses GitHub-hosted runners,
+a read-only token and no secret. The
+SDK lane of `ci.yml` runs both suites on Linux only, and the zip archive, the
+rename into the cache and the removal of the staging directory differ on the
+other two. The rows download nothing from a release and run no released
+binary: they serve the archives of `sdks/test-fixtures/release-archives`,
+which the release's digest stamp test
+(`scripts/test_release_stamp_sdk_binary_digests.py`) reads as well. On
+`macos-15` the workflow also runs the release's packing where the release
+runs it: it packs a file that carries an extended attribute with
+`scripts/release-pack-archive`, reads the archive back with
+`scripts/check-release-archive-shape`, and reports in a notice what the plain
+`tar` command packed from the same file. No gate reads this workflow's
+result.
+
 What runs where (`pull_request` is budgeted; `push: main` is not; a push to a
 `release/**` integration branch runs the same push-only lanes as `main`, so
 reverse-dependency suites run on every release merge, but only `main` writes
@@ -1225,6 +1250,22 @@ reason: the limit takes 2 GiB of the runner's memory from the build, and
 only the swap makes up for it.
 `scripts/test_run_memory_limited.py` holds the script's contract and runs
 with the release doctor's contract test on every pull request.
+
+Meta's gateway build legs run without that limit (the Linux legs build in a
+container, where it cannot be set), so they only read: a step before the
+build starts a sampler, and the step after it stops the sampler and prints
+one reading for each minute, the reading for the moment the build ended and
+a summary of the extremes, also when the build failed. The Linux legs use
+`scripts/sample-build-memory` and the macOS legs
+`scripts/sample-build-memory-macos`, which reads `vm_stat`, `sysctl`, `ps`
+and `df` and whose contract is `scripts/test_sample_build_memory_macos.py`.
+Neither step can fail a leg or hold it beyond its own limit of a few
+minutes, and the stop is one the sampler cannot refuse. A reading names a
+process by its name (the kernel's name for it on Linux, at most 15
+characters; the file name of its program on macOS), a compiler by its crate
+and, on Linux, a process that a compiler started by that crate as well
+(`cc for meerkat_meta`), never by a command line. The Windows leg is not
+read.
 
 `rkat`'s docs-examples test parses
 `crates/meerkat-cli/tests/fixtures/doc_examples.txt`, which the package

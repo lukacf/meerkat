@@ -84,6 +84,291 @@ fn option_some(value: KernelValue) -> KernelValue {
     )]))
 }
 
+fn revoke_host_fixture(
+    kernel: &GeneratedMachineKernel,
+    phase_name: &str,
+    host: &KernelValue,
+) -> KernelState {
+    let mut state = kernel.initial_state().expect("initial Mob state");
+    state.phase = phase(phase_name);
+    state
+        .fields
+        .insert(field("member_run_starts_held"), KernelValue::Bool(true));
+    state
+        .fields
+        .insert(field("destroy_admitted"), KernelValue::Bool(true));
+    state.fields.insert(
+        field("host_bind_phase"),
+        KernelValue::Map(BTreeMap::from([(
+            host.clone(),
+            named_variant("HostBindPhase", "Requested"),
+        )])),
+    );
+    for name in [
+        "host_binding_generations",
+        "host_binding_generation_highwater",
+    ] {
+        state.fields.insert(
+            field(name),
+            KernelValue::Map(BTreeMap::from([(host.clone(), KernelValue::U64(7))])),
+        );
+    }
+    state
+}
+
+fn revoke_host_input(host: KernelValue) -> KernelInput {
+    KernelInput {
+        variant: input("RevokeHost"),
+        fields: BTreeMap::from([
+            (field("host_id"), host),
+            (field("binding_generation"), KernelValue::U64(7)),
+        ]),
+    }
+}
+
+fn placed_kickoff_for_host(host: KernelValue) -> KernelValue {
+    KernelValue::Named {
+        type_name: NamedTypeId::parse("PlacedKickoffObligation").expect("named type"),
+        value: Box::new(KernelValue::Map(BTreeMap::from([
+            (
+                KernelValue::String("agent_identity".into()),
+                named_string("AgentIdentity", "member"),
+            ),
+            (KernelValue::String("host_id".into()), host),
+            // Deliberately differs from the revoked generation: custody is
+            // fenced by host identity, not by a generation equality check.
+            (
+                KernelValue::String("host_binding_generation".into()),
+                named_u64("HostBindingGeneration", 99),
+            ),
+            (
+                KernelValue::String("member_session_id".into()),
+                named_string("SessionId", "session"),
+            ),
+            (
+                KernelValue::String("generation".into()),
+                named_u64("Generation", 2),
+            ),
+            (
+                KernelValue::String("fence_token".into()),
+                named_u64("FenceToken", 3),
+            ),
+            (
+                KernelValue::String("input_id".into()),
+                named_string("InputId", "input"),
+            ),
+            (
+                KernelValue::String("objective_id".into()),
+                KernelValue::String("objective".into()),
+            ),
+        ]))),
+    }
+}
+
+/// Exercise the public interpreter against the production mutator, including
+/// the tombstone update after the formerly unimplemented custody guard.
+#[test]
+fn mob_revoke_host_matches_production_in_each_admitted_phase() {
+    use meerkat_machine_schema::catalog::dsl::mob_machine::{
+        HostBindPhase, HostBindingGenerationTombstone, HostId, MobMachineAuthority,
+        MobMachineEffect, MobMachineInput, MobMachineMutator, MobMachineTransitionError, MobPhase,
+    };
+
+    let kernel = GeneratedMachineKernel::new(mob_machine());
+    for (phase_name, native_phase, arm) in [
+        ("Running", MobPhase::Running, "RevokeHost"),
+        ("Stopped", MobPhase::Stopped, "RevokeHostNotRunningStopped"),
+        (
+            "Completed",
+            MobPhase::Completed,
+            "RevokeHostNotRunningCompleted",
+        ),
+    ] {
+        for destroy_admitted in [false, true] {
+            let host = HostId::from("host");
+            let mut typed = MobMachineAuthority::new().state().clone();
+            typed.lifecycle_phase = native_phase;
+            typed.member_run_starts_held = true;
+            typed.destroy_admitted = destroy_admitted;
+            typed
+                .host_bind_phase
+                .insert(host.clone(), HostBindPhase::Requested);
+            typed.host_binding_generations.insert(host.clone(), 7);
+            typed
+                .host_binding_generation_highwater
+                .insert(host.clone(), 7);
+            let mut authority = MobMachineAuthority::recover_from_state(typed.clone())
+                .expect("a tracked bind request is a valid recovered state");
+            let host_value = named_string("HostId", "host");
+            let mut state = revoke_host_fixture(&kernel, phase_name, &host_value);
+            state.fields.insert(
+                field("destroy_admitted"),
+                KernelValue::Bool(destroy_admitted),
+            );
+            let actual = authority.apply(MobMachineInput::RevokeHost {
+                host_id: host.clone(),
+                binding_generation: 7,
+            });
+            let interpreted = kernel.transition(&state, &revoke_host_input(host_value.clone()));
+            if phase_name == "Completed" && !destroy_admitted {
+                assert!(
+                    matches!(actual, Err(MobMachineTransitionError::GuardRejected { .. })),
+                    "completed revoke requires an admitted destroy"
+                );
+                assert!(matches!(
+                    interpreted,
+                    Err(TransitionRefusal::NoMatchingTransition { .. })
+                ));
+                assert_eq!(authority.state(), &typed);
+                continue;
+            }
+            let actual = actual.expect("production revoke is admitted");
+            let interpreted = interpreted.expect("public oracle evaluates the same revoke");
+            assert_eq!(interpreted.transition, transition(arm));
+            assert_eq!(
+                actual.effects(),
+                &[MobMachineEffect::HostRevoked {
+                    host_id: host.clone(),
+                    binding_generation: 7,
+                }]
+            );
+            assert_eq!(
+                interpreted.effects,
+                vec![KernelEffect {
+                    variant: effect("HostRevoked"),
+                    fields: BTreeMap::from([
+                        (field("host_id"), host_value.clone()),
+                        (field("binding_generation"), KernelValue::U64(7)),
+                    ]),
+                }]
+            );
+            typed.host_bind_phase.remove(&host);
+            typed.host_binding_generations.remove(&host);
+            typed
+                .confirmed_host_binding_revocations
+                .insert(HostBindingGenerationTombstone {
+                    host_id: host,
+                    binding_generation: 7,
+                });
+            assert_eq!(authority.state(), &typed, "only the revoke's fields change");
+            for name in ["host_bind_phase", "host_binding_generations"] {
+                state
+                    .fields
+                    .insert(field(name), KernelValue::Map(BTreeMap::new()));
+            }
+            state.fields.insert(
+                field("confirmed_host_binding_revocations"),
+                KernelValue::Set(std::collections::BTreeSet::from([KernelValue::Named {
+                    type_name: NamedTypeId::parse("HostBindingGenerationTombstone")
+                        .expect("named type"),
+                    value: Box::new(KernelValue::Map(BTreeMap::from([
+                        (KernelValue::String("host_id".into()), host_value),
+                        (
+                            KernelValue::String("binding_generation".into()),
+                            KernelValue::U64(7),
+                        ),
+                    ]))),
+                }])),
+            );
+            assert_eq!(
+                interpreted.next_state, state,
+                "the oracle preserves every other field"
+            );
+        }
+    }
+}
+
+/// Guard-level fixtures, not a claim that these synthetic member records are
+/// reachable lifecycle states. The production predicate asks only whether
+/// either custody set holds an obligation for this host.
+#[test]
+fn mob_revoke_host_checks_both_kickoff_custody_sets_by_host_only() {
+    let kernel = GeneratedMachineKernel::new(mob_machine());
+    for phase_name in ["Running", "Stopped", "Completed"] {
+        for named_target in [false, true] {
+            let host = if named_target {
+                named_string("HostId", "host")
+            } else {
+                KernelValue::String("host".into())
+            };
+            for named_row in [false, true] {
+                for (pending, resolved, allowed) in [
+                    (None, None, true),
+                    (Some("host"), None, false),
+                    (None, Some("host"), false),
+                    (Some("other"), Some("elsewhere"), true),
+                    (Some("other"), Some("host"), false),
+                ] {
+                    let mut state = revoke_host_fixture(&kernel, phase_name, &host);
+                    for (field_name, row_host) in [
+                        ("pending_placed_kickoff_outcomes", pending),
+                        ("resolved_placed_kickoff_outcomes", resolved),
+                    ] {
+                        let rows = row_host.map(|name| {
+                            placed_kickoff_for_host(if named_row {
+                                named_string("HostId", name)
+                            } else {
+                                KernelValue::String(name.into())
+                            })
+                        });
+                        state.fields.insert(
+                            field(field_name),
+                            KernelValue::Set(rows.into_iter().collect()),
+                        );
+                    }
+                    let result = kernel.transition(&state, &revoke_host_input(host.clone()));
+                    if allowed {
+                        let result = result.expect("only another host holds custody");
+                        for name in [
+                            "pending_placed_kickoff_outcomes",
+                            "resolved_placed_kickoff_outcomes",
+                        ] {
+                            assert_eq!(
+                                result.next_state.fields[&field(name)],
+                                state.fields[&field(name)]
+                            );
+                        }
+                    } else {
+                        assert!(
+                            matches!(result, Err(TransitionRefusal::NoMatchingTransition { .. })),
+                            "same-host custody must refuse {phase_name}: {result:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn mob_revoke_host_refuses_malformed_kickoff_host_values() {
+    let kernel = GeneratedMachineKernel::new(mob_machine());
+    let host = named_string("HostId", "host");
+    for invalid_host in [named_string("AgentIdentity", "other"), KernelValue::U64(7)] {
+        let mut state = revoke_host_fixture(&kernel, "Running", &host);
+        state.fields.insert(
+            field("pending_placed_kickoff_outcomes"),
+            KernelValue::Set(std::collections::BTreeSet::from([placed_kickoff_for_host(
+                invalid_host,
+            )])),
+        );
+        let result = kernel.transition(&state, &revoke_host_input(host.clone()));
+        let Err(TransitionRefusal::EvaluationError { reason, .. }) = result else {
+            panic!("a malformed custody host must be refused: {result:?}");
+        };
+        assert!(
+            !reason.starts_with("unknown helper"),
+            "not the old missing-helper refusal"
+        );
+        // State validation may refuse a malformed record before the helper;
+        // either path must refuse it rather than treating it as another host.
+        assert!(
+            reason.contains("HostId") || reason.contains("declared type"),
+            "{reason}"
+        );
+    }
+}
+
 /// Guard-level dispatch matrix, including the syntactic Destroyed arms.
 /// The mapped Destroyed fixtures are deliberately stronger than reachability:
 /// ordinary destruction clears the identity. TLC separately witnesses the

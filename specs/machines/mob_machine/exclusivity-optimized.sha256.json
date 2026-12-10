@@ -8,8 +8,56 @@
     "model_sha256": "82c18870493735aaf164629b5ef00dc7ed72c3c4d707c7fd33773509b08390bd",
     "config_sha256": "858b5afcb6b0b78725980318ee61d94d63223d826687a3cbba756ac937ef9a82",
     "incoming_companion_sha256": "33d5bb44da56e95baacd0fd1459ae312bf75134b0847989c2d5b3c4d9ab343e0",
-    "output_companion_sha256": "f4275b655642c8a9097bcb31e6f7330de3f62322df9e871cdaa78f650fe9cc49",
+    "output_companion_sha256": "21740aca0eaa77d18d7884722d150ba782bb7a117d01709ee2bf3fb514b74dbc",
     "admitted_transitions": {
+      "AbortSpawnExecDestroyed": [
+        "AgentIdentityValues"
+      ],
+      "AdmitIdentityChangeMobNotRunningCompleted": [
+        "IdentityChangeReceiptKindValues",
+        "IdentityChangeConsentKindValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "AdmitIdentityChangeMobNotRunningDestroyed": [
+        "IdentityChangeReceiptKindValues",
+        "IdentityChangeConsentKindValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "AdmitIdentityChangeMobNotRunningStopped": [
+        "IdentityChangeReceiptKindValues",
+        "IdentityChangeConsentKindValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "AdoptIdentityIntoStoreMobNotRunningCompleted": [
+        "AgentIdentityValues",
+        "IdentityAdoptionSourceValues",
+        "OptionGenerationValues",
+        "BOOLEAN"
+      ],
+      "AdoptIdentityIntoStoreMobNotRunningDestroyed": [
+        "AgentIdentityValues",
+        "IdentityAdoptionSourceValues",
+        "OptionGenerationValues",
+        "BOOLEAN"
+      ],
+      "AdoptIdentityIntoStoreMobNotRunningStopped": [
+        "AgentIdentityValues",
+        "IdentityAdoptionSourceValues",
+        "OptionGenerationValues",
+        "BOOLEAN"
+      ],
       "AdoptLegacyIdentityEntryAdopted": [
         "AgentIdentityValues",
         "GenerationValues",
@@ -27,6 +75,30 @@
         "BOOLEAN"
       ],
       "AdoptLegacyIdentityEntryAlreadyAnEntry": [
+        "AgentIdentityValues",
+        "GenerationValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "AdoptLegacyIdentityEntryMobNotRunningCompleted": [
+        "AgentIdentityValues",
+        "GenerationValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "AdoptLegacyIdentityEntryMobNotRunningDestroyed": [
+        "AgentIdentityValues",
+        "GenerationValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "AdoptLegacyIdentityEntryMobNotRunningStopped": [
         "AgentIdentityValues",
         "GenerationValues",
         "BOOLEAN",
@@ -94,6 +166,15 @@
         "0..2",
         "0..2"
       ],
+      "ArchiveIdentityEntryMobNotRunningCompleted": [
+        "AgentIdentityValues"
+      ],
+      "ArchiveIdentityEntryMobNotRunningDestroyed": [
+        "AgentIdentityValues"
+      ],
+      "ArchiveIdentityEntryMobNotRunningStopped": [
+        "AgentIdentityValues"
+      ],
       "AuthorizeMobEventRouterMemberSubscriptionCompleted": [
         "AgentIdentityValues",
         "AgentRuntimeIdValues",
@@ -139,10 +220,28 @@
         "AgentRuntimeIdValues",
         "FenceTokenValues"
       ],
+      "BeginPreparationConstructionMobNotRunningCompleted": [
+        "AgentIdentityValues",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "BeginPreparationConstructionMobNotRunningDestroyed": [
+        "AgentIdentityValues",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "BeginPreparationConstructionMobNotRunningStopped": [
+        "AgentIdentityValues",
+        "0..2",
+        "BOOLEAN"
+      ],
       "CancelAllWorkRunning": [
         "AgentIdentityValues",
         "AgentRuntimeIdValues",
         "FenceTokenValues"
+      ],
+      "CancelPendingSpawnDestroyed": [
+        "AgentIdentityValues"
       ],
       "CancelPendingSpawnPresentCompleted": [
         "AgentIdentityValues"
@@ -153,10 +252,39 @@
       "CancelPendingSpawnPresentStopped": [
         "AgentIdentityValues"
       ],
+      "ClassifyPeerNoticeCompleted": [
+        "AgentIdentityValues",
+        "AgentIdentityValues",
+        "PeerInputClassValues"
+      ],
+      "ClassifyPeerNoticeDestroyed": [
+        "AgentIdentityValues",
+        "AgentIdentityValues",
+        "PeerInputClassValues"
+      ],
+      "ClassifyPeerNoticeRunning": [
+        "AgentIdentityValues",
+        "AgentIdentityValues",
+        "PeerInputClassValues"
+      ],
+      "ClassifyPeerNoticeStopped": [
+        "AgentIdentityValues",
+        "AgentIdentityValues",
+        "PeerInputClassValues"
+      ],
+      "CommitSpawnActivationDestroyed": [
+        "AgentIdentityValues"
+      ],
+      "CompleteSpawnDestroyed": [
+        "AgentIdentityValues"
+      ],
       "CompleteSpawnRunning": [
         "AgentIdentityValues"
       ],
       "CompleteSpawnStopped": [
+        "AgentIdentityValues"
+      ],
+      "ConvergeRecoveredRespawnTopologyDestroyed": [
         "AgentIdentityValues"
       ],
       "EndPlacedCompletionLifecycleQuiesceRunningFresh": [
@@ -179,7 +307,40 @@
         "AgentIdentityValues",
         "AgentRuntimeIdValues"
       ],
+      "ImportIdentityRecordMobNotRunningCompleted": [
+        "AgentIdentityValues",
+        "ImportedRecordKindValues",
+        "BOOLEAN",
+        "ImportedRowStateValues",
+        "OptionSessionIdValues"
+      ],
+      "ImportIdentityRecordMobNotRunningDestroyed": [
+        "AgentIdentityValues",
+        "ImportedRecordKindValues",
+        "BOOLEAN",
+        "ImportedRowStateValues",
+        "OptionSessionIdValues"
+      ],
+      "ImportIdentityRecordMobNotRunningStopped": [
+        "AgentIdentityValues",
+        "ImportedRecordKindValues",
+        "BOOLEAN",
+        "ImportedRowStateValues",
+        "OptionSessionIdValues"
+      ],
+      "KickoffCancelRequestedDestroyed": [
+        "AgentIdentityValues"
+      ],
       "KickoffMarkStarting": [
+        "AgentIdentityValues"
+      ],
+      "KickoffQuiescedDestroyed": [
+        "AgentIdentityValues"
+      ],
+      "KickoffResolveCallbackPendingDestroyed": [
+        "AgentIdentityValues"
+      ],
+      "KickoffResolveStartedDestroyed": [
         "AgentIdentityValues"
       ],
       "ObserveDestroyMemberRetirementArchivedAlreadyClearedRunning": [
@@ -432,6 +593,12 @@
         "GenerationValues",
         "BOOLEAN"
       ],
+      "ObserveRespawnTopologyAbandonedDestroyed": [
+        "AgentIdentityValues",
+        "AgentRuntimeIdValues",
+        "FenceTokenValues",
+        "GenerationValues"
+      ],
       "ObserveRespawnTopologyAbandonedRetiringAlreadyRecorded": [
         "AgentIdentityValues",
         "AgentRuntimeIdValues",
@@ -575,6 +742,12 @@
         "0..2",
         "0..2"
       ],
+      "PrepareMemberInstructionDeliveryMobNotRunningCompleted": [
+        "AgentIdentityValues"
+      ],
+      "PrepareMemberInstructionDeliveryMobNotRunningDestroyed": [
+        "AgentIdentityValues"
+      ],
       "ProbeMemberAdmissionAdmittedCompleted": [
         "AgentIdentityValues",
         "BOOLEAN",
@@ -634,6 +807,44 @@
         "AgentIdentityValues",
         "BOOLEAN",
         "BOOLEAN"
+      ],
+      "PurgeIdentityRowsMobNotRunningCompleted": [
+        "IdentityChangeReceiptKindValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "PurgeIdentityRowsMobNotRunningDestroyed": [
+        "IdentityChangeReceiptKindValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "PurgeIdentityRowsMobNotRunningStopped": [
+        "IdentityChangeReceiptKindValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "RecordCreatedIdentityEntryMobNotRunningCompleted": [
+        "AgentIdentityValues",
+        "BOOLEAN",
+        "EntryPlacementKindValues",
+        "BOOLEAN"
+      ],
+      "RecordCreatedIdentityEntryMobNotRunningDestroyed": [
+        "AgentIdentityValues",
+        "BOOLEAN",
+        "EntryPlacementKindValues",
+        "BOOLEAN"
+      ],
+      "RecordCreatedIdentityEntryMobNotRunningStopped": [
+        "AgentIdentityValues",
+        "BOOLEAN",
+        "EntryPlacementKindValues",
+        "BOOLEAN"
+      ],
+      "RecordMemberCustodyUnrestoredDestroyed": [
+        "AgentIdentityValues",
+        "MemberCustodyRestoreKindValues",
+        "MemberCustodyCauseKindValues"
       ],
       "RecordMemberCustodyUnrestoredNotSeatedCompleted": [
         "AgentIdentityValues",
@@ -1002,6 +1213,15 @@
       "RecoverRowlessCreatedEntryReservedStopped": [
         "AgentIdentityValues"
       ],
+      "RemoveIdentityEntryMobNotRunningCompleted": [
+        "AgentIdentityValues"
+      ],
+      "RemoveIdentityEntryMobNotRunningDestroyed": [
+        "AgentIdentityValues"
+      ],
+      "RemoveIdentityEntryMobNotRunningStopped": [
+        "AgentIdentityValues"
+      ],
       "ResolveAutonomousShutdownMemberActionInterruptCompleted": [
         "AgentIdentityValues",
         "AgentRuntimeIdValues",
@@ -1197,7 +1417,17 @@
         "BOOLEAN",
         "BOOLEAN"
       ],
+      "ResolveCancelAllWorkRejectionCompleted": [
+        "AgentIdentityValues",
+        "AgentRuntimeIdValues",
+        "FenceTokenValues"
+      ],
       "ResolveCancelAllWorkRejectionCurrentRuntimeNotLive": [
+        "AgentIdentityValues",
+        "AgentRuntimeIdValues",
+        "FenceTokenValues"
+      ],
+      "ResolveCancelAllWorkRejectionDestroyed": [
         "AgentIdentityValues",
         "AgentRuntimeIdValues",
         "FenceTokenValues"
@@ -1208,6 +1438,11 @@
         "FenceTokenValues"
       ],
       "ResolveCancelAllWorkRejectionStaleFenceToken": [
+        "AgentIdentityValues",
+        "AgentRuntimeIdValues",
+        "FenceTokenValues"
+      ],
+      "ResolveCancelAllWorkRejectionStopped": [
         "AgentIdentityValues",
         "AgentRuntimeIdValues",
         "FenceTokenValues"
@@ -1456,7 +1691,21 @@
         "OptionStringValues",
         "OptionSpawnPolicyRuntimeModeValues"
       ],
+      "ResolveSubmitWorkRejectionCompleted": [
+        "AgentIdentityValues",
+        "AgentRuntimeIdValues",
+        "FenceTokenValues",
+        "OptionSessionIdValues",
+        "WorkOriginValues"
+      ],
       "ResolveSubmitWorkRejectionCurrentRuntimeNotLive": [
+        "AgentIdentityValues",
+        "AgentRuntimeIdValues",
+        "FenceTokenValues",
+        "OptionSessionIdValues",
+        "WorkOriginValues"
+      ],
+      "ResolveSubmitWorkRejectionDestroyed": [
         "AgentIdentityValues",
         "AgentRuntimeIdValues",
         "FenceTokenValues",
@@ -1519,6 +1768,13 @@
         "OptionSessionIdValues",
         "WorkOriginValues"
       ],
+      "ResolveSubmitWorkRejectionStopped": [
+        "AgentIdentityValues",
+        "AgentRuntimeIdValues",
+        "FenceTokenValues",
+        "OptionSessionIdValues",
+        "WorkOriginValues"
+      ],
       "RespawnRunning": [
         "AgentIdentityValues",
         "AgentRuntimeIdValues"
@@ -1552,6 +1808,27 @@
         "AgentRuntimeIdValues",
         "FenceTokenValues",
         "OptionSessionIdValues"
+      ],
+      "SettleHostPreparationMobNotRunningCompleted": [
+        "AgentIdentityValues",
+        "OptionU64Values",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "SettleHostPreparationMobNotRunningDestroyed": [
+        "AgentIdentityValues",
+        "OptionU64Values",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "SettleHostPreparationMobNotRunningStopped": [
+        "AgentIdentityValues",
+        "OptionU64Values",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
       ],
       "StartupMarkReadyCompleted": [
         "AgentRuntimeIdValues",
@@ -1621,6 +1898,33 @@
         "0..2",
         "0..2"
       ],
+      "TakeOverIdentityEntryMobNotRunningCompleted": [
+        "AgentIdentityValues"
+      ],
+      "TakeOverIdentityEntryMobNotRunningDestroyed": [
+        "AgentIdentityValues"
+      ],
+      "TakeOverIdentityEntryMobNotRunningStopped": [
+        "AgentIdentityValues"
+      ],
+      "UnarchiveIdentityEntryMobNotRunningCompleted": [
+        "AgentIdentityValues"
+      ],
+      "UnarchiveIdentityEntryMobNotRunningDestroyed": [
+        "AgentIdentityValues"
+      ],
+      "UnarchiveIdentityEntryMobNotRunningStopped": [
+        "AgentIdentityValues"
+      ],
+      "UnlistIdentityEntryMobNotRunningCompleted": [
+        "AgentIdentityValues"
+      ],
+      "UnlistIdentityEntryMobNotRunningDestroyed": [
+        "AgentIdentityValues"
+      ],
+      "UnlistIdentityEntryMobNotRunningStopped": [
+        "AgentIdentityValues"
+      ],
       "UnmarkMemberOperationOwnerEndedCompleted": [
         "AgentIdentityValues",
         "AgentRuntimeIdValues",
@@ -1638,6 +1942,27 @@
         "AgentRuntimeIdValues",
         "FenceTokenValues",
         "OptionSessionIdValues"
+      ],
+      "WakeMemberRefusedCompleted": [
+        "AgentIdentityValues",
+        "MemberWakeCauseValues",
+        "BOOLEAN",
+        "PeerInputClassValues",
+        "BOOLEAN"
+      ],
+      "WakeMemberRefusedDestroyed": [
+        "AgentIdentityValues",
+        "MemberWakeCauseValues",
+        "BOOLEAN",
+        "PeerInputClassValues",
+        "BOOLEAN"
+      ],
+      "WakeMemberRefusedStopped": [
+        "AgentIdentityValues",
+        "MemberWakeCauseValues",
+        "BOOLEAN",
+        "PeerInputClassValues",
+        "BOOLEAN"
       ]
     },
     "domain_recipes": {
@@ -1709,6 +2034,54 @@
       "model:Some(v)": "[tag |-> \"some\", value |-> v]"
     },
     "binding_orders": {
+      "AbortSpawnExecDestroyed": [
+        "agent_identity"
+      ],
+      "AdmitIdentityChangeMobNotRunningCompleted": [
+        "receipt",
+        "consent",
+        "permit_binds",
+        "permit_admits",
+        "host_operator",
+        "grant_current",
+        "spec_current"
+      ],
+      "AdmitIdentityChangeMobNotRunningDestroyed": [
+        "receipt",
+        "consent",
+        "permit_binds",
+        "permit_admits",
+        "host_operator",
+        "grant_current",
+        "spec_current"
+      ],
+      "AdmitIdentityChangeMobNotRunningStopped": [
+        "receipt",
+        "consent",
+        "permit_binds",
+        "permit_admits",
+        "host_operator",
+        "grant_current",
+        "spec_current"
+      ],
+      "AdoptIdentityIntoStoreMobNotRunningCompleted": [
+        "agent_identity",
+        "source",
+        "generation",
+        "spawn_overridden"
+      ],
+      "AdoptIdentityIntoStoreMobNotRunningDestroyed": [
+        "agent_identity",
+        "source",
+        "generation",
+        "spawn_overridden"
+      ],
+      "AdoptIdentityIntoStoreMobNotRunningStopped": [
+        "agent_identity",
+        "source",
+        "generation",
+        "spawn_overridden"
+      ],
       "AdoptLegacyIdentityEntryAdopted": [
         "agent_identity",
         "generation",
@@ -1724,6 +2097,30 @@
         "intent_row"
       ],
       "AdoptLegacyIdentityEntryAlreadyAnEntry": [
+        "agent_identity",
+        "generation",
+        "durable_identity_marker",
+        "own_identity_label",
+        "listed",
+        "intent_row"
+      ],
+      "AdoptLegacyIdentityEntryMobNotRunningCompleted": [
+        "agent_identity",
+        "generation",
+        "durable_identity_marker",
+        "own_identity_label",
+        "listed",
+        "intent_row"
+      ],
+      "AdoptLegacyIdentityEntryMobNotRunningDestroyed": [
+        "agent_identity",
+        "generation",
+        "durable_identity_marker",
+        "own_identity_label",
+        "listed",
+        "intent_row"
+      ],
+      "AdoptLegacyIdentityEntryMobNotRunningStopped": [
         "agent_identity",
         "generation",
         "durable_identity_marker",
@@ -1791,6 +2188,15 @@
         "expected_epoch",
         "next_epoch"
       ],
+      "ArchiveIdentityEntryMobNotRunningCompleted": [
+        "agent_identity"
+      ],
+      "ArchiveIdentityEntryMobNotRunningDestroyed": [
+        "agent_identity"
+      ],
+      "ArchiveIdentityEntryMobNotRunningStopped": [
+        "agent_identity"
+      ],
       "AuthorizeMobEventRouterMemberSubscriptionCompleted": [
         "agent_identity",
         "agent_runtime_id",
@@ -1836,10 +2242,28 @@
         "agent_runtime_id",
         "fence_token"
       ],
+      "BeginPreparationConstructionMobNotRunningCompleted": [
+        "agent_identity",
+        "attempt",
+        "constructed"
+      ],
+      "BeginPreparationConstructionMobNotRunningDestroyed": [
+        "agent_identity",
+        "attempt",
+        "constructed"
+      ],
+      "BeginPreparationConstructionMobNotRunningStopped": [
+        "agent_identity",
+        "attempt",
+        "constructed"
+      ],
       "CancelAllWorkRunning": [
         "agent_identity",
         "agent_runtime_id",
         "fence_token"
+      ],
+      "CancelPendingSpawnDestroyed": [
+        "agent_identity"
       ],
       "CancelPendingSpawnPresentCompleted": [
         "agent_identity"
@@ -1850,10 +2274,39 @@
       "CancelPendingSpawnPresentStopped": [
         "agent_identity"
       ],
+      "ClassifyPeerNoticeCompleted": [
+        "recipient",
+        "sender",
+        "notice_class"
+      ],
+      "ClassifyPeerNoticeDestroyed": [
+        "recipient",
+        "sender",
+        "notice_class"
+      ],
+      "ClassifyPeerNoticeRunning": [
+        "recipient",
+        "sender",
+        "notice_class"
+      ],
+      "ClassifyPeerNoticeStopped": [
+        "recipient",
+        "sender",
+        "notice_class"
+      ],
+      "CommitSpawnActivationDestroyed": [
+        "agent_identity"
+      ],
+      "CompleteSpawnDestroyed": [
+        "agent_identity"
+      ],
       "CompleteSpawnRunning": [
         "agent_identity"
       ],
       "CompleteSpawnStopped": [
+        "agent_identity"
+      ],
+      "ConvergeRecoveredRespawnTopologyDestroyed": [
         "agent_identity"
       ],
       "EndPlacedCompletionLifecycleQuiesceRunningFresh": [
@@ -1876,7 +2329,40 @@
         "agent_identity",
         "agent_runtime_id"
       ],
+      "ImportIdentityRecordMobNotRunningCompleted": [
+        "agent_identity",
+        "kind",
+        "adopted_from_roster",
+        "row",
+        "last_session"
+      ],
+      "ImportIdentityRecordMobNotRunningDestroyed": [
+        "agent_identity",
+        "kind",
+        "adopted_from_roster",
+        "row",
+        "last_session"
+      ],
+      "ImportIdentityRecordMobNotRunningStopped": [
+        "agent_identity",
+        "kind",
+        "adopted_from_roster",
+        "row",
+        "last_session"
+      ],
+      "KickoffCancelRequestedDestroyed": [
+        "member_id"
+      ],
       "KickoffMarkStarting": [
+        "member_id"
+      ],
+      "KickoffQuiescedDestroyed": [
+        "member_id"
+      ],
+      "KickoffResolveCallbackPendingDestroyed": [
+        "member_id"
+      ],
+      "KickoffResolveStartedDestroyed": [
         "member_id"
       ],
       "ObserveDestroyMemberRetirementArchivedAlreadyClearedRunning": [
@@ -2125,6 +2611,12 @@
         "generation",
         "preserve_machine_topology"
       ],
+      "ObserveRespawnTopologyAbandonedDestroyed": [
+        "agent_identity",
+        "agent_runtime_id",
+        "fence_token",
+        "generation"
+      ],
       "ObserveRespawnTopologyAbandonedRetiringAlreadyRecorded": [
         "agent_identity",
         "agent_runtime_id",
@@ -2268,6 +2760,12 @@
         "latest_cursor",
         "limit"
       ],
+      "PrepareMemberInstructionDeliveryMobNotRunningCompleted": [
+        "agent_identity"
+      ],
+      "PrepareMemberInstructionDeliveryMobNotRunningDestroyed": [
+        "agent_identity"
+      ],
       "ProbeMemberAdmissionAdmittedCompleted": [
         "agent_identity",
         "entry_custody",
@@ -2327,6 +2825,44 @@
         "agent_identity",
         "entry_custody",
         "created_custody"
+      ],
+      "PurgeIdentityRowsMobNotRunningCompleted": [
+        "receipt",
+        "host_operator",
+        "rows_present"
+      ],
+      "PurgeIdentityRowsMobNotRunningDestroyed": [
+        "receipt",
+        "host_operator",
+        "rows_present"
+      ],
+      "PurgeIdentityRowsMobNotRunningStopped": [
+        "receipt",
+        "host_operator",
+        "rows_present"
+      ],
+      "RecordCreatedIdentityEntryMobNotRunningCompleted": [
+        "agent_identity",
+        "preparation_required",
+        "placement",
+        "held_creation"
+      ],
+      "RecordCreatedIdentityEntryMobNotRunningDestroyed": [
+        "agent_identity",
+        "preparation_required",
+        "placement",
+        "held_creation"
+      ],
+      "RecordCreatedIdentityEntryMobNotRunningStopped": [
+        "agent_identity",
+        "preparation_required",
+        "placement",
+        "held_creation"
+      ],
+      "RecordMemberCustodyUnrestoredDestroyed": [
+        "agent_identity",
+        "restore",
+        "cause"
       ],
       "RecordMemberCustodyUnrestoredNotSeatedCompleted": [
         "agent_identity",
@@ -2693,6 +3229,15 @@
       "RecoverRowlessCreatedEntryReservedStopped": [
         "agent_identity"
       ],
+      "RemoveIdentityEntryMobNotRunningCompleted": [
+        "agent_identity"
+      ],
+      "RemoveIdentityEntryMobNotRunningDestroyed": [
+        "agent_identity"
+      ],
+      "RemoveIdentityEntryMobNotRunningStopped": [
+        "agent_identity"
+      ],
       "ResolveAutonomousShutdownMemberActionInterruptCompleted": [
         "agent_identity",
         "agent_runtime_id",
@@ -2876,7 +3421,17 @@
         "archive_authority_known",
         "keeps_durable_run"
       ],
+      "ResolveCancelAllWorkRejectionCompleted": [
+        "agent_identity",
+        "agent_runtime_id",
+        "fence_token"
+      ],
       "ResolveCancelAllWorkRejectionCurrentRuntimeNotLive": [
+        "agent_identity",
+        "agent_runtime_id",
+        "fence_token"
+      ],
+      "ResolveCancelAllWorkRejectionDestroyed": [
         "agent_identity",
         "agent_runtime_id",
         "fence_token"
@@ -2887,6 +3442,11 @@
         "fence_token"
       ],
       "ResolveCancelAllWorkRejectionStaleFenceToken": [
+        "agent_identity",
+        "agent_runtime_id",
+        "fence_token"
+      ],
+      "ResolveCancelAllWorkRejectionStopped": [
         "agent_identity",
         "agent_runtime_id",
         "fence_token"
@@ -3127,7 +3687,21 @@
         "profile_name",
         "runtime_mode"
       ],
+      "ResolveSubmitWorkRejectionCompleted": [
+        "agent_identity",
+        "agent_runtime_id",
+        "fence_token",
+        "expected_session_id",
+        "origin"
+      ],
       "ResolveSubmitWorkRejectionCurrentRuntimeNotLive": [
+        "agent_identity",
+        "agent_runtime_id",
+        "fence_token",
+        "expected_session_id",
+        "origin"
+      ],
+      "ResolveSubmitWorkRejectionDestroyed": [
         "agent_identity",
         "agent_runtime_id",
         "fence_token",
@@ -3190,6 +3764,13 @@
         "expected_session_id",
         "origin"
       ],
+      "ResolveSubmitWorkRejectionStopped": [
+        "agent_identity",
+        "agent_runtime_id",
+        "fence_token",
+        "expected_session_id",
+        "origin"
+      ],
       "RespawnRunning": [
         "agent_runtime_id",
         "agent_identity"
@@ -3223,6 +3804,27 @@
         "agent_runtime_id",
         "fence_token",
         "session_id"
+      ],
+      "SettleHostPreparationMobNotRunningCompleted": [
+        "agent_identity",
+        "attempt",
+        "constructed",
+        "before_deadline",
+        "binding_matches"
+      ],
+      "SettleHostPreparationMobNotRunningDestroyed": [
+        "agent_identity",
+        "attempt",
+        "constructed",
+        "before_deadline",
+        "binding_matches"
+      ],
+      "SettleHostPreparationMobNotRunningStopped": [
+        "agent_identity",
+        "attempt",
+        "constructed",
+        "before_deadline",
+        "binding_matches"
       ],
       "StartupMarkReadyCompleted": [
         "agent_runtime_id",
@@ -3292,6 +3894,33 @@
         "channel_capacity",
         "explicit_after_cursor"
       ],
+      "TakeOverIdentityEntryMobNotRunningCompleted": [
+        "agent_identity"
+      ],
+      "TakeOverIdentityEntryMobNotRunningDestroyed": [
+        "agent_identity"
+      ],
+      "TakeOverIdentityEntryMobNotRunningStopped": [
+        "agent_identity"
+      ],
+      "UnarchiveIdentityEntryMobNotRunningCompleted": [
+        "agent_identity"
+      ],
+      "UnarchiveIdentityEntryMobNotRunningDestroyed": [
+        "agent_identity"
+      ],
+      "UnarchiveIdentityEntryMobNotRunningStopped": [
+        "agent_identity"
+      ],
+      "UnlistIdentityEntryMobNotRunningCompleted": [
+        "agent_identity"
+      ],
+      "UnlistIdentityEntryMobNotRunningDestroyed": [
+        "agent_identity"
+      ],
+      "UnlistIdentityEntryMobNotRunningStopped": [
+        "agent_identity"
+      ],
       "UnmarkMemberOperationOwnerEndedCompleted": [
         "agent_identity",
         "agent_runtime_id",
@@ -3309,6 +3938,459 @@
         "agent_runtime_id",
         "fence_token",
         "session_id"
+      ],
+      "WakeMemberRefusedCompleted": [
+        "agent_identity",
+        "cause",
+        "observed_missing",
+        "input_class",
+        "sender_waking"
+      ],
+      "WakeMemberRefusedDestroyed": [
+        "agent_identity",
+        "cause",
+        "observed_missing",
+        "input_class",
+        "sender_waking"
+      ],
+      "WakeMemberRefusedStopped": [
+        "agent_identity",
+        "cause",
+        "observed_missing",
+        "input_class",
+        "sender_waking"
+      ]
+    },
+    "dead_bindings": {
+      "AbortSpawnExecDestroyed": [
+        "agent_identity"
+      ],
+      "AdmitIdentityChangeMobNotRunningCompleted": [
+        "consent",
+        "grant_current",
+        "host_operator",
+        "permit_admits",
+        "permit_binds",
+        "receipt",
+        "spec_current"
+      ],
+      "AdmitIdentityChangeMobNotRunningDestroyed": [
+        "consent",
+        "grant_current",
+        "host_operator",
+        "permit_admits",
+        "permit_binds",
+        "receipt",
+        "spec_current"
+      ],
+      "AdmitIdentityChangeMobNotRunningStopped": [
+        "consent",
+        "grant_current",
+        "host_operator",
+        "permit_admits",
+        "permit_binds",
+        "receipt",
+        "spec_current"
+      ],
+      "AdoptIdentityIntoStoreMobNotRunningCompleted": [
+        "agent_identity",
+        "generation",
+        "source",
+        "spawn_overridden"
+      ],
+      "AdoptIdentityIntoStoreMobNotRunningDestroyed": [
+        "agent_identity",
+        "generation",
+        "source",
+        "spawn_overridden"
+      ],
+      "AdoptIdentityIntoStoreMobNotRunningStopped": [
+        "agent_identity",
+        "generation",
+        "source",
+        "spawn_overridden"
+      ],
+      "AdoptLegacyIdentityEntryMobNotRunningCompleted": [
+        "agent_identity",
+        "durable_identity_marker",
+        "generation",
+        "intent_row",
+        "listed",
+        "own_identity_label"
+      ],
+      "AdoptLegacyIdentityEntryMobNotRunningDestroyed": [
+        "agent_identity",
+        "durable_identity_marker",
+        "generation",
+        "intent_row",
+        "listed",
+        "own_identity_label"
+      ],
+      "AdoptLegacyIdentityEntryMobNotRunningStopped": [
+        "agent_identity",
+        "durable_identity_marker",
+        "generation",
+        "intent_row",
+        "listed",
+        "own_identity_label"
+      ],
+      "ArchiveIdentityEntryMobNotRunningCompleted": [
+        "agent_identity"
+      ],
+      "ArchiveIdentityEntryMobNotRunningDestroyed": [
+        "agent_identity"
+      ],
+      "ArchiveIdentityEntryMobNotRunningStopped": [
+        "agent_identity"
+      ],
+      "BeginPreparationConstructionMobNotRunningCompleted": [
+        "agent_identity",
+        "attempt",
+        "constructed"
+      ],
+      "BeginPreparationConstructionMobNotRunningDestroyed": [
+        "agent_identity",
+        "attempt",
+        "constructed"
+      ],
+      "BeginPreparationConstructionMobNotRunningStopped": [
+        "agent_identity",
+        "attempt",
+        "constructed"
+      ],
+      "CancelPendingSpawnDestroyed": [
+        "agent_identity"
+      ],
+      "ClassifyPeerNoticeCompleted": [
+        "notice_class",
+        "recipient",
+        "sender"
+      ],
+      "ClassifyPeerNoticeDestroyed": [
+        "notice_class",
+        "recipient",
+        "sender"
+      ],
+      "ClassifyPeerNoticeRunning": [
+        "notice_class",
+        "recipient",
+        "sender"
+      ],
+      "ClassifyPeerNoticeStopped": [
+        "notice_class",
+        "recipient",
+        "sender"
+      ],
+      "CommitSpawnActivationDestroyed": [
+        "agent_identity"
+      ],
+      "CompleteSpawnDestroyed": [
+        "agent_identity"
+      ],
+      "ConvergeRecoveredRespawnTopologyDestroyed": [
+        "agent_identity"
+      ],
+      "ImportIdentityRecordMobNotRunningCompleted": [
+        "adopted_from_roster",
+        "agent_identity",
+        "kind",
+        "last_session",
+        "row"
+      ],
+      "ImportIdentityRecordMobNotRunningDestroyed": [
+        "adopted_from_roster",
+        "agent_identity",
+        "kind",
+        "last_session",
+        "row"
+      ],
+      "ImportIdentityRecordMobNotRunningStopped": [
+        "adopted_from_roster",
+        "agent_identity",
+        "kind",
+        "last_session",
+        "row"
+      ],
+      "KickoffCancelRequestedDestroyed": [
+        "member_id"
+      ],
+      "KickoffQuiescedDestroyed": [
+        "member_id"
+      ],
+      "KickoffResolveCallbackPendingDestroyed": [
+        "member_id"
+      ],
+      "KickoffResolveStartedDestroyed": [
+        "member_id"
+      ],
+      "ObserveRespawnTopologyAbandonedDestroyed": [
+        "agent_identity",
+        "agent_runtime_id",
+        "fence_token",
+        "generation"
+      ],
+      "PollEventsStrictCompleted": [
+        "limit"
+      ],
+      "PollEventsStrictDestroyed": [
+        "limit"
+      ],
+      "PollEventsStrictRunning": [
+        "limit"
+      ],
+      "PollEventsStrictStaleCompleted": [
+        "limit"
+      ],
+      "PollEventsStrictStaleDestroyed": [
+        "limit"
+      ],
+      "PollEventsStrictStaleRunning": [
+        "limit"
+      ],
+      "PollEventsStrictStaleStopped": [
+        "limit"
+      ],
+      "PollEventsStrictStopped": [
+        "limit"
+      ],
+      "PrepareMemberInstructionDeliveryMobNotRunningCompleted": [
+        "agent_identity"
+      ],
+      "PrepareMemberInstructionDeliveryMobNotRunningDestroyed": [
+        "agent_identity"
+      ],
+      "PurgeIdentityRowsMobNotRunningCompleted": [
+        "host_operator",
+        "receipt",
+        "rows_present"
+      ],
+      "PurgeIdentityRowsMobNotRunningDestroyed": [
+        "host_operator",
+        "receipt",
+        "rows_present"
+      ],
+      "PurgeIdentityRowsMobNotRunningStopped": [
+        "host_operator",
+        "receipt",
+        "rows_present"
+      ],
+      "RecordCreatedIdentityEntryMobNotRunningCompleted": [
+        "agent_identity",
+        "held_creation",
+        "placement",
+        "preparation_required"
+      ],
+      "RecordCreatedIdentityEntryMobNotRunningDestroyed": [
+        "agent_identity",
+        "held_creation",
+        "placement",
+        "preparation_required"
+      ],
+      "RecordCreatedIdentityEntryMobNotRunningStopped": [
+        "agent_identity",
+        "held_creation",
+        "placement",
+        "preparation_required"
+      ],
+      "RecordMemberCustodyUnrestoredDestroyed": [
+        "agent_identity",
+        "cause",
+        "restore"
+      ],
+      "RecordMemberCustodyUnrestoredNotSeatedCompleted": [
+        "cause",
+        "restore"
+      ],
+      "RecordMemberCustodyUnrestoredNotSeatedRunning": [
+        "cause",
+        "restore"
+      ],
+      "RecordMemberCustodyUnrestoredNotSeatedStopped": [
+        "cause",
+        "restore"
+      ],
+      "RecoverCreatedIdentityEntryArchivingRunning": [
+        "last_session"
+      ],
+      "RecoverCreatedIdentityEntryArchivingStopped": [
+        "last_session"
+      ],
+      "RecoverCreatedIdentityEntryPendingRunning": [
+        "last_session"
+      ],
+      "RecoverCreatedIdentityEntryPendingStopped": [
+        "last_session"
+      ],
+      "RecoverCreatedIdentityEntryRemovingRunning": [
+        "last_session"
+      ],
+      "RecoverCreatedIdentityEntryRemovingStopped": [
+        "last_session"
+      ],
+      "RecoverCreatedIdentityEntrySeatedRunning": [
+        "last_session"
+      ],
+      "RecoverCreatedIdentityEntrySeatedStopped": [
+        "last_session"
+      ],
+      "RecoverCreatedIdentityEntryTombstoneRunning": [
+        "last_session"
+      ],
+      "RecoverCreatedIdentityEntryTombstoneStopped": [
+        "last_session"
+      ],
+      "RecoverCreatedIdentityEntryUnreadableRunning": [
+        "last_session"
+      ],
+      "RecoverCreatedIdentityEntryUnreadableStopped": [
+        "last_session"
+      ],
+      "RemoveIdentityEntryMobNotRunningCompleted": [
+        "agent_identity"
+      ],
+      "RemoveIdentityEntryMobNotRunningDestroyed": [
+        "agent_identity"
+      ],
+      "RemoveIdentityEntryMobNotRunningStopped": [
+        "agent_identity"
+      ],
+      "ResolveCancelAllWorkRejectionCompleted": [
+        "agent_identity",
+        "agent_runtime_id",
+        "fence_token"
+      ],
+      "ResolveCancelAllWorkRejectionDestroyed": [
+        "agent_identity",
+        "agent_runtime_id",
+        "fence_token"
+      ],
+      "ResolveCancelAllWorkRejectionStopped": [
+        "agent_identity",
+        "agent_runtime_id",
+        "fence_token"
+      ],
+      "ResolveMemberRevivalRetryableStaleCompleted": [
+        "kind"
+      ],
+      "ResolveMemberRevivalRetryableStaleDestroyed": [
+        "kind"
+      ],
+      "ResolveMemberRevivalRetryableStaleStopped": [
+        "kind"
+      ],
+      "ResolveSubmitWorkRejectionCompleted": [
+        "agent_identity",
+        "agent_runtime_id",
+        "expected_session_id",
+        "fence_token",
+        "origin"
+      ],
+      "ResolveSubmitWorkRejectionDestroyed": [
+        "agent_identity",
+        "agent_runtime_id",
+        "expected_session_id",
+        "fence_token",
+        "origin"
+      ],
+      "ResolveSubmitWorkRejectionStopped": [
+        "agent_identity",
+        "agent_runtime_id",
+        "expected_session_id",
+        "fence_token",
+        "origin"
+      ],
+      "SettleHostPreparationMobNotRunningCompleted": [
+        "agent_identity",
+        "attempt",
+        "before_deadline",
+        "binding_matches",
+        "constructed"
+      ],
+      "SettleHostPreparationMobNotRunningDestroyed": [
+        "agent_identity",
+        "attempt",
+        "before_deadline",
+        "binding_matches",
+        "constructed"
+      ],
+      "SettleHostPreparationMobNotRunningStopped": [
+        "agent_identity",
+        "attempt",
+        "before_deadline",
+        "binding_matches",
+        "constructed"
+      ],
+      "SubscribeStructuralEventsCompleted": [
+        "explicit_after_cursor"
+      ],
+      "SubscribeStructuralEventsDestroyed": [
+        "explicit_after_cursor"
+      ],
+      "SubscribeStructuralEventsRunning": [
+        "explicit_after_cursor"
+      ],
+      "SubscribeStructuralEventsStaleCompleted": [
+        "explicit_after_cursor"
+      ],
+      "SubscribeStructuralEventsStaleDestroyed": [
+        "explicit_after_cursor"
+      ],
+      "SubscribeStructuralEventsStaleRunning": [
+        "explicit_after_cursor"
+      ],
+      "SubscribeStructuralEventsStaleStopped": [
+        "explicit_after_cursor"
+      ],
+      "SubscribeStructuralEventsStopped": [
+        "explicit_after_cursor"
+      ],
+      "TakeOverIdentityEntryMobNotRunningCompleted": [
+        "agent_identity"
+      ],
+      "TakeOverIdentityEntryMobNotRunningDestroyed": [
+        "agent_identity"
+      ],
+      "TakeOverIdentityEntryMobNotRunningStopped": [
+        "agent_identity"
+      ],
+      "UnarchiveIdentityEntryMobNotRunningCompleted": [
+        "agent_identity"
+      ],
+      "UnarchiveIdentityEntryMobNotRunningDestroyed": [
+        "agent_identity"
+      ],
+      "UnarchiveIdentityEntryMobNotRunningStopped": [
+        "agent_identity"
+      ],
+      "UnlistIdentityEntryMobNotRunningCompleted": [
+        "agent_identity"
+      ],
+      "UnlistIdentityEntryMobNotRunningDestroyed": [
+        "agent_identity"
+      ],
+      "UnlistIdentityEntryMobNotRunningStopped": [
+        "agent_identity"
+      ],
+      "WakeMemberRefusedCompleted": [
+        "agent_identity",
+        "cause",
+        "input_class",
+        "observed_missing",
+        "sender_waking"
+      ],
+      "WakeMemberRefusedDestroyed": [
+        "agent_identity",
+        "cause",
+        "input_class",
+        "observed_missing",
+        "sender_waking"
+      ],
+      "WakeMemberRefusedStopped": [
+        "agent_identity",
+        "cause",
+        "input_class",
+        "observed_missing",
+        "sender_waking"
       ]
     }
   },
@@ -3319,7 +4401,7 @@
     "model_sha256": "82c18870493735aaf164629b5ef00dc7ed72c3c4d707c7fd33773509b08390bd",
     "config_sha256": "6e0d95df161c6ea4747ac51ba1c4ceaaa5f6a6c752ee3e4e18c1a4904b18015c",
     "incoming_companion_sha256": "33d5bb44da56e95baacd0fd1459ae312bf75134b0847989c2d5b3c4d9ab343e0",
-    "output_companion_sha256": "51f3dbbc4561b2c256e9e75433614eecca4128129df2a2d7e7e9d27bb8371a7b",
+    "output_companion_sha256": "7d01a2c1d43d0189d31fc95b95f742b95327d08ae1b615abfb9fcd7c7337eb38",
     "admitted_transitions": {
       "AbandonMemberWakeBrokenRunning": [
         "AgentIdentityValues",
@@ -3356,6 +4438,9 @@
         "0..2",
         "MemberWakeAbandonKindValues",
         "StringValues"
+      ],
+      "AbortSpawnExecDestroyed": [
+        "AgentIdentityValues"
       ],
       "AdmitDestroyMemberRetireAlreadyArchivedRunning": [
         "MobIdValues",
@@ -3517,6 +4602,51 @@
         "GenerationValues",
         "OptionSessionIdValues"
       ],
+      "AdmitIdentityChangeMobNotRunningCompleted": [
+        "IdentityChangeReceiptKindValues",
+        "IdentityChangeConsentKindValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "AdmitIdentityChangeMobNotRunningDestroyed": [
+        "IdentityChangeReceiptKindValues",
+        "IdentityChangeConsentKindValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "AdmitIdentityChangeMobNotRunningStopped": [
+        "IdentityChangeReceiptKindValues",
+        "IdentityChangeConsentKindValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "AdoptIdentityIntoStoreMobNotRunningCompleted": [
+        "AgentIdentityValues",
+        "IdentityAdoptionSourceValues",
+        "OptionGenerationValues",
+        "BOOLEAN"
+      ],
+      "AdoptIdentityIntoStoreMobNotRunningDestroyed": [
+        "AgentIdentityValues",
+        "IdentityAdoptionSourceValues",
+        "OptionGenerationValues",
+        "BOOLEAN"
+      ],
+      "AdoptIdentityIntoStoreMobNotRunningStopped": [
+        "AgentIdentityValues",
+        "IdentityAdoptionSourceValues",
+        "OptionGenerationValues",
+        "BOOLEAN"
+      ],
       "AdoptLegacyIdentityEntryAdopted": [
         "AgentIdentityValues",
         "GenerationValues",
@@ -3534,6 +4664,30 @@
         "BOOLEAN"
       ],
       "AdoptLegacyIdentityEntryAlreadyAnEntry": [
+        "AgentIdentityValues",
+        "GenerationValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "AdoptLegacyIdentityEntryMobNotRunningCompleted": [
+        "AgentIdentityValues",
+        "GenerationValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "AdoptLegacyIdentityEntryMobNotRunningDestroyed": [
+        "AgentIdentityValues",
+        "GenerationValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "AdoptLegacyIdentityEntryMobNotRunningStopped": [
         "AgentIdentityValues",
         "GenerationValues",
         "BOOLEAN",
@@ -3600,6 +4754,15 @@
       "AdvanceDefinitionEpochRunning": [
         "0..2",
         "0..2"
+      ],
+      "ArchiveIdentityEntryMobNotRunningCompleted": [
+        "AgentIdentityValues"
+      ],
+      "ArchiveIdentityEntryMobNotRunningDestroyed": [
+        "AgentIdentityValues"
+      ],
+      "ArchiveIdentityEntryMobNotRunningStopped": [
+        "AgentIdentityValues"
       ],
       "AuthorizeFlowFrameReducerCommandAdmitNextReadyNode": [
         "FrameIdValues",
@@ -4986,6 +6149,21 @@
         "AgentRuntimeIdValues",
         "FenceTokenValues"
       ],
+      "BeginPreparationConstructionMobNotRunningCompleted": [
+        "AgentIdentityValues",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "BeginPreparationConstructionMobNotRunningDestroyed": [
+        "AgentIdentityValues",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "BeginPreparationConstructionMobNotRunningStopped": [
+        "AgentIdentityValues",
+        "0..2",
+        "BOOLEAN"
+      ],
       "BeginSpawnExecDeniedDigestAbsent": [
         "AgentIdentityValues",
         "AgentRuntimeIdValues",
@@ -5753,6 +6931,9 @@
         "AgentRuntimeIdValues",
         "FenceTokenValues"
       ],
+      "CancelPendingSpawnDestroyed": [
+        "AgentIdentityValues"
+      ],
       "CancelPendingSpawnPresentCompleted": [
         "AgentIdentityValues"
       ],
@@ -5879,6 +7060,26 @@
         "AgentIdentityValues",
         "MemberLiveMaterializationObservationKindValues",
         "StringValues"
+      ],
+      "ClassifyPeerNoticeCompleted": [
+        "AgentIdentityValues",
+        "AgentIdentityValues",
+        "PeerInputClassValues"
+      ],
+      "ClassifyPeerNoticeDestroyed": [
+        "AgentIdentityValues",
+        "AgentIdentityValues",
+        "PeerInputClassValues"
+      ],
+      "ClassifyPeerNoticeRunning": [
+        "AgentIdentityValues",
+        "AgentIdentityValues",
+        "PeerInputClassValues"
+      ],
+      "ClassifyPeerNoticeStopped": [
+        "AgentIdentityValues",
+        "AgentIdentityValues",
+        "PeerInputClassValues"
       ],
       "ClassifyStepOutputFaultRetryCompleted": [
         "RunIdValues",
@@ -6220,6 +7421,9 @@
         "StringValues",
         "BOOLEAN"
       ],
+      "CommitSpawnActivationDestroyed": [
+        "AgentIdentityValues"
+      ],
       "CommitSupervisorRotationCompleted": [
         "PeerIdValues",
         "0..2",
@@ -6250,6 +7454,9 @@
         "0..2",
         "SupervisorProtocolVersionValues"
       ],
+      "CompleteSpawnDestroyed": [
+        "AgentIdentityValues"
+      ],
       "CompleteSpawnRunning": [
         "AgentIdentityValues"
       ],
@@ -6265,6 +7472,14 @@
         "AgentIdentityValues",
         "StringValues",
         "StringValues"
+      ],
+      "ConvergeRecoveredRespawnTopologyDestroyed": [
+        "AgentIdentityValues"
+      ],
+      "ConvergeRecoveredRosterTopologyDestroyed": [
+        "WiringEdgeValues",
+        "AgentIdentityValues",
+        "AgentIdentityValues"
       ],
       "ConvergeRecoveredRosterTopologyPrune": [
         "WiringEdgeValues",
@@ -6336,6 +7551,57 @@
         "GenerationValues"
       ],
       "DeclareIdentityEntryLifecycleInFlight": [
+        "AgentIdentityValues",
+        "StringValues",
+        "SpawnPolicyRuntimeModeValues",
+        "EntryPlacementKindValues",
+        "BOOLEAN",
+        "OptionStringValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "OptionStringValues",
+        "FirstBootRequestKindValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "GenerationValues"
+      ],
+      "DeclareIdentityEntryMobNotRunningCompleted": [
+        "AgentIdentityValues",
+        "StringValues",
+        "SpawnPolicyRuntimeModeValues",
+        "EntryPlacementKindValues",
+        "BOOLEAN",
+        "OptionStringValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "OptionStringValues",
+        "FirstBootRequestKindValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "GenerationValues"
+      ],
+      "DeclareIdentityEntryMobNotRunningDestroyed": [
+        "AgentIdentityValues",
+        "StringValues",
+        "SpawnPolicyRuntimeModeValues",
+        "EntryPlacementKindValues",
+        "BOOLEAN",
+        "OptionStringValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "OptionStringValues",
+        "FirstBootRequestKindValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "GenerationValues"
+      ],
+      "DeclareIdentityEntryMobNotRunningStopped": [
         "AgentIdentityValues",
         "StringValues",
         "SpawnPolicyRuntimeModeValues",
@@ -6573,6 +7839,18 @@
         "BOOLEAN",
         "GenerationValues"
       ],
+      "DeclareOwnedIdentityEdgeMobNotRunningCompleted": [
+        "WiringEdgeValues",
+        "AgentIdentityValues"
+      ],
+      "DeclareOwnedIdentityEdgeMobNotRunningDestroyed": [
+        "WiringEdgeValues",
+        "AgentIdentityValues"
+      ],
+      "DeclareOwnedIdentityEdgeMobNotRunningStopped": [
+        "WiringEdgeValues",
+        "AgentIdentityValues"
+      ],
       "DestroyMob": [
         "SessionIdValues"
       ],
@@ -6587,6 +7865,21 @@
         "OwnedEdgeEndCauseValues"
       ],
       "EndOwnedIdentityEdgeEnded": [
+        "WiringEdgeValues",
+        "AgentIdentityValues",
+        "OwnedEdgeEndCauseValues"
+      ],
+      "EndOwnedIdentityEdgeMobNotRunningCompleted": [
+        "WiringEdgeValues",
+        "AgentIdentityValues",
+        "OwnedEdgeEndCauseValues"
+      ],
+      "EndOwnedIdentityEdgeMobNotRunningDestroyed": [
+        "WiringEdgeValues",
+        "AgentIdentityValues",
+        "OwnedEdgeEndCauseValues"
+      ],
+      "EndOwnedIdentityEdgeMobNotRunningStopped": [
         "WiringEdgeValues",
         "AgentIdentityValues",
         "OwnedEdgeEndCauseValues"
@@ -6636,6 +7929,22 @@
         "StepIdValues",
         "AgentIdentityValues",
         "0..2"
+      ],
+      "EscalateToSupervisorTargetMissingCompleted": [
+        "RunIdValues",
+        "StepIdValues"
+      ],
+      "EscalateToSupervisorTargetMissingDestroyed": [
+        "RunIdValues",
+        "StepIdValues"
+      ],
+      "EscalateToSupervisorTargetMissingRunning": [
+        "RunIdValues",
+        "StepIdValues"
+      ],
+      "EscalateToSupervisorTargetMissingStopped": [
+        "RunIdValues",
+        "StepIdValues"
       ],
       "EvaluateTopologyEdgeDefaultAllowCompleted": [
         "StringValues",
@@ -6730,6 +8039,27 @@
         "SessionIdValues",
         "ArchivedSessionForgetReasonValues"
       ],
+      "ImportIdentityRecordMobNotRunningCompleted": [
+        "AgentIdentityValues",
+        "ImportedRecordKindValues",
+        "BOOLEAN",
+        "ImportedRowStateValues",
+        "OptionSessionIdValues"
+      ],
+      "ImportIdentityRecordMobNotRunningDestroyed": [
+        "AgentIdentityValues",
+        "ImportedRecordKindValues",
+        "BOOLEAN",
+        "ImportedRowStateValues",
+        "OptionSessionIdValues"
+      ],
+      "ImportIdentityRecordMobNotRunningStopped": [
+        "AgentIdentityValues",
+        "ImportedRecordKindValues",
+        "BOOLEAN",
+        "ImportedRowStateValues",
+        "OptionSessionIdValues"
+      ],
       "IngestAdaptiveLayerTerminalFailureRunning": [
         "AdaptiveRunIdValues",
         "AdaptiveLayerIdValues",
@@ -6745,6 +8075,9 @@
         "FlowRunPublicResultClassKindValues",
         "0..2",
         "0..2"
+      ],
+      "KickoffCancelRequestedDestroyed": [
+        "AgentIdentityValues"
       ],
       "KickoffMarkPending": [
         "AgentIdentityValues",
@@ -6765,6 +8098,16 @@
       "KickoffMarkStarting": [
         "AgentIdentityValues"
       ],
+      "KickoffQuiescedDestroyed": [
+        "AgentIdentityValues"
+      ],
+      "KickoffResolveCallbackPendingDestroyed": [
+        "AgentIdentityValues"
+      ],
+      "KickoffResolveFailedDestroyed": [
+        "AgentIdentityValues",
+        "StringValues"
+      ],
       "KickoffResolveFailedLateArrivalCompleted": [
         "AgentIdentityValues",
         "StringValues"
@@ -6776,6 +8119,9 @@
       "KickoffResolveFailedLateArrivalStopped": [
         "AgentIdentityValues",
         "StringValues"
+      ],
+      "KickoffResolveStartedDestroyed": [
+        "AgentIdentityValues"
       ],
       "ObserveDestroyMemberRetirementArchivedAlreadyClearedRunning": [
         "AgentIdentityValues",
@@ -7076,6 +8422,12 @@
         "GenerationValues",
         "BOOLEAN"
       ],
+      "ObserveRespawnTopologyAbandonedDestroyed": [
+        "AgentIdentityValues",
+        "AgentRuntimeIdValues",
+        "FenceTokenValues",
+        "GenerationValues"
+      ],
       "ObserveRespawnTopologyAbandonedRetiringAlreadyRecorded": [
         "AgentIdentityValues",
         "AgentRuntimeIdValues",
@@ -7219,6 +8571,12 @@
         "0..2",
         "0..2"
       ],
+      "PrepareMemberInstructionDeliveryMobNotRunningCompleted": [
+        "AgentIdentityValues"
+      ],
+      "PrepareMemberInstructionDeliveryMobNotRunningDestroyed": [
+        "AgentIdentityValues"
+      ],
       "ProbeMemberAdmissionAdmittedCompleted": [
         "AgentIdentityValues",
         "BOOLEAN",
@@ -7311,6 +8669,21 @@
         "PeerSigningKeyValues",
         "0..2",
         "SupervisorProtocolVersionValues"
+      ],
+      "PurgeIdentityRowsMobNotRunningCompleted": [
+        "IdentityChangeReceiptKindValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "PurgeIdentityRowsMobNotRunningDestroyed": [
+        "IdentityChangeReceiptKindValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "PurgeIdentityRowsMobNotRunningStopped": [
+        "IdentityChangeReceiptKindValues",
+        "BOOLEAN",
+        "BOOLEAN"
       ],
       "RecordAdaptiveBodyEvidenceMissingRunning": [
         "AdaptiveRunIdValues",
@@ -7407,6 +8780,24 @@
         "AdaptiveRunIdValues",
         "AdaptiveDecisionKindValues"
       ],
+      "RecordCreatedIdentityEntryMobNotRunningCompleted": [
+        "AgentIdentityValues",
+        "BOOLEAN",
+        "EntryPlacementKindValues",
+        "BOOLEAN"
+      ],
+      "RecordCreatedIdentityEntryMobNotRunningDestroyed": [
+        "AgentIdentityValues",
+        "BOOLEAN",
+        "EntryPlacementKindValues",
+        "BOOLEAN"
+      ],
+      "RecordCreatedIdentityEntryMobNotRunningStopped": [
+        "AgentIdentityValues",
+        "BOOLEAN",
+        "EntryPlacementKindValues",
+        "BOOLEAN"
+      ],
       "RecordLoopBodyFrameCompletedCompleted": [
         "LoopInstanceIdValues",
         "0..2"
@@ -7454,6 +8845,11 @@
       "RecordLoopUntilConditionMetStopped": [
         "LoopInstanceIdValues",
         "0..2"
+      ],
+      "RecordMemberCustodyUnrestoredDestroyed": [
+        "AgentIdentityValues",
+        "MemberCustodyRestoreKindValues",
+        "MemberCustodyCauseKindValues"
       ],
       "RecordMemberCustodyUnrestoredNotSeatedCompleted": [
         "AgentIdentityValues",
@@ -7596,6 +8992,30 @@
       "RecordMemberMaterializationFailureRunning": [
         "AgentIdentityValues",
         "StringValues"
+      ],
+      "RecordOperatorActionProvenanceCompleted": [
+        "StringValues",
+        "OpaquePrincipalTokenValues",
+        "OptionMobToolCallerProvenanceValues",
+        "OptionStringValues"
+      ],
+      "RecordOperatorActionProvenanceDestroyed": [
+        "StringValues",
+        "OpaquePrincipalTokenValues",
+        "OptionMobToolCallerProvenanceValues",
+        "OptionStringValues"
+      ],
+      "RecordOperatorActionProvenanceRunning": [
+        "StringValues",
+        "OpaquePrincipalTokenValues",
+        "OptionMobToolCallerProvenanceValues",
+        "OptionStringValues"
+      ],
+      "RecordOperatorActionProvenanceStopped": [
+        "StringValues",
+        "OpaquePrincipalTokenValues",
+        "OptionMobToolCallerProvenanceValues",
+        "OptionStringValues"
       ],
       "RecordRemoteMemberRuntimeRetiredAlreadyRecordedRunning": [
         "AgentIdentityValues",
@@ -8292,6 +9712,15 @@
         "FenceTokenValues",
         "SessionIdValues"
       ],
+      "RemoveIdentityEntryMobNotRunningCompleted": [
+        "AgentIdentityValues"
+      ],
+      "RemoveIdentityEntryMobNotRunningDestroyed": [
+        "AgentIdentityValues"
+      ],
+      "RemoveIdentityEntryMobNotRunningStopped": [
+        "AgentIdentityValues"
+      ],
       "RequestPendingSessionIngressDetachForMobDestroyRunning": [
         "MobIdValues",
         "AgentRuntimeIdValues"
@@ -8499,7 +9928,17 @@
         "BOOLEAN",
         "BOOLEAN"
       ],
+      "ResolveCancelAllWorkRejectionCompleted": [
+        "AgentIdentityValues",
+        "AgentRuntimeIdValues",
+        "FenceTokenValues"
+      ],
       "ResolveCancelAllWorkRejectionCurrentRuntimeNotLive": [
+        "AgentIdentityValues",
+        "AgentRuntimeIdValues",
+        "FenceTokenValues"
+      ],
+      "ResolveCancelAllWorkRejectionDestroyed": [
         "AgentIdentityValues",
         "AgentRuntimeIdValues",
         "FenceTokenValues"
@@ -8510,6 +9949,11 @@
         "FenceTokenValues"
       ],
       "ResolveCancelAllWorkRejectionStaleFenceToken": [
+        "AgentIdentityValues",
+        "AgentRuntimeIdValues",
+        "FenceTokenValues"
+      ],
+      "ResolveCancelAllWorkRejectionStopped": [
         "AgentIdentityValues",
         "AgentRuntimeIdValues",
         "FenceTokenValues"
@@ -9171,6 +10615,10 @@
         "0..2",
         "MemberWakeRetryableKindValues"
       ],
+      "ResolvePeerWakeAdmissionRunning": [
+        "AgentIdentityValues",
+        "PeerIdValues"
+      ],
       "ResolvePlacedMemberRetirementQuiesceRunning": [
         "AgentIdentityValues",
         "AgentRuntimeIdValues",
@@ -9408,7 +10856,21 @@
         "OptionStringValues",
         "OptionSpawnPolicyRuntimeModeValues"
       ],
+      "ResolveSubmitWorkRejectionCompleted": [
+        "AgentIdentityValues",
+        "AgentRuntimeIdValues",
+        "FenceTokenValues",
+        "OptionSessionIdValues",
+        "WorkOriginValues"
+      ],
       "ResolveSubmitWorkRejectionCurrentRuntimeNotLive": [
+        "AgentIdentityValues",
+        "AgentRuntimeIdValues",
+        "FenceTokenValues",
+        "OptionSessionIdValues",
+        "WorkOriginValues"
+      ],
+      "ResolveSubmitWorkRejectionDestroyed": [
         "AgentIdentityValues",
         "AgentRuntimeIdValues",
         "FenceTokenValues",
@@ -9471,6 +10933,13 @@
         "OptionSessionIdValues",
         "WorkOriginValues"
       ],
+      "ResolveSubmitWorkRejectionStopped": [
+        "AgentIdentityValues",
+        "AgentRuntimeIdValues",
+        "FenceTokenValues",
+        "OptionSessionIdValues",
+        "WorkOriginValues"
+      ],
       "ResolveWiringEdgeRealizationOwedCompleted": [
         "WiringEdgeValues",
         "BOOLEAN"
@@ -9523,6 +10992,18 @@
         "AgentIdentityValues",
         "AgentRuntimeIdValues"
       ],
+      "RestoreOwnedIdentityEdgeMobNotRunningCompleted": [
+        "WiringEdgeValues",
+        "AgentIdentityValues"
+      ],
+      "RestoreOwnedIdentityEdgeMobNotRunningDestroyed": [
+        "WiringEdgeValues",
+        "AgentIdentityValues"
+      ],
+      "RestoreOwnedIdentityEdgeMobNotRunningStopped": [
+        "WiringEdgeValues",
+        "AgentIdentityValues"
+      ],
       "RestoreRetiringMemberWiringRunning": [
         "WiringEdgeValues",
         "AgentIdentityValues",
@@ -9548,6 +11029,18 @@
         "SessionIdValues"
       ],
       "RetireAtScopeCurrentStopped": [
+        "AgentIdentityValues",
+        "AgentRuntimeIdValues",
+        "FenceTokenValues",
+        "SessionIdValues"
+      ],
+      "RetireAtScopeMobNotRunningCompleted": [
+        "AgentIdentityValues",
+        "AgentRuntimeIdValues",
+        "FenceTokenValues",
+        "SessionIdValues"
+      ],
+      "RetireAtScopeMobNotRunningDestroyed": [
         "AgentIdentityValues",
         "AgentRuntimeIdValues",
         "FenceTokenValues",
@@ -9775,6 +11268,14 @@
         "StringValues",
         "0..2"
       ],
+      "RevokeOperatorInstructionTerminalCompleted": [
+        "StringValues",
+        "0..2"
+      ],
+      "RevokeOperatorInstructionTerminalDestroyed": [
+        "StringValues",
+        "0..2"
+      ],
       "RevokeOperatorInstructionUnknownSlotRunning": [
         "StringValues",
         "0..2"
@@ -9800,6 +11301,45 @@
       "SessionIngressDetachedForMobDestroyStopped": [
         "MobIdValues",
         "AgentRuntimeIdValues"
+      ],
+      "SetOperatorInstructionTerminalCompleted": [
+        "StringValues",
+        "0..2",
+        "StringValues",
+        "0..2",
+        "InstructionTargetKindValues",
+        "StringValues",
+        "OptionAgentIdentityValues"
+      ],
+      "SetOperatorInstructionTerminalDestroyed": [
+        "StringValues",
+        "0..2",
+        "StringValues",
+        "0..2",
+        "InstructionTargetKindValues",
+        "StringValues",
+        "OptionAgentIdentityValues"
+      ],
+      "SettleHostPreparationMobNotRunningCompleted": [
+        "AgentIdentityValues",
+        "OptionU64Values",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "SettleHostPreparationMobNotRunningDestroyed": [
+        "AgentIdentityValues",
+        "OptionU64Values",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "SettleHostPreparationMobNotRunningStopped": [
+        "AgentIdentityValues",
+        "OptionU64Values",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
       ],
       "StageSpawnRunning": [
         "AgentIdentityValues",
@@ -9909,6 +11449,33 @@
         "0..2",
         "0..2"
       ],
+      "TakeOverIdentityEntryMobNotRunningCompleted": [
+        "AgentIdentityValues"
+      ],
+      "TakeOverIdentityEntryMobNotRunningDestroyed": [
+        "AgentIdentityValues"
+      ],
+      "TakeOverIdentityEntryMobNotRunningStopped": [
+        "AgentIdentityValues"
+      ],
+      "UnarchiveIdentityEntryMobNotRunningCompleted": [
+        "AgentIdentityValues"
+      ],
+      "UnarchiveIdentityEntryMobNotRunningDestroyed": [
+        "AgentIdentityValues"
+      ],
+      "UnarchiveIdentityEntryMobNotRunningStopped": [
+        "AgentIdentityValues"
+      ],
+      "UnlistIdentityEntryMobNotRunningCompleted": [
+        "AgentIdentityValues"
+      ],
+      "UnlistIdentityEntryMobNotRunningDestroyed": [
+        "AgentIdentityValues"
+      ],
+      "UnlistIdentityEntryMobNotRunningStopped": [
+        "AgentIdentityValues"
+      ],
       "UnmarkMemberOperationOwnerEndedCompleted": [
         "AgentIdentityValues",
         "AgentRuntimeIdValues",
@@ -9980,6 +11547,27 @@
         "0..2",
         "MobCoordinationWorkIntentStatusValues",
         "0..2"
+      ],
+      "WakeMemberRefusedCompleted": [
+        "AgentIdentityValues",
+        "MemberWakeCauseValues",
+        "BOOLEAN",
+        "PeerInputClassValues",
+        "BOOLEAN"
+      ],
+      "WakeMemberRefusedDestroyed": [
+        "AgentIdentityValues",
+        "MemberWakeCauseValues",
+        "BOOLEAN",
+        "PeerInputClassValues",
+        "BOOLEAN"
+      ],
+      "WakeMemberRefusedStopped": [
+        "AgentIdentityValues",
+        "MemberWakeCauseValues",
+        "BOOLEAN",
+        "PeerInputClassValues",
+        "BOOLEAN"
       ],
       "WireMembersPlacedPeerWakeFirstEnd": [
         "WiringEdgeValues"
@@ -10165,6 +11753,9 @@
         "kind",
         "reason"
       ],
+      "AbortSpawnExecDestroyed": [
+        "agent_identity"
+      ],
       "AdmitDestroyMemberRetireAlreadyArchivedRunning": [
         "agent_identity",
         "generation",
@@ -10325,6 +11916,51 @@
         "session_id",
         "mob_id"
       ],
+      "AdmitIdentityChangeMobNotRunningCompleted": [
+        "receipt",
+        "consent",
+        "permit_binds",
+        "permit_admits",
+        "host_operator",
+        "grant_current",
+        "spec_current"
+      ],
+      "AdmitIdentityChangeMobNotRunningDestroyed": [
+        "receipt",
+        "consent",
+        "permit_binds",
+        "permit_admits",
+        "host_operator",
+        "grant_current",
+        "spec_current"
+      ],
+      "AdmitIdentityChangeMobNotRunningStopped": [
+        "receipt",
+        "consent",
+        "permit_binds",
+        "permit_admits",
+        "host_operator",
+        "grant_current",
+        "spec_current"
+      ],
+      "AdoptIdentityIntoStoreMobNotRunningCompleted": [
+        "agent_identity",
+        "source",
+        "generation",
+        "spawn_overridden"
+      ],
+      "AdoptIdentityIntoStoreMobNotRunningDestroyed": [
+        "agent_identity",
+        "source",
+        "generation",
+        "spawn_overridden"
+      ],
+      "AdoptIdentityIntoStoreMobNotRunningStopped": [
+        "agent_identity",
+        "source",
+        "generation",
+        "spawn_overridden"
+      ],
       "AdoptLegacyIdentityEntryAdopted": [
         "agent_identity",
         "generation",
@@ -10340,6 +11976,30 @@
         "intent_row"
       ],
       "AdoptLegacyIdentityEntryAlreadyAnEntry": [
+        "agent_identity",
+        "generation",
+        "durable_identity_marker",
+        "own_identity_label",
+        "listed",
+        "intent_row"
+      ],
+      "AdoptLegacyIdentityEntryMobNotRunningCompleted": [
+        "agent_identity",
+        "generation",
+        "durable_identity_marker",
+        "own_identity_label",
+        "listed",
+        "intent_row"
+      ],
+      "AdoptLegacyIdentityEntryMobNotRunningDestroyed": [
+        "agent_identity",
+        "generation",
+        "durable_identity_marker",
+        "own_identity_label",
+        "listed",
+        "intent_row"
+      ],
+      "AdoptLegacyIdentityEntryMobNotRunningStopped": [
         "agent_identity",
         "generation",
         "durable_identity_marker",
@@ -10406,6 +12066,15 @@
       "AdvanceDefinitionEpochRunning": [
         "expected_epoch",
         "next_epoch"
+      ],
+      "ArchiveIdentityEntryMobNotRunningCompleted": [
+        "agent_identity"
+      ],
+      "ArchiveIdentityEntryMobNotRunningDestroyed": [
+        "agent_identity"
+      ],
+      "ArchiveIdentityEntryMobNotRunningStopped": [
+        "agent_identity"
       ],
       "AuthorizeFlowFrameReducerCommandAdmitNextReadyNode": [
         "frame_id",
@@ -11792,6 +13461,21 @@
         "agent_runtime_id",
         "fence_token"
       ],
+      "BeginPreparationConstructionMobNotRunningCompleted": [
+        "agent_identity",
+        "attempt",
+        "constructed"
+      ],
+      "BeginPreparationConstructionMobNotRunningDestroyed": [
+        "agent_identity",
+        "attempt",
+        "constructed"
+      ],
+      "BeginPreparationConstructionMobNotRunningStopped": [
+        "agent_identity",
+        "attempt",
+        "constructed"
+      ],
       "BeginSpawnExecDeniedDigestAbsent": [
         "placement",
         "runtime_mode",
@@ -12377,6 +14061,9 @@
         "agent_runtime_id",
         "fence_token"
       ],
+      "CancelPendingSpawnDestroyed": [
+        "agent_identity"
+      ],
       "CancelPendingSpawnPresentCompleted": [
         "agent_identity"
       ],
@@ -12500,6 +14187,26 @@
         "agent_identity",
         "observation",
         "reason"
+      ],
+      "ClassifyPeerNoticeCompleted": [
+        "recipient",
+        "sender",
+        "notice_class"
+      ],
+      "ClassifyPeerNoticeDestroyed": [
+        "recipient",
+        "sender",
+        "notice_class"
+      ],
+      "ClassifyPeerNoticeRunning": [
+        "recipient",
+        "sender",
+        "notice_class"
+      ],
+      "ClassifyPeerNoticeStopped": [
+        "recipient",
+        "sender",
+        "notice_class"
       ],
       "ClassifyStepOutputFaultRetryCompleted": [
         "attempt",
@@ -12817,6 +14524,9 @@
         "kickoff_objective_id",
         "definition_wiring_exempt"
       ],
+      "CommitSpawnActivationDestroyed": [
+        "agent_identity"
+      ],
       "CommitSupervisorRotationCompleted": [
         "current_peer_id",
         "current_epoch",
@@ -12847,6 +14557,9 @@
         "next_epoch",
         "next_protocol_version"
       ],
+      "CompleteSpawnDestroyed": [
+        "agent_identity"
+      ],
       "CompleteSpawnRunning": [
         "agent_identity"
       ],
@@ -12862,6 +14575,14 @@
         "member_id",
         "objective_id",
         "outcome"
+      ],
+      "ConvergeRecoveredRespawnTopologyDestroyed": [
+        "agent_identity"
+      ],
+      "ConvergeRecoveredRosterTopologyDestroyed": [
+        "edge",
+        "a_identity",
+        "b_identity"
       ],
       "ConvergeRecoveredRosterTopologyPrune": [
         "edge",
@@ -12944,6 +14665,57 @@
         "session_memory_only",
         "resume_session_role",
         "first_boot",
+        "preparation_required",
+        "legacy_marker",
+        "legacy_label",
+        "legacy_generation"
+      ],
+      "DeclareIdentityEntryMobNotRunningCompleted": [
+        "agent_identity",
+        "profile_name",
+        "runtime_mode",
+        "placement",
+        "held_creation",
+        "declared_migration_from",
+        "intent_managed",
+        "session_memory_only",
+        "resume_session_role",
+        "first_boot",
+        "created_custody",
+        "preparation_required",
+        "legacy_marker",
+        "legacy_label",
+        "legacy_generation"
+      ],
+      "DeclareIdentityEntryMobNotRunningDestroyed": [
+        "agent_identity",
+        "profile_name",
+        "runtime_mode",
+        "placement",
+        "held_creation",
+        "declared_migration_from",
+        "intent_managed",
+        "session_memory_only",
+        "resume_session_role",
+        "first_boot",
+        "created_custody",
+        "preparation_required",
+        "legacy_marker",
+        "legacy_label",
+        "legacy_generation"
+      ],
+      "DeclareIdentityEntryMobNotRunningStopped": [
+        "agent_identity",
+        "profile_name",
+        "runtime_mode",
+        "placement",
+        "held_creation",
+        "declared_migration_from",
+        "intent_managed",
+        "session_memory_only",
+        "resume_session_role",
+        "first_boot",
+        "created_custody",
         "preparation_required",
         "legacy_marker",
         "legacy_label",
@@ -13167,6 +14939,18 @@
         "legacy_label",
         "legacy_generation"
       ],
+      "DeclareOwnedIdentityEdgeMobNotRunningCompleted": [
+        "edge",
+        "owner"
+      ],
+      "DeclareOwnedIdentityEdgeMobNotRunningDestroyed": [
+        "edge",
+        "owner"
+      ],
+      "DeclareOwnedIdentityEdgeMobNotRunningStopped": [
+        "edge",
+        "owner"
+      ],
       "DestroyMob": [
         "session_id"
       ],
@@ -13181,6 +14965,21 @@
         "cause"
       ],
       "EndOwnedIdentityEdgeEnded": [
+        "edge",
+        "owner",
+        "cause"
+      ],
+      "EndOwnedIdentityEdgeMobNotRunningCompleted": [
+        "edge",
+        "owner",
+        "cause"
+      ],
+      "EndOwnedIdentityEdgeMobNotRunningDestroyed": [
+        "edge",
+        "owner",
+        "cause"
+      ],
+      "EndOwnedIdentityEdgeMobNotRunningStopped": [
         "edge",
         "owner",
         "cause"
@@ -13230,6 +15029,22 @@
         "step_id",
         "supervisor_identity",
         "turn_timeout_ms"
+      ],
+      "EscalateToSupervisorTargetMissingCompleted": [
+        "run_id",
+        "step_id"
+      ],
+      "EscalateToSupervisorTargetMissingDestroyed": [
+        "run_id",
+        "step_id"
+      ],
+      "EscalateToSupervisorTargetMissingRunning": [
+        "run_id",
+        "step_id"
+      ],
+      "EscalateToSupervisorTargetMissingStopped": [
+        "run_id",
+        "step_id"
       ],
       "EvaluateTopologyEdgeDefaultAllowCompleted": [
         "rule_match",
@@ -13324,6 +15139,27 @@
         "session_id",
         "reason"
       ],
+      "ImportIdentityRecordMobNotRunningCompleted": [
+        "agent_identity",
+        "kind",
+        "adopted_from_roster",
+        "row",
+        "last_session"
+      ],
+      "ImportIdentityRecordMobNotRunningDestroyed": [
+        "agent_identity",
+        "kind",
+        "adopted_from_roster",
+        "row",
+        "last_session"
+      ],
+      "ImportIdentityRecordMobNotRunningStopped": [
+        "agent_identity",
+        "kind",
+        "adopted_from_roster",
+        "row",
+        "last_session"
+      ],
       "IngestAdaptiveLayerTerminalFailureRunning": [
         "adaptive_run_id",
         "layer_id",
@@ -13339,6 +15175,9 @@
         "result_class",
         "actual_tokens",
         "actual_tool_calls"
+      ],
+      "KickoffCancelRequestedDestroyed": [
+        "member_id"
       ],
       "KickoffMarkPending": [
         "member_id",
@@ -13359,6 +15198,16 @@
       "KickoffMarkStarting": [
         "member_id"
       ],
+      "KickoffQuiescedDestroyed": [
+        "member_id"
+      ],
+      "KickoffResolveCallbackPendingDestroyed": [
+        "member_id"
+      ],
+      "KickoffResolveFailedDestroyed": [
+        "member_id",
+        "error"
+      ],
       "KickoffResolveFailedLateArrivalCompleted": [
         "member_id",
         "error"
@@ -13370,6 +15219,9 @@
       "KickoffResolveFailedLateArrivalStopped": [
         "member_id",
         "error"
+      ],
+      "KickoffResolveStartedDestroyed": [
+        "member_id"
       ],
       "ObserveDestroyMemberRetirementArchivedAlreadyClearedRunning": [
         "agent_runtime_id",
@@ -13660,6 +15512,12 @@
         "generation",
         "preserve_machine_topology"
       ],
+      "ObserveRespawnTopologyAbandonedDestroyed": [
+        "agent_identity",
+        "agent_runtime_id",
+        "fence_token",
+        "generation"
+      ],
       "ObserveRespawnTopologyAbandonedRetiringAlreadyRecorded": [
         "agent_identity",
         "agent_runtime_id",
@@ -13803,6 +15661,12 @@
         "latest_cursor",
         "limit"
       ],
+      "PrepareMemberInstructionDeliveryMobNotRunningCompleted": [
+        "agent_identity"
+      ],
+      "PrepareMemberInstructionDeliveryMobNotRunningDestroyed": [
+        "agent_identity"
+      ],
       "ProbeMemberAdmissionAdmittedCompleted": [
         "agent_identity",
         "entry_custody",
@@ -13895,6 +15759,21 @@
         "peer_id",
         "signing_key",
         "protocol_version"
+      ],
+      "PurgeIdentityRowsMobNotRunningCompleted": [
+        "receipt",
+        "host_operator",
+        "rows_present"
+      ],
+      "PurgeIdentityRowsMobNotRunningDestroyed": [
+        "receipt",
+        "host_operator",
+        "rows_present"
+      ],
+      "PurgeIdentityRowsMobNotRunningStopped": [
+        "receipt",
+        "host_operator",
+        "rows_present"
       ],
       "RecordAdaptiveBodyEvidenceMissingRunning": [
         "adaptive_run_id",
@@ -13991,6 +15870,24 @@
         "adaptive_run_id",
         "decision_kind"
       ],
+      "RecordCreatedIdentityEntryMobNotRunningCompleted": [
+        "agent_identity",
+        "preparation_required",
+        "placement",
+        "held_creation"
+      ],
+      "RecordCreatedIdentityEntryMobNotRunningDestroyed": [
+        "agent_identity",
+        "preparation_required",
+        "placement",
+        "held_creation"
+      ],
+      "RecordCreatedIdentityEntryMobNotRunningStopped": [
+        "agent_identity",
+        "preparation_required",
+        "placement",
+        "held_creation"
+      ],
       "RecordLoopBodyFrameCompletedCompleted": [
         "loop_instance_id",
         "iteration"
@@ -14038,6 +15935,11 @@
       "RecordLoopUntilConditionMetStopped": [
         "loop_instance_id",
         "iteration"
+      ],
+      "RecordMemberCustodyUnrestoredDestroyed": [
+        "agent_identity",
+        "restore",
+        "cause"
       ],
       "RecordMemberCustodyUnrestoredNotSeatedCompleted": [
         "agent_identity",
@@ -14180,6 +16082,30 @@
       "RecordMemberMaterializationFailureRunning": [
         "agent_identity",
         "kind"
+      ],
+      "RecordOperatorActionProvenanceCompleted": [
+        "tool_name",
+        "principal_token",
+        "caller_provenance",
+        "audit_invocation_id"
+      ],
+      "RecordOperatorActionProvenanceDestroyed": [
+        "tool_name",
+        "principal_token",
+        "caller_provenance",
+        "audit_invocation_id"
+      ],
+      "RecordOperatorActionProvenanceRunning": [
+        "tool_name",
+        "principal_token",
+        "caller_provenance",
+        "audit_invocation_id"
+      ],
+      "RecordOperatorActionProvenanceStopped": [
+        "tool_name",
+        "principal_token",
+        "caller_provenance",
+        "audit_invocation_id"
       ],
       "RecordRemoteMemberRuntimeRetiredAlreadyRecordedRunning": [
         "agent_identity",
@@ -14866,6 +16792,15 @@
         "session_id",
         "reports_to_owner"
       ],
+      "RemoveIdentityEntryMobNotRunningCompleted": [
+        "agent_identity"
+      ],
+      "RemoveIdentityEntryMobNotRunningDestroyed": [
+        "agent_identity"
+      ],
+      "RemoveIdentityEntryMobNotRunningStopped": [
+        "agent_identity"
+      ],
       "RequestPendingSessionIngressDetachForMobDestroyRunning": [
         "agent_runtime_id",
         "mob_id"
@@ -15061,7 +16996,17 @@
         "archive_authority_known",
         "keeps_durable_run"
       ],
+      "ResolveCancelAllWorkRejectionCompleted": [
+        "agent_identity",
+        "agent_runtime_id",
+        "fence_token"
+      ],
       "ResolveCancelAllWorkRejectionCurrentRuntimeNotLive": [
+        "agent_identity",
+        "agent_runtime_id",
+        "fence_token"
+      ],
+      "ResolveCancelAllWorkRejectionDestroyed": [
         "agent_identity",
         "agent_runtime_id",
         "fence_token"
@@ -15072,6 +17017,11 @@
         "fence_token"
       ],
       "ResolveCancelAllWorkRejectionStaleFenceToken": [
+        "agent_identity",
+        "agent_runtime_id",
+        "fence_token"
+      ],
+      "ResolveCancelAllWorkRejectionStopped": [
         "agent_identity",
         "agent_runtime_id",
         "fence_token"
@@ -15733,6 +17683,10 @@
         "attempt",
         "kind"
       ],
+      "ResolvePeerWakeAdmissionRunning": [
+        "agent_identity",
+        "signer_peer_id"
+      ],
       "ResolvePlacedMemberRetirementQuiesceRunning": [
         "agent_identity",
         "agent_runtime_id",
@@ -15962,7 +17916,21 @@
         "profile_name",
         "runtime_mode"
       ],
+      "ResolveSubmitWorkRejectionCompleted": [
+        "agent_identity",
+        "agent_runtime_id",
+        "fence_token",
+        "expected_session_id",
+        "origin"
+      ],
       "ResolveSubmitWorkRejectionCurrentRuntimeNotLive": [
+        "agent_identity",
+        "agent_runtime_id",
+        "fence_token",
+        "expected_session_id",
+        "origin"
+      ],
+      "ResolveSubmitWorkRejectionDestroyed": [
         "agent_identity",
         "agent_runtime_id",
         "fence_token",
@@ -16025,6 +17993,13 @@
         "expected_session_id",
         "origin"
       ],
+      "ResolveSubmitWorkRejectionStopped": [
+        "agent_identity",
+        "agent_runtime_id",
+        "fence_token",
+        "expected_session_id",
+        "origin"
+      ],
       "ResolveWiringEdgeRealizationOwedCompleted": [
         "edge"
       ],
@@ -16065,6 +18040,18 @@
         "agent_runtime_id",
         "agent_identity"
       ],
+      "RestoreOwnedIdentityEdgeMobNotRunningCompleted": [
+        "edge",
+        "owner"
+      ],
+      "RestoreOwnedIdentityEdgeMobNotRunningDestroyed": [
+        "edge",
+        "owner"
+      ],
+      "RestoreOwnedIdentityEdgeMobNotRunningStopped": [
+        "edge",
+        "owner"
+      ],
       "RestoreRetiringMemberWiringRunning": [
         "edge",
         "a_identity",
@@ -16090,6 +18077,18 @@
         "session_id"
       ],
       "RetireAtScopeCurrentStopped": [
+        "agent_identity",
+        "agent_runtime_id",
+        "fence_token",
+        "session_id"
+      ],
+      "RetireAtScopeMobNotRunningCompleted": [
+        "agent_identity",
+        "agent_runtime_id",
+        "fence_token",
+        "session_id"
+      ],
+      "RetireAtScopeMobNotRunningDestroyed": [
         "agent_identity",
         "agent_runtime_id",
         "fence_token",
@@ -16317,6 +18316,14 @@
         "revision",
         "slot"
       ],
+      "RevokeOperatorInstructionTerminalCompleted": [
+        "slot",
+        "revision"
+      ],
+      "RevokeOperatorInstructionTerminalDestroyed": [
+        "slot",
+        "revision"
+      ],
       "RevokeOperatorInstructionUnknownSlotRunning": [
         "revision",
         "slot"
@@ -16342,6 +18349,45 @@
       "SessionIngressDetachedForMobDestroyStopped": [
         "agent_runtime_id",
         "mob_id"
+      ],
+      "SetOperatorInstructionTerminalCompleted": [
+        "slot",
+        "revision",
+        "digest",
+        "body_bytes",
+        "target_kind",
+        "target_profile",
+        "target_member"
+      ],
+      "SetOperatorInstructionTerminalDestroyed": [
+        "slot",
+        "revision",
+        "digest",
+        "body_bytes",
+        "target_kind",
+        "target_profile",
+        "target_member"
+      ],
+      "SettleHostPreparationMobNotRunningCompleted": [
+        "agent_identity",
+        "attempt",
+        "constructed",
+        "before_deadline",
+        "binding_matches"
+      ],
+      "SettleHostPreparationMobNotRunningDestroyed": [
+        "agent_identity",
+        "attempt",
+        "constructed",
+        "before_deadline",
+        "binding_matches"
+      ],
+      "SettleHostPreparationMobNotRunningStopped": [
+        "agent_identity",
+        "attempt",
+        "constructed",
+        "before_deadline",
+        "binding_matches"
       ],
       "StageSpawnRunning": [
         "agent_identity",
@@ -16451,6 +18497,33 @@
         "channel_capacity",
         "explicit_after_cursor"
       ],
+      "TakeOverIdentityEntryMobNotRunningCompleted": [
+        "agent_identity"
+      ],
+      "TakeOverIdentityEntryMobNotRunningDestroyed": [
+        "agent_identity"
+      ],
+      "TakeOverIdentityEntryMobNotRunningStopped": [
+        "agent_identity"
+      ],
+      "UnarchiveIdentityEntryMobNotRunningCompleted": [
+        "agent_identity"
+      ],
+      "UnarchiveIdentityEntryMobNotRunningDestroyed": [
+        "agent_identity"
+      ],
+      "UnarchiveIdentityEntryMobNotRunningStopped": [
+        "agent_identity"
+      ],
+      "UnlistIdentityEntryMobNotRunningCompleted": [
+        "agent_identity"
+      ],
+      "UnlistIdentityEntryMobNotRunningDestroyed": [
+        "agent_identity"
+      ],
+      "UnlistIdentityEntryMobNotRunningStopped": [
+        "agent_identity"
+      ],
       "UnmarkMemberOperationOwnerEndedCompleted": [
         "agent_identity",
         "agent_runtime_id",
@@ -16523,6 +18596,27 @@
         "requested_status",
         "now_ms"
       ],
+      "WakeMemberRefusedCompleted": [
+        "agent_identity",
+        "cause",
+        "observed_missing",
+        "input_class",
+        "sender_waking"
+      ],
+      "WakeMemberRefusedDestroyed": [
+        "agent_identity",
+        "cause",
+        "observed_missing",
+        "input_class",
+        "sender_waking"
+      ],
+      "WakeMemberRefusedStopped": [
+        "agent_identity",
+        "cause",
+        "observed_missing",
+        "input_class",
+        "sender_waking"
+      ],
       "WireMembersPlacedPeerWakeFirstEnd": [
         "edge"
       ],
@@ -16551,6 +18645,1139 @@
         "edge",
         "a_identity",
         "b_identity"
+      ]
+    },
+    "dead_bindings": {
+      "AbandonMemberWakeStaleCompleted": [
+        "kind",
+        "reason"
+      ],
+      "AbandonMemberWakeStaleDestroyed": [
+        "kind",
+        "reason"
+      ],
+      "AbandonMemberWakeStaleRunning": [
+        "reason"
+      ],
+      "AbandonMemberWakeStaleStopped": [
+        "kind",
+        "reason"
+      ],
+      "AbortSpawnExecDestroyed": [
+        "agent_identity"
+      ],
+      "AdmitIdentityChangeMobNotRunningCompleted": [
+        "consent",
+        "grant_current",
+        "host_operator",
+        "permit_admits",
+        "permit_binds",
+        "receipt",
+        "spec_current"
+      ],
+      "AdmitIdentityChangeMobNotRunningDestroyed": [
+        "consent",
+        "grant_current",
+        "host_operator",
+        "permit_admits",
+        "permit_binds",
+        "receipt",
+        "spec_current"
+      ],
+      "AdmitIdentityChangeMobNotRunningStopped": [
+        "consent",
+        "grant_current",
+        "host_operator",
+        "permit_admits",
+        "permit_binds",
+        "receipt",
+        "spec_current"
+      ],
+      "AdoptIdentityIntoStoreMobNotRunningCompleted": [
+        "agent_identity",
+        "generation",
+        "source",
+        "spawn_overridden"
+      ],
+      "AdoptIdentityIntoStoreMobNotRunningDestroyed": [
+        "agent_identity",
+        "generation",
+        "source",
+        "spawn_overridden"
+      ],
+      "AdoptIdentityIntoStoreMobNotRunningStopped": [
+        "agent_identity",
+        "generation",
+        "source",
+        "spawn_overridden"
+      ],
+      "AdoptLegacyIdentityEntryMobNotRunningCompleted": [
+        "agent_identity",
+        "durable_identity_marker",
+        "generation",
+        "intent_row",
+        "listed",
+        "own_identity_label"
+      ],
+      "AdoptLegacyIdentityEntryMobNotRunningDestroyed": [
+        "agent_identity",
+        "durable_identity_marker",
+        "generation",
+        "intent_row",
+        "listed",
+        "own_identity_label"
+      ],
+      "AdoptLegacyIdentityEntryMobNotRunningStopped": [
+        "agent_identity",
+        "durable_identity_marker",
+        "generation",
+        "intent_row",
+        "listed",
+        "own_identity_label"
+      ],
+      "ArchiveIdentityEntryMobNotRunningCompleted": [
+        "agent_identity"
+      ],
+      "ArchiveIdentityEntryMobNotRunningDestroyed": [
+        "agent_identity"
+      ],
+      "ArchiveIdentityEntryMobNotRunningStopped": [
+        "agent_identity"
+      ],
+      "AuthorizeLoopIterationReducerCommandBodyFrameCanceled": [
+        "body_frame_id"
+      ],
+      "AuthorizeLoopIterationReducerCommandBodyFrameCanceledCompleted": [
+        "body_frame_id"
+      ],
+      "AuthorizeLoopIterationReducerCommandBodyFrameCanceledStopped": [
+        "body_frame_id"
+      ],
+      "AuthorizeLoopIterationReducerCommandBodyFrameCompleted": [
+        "body_frame_id"
+      ],
+      "AuthorizeLoopIterationReducerCommandBodyFrameCompletedCompleted": [
+        "body_frame_id"
+      ],
+      "AuthorizeLoopIterationReducerCommandBodyFrameCompletedStopped": [
+        "body_frame_id"
+      ],
+      "AuthorizeLoopIterationReducerCommandBodyFrameFailed": [
+        "body_frame_id"
+      ],
+      "AuthorizeLoopIterationReducerCommandBodyFrameFailedCompleted": [
+        "body_frame_id"
+      ],
+      "AuthorizeLoopIterationReducerCommandBodyFrameFailedStopped": [
+        "body_frame_id"
+      ],
+      "AuthorizeLoopIterationReducerCommandBodyFrameStarted": [
+        "body_frame_id"
+      ],
+      "AuthorizeLoopIterationReducerCommandBodyFrameStartedCompleted": [
+        "body_frame_id"
+      ],
+      "AuthorizeLoopIterationReducerCommandBodyFrameStartedStopped": [
+        "body_frame_id"
+      ],
+      "AuthorizeLoopIterationReducerCommandCancelLoop": [
+        "body_frame_id"
+      ],
+      "AuthorizeLoopIterationReducerCommandCancelLoopCompleted": [
+        "body_frame_id"
+      ],
+      "AuthorizeLoopIterationReducerCommandCancelLoopStopped": [
+        "body_frame_id"
+      ],
+      "AuthorizeLoopIterationReducerCommandUntilFeedback": [
+        "body_frame_id"
+      ],
+      "AuthorizeLoopIterationReducerCommandUntilFeedbackCompleted": [
+        "body_frame_id"
+      ],
+      "AuthorizeLoopIterationReducerCommandUntilFeedbackStopped": [
+        "body_frame_id"
+      ],
+      "AuthorizeSpawnProfileSeatedRunning": [
+        "external_addressable",
+        "model",
+        "output_schema_digest",
+        "profile_material_digest",
+        "profile_name",
+        "provider_params_digest",
+        "resolved_spec_digest",
+        "skills_digest",
+        "tool_config_digest"
+      ],
+      "BeginPreparationConstructionMobNotRunningCompleted": [
+        "agent_identity",
+        "attempt",
+        "constructed"
+      ],
+      "BeginPreparationConstructionMobNotRunningDestroyed": [
+        "agent_identity",
+        "attempt",
+        "constructed"
+      ],
+      "BeginPreparationConstructionMobNotRunningStopped": [
+        "agent_identity",
+        "attempt",
+        "constructed"
+      ],
+      "CancelPendingSpawnDestroyed": [
+        "agent_identity"
+      ],
+      "ClassifyFlowRunPublicResultFailureRunning": [
+        "run_id"
+      ],
+      "ClassifyFlowRunPublicResultSuccessRunning": [
+        "run_id"
+      ],
+      "ClassifyFlowRunTerminalityNonTerminalRunning": [
+        "run_id"
+      ],
+      "ClassifyFlowRunTerminalityTerminalRunning": [
+        "run_id"
+      ],
+      "ClassifyFlowStepTerminalityNonTerminalRunning": [
+        "run_id",
+        "step_id"
+      ],
+      "ClassifyFlowStepTerminalityTerminalRunning": [
+        "run_id",
+        "step_id"
+      ],
+      "ClassifyMemberLiveMaterializationOperationOwnerEndedRunning": [
+        "reason"
+      ],
+      "ClassifyMemberLiveMaterializationRevivable": [
+        "reason"
+      ],
+      "ClassifyPeerNoticeCompleted": [
+        "notice_class",
+        "recipient",
+        "sender"
+      ],
+      "ClassifyPeerNoticeDestroyed": [
+        "notice_class",
+        "recipient",
+        "sender"
+      ],
+      "ClassifyPeerNoticeRunning": [
+        "notice_class",
+        "recipient",
+        "sender"
+      ],
+      "ClassifyPeerNoticeStopped": [
+        "notice_class",
+        "recipient",
+        "sender"
+      ],
+      "ClassifyStepOutputFaultRetryCompleted": [
+        "fault",
+        "run_id",
+        "step_id",
+        "target_retry_key"
+      ],
+      "ClassifyStepOutputFaultRetryDestroyed": [
+        "fault",
+        "run_id",
+        "step_id",
+        "target_retry_key"
+      ],
+      "ClassifyStepOutputFaultRetryRunning": [
+        "fault",
+        "run_id",
+        "step_id",
+        "target_retry_key"
+      ],
+      "ClassifyStepOutputFaultRetryStopped": [
+        "fault",
+        "run_id",
+        "step_id",
+        "target_retry_key"
+      ],
+      "ClassifyStepOutputFaultTerminalCompleted": [
+        "fault",
+        "run_id",
+        "step_id",
+        "target_retry_key"
+      ],
+      "ClassifyStepOutputFaultTerminalDestroyed": [
+        "fault",
+        "run_id",
+        "step_id",
+        "target_retry_key"
+      ],
+      "ClassifyStepOutputFaultTerminalRunning": [
+        "fault",
+        "run_id",
+        "step_id",
+        "target_retry_key"
+      ],
+      "ClassifyStepOutputFaultTerminalStopped": [
+        "fault",
+        "run_id",
+        "step_id",
+        "target_retry_key"
+      ],
+      "ClassifyTurnTimeoutDispositionCanceledCompleted": [
+        "timed_out_run_id"
+      ],
+      "ClassifyTurnTimeoutDispositionCanceledDestroyed": [
+        "timed_out_run_id"
+      ],
+      "ClassifyTurnTimeoutDispositionCanceledRunning": [
+        "timed_out_run_id"
+      ],
+      "ClassifyTurnTimeoutDispositionCanceledStopped": [
+        "timed_out_run_id"
+      ],
+      "ClassifyTurnTimeoutDispositionDetachedCompleted": [
+        "timed_out_run_id"
+      ],
+      "ClassifyTurnTimeoutDispositionDetachedDestroyed": [
+        "timed_out_run_id"
+      ],
+      "ClassifyTurnTimeoutDispositionDetachedRunning": [
+        "timed_out_run_id"
+      ],
+      "ClassifyTurnTimeoutDispositionDetachedStopped": [
+        "timed_out_run_id"
+      ],
+      "ClassifyTurnTimeoutDispositionRetryableCompleted": [
+        "timed_out_run_id"
+      ],
+      "ClassifyTurnTimeoutDispositionRetryableDestroyed": [
+        "timed_out_run_id"
+      ],
+      "ClassifyTurnTimeoutDispositionRetryableRunning": [
+        "timed_out_run_id"
+      ],
+      "ClassifyTurnTimeoutDispositionRetryableStopped": [
+        "timed_out_run_id"
+      ],
+      "CommitSpawnActivationDestroyed": [
+        "agent_identity"
+      ],
+      "CompleteSpawnDestroyed": [
+        "agent_identity"
+      ],
+      "ConvergeRecoveredRespawnTopologyDestroyed": [
+        "agent_identity"
+      ],
+      "ConvergeRecoveredRosterTopologyDestroyed": [
+        "a_identity",
+        "b_identity",
+        "edge"
+      ],
+      "DeclareIdentityEntryMobNotRunningCompleted": [
+        "agent_identity",
+        "created_custody",
+        "declared_migration_from",
+        "first_boot",
+        "held_creation",
+        "intent_managed",
+        "legacy_generation",
+        "legacy_label",
+        "legacy_marker",
+        "placement",
+        "preparation_required",
+        "profile_name",
+        "resume_session_role",
+        "runtime_mode",
+        "session_memory_only"
+      ],
+      "DeclareIdentityEntryMobNotRunningDestroyed": [
+        "agent_identity",
+        "created_custody",
+        "declared_migration_from",
+        "first_boot",
+        "held_creation",
+        "intent_managed",
+        "legacy_generation",
+        "legacy_label",
+        "legacy_marker",
+        "placement",
+        "preparation_required",
+        "profile_name",
+        "resume_session_role",
+        "runtime_mode",
+        "session_memory_only"
+      ],
+      "DeclareIdentityEntryMobNotRunningStopped": [
+        "agent_identity",
+        "created_custody",
+        "declared_migration_from",
+        "first_boot",
+        "held_creation",
+        "intent_managed",
+        "legacy_generation",
+        "legacy_label",
+        "legacy_marker",
+        "placement",
+        "preparation_required",
+        "profile_name",
+        "resume_session_role",
+        "runtime_mode",
+        "session_memory_only"
+      ],
+      "DeclareOwnedIdentityEdgeMobNotRunningCompleted": [
+        "edge",
+        "owner"
+      ],
+      "DeclareOwnedIdentityEdgeMobNotRunningDestroyed": [
+        "edge",
+        "owner"
+      ],
+      "DeclareOwnedIdentityEdgeMobNotRunningStopped": [
+        "edge",
+        "owner"
+      ],
+      "DestroyMob": [
+        "session_id"
+      ],
+      "EndOwnedIdentityEdgeAbsent": [
+        "cause"
+      ],
+      "EndOwnedIdentityEdgeChangesHeld": [
+        "cause"
+      ],
+      "EndOwnedIdentityEdgeEnded": [
+        "cause"
+      ],
+      "EndOwnedIdentityEdgeMobNotRunningCompleted": [
+        "cause",
+        "edge",
+        "owner"
+      ],
+      "EndOwnedIdentityEdgeMobNotRunningDestroyed": [
+        "cause",
+        "edge",
+        "owner"
+      ],
+      "EndOwnedIdentityEdgeMobNotRunningStopped": [
+        "cause",
+        "edge",
+        "owner"
+      ],
+      "EndOwnedIdentityEdgeNonAuthoritative": [
+        "cause"
+      ],
+      "EndOwnedIdentityEdgeNotOwner": [
+        "cause"
+      ],
+      "EscalateToSupervisorTargetFoundCompleted": [
+        "run_id",
+        "step_id",
+        "supervisor_identity",
+        "turn_timeout_ms"
+      ],
+      "EscalateToSupervisorTargetFoundDestroyed": [
+        "run_id",
+        "step_id",
+        "supervisor_identity",
+        "turn_timeout_ms"
+      ],
+      "EscalateToSupervisorTargetFoundRunning": [
+        "run_id",
+        "step_id",
+        "supervisor_identity",
+        "turn_timeout_ms"
+      ],
+      "EscalateToSupervisorTargetFoundStopped": [
+        "run_id",
+        "step_id",
+        "supervisor_identity",
+        "turn_timeout_ms"
+      ],
+      "EscalateToSupervisorTargetMissingCompleted": [
+        "run_id",
+        "step_id"
+      ],
+      "EscalateToSupervisorTargetMissingDestroyed": [
+        "run_id",
+        "step_id"
+      ],
+      "EscalateToSupervisorTargetMissingRunning": [
+        "run_id",
+        "step_id"
+      ],
+      "EscalateToSupervisorTargetMissingStopped": [
+        "run_id",
+        "step_id"
+      ],
+      "EvaluateTopologyEdgeDefaultAllowCompleted": [
+        "from_role",
+        "to_role"
+      ],
+      "EvaluateTopologyEdgeDefaultAllowDestroyed": [
+        "from_role",
+        "to_role"
+      ],
+      "EvaluateTopologyEdgeDefaultAllowRunning": [
+        "from_role",
+        "to_role"
+      ],
+      "EvaluateTopologyEdgeDefaultAllowStopped": [
+        "from_role",
+        "to_role"
+      ],
+      "EvaluateTopologyEdgeDefaultDenyCompleted": [
+        "from_role",
+        "to_role"
+      ],
+      "EvaluateTopologyEdgeDefaultDenyDestroyed": [
+        "from_role",
+        "to_role"
+      ],
+      "EvaluateTopologyEdgeDefaultDenyRunning": [
+        "from_role",
+        "to_role"
+      ],
+      "EvaluateTopologyEdgeDefaultDenyStopped": [
+        "from_role",
+        "to_role"
+      ],
+      "EvaluateTopologyEdgeRuleAllowCompleted": [
+        "from_role",
+        "to_role"
+      ],
+      "EvaluateTopologyEdgeRuleAllowDestroyed": [
+        "from_role",
+        "to_role"
+      ],
+      "EvaluateTopologyEdgeRuleAllowRunning": [
+        "from_role",
+        "to_role"
+      ],
+      "EvaluateTopologyEdgeRuleAllowStopped": [
+        "from_role",
+        "to_role"
+      ],
+      "EvaluateTopologyEdgeRuleDenyCompleted": [
+        "from_role",
+        "to_role"
+      ],
+      "EvaluateTopologyEdgeRuleDenyDestroyed": [
+        "from_role",
+        "to_role"
+      ],
+      "EvaluateTopologyEdgeRuleDenyRunning": [
+        "from_role",
+        "to_role"
+      ],
+      "EvaluateTopologyEdgeRuleDenyStopped": [
+        "from_role",
+        "to_role"
+      ],
+      "ForgetArchivedSession": [
+        "reason"
+      ],
+      "ImportIdentityRecordMobNotRunningCompleted": [
+        "adopted_from_roster",
+        "agent_identity",
+        "kind",
+        "last_session",
+        "row"
+      ],
+      "ImportIdentityRecordMobNotRunningDestroyed": [
+        "adopted_from_roster",
+        "agent_identity",
+        "kind",
+        "last_session",
+        "row"
+      ],
+      "ImportIdentityRecordMobNotRunningStopped": [
+        "adopted_from_roster",
+        "agent_identity",
+        "kind",
+        "last_session",
+        "row"
+      ],
+      "KickoffCancelRequestedDestroyed": [
+        "member_id"
+      ],
+      "KickoffQuiescedDestroyed": [
+        "member_id"
+      ],
+      "KickoffResolveCallbackPendingDestroyed": [
+        "member_id"
+      ],
+      "KickoffResolveFailedDestroyed": [
+        "error",
+        "member_id"
+      ],
+      "KickoffResolveStartedDestroyed": [
+        "member_id"
+      ],
+      "ObserveMemberProgressStaleRunning": [
+        "in_flight_work"
+      ],
+      "ObserveRespawnTopologyAbandonedDestroyed": [
+        "agent_identity",
+        "agent_runtime_id",
+        "fence_token",
+        "generation"
+      ],
+      "PollEventsStrictCompleted": [
+        "limit"
+      ],
+      "PollEventsStrictDestroyed": [
+        "limit"
+      ],
+      "PollEventsStrictRunning": [
+        "limit"
+      ],
+      "PollEventsStrictStaleCompleted": [
+        "limit"
+      ],
+      "PollEventsStrictStaleDestroyed": [
+        "limit"
+      ],
+      "PollEventsStrictStaleRunning": [
+        "limit"
+      ],
+      "PollEventsStrictStaleStopped": [
+        "limit"
+      ],
+      "PollEventsStrictStopped": [
+        "limit"
+      ],
+      "PrepareMemberInstructionDeliveryMobNotRunningCompleted": [
+        "agent_identity"
+      ],
+      "PrepareMemberInstructionDeliveryMobNotRunningDestroyed": [
+        "agent_identity"
+      ],
+      "PurgeIdentityRowsMobNotRunningCompleted": [
+        "host_operator",
+        "receipt",
+        "rows_present"
+      ],
+      "PurgeIdentityRowsMobNotRunningDestroyed": [
+        "host_operator",
+        "receipt",
+        "rows_present"
+      ],
+      "PurgeIdentityRowsMobNotRunningStopped": [
+        "host_operator",
+        "receipt",
+        "rows_present"
+      ],
+      "RecordCreatedIdentityEntryMobNotRunningCompleted": [
+        "agent_identity",
+        "held_creation",
+        "placement",
+        "preparation_required"
+      ],
+      "RecordCreatedIdentityEntryMobNotRunningDestroyed": [
+        "agent_identity",
+        "held_creation",
+        "placement",
+        "preparation_required"
+      ],
+      "RecordCreatedIdentityEntryMobNotRunningStopped": [
+        "agent_identity",
+        "held_creation",
+        "placement",
+        "preparation_required"
+      ],
+      "RecordMemberCustodyUnrestoredDestroyed": [
+        "agent_identity",
+        "cause",
+        "restore"
+      ],
+      "RecordMemberCustodyUnrestoredNotSeatedCompleted": [
+        "cause",
+        "restore"
+      ],
+      "RecordMemberCustodyUnrestoredNotSeatedRunning": [
+        "cause",
+        "restore"
+      ],
+      "RecordMemberCustodyUnrestoredNotSeatedStopped": [
+        "cause",
+        "restore"
+      ],
+      "RecordOperatorActionProvenanceCompleted": [
+        "audit_invocation_id",
+        "caller_provenance",
+        "principal_token",
+        "tool_name"
+      ],
+      "RecordOperatorActionProvenanceDestroyed": [
+        "audit_invocation_id",
+        "caller_provenance",
+        "principal_token",
+        "tool_name"
+      ],
+      "RecordOperatorActionProvenanceRunning": [
+        "audit_invocation_id",
+        "caller_provenance",
+        "principal_token",
+        "tool_name"
+      ],
+      "RecordOperatorActionProvenanceStopped": [
+        "audit_invocation_id",
+        "caller_provenance",
+        "principal_token",
+        "tool_name"
+      ],
+      "RecoverCreatedIdentityEntryArchivingRunning": [
+        "last_session"
+      ],
+      "RecoverCreatedIdentityEntryArchivingStopped": [
+        "last_session"
+      ],
+      "RecoverCreatedIdentityEntryPendingRunning": [
+        "last_session"
+      ],
+      "RecoverCreatedIdentityEntryPendingStopped": [
+        "last_session"
+      ],
+      "RecoverCreatedIdentityEntryRemovingRunning": [
+        "last_session"
+      ],
+      "RecoverCreatedIdentityEntryRemovingStopped": [
+        "last_session"
+      ],
+      "RecoverCreatedIdentityEntrySeatedRunning": [
+        "last_session"
+      ],
+      "RecoverCreatedIdentityEntrySeatedStopped": [
+        "last_session"
+      ],
+      "RecoverCreatedIdentityEntryTombstoneRunning": [
+        "last_session"
+      ],
+      "RecoverCreatedIdentityEntryTombstoneStopped": [
+        "last_session"
+      ],
+      "RecoverCreatedIdentityEntryUnreadableRunning": [
+        "last_session"
+      ],
+      "RecoverCreatedIdentityEntryUnreadableStopped": [
+        "last_session"
+      ],
+      "RecoverOperatorInstructionStaleCompleted": [
+        "body_bytes",
+        "digest",
+        "effect",
+        "revision",
+        "slot",
+        "target_kind",
+        "target_member",
+        "target_profile"
+      ],
+      "RecoverOperatorInstructionStaleRunning": [
+        "body_bytes",
+        "digest",
+        "effect",
+        "revision",
+        "slot",
+        "target_kind",
+        "target_member",
+        "target_profile"
+      ],
+      "RecoverOperatorInstructionStaleStopped": [
+        "body_bytes",
+        "digest",
+        "effect",
+        "revision",
+        "slot",
+        "target_kind",
+        "target_member",
+        "target_profile"
+      ],
+      "RecoverOrdinaryHostBindRequestCompleted": [
+        "expected_endpoint"
+      ],
+      "RecoverOrdinaryHostBindRequestDestroyed": [
+        "expected_endpoint"
+      ],
+      "RecoverOrdinaryHostBindRequestRunning": [
+        "expected_endpoint"
+      ],
+      "RecoverOrdinaryHostBindRequestStopped": [
+        "expected_endpoint"
+      ],
+      "RefuseMemberInstructionTargetNotOwedCompleted": [
+        "block"
+      ],
+      "RefuseMemberInstructionTargetNotOwedDestroyed": [
+        "block"
+      ],
+      "RefuseMemberInstructionTargetNotOwedRunning": [
+        "block"
+      ],
+      "RefuseMemberInstructionTargetNotOwedStopped": [
+        "block"
+      ],
+      "RefuseMemberInstructionTargetStaleSessionCompleted": [
+        "block"
+      ],
+      "RefuseMemberInstructionTargetStaleSessionDestroyed": [
+        "block"
+      ],
+      "RefuseMemberInstructionTargetStaleSessionRunning": [
+        "block"
+      ],
+      "RefuseMemberInstructionTargetStaleSessionStopped": [
+        "block"
+      ],
+      "RefuseMemberInstructionTargetSupersededCompleted": [
+        "block"
+      ],
+      "RefuseMemberInstructionTargetSupersededDestroyed": [
+        "block"
+      ],
+      "RefuseMemberInstructionTargetSupersededRunning": [
+        "block"
+      ],
+      "RefuseMemberInstructionTargetSupersededStopped": [
+        "block"
+      ],
+      "RemoveIdentityEntryMobNotRunningCompleted": [
+        "agent_identity"
+      ],
+      "RemoveIdentityEntryMobNotRunningDestroyed": [
+        "agent_identity"
+      ],
+      "RemoveIdentityEntryMobNotRunningStopped": [
+        "agent_identity"
+      ],
+      "RequestPendingSessionIngressDetachForMobDestroyRunning": [
+        "mob_id"
+      ],
+      "RequestPendingSessionIngressDetachForMobDestroyStopped": [
+        "mob_id"
+      ],
+      "ResolveCancelAllWorkRejectionCompleted": [
+        "agent_identity",
+        "agent_runtime_id",
+        "fence_token"
+      ],
+      "ResolveCancelAllWorkRejectionDestroyed": [
+        "agent_identity",
+        "agent_runtime_id",
+        "fence_token"
+      ],
+      "ResolveCancelAllWorkRejectionStopped": [
+        "agent_identity",
+        "agent_runtime_id",
+        "fence_token"
+      ],
+      "ResolveFlowDelegationEdgeAdmissionAllowedCompleted": [
+        "from_role",
+        "to_role"
+      ],
+      "ResolveFlowDelegationEdgeAdmissionAllowedDestroyed": [
+        "from_role",
+        "to_role"
+      ],
+      "ResolveFlowDelegationEdgeAdmissionAllowedRunning": [
+        "from_role",
+        "to_role"
+      ],
+      "ResolveFlowDelegationEdgeAdmissionAllowedStopped": [
+        "from_role",
+        "to_role"
+      ],
+      "ResolveFlowDelegationEdgeAdmissionDeniedAdvisoryCompleted": [
+        "from_role",
+        "to_role"
+      ],
+      "ResolveFlowDelegationEdgeAdmissionDeniedAdvisoryDestroyed": [
+        "from_role",
+        "to_role"
+      ],
+      "ResolveFlowDelegationEdgeAdmissionDeniedAdvisoryRunning": [
+        "from_role",
+        "to_role"
+      ],
+      "ResolveFlowDelegationEdgeAdmissionDeniedAdvisoryStopped": [
+        "from_role",
+        "to_role"
+      ],
+      "ResolveFlowDelegationEdgeAdmissionDeniedStrictCompleted": [
+        "from_role",
+        "to_role"
+      ],
+      "ResolveFlowDelegationEdgeAdmissionDeniedStrictDestroyed": [
+        "from_role",
+        "to_role"
+      ],
+      "ResolveFlowDelegationEdgeAdmissionDeniedStrictRunning": [
+        "from_role",
+        "to_role"
+      ],
+      "ResolveFlowDelegationEdgeAdmissionDeniedStrictStopped": [
+        "from_role",
+        "to_role"
+      ],
+      "ResolveMemberRevivalFailedStaleCompleted": [
+        "reason"
+      ],
+      "ResolveMemberRevivalFailedStaleDestroyed": [
+        "reason"
+      ],
+      "ResolveMemberRevivalFailedStaleRunning": [
+        "reason"
+      ],
+      "ResolveMemberRevivalFailedStaleStopped": [
+        "reason"
+      ],
+      "ResolveMemberRevivalHostRefusedStaleCompleted": [
+        "reason",
+        "refusal_code"
+      ],
+      "ResolveMemberRevivalHostRefusedStaleDestroyed": [
+        "reason",
+        "refusal_code"
+      ],
+      "ResolveMemberRevivalHostRefusedStaleRunning": [
+        "reason",
+        "refusal_code"
+      ],
+      "ResolveMemberRevivalHostRefusedStaleStopped": [
+        "reason",
+        "refusal_code"
+      ],
+      "ResolveMemberRevivalRetryableStaleCompleted": [
+        "kind"
+      ],
+      "ResolveMemberRevivalRetryableStaleDestroyed": [
+        "kind"
+      ],
+      "ResolveMemberRevivalRetryableStaleStopped": [
+        "kind"
+      ],
+      "ResolvePeerWakeAdmissionRunning": [
+        "agent_identity",
+        "signer_peer_id"
+      ],
+      "ResolveRecreatedMemberSessionSucceededStaleCompleted": [
+        "agent_runtime_id",
+        "bridge_session_id",
+        "fence_token",
+        "generation"
+      ],
+      "ResolveRecreatedMemberSessionSucceededStaleDestroyed": [
+        "agent_runtime_id",
+        "bridge_session_id",
+        "fence_token",
+        "generation"
+      ],
+      "ResolveRecreatedMemberSessionSucceededStaleStopped": [
+        "agent_runtime_id",
+        "bridge_session_id",
+        "fence_token",
+        "generation"
+      ],
+      "ResolveRuntimeBindingRefusalStaleCompleted": [
+        "agent_runtime_id",
+        "reason",
+        "refusal_code"
+      ],
+      "ResolveRuntimeBindingRefusalStaleDestroyed": [
+        "agent_runtime_id",
+        "reason",
+        "refusal_code"
+      ],
+      "ResolveRuntimeBindingRefusalStaleRunning": [
+        "reason",
+        "refusal_code"
+      ],
+      "ResolveRuntimeBindingRefusalStaleStopped": [
+        "agent_runtime_id",
+        "reason",
+        "refusal_code"
+      ],
+      "ResolveRuntimeIngressRefusalRunning": [
+        "origin",
+        "reason",
+        "refusal_code",
+        "session_id",
+        "work_id"
+      ],
+      "ResolveSubmitWorkRejectionCompleted": [
+        "agent_identity",
+        "agent_runtime_id",
+        "expected_session_id",
+        "fence_token",
+        "origin"
+      ],
+      "ResolveSubmitWorkRejectionDestroyed": [
+        "agent_identity",
+        "agent_runtime_id",
+        "expected_session_id",
+        "fence_token",
+        "origin"
+      ],
+      "ResolveSubmitWorkRejectionStopped": [
+        "agent_identity",
+        "agent_runtime_id",
+        "expected_session_id",
+        "fence_token",
+        "origin"
+      ],
+      "RestoreOwnedIdentityEdgeMobNotRunningCompleted": [
+        "edge",
+        "owner"
+      ],
+      "RestoreOwnedIdentityEdgeMobNotRunningDestroyed": [
+        "edge",
+        "owner"
+      ],
+      "RestoreOwnedIdentityEdgeMobNotRunningStopped": [
+        "edge",
+        "owner"
+      ],
+      "RetireAtScopeMobNotRunningCompleted": [
+        "agent_identity",
+        "agent_runtime_id",
+        "fence_token",
+        "session_id"
+      ],
+      "RetireAtScopeMobNotRunningDestroyed": [
+        "agent_identity",
+        "agent_runtime_id",
+        "fence_token",
+        "session_id"
+      ],
+      "RevokeOperatorInstructionTerminalCompleted": [
+        "revision",
+        "slot"
+      ],
+      "RevokeOperatorInstructionTerminalDestroyed": [
+        "revision",
+        "slot"
+      ],
+      "SessionIngressDetachFailedForMobDestroyRunning": [
+        "mob_id",
+        "reason"
+      ],
+      "SessionIngressDetachFailedForMobDestroyStopped": [
+        "mob_id",
+        "reason"
+      ],
+      "SessionIngressDetachedForMobDestroyRunning": [
+        "mob_id"
+      ],
+      "SessionIngressDetachedForMobDestroyStopped": [
+        "mob_id"
+      ],
+      "SetOperatorInstructionTerminalCompleted": [
+        "body_bytes",
+        "digest",
+        "revision",
+        "slot",
+        "target_kind",
+        "target_member",
+        "target_profile"
+      ],
+      "SetOperatorInstructionTerminalDestroyed": [
+        "body_bytes",
+        "digest",
+        "revision",
+        "slot",
+        "target_kind",
+        "target_member",
+        "target_profile"
+      ],
+      "SettleHostPreparationMobNotRunningCompleted": [
+        "agent_identity",
+        "attempt",
+        "before_deadline",
+        "binding_matches",
+        "constructed"
+      ],
+      "SettleHostPreparationMobNotRunningDestroyed": [
+        "agent_identity",
+        "attempt",
+        "before_deadline",
+        "binding_matches",
+        "constructed"
+      ],
+      "SettleHostPreparationMobNotRunningStopped": [
+        "agent_identity",
+        "attempt",
+        "before_deadline",
+        "binding_matches",
+        "constructed"
+      ],
+      "SubscribeStructuralEventsCompleted": [
+        "explicit_after_cursor"
+      ],
+      "SubscribeStructuralEventsDestroyed": [
+        "explicit_after_cursor"
+      ],
+      "SubscribeStructuralEventsRunning": [
+        "explicit_after_cursor"
+      ],
+      "SubscribeStructuralEventsStaleCompleted": [
+        "explicit_after_cursor"
+      ],
+      "SubscribeStructuralEventsStaleDestroyed": [
+        "explicit_after_cursor"
+      ],
+      "SubscribeStructuralEventsStaleRunning": [
+        "explicit_after_cursor"
+      ],
+      "SubscribeStructuralEventsStaleStopped": [
+        "explicit_after_cursor"
+      ],
+      "SubscribeStructuralEventsStopped": [
+        "explicit_after_cursor"
+      ],
+      "TakeOverIdentityEntryMobNotRunningCompleted": [
+        "agent_identity"
+      ],
+      "TakeOverIdentityEntryMobNotRunningDestroyed": [
+        "agent_identity"
+      ],
+      "TakeOverIdentityEntryMobNotRunningStopped": [
+        "agent_identity"
+      ],
+      "UnarchiveIdentityEntryMobNotRunningCompleted": [
+        "agent_identity"
+      ],
+      "UnarchiveIdentityEntryMobNotRunningDestroyed": [
+        "agent_identity"
+      ],
+      "UnarchiveIdentityEntryMobNotRunningStopped": [
+        "agent_identity"
+      ],
+      "UnlistIdentityEntryMobNotRunningCompleted": [
+        "agent_identity"
+      ],
+      "UnlistIdentityEntryMobNotRunningDestroyed": [
+        "agent_identity"
+      ],
+      "UnlistIdentityEntryMobNotRunningStopped": [
+        "agent_identity"
+      ],
+      "WakeMemberRefusedCompleted": [
+        "agent_identity",
+        "cause",
+        "input_class",
+        "observed_missing",
+        "sender_waking"
+      ],
+      "WakeMemberRefusedDestroyed": [
+        "agent_identity",
+        "cause",
+        "input_class",
+        "observed_missing",
+        "sender_waking"
+      ],
+      "WakeMemberRefusedStopped": [
+        "agent_identity",
+        "cause",
+        "input_class",
+        "observed_missing",
+        "sender_waking"
       ]
     }
   }

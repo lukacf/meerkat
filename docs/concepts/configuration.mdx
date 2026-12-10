@@ -127,7 +127,7 @@ Meerkat uses three update models:
 
 1. Layered config loading (`defaults -> file -> runtime`) uses **section-specific merge rules**:
   - optional settings such as `max_tokens` override when present; many non-optional scalars override only when nondefault
-  - `shell`, `store`, `comms`, `compaction`, and `rest`: a nondefault incoming section replaces the whole section, including its omitted fields' defaults
+  - `shell`, `store`, `comms`, `compaction`, and `rest`: a nondefault incoming section replaces the whole section, including its omitted fields' defaults; `compaction.near_notice` alone is carried on its own (a layer that states it wins, a layer that does not leaves it as it was)
   - hook entries append; hook scalar settings override only when nondefault
 2. Realm-chain composition reuses those rules, folding each realm doc parent-first:
   - per-provider model defaults: union, child-wins per provider (a child overrides its anthropic default while inheriting the parent's openai default)
@@ -135,7 +135,7 @@ Meerkat uses three update models:
   - hook entries and skill sources: append parent-first (child cannot remove inherited entries); hook scalars retain the nondefault-value rule
   - skill resource declarations (`skills.resources`): both lists append parent-first; a child adds to what its parents declare and removes nothing, and a declaration equal to an inherited one is kept once (see [Declaring resources in configuration](/guides/skills#declaring-resources-in-configuration))
   - limits: per-field optional child-wins (a child can tighten `max_sessions` while inheriting other caps)
-  - `shell`, `store`, `comms`, `compaction`, and `rest`: retain nondefault whole-section replacement, not per-field inheritance
+  - `shell`, `store`, `comms`, `compaction`, and `rest`: retain nondefault whole-section replacement, not per-field inheritance, except `compaction.near_notice`: a child realm that states it wins, and one that does not keeps its parent's choice, whatever else either states in `[compaction]`
   - filesystem-backed docs additionally use raw TOML presence for `tools`, `retry`, and `skills` overrides, so explicitly setting a supported field to its default can override a parent; this is not a universal rule for all scalar fields or non-filesystem sources
   - `model_fallback`: a nondefault table replaces the inherited table as a whole; an empty/default-valued table inherits, while `enabled = false` explicitly replaces and disables
   - `governance`: a present section, even an empty one, replaces the inherited one as a whole; a document without it inherits it
@@ -312,6 +312,7 @@ recent_turn_budget = 4
 max_summary_tokens = 4096
 min_turns_between_compactions = 3
 history_retained_rewrites = 4
+# near_notice = false         # optional: do not tell a session that a compaction is near
 ```
 
 When `session-compaction` is enabled, `AgentFactory` maps these values into
@@ -346,6 +347,37 @@ fork, rewind, restore or revision read that targets a revision older than the
 window fails with a typed error naming the oldest retained revision. The
 SQLite store applies the same bound to its rows: each compaction's write
 deletes the stored history below the window in the same transaction.
+
+`near_notice` says whether a session is told that a compaction is near. By
+default it is: when its context comes close to the trigger, the model gets one
+system notice that names the `memory_handover` tool (see
+[The notice that a compaction is near](/guides/memory#the-notice-that-a-compaction-is-near)).
+A host that asks its agents for the handover itself sets `near_notice = false`:
+no notice is given. Nothing else changes. The session is still offered
+`memory_handover`, what it records is still carried through every compaction,
+and compaction triggers as before.
+
+- The key is a boolean. A document that leaves it out states nothing, and the
+  session is told. `near_notice = true` states the default; a child realm
+  needs it to switch the notice back on under a parent that switched it off.
+- This key is inherited by itself; the section's other keys are replaced
+  together. A child realm that states `near_notice` wins. A child that does
+  not state it keeps its parent's choice, also when it states other keys of
+  `[compaction]` (those replace the parent's other keys as a whole). A child
+  that states only `near_notice` keeps its parent's other compaction keys.
+- It takes effect when a session's agent is built. A session whose agent is
+  already built when the key is written keeps the choice it was built with
+  until its agent is built again, for example when the session is resumed in
+  a new process.
+- It is the host's choice: the key is read from the realm's configuration
+  only. A mob profile and a mobpack's deployment policy cannot set it.
+- The browser runtime (`@rkat/web`) reads no realm configuration: it builds
+  its configuration from its init options, so no `[compaction]` key can be
+  stated there, this one included, and a browser session is told as before.
+- Rust hosts state it on the `Config` their factory is built with
+  (`CompactionRuntimeConfig::near_notice`, `Some(false)` for off) and read
+  the effective choice with `tells_near_compaction()`. The factory hands the
+  choice to the agent it builds (`AgentBuilder::compaction_near_notice`).
 
 ## Retry and stream watchdog settings
 

@@ -206,6 +206,13 @@ if [[ "${FAIL_CRATE:-}" == "$crate" ]]; then
   echo "error: intentional package failure for $crate" >&2
   exit 42
 fi
+# LINK_CRATE: when that crate's package build ends, the directory cargo was
+# given is a link to LINK_CRATE_TO, where everything the build left now lies.
+if [[ "${LINK_CRATE:-}" == "$crate" ]]; then
+  : "${LINK_CRATE_TO:?}"
+  mv "$CARGO_TARGET_DIR" "$LINK_CRATE_TO"
+  ln -s "$LINK_CRATE_TO" "$CARGO_TARGET_DIR"
+fi
 EOF
 
 chmod +x "$FIXTURE/scripts/"*.sh "$FIXTURE/scripts/fake-cargo"
@@ -934,13 +941,13 @@ expect_package_dirs_at_smoke() {
 }
 
 removed_line="package build directories: removed before the link smoke (this run's own, under its temporary directory)"
-kept_line="package build directories: kept (they are in the caller's CARGO_TARGET_DIR, which this check never removes from)"
+kept_line="package build directories: kept (they are in the caller's CARGO_TARGET_DIR, where this check removes only a crate's archives of earlier runs)"
 not_own_line="package build directories: kept (not this run's own temporary directory)"
 not_removed_line="package build directories: could not all be removed; the link smoke runs beside what is left"
 # What a run says, before its first package build, of each crate's build
 # output.
 removed_output_line="package build output: each crate's is removed once its archive is written (this run's own, under its temporary directory)"
-kept_output_line="package build output: kept (it is in the caller's CARGO_TARGET_DIR, which this check never removes from)"
+kept_output_line="package build output: kept (it is in the caller's CARGO_TARGET_DIR, where this check removes only a crate's archives of earlier runs)"
 not_own_output_line="package build output: kept (not this run's own temporary directory)"
 
 # Everything a package build of the fixture leaves in the directory cargo was
@@ -1009,11 +1016,13 @@ if [[ "$(find "$own_tmp" -mindepth 1 -maxdepth 1 | wc -l | tr -d ' ')" -ne 1 ]];
 fi
 echo "release packaging rows: no CARGO_TARGET_DIR: own package build directories gone before the link smoke, every archive staged, neighbours untouched"
 
-# A caller's CARGO_TARGET_DIR: nothing in it is removed. It holds another
+# A caller's CARGO_TARGET_DIR: neither removal runs in it. It holds another
 # job's output, an earlier run's objects in a crate directory this run also
 # uses, and afterwards this run's own crate directories with everything
 # their package builds left: no crate's build output is removed as its
-# archive is written, and none before the link smoke.
+# archive is written, and none before the link smoke. (What the check does
+# remove there is a crate's archives of earlier runs, before its package
+# build: the stale-archive row above.)
 caller_state="$TEST_ROOT/caller-target"
 caller_log="$TEST_ROOT/caller-target.log"
 caller_target="$TEST_ROOT/caller-target-dir"
@@ -1041,7 +1050,7 @@ for crate in alpha beta gamma; do
     fail "the run removed something of its own crate directory from a caller's CARGO_TARGET_DIR" "$crate" \
       "$(find "$caller_target" -mindepth 1)"
 done
-echo "release packaging rows: a caller's CARGO_TARGET_DIR: nothing removed, another job's and an earlier run's files and everything this run's package builds left still there"
+echo "release packaging rows: a caller's CARGO_TARGET_DIR: neither removal runs, another job's and an earlier run's files and everything this run's package builds left still there"
 
 # The same script changed to call the caller's directory its own: the
 # removal checks the path itself, refuses it and says so, and nothing in the
@@ -1377,8 +1386,32 @@ if [[ "$(find "$failed_output_tmp" -mindepth 1 | wc -l | tr -d ' ')" -ne 0 ]]; t
 fi
 echo "release packaging rows: a per-crate removal that fails: each crate named, a passing run stays 0 with every archive staged"
 
-# A package build that fails keeps what it built, and the crates that passed
-# beside it lose theirs as before: the failure is named and the run fails.
+# A crate's directory that is a link when its package build ends: the
+# per-crate removal leaves it alone. The removal's first step would not enter
+# the link, but its second starts in the `package` directory below it and so
+# would reach the directory the link names and remove everything there but
+# the archive. The run itself goes on: its checks read the archive through
+# the link, and the removal before the smoke removes the link and not what
+# it names.
+linked_crate_state="$TEST_ROOT/per-crate-linked-directory"
+linked_crate_log="$TEST_ROOT/per-crate-linked-directory.log"
+linked_crate_elsewhere="$TEST_ROOT/per-crate-linked-directory-elsewhere"
+mkdir -p "$linked_crate_elsewhere"
+status="$(run_checker_own_target "$CHECKER" "$linked_crate_state" "$linked_crate_log" \
+  "$TEST_ROOT/per-crate-linked-directory-tmp" LINK_CRATE=beta LINK_CRATE_TO="$linked_crate_elsewhere/beta")"
+if [[ "$status" -ne 0 ]]; then
+  fail "a packaging run in which one crate's directory became a link failed" "$(cat "$linked_crate_log")"
+fi
+package_build_complete "$linked_crate_elsewhere" beta ||
+  fail "a per-crate removal reached through a link into the directory it names" \
+    "$(find "$linked_crate_elsewhere" | sort)" "$(cat "$linked_crate_log")"
+if grep -Fq "BUILD OUTPUT NOT ALL REMOVED" "$linked_crate_log"; then
+  fail "a crate whose directory the removal left alone was named as not removed" "$(cat "$linked_crate_log")"
+fi
+echo "release packaging rows: a crate's directory that is a link when its package build ends is left alone"
+
+# A package build that fails without a CARGO_TARGET_DIR: the failure is named
+# and the run fails, as with one.
 failed_build_state="$TEST_ROOT/per-crate-failed-build"
 failed_build_log="$TEST_ROOT/per-crate-failed-build.log"
 status="$(run_checker_own_target "$CHECKER" "$failed_build_state" "$failed_build_log" \

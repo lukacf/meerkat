@@ -3192,9 +3192,12 @@ mod fixture_endpoint_override_tests {
             "child test failed: {stdout}\n{}",
             String::from_utf8_lossy(&output.stderr)
         );
+        // With one test thread (RUST_TEST_THREADS=1, which the Bazel test
+        // targets set and the child inherits) libtest prints `test NAME ... `
+        // before the test runs, so the child's line continues that one.
         let authorize = stdout
             .lines()
-            .find_map(|line| line.strip_prefix("AUTHORIZE="))
+            .find_map(|line| line.split_once("AUTHORIZE=").map(|(_, endpoint)| endpoint))
             .expect("the child printed its authorize endpoint");
         assert_eq!(
             authorize.starts_with(FIXTURE),

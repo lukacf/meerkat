@@ -8,7 +8,7 @@
     "model_sha256": "f694c74516528dfd49c18402067575da9044a95011d2fbdfc75ac5f7144e6e6e",
     "config_sha256": "8af1f01cf3d5336bad34e4d5ab0ce361ad97068b0bcca55ab36b4abf5da03e30",
     "incoming_companion_sha256": "bba485815037ec59b3b3e563d19107686c3504c5c317fe47034239dbc5f48fc7",
-    "output_companion_sha256": "670d450c0aa44e6889e3999174ecab3c342d2d6e11d88bd98b9d15baf81e8324",
+    "output_companion_sha256": "641b2d6d8787ddbe1249abf4c20b83783471c53ec96ff92de232604c793feda6",
     "admitted_transitions": {
       "Acquire": [
         "OptionU64Values",
@@ -120,6 +120,10 @@
         "0..2",
         "0..2"
       ],
+      "ConfirmOAuthDurableAdmissionReleased": [
+        "0..2",
+        "0..2"
+      ],
       "ConsumeOAuthBrowserFlowExpired": [
         "StringValues",
         "StringValues",
@@ -175,6 +179,27 @@
         "StringValues",
         "0..2"
       ],
+      "ExpireOAuthBrowserFlowReleased": [
+        "StringValues"
+      ],
+      "ExpireOAuthDeviceFlowReleased": [
+        "StringValues"
+      ],
+      "FinishOAuthDevicePollReleased": [
+        "StringValues"
+      ],
+      "MarkPublicationRefusedWithdrawnReauthRequired": [
+        "0..2",
+        "OptionStringValues"
+      ],
+      "MarkPublicationRefusedWithdrawnReleased": [
+        "0..2",
+        "OptionStringValues"
+      ],
+      "ObserveCredentialFreshnessExpired": [
+        "0..2",
+        "0..2"
+      ],
       "ObserveCredentialFreshnessExpiredFromExpiring": [
         "0..2",
         "0..2"
@@ -184,6 +209,18 @@
         "0..2"
       ],
       "ObserveCredentialFreshnessExpiring": [
+        "0..2",
+        "0..2"
+      ],
+      "ObserveCredentialFreshnessReauthRequired": [
+        "0..2",
+        "0..2"
+      ],
+      "ObserveCredentialFreshnessRefreshing": [
+        "0..2",
+        "0..2"
+      ],
+      "ObserveCredentialFreshnessReleased": [
         "0..2",
         "0..2"
       ],
@@ -206,6 +243,12 @@
         "CredentialUseIntentValues"
       ],
       "ResolveCredentialUseAdmissionExpiringNoCredentialExpiring": [
+        "CredentialUseIntentValues"
+      ],
+      "ResolveCredentialUseAdmissionReauthRequiredReauthRequired": [
+        "CredentialUseIntentValues"
+      ],
+      "ResolveCredentialUseAdmissionReleasedReleased": [
         "CredentialUseIntentValues"
       ],
       "ResolveCredentialUseAdmissionValidNoCredentialValid": [
@@ -265,6 +308,21 @@
         "BOOLEAN",
         "BOOLEAN",
         "BOOLEAN"
+      ],
+      "ResolveStoredPublicationAdoptionKeepExpired": [
+        "0..2"
+      ],
+      "ResolveStoredPublicationAdoptionKeepExpiring": [
+        "0..2"
+      ],
+      "ResolveStoredPublicationAdoptionKeepRefreshing": [
+        "0..2"
+      ],
+      "ResolveStoredPublicationAdoptionKeepReleased": [
+        "0..2"
+      ],
+      "ResolveStoredPublicationAdoptionKeepValid": [
+        "0..2"
       ],
       "RestoreOAuthBrowserFlowExpired": [
         "StringValues",
@@ -515,6 +573,10 @@
         "now_ts",
         "credential_published_at_millis"
       ],
+      "ConfirmOAuthDurableAdmissionReleased": [
+        "observed_global_outstanding_flows",
+        "max_outstanding_flows"
+      ],
       "ConsumeOAuthBrowserFlowExpired": [
         "flow_id",
         "provider",
@@ -570,6 +632,27 @@
         "provider",
         "now_millis"
       ],
+      "ExpireOAuthBrowserFlowReleased": [
+        "flow_id"
+      ],
+      "ExpireOAuthDeviceFlowReleased": [
+        "flow_id"
+      ],
+      "FinishOAuthDevicePollReleased": [
+        "flow_id"
+      ],
+      "MarkPublicationRefusedWithdrawnReauthRequired": [
+        "refused_credential_generation",
+        "refused_credential_material_fingerprint"
+      ],
+      "MarkPublicationRefusedWithdrawnReleased": [
+        "refused_credential_generation",
+        "refused_credential_material_fingerprint"
+      ],
+      "ObserveCredentialFreshnessExpired": [
+        "now_ts",
+        "refresh_window_secs"
+      ],
       "ObserveCredentialFreshnessExpiredFromExpiring": [
         "now_ts",
         "refresh_window_secs"
@@ -579,6 +662,18 @@
         "refresh_window_secs"
       ],
       "ObserveCredentialFreshnessExpiring": [
+        "now_ts",
+        "refresh_window_secs"
+      ],
+      "ObserveCredentialFreshnessReauthRequired": [
+        "now_ts",
+        "refresh_window_secs"
+      ],
+      "ObserveCredentialFreshnessRefreshing": [
+        "now_ts",
+        "refresh_window_secs"
+      ],
+      "ObserveCredentialFreshnessReleased": [
         "now_ts",
         "refresh_window_secs"
       ],
@@ -601,6 +696,12 @@
         "intent"
       ],
       "ResolveCredentialUseAdmissionExpiringNoCredentialExpiring": [
+        "intent"
+      ],
+      "ResolveCredentialUseAdmissionReauthRequiredReauthRequired": [
+        "intent"
+      ],
+      "ResolveCredentialUseAdmissionReleasedReleased": [
         "intent"
       ],
       "ResolveCredentialUseAdmissionValidNoCredentialValid": [
@@ -648,6 +749,21 @@
       ],
       "ResolveOAuthLoginCredentialDispositionUseCachedValid": [
         "refresh_allowed"
+      ],
+      "ResolveStoredPublicationAdoptionKeepExpired": [
+        "stored_published_at_millis"
+      ],
+      "ResolveStoredPublicationAdoptionKeepExpiring": [
+        "stored_published_at_millis"
+      ],
+      "ResolveStoredPublicationAdoptionKeepRefreshing": [
+        "stored_published_at_millis"
+      ],
+      "ResolveStoredPublicationAdoptionKeepReleased": [
+        "stored_published_at_millis"
+      ],
+      "ResolveStoredPublicationAdoptionKeepValid": [
+        "stored_published_at_millis"
       ],
       "RestoreOAuthBrowserFlowExpired": [
         "provider",
@@ -774,6 +890,112 @@
         "provider",
         "now_millis"
       ]
+    },
+    "dead_bindings": {
+      "ConfirmOAuthDurableAdmissionReleased": [
+        "max_outstanding_flows",
+        "observed_global_outstanding_flows"
+      ],
+      "ExpireOAuthBrowserFlowReleased": [
+        "flow_id"
+      ],
+      "ExpireOAuthDeviceFlowReleased": [
+        "flow_id"
+      ],
+      "FinishOAuthDevicePollReleased": [
+        "flow_id"
+      ],
+      "MarkPublicationRefusedWithdrawnReauthRequired": [
+        "refused_credential_generation",
+        "refused_credential_material_fingerprint"
+      ],
+      "MarkPublicationRefusedWithdrawnReleased": [
+        "refused_credential_generation",
+        "refused_credential_material_fingerprint"
+      ],
+      "ObserveCredentialFreshnessExpired": [
+        "now_ts",
+        "refresh_window_secs"
+      ],
+      "ObserveCredentialFreshnessExpiredFromExpiring": [
+        "refresh_window_secs"
+      ],
+      "ObserveCredentialFreshnessExpiring": [
+        "refresh_window_secs"
+      ],
+      "ObserveCredentialFreshnessReauthRequired": [
+        "now_ts",
+        "refresh_window_secs"
+      ],
+      "ObserveCredentialFreshnessRefreshing": [
+        "now_ts",
+        "refresh_window_secs"
+      ],
+      "ObserveCredentialFreshnessReleased": [
+        "now_ts",
+        "refresh_window_secs"
+      ],
+      "ResolveCredentialUseAdmissionReauthRequiredReauthRequired": [
+        "intent"
+      ],
+      "ResolveCredentialUseAdmissionReleasedReleased": [
+        "intent"
+      ],
+      "ResolveOAuthLoginCredentialDispositionRefreshDisallowedNonValidExpired": [
+        "credential_present",
+        "force_refresh"
+      ],
+      "ResolveOAuthLoginCredentialDispositionRefreshDisallowedNonValidExpiring": [
+        "credential_present",
+        "force_refresh"
+      ],
+      "ResolveOAuthLoginCredentialDispositionRefreshDisallowedNonValidReauthRequired": [
+        "credential_present",
+        "force_refresh"
+      ],
+      "ResolveOAuthLoginCredentialDispositionRefreshDisallowedNonValidRefreshing": [
+        "credential_present",
+        "force_refresh"
+      ],
+      "ResolveOAuthLoginCredentialDispositionRefreshDisallowedNonValidReleased": [
+        "credential_present",
+        "force_refresh"
+      ],
+      "ResolveOAuthLoginCredentialDispositionRefreshNonValidExpired": [
+        "credential_present",
+        "force_refresh"
+      ],
+      "ResolveOAuthLoginCredentialDispositionRefreshNonValidExpiring": [
+        "credential_present",
+        "force_refresh"
+      ],
+      "ResolveOAuthLoginCredentialDispositionRefreshNonValidReauthRequired": [
+        "credential_present",
+        "force_refresh"
+      ],
+      "ResolveOAuthLoginCredentialDispositionRefreshNonValidRefreshing": [
+        "credential_present",
+        "force_refresh"
+      ],
+      "ResolveOAuthLoginCredentialDispositionRefreshNonValidReleased": [
+        "credential_present",
+        "force_refresh"
+      ],
+      "ResolveStoredPublicationAdoptionKeepExpired": [
+        "stored_published_at_millis"
+      ],
+      "ResolveStoredPublicationAdoptionKeepExpiring": [
+        "stored_published_at_millis"
+      ],
+      "ResolveStoredPublicationAdoptionKeepRefreshing": [
+        "stored_published_at_millis"
+      ],
+      "ResolveStoredPublicationAdoptionKeepReleased": [
+        "stored_published_at_millis"
+      ],
+      "ResolveStoredPublicationAdoptionKeepValid": [
+        "stored_published_at_millis"
+      ]
     }
   },
   "deep": {
@@ -783,7 +1005,7 @@
     "model_sha256": "f694c74516528dfd49c18402067575da9044a95011d2fbdfc75ac5f7144e6e6e",
     "config_sha256": "5421effaef8259aee832815a17d58a0a6c85a1acde9182d9084ae69d99ae7382",
     "incoming_companion_sha256": "bba485815037ec59b3b3e563d19107686c3504c5c317fe47034239dbc5f48fc7",
-    "output_companion_sha256": "67afa6d3bc61f128073cbedd000d3a094e1fd38fe499cacf4788043750d1dcdc",
+    "output_companion_sha256": "10ed6c9bb04d2ec61a9164dc483b74067efc5121b2d5b5dc4f279260bbab237e",
     "admitted_transitions": {
       "Acquire": [
         "OptionU64Values",
@@ -895,6 +1117,10 @@
         "0..2",
         "0..2"
       ],
+      "ConfirmOAuthDurableAdmissionReleased": [
+        "0..2",
+        "0..2"
+      ],
       "ConsumeOAuthBrowserFlowExpired": [
         "StringValues",
         "StringValues",
@@ -950,6 +1176,27 @@
         "StringValues",
         "0..2"
       ],
+      "ExpireOAuthBrowserFlowReleased": [
+        "StringValues"
+      ],
+      "ExpireOAuthDeviceFlowReleased": [
+        "StringValues"
+      ],
+      "FinishOAuthDevicePollReleased": [
+        "StringValues"
+      ],
+      "MarkPublicationRefusedWithdrawnReauthRequired": [
+        "0..2",
+        "OptionStringValues"
+      ],
+      "MarkPublicationRefusedWithdrawnReleased": [
+        "0..2",
+        "OptionStringValues"
+      ],
+      "ObserveCredentialFreshnessExpired": [
+        "0..2",
+        "0..2"
+      ],
       "ObserveCredentialFreshnessExpiredFromExpiring": [
         "0..2",
         "0..2"
@@ -959,6 +1206,18 @@
         "0..2"
       ],
       "ObserveCredentialFreshnessExpiring": [
+        "0..2",
+        "0..2"
+      ],
+      "ObserveCredentialFreshnessReauthRequired": [
+        "0..2",
+        "0..2"
+      ],
+      "ObserveCredentialFreshnessRefreshing": [
+        "0..2",
+        "0..2"
+      ],
+      "ObserveCredentialFreshnessReleased": [
         "0..2",
         "0..2"
       ],
@@ -981,6 +1240,12 @@
         "CredentialUseIntentValues"
       ],
       "ResolveCredentialUseAdmissionExpiringNoCredentialExpiring": [
+        "CredentialUseIntentValues"
+      ],
+      "ResolveCredentialUseAdmissionReauthRequiredReauthRequired": [
+        "CredentialUseIntentValues"
+      ],
+      "ResolveCredentialUseAdmissionReleasedReleased": [
         "CredentialUseIntentValues"
       ],
       "ResolveCredentialUseAdmissionValidNoCredentialValid": [
@@ -1040,6 +1305,21 @@
         "BOOLEAN",
         "BOOLEAN",
         "BOOLEAN"
+      ],
+      "ResolveStoredPublicationAdoptionKeepExpired": [
+        "0..2"
+      ],
+      "ResolveStoredPublicationAdoptionKeepExpiring": [
+        "0..2"
+      ],
+      "ResolveStoredPublicationAdoptionKeepRefreshing": [
+        "0..2"
+      ],
+      "ResolveStoredPublicationAdoptionKeepReleased": [
+        "0..2"
+      ],
+      "ResolveStoredPublicationAdoptionKeepValid": [
+        "0..2"
       ],
       "RestoreAuthoritySnapshotExpired": [
         "AuthLifecyclePhaseValues",
@@ -1436,6 +1716,10 @@
         "now_ts",
         "credential_published_at_millis"
       ],
+      "ConfirmOAuthDurableAdmissionReleased": [
+        "observed_global_outstanding_flows",
+        "max_outstanding_flows"
+      ],
       "ConsumeOAuthBrowserFlowExpired": [
         "flow_id",
         "provider",
@@ -1491,6 +1775,27 @@
         "provider",
         "now_millis"
       ],
+      "ExpireOAuthBrowserFlowReleased": [
+        "flow_id"
+      ],
+      "ExpireOAuthDeviceFlowReleased": [
+        "flow_id"
+      ],
+      "FinishOAuthDevicePollReleased": [
+        "flow_id"
+      ],
+      "MarkPublicationRefusedWithdrawnReauthRequired": [
+        "refused_credential_generation",
+        "refused_credential_material_fingerprint"
+      ],
+      "MarkPublicationRefusedWithdrawnReleased": [
+        "refused_credential_generation",
+        "refused_credential_material_fingerprint"
+      ],
+      "ObserveCredentialFreshnessExpired": [
+        "now_ts",
+        "refresh_window_secs"
+      ],
       "ObserveCredentialFreshnessExpiredFromExpiring": [
         "now_ts",
         "refresh_window_secs"
@@ -1500,6 +1805,18 @@
         "refresh_window_secs"
       ],
       "ObserveCredentialFreshnessExpiring": [
+        "now_ts",
+        "refresh_window_secs"
+      ],
+      "ObserveCredentialFreshnessReauthRequired": [
+        "now_ts",
+        "refresh_window_secs"
+      ],
+      "ObserveCredentialFreshnessRefreshing": [
+        "now_ts",
+        "refresh_window_secs"
+      ],
+      "ObserveCredentialFreshnessReleased": [
         "now_ts",
         "refresh_window_secs"
       ],
@@ -1522,6 +1839,12 @@
         "intent"
       ],
       "ResolveCredentialUseAdmissionExpiringNoCredentialExpiring": [
+        "intent"
+      ],
+      "ResolveCredentialUseAdmissionReauthRequiredReauthRequired": [
+        "intent"
+      ],
+      "ResolveCredentialUseAdmissionReleasedReleased": [
         "intent"
       ],
       "ResolveCredentialUseAdmissionValidNoCredentialValid": [
@@ -1569,6 +1892,21 @@
       ],
       "ResolveOAuthLoginCredentialDispositionUseCachedValid": [
         "refresh_allowed"
+      ],
+      "ResolveStoredPublicationAdoptionKeepExpired": [
+        "stored_published_at_millis"
+      ],
+      "ResolveStoredPublicationAdoptionKeepExpiring": [
+        "stored_published_at_millis"
+      ],
+      "ResolveStoredPublicationAdoptionKeepRefreshing": [
+        "stored_published_at_millis"
+      ],
+      "ResolveStoredPublicationAdoptionKeepReleased": [
+        "stored_published_at_millis"
+      ],
+      "ResolveStoredPublicationAdoptionKeepValid": [
+        "stored_published_at_millis"
       ],
       "RestoreAuthoritySnapshotExpired": [
         "lifecycle_phase",
@@ -1821,6 +2159,137 @@
         "flow_id",
         "provider",
         "now_millis"
+      ]
+    },
+    "dead_bindings": {
+      "ConfirmOAuthDurableAdmissionReleased": [
+        "max_outstanding_flows",
+        "observed_global_outstanding_flows"
+      ],
+      "ExpireOAuthBrowserFlowReleased": [
+        "flow_id"
+      ],
+      "ExpireOAuthDeviceFlowReleased": [
+        "flow_id"
+      ],
+      "FinishOAuthDevicePollReleased": [
+        "flow_id"
+      ],
+      "MarkPublicationRefusedWithdrawnReauthRequired": [
+        "refused_credential_generation",
+        "refused_credential_material_fingerprint"
+      ],
+      "MarkPublicationRefusedWithdrawnReleased": [
+        "refused_credential_generation",
+        "refused_credential_material_fingerprint"
+      ],
+      "ObserveCredentialFreshnessExpired": [
+        "now_ts",
+        "refresh_window_secs"
+      ],
+      "ObserveCredentialFreshnessExpiredFromExpiring": [
+        "refresh_window_secs"
+      ],
+      "ObserveCredentialFreshnessExpiring": [
+        "refresh_window_secs"
+      ],
+      "ObserveCredentialFreshnessReauthRequired": [
+        "now_ts",
+        "refresh_window_secs"
+      ],
+      "ObserveCredentialFreshnessRefreshing": [
+        "now_ts",
+        "refresh_window_secs"
+      ],
+      "ObserveCredentialFreshnessReleased": [
+        "now_ts",
+        "refresh_window_secs"
+      ],
+      "ResolveCredentialUseAdmissionReauthRequiredReauthRequired": [
+        "intent"
+      ],
+      "ResolveCredentialUseAdmissionReleasedReleased": [
+        "intent"
+      ],
+      "ResolveOAuthLoginCredentialDispositionRefreshDisallowedNonValidExpired": [
+        "credential_present",
+        "force_refresh"
+      ],
+      "ResolveOAuthLoginCredentialDispositionRefreshDisallowedNonValidExpiring": [
+        "credential_present",
+        "force_refresh"
+      ],
+      "ResolveOAuthLoginCredentialDispositionRefreshDisallowedNonValidReauthRequired": [
+        "credential_present",
+        "force_refresh"
+      ],
+      "ResolveOAuthLoginCredentialDispositionRefreshDisallowedNonValidRefreshing": [
+        "credential_present",
+        "force_refresh"
+      ],
+      "ResolveOAuthLoginCredentialDispositionRefreshDisallowedNonValidReleased": [
+        "credential_present",
+        "force_refresh"
+      ],
+      "ResolveOAuthLoginCredentialDispositionRefreshNonValidExpired": [
+        "credential_present",
+        "force_refresh"
+      ],
+      "ResolveOAuthLoginCredentialDispositionRefreshNonValidExpiring": [
+        "credential_present",
+        "force_refresh"
+      ],
+      "ResolveOAuthLoginCredentialDispositionRefreshNonValidReauthRequired": [
+        "credential_present",
+        "force_refresh"
+      ],
+      "ResolveOAuthLoginCredentialDispositionRefreshNonValidRefreshing": [
+        "credential_present",
+        "force_refresh"
+      ],
+      "ResolveOAuthLoginCredentialDispositionRefreshNonValidReleased": [
+        "credential_present",
+        "force_refresh"
+      ],
+      "ResolveStoredPublicationAdoptionKeepExpired": [
+        "stored_published_at_millis"
+      ],
+      "ResolveStoredPublicationAdoptionKeepExpiring": [
+        "stored_published_at_millis"
+      ],
+      "ResolveStoredPublicationAdoptionKeepRefreshing": [
+        "stored_published_at_millis"
+      ],
+      "ResolveStoredPublicationAdoptionKeepReleased": [
+        "stored_published_at_millis"
+      ],
+      "ResolveStoredPublicationAdoptionKeepValid": [
+        "stored_published_at_millis"
+      ],
+      "RestoreCredentialLifecycleSnapshotExpired": [
+        "released_publication_at_millis"
+      ],
+      "RestoreCredentialLifecycleSnapshotExpiring": [
+        "released_publication_at_millis"
+      ],
+      "RestoreCredentialLifecycleSnapshotNoCredentialWithOAuth": [
+        "expires_at",
+        "last_refresh",
+        "refresh_attempt"
+      ],
+      "RestoreCredentialLifecycleSnapshotNoCredentialWithoutOAuth": [
+        "expires_at",
+        "last_refresh",
+        "refresh_attempt"
+      ],
+      "RestoreCredentialLifecycleSnapshotReauthRequired": [
+        "released_publication_at_millis"
+      ],
+      "RestoreCredentialLifecycleSnapshotRefreshing": [
+        "released_publication_at_millis"
+      ],
+      "RestoreCredentialLifecycleSnapshotValid": [
+        "released_publication_at_millis"
       ]
     }
   }

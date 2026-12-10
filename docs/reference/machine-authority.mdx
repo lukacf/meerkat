@@ -1558,9 +1558,9 @@ guards in the original actions and companion predicates; each must violate
 `NoAmbiguousTransition`. The Make target runs these controls only in the
 Meerkat group, or when all groups are requested.
 
-Scoped-override conflict retains the released 0.9.21 dispatch priority over
-approval-unavailable and approval-denied outcomes. The two approval arms now
-require no active operation override. The change removes six real overlaps;
+For `BeginImageOperation`, scoped-override conflict retains the released
+0.9.21 dispatch priority over approval-unavailable and approval-denied outcomes.
+The two approval arms require no active operation override. The change removes six real overlaps;
 it adds no refusal reason and changes no input or effect alphabet. A native
 and generic-oracle matrix of 1,152 cases covers baseline availability, active overrides,
 approval dispositions and reasons, scoped-override requests and realtime
@@ -1569,6 +1569,12 @@ four TLC cases plus profile contract took 54.65 seconds with four workers
 and a 10 GiB heap. The group reserves 75 additional local seconds and raises
 its projected timeout from 85 to 90 minutes, retaining the existing
 slow-runner factor, setup allowance and margin.
+
+For `RequestFiniteSwitchTurn`, the earlier approval-unavailable and
+approval-denied arms retain priority over scoped conflict. The conflict arm
+excludes their complete predicates, including the baseline-model requirement
+for unavailability and the present-reason requirement for denial. A missing
+baseline or denial reason does not by itself suppress scoped conflict.
 
 Live-token admission has a separate supplemental witness for both WebRTC and
 WebSocket. It starts at the original initializer, registers a session, opens a

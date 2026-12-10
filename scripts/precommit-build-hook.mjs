@@ -23,9 +23,11 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 // The generator's inputs: Cargo metadata, the Rust sources under crates/ and
 // tests/ (a test's data and srcs follow its source text, and a new module
-// file joins srcs), the generator and the modules and lists it reads.
+// file joins srcs), the generator and the modules and lists it reads: the
+// non-shipping features, the readers inventory (a test's data follows its
+// rows) and the product list (a product's crates get no rule).
 export const GENERATOR_INPUT =
-  /^(Cargo\.toml|Cargo\.lock|MODULE\.bazel|(crates\/[^/]+|tests\/integration|tests\/fixtures\/[^/]+)\/Cargo\.toml|(crates|tests)\/.+\.rs|scripts\/(generate-bazel-rust-builds|rust-source-text|rust-test-selector)\.mjs|scripts\/non-shipping-features\.json)$/;
+  /^(Cargo\.toml|Cargo\.lock|MODULE\.bazel|(crates\/[^/]+|tests\/integration|tests\/fixtures\/[^/]+)\/Cargo\.toml|(crates|tests)\/.+\.rs|scripts\/(generate-bazel-rust-builds|rust-source-text|rust-test-selector|ci-non-rust-readers|ci-products)\.mjs|scripts\/(non-shipping-features|ci-non-rust-readers)\.json|ci\/products\.json)$/;
 
 // A Rust file on disk that the generator can read.
 const RUST_SOURCE = /^(crates|tests)\/.+\.rs$/;

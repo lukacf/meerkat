@@ -8,7 +8,7 @@
     "model_sha256": "5381603983a8ec9637549bb482988be582d7e7abde9402dd844b9ec179dfe578",
     "config_sha256": "bf2dff8e7189ccd5bcb0057b1a7fbe43585b34907ebf1d2967d963e99b3221b4",
     "incoming_companion_sha256": "ac0b4277f143802d8bc465a1d9bb8271bef8e340f757094eec147771a9c39d30",
-    "output_companion_sha256": "debcfd263634465473df70491b2195736976d9c836969a23b110092b44ee7a2d",
+    "output_companion_sha256": "b1530685360c7db52a2d55b5402c3f4ef071366a1bbede7a05d98a3eaf4c2faf",
     "admitted_transitions": {
       "AdoptRow": [
         "StringValues",
@@ -21,6 +21,66 @@
         "BOOLEAN"
       ],
       "AdoptRowMalformed": [
+        "StringValues",
+        "StringValues",
+        "WorkDeclaredRowKindValues",
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "AdoptRowOutOfOrderClosed": [
+        "StringValues",
+        "StringValues",
+        "WorkDeclaredRowKindValues",
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "AdoptRowOutOfOrderNotRead": [
+        "StringValues",
+        "StringValues",
+        "WorkDeclaredRowKindValues",
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "AdoptRowOutOfOrderNotReadable": [
+        "StringValues",
+        "StringValues",
+        "WorkDeclaredRowKindValues",
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "AdoptRowOutOfOrderRead": [
+        "StringValues",
+        "StringValues",
+        "WorkDeclaredRowKindValues",
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "AdoptRowOutOfOrderUnresolved": [
+        "StringValues",
+        "StringValues",
+        "WorkDeclaredRowKindValues",
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "AdoptRowOutOfOrderWriting": [
         "StringValues",
         "StringValues",
         "WorkDeclaredRowKindValues",
@@ -91,6 +151,78 @@
         "WorkDeclaredEarlierSeatValues"
       ],
       "DeclareNew": [
+        "StringValues",
+        "StringValues",
+        "WorkDeclaredRowKindValues",
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "WorkDeclaredSeatNowValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkDeclaredEarlierSeatValues"
+      ],
+      "DeclareOutOfOrderClosed": [
+        "StringValues",
+        "StringValues",
+        "WorkDeclaredRowKindValues",
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "WorkDeclaredSeatNowValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkDeclaredEarlierSeatValues"
+      ],
+      "DeclareOutOfOrderNotRead": [
+        "StringValues",
+        "StringValues",
+        "WorkDeclaredRowKindValues",
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "WorkDeclaredSeatNowValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkDeclaredEarlierSeatValues"
+      ],
+      "DeclareOutOfOrderReading": [
+        "StringValues",
+        "StringValues",
+        "WorkDeclaredRowKindValues",
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "WorkDeclaredSeatNowValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkDeclaredEarlierSeatValues"
+      ],
+      "DeclareOutOfOrderUnresolved": [
+        "StringValues",
+        "StringValues",
+        "WorkDeclaredRowKindValues",
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "WorkDeclaredSeatNowValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkDeclaredEarlierSeatValues"
+      ],
+      "DeclareOutOfOrderWriting": [
+        "StringValues",
+        "StringValues",
+        "WorkDeclaredRowKindValues",
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "WorkDeclaredSeatNowValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkDeclaredEarlierSeatValues"
+      ],
+      "DeclareOverNoRecord": [
         "StringValues",
         "StringValues",
         "WorkDeclaredRowKindValues",
@@ -208,10 +340,64 @@
         "BOOLEAN",
         "WorkDeclaredSpeakingValues"
       ],
+      "EndRecordReadOutOfOrderClosed": [
+        "0..2",
+        "BOOLEAN",
+        "WorkDeclaredSpeakingValues"
+      ],
+      "EndRecordReadOutOfOrderNotRead": [
+        "0..2",
+        "BOOLEAN",
+        "WorkDeclaredSpeakingValues"
+      ],
+      "EndRecordReadOutOfOrderNotReadable": [
+        "0..2",
+        "BOOLEAN",
+        "WorkDeclaredSpeakingValues"
+      ],
+      "EndRecordReadOutOfOrderRead": [
+        "0..2",
+        "BOOLEAN",
+        "WorkDeclaredSpeakingValues"
+      ],
+      "EndRecordReadOutOfOrderUnresolved": [
+        "0..2",
+        "BOOLEAN",
+        "WorkDeclaredSpeakingValues"
+      ],
+      "EndRecordReadOutOfOrderWriting": [
+        "0..2",
+        "BOOLEAN",
+        "WorkDeclaredSpeakingValues"
+      ],
       "EndRecordReadSpeakingNotRead": [
         "0..2",
         "BOOLEAN",
         "WorkDeclaredSpeakingValues"
+      ],
+      "OpenAgainNotRead": [
+        "BOOLEAN",
+        "InputSamples_Open_row_limit"
+      ],
+      "OpenAgainNotReadable": [
+        "BOOLEAN",
+        "InputSamples_Open_row_limit"
+      ],
+      "OpenAgainRead": [
+        "BOOLEAN",
+        "InputSamples_Open_row_limit"
+      ],
+      "OpenAgainReading": [
+        "BOOLEAN",
+        "InputSamples_Open_row_limit"
+      ],
+      "OpenAgainUnresolved": [
+        "BOOLEAN",
+        "InputSamples_Open_row_limit"
+      ],
+      "OpenAgainWriting": [
+        "BOOLEAN",
+        "InputSamples_Open_row_limit"
       ],
       "ReleaseByACandidate": [
         "StringValues",
@@ -221,6 +407,48 @@
         "StringValues"
       ],
       "ReleaseNothing": [
+        "StringValues",
+        "WorkDeclaredMobEndedValues",
+        "StringValues",
+        "WorkDeclaredMobNowValues",
+        "StringValues"
+      ],
+      "ReleaseOutOfOrderClosed": [
+        "StringValues",
+        "WorkDeclaredMobEndedValues",
+        "StringValues",
+        "WorkDeclaredMobNowValues",
+        "StringValues"
+      ],
+      "ReleaseOutOfOrderNotRead": [
+        "StringValues",
+        "WorkDeclaredMobEndedValues",
+        "StringValues",
+        "WorkDeclaredMobNowValues",
+        "StringValues"
+      ],
+      "ReleaseOutOfOrderReading": [
+        "StringValues",
+        "WorkDeclaredMobEndedValues",
+        "StringValues",
+        "WorkDeclaredMobNowValues",
+        "StringValues"
+      ],
+      "ReleaseOutOfOrderUnresolved": [
+        "StringValues",
+        "WorkDeclaredMobEndedValues",
+        "StringValues",
+        "WorkDeclaredMobNowValues",
+        "StringValues"
+      ],
+      "ReleaseOutOfOrderWriting": [
+        "StringValues",
+        "WorkDeclaredMobEndedValues",
+        "StringValues",
+        "WorkDeclaredMobNowValues",
+        "StringValues"
+      ],
+      "ReleaseOverNoRecord": [
         "StringValues",
         "WorkDeclaredMobEndedValues",
         "StringValues",
@@ -271,6 +499,30 @@
         "StringValues",
         "StringValues"
       ],
+      "UseOutOfOrderClosed": [
+        "StringValues",
+        "StringValues"
+      ],
+      "UseOutOfOrderNotRead": [
+        "StringValues",
+        "StringValues"
+      ],
+      "UseOutOfOrderReading": [
+        "StringValues",
+        "StringValues"
+      ],
+      "UseOutOfOrderUnresolved": [
+        "StringValues",
+        "StringValues"
+      ],
+      "UseOutOfOrderWriting": [
+        "StringValues",
+        "StringValues"
+      ],
+      "UseOverNoRecord": [
+        "StringValues",
+        "StringValues"
+      ],
       "UseRecordsKeepNothing": [
         "StringValues",
         "StringValues"
@@ -291,6 +543,24 @@
         "StringValues"
       ],
       "WithdrawNothing": [
+        "StringValues"
+      ],
+      "WithdrawOutOfOrderClosed": [
+        "StringValues"
+      ],
+      "WithdrawOutOfOrderNotRead": [
+        "StringValues"
+      ],
+      "WithdrawOutOfOrderReading": [
+        "StringValues"
+      ],
+      "WithdrawOutOfOrderUnresolved": [
+        "StringValues"
+      ],
+      "WithdrawOutOfOrderWriting": [
+        "StringValues"
+      ],
+      "WithdrawOverNoRecord": [
         "StringValues"
       ],
       "WithdrawRecordsKeepNothing": [
@@ -334,6 +604,66 @@
         "incarnation",
         "authority"
       ],
+      "AdoptRowOutOfOrderClosed": [
+        "row",
+        "slot",
+        "kind",
+        "mob",
+        "incarnation",
+        "authority",
+        "generation",
+        "used"
+      ],
+      "AdoptRowOutOfOrderNotRead": [
+        "row",
+        "slot",
+        "kind",
+        "mob",
+        "incarnation",
+        "authority",
+        "generation",
+        "used"
+      ],
+      "AdoptRowOutOfOrderNotReadable": [
+        "row",
+        "slot",
+        "kind",
+        "mob",
+        "incarnation",
+        "authority",
+        "generation",
+        "used"
+      ],
+      "AdoptRowOutOfOrderRead": [
+        "row",
+        "slot",
+        "kind",
+        "mob",
+        "incarnation",
+        "authority",
+        "generation",
+        "used"
+      ],
+      "AdoptRowOutOfOrderUnresolved": [
+        "row",
+        "slot",
+        "kind",
+        "mob",
+        "incarnation",
+        "authority",
+        "generation",
+        "used"
+      ],
+      "AdoptRowOutOfOrderWriting": [
+        "row",
+        "slot",
+        "kind",
+        "mob",
+        "incarnation",
+        "authority",
+        "generation",
+        "used"
+      ],
       "DeclareByACandidate": [
         "row",
         "slot",
@@ -399,6 +729,78 @@
         "mob",
         "incarnation",
         "authority",
+        "slot_seat_ended",
+        "rests_on_seat_end",
+        "earlier_seat"
+      ],
+      "DeclareOutOfOrderClosed": [
+        "row",
+        "slot",
+        "kind",
+        "mob",
+        "incarnation",
+        "authority",
+        "seat_now",
+        "slot_seat_ended",
+        "rests_on_seat_end",
+        "earlier_seat"
+      ],
+      "DeclareOutOfOrderNotRead": [
+        "row",
+        "slot",
+        "kind",
+        "mob",
+        "incarnation",
+        "authority",
+        "seat_now",
+        "slot_seat_ended",
+        "rests_on_seat_end",
+        "earlier_seat"
+      ],
+      "DeclareOutOfOrderReading": [
+        "row",
+        "slot",
+        "kind",
+        "mob",
+        "incarnation",
+        "authority",
+        "seat_now",
+        "slot_seat_ended",
+        "rests_on_seat_end",
+        "earlier_seat"
+      ],
+      "DeclareOutOfOrderUnresolved": [
+        "row",
+        "slot",
+        "kind",
+        "mob",
+        "incarnation",
+        "authority",
+        "seat_now",
+        "slot_seat_ended",
+        "rests_on_seat_end",
+        "earlier_seat"
+      ],
+      "DeclareOutOfOrderWriting": [
+        "row",
+        "slot",
+        "kind",
+        "mob",
+        "incarnation",
+        "authority",
+        "seat_now",
+        "slot_seat_ended",
+        "rests_on_seat_end",
+        "earlier_seat"
+      ],
+      "DeclareOverNoRecord": [
+        "row",
+        "slot",
+        "kind",
+        "mob",
+        "incarnation",
+        "authority",
+        "seat_now",
         "slot_seat_ended",
         "rests_on_seat_end",
         "earlier_seat"
@@ -507,9 +909,63 @@
         "speaking",
         "revision"
       ],
+      "EndRecordReadOutOfOrderClosed": [
+        "revision",
+        "readable",
+        "speaking"
+      ],
+      "EndRecordReadOutOfOrderNotRead": [
+        "revision",
+        "readable",
+        "speaking"
+      ],
+      "EndRecordReadOutOfOrderNotReadable": [
+        "revision",
+        "readable",
+        "speaking"
+      ],
+      "EndRecordReadOutOfOrderRead": [
+        "revision",
+        "readable",
+        "speaking"
+      ],
+      "EndRecordReadOutOfOrderUnresolved": [
+        "revision",
+        "readable",
+        "speaking"
+      ],
+      "EndRecordReadOutOfOrderWriting": [
+        "revision",
+        "readable",
+        "speaking"
+      ],
       "EndRecordReadSpeakingNotRead": [
         "speaking",
         "revision"
+      ],
+      "OpenAgainNotRead": [
+        "keeps_document",
+        "row_limit"
+      ],
+      "OpenAgainNotReadable": [
+        "keeps_document",
+        "row_limit"
+      ],
+      "OpenAgainRead": [
+        "keeps_document",
+        "row_limit"
+      ],
+      "OpenAgainReading": [
+        "keeps_document",
+        "row_limit"
+      ],
+      "OpenAgainUnresolved": [
+        "keeps_document",
+        "row_limit"
+      ],
+      "OpenAgainWriting": [
+        "keeps_document",
+        "row_limit"
       ],
       "ReleaseByACandidate": [
         "mob",
@@ -519,6 +975,48 @@
         "standing_incarnation"
       ],
       "ReleaseNothing": [
+        "mob",
+        "ended",
+        "ended_incarnation",
+        "mob_now",
+        "standing_incarnation"
+      ],
+      "ReleaseOutOfOrderClosed": [
+        "mob",
+        "ended",
+        "ended_incarnation",
+        "mob_now",
+        "standing_incarnation"
+      ],
+      "ReleaseOutOfOrderNotRead": [
+        "mob",
+        "ended",
+        "ended_incarnation",
+        "mob_now",
+        "standing_incarnation"
+      ],
+      "ReleaseOutOfOrderReading": [
+        "mob",
+        "ended",
+        "ended_incarnation",
+        "mob_now",
+        "standing_incarnation"
+      ],
+      "ReleaseOutOfOrderUnresolved": [
+        "mob",
+        "ended",
+        "ended_incarnation",
+        "mob_now",
+        "standing_incarnation"
+      ],
+      "ReleaseOutOfOrderWriting": [
+        "mob",
+        "ended",
+        "ended_incarnation",
+        "mob_now",
+        "standing_incarnation"
+      ],
+      "ReleaseOverNoRecord": [
         "mob",
         "ended",
         "ended_incarnation",
@@ -569,6 +1067,30 @@
         "row",
         "slot"
       ],
+      "UseOutOfOrderClosed": [
+        "row",
+        "slot"
+      ],
+      "UseOutOfOrderNotRead": [
+        "row",
+        "slot"
+      ],
+      "UseOutOfOrderReading": [
+        "row",
+        "slot"
+      ],
+      "UseOutOfOrderUnresolved": [
+        "row",
+        "slot"
+      ],
+      "UseOutOfOrderWriting": [
+        "row",
+        "slot"
+      ],
+      "UseOverNoRecord": [
+        "row",
+        "slot"
+      ],
       "UseRecordsKeepNothing": [
         "row",
         "slot"
@@ -591,6 +1113,24 @@
       "WithdrawNothing": [
         "slot"
       ],
+      "WithdrawOutOfOrderClosed": [
+        "slot"
+      ],
+      "WithdrawOutOfOrderNotRead": [
+        "slot"
+      ],
+      "WithdrawOutOfOrderReading": [
+        "slot"
+      ],
+      "WithdrawOutOfOrderUnresolved": [
+        "slot"
+      ],
+      "WithdrawOutOfOrderWriting": [
+        "slot"
+      ],
+      "WithdrawOverNoRecord": [
+        "slot"
+      ],
       "WithdrawRecordsKeepNothing": [
         "slot"
       ],
@@ -598,6 +1138,283 @@
         "slot"
       ],
       "WithdrawSpeakingNotRead": [
+        "slot"
+      ]
+    },
+    "dead_bindings": {
+      "AdoptRowMalformed": [
+        "authority",
+        "incarnation",
+        "mob"
+      ],
+      "AdoptRowOutOfOrderClosed": [
+        "authority",
+        "generation",
+        "incarnation",
+        "kind",
+        "mob",
+        "row",
+        "slot",
+        "used"
+      ],
+      "AdoptRowOutOfOrderNotRead": [
+        "authority",
+        "generation",
+        "incarnation",
+        "kind",
+        "mob",
+        "row",
+        "slot",
+        "used"
+      ],
+      "AdoptRowOutOfOrderNotReadable": [
+        "authority",
+        "generation",
+        "incarnation",
+        "kind",
+        "mob",
+        "row",
+        "slot",
+        "used"
+      ],
+      "AdoptRowOutOfOrderRead": [
+        "authority",
+        "generation",
+        "incarnation",
+        "kind",
+        "mob",
+        "row",
+        "slot",
+        "used"
+      ],
+      "AdoptRowOutOfOrderUnresolved": [
+        "authority",
+        "generation",
+        "incarnation",
+        "kind",
+        "mob",
+        "row",
+        "slot",
+        "used"
+      ],
+      "AdoptRowOutOfOrderWriting": [
+        "authority",
+        "generation",
+        "incarnation",
+        "kind",
+        "mob",
+        "row",
+        "slot",
+        "used"
+      ],
+      "DeclareOutOfOrderClosed": [
+        "authority",
+        "earlier_seat",
+        "incarnation",
+        "kind",
+        "mob",
+        "rests_on_seat_end",
+        "row",
+        "seat_now",
+        "slot",
+        "slot_seat_ended"
+      ],
+      "DeclareOutOfOrderNotRead": [
+        "authority",
+        "earlier_seat",
+        "incarnation",
+        "kind",
+        "mob",
+        "rests_on_seat_end",
+        "row",
+        "seat_now",
+        "slot",
+        "slot_seat_ended"
+      ],
+      "DeclareOutOfOrderReading": [
+        "authority",
+        "earlier_seat",
+        "incarnation",
+        "kind",
+        "mob",
+        "rests_on_seat_end",
+        "row",
+        "seat_now",
+        "slot",
+        "slot_seat_ended"
+      ],
+      "DeclareOutOfOrderUnresolved": [
+        "authority",
+        "earlier_seat",
+        "incarnation",
+        "kind",
+        "mob",
+        "rests_on_seat_end",
+        "row",
+        "seat_now",
+        "slot",
+        "slot_seat_ended"
+      ],
+      "DeclareOutOfOrderWriting": [
+        "authority",
+        "earlier_seat",
+        "incarnation",
+        "kind",
+        "mob",
+        "rests_on_seat_end",
+        "row",
+        "seat_now",
+        "slot",
+        "slot_seat_ended"
+      ],
+      "DeclareOverNoRecord": [
+        "authority",
+        "earlier_seat",
+        "incarnation",
+        "kind",
+        "mob",
+        "rests_on_seat_end",
+        "row",
+        "seat_now",
+        "slot",
+        "slot_seat_ended"
+      ],
+      "EndRecordReadOutOfOrderClosed": [
+        "readable",
+        "revision",
+        "speaking"
+      ],
+      "EndRecordReadOutOfOrderNotRead": [
+        "readable",
+        "revision",
+        "speaking"
+      ],
+      "EndRecordReadOutOfOrderNotReadable": [
+        "readable",
+        "revision",
+        "speaking"
+      ],
+      "EndRecordReadOutOfOrderRead": [
+        "readable",
+        "revision",
+        "speaking"
+      ],
+      "EndRecordReadOutOfOrderUnresolved": [
+        "readable",
+        "revision",
+        "speaking"
+      ],
+      "EndRecordReadOutOfOrderWriting": [
+        "readable",
+        "revision",
+        "speaking"
+      ],
+      "OpenAgainNotRead": [
+        "keeps_document",
+        "row_limit"
+      ],
+      "OpenAgainNotReadable": [
+        "keeps_document",
+        "row_limit"
+      ],
+      "OpenAgainRead": [
+        "keeps_document",
+        "row_limit"
+      ],
+      "OpenAgainReading": [
+        "keeps_document",
+        "row_limit"
+      ],
+      "OpenAgainUnresolved": [
+        "keeps_document",
+        "row_limit"
+      ],
+      "OpenAgainWriting": [
+        "keeps_document",
+        "row_limit"
+      ],
+      "ReleaseOutOfOrderClosed": [
+        "ended",
+        "ended_incarnation",
+        "mob",
+        "mob_now",
+        "standing_incarnation"
+      ],
+      "ReleaseOutOfOrderNotRead": [
+        "ended",
+        "ended_incarnation",
+        "mob",
+        "mob_now",
+        "standing_incarnation"
+      ],
+      "ReleaseOutOfOrderReading": [
+        "ended",
+        "ended_incarnation",
+        "mob",
+        "mob_now",
+        "standing_incarnation"
+      ],
+      "ReleaseOutOfOrderUnresolved": [
+        "ended",
+        "ended_incarnation",
+        "mob",
+        "mob_now",
+        "standing_incarnation"
+      ],
+      "ReleaseOutOfOrderWriting": [
+        "ended",
+        "ended_incarnation",
+        "mob",
+        "mob_now",
+        "standing_incarnation"
+      ],
+      "ReleaseOverNoRecord": [
+        "ended",
+        "ended_incarnation",
+        "mob",
+        "mob_now",
+        "standing_incarnation"
+      ],
+      "UseOutOfOrderClosed": [
+        "row",
+        "slot"
+      ],
+      "UseOutOfOrderNotRead": [
+        "row",
+        "slot"
+      ],
+      "UseOutOfOrderReading": [
+        "row",
+        "slot"
+      ],
+      "UseOutOfOrderUnresolved": [
+        "row",
+        "slot"
+      ],
+      "UseOutOfOrderWriting": [
+        "row",
+        "slot"
+      ],
+      "UseOverNoRecord": [
+        "row",
+        "slot"
+      ],
+      "WithdrawOutOfOrderClosed": [
+        "slot"
+      ],
+      "WithdrawOutOfOrderNotRead": [
+        "slot"
+      ],
+      "WithdrawOutOfOrderReading": [
+        "slot"
+      ],
+      "WithdrawOutOfOrderUnresolved": [
+        "slot"
+      ],
+      "WithdrawOutOfOrderWriting": [
+        "slot"
+      ],
+      "WithdrawOverNoRecord": [
         "slot"
       ]
     }
@@ -609,7 +1426,7 @@
     "model_sha256": "5381603983a8ec9637549bb482988be582d7e7abde9402dd844b9ec179dfe578",
     "config_sha256": "424b022d1df22d00dee5ee5a0a6e9f62719fa01b00c4b752b232bb356617047c",
     "incoming_companion_sha256": "ac0b4277f143802d8bc465a1d9bb8271bef8e340f757094eec147771a9c39d30",
-    "output_companion_sha256": "debcfd263634465473df70491b2195736976d9c836969a23b110092b44ee7a2d",
+    "output_companion_sha256": "b1530685360c7db52a2d55b5402c3f4ef071366a1bbede7a05d98a3eaf4c2faf",
     "admitted_transitions": {
       "AdoptRow": [
         "StringValues",
@@ -631,6 +1448,66 @@
         "0..2",
         "BOOLEAN"
       ],
+      "AdoptRowOutOfOrderClosed": [
+        "StringValues",
+        "StringValues",
+        "WorkDeclaredRowKindValues",
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "AdoptRowOutOfOrderNotRead": [
+        "StringValues",
+        "StringValues",
+        "WorkDeclaredRowKindValues",
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "AdoptRowOutOfOrderNotReadable": [
+        "StringValues",
+        "StringValues",
+        "WorkDeclaredRowKindValues",
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "AdoptRowOutOfOrderRead": [
+        "StringValues",
+        "StringValues",
+        "WorkDeclaredRowKindValues",
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "AdoptRowOutOfOrderUnresolved": [
+        "StringValues",
+        "StringValues",
+        "WorkDeclaredRowKindValues",
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "AdoptRowOutOfOrderWriting": [
+        "StringValues",
+        "StringValues",
+        "WorkDeclaredRowKindValues",
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "0..2",
+        "BOOLEAN"
+      ],
       "DeclareByACandidate": [
         "StringValues",
         "StringValues",
@@ -692,6 +1569,78 @@
         "WorkDeclaredEarlierSeatValues"
       ],
       "DeclareNew": [
+        "StringValues",
+        "StringValues",
+        "WorkDeclaredRowKindValues",
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "WorkDeclaredSeatNowValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkDeclaredEarlierSeatValues"
+      ],
+      "DeclareOutOfOrderClosed": [
+        "StringValues",
+        "StringValues",
+        "WorkDeclaredRowKindValues",
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "WorkDeclaredSeatNowValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkDeclaredEarlierSeatValues"
+      ],
+      "DeclareOutOfOrderNotRead": [
+        "StringValues",
+        "StringValues",
+        "WorkDeclaredRowKindValues",
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "WorkDeclaredSeatNowValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkDeclaredEarlierSeatValues"
+      ],
+      "DeclareOutOfOrderReading": [
+        "StringValues",
+        "StringValues",
+        "WorkDeclaredRowKindValues",
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "WorkDeclaredSeatNowValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkDeclaredEarlierSeatValues"
+      ],
+      "DeclareOutOfOrderUnresolved": [
+        "StringValues",
+        "StringValues",
+        "WorkDeclaredRowKindValues",
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "WorkDeclaredSeatNowValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkDeclaredEarlierSeatValues"
+      ],
+      "DeclareOutOfOrderWriting": [
+        "StringValues",
+        "StringValues",
+        "WorkDeclaredRowKindValues",
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "WorkDeclaredSeatNowValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkDeclaredEarlierSeatValues"
+      ],
+      "DeclareOverNoRecord": [
         "StringValues",
         "StringValues",
         "WorkDeclaredRowKindValues",
@@ -809,10 +1758,64 @@
         "BOOLEAN",
         "WorkDeclaredSpeakingValues"
       ],
+      "EndRecordReadOutOfOrderClosed": [
+        "0..2",
+        "BOOLEAN",
+        "WorkDeclaredSpeakingValues"
+      ],
+      "EndRecordReadOutOfOrderNotRead": [
+        "0..2",
+        "BOOLEAN",
+        "WorkDeclaredSpeakingValues"
+      ],
+      "EndRecordReadOutOfOrderNotReadable": [
+        "0..2",
+        "BOOLEAN",
+        "WorkDeclaredSpeakingValues"
+      ],
+      "EndRecordReadOutOfOrderRead": [
+        "0..2",
+        "BOOLEAN",
+        "WorkDeclaredSpeakingValues"
+      ],
+      "EndRecordReadOutOfOrderUnresolved": [
+        "0..2",
+        "BOOLEAN",
+        "WorkDeclaredSpeakingValues"
+      ],
+      "EndRecordReadOutOfOrderWriting": [
+        "0..2",
+        "BOOLEAN",
+        "WorkDeclaredSpeakingValues"
+      ],
       "EndRecordReadSpeakingNotRead": [
         "0..2",
         "BOOLEAN",
         "WorkDeclaredSpeakingValues"
+      ],
+      "OpenAgainNotRead": [
+        "BOOLEAN",
+        "InputSamples_Open_row_limit"
+      ],
+      "OpenAgainNotReadable": [
+        "BOOLEAN",
+        "InputSamples_Open_row_limit"
+      ],
+      "OpenAgainRead": [
+        "BOOLEAN",
+        "InputSamples_Open_row_limit"
+      ],
+      "OpenAgainReading": [
+        "BOOLEAN",
+        "InputSamples_Open_row_limit"
+      ],
+      "OpenAgainUnresolved": [
+        "BOOLEAN",
+        "InputSamples_Open_row_limit"
+      ],
+      "OpenAgainWriting": [
+        "BOOLEAN",
+        "InputSamples_Open_row_limit"
       ],
       "ReleaseByACandidate": [
         "StringValues",
@@ -822,6 +1825,48 @@
         "StringValues"
       ],
       "ReleaseNothing": [
+        "StringValues",
+        "WorkDeclaredMobEndedValues",
+        "StringValues",
+        "WorkDeclaredMobNowValues",
+        "StringValues"
+      ],
+      "ReleaseOutOfOrderClosed": [
+        "StringValues",
+        "WorkDeclaredMobEndedValues",
+        "StringValues",
+        "WorkDeclaredMobNowValues",
+        "StringValues"
+      ],
+      "ReleaseOutOfOrderNotRead": [
+        "StringValues",
+        "WorkDeclaredMobEndedValues",
+        "StringValues",
+        "WorkDeclaredMobNowValues",
+        "StringValues"
+      ],
+      "ReleaseOutOfOrderReading": [
+        "StringValues",
+        "WorkDeclaredMobEndedValues",
+        "StringValues",
+        "WorkDeclaredMobNowValues",
+        "StringValues"
+      ],
+      "ReleaseOutOfOrderUnresolved": [
+        "StringValues",
+        "WorkDeclaredMobEndedValues",
+        "StringValues",
+        "WorkDeclaredMobNowValues",
+        "StringValues"
+      ],
+      "ReleaseOutOfOrderWriting": [
+        "StringValues",
+        "WorkDeclaredMobEndedValues",
+        "StringValues",
+        "WorkDeclaredMobNowValues",
+        "StringValues"
+      ],
+      "ReleaseOverNoRecord": [
         "StringValues",
         "WorkDeclaredMobEndedValues",
         "StringValues",
@@ -872,6 +1917,30 @@
         "StringValues",
         "StringValues"
       ],
+      "UseOutOfOrderClosed": [
+        "StringValues",
+        "StringValues"
+      ],
+      "UseOutOfOrderNotRead": [
+        "StringValues",
+        "StringValues"
+      ],
+      "UseOutOfOrderReading": [
+        "StringValues",
+        "StringValues"
+      ],
+      "UseOutOfOrderUnresolved": [
+        "StringValues",
+        "StringValues"
+      ],
+      "UseOutOfOrderWriting": [
+        "StringValues",
+        "StringValues"
+      ],
+      "UseOverNoRecord": [
+        "StringValues",
+        "StringValues"
+      ],
       "UseRecordsKeepNothing": [
         "StringValues",
         "StringValues"
@@ -892,6 +1961,24 @@
         "StringValues"
       ],
       "WithdrawNothing": [
+        "StringValues"
+      ],
+      "WithdrawOutOfOrderClosed": [
+        "StringValues"
+      ],
+      "WithdrawOutOfOrderNotRead": [
+        "StringValues"
+      ],
+      "WithdrawOutOfOrderReading": [
+        "StringValues"
+      ],
+      "WithdrawOutOfOrderUnresolved": [
+        "StringValues"
+      ],
+      "WithdrawOutOfOrderWriting": [
+        "StringValues"
+      ],
+      "WithdrawOverNoRecord": [
         "StringValues"
       ],
       "WithdrawRecordsKeepNothing": [
@@ -935,6 +2022,66 @@
         "incarnation",
         "authority"
       ],
+      "AdoptRowOutOfOrderClosed": [
+        "row",
+        "slot",
+        "kind",
+        "mob",
+        "incarnation",
+        "authority",
+        "generation",
+        "used"
+      ],
+      "AdoptRowOutOfOrderNotRead": [
+        "row",
+        "slot",
+        "kind",
+        "mob",
+        "incarnation",
+        "authority",
+        "generation",
+        "used"
+      ],
+      "AdoptRowOutOfOrderNotReadable": [
+        "row",
+        "slot",
+        "kind",
+        "mob",
+        "incarnation",
+        "authority",
+        "generation",
+        "used"
+      ],
+      "AdoptRowOutOfOrderRead": [
+        "row",
+        "slot",
+        "kind",
+        "mob",
+        "incarnation",
+        "authority",
+        "generation",
+        "used"
+      ],
+      "AdoptRowOutOfOrderUnresolved": [
+        "row",
+        "slot",
+        "kind",
+        "mob",
+        "incarnation",
+        "authority",
+        "generation",
+        "used"
+      ],
+      "AdoptRowOutOfOrderWriting": [
+        "row",
+        "slot",
+        "kind",
+        "mob",
+        "incarnation",
+        "authority",
+        "generation",
+        "used"
+      ],
       "DeclareByACandidate": [
         "row",
         "slot",
@@ -1000,6 +2147,78 @@
         "mob",
         "incarnation",
         "authority",
+        "slot_seat_ended",
+        "rests_on_seat_end",
+        "earlier_seat"
+      ],
+      "DeclareOutOfOrderClosed": [
+        "row",
+        "slot",
+        "kind",
+        "mob",
+        "incarnation",
+        "authority",
+        "seat_now",
+        "slot_seat_ended",
+        "rests_on_seat_end",
+        "earlier_seat"
+      ],
+      "DeclareOutOfOrderNotRead": [
+        "row",
+        "slot",
+        "kind",
+        "mob",
+        "incarnation",
+        "authority",
+        "seat_now",
+        "slot_seat_ended",
+        "rests_on_seat_end",
+        "earlier_seat"
+      ],
+      "DeclareOutOfOrderReading": [
+        "row",
+        "slot",
+        "kind",
+        "mob",
+        "incarnation",
+        "authority",
+        "seat_now",
+        "slot_seat_ended",
+        "rests_on_seat_end",
+        "earlier_seat"
+      ],
+      "DeclareOutOfOrderUnresolved": [
+        "row",
+        "slot",
+        "kind",
+        "mob",
+        "incarnation",
+        "authority",
+        "seat_now",
+        "slot_seat_ended",
+        "rests_on_seat_end",
+        "earlier_seat"
+      ],
+      "DeclareOutOfOrderWriting": [
+        "row",
+        "slot",
+        "kind",
+        "mob",
+        "incarnation",
+        "authority",
+        "seat_now",
+        "slot_seat_ended",
+        "rests_on_seat_end",
+        "earlier_seat"
+      ],
+      "DeclareOverNoRecord": [
+        "row",
+        "slot",
+        "kind",
+        "mob",
+        "incarnation",
+        "authority",
+        "seat_now",
         "slot_seat_ended",
         "rests_on_seat_end",
         "earlier_seat"
@@ -1108,9 +2327,63 @@
         "speaking",
         "revision"
       ],
+      "EndRecordReadOutOfOrderClosed": [
+        "revision",
+        "readable",
+        "speaking"
+      ],
+      "EndRecordReadOutOfOrderNotRead": [
+        "revision",
+        "readable",
+        "speaking"
+      ],
+      "EndRecordReadOutOfOrderNotReadable": [
+        "revision",
+        "readable",
+        "speaking"
+      ],
+      "EndRecordReadOutOfOrderRead": [
+        "revision",
+        "readable",
+        "speaking"
+      ],
+      "EndRecordReadOutOfOrderUnresolved": [
+        "revision",
+        "readable",
+        "speaking"
+      ],
+      "EndRecordReadOutOfOrderWriting": [
+        "revision",
+        "readable",
+        "speaking"
+      ],
       "EndRecordReadSpeakingNotRead": [
         "speaking",
         "revision"
+      ],
+      "OpenAgainNotRead": [
+        "keeps_document",
+        "row_limit"
+      ],
+      "OpenAgainNotReadable": [
+        "keeps_document",
+        "row_limit"
+      ],
+      "OpenAgainRead": [
+        "keeps_document",
+        "row_limit"
+      ],
+      "OpenAgainReading": [
+        "keeps_document",
+        "row_limit"
+      ],
+      "OpenAgainUnresolved": [
+        "keeps_document",
+        "row_limit"
+      ],
+      "OpenAgainWriting": [
+        "keeps_document",
+        "row_limit"
       ],
       "ReleaseByACandidate": [
         "mob",
@@ -1120,6 +2393,48 @@
         "standing_incarnation"
       ],
       "ReleaseNothing": [
+        "mob",
+        "ended",
+        "ended_incarnation",
+        "mob_now",
+        "standing_incarnation"
+      ],
+      "ReleaseOutOfOrderClosed": [
+        "mob",
+        "ended",
+        "ended_incarnation",
+        "mob_now",
+        "standing_incarnation"
+      ],
+      "ReleaseOutOfOrderNotRead": [
+        "mob",
+        "ended",
+        "ended_incarnation",
+        "mob_now",
+        "standing_incarnation"
+      ],
+      "ReleaseOutOfOrderReading": [
+        "mob",
+        "ended",
+        "ended_incarnation",
+        "mob_now",
+        "standing_incarnation"
+      ],
+      "ReleaseOutOfOrderUnresolved": [
+        "mob",
+        "ended",
+        "ended_incarnation",
+        "mob_now",
+        "standing_incarnation"
+      ],
+      "ReleaseOutOfOrderWriting": [
+        "mob",
+        "ended",
+        "ended_incarnation",
+        "mob_now",
+        "standing_incarnation"
+      ],
+      "ReleaseOverNoRecord": [
         "mob",
         "ended",
         "ended_incarnation",
@@ -1170,6 +2485,30 @@
         "row",
         "slot"
       ],
+      "UseOutOfOrderClosed": [
+        "row",
+        "slot"
+      ],
+      "UseOutOfOrderNotRead": [
+        "row",
+        "slot"
+      ],
+      "UseOutOfOrderReading": [
+        "row",
+        "slot"
+      ],
+      "UseOutOfOrderUnresolved": [
+        "row",
+        "slot"
+      ],
+      "UseOutOfOrderWriting": [
+        "row",
+        "slot"
+      ],
+      "UseOverNoRecord": [
+        "row",
+        "slot"
+      ],
       "UseRecordsKeepNothing": [
         "row",
         "slot"
@@ -1192,6 +2531,24 @@
       "WithdrawNothing": [
         "slot"
       ],
+      "WithdrawOutOfOrderClosed": [
+        "slot"
+      ],
+      "WithdrawOutOfOrderNotRead": [
+        "slot"
+      ],
+      "WithdrawOutOfOrderReading": [
+        "slot"
+      ],
+      "WithdrawOutOfOrderUnresolved": [
+        "slot"
+      ],
+      "WithdrawOutOfOrderWriting": [
+        "slot"
+      ],
+      "WithdrawOverNoRecord": [
+        "slot"
+      ],
       "WithdrawRecordsKeepNothing": [
         "slot"
       ],
@@ -1199,6 +2556,283 @@
         "slot"
       ],
       "WithdrawSpeakingNotRead": [
+        "slot"
+      ]
+    },
+    "dead_bindings": {
+      "AdoptRowMalformed": [
+        "authority",
+        "incarnation",
+        "mob"
+      ],
+      "AdoptRowOutOfOrderClosed": [
+        "authority",
+        "generation",
+        "incarnation",
+        "kind",
+        "mob",
+        "row",
+        "slot",
+        "used"
+      ],
+      "AdoptRowOutOfOrderNotRead": [
+        "authority",
+        "generation",
+        "incarnation",
+        "kind",
+        "mob",
+        "row",
+        "slot",
+        "used"
+      ],
+      "AdoptRowOutOfOrderNotReadable": [
+        "authority",
+        "generation",
+        "incarnation",
+        "kind",
+        "mob",
+        "row",
+        "slot",
+        "used"
+      ],
+      "AdoptRowOutOfOrderRead": [
+        "authority",
+        "generation",
+        "incarnation",
+        "kind",
+        "mob",
+        "row",
+        "slot",
+        "used"
+      ],
+      "AdoptRowOutOfOrderUnresolved": [
+        "authority",
+        "generation",
+        "incarnation",
+        "kind",
+        "mob",
+        "row",
+        "slot",
+        "used"
+      ],
+      "AdoptRowOutOfOrderWriting": [
+        "authority",
+        "generation",
+        "incarnation",
+        "kind",
+        "mob",
+        "row",
+        "slot",
+        "used"
+      ],
+      "DeclareOutOfOrderClosed": [
+        "authority",
+        "earlier_seat",
+        "incarnation",
+        "kind",
+        "mob",
+        "rests_on_seat_end",
+        "row",
+        "seat_now",
+        "slot",
+        "slot_seat_ended"
+      ],
+      "DeclareOutOfOrderNotRead": [
+        "authority",
+        "earlier_seat",
+        "incarnation",
+        "kind",
+        "mob",
+        "rests_on_seat_end",
+        "row",
+        "seat_now",
+        "slot",
+        "slot_seat_ended"
+      ],
+      "DeclareOutOfOrderReading": [
+        "authority",
+        "earlier_seat",
+        "incarnation",
+        "kind",
+        "mob",
+        "rests_on_seat_end",
+        "row",
+        "seat_now",
+        "slot",
+        "slot_seat_ended"
+      ],
+      "DeclareOutOfOrderUnresolved": [
+        "authority",
+        "earlier_seat",
+        "incarnation",
+        "kind",
+        "mob",
+        "rests_on_seat_end",
+        "row",
+        "seat_now",
+        "slot",
+        "slot_seat_ended"
+      ],
+      "DeclareOutOfOrderWriting": [
+        "authority",
+        "earlier_seat",
+        "incarnation",
+        "kind",
+        "mob",
+        "rests_on_seat_end",
+        "row",
+        "seat_now",
+        "slot",
+        "slot_seat_ended"
+      ],
+      "DeclareOverNoRecord": [
+        "authority",
+        "earlier_seat",
+        "incarnation",
+        "kind",
+        "mob",
+        "rests_on_seat_end",
+        "row",
+        "seat_now",
+        "slot",
+        "slot_seat_ended"
+      ],
+      "EndRecordReadOutOfOrderClosed": [
+        "readable",
+        "revision",
+        "speaking"
+      ],
+      "EndRecordReadOutOfOrderNotRead": [
+        "readable",
+        "revision",
+        "speaking"
+      ],
+      "EndRecordReadOutOfOrderNotReadable": [
+        "readable",
+        "revision",
+        "speaking"
+      ],
+      "EndRecordReadOutOfOrderRead": [
+        "readable",
+        "revision",
+        "speaking"
+      ],
+      "EndRecordReadOutOfOrderUnresolved": [
+        "readable",
+        "revision",
+        "speaking"
+      ],
+      "EndRecordReadOutOfOrderWriting": [
+        "readable",
+        "revision",
+        "speaking"
+      ],
+      "OpenAgainNotRead": [
+        "keeps_document",
+        "row_limit"
+      ],
+      "OpenAgainNotReadable": [
+        "keeps_document",
+        "row_limit"
+      ],
+      "OpenAgainRead": [
+        "keeps_document",
+        "row_limit"
+      ],
+      "OpenAgainReading": [
+        "keeps_document",
+        "row_limit"
+      ],
+      "OpenAgainUnresolved": [
+        "keeps_document",
+        "row_limit"
+      ],
+      "OpenAgainWriting": [
+        "keeps_document",
+        "row_limit"
+      ],
+      "ReleaseOutOfOrderClosed": [
+        "ended",
+        "ended_incarnation",
+        "mob",
+        "mob_now",
+        "standing_incarnation"
+      ],
+      "ReleaseOutOfOrderNotRead": [
+        "ended",
+        "ended_incarnation",
+        "mob",
+        "mob_now",
+        "standing_incarnation"
+      ],
+      "ReleaseOutOfOrderReading": [
+        "ended",
+        "ended_incarnation",
+        "mob",
+        "mob_now",
+        "standing_incarnation"
+      ],
+      "ReleaseOutOfOrderUnresolved": [
+        "ended",
+        "ended_incarnation",
+        "mob",
+        "mob_now",
+        "standing_incarnation"
+      ],
+      "ReleaseOutOfOrderWriting": [
+        "ended",
+        "ended_incarnation",
+        "mob",
+        "mob_now",
+        "standing_incarnation"
+      ],
+      "ReleaseOverNoRecord": [
+        "ended",
+        "ended_incarnation",
+        "mob",
+        "mob_now",
+        "standing_incarnation"
+      ],
+      "UseOutOfOrderClosed": [
+        "row",
+        "slot"
+      ],
+      "UseOutOfOrderNotRead": [
+        "row",
+        "slot"
+      ],
+      "UseOutOfOrderReading": [
+        "row",
+        "slot"
+      ],
+      "UseOutOfOrderUnresolved": [
+        "row",
+        "slot"
+      ],
+      "UseOutOfOrderWriting": [
+        "row",
+        "slot"
+      ],
+      "UseOverNoRecord": [
+        "row",
+        "slot"
+      ],
+      "WithdrawOutOfOrderClosed": [
+        "slot"
+      ],
+      "WithdrawOutOfOrderNotRead": [
+        "slot"
+      ],
+      "WithdrawOutOfOrderReading": [
+        "slot"
+      ],
+      "WithdrawOutOfOrderUnresolved": [
+        "slot"
+      ],
+      "WithdrawOutOfOrderWriting": [
+        "slot"
+      ],
+      "WithdrawOverNoRecord": [
         "slot"
       ]
     }

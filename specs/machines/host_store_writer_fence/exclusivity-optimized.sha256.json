@@ -8,8 +8,43 @@
     "model_sha256": "e399dcf730177151f75b42021bcd84f7634f3b1269362f9265ef491561558530",
     "config_sha256": "3234be5f9cf96ef5860095beb17ae538b75e715eb674a6543ccebee039b743c0",
     "incoming_companion_sha256": "cd41a5e447663bc0a2f9cccc24e63af67dc109174922e0379e9bc395cb256a84",
-    "output_companion_sha256": "f8846b6cf52784630ecd50a0e9204f631e7bbe9c72ad242a51f4bf824cb358f0",
+    "output_companion_sha256": "16f3367a63f8f545e3071ac298a6a5ee5ec25b4b55a61421514868916e649653",
     "admitted_transitions": {
+      "AcquireAnsweredLost": [
+        "WriterFenceAcquireOutcomeValues",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "AcquireAnsweredNotAcquiringLive": [
+        "WriterFenceAcquireOutcomeValues",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "AcquireAnsweredNotAcquiringProving": [
+        "WriterFenceAcquireOutcomeValues",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "AcquireAnsweredNotAcquiringResuming": [
+        "WriterFenceAcquireOutcomeValues",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "AcquireAnsweredNotAcquiringStopped": [
+        "WriterFenceAcquireOutcomeValues",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "AcquireAnsweredNotAcquiringUnopened": [
+        "WriterFenceAcquireOutcomeValues",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "AcquireAnsweredNotAcquiringWaitingOut": [
+        "WriterFenceAcquireOutcomeValues",
+        "0..2",
+        "BOOLEAN"
+      ],
       "AcquireFailed": [
         "WriterFenceAcquireOutcomeValues",
         "0..2",
@@ -60,6 +95,34 @@
         "0..2",
         "BOOLEAN"
       ],
+      "ListingCheckedLost": [
+        "WriterFenceListingOutcomeValues",
+        "0..2"
+      ],
+      "ListingCheckedNotProvingAcquiring": [
+        "WriterFenceListingOutcomeValues",
+        "0..2"
+      ],
+      "ListingCheckedNotProvingLive": [
+        "WriterFenceListingOutcomeValues",
+        "0..2"
+      ],
+      "ListingCheckedNotProvingResuming": [
+        "WriterFenceListingOutcomeValues",
+        "0..2"
+      ],
+      "ListingCheckedNotProvingStopped": [
+        "WriterFenceListingOutcomeValues",
+        "0..2"
+      ],
+      "ListingCheckedNotProvingUnopened": [
+        "WriterFenceListingOutcomeValues",
+        "0..2"
+      ],
+      "ListingCheckedNotProvingWaitingOut": [
+        "WriterFenceListingOutcomeValues",
+        "0..2"
+      ],
       "ListingClean": [
         "WriterFenceListingOutcomeValues",
         "0..2"
@@ -75,6 +138,63 @@
       "ListingOtherGrant": [
         "WriterFenceListingOutcomeValues",
         "0..2"
+      ],
+      "OpenAgainAcquiring": [
+        "0..2"
+      ],
+      "OpenAgainLive": [
+        "0..2"
+      ],
+      "OpenAgainProving": [
+        "0..2"
+      ],
+      "OpenAgainResuming": [
+        "0..2"
+      ],
+      "OpenAgainStopped": [
+        "0..2"
+      ],
+      "OpenAgainWaitingOut": [
+        "0..2"
+      ],
+      "OpenLost": [
+        "0..2"
+      ],
+      "PoisonLost": [
+        "WriterFenceLostCauseValues"
+      ],
+      "PoisonUnopened": [
+        "WriterFenceLostCauseValues"
+      ],
+      "RenewAnsweredLost": [
+        "WriterFenceRenewOutcomeValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "RenewAnsweredNoRenewAcquiring": [
+        "WriterFenceRenewOutcomeValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "RenewAnsweredNoRenewProving": [
+        "WriterFenceRenewOutcomeValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "RenewAnsweredNoRenewUnopened": [
+        "WriterFenceRenewOutcomeValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "RenewAnsweredNoRenewWaitingOut": [
+        "WriterFenceRenewOutcomeValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN"
       ],
       "RenewAnsweredStopped": [
         "WriterFenceRenewOutcomeValues",
@@ -186,6 +306,10 @@
         "StringValues",
         "ScopePoisonCauseValues"
       ],
+      "ScopePoisonedLost": [
+        "StringValues",
+        "ScopePoisonCauseValues"
+      ],
       "ScopePoisonedProving": [
         "StringValues",
         "ScopePoisonCauseValues"
@@ -219,6 +343,10 @@
         "ScopePoisonCauseValues"
       ],
       "ScopePoisonedStopped": [
+        "StringValues",
+        "ScopePoisonCauseValues"
+      ],
+      "ScopePoisonedUnopened": [
         "StringValues",
         "ScopePoisonCauseValues"
       ],
@@ -236,6 +364,41 @@
       "cfg:WriterFenceRenewOutcomeValues": "{\"Renewed\", \"FencedOut\", \"Failed\", \"TimedOut\"}"
     },
     "binding_orders": {
+      "AcquireAnsweredLost": [
+        "outcome",
+        "token",
+        "lease_moved"
+      ],
+      "AcquireAnsweredNotAcquiringLive": [
+        "outcome",
+        "token",
+        "lease_moved"
+      ],
+      "AcquireAnsweredNotAcquiringProving": [
+        "outcome",
+        "token",
+        "lease_moved"
+      ],
+      "AcquireAnsweredNotAcquiringResuming": [
+        "outcome",
+        "token",
+        "lease_moved"
+      ],
+      "AcquireAnsweredNotAcquiringStopped": [
+        "outcome",
+        "token",
+        "lease_moved"
+      ],
+      "AcquireAnsweredNotAcquiringUnopened": [
+        "outcome",
+        "token",
+        "lease_moved"
+      ],
+      "AcquireAnsweredNotAcquiringWaitingOut": [
+        "outcome",
+        "token",
+        "lease_moved"
+      ],
       "AcquireFailed": [
         "outcome",
         "token",
@@ -284,6 +447,34 @@
         "token",
         "lease_moved"
       ],
+      "ListingCheckedLost": [
+        "outcome",
+        "token"
+      ],
+      "ListingCheckedNotProvingAcquiring": [
+        "outcome",
+        "token"
+      ],
+      "ListingCheckedNotProvingLive": [
+        "outcome",
+        "token"
+      ],
+      "ListingCheckedNotProvingResuming": [
+        "outcome",
+        "token"
+      ],
+      "ListingCheckedNotProvingStopped": [
+        "outcome",
+        "token"
+      ],
+      "ListingCheckedNotProvingUnopened": [
+        "outcome",
+        "token"
+      ],
+      "ListingCheckedNotProvingWaitingOut": [
+        "outcome",
+        "token"
+      ],
       "ListingClean": [
         "token",
         "outcome"
@@ -299,6 +490,63 @@
       "ListingOtherGrant": [
         "token",
         "outcome"
+      ],
+      "OpenAgainAcquiring": [
+        "token"
+      ],
+      "OpenAgainLive": [
+        "token"
+      ],
+      "OpenAgainProving": [
+        "token"
+      ],
+      "OpenAgainResuming": [
+        "token"
+      ],
+      "OpenAgainStopped": [
+        "token"
+      ],
+      "OpenAgainWaitingOut": [
+        "token"
+      ],
+      "OpenLost": [
+        "token"
+      ],
+      "PoisonLost": [
+        "cause"
+      ],
+      "PoisonUnopened": [
+        "cause"
+      ],
+      "RenewAnsweredLost": [
+        "outcome",
+        "renewed",
+        "current",
+        "in_window"
+      ],
+      "RenewAnsweredNoRenewAcquiring": [
+        "outcome",
+        "renewed",
+        "current",
+        "in_window"
+      ],
+      "RenewAnsweredNoRenewProving": [
+        "outcome",
+        "renewed",
+        "current",
+        "in_window"
+      ],
+      "RenewAnsweredNoRenewUnopened": [
+        "outcome",
+        "renewed",
+        "current",
+        "in_window"
+      ],
+      "RenewAnsweredNoRenewWaitingOut": [
+        "outcome",
+        "renewed",
+        "current",
+        "in_window"
       ],
       "RenewAnsweredStopped": [
         "outcome",
@@ -408,6 +656,10 @@
         "scope",
         "cause"
       ],
+      "ScopePoisonedLost": [
+        "scope",
+        "cause"
+      ],
       "ScopePoisonedProving": [
         "scope",
         "cause"
@@ -444,9 +696,208 @@
         "scope",
         "cause"
       ],
+      "ScopePoisonedUnopened": [
+        "scope",
+        "cause"
+      ],
       "ScopePoisonedWaitingOut": [
         "scope",
         "cause"
+      ]
+    },
+    "dead_bindings": {
+      "AcquireAnsweredLost": [
+        "lease_moved",
+        "outcome",
+        "token"
+      ],
+      "AcquireAnsweredNotAcquiringLive": [
+        "lease_moved",
+        "outcome",
+        "token"
+      ],
+      "AcquireAnsweredNotAcquiringProving": [
+        "lease_moved",
+        "outcome",
+        "token"
+      ],
+      "AcquireAnsweredNotAcquiringResuming": [
+        "lease_moved",
+        "outcome",
+        "token"
+      ],
+      "AcquireAnsweredNotAcquiringStopped": [
+        "lease_moved",
+        "outcome",
+        "token"
+      ],
+      "AcquireAnsweredNotAcquiringUnopened": [
+        "lease_moved",
+        "outcome",
+        "token"
+      ],
+      "AcquireAnsweredNotAcquiringWaitingOut": [
+        "lease_moved",
+        "outcome",
+        "token"
+      ],
+      "ListingCheckedLost": [
+        "outcome",
+        "token"
+      ],
+      "ListingCheckedNotProvingAcquiring": [
+        "outcome",
+        "token"
+      ],
+      "ListingCheckedNotProvingLive": [
+        "outcome",
+        "token"
+      ],
+      "ListingCheckedNotProvingResuming": [
+        "outcome",
+        "token"
+      ],
+      "ListingCheckedNotProvingStopped": [
+        "outcome",
+        "token"
+      ],
+      "ListingCheckedNotProvingUnopened": [
+        "outcome",
+        "token"
+      ],
+      "ListingCheckedNotProvingWaitingOut": [
+        "outcome",
+        "token"
+      ],
+      "OpenAgainAcquiring": [
+        "token"
+      ],
+      "OpenAgainLive": [
+        "token"
+      ],
+      "OpenAgainProving": [
+        "token"
+      ],
+      "OpenAgainResuming": [
+        "token"
+      ],
+      "OpenAgainStopped": [
+        "token"
+      ],
+      "OpenAgainWaitingOut": [
+        "token"
+      ],
+      "OpenLost": [
+        "token"
+      ],
+      "PoisonLost": [
+        "cause"
+      ],
+      "PoisonUnopened": [
+        "cause"
+      ],
+      "RenewAnsweredLost": [
+        "current",
+        "in_window",
+        "outcome",
+        "renewed"
+      ],
+      "RenewAnsweredNoRenewAcquiring": [
+        "current",
+        "in_window",
+        "outcome",
+        "renewed"
+      ],
+      "RenewAnsweredNoRenewProving": [
+        "current",
+        "in_window",
+        "outcome",
+        "renewed"
+      ],
+      "RenewAnsweredNoRenewUnopened": [
+        "current",
+        "in_window",
+        "outcome",
+        "renewed"
+      ],
+      "RenewAnsweredNoRenewWaitingOut": [
+        "current",
+        "in_window",
+        "outcome",
+        "renewed"
+      ],
+      "RenewAnsweredStopped": [
+        "in_window"
+      ],
+      "RenewFencedOutStopped": [
+        "in_window"
+      ],
+      "RenewStaleStopped": [
+        "in_window"
+      ],
+      "ResumeFencedOut": [
+        "current",
+        "in_window",
+        "renewed"
+      ],
+      "ResumeRenewFailed": [
+        "current",
+        "in_window",
+        "renewed"
+      ],
+      "ResumeRenewTimedOut": [
+        "current",
+        "in_window",
+        "renewed"
+      ],
+      "ResumeRenewed": [
+        "current",
+        "in_window",
+        "renewed"
+      ],
+      "ScopePoisonedAgainAcquiring": [
+        "cause"
+      ],
+      "ScopePoisonedAgainLive": [
+        "cause"
+      ],
+      "ScopePoisonedAgainProving": [
+        "cause"
+      ],
+      "ScopePoisonedAgainResuming": [
+        "cause"
+      ],
+      "ScopePoisonedAgainStopped": [
+        "cause"
+      ],
+      "ScopePoisonedAgainWaitingOut": [
+        "cause"
+      ],
+      "ScopePoisonedLost": [
+        "cause",
+        "scope"
+      ],
+      "ScopePoisonedQuarantinedAcquiring": [
+        "cause"
+      ],
+      "ScopePoisonedQuarantinedLive": [
+        "cause"
+      ],
+      "ScopePoisonedQuarantinedProving": [
+        "cause"
+      ],
+      "ScopePoisonedQuarantinedResuming": [
+        "cause"
+      ],
+      "ScopePoisonedQuarantinedStopped": [
+        "cause"
+      ],
+      "ScopePoisonedQuarantinedWaitingOut": [
+        "cause"
+      ],
+      "ScopePoisonedUnopened": [
+        "cause",
+        "scope"
       ]
     }
   },
@@ -457,8 +908,43 @@
     "model_sha256": "e399dcf730177151f75b42021bcd84f7634f3b1269362f9265ef491561558530",
     "config_sha256": "b25c1bdadc0ce055b287eedbcaf43711eff4eb46dc96bb2e897270011e009499",
     "incoming_companion_sha256": "cd41a5e447663bc0a2f9cccc24e63af67dc109174922e0379e9bc395cb256a84",
-    "output_companion_sha256": "f8846b6cf52784630ecd50a0e9204f631e7bbe9c72ad242a51f4bf824cb358f0",
+    "output_companion_sha256": "16f3367a63f8f545e3071ac298a6a5ee5ec25b4b55a61421514868916e649653",
     "admitted_transitions": {
+      "AcquireAnsweredLost": [
+        "WriterFenceAcquireOutcomeValues",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "AcquireAnsweredNotAcquiringLive": [
+        "WriterFenceAcquireOutcomeValues",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "AcquireAnsweredNotAcquiringProving": [
+        "WriterFenceAcquireOutcomeValues",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "AcquireAnsweredNotAcquiringResuming": [
+        "WriterFenceAcquireOutcomeValues",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "AcquireAnsweredNotAcquiringStopped": [
+        "WriterFenceAcquireOutcomeValues",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "AcquireAnsweredNotAcquiringUnopened": [
+        "WriterFenceAcquireOutcomeValues",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "AcquireAnsweredNotAcquiringWaitingOut": [
+        "WriterFenceAcquireOutcomeValues",
+        "0..2",
+        "BOOLEAN"
+      ],
       "AcquireFailed": [
         "WriterFenceAcquireOutcomeValues",
         "0..2",
@@ -509,6 +995,34 @@
         "0..2",
         "BOOLEAN"
       ],
+      "ListingCheckedLost": [
+        "WriterFenceListingOutcomeValues",
+        "0..2"
+      ],
+      "ListingCheckedNotProvingAcquiring": [
+        "WriterFenceListingOutcomeValues",
+        "0..2"
+      ],
+      "ListingCheckedNotProvingLive": [
+        "WriterFenceListingOutcomeValues",
+        "0..2"
+      ],
+      "ListingCheckedNotProvingResuming": [
+        "WriterFenceListingOutcomeValues",
+        "0..2"
+      ],
+      "ListingCheckedNotProvingStopped": [
+        "WriterFenceListingOutcomeValues",
+        "0..2"
+      ],
+      "ListingCheckedNotProvingUnopened": [
+        "WriterFenceListingOutcomeValues",
+        "0..2"
+      ],
+      "ListingCheckedNotProvingWaitingOut": [
+        "WriterFenceListingOutcomeValues",
+        "0..2"
+      ],
       "ListingClean": [
         "WriterFenceListingOutcomeValues",
         "0..2"
@@ -524,6 +1038,63 @@
       "ListingOtherGrant": [
         "WriterFenceListingOutcomeValues",
         "0..2"
+      ],
+      "OpenAgainAcquiring": [
+        "0..2"
+      ],
+      "OpenAgainLive": [
+        "0..2"
+      ],
+      "OpenAgainProving": [
+        "0..2"
+      ],
+      "OpenAgainResuming": [
+        "0..2"
+      ],
+      "OpenAgainStopped": [
+        "0..2"
+      ],
+      "OpenAgainWaitingOut": [
+        "0..2"
+      ],
+      "OpenLost": [
+        "0..2"
+      ],
+      "PoisonLost": [
+        "WriterFenceLostCauseValues"
+      ],
+      "PoisonUnopened": [
+        "WriterFenceLostCauseValues"
+      ],
+      "RenewAnsweredLost": [
+        "WriterFenceRenewOutcomeValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "RenewAnsweredNoRenewAcquiring": [
+        "WriterFenceRenewOutcomeValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "RenewAnsweredNoRenewProving": [
+        "WriterFenceRenewOutcomeValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "RenewAnsweredNoRenewUnopened": [
+        "WriterFenceRenewOutcomeValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "RenewAnsweredNoRenewWaitingOut": [
+        "WriterFenceRenewOutcomeValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN"
       ],
       "RenewAnsweredStopped": [
         "WriterFenceRenewOutcomeValues",
@@ -635,6 +1206,10 @@
         "StringValues",
         "ScopePoisonCauseValues"
       ],
+      "ScopePoisonedLost": [
+        "StringValues",
+        "ScopePoisonCauseValues"
+      ],
       "ScopePoisonedProving": [
         "StringValues",
         "ScopePoisonCauseValues"
@@ -668,6 +1243,10 @@
         "ScopePoisonCauseValues"
       ],
       "ScopePoisonedStopped": [
+        "StringValues",
+        "ScopePoisonCauseValues"
+      ],
+      "ScopePoisonedUnopened": [
         "StringValues",
         "ScopePoisonCauseValues"
       ],
@@ -685,6 +1264,41 @@
       "cfg:WriterFenceRenewOutcomeValues": "{\"Renewed\", \"FencedOut\", \"Failed\", \"TimedOut\"}"
     },
     "binding_orders": {
+      "AcquireAnsweredLost": [
+        "outcome",
+        "token",
+        "lease_moved"
+      ],
+      "AcquireAnsweredNotAcquiringLive": [
+        "outcome",
+        "token",
+        "lease_moved"
+      ],
+      "AcquireAnsweredNotAcquiringProving": [
+        "outcome",
+        "token",
+        "lease_moved"
+      ],
+      "AcquireAnsweredNotAcquiringResuming": [
+        "outcome",
+        "token",
+        "lease_moved"
+      ],
+      "AcquireAnsweredNotAcquiringStopped": [
+        "outcome",
+        "token",
+        "lease_moved"
+      ],
+      "AcquireAnsweredNotAcquiringUnopened": [
+        "outcome",
+        "token",
+        "lease_moved"
+      ],
+      "AcquireAnsweredNotAcquiringWaitingOut": [
+        "outcome",
+        "token",
+        "lease_moved"
+      ],
       "AcquireFailed": [
         "outcome",
         "token",
@@ -733,6 +1347,34 @@
         "token",
         "lease_moved"
       ],
+      "ListingCheckedLost": [
+        "outcome",
+        "token"
+      ],
+      "ListingCheckedNotProvingAcquiring": [
+        "outcome",
+        "token"
+      ],
+      "ListingCheckedNotProvingLive": [
+        "outcome",
+        "token"
+      ],
+      "ListingCheckedNotProvingResuming": [
+        "outcome",
+        "token"
+      ],
+      "ListingCheckedNotProvingStopped": [
+        "outcome",
+        "token"
+      ],
+      "ListingCheckedNotProvingUnopened": [
+        "outcome",
+        "token"
+      ],
+      "ListingCheckedNotProvingWaitingOut": [
+        "outcome",
+        "token"
+      ],
       "ListingClean": [
         "token",
         "outcome"
@@ -748,6 +1390,63 @@
       "ListingOtherGrant": [
         "token",
         "outcome"
+      ],
+      "OpenAgainAcquiring": [
+        "token"
+      ],
+      "OpenAgainLive": [
+        "token"
+      ],
+      "OpenAgainProving": [
+        "token"
+      ],
+      "OpenAgainResuming": [
+        "token"
+      ],
+      "OpenAgainStopped": [
+        "token"
+      ],
+      "OpenAgainWaitingOut": [
+        "token"
+      ],
+      "OpenLost": [
+        "token"
+      ],
+      "PoisonLost": [
+        "cause"
+      ],
+      "PoisonUnopened": [
+        "cause"
+      ],
+      "RenewAnsweredLost": [
+        "outcome",
+        "renewed",
+        "current",
+        "in_window"
+      ],
+      "RenewAnsweredNoRenewAcquiring": [
+        "outcome",
+        "renewed",
+        "current",
+        "in_window"
+      ],
+      "RenewAnsweredNoRenewProving": [
+        "outcome",
+        "renewed",
+        "current",
+        "in_window"
+      ],
+      "RenewAnsweredNoRenewUnopened": [
+        "outcome",
+        "renewed",
+        "current",
+        "in_window"
+      ],
+      "RenewAnsweredNoRenewWaitingOut": [
+        "outcome",
+        "renewed",
+        "current",
+        "in_window"
       ],
       "RenewAnsweredStopped": [
         "outcome",
@@ -857,6 +1556,10 @@
         "scope",
         "cause"
       ],
+      "ScopePoisonedLost": [
+        "scope",
+        "cause"
+      ],
       "ScopePoisonedProving": [
         "scope",
         "cause"
@@ -893,9 +1596,208 @@
         "scope",
         "cause"
       ],
+      "ScopePoisonedUnopened": [
+        "scope",
+        "cause"
+      ],
       "ScopePoisonedWaitingOut": [
         "scope",
         "cause"
+      ]
+    },
+    "dead_bindings": {
+      "AcquireAnsweredLost": [
+        "lease_moved",
+        "outcome",
+        "token"
+      ],
+      "AcquireAnsweredNotAcquiringLive": [
+        "lease_moved",
+        "outcome",
+        "token"
+      ],
+      "AcquireAnsweredNotAcquiringProving": [
+        "lease_moved",
+        "outcome",
+        "token"
+      ],
+      "AcquireAnsweredNotAcquiringResuming": [
+        "lease_moved",
+        "outcome",
+        "token"
+      ],
+      "AcquireAnsweredNotAcquiringStopped": [
+        "lease_moved",
+        "outcome",
+        "token"
+      ],
+      "AcquireAnsweredNotAcquiringUnopened": [
+        "lease_moved",
+        "outcome",
+        "token"
+      ],
+      "AcquireAnsweredNotAcquiringWaitingOut": [
+        "lease_moved",
+        "outcome",
+        "token"
+      ],
+      "ListingCheckedLost": [
+        "outcome",
+        "token"
+      ],
+      "ListingCheckedNotProvingAcquiring": [
+        "outcome",
+        "token"
+      ],
+      "ListingCheckedNotProvingLive": [
+        "outcome",
+        "token"
+      ],
+      "ListingCheckedNotProvingResuming": [
+        "outcome",
+        "token"
+      ],
+      "ListingCheckedNotProvingStopped": [
+        "outcome",
+        "token"
+      ],
+      "ListingCheckedNotProvingUnopened": [
+        "outcome",
+        "token"
+      ],
+      "ListingCheckedNotProvingWaitingOut": [
+        "outcome",
+        "token"
+      ],
+      "OpenAgainAcquiring": [
+        "token"
+      ],
+      "OpenAgainLive": [
+        "token"
+      ],
+      "OpenAgainProving": [
+        "token"
+      ],
+      "OpenAgainResuming": [
+        "token"
+      ],
+      "OpenAgainStopped": [
+        "token"
+      ],
+      "OpenAgainWaitingOut": [
+        "token"
+      ],
+      "OpenLost": [
+        "token"
+      ],
+      "PoisonLost": [
+        "cause"
+      ],
+      "PoisonUnopened": [
+        "cause"
+      ],
+      "RenewAnsweredLost": [
+        "current",
+        "in_window",
+        "outcome",
+        "renewed"
+      ],
+      "RenewAnsweredNoRenewAcquiring": [
+        "current",
+        "in_window",
+        "outcome",
+        "renewed"
+      ],
+      "RenewAnsweredNoRenewProving": [
+        "current",
+        "in_window",
+        "outcome",
+        "renewed"
+      ],
+      "RenewAnsweredNoRenewUnopened": [
+        "current",
+        "in_window",
+        "outcome",
+        "renewed"
+      ],
+      "RenewAnsweredNoRenewWaitingOut": [
+        "current",
+        "in_window",
+        "outcome",
+        "renewed"
+      ],
+      "RenewAnsweredStopped": [
+        "in_window"
+      ],
+      "RenewFencedOutStopped": [
+        "in_window"
+      ],
+      "RenewStaleStopped": [
+        "in_window"
+      ],
+      "ResumeFencedOut": [
+        "current",
+        "in_window",
+        "renewed"
+      ],
+      "ResumeRenewFailed": [
+        "current",
+        "in_window",
+        "renewed"
+      ],
+      "ResumeRenewTimedOut": [
+        "current",
+        "in_window",
+        "renewed"
+      ],
+      "ResumeRenewed": [
+        "current",
+        "in_window",
+        "renewed"
+      ],
+      "ScopePoisonedAgainAcquiring": [
+        "cause"
+      ],
+      "ScopePoisonedAgainLive": [
+        "cause"
+      ],
+      "ScopePoisonedAgainProving": [
+        "cause"
+      ],
+      "ScopePoisonedAgainResuming": [
+        "cause"
+      ],
+      "ScopePoisonedAgainStopped": [
+        "cause"
+      ],
+      "ScopePoisonedAgainWaitingOut": [
+        "cause"
+      ],
+      "ScopePoisonedLost": [
+        "cause",
+        "scope"
+      ],
+      "ScopePoisonedQuarantinedAcquiring": [
+        "cause"
+      ],
+      "ScopePoisonedQuarantinedLive": [
+        "cause"
+      ],
+      "ScopePoisonedQuarantinedProving": [
+        "cause"
+      ],
+      "ScopePoisonedQuarantinedResuming": [
+        "cause"
+      ],
+      "ScopePoisonedQuarantinedStopped": [
+        "cause"
+      ],
+      "ScopePoisonedQuarantinedWaitingOut": [
+        "cause"
+      ],
+      "ScopePoisonedUnopened": [
+        "cause",
+        "scope"
       ]
     }
   }

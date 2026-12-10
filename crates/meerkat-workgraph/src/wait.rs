@@ -216,6 +216,18 @@ impl WorkWait {
         }
     }
 
+    /// The first instant at which an observation counts this wait's
+    /// deadline as passed: the deadline in whole milliseconds, rounded up.
+    /// An observation counts in whole milliseconds, rounded down, so one
+    /// before this instant never times the wait out and one at or after it
+    /// does. A deadline at a whole millisecond is this instant itself. A
+    /// host arms the wait's timer for this instant
+    /// ([`crate::WorkWaitTimerRequest::due_at`]).
+    #[must_use]
+    pub fn due_at(&self) -> DateTime<Utc> {
+        crate::wait_machine::deadline_due_at(self.deadline_at).unwrap_or(self.deadline_at)
+    }
+
     /// The wakes this wait owes and a host has yet to deliver, the waiter's
     /// first. A wake recorded as delivered is not listed, and neither is one
     /// that ended without a delivery: as undeliverable, or because its owner

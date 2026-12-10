@@ -48,10 +48,6 @@
       "class": "own_runner",
       "reason": "Needs a question set that is pending before the gateway starts (META_SDK_HELD_QUESTION_STATE). scripts/run-sdk-held-question-rows.sh seeds it, runs the file and fails unless every row ran."
     },
-    "host-tool-call-cut-real-gateway.test.ts": {
-      "class": "not_named_yet",
-      "reason": "Needs only a built gateway."
-    },
     "identities-real-gateway.test.ts": {
       "class": "not_named_yet",
       "reason": "Needs only a built gateway."

@@ -59,6 +59,7 @@ function runGatewayCases() {
       "tests/question-opens-while-host-is-connected-real-gateway.test.ts",
       "tests/workgraph-finish-by-real-gateway.test.ts",
       "tests/terminal-usage-real-gateway.test.ts",
+      "tests/host-tool-call-cut-real-gateway.test.ts",
     ], {
       cwd: sdk, encoding: "utf8",
       env: { ...env, HOME: home, USERPROFILE: home, TMPDIR: tempRoot, TMP: tempRoot, TEMP: tempRoot },
@@ -93,6 +94,10 @@ function runGatewayCases() {
     "reports each call of a run of two model calls and the session total",
     "carries the same typed usage on the mob stream",
     "leaves every call without usage when the model reports none",
+    "aborts the signal of a session builder's tool with a typed cut at the operator's tool timeout",
+    "names the time limit of an answered call of a session builder's tool and aborts nothing",
+    "aborts the signal of an agent customizer's tool with a typed cut at the operator's tool timeout",
+    "names the time limit of an answered call of an agent customizer's tool and aborts nothing",
   ];
   // Match TAP results, not '# Subtest:' headings. A skipped suite, a TODO or
   // a repeated result must not produce a pass receipt, even on exit zero.

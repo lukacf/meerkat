@@ -392,7 +392,8 @@ jobs:
       # target sdk_productization. After TypeScript validate, it runs the
       # named keyless cases (SQLite memory, work orders, decision
       # presentations, a question asked while the host is connected, a
-      # work item's finish-by time, token usage on the terminal events) and
+      # work item's finish-by time, token usage on the terminal events, a
+      # host tool call cut at the operator's tool timeout) and
       # both SDKs' parity and productization scripts against the
       # rpc_gateway the test build links (the Python SDK installed into a
       # fresh venv), and asserts each script's summary: nothing failed and
@@ -402,7 +403,7 @@ jobs:
       # nothing is a failure.
       # The step then reads its own output and fails unless it holds the
       # row's PASS line once, the summary line of one test run and passed,
-      # the eighteen named TypeScript gateway passes, and the four parity and
+      # the twenty-two named TypeScript gateway passes, and the four parity and
       # productization summaries (with counts and names). The target
       # holds this one test: a second test in it changes the summary line
       # and fails the step until the step names it. The step sets no
@@ -444,7 +445,7 @@ jobs:
           }
           need 1 "^ +PASS \\[[^]]*\\] +(\\([0-9]+/[0-9]+\\) +)?meerkat-meta::sdk_productization ${row}\$"
           need 1 '^ +Summary \[[^]]*\] 1 test run: 1 passed( \(1 slow\))?, 0 skipped$'
-          need 1 '^ *TypeScript gateway acceptance: 18 named cases passed$'
+          need 1 '^ *TypeScript gateway acceptance: 22 named cases passed$'
           need 1 '^ *SDK SUMMARY typescript parity: 8 passed, 0 failed: .+'
           need 1 '^ *SDK SUMMARY typescript productization: 12 passed, 0 failed: .+'
           need 1 '^ *SDK SUMMARY python parity: 8 passed, 0 failed: .+'

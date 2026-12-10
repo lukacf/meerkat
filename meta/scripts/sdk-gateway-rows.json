@@ -22,10 +22,6 @@
       "class": "own_runner",
       "reason": "Needs a question set that is pending before the gateway starts (META_SDK_HELD_QUESTION_STATE). scripts/run-sdk-held-question-rows.sh seeds it, runs the file and fails unless every row ran."
     },
-    "test_identity_family_real_gateway.py": {
-      "class": "not_named_yet",
-      "reason": "Needs only a built gateway."
-    },
     "test_identity_first_downstream.py": {
       "class": "needs_more",
       "reason": "Every row makes real Anthropic turns: besides the gateway it needs a provider key, which no lane supplies."

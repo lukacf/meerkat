@@ -28,6 +28,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   which answers as before. A mapping is still accepted in both places and
   is sent as it is.
 
+- A host can spawn a member whose kickoff tells no peer, through the stdio
+  gateway and both SDKs. The member form of `meta/spawn_member` (`profile`,
+  `meerkat_id` and `initial_message`) reads one typed member,
+  `kickoff_notices`: `wired_peers`, the default, or `off`. With `off` the
+  phases of the member's kickoff are not sent to its wired peers as
+  lifecycle notices, each of which costs the receiving peer a model turn.
+  The first message is recorded and run as before, and the member's own
+  status holds the kickoff's phase (`kickoff.phase` in `meta/member_status`
+  and in the member's row of `meta/list_members`). It is Core's per-spawn
+  option, recorded with the member and kept by its respawn: see the Core
+  changelog and "Spawning a member whose kickoff tells no peer" in Core's
+  comms guide.
+  - A value that is neither `wired_peers` nor `off` is refused with `-32602`
+    (`Invalid params: kickoff_notices: ...`) before anything is reserved or
+    spawned. `null` states nothing. A member of another name is not read,
+    as before.
+  - Python SDK: `MobHandle.spawn_profile_member(profile, meerkat_id, *,
+    initial_message=None, kickoff_notices=None)`, new, the typed call for
+    the member form; it answers a `ProfileMemberSpawnResult`. TypeScript
+    SDK: `MobHandle.spawnProfileMember(profile, meerkatId, { initialMessage,
+    kickoffNotices })`. Both refuse a value outside the two before anything
+    is sent.
+  - Both SDKs' `RichMemberSnapshot` (the answer of `member_status` and
+    `memberStatus`) now carries `kickoff`, the member's kickoff state as the
+    gateway answers it, which the typed snapshot left out. It is where a
+    host that turned the notices off reads the kickoff's outcome.
+  - A Rust host states the option on Core's `SpawnMemberSpec`
+    (`with_kickoff_notices`), which `UnifiedRuntime::spawn` takes as it is.
+  - The option is per spawn and exists on this form only. A long-term
+    agent's kickoff notices are sent as before, and so are those of a member
+    that `meta/ensure_member` spawns: a roster row (`DurableAgentSpec`) and
+    an `ensure_member` request do not carry it. No agent-facing spawn tool
+    takes it.
+
+  See `meta/spawn_member` in `docs/api/rpc.mdx`. (#3508)
+
 ### Changed
 
 - Python and TypeScript SDKs: the declared type of
@@ -52,6 +88,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   carries. It reads the same in the activity rail, the logs, the Today story
   and the transcript. A reason the Console does not know still shows the row
   and the skill.
+
+### Upgrade notes
+
+- Hosts that state `kickoff_notices` on `meta/spawn_member` to a 0.9.22
+  gateway, or go back to one. A 0.9.22 gateway does not read the member:
+  the request is served, the member is spawned, and its kickoff notices are
+  sent. Nothing is refused there, so nothing tells the host that the
+  notices were sent. A member row that a newer gateway wrote with the
+  choice is read by 0.9.22 as an ordinary member row, and that member's
+  notices are sent again (see the Core changelog). (#3508)
 
 ## [0.9.22] - 2026-12-10
 

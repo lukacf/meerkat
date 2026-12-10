@@ -3618,6 +3618,198 @@ async fn a_kickoff_owed_at_a_restart_tells_the_members_wired_peer_when_it_resolv
     );
 }
 
+/// The first message of a member spawned with kickoff notices off is
+/// recovered like any other. A process that ends between the spawn's
+/// membership append and its first turn leaves the message owed: the next
+/// start runs it exactly once, the member's own status holds the kickoff
+/// started, and the restarted mob still records the host's choice, read
+/// from the member's spawn row. The choice is no part of what a restart
+/// reads to run the kickoff, and MobMachine emits the kickoff's notices for
+/// this member as for any other: only their sending is withheld.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_turn_driven_spawn_with_kickoff_notices_off_cut_before_its_initial_turn_runs_its_message_once()
+ {
+    let mut mob = DormantMemberMob::new("turn-driven-quiet-spawn-cut").await;
+    let identity = worker(1);
+    let prompt = "the first message of a cut spawn that tells no peer";
+    let hold = crate::runtime::actor::spawn_activation::hold_spawn_activation_start_for_test(
+        mob.handle.mob_id(),
+        &identity,
+    );
+    let mut entered = hold.entered.clone();
+    let spawning = {
+        let handle = mob.handle.clone();
+        let spec = turn_driven(&identity)
+            .with_initial_message(prompt)
+            .with_kickoff_notices(crate::KickoffNotices::Off);
+        tokio::spawn(async move { handle.spawn_spec(spec).await })
+    };
+    tokio::time::timeout(LAZY_STEP, entered.wait_for(|entered| *entered))
+        .await
+        .expect("the spawn's activation reaches its first stage")
+        .expect("the hold reports its entry");
+    let crashed = mob.service.clone();
+
+    mob.restart().await;
+    spawning.abort();
+    let _ = hold.release.send(true);
+    let session = mob
+        .handle
+        .resolve_bridge_session_id(&identity)
+        .await
+        .expect("the restarted mob holds the spawned member");
+    wait_for(
+        "the cut spawn's first message to run after the restart",
+        || async { turns_with(&mob.service, &session, prompt).await > 0 },
+    )
+    .await;
+    wait_for("the restarted kickoff to settle", || async {
+        kickoff_phase_of(&mob.handle, &identity).await
+            == Some(crate::roster::MobMemberKickoffPhase::Started)
+    })
+    .await;
+    assert_eq!(
+        turns_with(&mob.service, &session, prompt).await,
+        1,
+        "the first message runs once after the restart"
+    );
+    assert_eq!(
+        turns_with(&crashed, &session, prompt).await,
+        0,
+        "the ended process ran none of it"
+    );
+    assert_eq!(
+        mob.handle.member_kickoff_notices(&identity).await,
+        crate::KickoffNotices::Off,
+        "the restarted mob reads the host's choice from the member's spawn row"
+    );
+    let emitted = crate::runtime::actor::kickoff_notice::kickoff_machine_effects_for_test(
+        mob.handle.mob_id(),
+        &identity,
+    );
+    assert!(
+        emitted
+            .iter()
+            .any(|emitted| emitted == "notice to realize:mob.kickoff_started"),
+        "MobMachine emitted the kickoff's notices for this member as for any other: {emitted:?}"
+    );
+}
+
+/// The kickoff a rotation owes at a restart, for a member seated with
+/// kickoff notices off: the next incarnation keeps the choice although the
+/// rotation's spec states nothing, the restart reads it from that
+/// incarnation's seat row, the owed kickoff runs once and resolves started,
+/// and the member's wired peer is sent nothing. The same row without the
+/// option
+/// (`a_kickoff_owed_at_a_restart_tells_the_members_wired_peer_when_it_resolves`)
+/// shows that this rig does send the peer the started notice. Here nothing
+/// arrives to end the wait for a notice, so the wait is a bounded one; the
+/// row also reads that MobMachine emitted the started notice for the member,
+/// which the actor takes before it decides whether to send. A second
+/// restart reads the resolved kickoff from the member's own status, the one
+/// place a host that turned the notices off reads its outcome, and the
+/// choice from the same seat row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_kickoff_owed_at_a_restart_by_a_member_seated_with_kickoff_notices_off_tells_no_peer() {
+    let prompt = "a kickoff owed at the restart by a member that tells no peer";
+    let owed = kickoff_owed_at_a_restart(
+        "kickoff-owed-quiet",
+        autonomous(&worker(0), Some("first life")).with_kickoff_notices(crate::KickoffNotices::Off),
+        prompt,
+        Duration::from_secs(5),
+    )
+    .await;
+    assert_eq!(
+        (owed.phase, owed.turns, owed.started_notices_sent),
+        (Some(crate::roster::MobMemberKickoffPhase::Started), 1, 0),
+        "after the restart: the member's kickoff phase, the turns that ran its prompt, and the \
+         started notices handed to a send (started, once, none expected)"
+    );
+    assert_eq!(
+        owed.member_phase,
+        Some(dsl::MemberMaterializationPhase::Live)
+    );
+    assert_eq!(
+        (
+            owed.phase_after_second_restart,
+            owed.turns_after_second_restart
+        ),
+        (Some(crate::roster::MobMemberKickoffPhase::Started), 0),
+        "after a second restart: the member's status still holds the kickoff started, and its \
+         prompt ran no more"
+    );
+    assert_eq!(
+        owed.mob
+            .handle
+            .member_kickoff_notices(&owed.mob.identity)
+            .await,
+        crate::KickoffNotices::Off,
+        "the mob restarted twice reads the choice from the next incarnation's seat row"
+    );
+    let emitted = crate::runtime::actor::kickoff_notice::kickoff_machine_effects_for_test(
+        owed.mob.handle.mob_id(),
+        &owed.mob.identity,
+    );
+    assert!(
+        emitted
+            .iter()
+            .any(|emitted| emitted == "notice to realize:mob.kickoff_started"),
+        "MobMachine emitted the started notice for this member as for any other: {emitted:?}"
+    );
+}
+
+/// A rotation's own spec does not state the choice: the next incarnation of
+/// a seated member keeps what the member was seated with. A member seated
+/// telling its peers and rotated with a spec that states `off` is still
+/// recorded as telling them, in the rotating process and after a restart.
+/// The other direction is the row above (seated with `off`, rotated with a
+/// spec that states nothing). The choice changes when the member is retired
+/// and spawned again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rotation_spec_does_not_change_the_kickoff_notices_a_member_was_seated_with() {
+    let mut mob = DormantMemberMob::new("rotation-spec-notices").await;
+    let identity = mob.identity.clone();
+    let prompt = "the second life of a member that tells its peers";
+    let new = tokio::time::timeout(
+        LAZY_STEP,
+        mob.handle.rotate_member(
+            autonomous(&identity, Some(prompt)).with_kickoff_notices(crate::KickoffNotices::Off),
+        ),
+    )
+    .await
+    .expect("the rotation answers")
+    .expect("the rotation succeeds");
+    assert_eq!(new, mob.session_at(1));
+    wait_for("the owed kickoff to run on the new session", || async {
+        turns_with(&mob.service, &new, prompt).await > 0
+    })
+    .await;
+    mob.handle
+        .wait_for_members_kickoff_complete(std::slice::from_ref(&identity), Some(LAZY_STEP))
+        .await
+        .expect("the next incarnation's kickoff resolves");
+    let generation = mob
+        .handle
+        .get_member(&identity)
+        .await
+        .expect("read the roster")
+        .expect("still a member")
+        .generation;
+    let rotated = mob.handle.member_kickoff_notices(&identity).await;
+    mob.restart().await;
+    let restarted = mob.handle.member_kickoff_notices(&identity).await;
+    assert_eq!(
+        (generation, rotated, restarted),
+        (
+            crate::ids::Generation::new(1),
+            crate::KickoffNotices::WiredPeers,
+            crate::KickoffNotices::WiredPeers
+        ),
+        "the next incarnation's generation, and the choice the mob records for it in the \
+         rotating process and after a restart"
+    );
+}
+
 /// A process that ends between a spawn's membership append and its
 /// activation (here the activation is held at its first stage, off the
 /// actor): the member's row is in the journal, so the next start holds the

@@ -669,6 +669,7 @@ async def test_high_level_spawn_forwards_model_override():
         override_profile=None,
         model_override="gpt-5.4",
         auth_binding=None,
+        kickoff_notices=None,
     )
 
 

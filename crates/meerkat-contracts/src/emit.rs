@@ -127,6 +127,7 @@ pub fn emit_all_schemas(output_dir: &std::path::Path) -> Result<(), Box<dyn std:
         "MobPeerTarget": schema_for!(crate::wire::MobPeerTarget),
         "WireMobBackendKind": schema_for!(crate::wire::WireMobBackendKind),
         "WireMobRuntimeMode": schema_for!(crate::wire::WireMobRuntimeMode),
+        "WireMobKickoffNotices": schema_for!(crate::wire::WireMobKickoffNotices),
         "WireRuntimeBinding": schema_for!(crate::wire::WireRuntimeBinding),
         "WireMemberLaunchMode": schema_for!(crate::wire::WireMemberLaunchMode),
         "WireForkContext": schema_for!(crate::wire::WireForkContext),

@@ -7219,6 +7219,89 @@ async fn a_member_spawn_refuses_a_kickoff_notices_value_outside_its_two() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// What the member form's `kickoff_notices` records with the member it
+/// spawns: `off` is recorded, and a request that states `wired_peers`,
+/// `null`, nothing, or a member of another name records the default. The
+/// choice is read from the mob the gateway serves, as Core recorded it. A
+/// Rust host states the option on Core's spec, which `UnifiedRuntime::spawn`
+/// takes as it is: the last member is spawned that way.
+#[tokio::test]
+async fn a_member_spawn_records_the_kickoff_notices_it_states() {
+    let (host, _sessions) = runtime_that_seats_members("record").await;
+    let mut recorded = Vec::new();
+    for (member, stated) in [
+        ("states-off", json!({"kickoff_notices": "off"})),
+        (
+            "states-wired-peers",
+            json!({"kickoff_notices": "wired_peers"}),
+        ),
+        ("states-null", json!({"kickoff_notices": null})),
+        ("states-another-name", json!({"kickoff_notice": "off"})),
+        ("states-nothing", json!({})),
+    ] {
+        let mut params = json!({"profile": "worker", "meerkat_id": member});
+        if let (Some(params), Some(stated)) = (params.as_object_mut(), stated.as_object()) {
+            params.extend(stated.clone());
+        }
+        let answer = stdio(&host, "meta/spawn_member", params)
+            .await
+            .unwrap_or_else(|| panic!("{member}: the spawn answers"));
+        let seated = answer["result"]["meerkat_id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{member}: the spawn names its member: {answer}"));
+        recorded.push((
+            member,
+            host.mob_handle()
+                .member_kickoff_notices(&meerkat_mob::AgentIdentity::from(seated))
+                .await,
+        ));
+    }
+    let rust_door = Box::pin(
+        host.spawn(
+            meerkat_mob::SpawnMemberSpec::from_wire(
+                "worker".to_string(),
+                "rust-door".to_string(),
+                None,
+                None,
+                None,
+            )
+            .with_kickoff_notices(meerkat_mob::KickoffNotices::Off),
+        ),
+    )
+    .await;
+    assert!(
+        rust_door.is_ok(),
+        "the Rust door's spawn is served: {:?}",
+        rust_door.as_ref().err()
+    );
+    recorded.push((
+        "rust-door",
+        host.mob_handle()
+            .member_kickoff_notices(&crate::member_comms_id::mob_member_id("rust-door"))
+            .await,
+    ));
+    host.shutdown().await;
+    assert_eq!(
+        recorded,
+        vec![
+            ("states-off", meerkat_mob::KickoffNotices::Off),
+            (
+                "states-wired-peers",
+                meerkat_mob::KickoffNotices::WiredPeers
+            ),
+            ("states-null", meerkat_mob::KickoffNotices::WiredPeers),
+            (
+                "states-another-name",
+                meerkat_mob::KickoffNotices::WiredPeers
+            ),
+            ("states-nothing", meerkat_mob::KickoffNotices::WiredPeers),
+            ("rust-door", meerkat_mob::KickoffNotices::Off),
+        ],
+        "what the mob records for each member the member form spawned, and for the one the \
+         Rust door spawned"
+    );
+}
+
 /// `meta/send_message` takes the console events of the mob it names once
 /// its params are judged: a request for another mob that is refused for its
 /// params makes no console event store for that mob.

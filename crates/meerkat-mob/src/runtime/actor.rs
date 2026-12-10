@@ -8212,6 +8212,9 @@ pub(super) struct PendingSpawn {
     /// Whether the definition's wiring rules apply to the member, recorded
     /// with its membership commit and persisted with its spawn event.
     pub(super) definition_wiring: crate::DefinitionWiring,
+    /// The host's choice of whether the member's kickoff phases are told to
+    /// its wired peers, persisted with its spawn event.
+    pub(super) kickoff_notices: crate::KickoffNotices,
     /// The spawn's tool dispatch admission facts: its lineage, persisted with
     /// its spawn event and roster entry, and its build's admission presence,
     /// retained with its overlay.
@@ -9243,6 +9246,9 @@ struct RespawnSnapshot {
     /// Whether the definition's wiring rules apply to the member, carried to
     /// the replacement incarnation.
     definition_wiring: crate::DefinitionWiring,
+    /// The host's recorded choice for the member's kickoff notices, carried
+    /// to the replacement incarnation.
+    kickoff_notices: crate::KickoffNotices,
     /// The old member is already in a partial-retire state and respawn should
     /// retry cleanup instead of re-admitting the original Respawn transition.
     cleanup_retry: bool,
@@ -9303,6 +9309,10 @@ struct SpawnFinalizeCtx {
     /// member is recorded in its membership commit's own step and persisted
     /// with its spawn event and roster entry.
     definition_wiring: crate::DefinitionWiring,
+    /// The host's choice of whether the member's kickoff phases are told to
+    /// its wired peers, persisted with its spawn event (the roster reads it
+    /// from the row).
+    kickoff_notices: crate::KickoffNotices,
     /// The spawn's tool dispatch admission facts, for its spawn event, its
     /// roster entry and the retention map.
     dispatch_admission: super::fork_build::SpawnDispatchAdmissionFacts,
@@ -9464,6 +9474,9 @@ impl SpawnActivateState {
             fork_source,
             fork_overlay,
             definition_wiring,
+            // Stored on the spawn's row at its admission; the roster reads it
+            // from the row.
+            kickoff_notices: _,
             dispatch_admission,
             // Stored on the spawn's row and recorded in MobMachine at its
             // admission: the roster keeps no copy.
@@ -18380,12 +18393,17 @@ impl MobActor {
     }
 
     /// Map every DSL-emitted [`KickoffIntent`] to its stable lifecycle-notice
-    /// wire tag. This is a TOTAL projection: the MobMachine emits
-    /// `EmitKickoffLifecycleNotice` for every kickoff phase, so the shell
-    /// forwards every intent mechanically rather than narrowing the
-    /// machine-emitted set to `Failed`/`Cancelled`. There is no `None`-drop:
-    /// dropping a phase would silently discard a machine-owned lifecycle fact
-    /// that wired peers are entitled to observe.
+    /// wire tag. Every phase is projected: the MobMachine emits
+    /// `EmitKickoffLifecycleNotice` for every kickoff phase of every member,
+    /// and this maps each intent to its tag, so no phase is narrowed away
+    /// here (there is no `None` arm, and the set is not cut down to
+    /// `Failed`/`Cancelled`). A phase's NOTICE to peers may still be
+    /// withheld, in one place and for one reason: the host's recorded
+    /// choice for that member ([`crate::KickoffNotices::Off`], from the
+    /// spawn that seated it), which `notify_kickoff_event` reads
+    /// from the roster. That choice is not MobMachine's and changes nothing
+    /// the machine holds, emits or journals: the member's phases, their
+    /// rows and its own status are the same with it and without it.
     pub(super) fn kickoff_notice_intent(
         intent: crate::machines::mob_machine::KickoffIntent,
     ) -> &'static str {
@@ -18475,6 +18493,14 @@ impl MobActor {
             .prepare_dsl_input_transition(input, context)
             .map_err(|error| Self::kickoff_rejection_error(context, error))?;
         let effects = prepared.transition.effects().to_vec();
+        #[cfg(test)]
+        for effect in &effects {
+            kickoff_notice::record_kickoff_machine_effect_for_test(
+                &self.definition.id,
+                agent_identity,
+                kickoff_notice::kickoff_effect_shape_for_test(effect),
+            );
+        }
         let mut durable_events = Vec::new();
         let mut projected_kickoff = None;
         for effect in &effects {
@@ -39163,6 +39189,7 @@ impl MobActor {
             fork_source: entry.fork_source,
             fork_overlay: entry.fork_overlay,
             definition_wiring: entry.definition_wiring,
+            kickoff_notices: crate::KickoffNotices::WiredPeers,
             dispatch_admission: Default::default(),
             instruction_lineage: Default::default(),
             seat_record: None,
@@ -39634,6 +39661,7 @@ impl MobActor {
             budget_limits,
             auto_wire_parent,
             definition_wiring,
+            kickoff_notices,
             entry_custody,
             additional_instructions,
             shell_env,
@@ -39987,6 +40015,7 @@ impl MobActor {
             fork_source: fork_source.clone(),
             fork_overlay,
             definition_wiring,
+            kickoff_notices,
             dispatch_admission,
             instruction_lineage,
             seat_record,
@@ -40729,6 +40758,7 @@ impl MobActor {
             fork_source,
             fork_overlay,
             definition_wiring,
+            kickoff_notices,
             dispatch_admission,
             instruction_lineage,
             seat_record,
@@ -40956,6 +40986,7 @@ impl MobActor {
                 fork_source: fork_source.clone(),
                 fork_overlay,
                 definition_wiring,
+                kickoff_notices,
                 dispatch_admission,
                 instruction_lineage,
                 seat_record,
@@ -41229,6 +41260,7 @@ impl MobActor {
             fork_source,
             fork_overlay,
             definition_wiring,
+            kickoff_notices,
             dispatch_admission,
             instruction_lineage,
             seat_record,
@@ -42404,6 +42436,7 @@ impl MobActor {
             budget_limits,
             auto_wire_parent,
             definition_wiring,
+            kickoff_notices,
             entry_custody,
             additional_instructions,
             shell_env,
@@ -43436,6 +43469,12 @@ impl MobActor {
             fork_overlay: super::ForkOverlayOrigin::default(),
             // Refused above: a placed member is never exempt.
             definition_wiring: crate::DefinitionWiring::Applies,
+            // A placed member records the host's choice like a local one. Its
+            // kickoff notices are not delivered in either case: a notice
+            // from a placed member has no sender on the controlling host
+            // (`notify_kickoff_event` refuses it as a wiring error, which
+            // its callers log). With the option off nothing is attempted.
+            kickoff_notices,
             // Refused above: a placed member carries no dispatch admission
             // and no lineage that needs one.
             dispatch_admission: Default::default(),
@@ -43749,6 +43788,7 @@ impl MobActor {
                 fork_source,
                 fork_overlay,
                 definition_wiring,
+                kickoff_notices,
                 dispatch_admission,
                 instruction_lineage,
                 seat_record,
@@ -43961,6 +44001,7 @@ impl MobActor {
                                 fork_source: fork_source.clone(),
                                 fork_overlay,
                                 definition_wiring,
+                                kickoff_notices,
                                 dispatch_admission,
                                 instruction_lineage,
                                 seat_record,
@@ -44075,6 +44116,7 @@ impl MobActor {
                                 fork_source: fork_source.clone(),
                                 fork_overlay,
                                 definition_wiring,
+                                kickoff_notices,
                                 dispatch_admission,
                                 instruction_lineage,
                                 seat_record,
@@ -44219,6 +44261,9 @@ impl MobActor {
             // A policy auto-spawn is built from the definition:
             // `SpawnMemberSpec::new` leaves the definition's wiring rules on.
             definition_wiring: _,
+            // And its kickoff notices on: only a host's own spawn states
+            // otherwise.
+            kickoff_notices: _,
             // Nor entry custody: a policy auto-spawn is a worker.
             entry_custody: _,
             additional_instructions,
@@ -44548,6 +44593,8 @@ impl MobActor {
             fork_overlay: super::ForkOverlayOrigin::default(),
             // Built from the definition: its wiring rules apply.
             definition_wiring: crate::DefinitionWiring::Applies,
+            // No host stated otherwise for a policy auto-spawn.
+            kickoff_notices: crate::KickoffNotices::WiredPeers,
             // Fresh, and built under the admission the host's customizer
             // installed for it (none without a customizer): a fork of it
             // follows that build.
@@ -45627,6 +45674,9 @@ impl MobActor {
             spawned.fork_source = ctx.fork_source.clone();
             spawned.fork_overlay = ctx.fork_overlay;
             spawned.definition_wiring = ctx.definition_wiring;
+            // Durable: the host's choice for this member's kickoff notices,
+            // which the roster reads from the row.
+            spawned.kickoff_notices = ctx.kickoff_notices;
             spawned.approval_branch = ctx.approval_branch.clone();
             // Durable: the fork lineage root MobMachine holds for the placed
             // member (recorded above for a fork seat), so replay records it
@@ -46006,6 +46056,11 @@ impl MobActor {
         // Durable: replay records an exempt member in MobMachine again, and
         // its roster entry keeps it for its respawn.
         spawned_event.definition_wiring = ctx.definition_wiring;
+        // Durable: the host's choice of whether this member's kickoff phases
+        // are told to its wired peers. The roster reads it from the row, live
+        // and on replay, and the member's respawn and rotation keep it.
+        // MobMachine holds no copy: nothing about the kickoff depends on it.
+        spawned_event.kickoff_notices = ctx.kickoff_notices;
         // Durable: the approval branch's typed creation source, which replay
         // records on its roster entry, so its opening adopts it and nothing
         // wires, unwires or respawns it after a restart either.
@@ -56718,6 +56773,7 @@ impl MobActor {
                 ),
                 fork_job: entry.fork_job,
                 definition_wiring: entry.definition_wiring,
+                kickoff_notices: roster.kickoff_notices(&agent_identity),
                 cleanup_retry,
             }
         };
@@ -56780,6 +56836,11 @@ impl MobActor {
                 // belongs to the identity, as its spawner does: the successor
                 // keeps the one its predecessor recorded.
                 replacement_spec.definition_wiring = snapshot.definition_wiring;
+                // So does the host's choice for the member's kickoff notices:
+                // it was made when the identity was seated, and a successor
+                // spec's own value is not read. Seating the identity anew
+                // (a retirement and a spawn) is what changes it.
+                replacement_spec.kickoff_notices = snapshot.kickoff_notices;
                 // A placed member's successor keeps the operator authority
                 // its predecessor recorded, unless the request sets a ceiling
                 // of its own. It is read before the customizer, which sees it
@@ -71527,6 +71588,12 @@ impl MobActor {
         agent_identity: &AgentIdentity,
         intent: &'static str,
     ) -> Result<(), MobError> {
+        #[cfg(test)]
+        kickoff_notice::record_kickoff_machine_effect_for_test(
+            &self.definition.id,
+            agent_identity,
+            format!("notice to realize:{intent}"),
+        );
         let (entry, wired_peers) = {
             let machine_peer_identities = self
                 .machine_wired_peer_identities_for(&AgentIdentity::from(agent_identity.as_str()));
@@ -71534,6 +71601,12 @@ impl MobActor {
             let Some(entry) = roster.get(agent_identity).cloned() else {
                 return Ok(());
             };
+            // The host's recorded choice for this member: its kickoff is
+            // told to no peer. Only the notice is withheld; the phase this
+            // call follows is already committed, journaled and published.
+            if !roster.kickoff_notices(agent_identity).tells_wired_peers() {
+                return Ok(());
+            }
             let wired_peers: Vec<AgentIdentity> = machine_peer_identities
                 .iter()
                 .filter_map(|id| roster.get_by_identity(id).map(|e| e.agent_identity.clone()))

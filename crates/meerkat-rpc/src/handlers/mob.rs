@@ -801,6 +801,11 @@ pub struct MobSpawnParams {
     /// (bound host, capabilities, portability) is machine-owned.
     #[serde(default)]
     pub placement: Option<String>,
+    /// Whether the phases of the member's kickoff are told to its wired
+    /// peers (maps to SpawnMemberSpec::kickoff_notices). Omitted means
+    /// `wired_peers`.
+    #[serde(default)]
+    pub kickoff_notices: Option<meerkat_mob::KickoffNotices>,
 }
 
 pub async fn handle_spawn(
@@ -849,6 +854,9 @@ pub async fn handle_spawn(
     }
     if let Some(placement) = params.placement {
         spec.placement = Some(meerkat_mob::machines::mob_machine::HostId::from(placement));
+    }
+    if let Some(kickoff_notices) = params.kickoff_notices {
+        spec.kickoff_notices = kickoff_notices;
     }
     if params.inherited_tool_filter.is_some() {
         return invalid_params(
@@ -910,6 +918,11 @@ pub struct MobSpawnSpecParams {
     pub placement: Option<WireHostRef>,
     #[serde(default)]
     pub auth_binding: Option<WireAuthBindingRef>,
+    /// Whether the phases of this member's kickoff are told to its wired
+    /// peers (maps to SpawnMemberSpec::kickoff_notices). Omitted means
+    /// `wired_peers`.
+    #[serde(default)]
+    pub kickoff_notices: Option<meerkat_mob::KickoffNotices>,
 }
 
 fn spawn_many_spec_from_params(params: &MobSpawnSpecParams) -> Result<SpawnMemberSpec, String> {
@@ -930,6 +943,9 @@ fn spawn_many_spec_from_params(params: &MobSpawnSpecParams) -> Result<SpawnMembe
         .clone()
         .map(|host| meerkat_mob::machines::mob_machine::HostId::from(host.0));
     spec.auth_binding = params.auth_binding.clone().map(Into::into);
+    if let Some(kickoff_notices) = params.kickoff_notices {
+        spec.kickoff_notices = kickoff_notices;
+    }
     Ok(spec)
 }
 

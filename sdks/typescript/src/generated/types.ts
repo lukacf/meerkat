@@ -2771,6 +2771,7 @@ export interface MobSpawnParams {
   context?: unknown;
   inherited_tool_filter?: WireToolFilter | null;
   initial_message?: WireContentInput | null;
+  kickoff_notices?: WireMobKickoffNotices | null;
   labels?: Record<string, string> | null;
   launch_mode?: WireMemberLaunchMode | null;
   mob_id: string;
@@ -2796,6 +2797,7 @@ export interface MobSpawnSpecParams {
   backend?: WireMobBackendKind | null;
   context?: unknown;
   initial_message?: WireContentInput | null;
+  kickoff_notices?: WireMobKickoffNotices | null;
   labels?: Record<string, string> | null;
   model_override?: string | null;
   placement?: WireHostRef | null;
@@ -5277,6 +5279,8 @@ export interface WireMemberReloadRefusalUnknown {
 export type WireMemberReloadRefusal = WireMemberReloadRefusalRepairBlocked | WireMemberReloadRefusalUnknown;
 
 export type WireMobRuntimeMode = "autonomous_host" | "turn_driven";
+
+export type WireMobKickoffNotices = "wired_peers" | "off";
 
 export type MobSpawnManyFailureCause = "profile_not_found" | "member_not_found" | "member_already_exists" | "not_externally_addressable" | "invalid_transition" | "wiring_error" | "bridge_command_rejected" | "member_restore_failed" | "kickoff_wait_timed_out" | "ready_wait_timed_out" | "definition_error" | "flow_not_found" | "flow_failed" | "run_not_found" | "run_canceled" | "flow_turn_timed_out" | "frame_depth_limit_exceeded" | "frame_atomic_persistence_unavailable" | "spec_revision_conflict" | "schema_validation" | "insufficient_targets" | "topology_violation" | "bridge_delivery_rejected" | "supervisor_escalation" | "unsupported_for_mode" | "missing_member_capability" | "reset_barrier" | "storage_error" | "session_error" | "comms_error" | "callback_pending" | "stale_fence_token" | "stale_event_cursor" | "work_not_found" | "internal";
 

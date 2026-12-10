@@ -917,6 +917,8 @@ MOB_RPC_CONTRACT_ALIAS_TYPES = [
     "WireMobMemberStatus",
     "WireMemberReloadRefusal",
     "WireMobRuntimeMode",
+    # `kickoff_notices` of `mob/spawn` and of a `mob/spawn_many` spec.
+    "WireMobKickoffNotices",
     "MobSpawnManyFailureCause",
     "MobSpawnManyResultStatus",
     "MobSpawnManyResultPayload",

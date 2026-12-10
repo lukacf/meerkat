@@ -26,6 +26,7 @@ import type {
   WireMemberLaunchMode,
   Provider,
   WireMobBackendKind,
+  WireMobKickoffNotices,
   WireMobProfile,
   WireMobResumeOverrideField,
   WireMobRuntimeMode,
@@ -841,6 +842,15 @@ export interface SpawnManySpec {
   readonly placement?: WireHostRef;
   readonly authBinding?: WireAuthBindingRef;
   readonly modelOverride?: string;
+  /**
+   * Whether the phases of the member's kickoff are told to its wired peers:
+   * `"wired_peers"` (what a spec that omits it does, as before) or `"off"`.
+   * With `"off"` no peer is sent a kickoff notice; the first message is
+   * still recorded with the membership and run once, and the member's own
+   * status holds the kickoff's phase. A server older than this member
+   * refuses a request that states it.
+   */
+  readonly kickoffNotices?: WireMobKickoffNotices;
 }
 
 export interface SpawnSpec extends SpawnManySpec {

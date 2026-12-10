@@ -214877,6 +214877,23 @@
     "title": "WireMobInstructionDisposition",
     "type": "string"
   },
+  "WireMobKickoffNotices": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "description": "Whether a spawned member's kickoff phases are told to its wired peers:\n`kickoff_notices` of `mob/spawn` and of a `mob/spawn_many` spec.\n\nThe host states it per spawn. It is recorded with the member, and the\nmember's respawn keeps it. The kickoff itself is the same for both\nvalues: the first message runs once, also after a process death, and the\nmember's own status holds the phase.",
+    "oneOf": [
+      {
+        "const": "wired_peers",
+        "description": "Each phase of the member's kickoff is sent to every peer wired to it\nas a lifecycle notice the receiving agent is shown. The default.",
+        "type": "string"
+      },
+      {
+        "const": "off",
+        "description": "No peer is sent a notice of the member's kickoff.",
+        "type": "string"
+      }
+    ],
+    "title": "WireMobKickoffNotices"
+  },
   "WireMobLifecycleFailure": {
     "$defs": {
       "ErrorCode": {

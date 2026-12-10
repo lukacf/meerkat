@@ -38,6 +38,30 @@
     camelCase object that was not passed through its constructor is a
     record, and the gateway refuses its members.
 
+- `MobHandle.spawnProfileMember(profile, meerkatId, options?)`: the typed
+  call for the member form of `meta/spawn_member`, which spawns a member
+  from a profile of the mob's definition that no roster row declares.
+  `options` is a `ProfileMemberSpawnOptions` (`initialMessage`,
+  `kickoffNotices`); the call answers a `ProfileMemberSpawnResult`
+  (`accepted`, and `meerkatId`, the member the gateway seated).
+  - `kickoffNotices` is `"wired_peers"` or `"off"` (the type
+    `KickoffNotices`; `KICKOFF_NOTICES` holds the two): whether the phases
+    of the member's kickoff are told to its wired peers. Left out, the spawn
+    states nothing and the peers are told. With `"off"` they are told
+    nothing, and nothing else changes: the first message is recorded and run
+    as before. A value outside the two throws a `TypeError` before anything
+    is sent. A gateway of 0.9.22 or earlier does not read the option: the
+    request is served and the notices are sent.
+  - The option is per spawn and exists on this method only. A long-term
+    agent's kickoff notices are sent as before, and so are those of a member
+    `ensureMember()` spawns.
+- `RichMemberSnapshot.kickoff`: the member's kickoff state as the gateway
+  answers it in `meta/member_status` (`phase`, `error` when the kickoff
+  failed, `updated_at`), or `null` for a member that has no kickoff. The
+  typed snapshot left it out before; the member is optional in the type, and
+  `memberStatus()` always sets it. It is where a host that turned a member's
+  kickoff notices off reads the kickoff's outcome.
+
 ### Changed
 
 - `DecisionAttestation.presentation` is typed

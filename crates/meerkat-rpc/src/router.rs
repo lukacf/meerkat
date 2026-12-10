@@ -13600,6 +13600,123 @@ mod tests {
                 "nothing of the refused request was admitted: {requests:?}"
             );
         }
+
+        /// A create that runs its first turn holds its session until it has
+        /// answered. Here the create is held between its refused first turn
+        /// and the removal of its session: the session is staged again with
+        /// its capacity, the refused turn's own cleanup has run, and the
+        /// request that waited for the build asks again at every interval.
+        /// It does not take the session over, and once the create has
+        /// removed the session it is answered that there is none.
+        #[tokio::test]
+        async fn a_waiting_turn_start_leaves_a_refused_creates_session_to_the_create() {
+            let (router, _notifications) = only_high_router().await;
+            let pause = router.runtime.pause_first_turns_before_promotion();
+            let removal = router.runtime.pause_refused_creates_before_removal();
+            let creating = send(
+                &router,
+                "session/create",
+                serde_json::json!({"prompt": "hello", "reasoning_effort": "low"}),
+            );
+            tokio::time::timeout(FAILURE_BOUND, pause.reached())
+                .await
+                .expect("the create's first turn reaches the pause before its build");
+            let listed = call(&router, "session/list", serde_json::json!({})).await;
+            let session_id = result_value(&listed)["sessions"][0]["session_id"]
+                .as_str()
+                .expect("the create's session is listed while its first turn builds it")
+                .to_string();
+            let sid = meerkat_core::SessionId::parse(&session_id).expect("session id parses");
+
+            let mut second = turn(&router, &session_id, "second prompt");
+            assert_waits_for_the_build(&mut second, "a turn/start for the create's session").await;
+            pause.release();
+
+            tokio::time::timeout(FAILURE_BOUND, removal.reached())
+                .await
+                .expect("the refused create reaches the pause before it removes its session");
+            assert!(
+                router.runtime.pending_session_exists(&sid).await,
+                "the refused build staged the create's session again"
+            );
+            // The waiting request asks again at every interval, and each
+            // time finds a session staged with its capacity that the create
+            // alone still holds.
+            let early = tokio::time::timeout(WATCHED, &mut second).await;
+            assert!(
+                early.is_err(),
+                "the waiting request leaves the session to the create that holds it; it was \
+                 answered while the create was held: {early:?}"
+            );
+            removal.release();
+
+            let created = answer_of(creating, "the create").await;
+            assert_refused_for_its_level(&created, "low", "the create");
+            assert!(
+                created
+                    .error
+                    .as_ref()
+                    .is_some_and(|refused| !refused.message.contains("cleanup failed")),
+                "the refused create removed its session: {created:?}"
+            );
+            let second = answer_of(second, "the waiting turn").await;
+            assert_eq!(
+                second.error.as_ref().map(|error| error.code),
+                Some(error::SESSION_NOT_FOUND),
+                "the waiting request after the create left no session: {second:?}"
+            );
+            let listed = call(&router, "session/list", serde_json::json!({})).await;
+            assert_eq!(
+                result_value(&listed)["sessions"],
+                serde_json::json!([]),
+                "a create refused for its level leaves no session"
+            );
+        }
+
+        /// A shutdown that begins while a request waits for the first
+        /// turn's build answers that request the typed shutdown refusal:
+        /// after each interval the wait asks whether the runtime still
+        /// admits work, before it looks at the session again. The shutdown
+        /// returns.
+        #[tokio::test]
+        async fn a_waiting_turn_start_is_refused_when_the_runtime_shuts_down() {
+            let deferred = deferred_session().await;
+            let pause = deferred.router.runtime.pause_first_turns_before_promotion();
+            let first = deferred.turn("first prompt");
+            tokio::time::timeout(FAILURE_BOUND, pause.reached())
+                .await
+                .expect("the first turn reaches the pause before its build");
+            let mut second = deferred.turn("second prompt");
+            assert_waits_for_the_build(&mut second, "a second turn/start").await;
+
+            let runtime = Arc::clone(&deferred.router.runtime);
+            let shutdown = tokio::spawn(async move { runtime.shutdown().await });
+            let second = answer_of(second, "the waiting turn").await;
+            let refused = second
+                .error
+                .as_ref()
+                .unwrap_or_else(|| panic!("expected the shutdown refusal, got {second:?}"));
+            assert_eq!(
+                refused.code,
+                meerkat_contracts::ErrorCode::SessionRuntimeUnavailable.jsonrpc_code(),
+                "{refused:?}"
+            );
+            assert_eq!(
+                refused.data.as_ref().and_then(|data| data.get("kind")),
+                Some(&serde_json::json!("runtime_shutting_down")),
+                "{refused:?}"
+            );
+
+            // The first turn is released into the shutdown and is answered
+            // too; what it is answered is not this row's subject.
+            pause.release();
+            deferred.release.add_permits(8);
+            answer_of(first, "the first turn").await;
+            tokio::time::timeout(FAILURE_BOUND, shutdown)
+                .await
+                .expect("the shutdown returns")
+                .expect("the shutdown's task ends");
+        }
     }
 
     /// A `session/create` whose reasoning effort level the model's route

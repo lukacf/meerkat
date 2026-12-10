@@ -716,9 +716,11 @@ struct PendingPromotionPreTurnHook {
 
 /// Test-only: holds a staged session's runtime-routed first turn after its
 /// input was admitted and before the staged promotion builds the session
-/// (see [`SessionRuntime::pause_first_turns_before_promotion`]), or a
+/// (see [`SessionRuntime::pause_first_turns_before_promotion`]), a
 /// request that waits for such a turn's build, before it asks again (see
-/// [`SessionRuntime::pause_waits_for_first_turn_build`]).
+/// [`SessionRuntime::pause_waits_for_first_turn_build`]), or a create whose
+/// first turn was refused for its level, before it removes its session
+/// (see [`SessionRuntime::pause_refused_creates_before_removal`]).
 #[cfg(test)]
 pub(crate) struct PrePromotionPause {
     slot: Arc<StdMutex<Option<Arc<PendingPromotionPreTurnHook>>>>,
@@ -727,7 +729,7 @@ pub(crate) struct PrePromotionPause {
 
 #[cfg(test)]
 impl PrePromotionPause {
-    /// Resolves once a turn or a request waits at the pause.
+    /// Resolves once a turn, a request or a create waits at the pause.
     pub(crate) async fn reached(&self) {
         loop {
             // A `notify_waiters` after this future exists wakes it, polled
@@ -3511,6 +3513,10 @@ pub struct SessionRuntime {
     /// again.
     #[cfg(test)]
     first_turn_build_wait_hook: Arc<StdMutex<Option<Arc<PendingPromotionPreTurnHook>>>>,
+    /// Holds a create whose first turn was refused for its level before it
+    /// removes its session.
+    #[cfg(test)]
+    refused_create_removal_hook: Arc<StdMutex<Option<Arc<PendingPromotionPreTurnHook>>>>,
     #[cfg(test)]
     pending_promotion_pre_turn_hook: Arc<StdMutex<Option<Arc<PendingPromotionPreTurnHook>>>>,
     #[cfg(test)]
@@ -4810,6 +4816,8 @@ impl SessionRuntime {
             #[cfg(test)]
             first_turn_build_wait_hook: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
+            refused_create_removal_hook: Arc::new(StdMutex::new(None)),
+            #[cfg(test)]
             pending_promotion_pre_turn_hook: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
             runtime_routed_pre_promotion_hook: Arc::new(StdMutex::new(None)),
@@ -5044,6 +5052,8 @@ impl SessionRuntime {
             first_turn_build_wait_for_testing: StdMutex::new(None),
             #[cfg(test)]
             first_turn_build_wait_hook: Arc::new(StdMutex::new(None)),
+            #[cfg(test)]
+            refused_create_removal_hook: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
             pending_promotion_pre_turn_hook: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
@@ -16175,6 +16185,28 @@ impl SessionRuntime {
         }
     }
 
+    /// Holds every create whose first turn was refused for its level,
+    /// before it removes its session, until the returned pause is released.
+    #[cfg(test)]
+    pub(crate) fn pause_refused_creates_before_removal(&self) -> PrePromotionPause {
+        let hook = Arc::new(PendingPromotionPreTurnHook::default());
+        *self
+            .refused_create_removal_hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&hook));
+        PrePromotionPause {
+            slot: Arc::clone(&self.refused_create_removal_hook),
+            hook,
+        }
+    }
+
+    /// Where a create whose first turn was refused for its level waits at
+    /// the pause of [`Self::pause_refused_creates_before_removal`].
+    #[cfg(test)]
+    pub(crate) async fn wait_refused_create_removal_hook(&self) {
+        Self::wait_pending_promotion_pre_turn_hook(&self.refused_create_removal_hook).await;
+    }
+
     /// How many `keep_alive` creates wait for a session's first build.
     #[cfg(test)]
     pub(crate) fn first_build_waiter_count_for_testing(&self) -> usize {
@@ -18471,6 +18503,20 @@ mod tests {
     // The module-level import is `mcp`-gated; tests use Duration in every
     // feature set (the governed JSONL lane builds without `mcp`).
     use std::time::Duration;
+
+    /// A runtime whose test seam is not set waits 30 seconds for a first
+    /// turn's build and asks again every 20 milliseconds. The reference and
+    /// the changelog give the 30 seconds, and the rows of that wait set both
+    /// numbers through the seam, so this row holds what a deployment gets.
+    #[tokio::test]
+    async fn a_first_turns_build_is_waited_for_thirty_seconds_asking_every_twenty_milliseconds() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let runtime = make_runtime(temp_factory(&temp), 4);
+        assert_eq!(
+            runtime.first_turn_build_wait(),
+            (Duration::from_secs(30), Duration::from_millis(20)),
+        );
+    }
 
     /// A wait a graceful stop ended by keeping the input queued for the next
     /// start answers what the generated wait-failure authority resolves, the

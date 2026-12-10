@@ -3386,7 +3386,8 @@ async fn a_panicking_settlement_task_frees_its_slot() {
 use crate::ops_lifecycle::{PersistedOpsSnapshot, RuntimeOpsLifecycleRegistry};
 use meerkat_core::ops::{OperationId, OperationResult};
 use meerkat_core::ops_lifecycle::{
-    OperationKind, OperationSource, OperationSpec, OperationStatus, OpsLifecycleRegistry,
+    OperationKind, OperationSource, OperationSpec, OperationStatus, OpsLifecycleError,
+    OpsLifecycleRegistry,
 };
 
 const AWAITED_JOB_REALM: &str = "predecessor-realm";
@@ -3487,90 +3488,62 @@ impl Host {
     }
 }
 
-/// A session awaits a detached job that still runs, and has no
-/// registration. A settlement loads it, so the settlement's internal
-/// registration holds the wait. The job ends, and its delivery is routed
-/// while that registration stands: it is handed the session's operations
-/// registry, as a delivery host is. The settlement finishes and removes its
-/// registration. A successor registers with an executor, and its registry
-/// stores an end of its own. Only then does the delivery tell the registry
-/// it was handed that the job ended.
-///
-/// The session's stored operations row is the successor's from its
-/// registration on: the end the successor stored is still in the row
-/// afterwards.
-#[tokio::test]
-async fn a_job_end_told_after_the_settlements_removal_keeps_the_successors_stored_end() {
-    let host = Host::head_canonical();
-    let session_id = SessionId::new();
-    let claim = host.claim(&session_id);
-    let awaited = host.leave_a_running_job_wait(&session_id).await;
+/// The ends a stored operations row holds, as operation ids.
+fn ends_of(stored: &PersistedOpsSnapshot) -> Vec<String> {
+    stored
+        .completion_entries
+        .iter()
+        .map(|entry| entry.operation_id.to_string())
+        .collect()
+}
 
-    // The settlement's internal registration is built from the stored row.
-    let mut lease = host
-        .machine
-        .begin_predecessor_settlement_before(&claim, deadline())
-        .await
-        .expect("the settlement begins");
-    host.machine
-        .end_predecessor_work_with_lease_before(&mut lease, deadline())
-        .await
-        .expect("the internal registration publishes");
-    assert!(lease.registered());
+/// What `registry` holds for `operation`.
+fn held_as(
+    registry: &RuntimeOpsLifecycleRegistry,
+    operation: &OperationId,
+) -> Option<OperationStatus> {
+    registry
+        .snapshot(operation)
+        .expect("the registry answers")
+        .map(|held| held.status)
+}
 
-    // The job's delivery is routed now: the registry of the session's
-    // registration, whichever it is, is what a delivery is handed.
-    let routed = host
-        .machine
-        .ops_lifecycle_registry(&session_id)
-        .await
-        .expect("the settlement's registration has an operations registry");
-    assert_eq!(
-        routed
-            .snapshot(&awaited)
-            .expect("the registry answers")
-            .map(|wait| wait.status),
-        Some(OperationStatus::Running),
-        "the settlement's registry holds the wait the predecessor left, still running"
-    );
+/// What the next start would hold for `operation`: the status in a registry
+/// recovered from the stored row.
+fn stored_as(stored: &PersistedOpsSnapshot, operation: &OperationId) -> Option<OperationStatus> {
+    let recovered = RuntimeOpsLifecycleRegistry::from_recovered(stored.clone())
+        .expect("the stored operations row recovers");
+    held_as(&recovered, operation)
+}
 
-    host.machine
-        .finish_predecessor_settlement_before(
-            lease,
-            Arc::new(RecordingPublisher::default()),
-            deadline(),
-        )
-        .await
-        .expect("the task finds every row closed and removes its registration");
-    assert!(!host.machine.contains_session(&session_id).await);
+/// What the rows below share. A session awaits a detached job that still
+/// runs, and has no registration. A settlement loads it, so the settlement's
+/// internal registration holds the wait. The job ends, and its delivery is
+/// routed while that registration stands: it is handed the session's
+/// operations registry, as a delivery host is. The settlement finishes and
+/// removes its registration. A successor registers with an executor, and its
+/// registry stores an end of its own. The delivery has not yet told the
+/// registry it was handed that the job ended.
+struct RoutedBeforeTheRemoval {
+    session_id: SessionId,
+    /// The wait on the detached job the predecessor left running.
+    awaited: OperationId,
+    /// The registry the delivery was handed: the removed registration's.
+    routed: Arc<RuntimeOpsLifecycleRegistry>,
+    /// The successor's registry.
+    successor: Arc<RuntimeOpsLifecycleRegistry>,
+    /// The operation the successor ended, and stored, before the late end.
+    own: OperationId,
+    /// The stored operations row before the delivery tells the job's end.
+    before: PersistedOpsSnapshot,
+}
 
-    // The successor: a registration with an executor, whose registry stores
-    // one end of its own.
-    Arc::new(host.machine.clone())
-        .ensure_session_with_executor(session_id.clone(), Box::new(IdleExecutor))
-        .await
-        .expect("the successor registers with its executor");
-    let successor = host
-        .machine
-        .ops_lifecycle_registry(&session_id)
-        .await
-        .expect("the successor has an operations registry");
-    assert!(
-        !Arc::ptr_eq(&routed, &successor),
-        "the successor's registry is its own, not the removed registration's"
-    );
-    let own = end_an_operation_of_its_own(&successor, &session_id);
-    let before = host.stored_operations(&session_id).await;
-    assert!(
-        holds_the_end_of(&before, &own),
-        "the successor's end is in the stored row before the delivery tells its end"
-    );
-    assert!(!holds_the_end_of(&before, &awaited));
-
-    // The delivery tells the registry it was handed that the job ended, as
-    // a delivery does for a job that succeeded.
-    let told = {
-        let awaited = awaited.clone();
+impl RoutedBeforeTheRemoval {
+    /// The delivery tells the registry it was handed that the job ended, as
+    /// a delivery does for a job that succeeded.
+    async fn tell_the_job_end(&self) -> Result<(), OpsLifecycleError> {
+        let routed = Arc::clone(&self.routed);
+        let awaited = self.awaited.clone();
         crate::tokio::time::timeout(
             BOUND,
             crate::tokio::task::spawn_blocking(move || {
@@ -3580,32 +3553,159 @@ async fn a_job_end_told_after_the_settlements_removal_keeps_the_successors_store
         .await
         .expect("the registry answers the delivery")
         .expect("the delivery's call returns")
-    };
+    }
+}
 
-    let after = host.stored_operations(&session_id).await;
-    let successors_wait = successor
-        .snapshot(&awaited)
-        .expect("the successor's registry answers")
-        .map(|wait| wait.status);
+impl Host {
+    async fn route_a_job_end_before_the_settlements_removal(&self) -> RoutedBeforeTheRemoval {
+        let session_id = SessionId::new();
+        let claim = self.claim(&session_id);
+        let awaited = self.leave_a_running_job_wait(&session_id).await;
+
+        // The settlement's internal registration is built from the stored
+        // row.
+        let mut lease = self
+            .machine
+            .begin_predecessor_settlement_before(&claim, deadline())
+            .await
+            .expect("the settlement begins");
+        self.machine
+            .end_predecessor_work_with_lease_before(&mut lease, deadline())
+            .await
+            .expect("the internal registration publishes");
+        assert!(lease.registered());
+
+        // The job's delivery is routed now: the registry of the session's
+        // registration, whichever it is, is what a delivery is handed.
+        let routed = self
+            .machine
+            .ops_lifecycle_registry(&session_id)
+            .await
+            .expect("the settlement's registration has an operations registry");
+        assert_eq!(
+            held_as(&routed, &awaited),
+            Some(OperationStatus::Running),
+            "the settlement's registry holds the wait the predecessor left, still running"
+        );
+
+        self.machine
+            .finish_predecessor_settlement_before(
+                lease,
+                Arc::new(RecordingPublisher::default()),
+                deadline(),
+            )
+            .await
+            .expect("the task finds every row closed and removes its registration");
+        assert!(!self.machine.contains_session(&session_id).await);
+
+        // The successor: a registration with an executor, whose registry
+        // stores one end of its own.
+        Arc::new(self.machine.clone())
+            .ensure_session_with_executor(session_id.clone(), Box::new(IdleExecutor))
+            .await
+            .expect("the successor registers with its executor");
+        let successor = self
+            .machine
+            .ops_lifecycle_registry(&session_id)
+            .await
+            .expect("the successor has an operations registry");
+        assert!(
+            !Arc::ptr_eq(&routed, &successor),
+            "the successor's registry is its own, not the removed registration's"
+        );
+        let own = end_an_operation_of_its_own(&successor, &session_id);
+        let before = self.stored_operations(&session_id).await;
+        assert!(
+            holds_the_end_of(&before, &own),
+            "the successor's end is in the stored row before the delivery tells its end"
+        );
+        assert!(!holds_the_end_of(&before, &awaited));
+        RoutedBeforeTheRemoval {
+            session_id,
+            awaited,
+            routed,
+            successor,
+            own,
+            before,
+        }
+    }
+}
+
+/// The session's stored operations row is the successor's from its
+/// registration on. When the delivery then tells the registry it was handed
+/// that the job ended, the end the successor stored is still in the row.
+#[tokio::test]
+async fn a_job_end_told_after_the_settlements_removal_keeps_the_successors_stored_end() {
+    let host = Host::head_canonical();
+    let staged = host.route_a_job_end_before_the_settlements_removal().await;
+    let (awaited, own) = (&staged.awaited, &staged.own);
+
+    let told = staged.tell_the_job_end().await;
+
+    let after = host.stored_operations(&staged.session_id).await;
     assert!(
-        holds_the_end_of(&after, &own),
+        holds_the_end_of(&after, own),
         "the end the successor stored is gone from the session's operations row. The registry of \
          the removed registration answered the delivery {told:?}. The row now holds the ends of \
          {:?} (the awaited job's wait is {awaited}, the successor's own operation {own}) and the \
-         operations {:?}. The successor's own registry holds the awaited wait as \
-         {successors_wait:?}. The row's epoch was {:?} before the delivery's call and is {:?} \
-         after it",
-        after
-            .completion_entries
-            .iter()
-            .map(|entry| entry.operation_id.to_string())
-            .collect::<Vec<_>>(),
+         operations {:?}. The successor's own registry holds the awaited wait as {:?}. The row's \
+         epoch was {:?} before the delivery's call and is {:?} after it",
+        ends_of(&after),
         after
             .operation_specs
             .keys()
             .map(ToString::to_string)
             .collect::<Vec<_>>(),
-        before.epoch_id,
+        held_as(&staged.successor, awaited),
+        staged.before.epoch_id,
         after.epoch_id,
+    );
+}
+
+/// An end the delivery was answered for is not lost. The delivery tells the
+/// registry it was handed that the job ended; then the successor's registry
+/// stores its next end. If the delivery's call was answered `Ok`, the job's
+/// end is still in the session's stored operations row afterwards. If the
+/// call was refused, nothing was acknowledged: the stored row and the
+/// successor's registry agree that the wait still runs, so a delivery routed
+/// again finds it.
+#[tokio::test]
+async fn a_job_end_answered_after_the_settlements_removal_outlasts_the_successors_next_end() {
+    let host = Host::head_canonical();
+    let staged = host.route_a_job_end_before_the_settlements_removal().await;
+    let (awaited, own) = (&staged.awaited, &staged.own);
+
+    let told = staged.tell_the_job_end().await;
+    let after_the_call = host.stored_operations(&staged.session_id).await;
+
+    // The successor's registry stores its next end.
+    let next = end_an_operation_of_its_own(&staged.successor, &staged.session_id);
+    let after = host.stored_operations(&staged.session_id).await;
+    let live = held_as(&staged.successor, awaited);
+    let stored = stored_as(&after, awaited);
+
+    if let Err(refused) = &told {
+        assert!(
+            !holds_the_end_of(&after_the_call, awaited)
+                && live == Some(OperationStatus::Running)
+                && stored == live,
+            "the delivery's call was refused ({refused:?}), so the wait still runs for a delivery \
+             routed again; the row held the job's end right after the call: {}, the successor's \
+             registry holds the wait as {live:?} and the stored row as {stored:?}",
+            holds_the_end_of(&after_the_call, awaited),
+        );
+        return;
+    }
+    assert!(
+        holds_the_end_of(&after, awaited),
+        "the delivery was answered {told:?} for the job's end, and the end is gone from the \
+         session's operations row. Right after the call the row held it: {}. After the \
+         successor's next end the row holds the ends of {:?} (the awaited job's wait is \
+         {awaited}, the successor's operations {own} and {next}). For the wait, the successor's \
+         own registry holds {live:?}, the stored row holds {stored:?}, and the removed \
+         registration's registry holds {:?}",
+        holds_the_end_of(&after_the_call, awaited),
+        ends_of(&after),
+        held_as(&staged.routed, awaited),
     );
 }

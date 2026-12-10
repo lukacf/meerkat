@@ -96,6 +96,26 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # The tar headers as an archive holds them: name, type and size of
+          # each. The system tar's own listing does not show an AppleDouble
+          # member apart from the file it belongs to.
+          tar_members() {
+            python3 - "$1" <<'PY'
+          import gzip
+          import sys
+
+          data = gzip.open(sys.argv[1]).read()
+          offset = 0
+          seen = []
+          while data[offset : offset + 512].strip(b"\0"):
+              header = data[offset : offset + 512]
+              name = header[:100].split(b"\0", 1)[0].decode("utf-8", "replace")
+              size = int(header[124:136].strip(b"\0 ") or b"0", 8)
+              seen.append(f"{name!r} type {header[156:157].decode('latin-1')!r} {size} bytes")
+              offset += 512 + -(-size // 512) * 512
+          print("; ".join(seen))
+          PY
+          }
           work="$(mktemp -d)"
           mkdir -p "${work}/stage" "${work}/plain" "${work}/dist"
           printf 'packed on a macOS runner\n' > "${work}/stage/rkat-rpc"
@@ -107,12 +127,12 @@ jobs:
           [[ -n "${version}" ]] || { echo "workspace version not found" >&2; exit 1; }
           asset="rkat-rpc-${version}-aarch64-apple-darwin.tar.gz"
           tar -czf "${work}/plain/${asset}" -C "${work}/stage" rkat-rpc
-          members="$(tar -tzf "${work}/plain/${asset}" | tr '\n' ' ')"
+          members="$(tar_members "${work}/plain/${asset}")"
           if python3 scripts/check-release-archive-shape "${work}/plain/${asset}"; then
-            echo "::notice::plain tar on this image packed an archive the SDKs install from (members: ${members})"
+            echo "::notice::plain tar on this image packed an archive the SDKs install from (tar headers: ${members})"
           else
-            echo "::notice::plain tar on this image packed an archive the SDKs refuse (members: ${members})"
+            echo "::notice::plain tar on this image packed an archive the SDKs refuse (tar headers: ${members})"
           fi
           scripts/release-pack-archive "${work}/dist/${asset}" "${work}/stage" rkat-rpc
-          echo "release-pack-archive packed: $(tar -tzf "${work}/dist/${asset}" | tr '\n' ' ')"
+          echo "release-pack-archive packed: $(tar_members "${work}/dist/${asset}")"
           python3 scripts/check-release-archive-shape "${work}/dist/${asset}"

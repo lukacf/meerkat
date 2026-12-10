@@ -369,7 +369,17 @@ them.
   variable and on the runner's own search path, that a publisher's steps
   before its read are the ones the check holds by name, and that no
   archive is written again after its read by `tar` in any spelling or by
-  `zip`. The release guide lists what a pass of the check does not say.
+  `zip`. Where a list of what to refuse kept growing, the check holds a
+  list of what is there: a publisher's job keys (no container, service,
+  matrix or job-level `env`) and its runner, the names under the
+  workflow's own `env`, and a publisher's steps after its upload as well as
+  before its read; a step, a key or a name added to the workflow is added
+  to the check's list in the same change. It also refuses a job whose keys
+  do not stand at column 4, an input under `with` that is not in lower
+  case, a job that calls a reusable workflow of another repository, and, in
+  the jobs that pack or publish, bash's `BASH_FUNC_` functions, `SHELLOPTS`
+  and `BASHOPTS` and the loader's `LD_*` and `DYLD_*` variables. The
+  release guide lists what a pass of the check does not say.
 
 - Canonical TLC exclusivity checks evaluate proved guard prefixes before
   unrelated bindings and order independent inputs by first guard use. The

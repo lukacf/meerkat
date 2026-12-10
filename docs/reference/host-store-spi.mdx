@@ -1109,7 +1109,7 @@ realm, which starts empty:
 A process that stopped also acquires the fence again on its own handle, as
 Core's writer does after a failed renew: a handle keeps nothing it listed
 under one grant for the next. The chapter kills a process by dropping its
-handle, with any commit it has in flight. On main after 0.9.21 the chapter
+handle, with any commit it has in flight. In 0.9.22 the chapter
 also polls one exclusive acquire once. If it is pending, the chapter drops it
 and later acquires again on the same handle, as Core does after a timeout.
 It does the same once more at each further point your factory names

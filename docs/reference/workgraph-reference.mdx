@@ -2366,7 +2366,7 @@ operation.
 The Memory store and the SQLite store serve orders. A store that does not
 answers every order tool `capability_unavailable`.
 
-On main after 0.9.21, a SQLite list that names a party filters candidate
+In 0.9.22, a SQLite list that names a party filters candidate
 orders before decoding them. The decoded parties still decide which orders
 match; visibility and stored data are unchanged. An incompatible order
 that the filter excludes cannot break the list. Errors in candidate rows,
@@ -3536,7 +3536,7 @@ get, pending, accept, decline, close and list for orders, plus
 is not enough. A host callback with the same name as a missing native tool
 does not substitute for it.
 
-On main after 0.9.21 the model must also be shown at least one of the nine
+In 0.9.22 the model must also be shown at least one of the nine
 order tools. Two facts of the build are read for that:
 
 - **The build's own tool policy.** A profile's `tools.deny` or a launch's
@@ -3556,7 +3556,7 @@ has none of them. A build that mounts the eight tools named above and shows
 the model at least one of the nine is matched as before, and its session is
 told as the rest of this section says.
 
-Version 5 of the skill (on main after 0.9.21) bounds repeated reads. An offerer reads its
+Version 5 of the skill (in 0.9.22) bounds repeated reads. An offerer reads its
 order again when it is told of it or asked about it. An acceptor reads the
 offers made to it (`workgraph_order_pending`) once when its turn begins and
 when a party tells it of an order. Neither read is made in a loop: an offer

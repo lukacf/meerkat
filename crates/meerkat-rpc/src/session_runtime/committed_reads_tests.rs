@@ -20,6 +20,11 @@
 //! tail is a separate row and the committed document never moves, so nothing
 //! conflicts and the operation answers as it did before rounds were
 //! committed. The HeadCanonical row pins the same exact answer.
+//!
+//! The last rows stand over a host store realm instead. The host keeps the
+//! batch of a save, or refuses one, and the reads a client makes of one
+//! session answer the committed state meanwhile: they wait for no save, and
+//! a session beside a refused one still answers.
 
 use super::*;
 use meerkat_client::{LlmDoneOutcome, LlmEvent, LlmRequest};
@@ -358,6 +363,11 @@ impl HeldRun {
         } else {
             whole_blob_runtime(root.path())
         };
+        Self::start_on(root, runtime).await
+    }
+
+    /// [`Self::start`] on a runtime the caller composed over `root`.
+    async fn start_on(root: tempfile::TempDir, runtime: Arc<SessionRuntime>) -> Self {
         let model = ScriptedModel::new([Step::Text("first answer"), Step::Tool, Step::Held]);
         let build_config = AgentBuildConfig {
             llm_client_override: Some(model.clone()),
@@ -946,4 +956,562 @@ async fn a_graceful_shutdown_keeps_a_turn_sent_after_the_first_turns_round_commi
 #[tokio::test(flavor = "multi_thread")]
 async fn a_graceful_shutdown_keeps_a_turn_sent_after_a_later_turns_round_commit_head_canonical() {
     a_graceful_shutdown_keeps_a_turn_sent_after_a_round_commit(true).await;
+}
+
+// ---------------------------------------------------------------------------
+// A run whose save the host store keeps
+// ---------------------------------------------------------------------------
+
+/// A host store that keeps a save's batch for as long as it is told to: a
+/// commit that arrives meanwhile is counted and answers once the host lets
+/// it go, as a slow store answers late. It can also refuse one batch. It
+/// keeps nothing, so a row that uses it never reopens its realm.
+struct HoldingHost {
+    holding: AtomicBool,
+    held: AtomicUsize,
+    go: Semaphore,
+    refusing: AtomicBool,
+}
+
+impl HoldingHost {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            holding: AtomicBool::new(false),
+            held: AtomicUsize::new(0),
+            go: Semaphore::new(0),
+            refusing: AtomicBool::new(false),
+        })
+    }
+
+    /// Refuse the next batch that arrives: it does not land, and the store
+    /// call that sent it fails.
+    fn refuse_the_next_batch(&self) {
+        self.refusing.store(true, Ordering::SeqCst);
+    }
+
+    /// Keep every batch that arrives from now on.
+    fn hold(&self) {
+        self.holding.store(true, Ordering::SeqCst);
+    }
+
+    /// Let one kept batch land. The next batch to arrive is kept again.
+    fn let_one_go(&self) {
+        self.go.add_permits(1);
+    }
+
+    /// Let every kept batch land, and every later one.
+    fn let_go(&self) {
+        self.holding.store(false, Ordering::SeqCst);
+        self.go.close();
+    }
+
+    /// How many batches the host has kept so far.
+    fn held(&self) -> usize {
+        self.held.load(Ordering::SeqCst)
+    }
+
+    /// Wait until the host has kept more than `seen` batches. `false` when
+    /// `turn` ended first: it makes no further save.
+    async fn keeps_another<T>(&self, seen: usize, turn: &tokio::task::JoinHandle<T>) -> bool {
+        let deadline = tokio::time::Instant::now() + DEADLINE;
+        loop {
+            if self.held() > seen {
+                return true;
+            }
+            if turn.is_finished() {
+                return false;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the turn neither saves nor ends"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl meerkat_core::host_store::HostStore for HoldingHost {
+    async fn acquire_fence(
+        &self,
+        _mode: meerkat_core::host_store::AcquireMode,
+    ) -> Result<meerkat_core::host_store::FenceGrant, meerkat_core::host_store::HostStoreError>
+    {
+        Ok(meerkat_core::host_store::FenceGrant {
+            token: meerkat_core::host_store::FenceToken::new(1),
+            superseded_lease: Duration::ZERO,
+        })
+    }
+
+    async fn renew_fence(
+        &self,
+        _token: meerkat_core::host_store::FenceToken,
+    ) -> Result<(), meerkat_core::host_store::HostStoreError> {
+        Ok(())
+    }
+
+    fn fence_timing(&self) -> meerkat_core::host_store::FenceTiming {
+        meerkat_core::host_store::FenceTiming::default()
+    }
+
+    async fn load_head(
+        &self,
+        _scope: &meerkat_core::host_store::ScopeRef,
+    ) -> Result<
+        Option<meerkat_core::host_store::VersionedHead>,
+        meerkat_core::host_store::HostStoreError,
+    > {
+        Ok(None)
+    }
+
+    async fn list_heads(
+        &self,
+        _kind: meerkat_core::host_store::ScopeKind,
+        _after: Option<&meerkat_core::host_store::ScopeName>,
+        _limit: usize,
+    ) -> Result<meerkat_core::host_store::HeadPage, meerkat_core::host_store::HostStoreError> {
+        Ok(meerkat_core::host_store::HeadPage::new(Vec::new(), None))
+    }
+
+    async fn read_rows(
+        &self,
+        _scope: &meerkat_core::host_store::ScopeRef,
+        _from: meerkat_core::host_store::RowIndex,
+        _limit: usize,
+    ) -> Result<Vec<meerkat_core::host_store::Row>, meerkat_core::host_store::HostStoreError> {
+        Ok(Vec::new())
+    }
+
+    async fn commit(
+        &self,
+        _batch: &meerkat_core::host_store::CommitBatch,
+    ) -> Result<(), meerkat_core::host_store::HostStoreError> {
+        if self.refusing.swap(false, Ordering::SeqCst) {
+            return Err(meerkat_core::host_store::HostStoreError::Invalid(
+                "the row's host refuses this batch".into(),
+            ));
+        }
+        if self.holding.load(Ordering::SeqCst) {
+            self.held.fetch_add(1, Ordering::SeqCst);
+            // A closed gate lets every batch go.
+            if let Ok(permit) = self.go.acquire().await {
+                permit.forget();
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The JSON-RPC surface over a host store realm whose host can keep a batch:
+/// the session runtime and its router. The realm is composed as the stock
+/// provider composes a host store realm: the session slot reads through the
+/// runtime store.
+struct HostStoreSurface {
+    host: Arc<HoldingHost>,
+    runtime: Arc<SessionRuntime>,
+    router: crate::router::MethodRouter,
+}
+
+impl HostStoreSurface {
+    async fn open(root: &std::path::Path) -> Self {
+        use meerkat_runtime::store::spi::{
+            SpiRealm, SpiRealmConfig, SpiRuntimeStore, SpiSessionStore,
+        };
+
+        let host = HoldingHost::new();
+        let realm = SpiRealm::open(
+            Arc::clone(&host) as Arc<dyn meerkat_core::host_store::HostStore>,
+            SpiRealmConfig::default(),
+        )
+        .await
+        .expect("the realm opens");
+        let spi = Arc::new(
+            SpiRuntimeStore::open(realm)
+                .await
+                .expect("the runtime store opens"),
+        );
+        let store: Arc<dyn meerkat::SessionStore> =
+            Arc::new(SpiSessionStore::new(Arc::clone(&spi)));
+        let runtime_store: Arc<dyn meerkat_runtime::RuntimeStore> = spi;
+        let blob_store: Arc<dyn meerkat_core::BlobStore> =
+            Arc::new(meerkat_store::MemoryBlobStore::new());
+        let runtime = Arc::new(
+            SessionRuntime::new(
+                AgentFactory::new(root.join("agent-sessions")),
+                Config::default(),
+                10,
+                meerkat::PersistenceBundle::new(store, runtime_store, blob_store)
+                    .expect("construct runtime authority"),
+                crate::router::NotificationSink::noop(),
+            )
+            .expect("compose the RPC session runtime"),
+        );
+        let config_store: Arc<dyn ConfigStore> = Arc::new(meerkat_core::MemoryConfigStore::new(
+            Config::default(),
+            meerkat_models::canonical(),
+        ));
+        runtime.set_config_runtime(Arc::new(meerkat_core::ConfigRuntime::new(
+            Arc::clone(&config_store),
+            root.join("config_state.json"),
+        )));
+        let router = crate::router::MethodRouter::new(
+            Arc::clone(&runtime),
+            config_store,
+            crate::router::NotificationSink::noop(),
+        )
+        .expect("compose the router");
+        Self {
+            host,
+            runtime,
+            router,
+        }
+    }
+}
+
+/// The methods a client reads one session with, each with its parameters.
+fn session_read_requests(id: &SessionId) -> [(&'static str, serde_json::Value); 4] {
+    let id = id.to_string();
+    [
+        ("session/read", serde_json::json!({ "session_id": id })),
+        ("session/history", serde_json::json!({ "session_id": id })),
+        (
+            "session/transcript_revision",
+            serde_json::json!({ "session_id": id, "revision": "current" }),
+        ),
+        (
+            "session/instruction_activations",
+            serde_json::json!({ "session_id": id }),
+        ),
+    ]
+}
+
+/// What each method of [`session_read_requests`] answers through `router`,
+/// as a client receives it: its result, its error, or `None` when it did not
+/// answer within [`MID_RUN_BOUND`].
+async fn session_reads(
+    router: &crate::router::MethodRouter,
+    id: &SessionId,
+) -> BTreeMap<&'static str, Option<serde_json::Value>> {
+    let mut reads = BTreeMap::new();
+    for (method, params) in session_read_requests(id) {
+        let request = crate::protocol::RpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(crate::protocol::RpcId::Num(1)),
+            method: method.to_string(),
+            params: Some(serde_json::value::to_raw_value(&params).expect("the parameters")),
+        };
+        let answer = tokio::time::timeout(MID_RUN_BOUND, router.dispatch(request))
+            .await
+            .ok()
+            .map(|response| {
+                let response = response.expect("a request with an id is answered");
+                match (&response.result, &response.error) {
+                    (Some(result), None) => {
+                        serde_json::from_str(result.get()).expect("the result is JSON")
+                    }
+                    (_, error) => serde_json::json!({ "error": format!("{error:?}") }),
+                }
+            });
+        reads.insert(method, answer);
+    }
+    reads
+}
+
+/// The methods of `reads` that did not answer.
+fn unanswered(reads: &BTreeMap<&'static str, Option<serde_json::Value>>) -> Vec<&'static str> {
+    reads
+        .iter()
+        .filter(|(_, answer)| answer.is_none())
+        .map(|(method, _)| *method)
+        .collect()
+}
+
+/// How many messages `session/history` answered in `reads`.
+fn history_count(reads: &BTreeMap<&'static str, Option<serde_json::Value>>) -> u64 {
+    reads["session/history"]
+        .as_ref()
+        .and_then(|history| history["message_count"].as_u64())
+        .unwrap_or_else(|| panic!("session/history answers a message count: {reads:?}"))
+}
+
+/// The reads a JSON-RPC client makes of one session, while the host store
+/// keeps the batch of a save of that session's run. Over a host store a save
+/// changes the adapter's memory first and holds the session until its batch
+/// settled; the run here has committed one round, its model answered, and
+/// the host keeps its next save. `session/read`, `session/history`, the
+/// current transcript revision and the instruction activations each answer
+/// while the host still keeps that batch, and answer what they answered
+/// before it arrived: the committed state, nothing of the save. Once the
+/// host lets go the run completes and the reads show its turn.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_clients_reads_of_a_session_answer_while_the_host_store_keeps_its_runs_save() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let surface = HostStoreSurface::open(root.path()).await;
+
+    // One completed turn, then a run whose first round is committed and whose
+    // second model call waits for the row.
+    let held = HeldRun::start_on(root, Arc::clone(&surface.runtime)).await;
+    let before = session_reads(&surface.router, &held.session_id).await;
+    assert_eq!(
+        unanswered(&before),
+        Vec::<&str>::new(),
+        "no save is with the host yet"
+    );
+    assert_eq!(
+        history_count(&before),
+        held.committed_before as u64,
+        "mid-run the history is the committed snapshot: {before:?}"
+    );
+
+    // The run's next save stays with the host.
+    surface.host.hold();
+    held.model.release();
+    assert!(
+        surface.host.keeps_another(0, &held.turn).await,
+        "the run's save reaches the host"
+    );
+    let during = session_reads(&surface.router, &held.session_id).await;
+    assert!(
+        !held.turn.is_finished(),
+        "the host still keeps the batch of the run's save"
+    );
+    assert_eq!(
+        unanswered(&during),
+        Vec::<&str>::new(),
+        "these reads of the session waited for its run's save"
+    );
+    assert_eq!(
+        during, before,
+        "the reads answer the committed state, nothing of the save the host keeps"
+    );
+
+    surface.host.let_go();
+    let held = held.completes().await;
+    let after = session_reads(&surface.router, &held.session_id).await;
+    assert_eq!(unanswered(&after), Vec::<&str>::new());
+    assert!(
+        history_count(&after) > held.committed_before as u64,
+        "the run's turn shows once its saves landed: {after:?}"
+    );
+    assert_eq!(
+        after["session/read"]
+            .as_ref()
+            .and_then(|info| info["message_count"].as_u64()),
+        Some(history_count(&after)),
+        "session/read shows the completed turn: {after:?}"
+    );
+}
+
+/// A client's reads of a session during every save of one of its turns. The
+/// host keeps each batch the turn sends, one after the other (the admission
+/// of its input, the commit that records the run, its rounds, its boundary,
+/// the commit that records the session idle again), and at each the row
+/// reads the session as a client does. Every read answers while the host
+/// keeps the batch, whichever save it is.
+///
+/// The status `session/read` reports is the committed one, so it can be one
+/// save behind the turn: idle while the commit that records the run is with
+/// the host, running while the one that records the session idle again is.
+/// It never goes back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_clients_reads_of_a_session_answer_during_every_save_of_its_turn() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let surface = HostStoreSurface::open(root.path()).await;
+    let model = ScriptedModel::new([
+        Step::Text("first answer"),
+        Step::Tool,
+        Step::Text("second answer"),
+    ]);
+    let session_id = surface
+        .runtime
+        .create_session(
+            AgentBuildConfig {
+                llm_client_override: Some(model),
+                ..AgentBuildConfig::new(MODEL)
+            },
+            None,
+            None,
+            Vec::new(),
+        )
+        .await
+        .expect("create the session");
+    let first = run_turn(&surface.runtime, &session_id, "first")
+        .await
+        .expect("the first turn completes");
+    assert_eq!(first.text, "first answer");
+    let before = session_reads(&surface.router, &session_id).await;
+    assert_eq!(unanswered(&before), Vec::<&str>::new());
+
+    surface.host.hold();
+    let mut turn = tokio::spawn({
+        let runtime = Arc::clone(&surface.runtime);
+        let session_id = session_id.clone();
+        async move { run_turn(&runtime, &session_id, "second").await }
+    });
+    let mut saves = 0;
+    let mut running = Vec::new();
+    while surface.host.keeps_another(saves, &turn).await {
+        saves += 1;
+        let during = session_reads(&surface.router, &session_id).await;
+        assert_eq!(
+            unanswered(&during),
+            Vec::<&str>::new(),
+            "these reads of the session waited for save {saves} of its turn"
+        );
+        running.push(
+            during["session/read"]
+                .as_ref()
+                .and_then(|info| info["is_active"].as_bool())
+                .unwrap_or_else(|| panic!("session/read reports a status: {during:?}")),
+        );
+        surface.host.let_one_go();
+    }
+    let result = tokio::time::timeout(DEADLINE, &mut turn)
+        .await
+        .expect("the turn ends")
+        .expect("turn task")
+        .expect("the turn completes");
+    assert_eq!(result.text, "second answer");
+    surface.host.let_go();
+
+    eprintln!(
+        "session/read reported the session running at the {saves} saves of its turn: {running:?}"
+    );
+    assert!(saves >= 3, "a turn makes several saves: {saves}");
+    let mut phases = running.clone();
+    phases.dedup();
+    assert!(
+        phases == [false, true] || phases == [false, true, false],
+        "the reported status goes from idle to running and back at most once: {running:?}"
+    );
+    let after = session_reads(&surface.router, &session_id).await;
+    assert_eq!(unanswered(&after), Vec::<&str>::new());
+    assert!(
+        history_count(&after) > history_count(&before),
+        "the turn shows once its saves landed: {after:?}"
+    );
+}
+
+/// A labelled session of `runtime` with one completed turn.
+async fn one_turn_session(runtime: &Arc<SessionRuntime>) -> SessionId {
+    let model = ScriptedModel::new([Step::Text("an answer")]);
+    let session_id = runtime
+        .create_session(
+            AgentBuildConfig {
+                llm_client_override: Some(model),
+                ..AgentBuildConfig::new(MODEL)
+            },
+            Some(BTreeMap::from([(
+                "kept".to_string(),
+                "in the summary".to_string(),
+            )])),
+            None,
+            Vec::new(),
+        )
+        .await
+        .expect("create the session");
+    run_turn(runtime, &session_id, "a question")
+        .await
+        .expect("the turn completes");
+    session_id
+}
+
+// ---------------------------------------------------------------------------
+// A session beside one whose save the host refused
+// ---------------------------------------------------------------------------
+
+/// What a client receives for one request through `router`: its result, or
+/// its error as text under `error`.
+async fn answer_to(
+    router: &crate::router::MethodRouter,
+    method: &str,
+    params: serde_json::Value,
+) -> serde_json::Value {
+    let request = crate::protocol::RpcRequest {
+        jsonrpc: "2.0".to_string(),
+        id: Some(crate::protocol::RpcId::Num(1)),
+        method: method.to_string(),
+        params: Some(serde_json::value::to_raw_value(&params).expect("the parameters")),
+    };
+    let response = tokio::time::timeout(DEADLINE, router.dispatch(request))
+        .await
+        .expect("the request is answered")
+        .expect("a request with an id is answered");
+    match (&response.result, &response.error) {
+        (Some(result), None) => serde_json::from_str(result.get()).expect("the result is JSON"),
+        (_, error) => serde_json::json!({ "error": format!("{error:?}") }),
+    }
+}
+
+/// A session beside one whose save failed. The host refuses one batch of a
+/// turn of one session, so that session's scope refuses every call until
+/// the realm is reopened. A client still reads another session of the realm:
+/// `session/read`, its history, its current revision and its instruction
+/// activations answer what they answered before. The refused session's
+/// `session/read` answers no result, and `session/list`, which answers for
+/// every session of the realm, refuses while one of them does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_reads_a_session_beside_one_whose_save_the_host_refused() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let surface = HostStoreSurface::open(root.path()).await;
+    let beside = one_turn_session(&surface.runtime).await;
+    let refused = one_turn_session(&surface.runtime).await;
+    let before = session_reads(&surface.router, &beside).await;
+    assert_eq!(unanswered(&before), Vec::<&str>::new());
+    assert!(
+        before.values().all(|answer| answer
+            .as_ref()
+            .is_some_and(|answer| answer.get("error").is_none())),
+        "every read of the session answers a result: {before:?}"
+    );
+
+    surface.host.refuse_the_next_batch();
+    let turn = tokio::time::timeout(
+        DEADLINE,
+        run_turn(
+            &surface.runtime,
+            &refused,
+            "a turn whose save the host refuses",
+        ),
+    )
+    .await
+    .expect("the turn ends");
+    assert!(turn.is_err(), "the turn's save failed: {turn:?}");
+    let refusal = surface
+        .runtime
+        .service
+        .runtime_store()
+        .load_runtime_session_catalog_entry(&meerkat_runtime::LogicalRuntimeId::for_session(
+            &refused,
+        ))
+        .await
+        .expect_err("the refused session's scope refuses its calls");
+    assert!(
+        matches!(
+            refusal,
+            meerkat_runtime::RuntimeStoreError::ScopeRefused { .. }
+        ),
+        "{refusal:?}"
+    );
+
+    let after = session_reads(&surface.router, &beside).await;
+    assert_eq!(
+        after, before,
+        "the reads of a session beside a refused one answer as before"
+    );
+    let of_the_refused = answer_to(
+        &surface.router,
+        "session/read",
+        serde_json::json!({ "session_id": refused.to_string() }),
+    )
+    .await;
+    assert!(
+        of_the_refused.get("error").is_some(),
+        "the refused session answers no result: {of_the_refused:?}"
+    );
+    let listing = answer_to(&surface.router, "session/list", serde_json::json!({})).await;
+    assert!(
+        listing.get("error").is_some(),
+        "the listing answers for every session, and refuses while one does: {listing:?}"
+    );
 }

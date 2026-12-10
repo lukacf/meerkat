@@ -225,6 +225,13 @@ them.
 
 ### Changed
 
+- The private TLC exclusivity renderer now selects one in-domain representative
+  for each payload binding proved unused by the complete generated transition
+  and competing guards. Unproved domains retain full enumeration. Distinct states,
+  the successor relation, and the presence of evaluation errors are preserved;
+  generated-state counts may shrink, and the first error among invalid tuples
+  may be reported in a different order.
+
 - The Ci transition-exclusivity audit limits MeerkatMachine's empty pair
   domains to 81 and neither-seen pairs to 6, using the completed Ci census.
   Deep limits remain unchanged.

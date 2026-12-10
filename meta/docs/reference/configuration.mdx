@@ -544,6 +544,38 @@ It creates no session: `meta/spawn_member`, `meta/ensure_member`,
 refused with `-32047` `candidate_launch`, so no new session's turn can reach a
 held member.
 
+It creates no mob either. The methods that change the mobs of the host
+(`meta/mobs/create`, `meta/mobs/redefine`, `meta/mobs/lifecycle` and
+`meta/mobs/destroy`) are refused with `-32047` `candidate_launch`, and below
+the RPC surface the agent mob tools of a candidate launch refuse every create,
+whoever asks: a host that calls them itself, a member's `mob_create`, the
+implicit mob of a delegation and the mob of a temporary council. The refusal
+comes before anything of the mob exists (no mob store is made and Meta records
+nothing of the create), and it is the mob tools' own create refusal
+(`mob_create_refused`), with a reason that names the candidate launch.
+
+A host that builds the runtime in Rust meets the same below the RPC surface.
+`UnifiedRuntime::spawn`, `spawn_many` for a list that names a member, and
+`rediscover` on a launch with a discovery are refused before anything of the
+member exists and before the mob is reset, with a refusal that
+`MobRuntimeError::is_candidate_launch_refusal` recognizes and a reason that
+names the candidate launch; and a candidate launch does not ask its
+`Discovery` at its start (a `candidate launch census` WARN says that the
+discovery is left to the authoritative launch). This matters where the stored
+mob is running, as in the store of a process that was killed or in a copy of
+a live state directory: there the mob itself admits a spawn. Over a mob that
+a shutdown stopped, the mob refuses a spawn by its phase.
+
+Three calls of a Rust host stay outside these refusals. A spawn through
+Core's own handle of the mob (`UnifiedRuntime::mob_handle`,
+`MobRuntime::handle`) is answered by the mob alone, which admits it where the
+stored mob is running; a member spawned that way takes turns, and its agent
+mob tools are the only ones that run under a candidate, because the run
+starts of every stored session stay held. `UnifiedRuntime::spawn_member`
+starts a configured module's process as on any launch. And a temporary
+council that a host starts itself is refused where it creates its mob, after
+its own record was written to the council store.
+
 A candidate changes no stored member: its roster pass retires and respawns
 none (a member its roster no longer lists, or lists under another profile,
 stays as stored, and the pass logs at WARN, as `candidate launch roster
@@ -690,12 +722,12 @@ answers.
   `not opened for tool bundles: candidate launch`, and a `candidate launch
   census` WARN says so. A candidate therefore does not find out whether the
   document store can be opened: a store that cannot be opened, or one a
-  later release must step, meets the authoritative launch. A mob create that
-  the extension checks is refused in such a launch, because the check asks
-  the document store whether a document names the id. What remains is the
-  read every launch makes of a document store that is there: its schema
-  ledger, at startup, through read-only connections, which tells a
-  predecessor's store apart and leaves the store's `-shm` and `-wal` files
+  later release must step, meets the authoritative launch. A mob create is
+  refused in such a launch before the extension's check is asked, as every
+  create under a candidate launch is (see Sessions and members). What
+  remains is the read every launch makes of a document store that is there:
+  its schema ledger, at startup, through read-only connections, which tells
+  a predecessor's store apart and leaves the store's `-shm` and `-wal` files
   beside it. (A candidate has tool bundles only: the builder refuses a
   supplied mob spec, which is what makes a launch a candidate, together with
   an MCP document binding, a storage provider or a host store realm.)

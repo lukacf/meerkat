@@ -298,10 +298,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     `unverified` with the backend
     `not opened for tool bundles: candidate launch`, and a
     `candidate launch census` warning says the same.
-  - A mob create that the extension checks is refused under such a
-    candidate, because the check asks the document store whether a document
-    names the id. Until now the candidate admitted the create, made the
-    child mob's store and recorded the child's holder.
+  - A mob create is refused under such a candidate before the extension's
+    check is asked, as every create under a candidate launch is (the next
+    entry). Until now the candidate admitted the create, made the child
+    mob's store and recorded the child's holder.
   - The authoritative launch is unchanged: it opens the store, makes it
     where there is none, and records the holders a candidate left
     unrecorded.
@@ -315,6 +315,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   - A limit: a candidate does not find out whether the document store can
     be opened. A store that cannot be opened, or one a later release must
     step, meets the authoritative launch, not the candidate.
+- A candidate launch creates no mob and spawns no member below the RPC
+  surface either. Over RPC a candidate already refused the methods that do
+  (`meta/mobs/create`, `meta/spawn_member`, `meta/rediscover` and the others
+  of their families), so this concerns a host that builds the runtime in Rust
+  and what runs under it.
+  - Creates. Its agent mob tools refuse every create, whoever asks (a host
+    that calls them itself, a member's `mob_create`, the implicit mob of a
+    delegation, the mob of a temporary council), before anything of the mob
+    exists, with the mob tools' create refusal (`mob_create_refused`) and a
+    reason that names the candidate launch. Until now such a create was
+    admitted: the candidate made the child mob's store and its records in
+    the state directory it is meant to leave as it found it. Where the host
+    keeps something under the id that a create must release first (a
+    schedule that names an earlier mob of the id), the create was refused
+    before too, in the words of the failed release; the candidate's own
+    refusal now comes before the release is asked.
+  - Spawns. `UnifiedRuntime::spawn`, `spawn_many` for a list that names a
+    member, and `rediscover` on a launch with a discovery are refused before
+    anything of the member exists and before the mob is reset. The refusal
+    names the candidate launch, and the new
+    `MobRuntimeError::is_candidate_launch_refusal` recognizes it. Until now
+    these were admitted where the stored mob was running (the store of a
+    process that was killed, a copy of a live state directory): the member
+    was journalled, its session was made, a turn the host asked of it ran,
+    and a rediscover reset the stored mob and spawned again. Over a mob that
+    a shutdown stopped, the mob itself refused the spawn by its phase.
+  - Start. A candidate launch no longer asks its `Discovery` at its start; a
+    `candidate launch census` warning says that the discovery is left to the
+    authoritative launch. Until now the start asked it and spawned what it
+    named, and over a mob that a shutdown stopped the launch failed to start,
+    because the stopped mob refused that spawn.
+  - Not reached: a Rust host's own spawn through Core's handle of the mob
+    (`UnifiedRuntime::mob_handle`, `MobRuntime::handle`), which the mob
+    answers alone and admits where the stored mob is running, with the agent
+    mob tools of a member spawned that way; `UnifiedRuntime::spawn_member`,
+    which starts a configured module's process; and a temporary council a
+    host starts itself, which is refused where it creates its mob and leaves
+    its own record in the council store.
 - WorkGraph waits: a holder that a claim names by the session owner key of a
   member's session is judged as that member (see Changed). The gateway reads
   whose member's session it is from its stored record of the session, and
@@ -367,6 +405,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `compaction`) refuses to start, naming the unsupported field: remove the
   key from the policy before the rollback. A 0.9.22 gateway ignores the key
   in the Meerkat host config, and its members are told again.
+- Rust hosts that launch a candidate (a mob spec with
+  `CompositionAuthority::NonAuthoritative`) and spawned members on it.
+  `UnifiedRuntime::spawn`, `spawn_many` and `rediscover` now answer the
+  candidate launch's refusal (`MobRuntimeError::is_candidate_launch_refusal`),
+  a create through the agent mob tools answers `mob_create_refused`, and the
+  launch no longer asks its `Discovery` at its start. Members and mobs are
+  made by the launch that speaks for the composition.
 
 ## [0.9.22] - 2026-12-10
 

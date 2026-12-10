@@ -25,14 +25,18 @@
 //! - the start after a kill still refuses a member whose gate names, beside
 //!   an identity tool, a tool nothing provides: it names that tool, and
 //!   writes one warning for the member it leaves broken;
+//! - a start that leaves nine members broken writes such a warning, with the
+//!   reason, for each of the eight its ready warning names, and that warning
+//!   counts nine;
 //! - a gate of an identity tool on a launch that offers none builds the
 //!   member, and the entry gates nothing the member has;
 //! - a profile that denies an identity tool and gates it builds the member,
 //!   and the deny wins.
 //!
 //! Each row launches `rpc_gateway --persistent` processes with a mob of one
-//! roster member. The model is a loopback chat-completions server run by
-//! this test, which records every request: no provider is called.
+//! roster member (nine in the row of the nine). The model is a loopback
+//! chat-completions server run by this test, which records every request: no
+//! provider is called.
 
 #![allow(
     clippy::expect_used,
@@ -57,7 +61,7 @@ mod gateway_shutdown;
 
 use gateway_process::{
     CALL_TOOL, Gateway, Launch, ModelLog, RPC_TIMEOUT, SETTLE_TIMEOUT, SLOW_ANSWER,
-    host_config_text, last_message, requests_where, roster_spec, start_model, texts_of_role,
+    host_config_text, last_message, message_text, requests_where, roster_spec, start_model,
 };
 
 const MOB: &str = "gated-identity-tools-gateway";
@@ -145,28 +149,85 @@ fn executions(file: &Path) -> usize {
         .unwrap_or(0)
 }
 
-/// The requests the model got that end on a user message holding `marker`:
-/// each asks for the turn that message started.
+/// The user messages that started the turn a model request belongs to: the
+/// user messages the request ends on, or, where it ends on a tool's answer,
+/// the user messages before the model's call. A turn can start with more
+/// than the message a row sent. A start after a kill builds the member
+/// before the gateway publishes the identity tools to it, so the member's
+/// next turn boundary finds its tools changed, and Core adds a line of its
+/// own after the message that says so.
+fn turn_start(request: &Value) -> Vec<String> {
+    let Some(messages) = request["messages"].as_array() else {
+        return Vec::new();
+    };
+    let mut before = messages.len();
+    if messages.last().is_some_and(|last| last["role"] == "tool") {
+        while before > 0 && messages[before - 1]["role"] == "tool" {
+            before -= 1;
+        }
+        if before > 0 && messages[before - 1]["role"] == "assistant" {
+            before -= 1;
+        }
+    }
+    let mut texts: Vec<String> = messages[..before]
+        .iter()
+        .rev()
+        .take_while(|message| message["role"] == "user")
+        .map(message_text)
+        .collect();
+    texts.reverse();
+    texts
+}
+
+/// Whether the turn a model request belongs to started with a message
+/// holding `marker`.
+fn turn_started_with(request: &Value, marker: &str) -> bool {
+    turn_start(request).iter().any(|text| text.contains(marker))
+}
+
+/// The requests the model got that ask for the turn a message holding
+/// `marker` started: each ends on the user messages that started it.
 fn requests_ending_on(log: &ModelLog, marker: &str) -> Vec<Value> {
     requests_where(log, |request| {
-        let (role, text) = last_message(request);
-        role == "user" && text.contains(marker)
+        last_message(request).0 == "user" && turn_started_with(request, marker)
     })
 }
 
-/// What the model was told of the tool call it made for the message holding
-/// `marker`: the text of each request's last message, where that message is
-/// a tool's answer and the last user message before it holds the marker.
+/// What the model was told of the tool call it made in the turn a message
+/// holding `marker` started: the text of each request's last message, where
+/// that message is a tool's answer.
 fn answers_for(log: &ModelLog, marker: &str) -> Vec<String> {
     requests_where(log, |request| {
-        last_message(request).0 == "tool"
-            && texts_of_role(request, "user")
-                .last()
-                .is_some_and(|text| text.contains(marker))
+        last_message(request).0 == "tool" && turn_started_with(request, marker)
     })
     .iter()
     .map(|request| last_message(request).1)
     .collect()
+}
+
+/// What the model was asked so far, for the message of a failed row: the
+/// role and the first words of the last messages of each request.
+fn asked_so_far(log: &ModelLog) -> String {
+    requests_where(log, |_| true)
+        .iter()
+        .enumerate()
+        .map(|(number, request)| {
+            let messages = request["messages"].as_array().cloned().unwrap_or_default();
+            let tail: Vec<String> = messages
+                .iter()
+                .skip(messages.len().saturating_sub(4))
+                .map(|message| {
+                    format!(
+                        "{}: {:.80}",
+                        message["role"].as_str().unwrap_or_default(),
+                        message_text(message)
+                    )
+                })
+                .collect();
+            format!("request {}: {tail:?}", number + 1)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// The names of the tools a model request offers.
@@ -236,13 +297,30 @@ impl Row {
         tools: &str,
         runtime_options: Option<Value>,
     ) -> Gateway {
+        self.launch_roster(
+            label,
+            tools,
+            vec![roster_spec(MEMBER, "worker")],
+            runtime_options,
+        )
+    }
+
+    /// One gateway over the row's state directory whose roster callback
+    /// answers `roster`, under `runtime_options`.
+    fn launch_roster(
+        &self,
+        label: &'static str,
+        tools: &str,
+        roster: Vec<Value>,
+        runtime_options: Option<Value>,
+    ) -> Gateway {
         Gateway::boot(Launch {
             label,
             state: self.state.path(),
             host_config: &self.host_config,
             xdg_state: self.xdg_state.path(),
             mob_config: mob_config(tools),
-            roster: vec![roster_spec(MEMBER, "worker")],
+            roster,
             auth_config: None,
             candidate: false,
             runtime_options,
@@ -275,7 +353,8 @@ impl Row {
         let told = gateway.eventually(SETTLE_TIMEOUT, || !answers_for(&log, marker).is_empty());
         assert!(
             told,
-            "the member's model is told of its call of `{tool}` ({marker})\n{}",
+            "the member's model is told of its call of `{tool}` ({marker})\n{}\n{}",
+            asked_so_far(&self.log),
             gateway.stderr_tail()
         );
         answers_for(&self.log, marker).remove(0)
@@ -290,7 +369,8 @@ impl Row {
         });
         assert!(
             asked,
-            "the member's model is asked for the turn of {marker}\n{}",
+            "the member's model is asked for the turn of {marker}\n{}\n{}",
+            asked_so_far(&self.log),
             gateway.stderr_tail()
         );
         requests_ending_on(&self.log, marker).remove(0)
@@ -410,6 +490,10 @@ fn a_gated_member_with_a_command_in_flight_at_a_kill_is_whole_at_the_next_start(
         "no request offers the gated tool `{GATED}` ({} do)",
         offering_the_gated_tool.len()
     );
+    eprintln!(
+        "ROW gated member, command in flight at a kill: the model was asked:\n{}",
+        asked_so_far(&row.log)
+    );
     second.shutdown_and_reap();
 }
 
@@ -451,7 +535,11 @@ fn a_kill_while_the_model_answers(queued: bool) {
         row.request_for(&mut second, QUEUED);
     }
     let held = row.member_calls(&mut second, AFTER, GATED);
-    eprintln!("ROW gated member killed while its model answers (queued: {queued}): {held}");
+    eprintln!(
+        "ROW gated member killed while its model answers (queued: {queued}): {held}; the model \
+         was asked:\n{}",
+        asked_so_far(&row.log)
+    );
     assert!(
         held.contains(HELD),
         "after the start the gate holds the member's call of `{GATED}`: {held}"
@@ -519,7 +607,10 @@ fn a_gated_member_killed_in_a_run_twice_is_whole_at_each_start() {
         third.stderr_tail()
     );
     let held = row.member_calls(&mut third, AFTER, GATED);
-    eprintln!("ROW gated member killed in a run twice: {held}");
+    eprintln!(
+        "ROW gated member killed in a run twice: {held}; the model was asked:\n{}",
+        asked_so_far(&row.log)
+    );
     assert!(
         held.contains(HELD),
         "after both kills the gate holds the member's call of `{GATED}`: {held}"
@@ -606,15 +697,108 @@ fn a_start_after_a_kill_still_refuses_a_gate_that_names_a_tool_nothing_provides(
     assert!(
         warnings[0].contains("WARN")
             && warnings[0].contains(MEMBER)
+            && warnings[0].contains("code=none")
             && warnings[0].contains(&format!("'{MISSPELT}' is grant-gated")),
-        "the warning names the member and gives the reason: {warnings:?}"
+        "the warning names the member, says that Core recorded no code, and gives the reason: \
+         {warnings:?}"
     );
+    second.shutdown_and_reap();
+}
+
+/// The start writes a line of its own, with the reason, for each of the
+/// first eight members it leaves broken, and counts the rest in its ready
+/// warning: the bound of the names in that warning. Nine members are killed
+/// in a run; the host then declares a gate that names a tool nothing
+/// provides, and the start that carries the declaration leaves all nine
+/// broken.
+#[test]
+fn the_start_writes_a_warning_for_each_of_the_first_eight_members_it_leaves_broken() {
+    let row = Row::new();
+    let members: Vec<String> = (1..=9).map(|number| format!("worker-{number}")).collect();
+    let roster: Vec<Value> = members
+        .iter()
+        .map(|member| roster_spec(member, "worker"))
+        .collect();
+    let turn_of = |member: &str| format!("TURN-OF-{member} ");
+
+    let mut first = row.launch_roster(
+        "first",
+        GATE,
+        roster.clone(),
+        Some(identity_tools_offered()),
+    );
+    for member in &members {
+        first.call(
+            "meta/send",
+            json!({
+                "identity": member,
+                "content": format!("{}{SLOW_ANSWER} answer in one word", turn_of(member)),
+            }),
+        );
+    }
+    let log = Arc::clone(&row.log);
+    let all_in_a_run = first.eventually(SETTLE_TIMEOUT, || {
+        members
+            .iter()
+            .all(|member| !requests_ending_on(&log, &turn_of(member)).is_empty())
+    });
+    assert!(
+        all_in_a_run,
+        "each of the nine members is in a run, waiting for its model\n{}",
+        first.stderr_tail()
+    );
+    drop(first);
+
+    let mut second = row.launch_roster(
+        "second",
+        GATE_WITH_A_MISSPELT_NAME,
+        roster,
+        Some(a_declared_update_of(1)),
+    );
+    let broken = left_broken(&second);
+    assert_eq!(
+        broken.len(),
+        members.len(),
+        "the start leaves all nine members broken: {broken:?}\n{}",
+        second.stderr_tail()
+    );
+    let ready = second.stderr_lines_with("left members broken");
+    let warnings = second.stderr_lines_with("left this member broken");
+    eprintln!(
+        "ROW nine members left broken: the ready warning: {ready:?}; {} line(s) of a member's \
+         own",
+        warnings.len()
+    );
+    assert_eq!(
+        ready.len(),
+        1,
+        "the start writes its one ready warning: {ready:?}"
+    );
+    assert!(
+        ready[0].contains("broken_member_count=9") && ready[0].contains("and 1 more"),
+        "the ready warning counts nine and names eight: {ready:?}"
+    );
+    assert_eq!(
+        warnings.len(),
+        8,
+        "the start writes a line of its own for each of the eight members its ready warning \
+         names: {warnings:?}"
+    );
+    for warning in &warnings {
+        assert!(
+            warning.contains("WARN")
+                && warning.contains("member=worker-")
+                && warning.contains("code=none")
+                && warning.contains(&format!("'{MISSPELT}' is grant-gated")),
+            "each line names its member and gives the reason: {warning}"
+        );
+    }
     second.shutdown_and_reap();
 }
 
 /// A gate of an identity tool on a launch that offers no identity tool
 /// builds the member: the entry gates nothing the member has. No identity
-/// tool is offered, and a call of the gated name runs nothing.
+/// tool is offered, and a call of the gated name finds no tool.
 #[test]
 fn a_gate_of_an_identity_tool_is_inert_where_no_identity_tool_is_offered() {
     const WAKE: &str = "WAKE";
@@ -639,8 +823,8 @@ fn a_gate_of_an_identity_tool_is_inert_where_no_identity_tool_is_offered() {
     let answer = row.member_calls(&mut gateway, ASKS, GATED);
     eprintln!("ROW gate of an identity tool where none is offered: the call is answered: {answer}");
     assert!(
-        answer.contains("error"),
-        "a call of the gated name runs nothing: {answer}"
+        answer.contains("tool_not_found") && !answer.contains(HELD),
+        "a call of the gated name finds no tool, and is not held for a grant: {answer}"
     );
     let broken = gateway.call("meta/status", json!({}))["broken_members"].clone();
     assert!(

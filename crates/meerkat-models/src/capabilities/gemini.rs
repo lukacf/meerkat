@@ -194,11 +194,12 @@ pub const CAPABILITIES: &[ModelCapabilities] = &[
     },
     // Gemini 4 Hydrogen
     //
-    // Sources. All but the last, checked 2026-11-14, are the Gemini developer
+    // Sources. The first six, checked 2026-11-14, are the Gemini developer
     // API pages, the route this crate's client uses by default; ai.google.dev
     // answers each of their addresses below with a redirect to the same path
-    // under https://aistudio.google.com/docs/. The last is Google Cloud's
-    // page for the model.
+    // under https://aistudio.google.com/docs/. The last three, read
+    // 2026-12-10, are Google Cloud's pages: its page for the model, its
+    // thinking guide and its API reference for the request.
     //   - Model page:
     //     https://ai.google.dev/gemini-api/docs/models/gemini-4-hydrogen
     //     (stable; text, image, video, audio and PDF input, text output;
@@ -227,32 +228,41 @@ pub const CAPABILITIES: &[ModelCapabilities] = &[
     //     https://ai.google.dev/gemini-api/docs/long-decode
     //     (for gemini-4-carbon, gemini-4-argon and gemini-4-hydrogen; set
     //      HTTP read timeouts to 15 to 20 minutes per stream)
-    //   - Google Cloud model page, read 2026-12-10 (the page states "Last
-    //     updated 2026-12-09 UTC"):
+    //   - Google Cloud model page (the page states "Last updated 2026-12-09
+    //     UTC"):
     //     https://docs.cloud.google.com/gemini/platform/models/gemini/4-hydrogen
     //     ("Thinking levels: Hydrogen supports thinking levels LOW, MEDIUM,
     //      HIGH (default), and XHIGH. Setting thinking_budget or
     //      thinking_level="MINIMAL" returns an HTTP 400 validation error.";
-    //      it lists the GenerateContent API as supported.)
-    //     This page is the source for the Vertex AI backend, which is the
-    //     Google Cloud route (`<region>-aiplatform.googleapis.com`). The
-    //     page names the platform by its current name, "Gemini platform":
-    //     the words "Vertex AI" are not in its text, and it names no API
-    //     host.
-    //   - Google Cloud API reference for the request, read 2026-12-10 (the
-    //     page states "Last updated 2026-12-09 UTC"):
+    //      it lists the GenerateContent API as supported. The page names the
+    //      platform by its current name, "Gemini platform": the words
+    //      "Vertex AI" are not in its text, and it names no API host.)
+    //   - Google Cloud thinking guide (the page states "Last updated
+    //     2026-12-09 UTC"):
+    //     https://docs.cloud.google.com/gemini/platform/models/capabilities/thinking
+    //     (its table "Supported thinking levels by model" has the row
+    //      "Gemini 4 Hydrogen | LOW, MEDIUM, HIGH, XHIGH | HIGH"; of XHIGH it
+    //      says "Supported on Gemini 4 Neon, Gemini 4 Neon for cyber, and
+    //      Gemini 4 Hydrogen."; its SDK setup sections begin "Set
+    //      environment variables to use the Google Gen AI SDK with Vertex
+    //      AI".)
+    //   - Google Cloud API reference for the request (the page states "Last
+    //     updated 2026-12-09 UTC"):
     //     https://docs.cloud.google.com/gemini-enterprise-agent-platform/reference/models/inference
     //     (the field `thinkingLevel`: "Supported values are MINIMAL (not
     //      supported on Gemini 4 models), LOW, MEDIUM, and HIGH (support
     //      varies by model)."; the page does not name XHIGH anywhere; its
     //      examples name `aiplatform.googleapis.com`.)
-    //     The two Google Cloud pages do not agree: the model page names
-    //     XHIGH for this model, the reference's list of the field's values
-    //     does not. The row follows the model page, the page of this model
-    //     on that platform. No live request has confirmed the level on
-    //     Vertex AI. If Google Cloud does not take it, the request is
-    //     answered with an HTTP 400, which ends the run as a provider error
-    //     of the kind `invalid_request` and is not retried.
+    //     The model page and the thinking guide are the source for the
+    //     Vertex AI backend, which is the Google Cloud route
+    //     (`<region>-aiplatform.googleapis.com`). The three Google Cloud
+    //     pages do not agree: those two name XHIGH for this model, and the
+    //     reference's description of the field still lists four values
+    //     without it. The row follows the two pages that speak of this
+    //     model. No live request has confirmed the level on Vertex AI. If
+    //     Google Cloud does not take it, the request is answered with an
+    //     HTTP 400, which ends the run as a provider error of the kind
+    //     `invalid_request` and is not retried.
     //
     // The row is the Argon row under its own identity, with a fourth
     // thinking level. Two more things differ from Argon and Carbon and are
@@ -267,14 +277,14 @@ pub const CAPABILITIES: &[ModelCapabilities] = &[
     // does not parse, and the tag's parameter schema does not list it. It is
     // asked for with the provider-neutral reasoning effort, which sends it
     // as `thinkingLevel: "xhigh"` on the Gemini API (the developer pages
-    // above document it) and on Vertex AI (the Google Cloud model page above
-    // documents it; see the note there on the API reference). On the Code
-    // Assist backend, for which Google publishes no thinking levels, `xhigh`
-    // stays refused as an unsupported level. On Copilot it is never sent:
-    // the account's entry for the model states the levels there, not this
-    // row, and the chat route has no value for it. `minimal`, which the
-    // guide does not list for the model, is refused locally by the rule that
-    // reads the row's levels.
+    // above document it) and on Vertex AI (the Google Cloud model page and
+    // thinking guide above document it; see the note there on the API
+    // reference). On the Code Assist backend, for which Google publishes no
+    // thinking levels, `xhigh` stays refused as an unsupported level. On
+    // Copilot it is never sent: the account's entry for the model states the
+    // levels there, not this row, and the chat route has no value for it.
+    // `minimal`, which the guide does not list for the model, is refused
+    // locally by the rule that reads the row's levels.
     //
     // Thinking budgets are not documented for this model (thinking_level
     // only), as for Argon.
@@ -286,7 +296,7 @@ pub const CAPABILITIES: &[ModelCapabilities] = &[
     // synchronous cap: long decode needs the Interactions API, which Meerkat
     // does not use.
     //
-    // TAKEN FROM the Google Cloud page only, another route than the
+    // TAKEN FROM the Google Cloud model page only, another route than the
     // developer API, and not stated on the developer pages (checked
     // 2026-11-14 at
     //   https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/gemini/4-hydrogen

@@ -9767,6 +9767,8 @@ struct MachineTlaCompiler<'a> {
     /// API populates this after resolving the actual finite domain closure.
     guard_prefix_admitted: BTreeSet<String>,
     guard_binding_orders: BTreeMap<String, Vec<String>>,
+    /// Private admission only: unused payloads with certified nonempty domains.
+    guard_dead_bindings: BTreeMap<String, BTreeSet<String>>,
     /// Set when an ordering comparison renders through `OptionLt` /
     /// `OptionLe`; the module then defines them. Shared by every compiler
     /// that renders into the same module.
@@ -9786,6 +9788,7 @@ impl<'a> MachineTlaCompiler<'a> {
             unchanged_frames: UnchangedFrameInterner::default(),
             guard_prefix_admitted: BTreeSet::new(),
             guard_binding_orders: BTreeMap::new(),
+            guard_dead_bindings: BTreeMap::new(),
             option_order_used: Rc::default(),
         }
     }
@@ -9802,6 +9805,7 @@ impl<'a> MachineTlaCompiler<'a> {
             unchanged_frames: UnchangedFrameInterner::default(),
             guard_prefix_admitted: BTreeSet::new(),
             guard_binding_orders: BTreeMap::new(),
+            guard_dead_bindings: BTreeMap::new(),
             option_order_used: Rc::default(),
         }
     }
@@ -10239,6 +10243,18 @@ impl<'a> MachineTlaCompiler<'a> {
                         } else {
                             domain
                         };
+                    let domain = if let Some(names) = exclusivity.filter(|_| {
+                        self.guard_dead_bindings
+                            .get(transition.name.as_str())
+                            .is_some_and(|dead| dead.contains(binding.as_str()))
+                    }) {
+                        let mut occupied = names.occupied.clone();
+                        occupied.extend(binding_env.values().cloned());
+                        let choice = fresh_tla_name(&mut occupied, "exclusivity_dead_payload");
+                        format!("{{CHOOSE {choice} \\in {domain} : TRUE}}")
+                    } else {
+                        domain
+                    };
                     let local = binding_env
                         .get(binding.as_str())
                         .cloned()

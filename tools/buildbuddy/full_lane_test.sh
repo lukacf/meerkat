@@ -232,6 +232,57 @@ configure_cargo_nextest() {
   export CARGO_NEXTEST="${cargo_nextest_bin}"
 }
 
+# Core's members and every member's test features, as every Cargo test lane
+# selects them (scripts/core-workspace-args.mjs --tests; scripts/pre-push-unit.sh
+# and scripts/run-build-backend-lane read the same selection). A bare
+# `--workspace` would add the other products' packages and their feature
+# requests on Core's crates, and a test build without the test features does
+# not compile in this repository (the crates' test-feature canaries, armed by
+# .cargo/config.toml). Needs configure_rust and configure_node first.
+core_workspace_tests=()
+load_core_workspace_tests() {
+  local selection arg
+  selection="$(CARGO="${CARGO}" "${NODE}" scripts/core-workspace-args.mjs --tests)" || {
+    echo "cannot derive Core's package selection (scripts/core-workspace-args.mjs)" >&2
+    exit 1
+  }
+  core_workspace_tests=()
+  while IFS= read -r arg; do
+    if [[ -n "${arg}" ]]; then
+      core_workspace_tests+=("${arg}")
+    fi
+  done <<<"${selection}"
+  if [[ "${#core_workspace_tests[@]}" -eq 0 ]]; then
+    echo "scripts/core-workspace-args.mjs --tests printed no package selection" >&2
+    exit 1
+  fi
+}
+
+# The integration test targets that selection builds, as `--test NAME` pairs
+# (scripts/core-test-target-args.mjs: every target of kind test whose
+# required features the selection enables; `--test '*'` would also name the
+# others, and Cargo refuses a named target without its features). Needs
+# configure_node and configure_nested_cargo_workspace first: the script asks
+# the repository's own cargo wrapper, which asks git for the checkout.
+core_test_targets=()
+load_core_test_targets() {
+  local targets arg
+  targets="$("${NODE}" scripts/core-test-target-args.mjs)" || {
+    echo "cannot derive Core's integration test targets (scripts/core-test-target-args.mjs)" >&2
+    exit 1
+  }
+  core_test_targets=()
+  while IFS= read -r arg; do
+    if [[ -n "${arg}" ]]; then
+      core_test_targets+=("${arg}")
+    fi
+  done <<<"${targets}"
+  if [[ "${#core_test_targets[@]}" -eq 0 ]]; then
+    echo "scripts/core-test-target-args.mjs printed no test target" >&2
+    exit 1
+  fi
+}
+
 # Tests in the unit and integration lanes shell back into the workspace the
 # way the pre-push hook's do: xtask's workflow tests run
 # `scripts/repo-cargo run -p xtask ...`, which needs `git rev-parse` to work in
@@ -418,15 +469,23 @@ case "${lane}" in
       --features console,toolkit-mobkit/native-host check
     ;;
   # The Native unit and integration-fast lanes: the same nextest invocations
-  # scripts/pre-push-unit.sh runs (default features, kind(lib) for units,
-  # profile fast + kind(test) for integration), one process per test, with
-  # the hook's RUST_MIN_STACK. The workspace root and the `fast` profile in
-  # .config/nextest.toml come with the copied workspace.
+  # scripts/pre-push-unit.sh runs (Core's members with their test features,
+  # kind(lib) for units, profile fast + kind(test) for integration), one
+  # process per test, with the hook's RUST_MIN_STACK. The workspace root and
+  # the `fast` profile in .config/nextest.toml come with the copied workspace.
+  # The hook builds every lib and test binary once and runs both lanes on
+  # that build. Each lane here is an action of its own with its own target
+  # directory, so it names the targets it runs (`--lib`; every integration
+  # test target by name, core-test-target-args.mjs): without that each lane
+  # built all 633 test binaries of the selection (over 52 minutes of its
+  # 3600 s on 2026-12-07) to run its own part, 49 of them in the unit lane.
   test-unit)
     configure_rust "${host_rust_toolchain}"
     configure_cargo_nextest
+    configure_node
     configure_nested_cargo_workspace
     export RUST_MIN_STACK="${RUST_MIN_STACK:-8388608}"
+    load_core_workspace_tests
     export_mcp_test_server_fixture
     # Profile ci-unit, not default: the default profile has no slow-timeout,
     # so a lib test that hung in the remote sandbox ran until the 3000 s GCP
@@ -437,20 +496,23 @@ case "${lane}" in
     # after four slow periods (the xtask workflow test has eight), so a hang
     # fails as a named TIMEOUT that the submitter log prints; status level
     # slow keeps the slow tests visible in that output.
-    "${CARGO_NEXTEST}" nextest run --workspace \
+    "${CARGO_NEXTEST}" nextest run "${core_workspace_tests[@]}" --lib \
       --profile ci-unit -E 'kind(lib)' --no-tests=fail --no-fail-fast \
       --show-progress none --status-level slow --final-status-level slow
     ;;
   integration-fast)
     configure_rust "${host_rust_toolchain}"
     configure_cargo_nextest
+    configure_node
     configure_nested_cargo_workspace
     export RUST_MIN_STACK="${RUST_MIN_STACK:-8388608}"
+    load_core_workspace_tests
+    load_core_test_targets
     export_mcp_test_server_fixture
     # Profile ci-integration: `fast` plus a kill bound (see .config/nextest.toml),
     # so a hang fails as a named TIMEOUT instead of eating the SLO; status level
     # slow keeps the slow tests visible in the submitter log.
-    "${CARGO_NEXTEST}" nextest run --workspace \
+    "${CARGO_NEXTEST}" nextest run "${core_workspace_tests[@]}" "${core_test_targets[@]}" \
       --profile ci-integration -E 'kind(test)' --no-tests=fail --no-fail-fast \
       --show-progress none --status-level slow --final-status-level slow
     ;;
@@ -558,10 +620,12 @@ case "${lane}" in
       npm run test:packed
     )
     ;;
+  # As `make wasm-check` runs it: clippy alone. clippy-driver runs the
+  # compiler's checks before its lints, so a separate `cargo check` of the
+  # same targets compiled the web runtime's closure twice.
   wasm-check)
     configure_rust_with_wasm_target
     append_rust_cfg 'getrandom_backend="wasm_js"'
-    "${CARGO}" check -p meerkat-web-runtime --target wasm32-unknown-unknown --all-targets
     "${CARGO_CLIPPY}" clippy -p meerkat-web-runtime --target wasm32-unknown-unknown --all-targets -- -D warnings
     ;;
   wasm-contract-tests)

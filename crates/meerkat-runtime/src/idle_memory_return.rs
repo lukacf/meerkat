@@ -16,8 +16,12 @@
 //! A process whose sessions rest is not always at rest itself: the work a
 //! burst leaves behind can go on for minutes, and it touches returned memory
 //! again. So while the idle stretch lasts, a later look returns memory again
-//! whenever the resident memory of the process has grown by 64 MiB or more
-//! since the last return. A process that is at rest is asked once. Two
+//! whenever the resident memory of the process has grown, since the last
+//! return, by an eighth of what that return left and by 64 MiB at least.
+//! The share is there for a large process at rest: it touches a little of
+//! the returned memory again every minute, and a fixed 64 MiB would ask it
+//! every minute for ever. Growth is measured from what the last return
+//! left, so growth that does not stop still adds up to a return. Two
 //! returns are never less than a minute apart.
 //!
 //! Work that only stands does not keep the process from being idle: an
@@ -97,9 +101,7 @@ const REGROWTH_FLOOR_BYTES: u64 = NOTABLE_RETURN_BYTES;
 /// `resident_after_return`, what the last return left, for memory to be
 /// returned again in the same idle stretch.
 fn regrowth_threshold(resident_after_return: u64) -> u64 {
-    // The rows come first: this is still the floor for every size.
-    let _an_eighth = resident_after_return / REGROWTH_SHARE;
-    REGROWTH_FLOOR_BYTES
+    (resident_after_return / REGROWTH_SHARE).max(REGROWTH_FLOOR_BYTES)
 }
 
 /// How long after its start the task says that it is on, whatever its

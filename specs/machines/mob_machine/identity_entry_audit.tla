@@ -160,7 +160,7 @@ L2Authorize ==
 L2Open(custody) ==
     BeginSpawnExecFresh(Id2, Rid2, 2, 0, AuditDigest, FALSE, AuditMode, Some(Sess2), None, None,
                         FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE,
-                        None, None, None, None, FALSE, FALSE, custody, FALSE)
+                        None, None, None, None, FALSE, FALSE, custody, FALSE, FALSE)
 L2Commit ==
     CommitSpawnMembershipFresh(Id2, Rid2, 2, 0, AuditDigest, FALSE, AuditMode, Some(Sess2), None,
                                None, None, None, None, None, FALSE)

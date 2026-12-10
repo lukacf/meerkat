@@ -205,7 +205,9 @@ struct AccumulatorState {
 /// never stored and never sent, and nothing compares it across processes: a
 /// buffer read back from a store draws a new one, and two buffers that hold
 /// equal rows without being clones answer different stamps.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// Nor is its number printed: see the `Debug` impl below.
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TranscriptRowsStamp(u64);
 
 impl TranscriptRowsStamp {
@@ -213,6 +215,16 @@ impl TranscriptRowsStamp {
     fn next() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+/// A stamp prints no number. Two buffers that hold equal rows without being
+/// clones (two sessions decoded from the same stored bytes, for one) answer
+/// different stamps, and whatever holds a stamp, up to a session, prints the
+/// same text for both.
+impl std::fmt::Debug for TranscriptRowsStamp {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("TranscriptRowsStamp(..)")
     }
 }
 
@@ -1394,6 +1406,30 @@ mod tests {
         assert_ne!(
             TranscriptMessages::default().rows_stamp(),
             TranscriptMessages::default().rows_stamp()
+        );
+    }
+
+    /// A stamp is a fact of one buffer in one process and no part of what a
+    /// session prints. Two sessions decoded from the same stored bytes hold
+    /// two stamps and print the same Debug text.
+    #[test]
+    fn two_sessions_decoded_from_the_same_bytes_print_the_same_debug_text() {
+        let mut stored = crate::Session::new();
+        stored.push(user("the first row"));
+        stored.push(user("the second row"));
+        let document = serde_json::to_vec(&stored).unwrap();
+        let first = crate::Session::decode_whole_blob_document(&document).unwrap();
+        let second = crate::Session::decode_whole_blob_document(&document).unwrap();
+        assert_ne!(
+            first.session().transcript_rows_stamp(),
+            second.session().transcript_rows_stamp(),
+            "two buffers made in one process answer two stamps"
+        );
+
+        assert_eq!(
+            format!("{:?}", first.session()),
+            format!("{:?}", second.session()),
+            "equal documents print equal text"
         );
     }
 

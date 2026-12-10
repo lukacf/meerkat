@@ -101,10 +101,15 @@ class Release:
         monkeypatch.setattr(
             MeerkatClient, "_fetch_rkat_rpc_archive", staticmethod(self._fetch)
         )
+        # The rows here are about digests, not about the host they run on.
+        monkeypatch.setattr(
+            MeerkatClient, "_host_libc", staticmethod(lambda: ("glibc", (2, 39)))
+        )
 
-    def _fetch(self, url: str) -> bytes:
+    def _fetch(self, url: str, destination: Path) -> str:
         self.urls.append(url)
-        return self.served
+        destination.write_bytes(self.served)
+        return sha256(self.served)
 
     @property
     def cache_dir(self) -> Path:
@@ -169,8 +174,8 @@ async def test_a_tampered_archive_is_refused_before_anything_is_extracted(releas
     def no_extraction(*_args, **_kwargs):
         raise AssertionError("a refused archive must not be opened")
 
-    with patch.object(client_module.tarfile, "open", no_extraction), patch.object(
-        client_module.zipfile, "ZipFile", no_extraction
+    with patch.object(
+        client_module._release_archive, "extract_release_binary", no_extraction
     ):
         with pytest.raises(BinaryIntegrityError) as excinfo:
             await MeerkatClient._download_rkat_rpc_binary()
@@ -443,36 +448,45 @@ RELEASE_URL = (
 )
 
 
-def test_the_download_follows_an_https_redirect(monkeypatch):
+def fetch(tmp_path: Path, url: str = RELEASE_URL) -> bytes:
+    """Download to a file, as the installer does; the bytes the file holds."""
+    destination = tmp_path / "download"
+    digest = MeerkatClient._fetch_rkat_rpc_archive(url, destination)
+    data = destination.read_bytes()
+    assert digest == sha256(data), "the digest is the downloaded file's"
+    return data
+
+
+def test_the_download_follows_an_https_redirect(monkeypatch, tmp_path):
     cdn = "https://release-assets.example/rkat-rpc.tar.gz"
     canned = _CannedHttps(
         monkeypatch,
         {RELEASE_URL: (302, cdn, b""), cdn: (200, None, b"archive bytes")},
     )
 
-    assert MeerkatClient._fetch_rkat_rpc_archive(RELEASE_URL) == b"archive bytes"
+    assert fetch(tmp_path) == b"archive bytes"
     assert canned.requested == [RELEASE_URL, cdn]
 
 
-def test_the_download_refuses_a_redirect_to_plain_http(monkeypatch):
+def test_the_download_refuses_a_redirect_to_plain_http(monkeypatch, tmp_path):
     canned = _CannedHttps(
         monkeypatch,
         {RELEASE_URL: (302, "http://release-assets.example/rkat-rpc.tar.gz", b"")},
     )
 
     with pytest.raises(MeerkatError) as excinfo:
-        MeerkatClient._fetch_rkat_rpc_archive(RELEASE_URL)
+        fetch(tmp_path)
 
     assert excinfo.value.code == "BINARY_DOWNLOAD_FAILED"
     assert "http://release-assets.example" in excinfo.value.message
     assert canned.requested == [RELEASE_URL]
 
 
-def test_the_download_refuses_a_plain_http_url(monkeypatch):
+def test_the_download_refuses_a_plain_http_url(monkeypatch, tmp_path):
     canned = _CannedHttps(monkeypatch, {})
 
     with pytest.raises(MeerkatError) as excinfo:
-        MeerkatClient._fetch_rkat_rpc_archive(RELEASE_URL.replace("https:", "http:"))
+        fetch(tmp_path, RELEASE_URL.replace("https:", "http:"))
 
     assert excinfo.value.code == "BINARY_DOWNLOAD_FAILED"
     assert canned.requested == []
@@ -490,17 +504,17 @@ class _UnreadableBody(io.RawIOBase):
         raise AssertionError("an oversized archive must be refused before it is read")
 
 
-def test_a_dropped_connection_is_a_download_failure_not_tamper(monkeypatch):
+def test_a_dropped_connection_is_a_download_failure_not_tamper(monkeypatch, tmp_path):
     _CannedHttps(monkeypatch, {RELEASE_URL: (200, None, _CutOffBody())})
 
     with pytest.raises(MeerkatError) as excinfo:
-        MeerkatClient._fetch_rkat_rpc_archive(RELEASE_URL)
+        fetch(tmp_path)
 
     assert not isinstance(excinfo.value, BinaryIntegrityError)
     assert excinfo.value.code == "BINARY_DOWNLOAD_FAILED"
 
 
-def test_a_body_shorter_than_its_declared_length_is_a_download_failure(monkeypatch):
+def test_a_body_shorter_than_its_declared_length_is_a_download_failure(monkeypatch, tmp_path):
     # The connection closed early without the HTTP layer raising: still a
     # transport fault, never a digest mismatch.
     _CannedHttps(
@@ -509,7 +523,7 @@ def test_a_body_shorter_than_its_declared_length_is_a_download_failure(monkeypat
     )
 
     with pytest.raises(MeerkatError) as excinfo:
-        MeerkatClient._fetch_rkat_rpc_archive(RELEASE_URL)
+        fetch(tmp_path)
 
     assert not isinstance(excinfo.value, BinaryIntegrityError)
     assert excinfo.value.code == "BINARY_DOWNLOAD_FAILED"
@@ -537,7 +551,7 @@ class _RecordingBody(io.RawIOBase):
     ["\u00b2", "1\u00b2", "\u0661\u0660", "1" * 5000, "0" * 4999 + "13"],
     ids=["superscript", "digit-superscript", "arabic-indic", "5000-digits", "5001-digits"],
 )
-def test_an_unreadable_content_length_declares_no_length(monkeypatch, declared):
+def test_an_unreadable_content_length_declares_no_length(monkeypatch, tmp_path, declared):
     # str.isdigit() admits all of these: int() refuses the superscript, reads
     # the Arabic-Indic digits as 10, and refuses more than 4300 digits. The
     # header is ignored and the body is read under the cap, as when no length
@@ -547,20 +561,21 @@ def test_an_unreadable_content_length_declares_no_length(monkeypatch, declared):
         {RELEASE_URL: (200, None, b"archive bytes", {"Content-Length": declared})},
     )
 
-    assert MeerkatClient._fetch_rkat_rpc_archive(RELEASE_URL) == b"archive bytes"
+    assert fetch(tmp_path) == b"archive bytes"
 
 
 @pytest.mark.parametrize("headers", [{"Content-Length": "13"}, {}])
-def test_every_read_is_bounded_at_one_byte_past_the_cap(monkeypatch, headers):
+def test_every_read_is_bounded_at_one_byte_past_the_cap(monkeypatch, tmp_path, headers):
     monkeypatch.setattr(client_module, "_RKAT_RPC_ARCHIVE_MAX_BYTES", 16)
     body = _RecordingBody(b"archive bytes")
     _CannedHttps(monkeypatch, {RELEASE_URL: (200, None, body, headers)})
 
-    assert MeerkatClient._fetch_rkat_rpc_archive(RELEASE_URL) == b"archive bytes"
-    assert body.sizes == [17]
+    assert fetch(tmp_path) == b"archive bytes"
+    # 17 is one byte past the cap; after 13 bytes, 4 are left of that.
+    assert body.sizes == [17, 4]
 
 
-def test_an_archive_declared_larger_than_the_cap_is_refused_unread(monkeypatch):
+def test_an_archive_declared_larger_than_the_cap_is_refused_unread(monkeypatch, tmp_path):
     too_large = str(256 * 1024 * 1024 + 1)
     _CannedHttps(
         monkeypatch,
@@ -568,24 +583,54 @@ def test_an_archive_declared_larger_than_the_cap_is_refused_unread(monkeypatch):
     )
 
     with pytest.raises(MeerkatError) as excinfo:
-        MeerkatClient._fetch_rkat_rpc_archive(RELEASE_URL)
+        fetch(tmp_path)
 
     assert excinfo.value.code == "BINARY_DOWNLOAD_TOO_LARGE"
     assert "256 MiB" in excinfo.value.message
+    assert not (tmp_path / "download").exists(), "nothing is written for a refused length"
 
 
-def test_an_archive_that_streams_past_the_cap_is_refused(monkeypatch):
+def test_an_archive_that_streams_past_the_cap_is_refused(monkeypatch, tmp_path):
     monkeypatch.setattr(client_module, "_RKAT_RPC_ARCHIVE_MAX_BYTES", 16)
     _CannedHttps(monkeypatch, {RELEASE_URL: (200, None, b"x" * 17)})
 
     with pytest.raises(MeerkatError) as excinfo:
-        MeerkatClient._fetch_rkat_rpc_archive(RELEASE_URL)
+        fetch(tmp_path)
 
     assert excinfo.value.code == "BINARY_DOWNLOAD_TOO_LARGE"
 
 
-def test_an_archive_at_the_cap_is_accepted(monkeypatch):
+def test_an_archive_at_the_cap_is_accepted(monkeypatch, tmp_path):
     monkeypatch.setattr(client_module, "_RKAT_RPC_ARCHIVE_MAX_BYTES", 16)
     _CannedHttps(monkeypatch, {RELEASE_URL: (200, None, b"x" * 16, {"Content-Length": "16"})})
 
-    assert MeerkatClient._fetch_rkat_rpc_archive(RELEASE_URL) == b"x" * 16
+    assert fetch(tmp_path) == b"x" * 16
+
+
+@pytest.mark.parametrize(
+    ("where", "body"),
+    [
+        ("no-such-directory/download", b"archive bytes"),
+        # A short body stays in the writer's buffer and fails when the file
+        # is closed; a long one fails at its first write.
+        ("/dev/full", b"archive bytes"),
+        ("/dev/full", b"x" * 100_000),
+    ],
+    ids=["cannot be opened", "fails when it is closed", "takes no byte"],
+)
+def test_a_download_that_cannot_be_stored_says_where_and_does_not_blame_the_connection(
+    monkeypatch, tmp_path, where, body
+):
+    if where == "/dev/full" and not os.path.exists(where):
+        pytest.skip("needs /dev/full")
+    destination = Path(where) if where.startswith("/") else tmp_path / where
+    _CannedHttps(monkeypatch, {RELEASE_URL: (200, None, body)})
+
+    with pytest.raises(MeerkatError) as excinfo:
+        MeerkatClient._fetch_rkat_rpc_archive(RELEASE_URL, destination)
+
+    assert not isinstance(excinfo.value, BinaryIntegrityError)
+    assert excinfo.value.code == "BINARY_DOWNLOAD_FAILED"
+    assert f"could not be written to {destination}" in excinfo.value.message
+    assert "Nothing was installed" in excinfo.value.message
+    assert "Failed to download" not in excinfo.value.message, "the connection is not at fault"

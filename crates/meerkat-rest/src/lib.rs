@@ -10161,6 +10161,7 @@ mod tests {
 
     mod allowed_origins_tests;
     pub(crate) mod committed_reads_tests;
+    mod compaction_near_notice_config_tests;
     mod config_patch_body_tests;
     mod config_set_body_tests;
     mod copilot_sign_in_at_the_door_tests;

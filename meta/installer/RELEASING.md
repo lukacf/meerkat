@@ -95,23 +95,36 @@ build computer:
    and push the branch.
 2. `gh workflow run meta-installer-record.yml --ref <branch> -f tag=meta-v<version>`.
    The run downloads the release's manifests, the two gateway archives for
-   `x86_64-unknown-linux-gnu` and the wheel, and checks each one (the archives
-   against the release's `checksums.sha256`, the wheel against the pinned
-   digest) before it runs anything. It then reads the catalog through the
+   `x86_64-unknown-linux-gnu` and the wheel, and checks each one before it
+   runs anything: `index.json` names the tag and the version and lists both
+   archives, each archive is the one row of the release's `checksums.sha256`
+   that names it (the index carries no digests), and the wheel has the pinned
+   digest. It then reads the catalog through the
    release's `rpc_gateway`, compiles, installs and starts the starter agent
    team once, and has the release's `meta_gateway` write the five storage
    reports. It holds no secret and pushes nothing.
-3. The run's artifact `meta-release-record-<attempt>` holds the catalog and
-   the fixture folder at their places under `installer/`, `guide-pins.json`
+3. The run's artifact `meta-release-record-<attempt>` holds the catalog, the
+   gateway archives (`launchkit/meta_gateway_archives_<X_Y_Z>.json`: the
+   digests the release's two checksum manifests give for the two gateways'
+   archives of the four targets a package installs for) and the fixture
+   folder at their places under `installer/`, `guide-pins.json`
    with the Guide rows (`guide`, `files/guide/rpc_gateway`, the client wheel's
    file entry and `guide_sdk`) for `forge-release-inputs.json`, its skeleton
    and the stable copy, and `RECORD.json`, which says for each recorded file
-   whether the branch already held the same bytes. Commit the catalog and the
-   fixture folder in place of the earlier release's, and put the Guide rows
-   into the three input files.
+   whether the branch already held the same bytes. Commit the catalog, the
+   gateway archives and the fixture folder in place of the earlier release's,
+   and put the Guide rows into the three input files.
 
 `installer/tests/test_installer_record_release.py` runs the recorder against a
 stubbed release, with no network and no release binary.
+
+Record each Meta release once it is published. The in-repository pin check
+(`scripts/check_inrepo_version_pins.py`, run by `make verify-version-parity`)
+passes while these inputs name Meta's version in the tree or the release
+before it, and fails once they are a second release behind. Meta's bump
+script goes on past that failure, so the version bump of the next Meta release
+is made; the format and governance job of its pull request then fails, and no
+tag follows until the refresh has landed.
 
 ## Forge CI evidence
 

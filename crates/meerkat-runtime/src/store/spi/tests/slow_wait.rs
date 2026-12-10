@@ -1003,6 +1003,127 @@ async fn a_read_that_leaves_the_gates_queue_is_named_as_waiting_no_more() {
     drop(inside);
 }
 
+/// The captured lines that report a wait for a share of the store's gate as
+/// still pending.
+fn share_waits_reported(lines: &Lines) -> Vec<String> {
+    still_pending(lines)
+        .into_iter()
+        .filter(|line| line.contains("host store: wait for a share of the runtime store's gate"))
+        .collect()
+}
+
+// A read of a session that leaves the gate's queue because the session's
+// view was published. The gate is held whole, and the row holds the
+// session's scope: the session has no view, so its status read can build
+// none, and queues for a share of the gate. A call outside the list queues
+// behind it. Both waits last and are reported. Then the session's view is
+// published under the scope: the read answers from it and leaves the queue.
+// The record counts it no more and the call behind it stays where it was.
+// The wait of the read that left is reported no further, and ends no
+// reported wait: the next report of a wait for a share is the other call's
+// alone, and so is the line that ends one.
+#[tokio::test(start_paused = true)]
+async fn a_read_that_leaves_the_gates_queue_for_a_published_view_is_counted_and_reported_no_more() {
+    let (lines, _capturing) = capture();
+    let host = Arc::new(TestHost::new());
+    let (realm, store) = open(&host).await;
+    let store = Arc::new(store);
+    let (_session, runtime_id, _base) = super::held_save_reads::committed_session(&store).await;
+
+    // The row has the session's scope, and the session has no view.
+    let cell = realm.cell(&ScopeId::new(RUNTIME_FAMILY, runtime_id.0.clone()));
+    let state = cell.lock().await;
+    store.drop_committed_session_for_test(&runtime_id);
+    let whole = store.hold_whole_gate_for_test().await;
+
+    let leaving = {
+        let store = Arc::clone(&store);
+        let runtime_id = runtime_id.clone();
+        tokio::spawn(async move { store.load_machine_lifecycle_record(&runtime_id).await })
+    };
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        store.queued_for_the_gate_for_test(),
+        1,
+        "the status read is queued for a share of the gate"
+    );
+    let behind = {
+        let store = Arc::clone(&store);
+        tokio::spawn(async move {
+            store
+                .load_input_states(&LogicalRuntimeId::new("another"))
+                .await
+        })
+    };
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        store.queued_for_the_gate_for_test(),
+        2,
+        "the call behind the read is queued for a share too"
+    );
+    tokio::time::sleep(
+        meerkat_core::slow_await::SLOW_AWAIT_WARN_AFTER + Duration::from_millis(100),
+    )
+    .await;
+    let reported = share_waits_reported(&lines);
+    assert_eq!(
+        reported.len(),
+        2,
+        "both waits for a share are reported: {reported:?}"
+    );
+
+    // The view is published under the scope the row holds.
+    store.publish_committed_session_for_test(&state).await;
+    let published = tokio::time::Instant::now();
+    tokio::time::timeout(Duration::from_secs(1), leaving)
+        .await
+        .expect("the status read answers once the view is published")
+        .expect("the read's task")
+        .expect("the lifecycle record");
+    assert_eq!(
+        tokio::time::Instant::now(),
+        published,
+        "the read took time once the view was published"
+    );
+    assert_eq!(
+        store.queued_for_the_gate_for_test(),
+        1,
+        "the read that answered left the gate's queue, and the call behind it stayed"
+    );
+    assert!(!behind.is_finished(), "the gate is still held whole");
+
+    // Past the next report of a wait that lasts: one wait for a share is
+    // left to report.
+    tokio::time::sleep(meerkat_core::slow_await::SLOW_AWAIT_REPEAT).await;
+    let reported = share_waits_reported(&lines);
+    assert_eq!(
+        reported.len(),
+        3,
+        "the read that left the queue is reported as waiting no more: {reported:?}"
+    );
+
+    drop(whole);
+    drop(state);
+    behind
+        .await
+        .unwrap()
+        .expect("the call behind gets its share once the gate is let go");
+    assert_eq!(store.queued_for_the_gate_for_test(), 0);
+    let ended: Vec<String> = ended_after_a_report(&lines)
+        .into_iter()
+        .filter(|line| line.contains("host store: wait for a share of the runtime store's gate"))
+        .collect();
+    assert_eq!(
+        ended.len(),
+        1,
+        "one reported wait for a share ended with a share, the other call's: {ended:?}"
+    );
+}
+
 // The key of a continuation key binding holds the binding's owner and a key
 // that a caller supplied. A line about a wait for such a scope names the
 // scope by its family alone: neither the line that reports the wait, nor

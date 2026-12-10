@@ -1916,7 +1916,11 @@ pub struct SessionBuildOptions {
     /// tool name always, since it is gated from the moment it appears; a
     /// family when the build mounts it), and a family the build does not
     /// mount, or a name its tool policy refuses, is ignored. Set by the mob
-    /// runtime's member builds only.
+    /// runtime's member builds. A host may move here, from the own gate of a
+    /// member's build request, the name of a tool it mounts on the member's
+    /// session only after the build: a build that comes before the tool is
+    /// then not refused for the name, and the tool is gated from the moment
+    /// it appears.
     pub grant_gated_tools_where_mounted: Option<crate::tool_grant::GrantGatedTools>,
     /// Stable application consequence-policy identity for this session.
     pub application_tool_policy: crate::ApplicationToolPolicyBinding,

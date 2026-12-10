@@ -37,6 +37,23 @@ them.
 
 ### Breaking
 
+- **Rust hosts that write `GeminiProviderTag` in full, or match it field by
+  field:** `meerkat_core::lifecycle::run_primitive::GeminiProviderTag` gains
+  the public field `resolved_thinking_level`, an
+  `Option<GeminiResolvedThinkingLevel>`: the request-local thinking level
+  that the provider-neutral `reasoning_effort` writes on one request's own
+  copy of the tag for `xhigh` on Gemini 4 Hydrogen (see Added). A struct
+  literal that names every field no longer compiles until it names the new
+  one (`resolved_thinking_level: None`) or ends in `..Default::default()`,
+  and a pattern that names every field needs the new one or `..`; a literal
+  or a pattern that already ends that way is unaffected. Nothing serialized
+  changes: the field is never written to a wire form, a stored form or a
+  schema, a serialized tag that names it is refused as an unknown field, and
+  `GeminiThinkingLevel` keeps its four values. A custom LLM client that
+  reports a generateContent route on the Gemini API or on Vertex AI is
+  handed the level in this field and is the one to send it as
+  `thinkingLevel`; a client that reports no route is never handed it.
+
 - **Rust hosts matching `ToolCatalogLoadRejectedReason` exhaustively:**
   `meerkat_core::ToolCatalogLoadRejectedReason` gains `HeldByAnotherSource`,
   after the last variant already published, `TemporarilyUnavailable`. No
@@ -56,6 +73,34 @@ them.
   written, and that, once the member host records again, the member's
   refused run is reported once and no remote turn outcome is owed. Tests
   only; no product line changes.
+
+- Gemini 4 Hydrogen takes the `xhigh` reasoning effort. Google documents
+  four thinking levels for `gemini-4-hydrogen`: low, medium, high (its
+  default) and xhigh. A session, a turn or a mob profile that sets the
+  provider-neutral `reasoning_effort` to `xhigh` on that model is now sent
+  with `thinkingLevel: "xhigh"` on the Gemini API and on Vertex AI, the
+  routes Google documents the level for, and the run reports the level as
+  it reports any other. The level is chosen with `reasoning_effort` only, on
+  every surface that takes that setting (CLI, JSON-RPC, REST, MCP, the
+  Python, TypeScript and Web SDKs, mob profiles); `models/catalog` lists it
+  among the model's `reasoning_effort_levels`. The Gemini `provider_tag` is
+  not a way to choose it: its `thinking_level` keeps the values `minimal`,
+  `low`, `medium` and `high`, a tag that names `xhigh` is still rejected
+  when it is read, and the model's parameter schema lists no `xhigh` for
+  the tag. On the Code Assist backend, for which Google publishes no
+  thinking levels, and on GitHub Copilot, `xhigh` on the model stays
+  refused as `unsupported_level` with `low`, `medium` and `high`, and a
+  model fallback skips such a target. A turn reasoning preference of
+  `xhigh` is applied on the same two routes and recorded as not applied
+  elsewhere; a turn that prefers `xhigh` and falls back to
+  `gemini-4-hydrogen` sends the retry without it, and `xhigh` from the next
+  turn. Nothing changes for a session that names no level (it sends no
+  thinking config, and the model thinks at its default) or for any other
+  Gemini model: `gemini-4-neon`, for which Google also documents `xhigh`,
+  keeps `low`, `medium` and `high`. For Rust hosts,
+  `GeminiResolvedThinkingLevel`, `GeminiThinkingLevel::from_effort_level`
+  and `GoogleBackendKind::documents_extended_thinking_levels` are new in
+  `meerkat-core` (see Breaking for the tag's new field).
 
 - Recovery controls cover terminal supervisor rotations alongside
   distinct-ID terminal history and verify rejection of malformed stored
@@ -143,6 +188,17 @@ them.
   as the entry above says), and on `held_by_another_source` the model
   should not retry the name. A session that had not loaded the name loads
   the other source's tool as usual.
+
+### Upgrade notes
+
+- Rolling back with `xhigh` on Gemini 4 Hydrogen. A session, a mob profile
+  or a member spec that holds `gemini-4-hydrogen` with `reasoning_effort`
+  `xhigh` is a form the releases before this one read and refuse: they
+  answer `unsupported_level` with `supported` `low`, `medium` and `high`
+  when such a session is created or resumed and when such a member is
+  built. Nothing stored changes shape, and nothing needs converting: where
+  a rollback must stay possible, set the level of those sessions and
+  profiles to `high`, or clear it, before rolling back.
 
 ## [0.9.22] - 2026-12-10
 

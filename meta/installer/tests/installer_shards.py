@@ -412,16 +412,23 @@ def toolchain(shards, plans, toolchains, environ=None):
     for _, value in chosen:
         mine = held.get(json.dumps(value, sort_keys=True), [])
         if len(mine) == 1:
-            values.append(read_toolchain(mine[0]))
+            values.append((value["shard"], read_toolchain(mine[0])))
         else:
             missing.append(f"shard {value['shard']} (attempt {value['run_attempt']})")
     if missing:
         raise SystemExit(f"No toolchain file of the execution that planned: {', '.join(missing)}. "
                          "A shard writes it only after its tests passed.")
-    if len(values) != shards or len(set(values)) != 1:
+    # Each kind is named with the shards that wrote it, so that a run in
+    # which a few shards set up another version says which ones and which.
+    kinds = {}
+    for shard, text in values:
+        kinds.setdefault(text, []).append(shard)
+    if len(values) != shards or len(kinds) != 1:
+        named = "; ".join(f"{text.strip()} on shards {', '.join(str(shard) for shard in sorted(members))}"
+                          for text, members in sorted(kinds.items(), key=lambda kind: min(kind[1])))
         raise SystemExit(f"Expected {shards} identical shard toolchains, found {len(values)} records of "
-                         f"{len(set(values))} kinds.")
-    print(values[0], end="")
+                         f"{len(kinds)} kinds: {named}.")
+    print(values[0][1], end="")
 
 
 def main(argv):

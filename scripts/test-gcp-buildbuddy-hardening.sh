@@ -410,11 +410,37 @@ scratch_workspace tls-line "build:buildbuddy --remote_cache=grpcs://a.example.in
 run_wrapper rc-tls-line --
 expect_ran "a .bazelrc line with only TLS endpoints" "--config=buildbuddy"
 # What `bb login` stores: the real client would append it to Bazel's
-# arguments as a --remote_header option.
+# arguments as a --remote_header option. It reads the repository's own
+# configuration for it and no other scope.
 scratch_workspace stored-login-key "# no endpoint line added"
 git config --file "${wrapper_root}/.git/config" buildbuddy.api-key "fake-stored-login-key-0123456789"
 run_wrapper stored-login-key --
 expect_refused "a repository whose git config holds a bb login key" "git config holds buildbuddy.api-key"
+if grep -qF -- "git config --local --unset buildbuddy.api-key" "${wrapper_work}/out"; then
+  pass "the refusal of a stored bb login key names the command that removes it from the repository's configuration"
+else
+  fail "the refusal of a stored bb login key does not name the command that removes it from the repository's configuration"
+fi
+# A repository configuration git cannot read may hold one: such a checkout
+# does not run. (The wrapper's first git call already stops on it, so this
+# pins the outcome, whichever line gives it.)
+scratch_workspace unreadable-git-config "# no endpoint line added"
+printf '[buildbuddy\n' >>"${wrapper_root}/.git/config"
+run_wrapper unreadable-git-config --
+if [[ "${wrapper_status}" -eq 0 ]]; then
+  fail "wrapper ran in a repository whose git config cannot be read"
+elif [[ -e "${wrapper_work}/tmp/fake-bb.argv" ]]; then
+  fail "wrapper started the client in a repository whose git config cannot be read"
+else
+  pass "wrapper does not run in a repository whose git config cannot be read"
+fi
+# The same key in the user's configuration is none of the client's business:
+# it does not read that scope, so such a checkout runs.
+scratch_workspace global-scope-key "# no endpoint line added"
+mkdir -p "${TEST_ROOT}/wrapper-global-scope-key/home"
+git config --file "${TEST_ROOT}/wrapper-global-scope-key/home/.gitconfig" buildbuddy.api-key "fake-global-scope-key-0123456789"
+run_wrapper global-scope-key --
+expect_ran "a checkout with a buildbuddy.api-key in the user's git config only" "--config=buildbuddy"
 wrapper_root="${REPO_ROOT}"
 
 run_wrapper gcp-no-ca "${GCP[@]}" BUILDBUDDY_GRPC_URL=grpcs://127.0.0.1:1986 \
@@ -647,7 +673,7 @@ checks = {
     "refuses a differing installed config": "config-mismatch" in STARTUP,
     "signs a per-boot certificate for the tunnel and internal IP": "subjectAltName=DNS:localhost,IP:127.0.0.1,IP:${internal_ip}" in STARTUP,
     "destroys the CA key": 'rm -f "${tls}/ca.key"' in STARTUP,
-    "checks readiness over TLS with the CA": '--cacert "${tls}/ca.crt" "https://127.0.0.1:${HTTPS_PORT}/readyz"' in STARTUP,
+    "checks readiness over TLS with the CA, for the server type it runs": '--cacert "${tls}/ca.crt" "https://127.0.0.1:${HTTPS_PORT}/readyz?server-type=buildbuddy-server"' in STARTUP,
     "reports the config hash and CA": "report config-sha256" in STARTUP and "report tls-ca" in STARTUP,
     "generates a per-boot JWT key": "BB_AUTH_JWT_KEY=" in STARTUP and "/dev/urandom" in STARTUP,
 }
@@ -1018,6 +1044,22 @@ if proc.returncode != 0 or problems:
 else:
     ok("executor pool ensure grants Secret Manager access per secret, drops the project-wide grant, and derives the template")
 
+# The executor registers its CPU capacity in cores. Under SYS_MILLICPU the
+# executor multiplies the value by 1000 itself, so a millicore count there
+# registered 1000 times the machine and no CPU estimate ever held a task back.
+# Run the startup script's own capacity lines on a machine of 64 CPUs.
+capacity = [line for line in script.splitlines() if line.startswith('cpus="$(')]
+passed = re.findall(r'-e "(SYS_[A-Z_]*CPU[A-Z_]*)=([^"]*)"', script)
+if len(capacity) != 1 or passed != [("SYS_CPU", "${cpus}")]:
+    fail(f"the executor must pass its core count as SYS_CPU and no other CPU capacity: {capacity} {passed}")
+else:
+    cores = subprocess.run(["bash", "-c", f"set -euo pipefail\nnproc() {{ echo 64; }}\n{capacity[0]}\nprintf '%s' \"${{cpus}}\"\n"],
+                           capture_output=True, text=True)
+    if cores.returncode != 0 or cores.stdout != "64":
+        fail(f"the executor's CPU capacity on 64 CPUs is {cores.stdout!r}, not 64 cores: {cores.stderr[-200:]}")
+    else:
+        ok("the executor registers its CPU capacity in cores under SYS_CPU")
+
 def template_body(script_text, account=EXECUTOR_SA, network="default", tags=None,
                   image="projects/debian-cloud/global/images/family/debian-12", extra_metadata=None):
     items = [{"key": "startup-script", "value": script_text}] + (extra_metadata or [])
@@ -1256,6 +1298,16 @@ if [[ "${#missing_wiring[@]}" -gt 0 ]]; then
   fail "buildbuddy.yml wiring lacks: ${missing_wiring[*]}"
 else
   pass "buildbuddy.yml verifies the installed config, tunnels submitters, passes the CA and stops the control plane after use"
+fi
+
+# Submitters reach the control plane through an IAP tunnel, which drops a
+# burst of new connections: the self-hosted config keeps Bazel's connections
+# few (its default is 100).
+tunnel_connections="$(sed -n 's/^build:buildbuddy-linux-gcp-ci-rbe --remote_max_connections=\([0-9][0-9]*\)$/\1/p' "${REPO_ROOT}/.bazelrc")"
+if [[ "${tunnel_connections}" =~ ^[0-9]+$ ]] && ((tunnel_connections >= 1 && tunnel_connections <= 16)); then
+  pass "the self-hosted config limits Bazel to ${tunnel_connections} connections through the tunnel"
+else
+  fail "the self-hosted config sets no small --remote_max_connections (got '${tunnel_connections}'): a lane that uploads the whole checkout does not survive the IAP tunnel (UNAVAILABLE, exit 34)"
 fi
 
 if [[ "${failures}" -gt 0 ]]; then

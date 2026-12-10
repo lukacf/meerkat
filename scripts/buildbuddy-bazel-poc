@@ -119,7 +119,10 @@ command="${BUILDBUDDY_BAZEL_COMMAND:-build}"
 requested_command="${command}"
 extra_args=()
 enforced_args=()
-fast_test_tag_filters="-local,-e2e,-system,-live,-integration,-slow,-required-feature,-trybuild,-snapshot,-fixture"
+# cargo-equivalent: the nested Cargo lanes (//tools/buildbuddy:*_cargo_equivalent_test)
+# carry none of the other tags, so without it a "fast" //... run also started
+# every one of them (whole-workspace Cargo builds, the SDK suites, the audit).
+fast_test_tag_filters="-local,-e2e,-system,-live,-integration,-slow,-required-feature,-trybuild,-snapshot,-fixture,-cargo-equivalent"
 e2e_test_env=(
   --test_env=ANTHROPIC_API_KEY
   --test_env=RKAT_ANTHROPIC_API_KEY
@@ -1207,15 +1210,24 @@ if [[ -n "${remote_header_dir}" ]]; then
     exit 1
   fi
 fi
-# A key that `bb login` stored (buildbuddy.api-key in the repository's git
-# config) is one more way onto a command line: the bb client appends it to
-# Bazel's arguments as a --remote_header option whenever no such option is
-# among them, with or without a remote endpoint. A repository that holds one
-# is refused, as is one whose git config cannot be read.
+# A key that `bb login` stored (buildbuddy.api-key in the repository's own git
+# configuration) is one more way onto a command line: the bb client appends it
+# to Bazel's arguments as a --remote_header option whenever no such option is
+# among them, with or without a remote endpoint. The client reads the
+# repository's configuration for it and no other scope: a key of that name in
+# the user's or the system's configuration is not taken, so only the
+# repository's scope is read here, and the advice below removes what was
+# found. A repository that holds one is refused. A repository whose
+# configuration git cannot read does not get this far (the wrapper's first
+# git call stops on it); the second refusal keeps that closed if it ever
+# does.
 stored_login_key_status=0
-git -C "${workspace_root}" config --get buildbuddy.api-key >/dev/null 2>&1 || stored_login_key_status="$?"
-if [[ "${stored_login_key_status}" -ne 1 ]]; then
-  echo "error: this repository's git config holds buildbuddy.api-key (what bb login stores), or it could not be read; the bb client would put that key on the Bazel command line. Remove it (git config --unset buildbuddy.api-key); remote runs take their key from BUILDBUDDY_API_KEY" >&2
+git -C "${workspace_root}" config --local --get buildbuddy.api-key >/dev/null 2>&1 || stored_login_key_status="$?"
+if [[ "${stored_login_key_status}" -eq 0 ]]; then
+  echo "error: this repository's git config holds buildbuddy.api-key (what bb login stores); the bb client would put that key on the Bazel command line. Remove it (git config --local --unset buildbuddy.api-key); remote runs take their key from BUILDBUDDY_API_KEY" >&2
+  exit 1
+elif [[ "${stored_login_key_status}" -ne 1 ]]; then
+  echo "error: this repository's git config could not be read (git config --local --get buildbuddy.api-key ended with status ${stored_login_key_status}), so a key that bb login stored there cannot be ruled out; the bb client would put such a key on the Bazel command line" >&2
   exit 1
 fi
 bb_client_exec() {

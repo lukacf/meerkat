@@ -29,7 +29,9 @@ runner pack with: one plain ustar member the check takes, and nothing packed
 under a name that is not a plain file name or for what is no regular file.
 And release.yml's sparse checkouts of the workflow's own commit: the files
 each one lists are enough to run the check, and the packing script where the
-job packs with it.
+job packs with it. And release.yml's two publishers: the step right before
+each upload of archives, run as the workflow has it, reads every archive of
+the set, stops at one the SDKs refuse and at a set that is empty.
 """
 
 from __future__ import annotations
@@ -1027,6 +1029,158 @@ class ReleaseToolingCheckoutTests(unittest.TestCase):
                 )
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertIn(f"sha256 {sha256(self.BINARY)}", result.stdout)
+
+
+WORKFLOW_STEP = re.compile(r"^      - ", re.MULTILINE)
+RELEASE_UPLOAD = "uses: softprops/action-gh-release@"
+UPLOADED_ARCHIVES = re.compile(r"^\s+(?:files:\s+)?(\S+\.(?:tar\.gz|zip))\s*$", re.MULTILINE)
+STEP_RUN_LINE = re.compile(r"^        run: (?![|>])(.+)$", re.MULTILINE)
+STEP_RUN_BLOCK = re.compile(r"^        run: \|[+-]?\n((?:(?:          [^\n]*)?\n)+)", re.MULTILINE)
+
+
+def archive_uploads() -> dict[str, list[tuple[str, str, list[str]]]]:
+    """release.yml's uploads of archives to the release, by job: the name of
+    the uploading step, the shell script of the step right before it (empty
+    when that step runs none) and the patterns the upload names."""
+    jobs = RELEASE_WORKFLOW.read_text(encoding="utf-8").split("\njobs:\n", 1)[1]
+    parts = WORKFLOW_JOB.split(jobs)
+    found: dict[str, list[tuple[str, str, list[str]]]] = {}
+    for name, block in zip(parts[1::2], parts[2::2]):
+        steps = WORKFLOW_STEP.split(block.split("\n    steps:\n", 1)[-1])[1:]
+        for index, step in enumerate(steps):
+            patterns = UPLOADED_ARCHIVES.findall(step) if RELEASE_UPLOAD in step else []
+            if not patterns:
+                continue
+            before = steps[index - 1] if index else ""
+            line, block_run = STEP_RUN_LINE.search(before), STEP_RUN_BLOCK.search(before)
+            script = line.group(1) if line else (block_run.group(1) if block_run else "")
+            found.setdefault(name, []).append((step.splitlines()[0].removeprefix("name: "), script, patterns))
+    return found
+
+
+# What each publisher uploads: the critical one the twelve archives of the
+# Linux and macOS arm64 targets, the trailing one the complete set.
+CRITICAL_TARGETS = ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "aarch64-apple-darwin")
+PUBLISHED_SETS = {
+    "publish_critical_release_assets": sorted(
+        f"{prefix}-{VERSION}-{target}.tar.gz" for prefix in PREFIXES for target in CRITICAL_TARGETS
+    ),
+    "publish_github_release": all_archive_names(),
+}
+
+
+class PublisherArchiveReadTests(unittest.TestCase):
+    """A publisher uploads archives this run may not have built: a
+    prebuild's, or an earlier run's in an asset recovery, which passed no
+    build job of this run. So the step right before each upload of archives
+    reads them with the archive check. The rows take that step's script from
+    release.yml as it stands and run it, as the runner's default shell does,
+    in a directory that holds the check, the SDK reader and archives under
+    release asset names where the upload's patterns look for them."""
+
+    SETS = PUBLISHED_SETS
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.uploads = archive_uploads()
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def publisher(self, job: str, label: str) -> tuple[Path, str, dict[str, Path]]:
+        """A publisher's working directory before its upload: its checkout
+        (the check and the reader) and its set of archives, each a well-formed
+        one, in the directory of the upload pattern that matches its name.
+        Answers the directory, the script of the step before the upload and
+        where each archive is."""
+        uploads = self.uploads.get(job, [])
+        self.assertEqual(len(uploads), 1, f"{job} uploads archives in {len(uploads)} steps")
+        step, script, patterns = uploads[0]
+        self.assertIn(
+            "scripts/check-release-archive-shape",
+            script,
+            f"the step before `{step}` of {job} does not read the archives it uploads",
+        )
+        work = self.root / f"{job}-{label}"
+        for path in ("scripts/check-release-archive-shape", "sdks/python/meerkat/_release_archive.py"):
+            (work / path).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(REPO_ROOT / path, work / path)
+        placed: dict[str, Path] = {}
+        for name in self.SETS[job]:
+            extension = "zip" if name.endswith(".zip") else "tar.gz"
+            directories = [pattern.rsplit("/", 1)[0] for pattern in patterns if pattern.endswith(f"/*.{extension}")]
+            self.assertEqual(len(directories), 1, f"{job} uploads {name} by {len(directories)} of {patterns}")
+            binary = name.split(f"-{VERSION}-")[0] + (".exe" if extension == "zip" else "")
+            placed[name] = work / directories[0] / name
+            placed[name].parent.mkdir(parents=True, exist_ok=True)
+            placed[name].write_bytes(archive_bytes(extension, {binary: f"{name} holds {binary}\n".encode()}))
+        return work, script, placed
+
+    def read(self, work: Path, script: str) -> subprocess.CompletedProcess:
+        # A `run:` step without a `shell:` runs under `bash -e`.
+        return subprocess.run(
+            ["bash", "-e", "-c", script], capture_output=True, text=True, check=False, cwd=work
+        )
+
+    def test_the_publishers_are_the_two_jobs_that_upload_archives(self) -> None:
+        self.assertEqual(sorted(self.uploads), sorted(self.SETS))
+
+    def test_each_publisher_reads_every_archive_it_uploads(self) -> None:
+        for job, names in self.SETS.items():
+            with self.subTest(job=job):
+                work, script, _placed = self.publisher(job, "whole")
+                result = self.read(work, script)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(
+                    sorted(line.split(":")[0] for line in result.stdout.splitlines()),
+                    sorted(f"ok {name}" for name in names),
+                )
+
+    def test_each_publisher_stops_at_an_archive_the_sdks_refuse(self) -> None:
+        # What the macOS tar packs beside a file that carries an extended
+        # attribute, and a zip with a second entry: each under the name of an
+        # archive the publisher uploads.
+        refused = {
+            f"rkat-rpc-{VERSION}-aarch64-apple-darwin.tar.gz": "tar-apple-double.tar.gz",
+            f"rkat-rpc-{VERSION}-x86_64-pc-windows-msvc.zip": "zip-two-members.zip",
+        }
+        ran = 0
+        for job, names in self.SETS.items():
+            for name, fixture in refused.items():
+                if name not in names:
+                    continue
+                with self.subTest(job=job, archive=name):
+                    work, script, placed = self.publisher(job, fixture)
+                    shutil.copyfile(ARCHIVE_FIXTURES / fixture, placed[name])
+                    result = self.read(work, script)
+                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                    self.assertIn(f"REFUSED {name} must hold exactly one regular file", result.stderr)
+                    self.assertEqual(result.stderr.count("REFUSED "), 1, result.stderr)
+                    self.assertEqual(len(result.stdout.splitlines()), len(names) - 1, result.stdout)
+                    ran += 1
+        self.assertEqual(ran, 3)
+
+    def test_each_publisher_stops_when_an_upload_pattern_matches_nothing(self) -> None:
+        # An empty set is not a set that was read.
+        for job in self.SETS:
+            with self.subTest(job=job):
+                work, script, placed = self.publisher(job, "empty")
+                for path in placed.values():
+                    path.unlink()
+                result = self.read(work, script)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn("nothing was checked", result.stderr)
+                self.assertEqual(result.stdout, "")
+
+    def test_each_publisher_stops_without_the_reader_in_its_checkout(self) -> None:
+        for job in self.SETS:
+            with self.subTest(job=job):
+                work, script, _placed = self.publisher(job, "no-reader")
+                (work / "sdks/python/meerkat/_release_archive.py").unlink()
+                result = self.read(work, script)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("cannot load the SDKs' archive reader", result.stderr)
 
 
 class VerifyTests(unittest.TestCase):

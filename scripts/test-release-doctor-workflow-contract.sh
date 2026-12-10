@@ -39,8 +39,8 @@ MACOS_X86_PASS="PASS Intel macOS release binaries build on the BuildBuddy lane w
 MACOS_X86_FAIL="FAIL Intel macOS release binaries must build on the BuildBuddy lane when it is selected"
 REGISTRATIONS_PASS="PASS Every release binary is asked for its link-time registrations (capabilities, built-in skills) on a runner that runs it before it is published; the BuildBuddy lane's Linux aarch64 and macOS arm64 binaries on runners of their own, which the critical gate requires"
 REGISTRATIONS_FAIL="FAIL Every release binary must be asked for its link-time registrations (scripts/check-release-binary-registrations) on a runner that runs it before it is published"
-ARCHIVE_SHAPE_PASS="PASS Every release build job reads each archive it packs with the SDKs' own reader (scripts/check-release-archive-shape) before the archive is stamped, attested or uploaded, and the jobs that can pack on a macOS runner pack through scripts/release-pack-archive"
-ARCHIVE_SHAPE_FAIL="FAIL Every release build job must read each archive it packs with the SDKs' own reader (scripts/check-release-archive-shape) before the archive is stamped, attested or uploaded"
+ARCHIVE_SHAPE_PASS="PASS Every release build job reads each archive it packs with the SDKs' own reader (scripts/check-release-archive-shape) before the archive is stamped, attested or uploaded, each publisher reads every archive in the step right before it uploads it, and the jobs that can pack on a macOS runner pack through scripts/release-pack-archive"
+ARCHIVE_SHAPE_FAIL="FAIL Every release build job must read each archive it packs with the SDKs' own reader (scripts/check-release-archive-shape) before the archive is stamped, attested or uploaded, each publisher must read every archive in the step right before it uploads it"
 CLOSURES_PASS="PASS The release binaries and the Web SDK runtime compile no package under another product's root"
 CLOSURES_FAIL="FAIL A release binary or the Web SDK runtime compiles a package under another product's root"
 BASELINE_PASS="PASS Semver baseline rustdoc builds alongside the release and gates nothing; it attaches only to a published release, never replacing an attached one"
@@ -118,6 +118,13 @@ STEP_BODY = r"(?:        .*\n|          .*\n|\n)*?(?=      - name: |\Z|  [a-z_]+
 READBACK_STEP = re.compile(r"      - name: Verify all Rust crates are public\n" + STEP_BODY)
 SLO_STEP = re.compile(r"      - name: Enforce the 30 minute Rust publication SLO\n" + STEP_BODY)
 PYTHON_SDK_STEP = re.compile(r"      - name: Publish Python SDK\n")
+# The critical publisher's read of its archives, the step right before its
+# upload (the blank line after it included).
+CRITICAL_READ_STEP = (
+    "      - name: Read every critical archive as the SDKs read it\n"
+    "        run: python3 scripts/check-release-archive-shape critical-release-artifacts/*.tar.gz\n"
+    "\n"
+)
 
 if name == "evidence-step-removed":
     match = EVIDENCE_STEP.search(text)
@@ -747,6 +754,196 @@ elif name == "archive-shape-windows-action-from-the-release-tree":
     replace_once(
         "        uses: ./.release-tooling/.github/actions/build-windows-cross\n",
         "        uses: ./.github/actions/build-windows-cross\n",
+    )
+elif name == "archive-shape-critical-publisher-unread":
+    # The critical publisher uploads what it downloaded: a prebuild's
+    # archives, which no build job of this run packed, go up unread.
+    replace_once(CRITICAL_READ_STEP, "")
+elif name == "archive-shape-trailing-publisher-reads-no-zip":
+    # The trailing publisher reads the tar archives and uploads the Windows
+    # zips beside them.
+    replace_once(
+        "        run: python3 scripts/check-release-archive-shape prepared-release-artifacts/*.tar.gz "
+        "prepared-release-artifacts/*.zip\n",
+        "        run: python3 scripts/check-release-archive-shape prepared-release-artifacts/*.tar.gz\n",
+    )
+elif name == "archive-shape-publisher-step-after-the-read":
+    # A step between the read and the upload: what goes up is no longer what
+    # was read.
+    replace_once(
+        CRITICAL_READ_STEP,
+        CRITICAL_READ_STEP
+        + "      - name: Sign the archives again\n"
+        "        run: scripts/sign-again critical-release-artifacts\n"
+        "\n",
+    )
+elif name == "archive-shape-publisher-read-may-fail":
+    # The read's verdict is thrown away.
+    replace_once(
+        "        run: python3 scripts/check-release-archive-shape critical-release-artifacts/*.tar.gz\n",
+        "        run: python3 scripts/check-release-archive-shape critical-release-artifacts/*.tar.gz || true\n",
+    )
+elif name == "archive-shape-publisher-read-conditional":
+    # The trailing publisher reads only a prebuild's archives: an asset
+    # recovery of an earlier run uploads unread.
+    replace_once(
+        "      - name: Read every archive as the SDKs read it\n",
+        "      - name: Read every archive as the SDKs read it\n"
+        "        if: ${{ needs.release_prebuild.outputs.run_id != '' }}\n",
+    )
+elif name == "archive-shape-publisher-read-tolerated":
+    replace_once(
+        "      - name: Read every critical archive as the SDKs read it\n",
+        "      - name: Read every critical archive as the SDKs read it\n"
+        "        continue-on-error: true\n",
+    )
+elif name == "archive-shape-publisher-upload-after-a-failure":
+    # The upload runs whatever the read said.
+    replace_once(
+        "      - name: Publish release archives\n",
+        "      - name: Publish release archives\n"
+        "        if: ${{ always() }}\n",
+    )
+elif name == "archive-shape-publisher-helpers-of-the-tag":
+    # The trailing publisher runs the release tag's copy of the check: an
+    # asset recovery of a tag from before the read has none.
+    replace_once(
+        "      - name: Checkout workflow helpers\n"
+        "        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6\n"
+        "        with:\n"
+        "          fetch-depth: 0\n"
+        "          persist-credentials: false\n"
+        "\n"
+        "      - name: Download all artifacts\n",
+        "      - name: Checkout workflow helpers\n"
+        "        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6\n"
+        "        with:\n"
+        "          ref: ${{ github.event.inputs.release_tag }}\n"
+        "          fetch-depth: 0\n"
+        "          persist-credentials: false\n"
+        "\n"
+        "      - name: Download all artifacts\n",
+    )
+elif name == "archive-shape-publisher-sparse-helpers":
+    # The critical publisher's checkout lists the check and not the SDK
+    # reader the check loads.
+    replace_once(
+        "      - name: Checkout\n"
+        "        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6\n"
+        "        with:\n"
+        "          fetch-depth: 0\n"
+        "          persist-credentials: false\n"
+        "\n"
+        "      - name: Download this run's release archives\n",
+        "      - name: Checkout\n"
+        "        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6\n"
+        "        with:\n"
+        "          fetch-depth: 0\n"
+        "          persist-credentials: false\n"
+        "          sparse-checkout: |\n"
+        "            scripts/check-release-archive-shape\n"
+        "            scripts/verify-release-asset-provenance\n"
+        "          sparse-checkout-cone-mode: false\n"
+        "\n"
+        "      - name: Download this run's release archives\n",
+    )
+elif name == "archive-shape-publisher-without-a-checkout":
+    # The critical publisher checks nothing out: its read has no check to run.
+    replace_once(
+        "      - name: Checkout\n"
+        "        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6\n"
+        "        with:\n"
+        "          fetch-depth: 0\n"
+        "          persist-credentials: false\n"
+        "\n"
+        "      - name: Download this run's release archives\n",
+        "      - name: Download this run's release archives\n",
+    )
+elif name == "archive-shape-upload-from-another-directory":
+    # The upload expands its patterns under a base directory of its own: not
+    # the files the read named.
+    replace_once(
+        "          files: |\n"
+        "            prepared-release-artifacts/*.tar.gz\n"
+        "            prepared-release-artifacts/*.zip\n",
+        "          working_directory: staging\n"
+        "          files: |\n"
+        "            prepared-release-artifacts/*.tar.gz\n"
+        "            prepared-release-artifacts/*.zip\n",
+    )
+elif name == "archive-shape-publisher-default-directory":
+    # The critical publisher's commands run in a directory of their own, the
+    # read among them, and the upload still expands in the working tree.
+    replace_once(
+        "    runs-on: ubuntu-24.04\n"
+        "    permissions:\n"
+        "      actions: read\n"
+        "      attestations: read\n"
+        "      contents: write\n"
+        "    steps:\n"
+        "      - name: Checkout\n",
+        "    runs-on: ubuntu-24.04\n"
+        "    defaults:\n"
+        "      run:\n"
+        "        working-directory: staging\n"
+        "    permissions:\n"
+        "      actions: read\n"
+        "      attestations: read\n"
+        "      contents: write\n"
+        "    steps:\n"
+        "      - name: Checkout\n",
+    )
+elif name == "archive-shape-upload-by-a-wide-pattern":
+    # The upload names everything in the directory: the read cannot be held
+    # to what such a pattern matches.
+    replace_once(
+        "          files: |\n"
+        "            prepared-release-artifacts/*.tar.gz\n"
+        "            prepared-release-artifacts/*.zip\n",
+        "          files: |\n"
+        "            prepared-release-artifacts/*\n",
+    )
+elif name == "archive-shape-archives-through-gh-upload":
+    # A second way onto the release, which no read precedes.
+    replace_once(
+        CRITICAL_READ_STEP,
+        CRITICAL_READ_STEP
+        + "      - name: Upload the archives directly\n"
+        "        env:\n"
+        "          GH_TOKEN: ${{ github.token }}\n"
+        "        run: |\n"
+        '          gh release upload "${GITHUB_REF_NAME}" \\\n'
+        "            critical-release-artifacts/*.tar.gz\n"
+        "\n",
+    )
+elif name == "archive-shape-a-third-uploader":
+    # Another job puts archives on the release.
+    replace_once(
+        "          gh release upload \"${RELEASE_TAG}\" \\\n"
+        "            --repo \"${GITHUB_REPOSITORY}\" \\\n"
+        "            \"semver-baseline/${asset}\"\n",
+        "          gh release upload \"${RELEASE_TAG}\" \\\n"
+        "            --repo \"${GITHUB_REPOSITORY}\" \\\n"
+        "            \"semver-baseline/${asset}\"\n"
+        "\n"
+        "      - name: Attach more\n"
+        "        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2\n"
+        "        with:\n"
+        "          files: semver-baseline/*.tar.gz\n"
+        "          overwrite_files: false\n",
+    )
+elif name == "archive-shape-publisher-read-as-a-block":
+    # Equivalent: the read as a block scalar, with the shell options the
+    # other steps set and its patterns on lines of their own.
+    replace_once(
+        "        run: python3 scripts/check-release-archive-shape prepared-release-artifacts/*.tar.gz "
+        "prepared-release-artifacts/*.zip\n",
+        "        run: |\n"
+        "          set -euo pipefail\n"
+        "          # Both kinds, as the upload names them.\n"
+        "          python3 scripts/check-release-archive-shape \\\n"
+        "            prepared-release-artifacts/*.zip \\\n"
+        "            prepared-release-artifacts/*.tar.gz\n",
     )
 elif name == "prebuild-any-backend":
     # The request no longer checks the backend, so a GitHub-hosted prebuild
@@ -1842,6 +2039,62 @@ expect_tree_fail_named archive-shape-checker-missing "${TEST_ROOT}/archive-shape
 mutate_tree archive-shape-reader-missing "${TEST_ROOT}/archive-shape-reader-missing"
 expect_tree_fail_named archive-shape-reader-missing "${TEST_ROOT}/archive-shape-reader-missing" \
   "\`sdks/python/meerkat/_release_archive.py\`, the SDK reader \`scripts/check-release-archive-shape\` loads, is missing" archive-shape
+
+# The publishers read too: an archive of a prebuild or of an earlier run
+# (assets_run_id) passed no build job of this run. The step right before each
+# upload of archives is the read of exactly those archives, and nothing can
+# skip it, follow it or outlive its failure.
+CRITICAL_UNREAD="job \`publish_critical_release_assets\` step \`Publish Linux and macOS arm64 release assets\` uploads release archives, and the step before it is not the read of them: a step that runs \`python3 scripts/check-release-archive-shape critical-release-artifacts/*.tar.gz\` and nothing else"
+mutate archive-shape-critical-publisher-unread "${TEST_ROOT}/archive-shape-critical-publisher-unread.yml"
+expect_fail_named archive-shape-critical-publisher-unread "${TEST_ROOT}/archive-shape-critical-publisher-unread.yml" \
+  "$CRITICAL_UNREAD" archive-shape
+mutate archive-shape-trailing-publisher-reads-no-zip "${TEST_ROOT}/archive-shape-trailing-publisher-reads-no-zip.yml"
+expect_fail_named archive-shape-trailing-publisher-reads-no-zip "${TEST_ROOT}/archive-shape-trailing-publisher-reads-no-zip.yml" \
+  "job \`publish_github_release\` step \`Publish release archives\` uploads release archives, and the step before it is not the read of them: a step that runs \`python3 scripts/check-release-archive-shape prepared-release-artifacts/*.tar.gz prepared-release-artifacts/*.zip\` and nothing else" archive-shape
+mutate archive-shape-publisher-step-after-the-read "${TEST_ROOT}/archive-shape-publisher-step-after-the-read.yml"
+expect_fail_named archive-shape-publisher-step-after-the-read "${TEST_ROOT}/archive-shape-publisher-step-after-the-read.yml" \
+  "$CRITICAL_UNREAD" archive-shape
+mutate archive-shape-publisher-read-may-fail "${TEST_ROOT}/archive-shape-publisher-read-may-fail.yml"
+expect_fail_named archive-shape-publisher-read-may-fail "${TEST_ROOT}/archive-shape-publisher-read-may-fail.yml" \
+  "$CRITICAL_UNREAD" archive-shape
+mutate archive-shape-publisher-read-conditional "${TEST_ROOT}/archive-shape-publisher-read-conditional.yml"
+expect_fail_named archive-shape-publisher-read-conditional "${TEST_ROOT}/archive-shape-publisher-read-conditional.yml" \
+  "job \`publish_github_release\` step \`Read every archive as the SDKs read it\` reads the archives under \`if\`; the read is a step with a name and the one command, so that nothing skips it, moves it or lets it fail" archive-shape
+mutate archive-shape-publisher-read-tolerated "${TEST_ROOT}/archive-shape-publisher-read-tolerated.yml"
+expect_fail_named archive-shape-publisher-read-tolerated "${TEST_ROOT}/archive-shape-publisher-read-tolerated.yml" \
+  "job \`publish_critical_release_assets\` step \`Read every critical archive as the SDKs read it\` reads the archives under \`continue-on-error\`; the read is a step with a name and the one command, so that nothing skips it, moves it or lets it fail" archive-shape
+mutate archive-shape-publisher-upload-after-a-failure "${TEST_ROOT}/archive-shape-publisher-upload-after-a-failure.yml"
+expect_fail_named archive-shape-publisher-upload-after-a-failure "${TEST_ROOT}/archive-shape-publisher-upload-after-a-failure.yml" \
+  "job \`publish_github_release\` step \`Publish release archives\` uploads release archives under a condition that lets it run after a failed step (\`always()\`)" archive-shape
+mutate archive-shape-publisher-helpers-of-the-tag "${TEST_ROOT}/archive-shape-publisher-helpers-of-the-tag.yml"
+expect_fail_named archive-shape-publisher-helpers-of-the-tag "${TEST_ROOT}/archive-shape-publisher-helpers-of-the-tag.yml" \
+  "job \`publish_github_release\` reads the archives with the helpers of \`\${{ github.event.inputs.release_tag }}\`, not of the workflow's own commit (a checkout without \`ref\`): another tree may hold no \`scripts/check-release-archive-shape\`" archive-shape
+mutate archive-shape-publisher-sparse-helpers "${TEST_ROOT}/archive-shape-publisher-sparse-helpers.yml"
+expect_fail_named archive-shape-publisher-sparse-helpers "${TEST_ROOT}/archive-shape-publisher-sparse-helpers.yml" \
+  "job \`publish_critical_release_assets\` does not check out \`sdks/python/meerkat/_release_archive.py\`, which its read of the archives needs" archive-shape
+mutate archive-shape-publisher-without-a-checkout "${TEST_ROOT}/archive-shape-publisher-without-a-checkout.yml"
+expect_fail_named archive-shape-publisher-without-a-checkout "${TEST_ROOT}/archive-shape-publisher-without-a-checkout.yml" \
+  "job \`publish_critical_release_assets\` checks out its working tree 0 times before it reads the archives; expected exactly one checkout without a \`path\`" archive-shape
+mutate archive-shape-upload-from-another-directory "${TEST_ROOT}/archive-shape-upload-from-another-directory.yml"
+expect_fail_named archive-shape-upload-from-another-directory "${TEST_ROOT}/archive-shape-upload-from-another-directory.yml" \
+  "job \`publish_github_release\` step \`Publish release archives\` uploads release archives from \`working_directory: staging\`; the read before it runs in the job's working tree, so the upload must take its archives from there" archive-shape
+mutate archive-shape-publisher-default-directory "${TEST_ROOT}/archive-shape-publisher-default-directory.yml"
+expect_fail_named archive-shape-publisher-default-directory "${TEST_ROOT}/archive-shape-publisher-default-directory.yml" \
+  "job \`publish_critical_release_assets\` runs its steps under \`defaults\`; the read before \`Publish Linux and macOS arm64 release assets\` must run in the job's working tree, where the upload expands its patterns" archive-shape
+mutate archive-shape-upload-by-a-wide-pattern "${TEST_ROOT}/archive-shape-upload-by-a-wide-pattern.yml"
+expect_fail_named archive-shape-upload-by-a-wide-pattern "${TEST_ROOT}/archive-shape-upload-by-a-wide-pattern.yml" \
+  "job \`publish_github_release\` step \`Publish release archives\` uploads by the pattern \`prepared-release-artifacts/*\`, which can match a release archive without naming one as \`<directory>/*.tar.gz\` or \`<directory>/*.zip\`, the form the read before the upload is held to" archive-shape
+expect_fail_named archive-shape-upload-by-a-wide-pattern "${TEST_ROOT}/archive-shape-upload-by-a-wide-pattern.yml" \
+  "job \`publish_github_release\` uploads no release archive the check can hold to the read (a \`softprops/action-gh-release\` step whose \`files\` name \`<directory>/*.tar.gz\` or \`<directory>/*.zip\`)" archive-shape
+mutate archive-shape-archives-through-gh-upload "${TEST_ROOT}/archive-shape-archives-through-gh-upload.yml"
+expect_fail_named archive-shape-archives-through-gh-upload "${TEST_ROOT}/archive-shape-archives-through-gh-upload.yml" \
+  "job \`publish_critical_release_assets\` step \`Upload the archives directly\` uploads with \`gh release upload\`; release archives go up through \`softprops/action-gh-release\` in the step right after \`scripts/check-release-archive-shape\` has read them, and only \`attach_semver_baseline\` attaches with \`gh release upload\`" archive-shape
+mutate archive-shape-a-third-uploader "${TEST_ROOT}/archive-shape-a-third-uploader.yml"
+expect_fail_named archive-shape-a-third-uploader "${TEST_ROOT}/archive-shape-a-third-uploader.yml" \
+  "job \`attach_semver_baseline\` step \`Attach more\` uploads release archives, and the step before it is not the read of them: a step that runs \`python3 scripts/check-release-archive-shape semver-baseline/*.tar.gz\` and nothing else" archive-shape
+# Equivalent: the read as a block scalar, its patterns in another order.
+mutate archive-shape-publisher-read-as-a-block "${TEST_ROOT}/archive-shape-publisher-read-as-a-block.yml"
+expect_pass archive-shape-publisher-read-as-a-block "${TEST_ROOT}/archive-shape-publisher-read-as-a-block.yml" archive-shape
 
 # The prebuild closure follows a module's relative imports and the files the
 # npm scripts a build script runs execute with node: a product's root named

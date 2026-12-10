@@ -1081,6 +1081,66 @@ class PublishedInputTests(GuardTest):
         self.assertFindings('constant VERSION = "1.3.9": pins demo-meta 1.3.9, older than 1.3.10, the release '
                             "before its version 1.4.2 in this tree (meta/CHANGELOG.md)")
 
+    PENDING = "## [Unreleased]\n\n### Fixed\n\n- A note that waits for its release.\n\n"
+
+    def judged(self, version):
+        """The inputs name `version`; what the check says, as (exit code, its report)."""
+        self.inputs(version)
+        self.runtime(version)
+        code, _, err = self.repo.run()
+        return code, err
+
+    def test_between_two_releases_one_release_back_warns_and_two_back_fail(self):
+        # The tree between two releases: pending notes above the section stamped for the
+        # tree's own version, the earlier releases below it.
+        self.repo.changelog("meta/", "1.4.2", "1.4.1", "1.4.0", pending=self.PENDING)
+        self.assertEqual(self.judged("1.4.2"), (0, ""))
+        code, err = self.judged("1.4.1")
+        self.assertEqual((code, err.count("\n")), (0, 1), err)
+        self.assertIn("WARNING: 3 published release input pin(s) name meta 1.4.1", err)
+        code, err = self.judged("1.4.0")
+        self.assertEqual(code, 1, err)
+        self.assertIn("pins demo-meta 1.4.0, older than 1.4.1, the release before its version 1.4.2", err)
+        self.assertNotIn("WARNING", err)
+
+    def test_a_top_stamped_section_older_than_the_tree_s_version_is_the_release_before_it(self):
+        # A version bump whose section is not stamped yet: the newest stamped section is the
+        # release before the tree's version.
+        self.bump_meta("1.4.3")
+        self.repo.changelog("meta/", "1.4.2", "1.4.1", "1.4.0", pending=self.PENDING)
+        self.assertEqual(self.judged("1.4.3"), (0, ""))
+        code, err = self.judged("1.4.2")
+        self.assertEqual((code, err.count("\n")), (0, 1), err)
+        self.assertIn("WARNING: 3 published release input pin(s) name meta 1.4.2", err)
+        code, err = self.judged("1.4.1")
+        self.assertEqual(code, 1, err)
+        self.assertIn("pins demo-meta 1.4.1, older than 1.4.2, the release before its version 1.4.3", err)
+        self.assertNotIn("WARNING", err)
+
+    def test_a_section_stamped_for_a_later_version_does_not_count(self):
+        # A changelog stamped ahead of the version bump: what it stamps above the tree's
+        # version is no release before it.
+        self.repo.changelog("meta/", "1.4.3", "1.4.2", "1.4.1", "1.4.0", pending=self.PENDING)
+        self.assertEqual(self.judged("1.4.2"), (0, ""))
+        code, err = self.judged("1.4.1")
+        self.assertEqual((code, err.count("\n")), (0, 1), err)
+        self.assertIn("WARNING: 3 published release input pin(s) name meta 1.4.1", err)
+        code, err = self.judged("1.4.0")
+        self.assertEqual(code, 1, err)
+        self.assertIn("pins demo-meta 1.4.0, older than 1.4.1, the release before its version 1.4.2", err)
+
+    def test_no_stamped_section_under_unreleased_fails_an_older_input_and_no_other(self):
+        # A changelog that has pending notes and no stamped section at all: inputs that name the
+        # tree's version are behind nothing; an older one fails, since no release is known to
+        # have come before the tree's version.
+        self.repo.changelog("meta/", pending=self.PENDING)
+        self.assertEqual(self.judged("1.4.2"), (0, ""))
+        code, err = self.judged("1.4.1")
+        self.assertEqual(code, 1, err)
+        self.assertIn("pins demo-meta 1.4.1, older than its version 1.4.2 in this tree, and meta/CHANGELOG.md "
+                      "stamps no release before 1.4.2", err)
+        self.assertNotIn("WARNING", err)
+
     def test_each_product_is_judged_by_its_own_changelog(self):
         # Core's changelog is at the root of the tree and says that 1.4.0 came before 1.4.2;
         # Meta's says that 1.4.1 did.
@@ -1530,6 +1590,8 @@ class CommandTests(unittest.TestCase):
                 "The release before a version is the newest release below it that the product's own changelog "
                 "stamps (`## [X.Y.Z] - YYYY-MM-DD` in `<root>/CHANGELOG.md`, the root from ci/products.json); no "
                 "network and no tag is read.",
+                "The version in this tree need not be stamped itself, as before a release commit stamps it, and a "
+                "section stamped for a later version does not count.",
                 "Where that changelog is missing, or stamps no release below the version, nothing says how far "
                 "behind an older input is, and it fails the check."):
             with self.subTest(sentence=sentence):

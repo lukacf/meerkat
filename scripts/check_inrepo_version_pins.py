@@ -106,12 +106,14 @@ class, per product, apart from the ordinary rule:
     second release behind. The release before a version is the newest
     release below it that the product's own changelog stamps
     (`## [X.Y.Z] - YYYY-MM-DD` in `<root>/CHANGELOG.md`, the root from
-    ci/products.json); no network and no tag is read. Where that changelog
-    is missing, or stamps no release below the version, nothing says how far
-    behind an older input is, and it fails the check. A product configured
-    inside another product's root (Forge in meta/) has no changelog of its
-    own: its older inputs stay a warning, which says that their lag is not
-    judged.
+    ci/products.json); no network and no tag is read. The version in this
+    tree need not be stamped itself, as before a release commit stamps it,
+    and a section stamped for a later version does not count. Where that
+    changelog is missing, or stamps no release below the version, nothing
+    says how far behind an older input is, and it fails the check. A product
+    configured inside another product's root (Forge in meta/) has no
+    changelog of its own: its older inputs stay a warning, which says that
+    their lag is not judged.
 A listed path may come with a `match`: the class then holds the pins it
 matches only, the file's other pins follow the ordinary rule, and the path is
 stale when it applies to no pin. Such a file is read even where a whole-file

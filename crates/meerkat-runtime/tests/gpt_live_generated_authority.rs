@@ -8672,3 +8672,313 @@ fn a_resumed_session_earns_its_media_fault_reopen_again() {
         } if output_id == "output-2"
     )));
 }
+
+// ---------------------------------------------------------------------------
+// A user turn start on a channel that still records another user turn open.
+//
+// A provider holds one user turn open per channel, so the start of a new turn
+// says the held turn has ended, whether or not its end reached the machine: an
+// end told while the runtime is stopped is refused, and nothing tells it
+// again. The machine takes the new start, abandons the held turn's interaction
+// (it is never recorded as finished), and keeps refusing the start while a
+// worker of the held turn is running.
+// ---------------------------------------------------------------------------
+
+const HELD_INTERACTION: &str = "33333333-3333-4333-8333-333333333333";
+const HELD_TURN: &str = "provider-user-turn-held";
+const NEXT_INTERACTION: &str = "44444444-4444-4444-8444-444444444444";
+const NEXT_TURN: &str = "provider-user-turn-next";
+
+fn observe_user_turn_started(
+    authority: &mut mm::MeerkatMachineAuthority,
+    interaction: &str,
+    turn: &str,
+) -> Result<mm::MeerkatMachineTransition, mm::MeerkatMachineTransitionError> {
+    apply(
+        authority,
+        mm::MeerkatMachineInput::ObserveLiveProviderTurnStarted {
+            channel_id: CHANNEL.to_string(),
+            runtime_id: runtime_id(),
+            fence_token: fence(),
+            generation: generation(),
+            interaction_id: interaction.to_string(),
+            provider_turn_ref: turn.to_string(),
+        },
+    )
+}
+
+fn observe_user_turn_finished(
+    authority: &mut mm::MeerkatMachineAuthority,
+    turn: &str,
+) -> Result<mm::MeerkatMachineTransition, mm::MeerkatMachineTransitionError> {
+    apply(
+        authority,
+        mm::MeerkatMachineInput::CompleteLiveInteraction {
+            channel_id: CHANNEL.to_string(),
+            runtime_id: runtime_id(),
+            fence_token: fence(),
+            generation: generation(),
+            provider_turn_ref: turn.to_string(),
+        },
+    )
+}
+
+/// The channel's open user turn and active interaction, as recorded.
+fn open_turn_and_interaction(
+    authority: &mm::MeerkatMachineAuthority,
+) -> (Option<String>, Option<String>) {
+    let state = authority.state();
+    (
+        state.live_provider_turn_by_channel.get(CHANNEL).cloned(),
+        state
+            .live_active_interaction_by_channel
+            .get(CHANNEL)
+            .cloned(),
+    )
+}
+
+/// A user turn is open when the runtime's executor stops. Its end, told while
+/// the runtime is stopped, is refused, and the session then registers again
+/// with the channel still bound. The user's next turn starts: the held turn
+/// is abandoned, its late end stays refused, and the channel goes on taking
+/// turns.
+#[test]
+fn a_turn_held_open_across_an_executor_stop_does_not_refuse_the_next_turn_start() {
+    let mut authority = opened_attached_authority();
+    bind_only(&mut authority);
+    observe_user_turn_started(&mut authority, HELD_INTERACTION, HELD_TURN)
+        .expect("the user's turn starts on the bound channel");
+
+    apply(
+        &mut authority,
+        mm::MeerkatMachineInput::StopRuntimeExecutor {
+            reason: "the executor stops while the user speaks".to_string(),
+        },
+    )
+    .expect("stop requested");
+    apply(
+        &mut authority,
+        mm::MeerkatMachineInput::RuntimeExecutorExited,
+    )
+    .expect("the executor exits to stopped");
+    assert_eq!(authority.state().lifecycle_phase, mm::MeerkatPhase::Stopped);
+    assert!(
+        observe_user_turn_finished(&mut authority, HELD_TURN).is_err(),
+        "premise: the turn's end is refused while the runtime is stopped"
+    );
+    apply(
+        &mut authority,
+        mm::MeerkatMachineInput::RegisterSession {
+            session_id: mm::SessionId(SESSION.to_string()),
+            runtime_epoch_id: None,
+            initial_run_start_holds: std::collections::BTreeSet::new(),
+        },
+    )
+    .expect("the stopped session registers again");
+    assert_eq!(
+        open_turn_and_interaction(&authority),
+        (
+            Some(HELD_TURN.to_string()),
+            Some(HELD_INTERACTION.to_string())
+        ),
+        "premise: the channel still records the turn as open after the session registered again"
+    );
+
+    observe_user_turn_started(&mut authority, NEXT_INTERACTION, NEXT_TURN).expect(
+        "the user's next turn starts on a channel that still records the earlier turn open",
+    );
+    assert_eq!(
+        open_turn_and_interaction(&authority),
+        (
+            Some(NEXT_TURN.to_string()),
+            Some(NEXT_INTERACTION.to_string())
+        ),
+        "the channel's open turn and active interaction are the new turn's"
+    );
+    let state = authority.state();
+    assert!(
+        state.live_abandoned_interactions.contains(HELD_INTERACTION),
+        "the held turn's interaction is abandoned"
+    );
+    assert!(
+        !state.live_abandoned_interactions.contains(NEXT_INTERACTION),
+        "the new turn's interaction is not"
+    );
+    assert!(
+        !state
+            .live_awaiting_assistant_interaction_by_channel
+            .contains_key(CHANNEL),
+        "the held turn is not recorded as finished: no assistant answer is awaited for it"
+    );
+
+    let before_the_late_end = authority.state().clone();
+    assert!(
+        observe_user_turn_finished(&mut authority, HELD_TURN).is_err(),
+        "the held turn's end, arriving late, is refused"
+    );
+    assert_eq!(
+        authority.state(),
+        &before_the_late_end,
+        "and it changes nothing"
+    );
+
+    observe_user_turn_finished(&mut authority, NEXT_TURN).expect("the new turn ends");
+    assert_eq!(
+        authority
+            .state()
+            .live_awaiting_assistant_interaction_by_channel
+            .get(CHANNEL)
+            .map(String::as_str),
+        Some(NEXT_INTERACTION),
+        "the assistant's answer is awaited for the new turn"
+    );
+    observe_user_turn_started(
+        &mut authority,
+        "55555555-5555-4555-8555-555555555555",
+        "provider-user-turn-third",
+    )
+    .expect("the channel goes on taking turns");
+}
+
+/// The same start with no stop in between: any start of a fresh turn on a
+/// channel that still records another turn open supersedes the held turn.
+#[test]
+fn a_turn_start_over_a_held_turn_abandons_the_held_turn() {
+    let mut authority = opened_authority();
+    bind_only(&mut authority);
+    observe_user_turn_started(&mut authority, HELD_INTERACTION, HELD_TURN)
+        .expect("the first turn starts");
+
+    observe_user_turn_started(&mut authority, NEXT_INTERACTION, NEXT_TURN)
+        .expect("a fresh turn starts over the held one");
+    assert_eq!(
+        open_turn_and_interaction(&authority),
+        (
+            Some(NEXT_TURN.to_string()),
+            Some(NEXT_INTERACTION.to_string())
+        )
+    );
+    assert!(
+        authority
+            .state()
+            .live_abandoned_interactions
+            .contains(HELD_INTERACTION)
+    );
+}
+
+/// A start on a channel with no open turn is what it was: nothing is
+/// abandoned.
+#[test]
+fn a_turn_start_on_a_channel_with_no_open_turn_abandons_nothing() {
+    let mut authority = opened_authority();
+    bind_only(&mut authority);
+    observe_user_turn_started(&mut authority, HELD_INTERACTION, HELD_TURN)
+        .expect("the first turn starts");
+    assert!(authority.state().live_abandoned_interactions.is_empty());
+    observe_user_turn_finished(&mut authority, HELD_TURN).expect("the first turn ends");
+    observe_user_turn_started(&mut authority, NEXT_INTERACTION, NEXT_TURN)
+        .expect("the second turn starts after the first ended");
+    assert!(
+        authority.state().live_abandoned_interactions.is_empty(),
+        "a turn that follows a finished turn abandons nothing"
+    );
+}
+
+/// A start that names the held turn again, or the held turn's interaction,
+/// is a replay and not a new turn: it is refused and changes nothing.
+#[test]
+fn a_replayed_start_of_the_held_turn_is_refused_and_changes_nothing() {
+    let mut authority = opened_authority();
+    bind_only(&mut authority);
+    observe_user_turn_started(&mut authority, HELD_INTERACTION, HELD_TURN)
+        .expect("the first turn starts");
+    let held = authority.state().clone();
+
+    assert!(
+        observe_user_turn_started(&mut authority, HELD_INTERACTION, HELD_TURN).is_err(),
+        "the same start told again is refused"
+    );
+    assert!(
+        observe_user_turn_started(&mut authority, NEXT_INTERACTION, HELD_TURN).is_err(),
+        "the held turn under another interaction is refused"
+    );
+    assert!(
+        observe_user_turn_started(&mut authority, HELD_INTERACTION, NEXT_TURN).is_err(),
+        "another turn under the held turn's interaction is refused"
+    );
+    assert_eq!(authority.state(), &held, "none of them changed anything");
+}
+
+/// The held turn carries a delegation nobody claimed. The new turn's start
+/// abandons the held interaction with it: nothing of that delegation is
+/// narrated afterwards.
+#[test]
+fn a_turn_start_over_a_held_turn_with_an_unclaimed_delegation_abandons_it_and_narrates_nothing() {
+    // Without the new turn, the queued delegation may be narrated.
+    let mut undisturbed = opened_authority();
+    bind_only(&mut undisturbed);
+    admit_parallel_delegation_with_turn(&mut undisturbed, 0, false);
+    narrate(&mut undisturbed, 0, mm::LiveDelegationNarrationKind::Queued)
+        .expect("premise: a queued delegation of an open turn may be narrated");
+
+    let mut authority = opened_authority();
+    bind_only(&mut authority);
+    admit_parallel_delegation_with_turn(&mut authority, 0, false);
+    assert_eq!(
+        schedule_state(&authority, 0),
+        Some(mm::LiveDelegationScheduleState::Created),
+        "premise: the delegation was admitted and nobody claimed it"
+    );
+
+    observe_user_turn_started(&mut authority, NEXT_INTERACTION, NEXT_TURN)
+        .expect("a fresh turn starts over the held turn and its unclaimed delegation");
+    assert!(
+        authority
+            .state()
+            .live_abandoned_interactions
+            .contains(&channel_interaction(0)),
+        "the held interaction is abandoned"
+    );
+    assert_eq!(
+        open_turn_and_interaction(&authority),
+        (
+            Some(NEXT_TURN.to_string()),
+            Some(NEXT_INTERACTION.to_string())
+        )
+    );
+    assert!(
+        narrate(&mut authority, 0, mm::LiveDelegationNarrationKind::Queued).is_err(),
+        "nothing of the abandoned interaction's delegation is narrated"
+    );
+}
+
+/// The held turn's delegation has a worker that was authorized to start or is
+/// running. Abandoning that interaction would mean cancelling the work the
+/// user asked for, so the new turn's start stays refused and changes nothing.
+#[test]
+fn a_turn_start_over_a_held_turn_whose_worker_is_live_stays_refused() {
+    // Start authorized, not yet running.
+    let mut authorized = opened_authority();
+    bind_only(&mut authorized);
+    admit_parallel_delegation_with_turn(&mut authorized, 0, false);
+    authorize_parallel_worker(&mut authorized, 0, &channel_worker(0))
+        .expect("the worker's start is authorized while the turn is open");
+    let before = authorized.state().clone();
+    assert!(
+        observe_user_turn_started(&mut authorized, NEXT_INTERACTION, NEXT_TURN).is_err(),
+        "a turn start over a held turn whose worker may start is refused"
+    );
+    assert_eq!(authorized.state(), &before, "and it changes nothing");
+
+    // Running.
+    let mut running = opened_authority();
+    bind_only(&mut running);
+    admit_parallel_delegation_with_turn(&mut running, 0, false);
+    start_parallel_worker(&mut running, 0);
+    let before = running.state().clone();
+    assert!(
+        observe_user_turn_started(&mut running, NEXT_INTERACTION, NEXT_TURN).is_err(),
+        "a turn start over a held turn whose worker runs is refused"
+    );
+    assert_eq!(running.state(), &before, "and it changes nothing");
+}

@@ -4889,3 +4889,89 @@ async fn a_replacement_channel_uses_its_own_reasoning_preference() {
     fx.wait_for_completed(std::slice::from_ref(&second)).await;
     fx.close().await;
 }
+
+/// A user turn is open on a voice channel when the member's executor stops.
+/// The turn's end, told while the runtime is stopped, is refused, and nothing
+/// tells it again. The session registers again with the channel still bound,
+/// and the user speaks: the next turn starts and ends, and a turn after it
+/// that ends in a delegation is admitted, so the channel is not held by the
+/// turn whose end was lost.
+#[tokio::test]
+async fn a_user_turn_held_open_across_an_executor_stop_does_not_hold_the_channel() {
+    let fx = fixture(false).await;
+    let turn = |name: &str| {
+        LiveSidebandTurnRef::__from_provider_observation(
+            fx.binding.channel_id(),
+            format!("{name}-turn"),
+            format!("{name}-provider-turn"),
+        )
+        .expect("turn")
+    };
+    let started = |turn: LiveSidebandTurnRef| {
+        LiveSidebandObservation::new(
+            fx.provider_binding.clone(),
+            LiveSidebandObservationKind::TurnStarted {
+                turn,
+                role: meerkat_live::LiveSidebandTurnRole::User,
+            },
+        )
+    };
+    let finished = |turn: LiveSidebandTurnRef| {
+        LiveSidebandObservation::new(
+            fx.provider_binding.clone(),
+            LiveSidebandObservationKind::TurnFinished {
+                turn,
+                role: meerkat_live::LiveSidebandTurnRole::User,
+                transcript: "spoken input".to_string(),
+            },
+        )
+    };
+
+    fx.coordinator
+        .observe_turn_started(&started(turn("held")))
+        .await
+        .expect("premise: the user's turn starts");
+    fx.runtime
+        .stop_runtime_executor(&fx.session_id, "the executor stops while the user speaks")
+        .await
+        .expect("premise: the executor stop is taken");
+    fx.coordinator
+        .observe_turn_finished(&finished(turn("held")))
+        .await
+        .expect_err("premise: the turn's end is refused while the runtime is stopped");
+    fx.runtime
+        .register_session(fx.session_id.clone())
+        .await
+        .expect("premise: the session registers again");
+    assert!(
+        fx.runtime
+            .live_delegation_runtime_binding(&fx.session_id, fx.binding.channel_id())
+            .await
+            .is_ok(),
+        "premise: the channel is still bound"
+    );
+
+    fx.coordinator
+        .observe_turn_started(&started(turn("next")))
+        .await
+        .expect("the user's next turn starts on the channel that held the earlier turn");
+    fx.coordinator
+        .observe_turn_finished(&finished(turn("held")))
+        .await
+        .expect_err("the held turn's end, arriving late, is refused");
+    fx.coordinator
+        .observe_turn_finished(&finished(turn("next")))
+        .await
+        .expect("the next turn ends");
+
+    // A turn that ends in a delegation is admitted as on any channel.
+    let (_turn, _delegation, operation) = fx
+        .admit_delegation_turn("after", "collect the quarterly numbers")
+        .await;
+    assert_eq!(
+        fx.schedule_state(&operation).await,
+        Some(meerkat_runtime::live_execution::LiveDelegationScheduleState::Created),
+        "the delegation joined to the later turn is admitted"
+    );
+    fx.handle.shutdown().await.expect("shutdown");
+}

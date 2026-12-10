@@ -96,13 +96,6 @@ enum Unserved {
     /// No session of the member's is kept in a store, so a restart in
     /// between finds no archived session.
     NoStoredSession(&'static str),
-    /// The member a declaration seated with a maintenance rebuild's
-    /// compaction floor, once that rebuild failed
-    /// ([`SuccessorCause::FloorOffUnserved`]): the rebuild's own step
-    /// answered that no one-step successor serves the identity's member.
-    /// Which of the causes above that was is not kept, so no more is said
-    /// about a restart than holds for all of them.
-    SeatedWithFloor,
 }
 
 /// Say that a roster identity's member is retired and then woken, with the
@@ -143,16 +136,6 @@ fn log_retired_for_successor(
             "no same-session successor serves the identity's member, so it is retired and \
              then woken"
         ),
-        Unserved::SeatedWithFloor => tracing::warn!(
-            %identity,
-            session_id = ?live.session_id,
-            step,
-            "a maintenance rebuild failed after its wake's declaration seated the identity's \
-             member with the compaction floor, and no same-session successor serves that \
-             member: it is retired, so that no seat carries the floor, and is seated again \
-             right after without the floor. Until that seat a session kept in a store reads \
-             archived"
-        ),
     }
 }
 
@@ -177,15 +160,11 @@ pub(super) enum SuccessorCause {
     /// the one it names (`None` removes it): Core's same-session successor
     /// is seated with it, and where no such successor serves a roster
     /// identity's member, the roster's declaration lowers it into the build
-    /// it seats.
+    /// it seats. A floor is taken off again by the same cause with `None`,
+    /// whoever asks (the restoring rebuild, the removal after a first
+    /// rebuild that failed, the removal a later call finishes): the seat's
+    /// build is composed before anything is retired.
     CompactionFloor(Option<std::num::NonZeroU64>),
-    /// The settle of a maintenance rebuild that failed after its wake's
-    /// declaration seated the member with the rebuild's compaction floor,
-    /// for a member no one-step successor serves (the rebuild's own step
-    /// answered that): the member is retired, with nothing composed and no
-    /// successor asked for, so that no seat carries the floor. The caller
-    /// seats the identity again right after, without the floor.
-    FloorOffUnserved,
 }
 
 /// Whether `binding` is the member of an identity whose record is its row in
@@ -457,18 +436,9 @@ impl IdentityRuntime {
         step: &'static str,
     ) -> Result<EndedForSuccessor, IdentityRuntimeError> {
         let bridge = self.core_bridge(identity)?;
-        let seat = match cause {
-            // The caller knows that no one-step successor serves this
-            // member: it is retired, and the host is asked for no build.
-            SuccessorCause::FloorOffUnserved => SuccessorSeat::Retired(Unserved::SeatedWithFloor),
-            SuccessorCause::Respawn
-            | SuccessorCause::Reload
-            | SuccessorCause::CompactionFloor(_) => match self.spec_record(identity).await? {
-                SpecRecord::Store => {
-                    SuccessorSeat::Row(self.adopt_row_spec_locked(identity).await?)
-                }
-                SpecRecord::Roster => self.roster_successor_seat_locked(identity, live).await?,
-            },
+        let seat = match self.spec_record(identity).await? {
+            SpecRecord::Store => SuccessorSeat::Row(self.adopt_row_spec_locked(identity).await?),
+            SpecRecord::Roster => self.roster_successor_seat_locked(identity, live).await?,
         };
         let prepared = match self
             .prepare_lifecycle_retirement(
@@ -488,9 +458,7 @@ impl IdentityRuntime {
         // cause is one.
         let floor_change = match cause {
             SuccessorCause::CompactionFloor(floor) => Some(floor),
-            SuccessorCause::Respawn | SuccessorCause::Reload | SuccessorCause::FloorOffUnserved => {
-                None
-            }
+            SuccessorCause::Respawn | SuccessorCause::Reload => None,
         };
         let seated = EndedForSuccessor {
             successor_seated: true,

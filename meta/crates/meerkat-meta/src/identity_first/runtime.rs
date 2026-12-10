@@ -15844,7 +15844,7 @@ impl IdentityRuntime {
             Ok(binding) => binding,
             Err(error) => {
                 return Err(self
-                    .settle_failed_floor_wake_locked(identity, &change, successor_seated, error)
+                    .settle_failed_floor_wake_locked(identity, &change, error)
                     .await);
             }
         };
@@ -15872,7 +15872,7 @@ impl IdentityRuntime {
                     .to_string(),
             };
             return Err(self
-                .settle_failed_floor_wake_locked(identity, &change, successor_seated, superseded)
+                .settle_failed_floor_wake_locked(identity, &change, superseded)
                 .await);
         };
         match self.capture_incarnation(identity).await {
@@ -15880,7 +15880,7 @@ impl IdentityRuntime {
             // The member is awake with the floor, and the call cannot name
             // the incarnation it would send its turn to.
             Err(error) => Err(self
-                .settle_failed_floor_wake_locked(identity, &change, successor_seated, error)
+                .settle_failed_floor_wake_locked(identity, &change, error)
                 .await),
         }
     }
@@ -15934,7 +15934,7 @@ impl IdentityRuntime {
             }
             Ok(super::bridge::MemberStanding::Seated { .. }) => {
                 return self
-                    .settle_failed_floor_wake_locked(identity, change, true, error)
+                    .settle_failed_floor_wake_locked(identity, change, error)
                     .await;
             }
             Ok(standing) => Some(format!(
@@ -15976,42 +15976,45 @@ impl IdentityRuntime {
     /// member for the identity now. Core journals a seat's floor with the
     /// seat, so the member would build with it at its next wake, after a
     /// restart too, and compact at the floor long after the call that
-    /// answered a failure. Which member Core holds says how the floor
-    /// comes off:
+    /// answered a failure. The floor comes off as every seat is asked for:
+    /// the step that ends the member's incarnation for a successor, with
+    /// no floor, as the restoring rebuild's step. Its order is the same for
+    /// every member: the seat's build first, then Core, then the seat.
     ///
-    /// - the successor Core's step seated with the floor
-    ///   (`successor_seated`): the same step is asked again with no floor,
-    ///   and Core seats the member's next successor without it, on the
-    ///   same session, as the restoring rebuild's step does. For an
-    ///   identity the host's roster declares, the host composes that
-    ///   seat's build as it composes every successor's, and a build it
-    ///   refuses refuses the step. The step ends a run the member has in
-    ///   flight, as a respawn does;
-    /// - the member the wake's declaration seated, after the step retired
-    ///   a member no one-step successor serves: the declaration lowered
-    ///   the armed floor into that seat. The member is retired with
-    ///   nothing composed (the step already answered that no successor
-    ///   serves it, so a build composed for one would seat nothing, and a
-    ///   host that refuses it would keep the floor on the seat). It then
-    ///   holds no seat, so it is seated again at once, with the call's
-    ///   entry gone and so without the floor
-    ///   ([`Self::seat_again_after_floor_removal_locked`]).
+    /// - For an identity the host's roster declares, the host composes the
+    ///   seat's build before Core is asked, and a build it refuses refuses
+    ///   the step: nothing is retired, the member keeps its seat with the
+    ///   floor, and the answer says so.
+    /// - Core seats the member's next successor without the floor, on the
+    ///   same session. The step ends a run the member has in flight, as a
+    ///   respawn does. The successor is not woken; its next delivery wakes
+    ///   it.
+    /// - A member no one-step successor serves (the one the wake's
+    ///   declaration seated, after the rebuild's first step retired its
+    ///   predecessor) is retired by the step instead, and holds no seat
+    ///   then. It is seated again at once, with the call's entry gone and
+    ///   so without the floor ([`Self::seat_again_after_floor_removal_locked`]),
+    ///   with the build the host composed for the step. Four kinds of
+    ///   member are retired with no build composed for a successor (one
+    ///   placed on another host, one that holds no session, one whose
+    ///   session is kept in memory only, one whose bridge cannot say
+    ///   whether the session outlives it): the seat after the retire
+    ///   composes their build, and a host that refuses it leaves the
+    ///   identity without a member until its next delivery.
     ///
-    /// The successor of a served member is not woken; its next delivery
-    /// wakes it. When Core holds no member, the step retired it and the
-    /// wake seated nothing: only the entry goes.
+    /// When Core holds no member, the step retired it and the wake seated
+    /// nothing: only the entry goes.
     ///
     /// Answers the rebuild's failure: `error`, and, when the floor could
-    /// not be taken off (the step or the retire was refused, or Core's
-    /// member could not be read), why it may still be on the seat. The
-    /// call's registry entry goes, unless the floor may still be on the
-    /// seat: the entry is kept then with the removal owed, for the verb's
-    /// next call for the identity.
+    /// not be taken off (the host refused the seat's build, the step or
+    /// the retire was refused, or Core's member could not be read), why it
+    /// may still be on the seat. The call's registry entry goes, unless the
+    /// floor may still be on the seat: the entry is kept then with the
+    /// removal owed, for the verb's next call for the identity.
     async fn settle_failed_floor_wake_locked(
         &self,
         identity: &AgentIdentity,
         change: &super::bridge::CompactionFloorChange<'_>,
-        successor_seated: bool,
         error: IdentityRuntimeError,
     ) -> CompactionRebuildError {
         let Some(floor) = change.floor else {
@@ -16019,7 +16022,7 @@ impl IdentityRuntime {
         };
         let removal = match self.core_live_member(identity).await {
             Ok(None) => Ok(()),
-            Ok(Some(_)) if successor_seated => match self
+            Ok(Some(_)) => match self
                 .retire_locked_with_intent(
                     identity,
                     LifecycleRetireIntent::Reload(created::SuccessorCause::CompactionFloor(None)),
@@ -16027,9 +16030,10 @@ impl IdentityRuntime {
                 .await
             {
                 Ok(ended) => {
-                    // A member Core's step did not serve this time was
-                    // retired instead, and holds no seat: it is seated
-                    // again at once, with the build composed for the step.
+                    // A member no one-step successor serves was retired by
+                    // the step, and holds no seat: it is seated again at
+                    // once, with the build composed for the step where the
+                    // step composed one.
                     if !ended.successor_seated {
                         change.registry.clear_owned(identity, change.operation_id);
                         Box::pin(
@@ -16045,26 +16049,6 @@ impl IdentityRuntime {
                 Err(removal) => Err(format!(
                     "the member could not be seated without the temporary threshold again \
                      ({removal})"
-                )),
-            },
-            Ok(Some(_)) => match self
-                .retire_locked_with_intent(
-                    identity,
-                    LifecycleRetireIntent::Reload(created::SuccessorCause::FloorOffUnserved),
-                )
-                .await
-            {
-                Ok(_) => {
-                    // No seat carries the floor now, and the member holds
-                    // none: it is seated again at once, with nothing lent
-                    // by the call's entry.
-                    change.registry.clear_owned(identity, change.operation_id);
-                    Box::pin(self.seat_again_after_floor_removal_locked(identity, None)).await;
-                    Ok(())
-                }
-                Err(removal) => Err(format!(
-                    "the member that was seated with the temporary threshold could not be \
-                     retired ({removal})"
                 )),
             },
             Err(read) => Err(format!(
@@ -16111,13 +16095,16 @@ impl IdentityRuntime {
     /// registry entry lends none), and the wake is tried: a wake that fails
     /// again leaves the member seated, as the removal of a served member's
     /// floor leaves its successor. `composed_seat` is the build the host
-    /// composed for a step that then did not serve the member; the seat
-    /// uses it, and the host is asked for no other.
+    /// composed for the step that then did not serve the member; the seat
+    /// uses it, and the host is asked for no other. It is `None` for a
+    /// member that is retired with no build composed for a successor (see
+    /// [`Self::settle_failed_floor_wake_locked`]): the door composes that
+    /// seat's build.
     ///
-    /// A seat that cannot be made (the host refuses to compose it, or Core
-    /// refuses it) leaves the identity without a member until its next
-    /// delivery. The floor is off all the same, so the caller's answer does
-    /// not change; the state is logged.
+    /// A seat that cannot be made (the host refuses the build the door
+    /// composes, or Core refuses the seat) leaves the identity without a
+    /// member until its next delivery. The floor is off all the same, so
+    /// the caller's answer does not change; the state is logged.
     async fn seat_again_after_floor_removal_locked(
         &self,
         identity: &AgentIdentity,
@@ -16169,12 +16156,15 @@ impl IdentityRuntime {
     /// owed ([`super::bridge::CompactionFloorRegistry::owed_removal`]).
     /// When Core holds a member for the identity, the step that ends its
     /// incarnation for a successor is asked with no floor, under the
-    /// identity's lifecycle lock, as the restoring rebuild's is: Core seats
-    /// the member's successor without the floor (for a roster identity the
-    /// host composes that seat's build), and the successor is not woken. A
-    /// member no one-step successor serves is retired by that step, and is
-    /// seated again at once without the floor, with the build the host
-    /// composed for the step
+    /// identity's lifecycle lock, as the restoring rebuild's is and as a
+    /// failed first rebuild's removal is
+    /// ([`Self::settle_failed_floor_wake_locked`]): for a roster identity
+    /// the host composes that seat's build first, and a build it refuses
+    /// refuses the step before anything is retired; Core seats the
+    /// member's successor without the floor, and the successor is not
+    /// woken. A member no one-step successor serves is retired by that
+    /// step, and is seated again at once without the floor, with the build
+    /// the host composed for the step where it composed one
     /// ([`Self::seat_again_after_floor_removal_locked`]). Either way no
     /// seat carries the floor then. When Core holds no member, none does
     /// already. A refused step changes nothing.
@@ -16235,13 +16225,13 @@ impl IdentityRuntime {
     /// on its session at its generation, and runs no memory hook. `Reload`
     /// is the first half of a non-destructive reload and owes no side
     /// effect, because the same session is seated and woken right after
-    /// (nothing rotates, no exit). That holds for the floor removal of a
-    /// member no one-step successor serves too (the cause
-    /// `FloorOffUnserved`): its caller seats the identity again right after
-    /// the retire, and where that seat cannot be made the identity holds no
-    /// member until its next delivery, while this step has already told
-    /// its subscribers that it is dormant. Nothing changes for a step Core
-    /// refuses.
+    /// (nothing rotates, no exit). That holds for a floor removal that
+    /// retires a member no one-step successor serves too: its caller seats
+    /// the identity again right after the retire, and where that seat
+    /// cannot be made the identity holds no member until its next delivery,
+    /// while this step has already told its subscribers that it is dormant.
+    /// Nothing changes for a step Core refuses, or for one whose build the
+    /// host refuses.
     async fn retire_locked_with_intent(
         &self,
         identity: &AgentIdentity,

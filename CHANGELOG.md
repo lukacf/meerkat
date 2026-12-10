@@ -259,10 +259,7 @@ them.
   - **After the member moved.** The member is woken in the session it is in
     when the wake arrives, and no longer in the session the claim names. A
     claim that names a session that has since ended no longer ends the wake
-    as `undeliverable` while the member goes on in another session. One
-    surface differs: the JSON-RPC server's session host answers nothing for
-    an archived session, as it does for a schedule's session target, so
-    there the wake of an archived session ends as before.
+    as `undeliverable` while the member goes on in another session.
   - **The form of the wake.** It is a member's wake: it is delivered by the
     mob's host inside a fired occurrence of the wait's timer or its carrier,
     its facts are the last line of the prompt, and a host that binds an
@@ -283,6 +280,23 @@ them.
     that keeps the trait's default states nothing, and its sessions are
     woken as sessions, as before. `SurfaceScheduleMobHost::member_keyed` is
     asked with the id that record names.
+
+- JSON-RPC server: a schedule whose session target is a mob member's
+  session, and a WorkGraph wait whose holder a claim names by the session
+  owner key of such a session, follow the member once that session is
+  archived, as they do on the REST server, the MCP server, the CLI and the
+  runtime-backed session host. Asked whose member's session a missing
+  session target was, the server's schedule host answered nothing for an
+  archived session: a due occurrence ended by the schedule's
+  missing-target policy (`skipped`, or `misfired` with `target_missing`),
+  and the wake of such a holder ended as `undeliverable`. It now answers
+  the member the stored session names, and the mob's host probes and
+  delivers as for a schedule that targets the member: a member that goes
+  on in another session (a worker's respawn gives its successor a new
+  one) is reached there, and a member whose life ended is still a missing
+  target. To keep a schedule from following the member, pause or delete
+  it. A session that is no member's, and a member's session that is not
+  archived, are answered as before.
 
 - Canonical transition-exclusivity checks evaluate early guards before
   enumerating finite scalar-map payloads when their complete, nonempty

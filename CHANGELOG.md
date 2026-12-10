@@ -172,23 +172,36 @@ them.
   timer has one run. The call still returns a valid receipt, and the wait
   stays `waiting` with no wake owed. A `deadline_at` only milliseconds
   ahead is enough for this, and so is a stall of the process between the
-  two steps that lasts past the deadline. The wait is not lost for good. A
-  write of its item that meets its condition ends it as before. A host also
-  observes every due wait of the store when it starts and at every run of
-  any wait schedule (another wait's timer, or a carrier), so the wait is
-  timed out then, later than its deadline, and owes its wakes from then on.
-  A host that binds an agent judges a wake by its wait's timer schedule,
-  and a host deletes a timer that has run while the store holds no wait
-  under its name: where the timer was deleted before the wait was stored,
-  such a host refuses the wait's wakes and they stay owed (the limit "A
-  timer that is gone, on a host that binds an agent" of the WorkGraph
-  reference). No stock host binds an agent. Until this is repaired, do not
-  open a wait whose `deadline_at` is only milliseconds ahead, and treat a
-  wait that still reads `waiting` after its `deadline_at`
-  (`workgraph_wait_status`, `workgraph/waits`, `rkat workgraph waits`) as
-  one whose deadline wake may have been missed: read the item itself. The
-  0.9.22 notes do not name this issue, although it applies to 0.9.20,
-  0.9.21 and 0.9.22. Its repair is planned.
+  two steps that lasts past the deadline. A second cause has the same
+  result with the wait stored and no stall: a `deadline_at` with a part
+  below the millisecond. The timer is due at the deadline rounded down to
+  the millisecond, and the wait counts as due at the deadline rounded up.
+  A timer run that reads the clock inside the deadline's own millisecond
+  finds no wait due and completes, and the wait stays `waiting` with no
+  wake owed. A `deadline_at` given to the second or to the millisecond has
+  no such part and is not affected; a caller that sends the present time
+  plus a timeout at a finer precision usually sends one. Measured on one
+  host, with 300 such waits a second ahead in each run: on a release build
+  with in-memory stores 2 of 300 waits were left waiting, about 1 in 150;
+  on the same build over SQLite stores none of 300, the run reading its
+  clock about ten milliseconds after the due time there. No other host was
+  measured. In both cases the wait is not lost for good. A write of its
+  item that meets its condition ends it as before. A host also observes
+  every due wait of the store when it starts and at every run of any wait
+  schedule (another wait's timer, or a carrier), so the wait is timed out
+  then, later than its deadline, and owes its wakes from then on. A host
+  that binds an agent judges a wake by its wait's timer schedule, and a
+  host deletes a timer that has run while the store holds no wait under its
+  name: where the timer was deleted before the wait was stored, such a host
+  refuses the wait's wakes and they stay owed (the limit "A timer that is
+  gone, on a host that binds an agent" of the WorkGraph reference). No
+  stock host binds an agent. Until this is repaired, do not open a wait
+  whose `deadline_at` is only milliseconds ahead, send `deadline_at` at
+  whole-millisecond precision, and treat a wait that still reads `waiting`
+  after its `deadline_at` (`workgraph_wait_status`, `workgraph/waits`,
+  `rkat workgraph waits`) as one whose deadline wake may have been missed:
+  read the item itself. The 0.9.22 notes name neither cause, although both
+  apply to 0.9.20, 0.9.21 and 0.9.22. The repair is planned.
 
 ## [0.9.22] - 2026-12-10
 

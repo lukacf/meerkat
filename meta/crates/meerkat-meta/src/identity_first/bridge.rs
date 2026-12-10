@@ -14321,6 +14321,8 @@ impl super::PublicSessionBridge {
         Box::pin(async move { self.bridge.owned_peers(identity).await })
     }
 
+    // Takes the nested option the trait's method takes.
+    #[allow(clippy::option_option)]
     fn respawn_member_on_own_session_boxed<'a>(
         &'a self,
         identity: &'a AgentIdentity,

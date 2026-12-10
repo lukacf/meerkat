@@ -70,6 +70,27 @@ them.
   domains to 81 and neither-seen pairs to 6, using the completed Ci census.
   Deep limits remain unchanged.
 
+- An approval file store that holds no record is opened without a sync
+  call once it exists. Up to 0.9.22 every open of `approvals.json` synced
+  each directory from the filesystem root down to the store, then the store
+  file and its directory, also for a realm that had never stored an
+  approval: 13 sync calls at every host start for a realm directory 11
+  levels deep. The open that creates the store still does that, once. A
+  later open that finds the store file without a record, and without the
+  marker of an unfinished commit, syncs nothing: that store was published
+  behind those barriers, and a record is only ever added or replaced, never
+  removed. A host that opened the store this way syncs the chain of
+  directories before the first record it stores is acknowledged. A store
+  that holds a record is opened as before, at every open. The chain's
+  directory syncs are now issued together: each is still made and each
+  must succeed. What moves is the moment a store path that cannot be made
+  durable is reported for a store that exists without a record: a
+  directory on the path that cannot be opened or synced fails the first
+  approval the host stores, with nothing written, where it used to leave
+  the approval service unavailable from the start. The file's format and
+  the store's files are unchanged, and on a platform without a directory
+  barrier the store still refuses to open.
+
 - Finite-routing persistence tests replay captured fixtures without waiting
   for a host lease to expire, preserving the existing recovery checks.
 

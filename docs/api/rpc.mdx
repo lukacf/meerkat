@@ -2785,6 +2785,17 @@ bundle with no store path falls back to process-local approval records. The
 `approvals` runtime host feature is true only when this approval service is
 persistent.
 
+The store makes the path to `approvals.json` durable when it creates the file
+and whenever the file holds a record: every directory from the filesystem root
+down to the store is synced before the empty store is published, and again at
+every open of a store that holds a record. An open that finds the file without
+a record syncs nothing, and the host makes the same walk before the first
+record it stores is acknowledged. A directory on the path that cannot be
+opened or synced is therefore reported at the open in the first two cases (the
+approval methods report the service unavailable), and for a store that exists
+without a record by the first `approval/request`, which fails with
+`APPROVAL_STORE_UNAVAILABLE` and nothing stored.
+
 The file store is a one-host sidecar. It serializes updates with a
 process-local mutex and atomic temp-file rename, but has no cross-process lock,
 revision, or CAS. Run only one approval-owning RPC host against a given

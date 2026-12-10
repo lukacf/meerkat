@@ -3228,7 +3228,11 @@ attestation=None)`. Each answers the gateway's result as a `dict`.
 ```python
 import time
 
-from meerkat_meta import DecisionAttestation
+from meerkat_meta import (
+    DecisionApproverAudience,
+    DecisionAttestation,
+    DecisionPresentation,
+)
 
 runtime.on_decision_notice(lambda notice: print(notice["event"], notice["decision_id"]))
 page = await mob.decisions_list(phase="open")  # notices are written before the answer
@@ -3253,14 +3257,13 @@ await mob.decisions_decide(
         scope="chat-session-1",
         event_ref="chat:event-1",
         observed_at_ms=observed_at_ms,
-        presentation={
-            "audience": {"kind": "approver", "approver_id": decision["approver_id"]},
-            "subject_digest": subject_digest,
-            "parts_shown": rendering["parts"],
-            "channel_ref": "chat:owners",
-            "message_ref": "chat:message-1",
-            "at_ms": shown_at_ms,
-        },
+        presentation=DecisionPresentation.from_rendering(
+            rendering,
+            audience=DecisionApproverAudience(decision["approver_id"]),
+            channel_ref="chat:owners",
+            message_ref="chat:message-1",
+            at_ms=shown_at_ms,
+        ),
     ),
 )
 ```
@@ -3270,11 +3273,70 @@ and the approver map lists `U123` on it for the decision's approver id. An
 attested decide is accepted only for a decision that was presented to its
 approver: by the `presentation` the attestation carries, as here; by one
 recorded before with `decisions_present(decision_id, presentation)`, which
-takes the same mapping; or by the gateway's own showing to the stdio
+takes the same value; or by the gateway's own showing to the stdio
 operator (its `presented` notice), where the approver map lists the operator
 for that approver id. With none of these, the decide is refused
-`presentation_incomplete`. The fields of a presentation are listed under
+`presentation_incomplete`.
+
+#### Typed presentations
+
+A `DecisionPresentation` says what the host showed: the `audience`
+(`DecisionApproverAudience(approver_id)` or
+`DecisionReviewerAudience(reviewer)`), the `subject_digest`, the
+`parts_shown` (`DecisionCanonicalPart(index, count, part_digest)` values),
+the `channel_ref`, the `message_ref` and the time `at_ms`, with the two
+options `max_part_bytes` and `link`
+(`DecisionPresentationLink(reference, served_digest)`), which are left out of
+the request when they are `None`. `to_dict()` returns the request object the
+gateway reads; its fields are listed under
 [`meta/decisions/decide`](/api/rpc#meta%2Fdecisions%2Fdecide).
+
+`DecisionPresentation.from_rendering(rendering, audience=, channel_ref=,
+message_ref=, at_ms=, link=None)` builds the presentation of a rendering that
+was shown whole, from the answer of `decisions_rendering`. The answer's
+`subject_digest`, its `max_part_bytes` and its `parts` are carried over as
+they are, and none of the three is taken beside the answer, so they cannot
+disagree with what was read. It adds nothing to the answer: one that holds no
+part builds a presentation that shows none. For a summary that showed no
+part, build the presentation directly, with `parts_shown=[]` and its `link`.
+
+The typed value is checked when it is built, before anything is sent, and
+cannot be changed afterwards. A member of the wrong type raises `TypeError`.
+A wrong value raises `ValueError`: an integer outside the width the request
+carries, a digest that is not `sha256:` and 64 lowercase hex digits, an empty
+`approver_id`, `reviewer`, `channel_ref`, `message_ref` or link `reference`
+(a text of spaces is not empty), or a `max_part_bytes` of `0`. The message
+begins with the member at fault, as the class that raises names it
+(`part_digest` from a `DecisionCanonicalPart`, `channel_ref` from the
+presentation); for a value `from_rendering` read it is the answer's own
+member under `rendering`, such as `rendering.parts[1].part_digest`.
+
+Everything else is the gateway's to say, and it answers with an `RpcError`
+(`-32602`). The length and the characters of a text, and the form of a
+reviewer's principal key, are refused with no `data` and a message such as
+`invalid decision request: invalid reference`. A presentation that does not
+count for the held decision (another audience, another digest, parts that are
+not the rendering's, a time of `0`) is refused with the decision's own
+refusal in the error's data:
+
+```python
+from meerkat_meta import RpcError
+
+try:
+    await mob.decisions_present(decision_id, presentation)
+except RpcError as refused:
+    data = refused.data if isinstance(refused.data, dict) else {}
+    if data.get("kind") != "decision_refused":
+        raise
+    print(data["decision_refusal"]["kind"])  # presentation_incomplete, wrong_audience, ...
+```
+
+A mapping in the gateway's own request shape is accepted as before by
+`decisions_present` and as a `DecisionAttestation`'s `presentation`. It is
+sent as it is, with none of these checks. `DecisionAttestation.presentation`
+is therefore a `DecisionPresentation`, a `dict` or `None`: code that reads it
+back from an attestation it built checks which of the two it holds first
+(`isinstance(attestation.presentation, DecisionPresentation)`).
 
 `MetaRuntime.on_decision_notice(handler)` receives each `meta/decisions/notice`.
 With the released **Meta 0.9.19** gateway and SDK, register the handler before

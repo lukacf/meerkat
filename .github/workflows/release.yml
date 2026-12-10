@@ -397,10 +397,19 @@ jobs:
             // why: a row at its time limit is cancelled (no matrix of ci.yml
             // cancels its other rows, each sets fail-fast: false), and so is
             // a row of a cancelled attempt whose gate ran in a later one.
+            // A matrix job listed without its rows is no row: GitHub lists
+            // it under its name with the matrix expression still in it (a
+            // dollar sign and two braces, put together here so that this
+            // workflow does not hold such an expression itself). It ran
+            // nothing and reached no limit, and the record names the rows it
+            // stood for one by one as rows that did not run.
+            const unexpanded = "$" + "{{";
             const cancelledRows = (attestation) => {
               const jobs = attestation?.product_evidence?.jobs;
               return Array.isArray(jobs)
-                ? jobs.filter((job) => job && job.conclusion === "cancelled").map((job) => String(job.name))
+                ? jobs
+                    .filter((job) => job && job.conclusion === "cancelled" && !String(job.name).includes(unexpanded))
+                    .map((job) => String(job.name))
                 : [];
             };
             async function coreScopedVerdict(run) {

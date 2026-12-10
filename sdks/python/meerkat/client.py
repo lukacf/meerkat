@@ -84,6 +84,7 @@ from .generated.types import (
     ConfigWriteResult,
     CreateProfileParams,
     CreateScheduleRequest,
+    DecisionPresentationRequest,
     DeviceStartParams,
     EventsLatestCursorParams,
     EventsListSinceParams,
@@ -3283,7 +3284,9 @@ class MeerkatClient:
             return await self._request("decision/rendering", params)
 
     async def present_decision(
-        self, decision_id: str, presentation: dict[str, Any]
+        self,
+        decision_id: str,
+        presentation: DecisionPresentationRequest | dict[str, Any],
     ) -> dict[str, Any]:
         """Record what a host presenter showed of a durable decision.
 
@@ -3294,14 +3297,27 @@ class MeerkatClient:
         ``at_ms``; a summary a surface with a size limit showed adds the
         ``link`` it carried (``{"reference": ..., "served_digest": ...}``).
         It counts only when it shows every canonical part, or its link
-        served the held rendering, to the party that decides now. Returns
-        ``{"decision": {...}}``. Needs a Meerkat 0.9.11 or newer server: an
-        older one answers method not found (``-32601``), raised as a
-        :class:`MeerkatError` that names the method.
+        served the held rendering, to the party that decides now.
+
+        It is a mapping in that shape, or the generated
+        ``DecisionPresentationRequest`` of ``meerkat.generated.types``, whose
+        parts are ``WireCanonicalPart`` values and whose link is a
+        ``WirePresentationLink``; its audience is a mapping in both forms. A
+        mapping is sent as it is. The typed value is sent as the same
+        request, with ``link`` and ``max_part_bytes`` left out when they are
+        ``None``.
+
+        Returns ``{"decision": {...}}``. Needs a Meerkat 0.9.11 or newer
+        server: an older one answers method not found (``-32601``), raised
+        as a :class:`MeerkatError` that names the method.
         """
         params: dict[str, Any] = {
             "decision_id": decision_id,
-            "presentation": presentation,
+            "presentation": (
+                _wire_value(presentation)
+                if isinstance(presentation, DecisionPresentationRequest)
+                else presentation
+            ),
         }
         with _decision_method_served("decision/present"):
             return await self._request("decision/present", params)

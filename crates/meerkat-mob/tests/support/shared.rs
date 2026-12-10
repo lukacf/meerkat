@@ -3725,6 +3725,13 @@ impl ScriptedHostPeer {
         self.member_work_orders.store(true, Ordering::SeqCst);
     }
 
+    /// The host stops declaring member work orders: from now on its bind and
+    /// status replies leave the capability out, as a host that was started
+    /// again without the option answers.
+    pub fn withdraw_member_work_orders(&self) {
+        self.member_work_orders.store(false, Ordering::SeqCst);
+    }
+
     /// Next `CreateForkedParticipant` replies `Rejected { cause, reason }`.
     pub fn reject_next_create_forked_participant(&self, cause: BridgeRejectionCause, reason: &str) {
         self.forked_participants().reject_next_create = Some((cause, reason.to_string()));

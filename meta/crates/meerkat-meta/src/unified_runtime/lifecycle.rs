@@ -489,11 +489,14 @@ impl UnifiedRuntime {
         // next start and ending the others. Without a drain window this is
         // the drain's own Stop with a zero window; after a drain the mob is
         // already Stopped and this Stop is refused as such, which counts as
-        // stopped.
-        // A refusal stays Err: the gates below (detaching identity authority,
-        // terminal teardown) are conservative on a mob that did not quiesce.
-        // Phases 3 and 4 continue either way. A candidate launch stops
-        // nothing ([`Self::stop_mob_unless_candidate`]).
+        // stopped. A mob that has completed is refused a Stop as well (the
+        // machine stops a running mob alone) and counts as stopped: its
+        // members are archived, and the terminal Shutdown below is admitted
+        // from Completed.
+        // Any other refusal stays Err: the gates below (detaching identity
+        // authority, terminal teardown) are conservative on a mob that did
+        // not quiesce. Phases 3 and 4 continue either way. A candidate launch
+        // stops nothing ([`Self::stop_mob_unless_candidate`]).
         let mob_stop = self
             .stop_mob_unless_candidate(meerkat_mob::StopOptions::default().leave_runs_running())
             .await;
@@ -850,6 +853,14 @@ impl UnifiedRuntime {
     /// spawns, cancels pending peer deliveries and closes kickoff origins.
     /// A candidate's teardown is its keep Shutdown alone, from Running
     /// ([`crate::MobRuntime::mob_shutdown_options`]); it counts as stopped.
+    ///
+    /// A mob that has completed counts as stopped too. It archived every
+    /// member when it completed, so a Stop has no member work left to
+    /// quiesce, and the mob machine has a Stop from Running alone; its
+    /// terminal Shutdown is admitted from Completed, so the teardown goes on
+    /// as for a mob this stopped. The machine's own refusal of the Stop says
+    /// so, not a phase read before the Stop: a mob that completes between
+    /// such a read and the Stop is refused all the same.
     async fn stop_mob_unless_candidate(
         &self,
         options: meerkat_mob::StopOptions,
@@ -861,7 +872,13 @@ impl UnifiedRuntime {
             );
             return Ok(());
         }
-        self.stop_mob_with(options).await
+        match self.stop_mob_with(options).await {
+            Err(MobRuntimeError::Mob(meerkat_mob::MobError::InvalidTransition {
+                from: meerkat_mob::MobState::Completed,
+                to: meerkat_mob::MobState::Stopped,
+            })) => Ok(()),
+            stopped => stopped,
+        }
     }
 
     /// [`Self::stop_mob`] with `options` for the mob's Stop.

@@ -130,15 +130,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   freed memory inside its arenas. With a number of seconds the gateway looks
   at its members' sessions that often and, once two looks in a row find
   them unchanged and none in a run, asks glibc to return the memory it
-  holds free to the system: once per idle stretch, and never twice within
-  a minute. A member that is not in a run does not keep the gateway from
-  returning memory, whatever stands open for it (a background job, an
-  input that has not been taken up). Measured with 128 members: 1,064 MiB
-  of 3,054 MiB came back in 190 ms. The next burst takes the memory back
-  within a few turns, so the return lowers the level between bursts and
-  not the next peak, and a gateway that is never idle returns nothing.
-  Unset or `0` changes nothing; a value that is not a whole number of
-  seconds is refused at startup; glibc only. See
+  holds free to the system. A member that is not in a run does not keep the
+  gateway from returning memory, whatever stands open for it (a background
+  job, an input that has not been taken up). The gateway's own work after a
+  burst takes part of the returned memory back, so a later look of the same
+  idle stretch returns memory again once the gateway has grown by 64 MiB or
+  more since the last return, never twice within a minute. Both gateways'
+  default log filters show the feature's lines: one at INFO five seconds
+  after the start that says it is on, and one for each return of 64 MiB or
+  more; a gateway that left it off writes none. Measured with 128 members:
+  the first return gave 1,211 MiB of 3,240 MiB back in 210 ms. The gateway
+  then went on working on what the burst had left behind and touched about
+  450 MiB of the returned memory again each minute, and each minute the
+  return handed that back: nine returns in 600 idle seconds. At rest it
+  still touched 70 to 95 MiB a minute, so small returns went on about once
+  a minute. The next burst takes the memory back within a few turns, so
+  the return lowers the level between bursts and not the next peak, and a
+  gateway that is never idle returns nothing. Unset or `0` changes
+  nothing; a value that is not a whole number of seconds is refused at
+  startup; glibc only. See
   [Idle memory return](docs/guides/deployment.mdx#idle-memory-return).
 - Forge: `meta-forge`, a terminal command beside `start.sh` in the Forge
   folder, drives a running Forge from the same computer, over SSH too: talk

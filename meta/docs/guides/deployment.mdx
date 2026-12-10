@@ -291,19 +291,33 @@ library (glibc) keeps freed memory inside its arenas. `rpc_gateway` and
 binaries do. It is off when unset or `0`. With a number of seconds the
 gateway looks at its members' sessions that often and, once two looks in a
 row find them unchanged and none in a run, asks the C library to return what
-it holds free to the system: once per idle stretch, and never twice within
-a minute. A member that is not in a run does not keep the gateway from
-returning memory, whatever stands open for it: a background job, or an input
-that has not been taken up. A value that is not a whole number of seconds is
-refused at startup rather than guessed at. The recommended value is `60`.
+it holds free to the system. A member that is not in a run does not keep the
+gateway from returning memory, whatever stands open for it: a background job,
+or an input that has not been taken up. The gateway's own work after a burst
+takes part of that memory back, so a later look of the same idle stretch
+returns memory again once the gateway has grown by 64 MiB or more since the
+last return; two returns are never less than a minute apart. A value that is
+not a whole number of seconds is refused at startup rather than guessed at.
+The recommended value is `60`.
 
-Measured on `rpc_gateway` with 128 members: 1,064 MiB of 3,054 MiB came back
-in 190 ms, about half of what the C library held free. The level holds while
-the gateway stays idle, and the next burst takes the memory back within a few
-turns: the return lowers the level between bursts, not the next peak, and a
-gateway that is never idle returns nothing. glibc only. The other figures,
-what was not measured, and the calls for a Rust host that builds its own
-runtime are in
+Both gateways show the feature's log lines by default, and only a gateway
+that turned it on writes them: one line at INFO five seconds after the start
+(`idle memory return is on`), and one at INFO for each return of 64 MiB or
+more, with `returned_mib` and `took_ms`. A smaller return is logged at DEBUG.
+
+Measured on a release build of `rpc_gateway` with 128 members and the
+variable at `60`: the first return gave 1,211 MiB of 3,240 MiB back in
+210 ms, three fifths of what the C library held free. The gateway then went
+on working on what the burst had left behind and touched about 450 MiB of
+the returned memory again each minute, and each minute the return handed
+that back: nine returns in 600 idle seconds. In a longer run that work
+ended after seven and a half minutes and the level then stood between 1,912
+and 2,008 MiB; at rest the gateway still touched 70 to 95 MiB a minute, so
+small returns of about 40 ms went on about once a minute, each one line at
+INFO. The next burst takes the memory back within a few turns: the return
+lowers the level between bursts, not the next peak, and a gateway that is
+never idle returns nothing. glibc only. The other figures, what was not
+measured, and the calls for a Rust host that builds its own runtime are in
 [Idle Memory Return](https://docs.rkat.ai/guides/deploying#idle-memory-return).
 
 ## Resume behaviour (`meta_gateway`)

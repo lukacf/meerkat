@@ -38,10 +38,14 @@ A file is judged by its text, not by what it runs: the JSON file's class
 ``no_gateway_row`` is for a file that names the variable and starts no
 gateway. ``--selftest`` runs the same check over small trees it writes and
 fails unless each of these defects is reported and a consistent tree passes.
+It checks each of its trees by a run of this script with ``--tree DIR``,
+the option that checks a meta directory other than the one that holds this
+script, and reads that run's exit status and output.
 
 The limits of that reading. A test file reaches a gateway, for this check,
 when its text names the variable or the lookup, or, in Python, when it
-imports from a test file that does (``from .test_x import name``). A Python
+imports from a test file that does (``from .test_x import name``, at the top
+of the file or inside a function, by a path of any length). A Python
 test file is one that pytest collects by its default patterns, ``test_*.py``
 and ``*_test.py``. The check does not see a gateway that a file reaches in
 another way:
@@ -62,10 +66,9 @@ from __future__ import annotations
 
 import argparse
 import ast
-import contextlib
-import io
 import json
 import re
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -335,6 +338,8 @@ def _base() -> dict:
             "test_through_import.py": "from .shared import _GATEWAY_BIN\n\n\nasync def test_three():\n    pass\n",
             "live/test_deep.py": reader.format(name="test_four"),
             "test_plain.py": "def test_five():\n    pass\n",
+            # Imports from a test file that reaches no gateway: reaches none.
+            "test_through_plain.py": "from .test_plain import thing\n\n\ndef test_nine():\n    pass\n",
             # Reaches the gateway by the lookup, without naming the variable.
             "test_through_lookup.py": (
                 "from .gateway_lookup import find_gateway_as_written\n\n\ndef test_six():\n    pass\n"
@@ -345,7 +350,8 @@ def _base() -> dict:
             "other_real_gateway_test.py": reader.format(name="test_seven"),
             # Reaches the gateway by a helper of a test file that reaches one.
             "test_through_helper.py": (
-                "from .test_named_real_gateway import helper\n\n\ndef test_eight():\n    pass\n"
+                "from .shared import thing\nfrom .test_named_real_gateway import helper\n\n\n"
+                "def test_eight():\n    pass\n"
             ),
         },
         "cases": {"test_named_real_gateway.py": ("test_one", "test_each[first]", "test_each[second]")},
@@ -444,6 +450,14 @@ def _defects() -> list[tuple[str, callable, str]]:
     def unlisted_helper(spec):
         del spec["list"]["python"]["test_through_helper.py"]
 
+    def unlisted_helper_in_a_function(spec):
+        spec["python"]["test_through_inner.py"] = (
+            "def test_ten():\n    from .test_named_real_gateway import helper\n\n    helper()\n"
+        )
+
+    def unlisted_helper_by_a_path(spec):
+        spec["python"]["test_through_path.py"] = "from .live.test_deep import helper\n\n\ndef test_eleven():\n    pass\n"
+
     def named_and_listed(spec):
         spec["list"]["python"]["test_named_real_gateway.py"] = dict(_ENTRY)
 
@@ -530,6 +544,10 @@ def _defects() -> list[tuple[str, callable, str]]:
          "python: other_real_gateway_test.py reaches a gateway and is neither"),
         ("a Python file that imports a helper of a test file that reaches a gateway", unlisted_helper,
          "python: test_through_helper.py reaches a gateway and is neither"),
+        ("a Python file that imports such a helper inside a function", unlisted_helper_in_a_function,
+         "python: test_through_inner.py reaches a gateway and is neither"),
+        ("a Python file that imports such a helper by a longer path", unlisted_helper_by_a_path,
+         "python: test_through_path.py reaches a gateway and is neither"),
         ("a named file is still listed", named_and_listed,
          "python: test_named_real_gateway.py is a named case's file and is still listed"),
         ("a listed file does not exist", listed_and_gone, "python: test_gone.py is listed in scripts/sdk-gateway-rows.json and does not exist"),
@@ -572,12 +590,16 @@ def _defects() -> list[tuple[str, callable, str]]:
 
 
 def _reported(root: Path) -> tuple[int, str, str]:
-    """What a run of the check does with the tree under `root`: its exit
-    status, what it prints, and what it prints to the error stream."""
-    printed, errors = io.StringIO(), io.StringIO()
-    with contextlib.redirect_stdout(printed), contextlib.redirect_stderr(errors):
-        status = report(root)
-    return status, printed.getvalue(), errors.getvalue()
+    """What a run of this script does with the tree under `root`: its exit
+    status, what it prints, and what it prints to the error stream. The run
+    is a process of its own, so that the status is the one a caller gets."""
+    run = subprocess.run(
+        [sys.executable, str(Path(__file__).resolve()), "--tree", str(root)],
+        capture_output=True,
+        encoding="utf-8",
+        check=False,
+    )
+    return run.returncode, run.stdout, run.stderr
 
 
 def selftest() -> int:
@@ -609,7 +631,9 @@ def selftest() -> int:
     for failure in failures:
         print(f"error: {failure}", file=sys.stderr)
     if failures:
-        return 1
+        # Leaves here: the self-test's own failure does not pass through the
+        # entry below, whose exit status is one of the things it holds.
+        sys.exit(1)
     print(f"Meta SDK gateway rows self-test: the consistent tree passed and each of {len(defects)} defects was reported")
     return 0
 
@@ -637,8 +661,12 @@ def main(argv: list[str]) -> int:
         f"file or is listed in meta/{LIST_NAME} with a class and a reason."
     )
     parser.add_argument("--selftest", action="store_true", help="run the check over trees with one defect each")
+    parser.add_argument(
+        "--tree", type=Path, default=META, metavar="DIR",
+        help="the meta directory to check (default: the one that holds this script)",
+    )
     args = parser.parse_args(argv)
-    return selftest() if args.selftest else report(META)
+    return selftest() if args.selftest else report(args.tree)
 
 
 if __name__ == "__main__":

@@ -90,6 +90,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   respawn or reset the member either. A member without a grant gate is not
   affected, and neither is a start that follows a normal stop. The 0.9.22
   notes do not name this. The repair is planned.
+- A gate that names a tool of the host's agent customizer is affected more
+  widely: a member in a run at any stop, a normal one included, is broken
+  at the next start and at the starts after it. Its `error` in
+  `broken_members` ends `scoped tool grant gate refused: '<tool>' is
+  grant-gated, but no tool source of this build provides it`. Until it is
+  repaired, either give the tool from the host's session builder
+  (`callback/build_agent`) in place of its agent customizer, which brings
+  the member back at the next start with the gate holding throughout, or
+  declare the mob definition without the gate entry (a one-shot mob
+  definition update) and start: that brings the member back and its run
+  goes on, but the tool is open while the entry is out; declare the entry
+  again at a start that finds the member idle. A normal stop and start
+  alone does not help. This stands on runs of a gateway built from the
+  0.9.22 tag, after a normal stop. The repair is planned.
 
 ## [0.9.22] - 2026-12-10
 

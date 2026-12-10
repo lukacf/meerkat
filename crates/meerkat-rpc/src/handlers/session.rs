@@ -896,6 +896,13 @@ pub(crate) async fn create_session_with_params_on_route_and_configured_mcp(
         return RpcResponse::success(id, result);
     }
 
+    // This create runs the session's first turn, and when that turn is
+    // refused before a build it leaves no session
+    // (`leave_no_session_for_a_refused_level`). The session is listed
+    // meanwhile, so another request can be waiting for the turn's build:
+    // it takes the session over only once this create has answered.
+    let _session_held_for_this_create = runtime.hold_staged_session_for_create(&session_id);
+
     // Set up MCP lifecycle event forwarding. Agent execution events flow
     // through SessionRuntimeExecutor's own channel, not this one.
     let (mcp_event_tx, mut mcp_event_rx) =

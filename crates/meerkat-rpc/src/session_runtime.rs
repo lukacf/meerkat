@@ -376,6 +376,55 @@ fn push_session_event_sink(
 /// session's first build (see [`SessionRuntime::first_build_wait`]).
 type FirstBuildWaiters = Arc<StdMutex<HashMap<SessionId, tokio::sync::oneshot::Sender<()>>>>;
 
+/// Per session, how many holds stand on the capacity of a session that is
+/// staged again after its first turn (see [`StagedTakeoverHold`]).
+type StagedTakeoverHolds = Arc<StdMutex<HashMap<SessionId, usize>>>;
+
+/// A hold on the capacity of a session that is staged again after a first
+/// turn that did not build it. While one stands, a request that waited for
+/// that turn's build does not take the session over
+/// ([`SessionRuntime::first_turn_still_building`]). Two holders:
+///
+/// - an admitted input, from before its completion is waited for until the
+///   cleanup its admitting request runs after it has returned. That cleanup
+///   retires the runtime of a turn whose build failed, with every input
+///   queued on it;
+/// - a `session/create` that runs the session's first turn itself, until it
+///   has answered. Refused before a build, it leaves no session.
+pub(crate) struct StagedTakeoverHold {
+    holds: StagedTakeoverHolds,
+    session_id: SessionId,
+}
+
+impl StagedTakeoverHold {
+    fn new(holds: &StagedTakeoverHolds, session_id: &SessionId) -> Self {
+        *holds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(session_id.clone())
+            .or_insert(0) += 1;
+        Self {
+            holds: Arc::clone(holds),
+            session_id: session_id.clone(),
+        }
+    }
+}
+
+impl Drop for StagedTakeoverHold {
+    fn drop(&mut self) {
+        let mut holds = self
+            .holds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(count) = holds.get_mut(&self.session_id) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                holds.remove(&self.session_id);
+            }
+        }
+    }
+}
+
 /// A test's hold on one turn's input admission: the sender reports that the
 /// turn reached its admission, the receiver lets the admission go on.
 #[cfg(test)]
@@ -3444,10 +3493,21 @@ pub struct SessionRuntime {
     /// The `keep_alive` create waiting for each staged session's first
     /// build, while that create waits (see [`FirstBuildWait`]).
     first_build_waiters: FirstBuildWaiters,
+    /// The holds that stand on sessions staged again after a first turn, by
+    /// session (see [`StagedTakeoverHold`]).
+    staged_takeover_holds: StagedTakeoverHolds,
     runtime_registration_locks: Arc<StdMutex<HashMap<SessionId, Weak<Mutex<()>>>>>,
     runtime_actor_witness_slots:
         Arc<StdRwLock<HashMap<SessionId, meerkat::LiveSessionActorWitnessSlot>>>,
     runtime_publication_handles: Arc<StdRwLock<HashMap<SessionId, RpcPublicationAttachment>>>,
+    /// Replaces the bound and the interval of a request's wait for a first
+    /// turn's build ([`Self::first_turn_build_wait`]).
+    #[cfg(test)]
+    first_turn_build_wait_for_testing: StdMutex<Option<(std::time::Duration, std::time::Duration)>>,
+    /// Holds a request that waits for a first turn's build before it asks
+    /// again.
+    #[cfg(test)]
+    first_turn_build_wait_hook: Arc<StdMutex<Option<Arc<PendingPromotionPreTurnHook>>>>,
     #[cfg(test)]
     pending_promotion_pre_turn_hook: Arc<StdMutex<Option<Arc<PendingPromotionPreTurnHook>>>>,
     #[cfg(test)]
@@ -4737,10 +4797,15 @@ impl SessionRuntime {
             turn_session_event_routes: TurnSessionEventRoutes::default(),
             session_event_holders: StdRwLock::new(HashMap::new()),
             first_build_waiters: FirstBuildWaiters::default(),
+            staged_takeover_holds: StagedTakeoverHolds::default(),
             runtime_registration_locks: Arc::new(StdMutex::new(HashMap::new())),
             commissioned_config_store: None,
             runtime_actor_witness_slots: Arc::new(StdRwLock::new(HashMap::new())),
             runtime_publication_handles: Arc::new(StdRwLock::new(HashMap::new())),
+            #[cfg(test)]
+            first_turn_build_wait_for_testing: StdMutex::new(None),
+            #[cfg(test)]
+            first_turn_build_wait_hook: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
             pending_promotion_pre_turn_hook: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
@@ -4967,10 +5032,15 @@ impl SessionRuntime {
             turn_session_event_routes: TurnSessionEventRoutes::default(),
             session_event_holders: StdRwLock::new(HashMap::new()),
             first_build_waiters: FirstBuildWaiters::default(),
+            staged_takeover_holds: StagedTakeoverHolds::default(),
             runtime_registration_locks: Arc::new(StdMutex::new(HashMap::new())),
             commissioned_config_store: None,
             runtime_actor_witness_slots: Arc::new(StdRwLock::new(HashMap::new())),
             runtime_publication_handles: Arc::new(StdRwLock::new(HashMap::new())),
+            #[cfg(test)]
+            first_turn_build_wait_for_testing: StdMutex::new(None),
+            #[cfg(test)]
+            first_turn_build_wait_hook: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
             pending_promotion_pre_turn_hook: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
@@ -5310,6 +5380,119 @@ impl SessionRuntime {
         }
     }
 
+    /// How long a request that needs the capacity of a session created with
+    /// a deferred first turn waits while another request's first turn is
+    /// building that session, before it is answered that the session is busy
+    /// (`SESSION_BUSY`, retryable).
+    const FIRST_TURN_BUILD_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+    /// How often such a request asks again. It asks at an interval and waits
+    /// on no signal: a build that fails stages the session again and gives
+    /// its capacity back from the promotion's own task, and the request that
+    /// sent the turn then retires the turn's runtime in its cleanup; nothing
+    /// signals the end of those steps. The one signal there is
+    /// ([`Self::materialized_session_callback`]) reports a successful build,
+    /// to one waiter.
+    const FIRST_TURN_BUILD_RECHECK: std::time::Duration = std::time::Duration::from_millis(20);
+
+    /// The bound and the interval of [`Self::lock_registration_after_first_turn_build`].
+    fn first_turn_build_wait(&self) -> (std::time::Duration, std::time::Duration) {
+        #[cfg(test)]
+        if let Some(wait) = *self
+            .first_turn_build_wait_for_testing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            return wait;
+        }
+        (Self::FIRST_TURN_BUILD_WAIT, Self::FIRST_TURN_BUILD_RECHECK)
+    }
+
+    /// Take the registration lock of `session_id` for a request that reserves
+    /// the session's capacity under it, once no first turn is building the
+    /// session.
+    ///
+    /// A session created with a deferred first turn is staged with its
+    /// capacity. The first request that needs the capacity takes it, and its
+    /// turn builds the session. Until that build has made the session live
+    /// the session service does not know the session, so a second request
+    /// that reserved in that time was answered that the session does not
+    /// exist. Such a request waits here instead, and is then admitted as one
+    /// sent later is: behind the first turn once the session is built, or as
+    /// the session's first turn when the build failed.
+    ///
+    /// The lock is given back while the request waits. The request that sent
+    /// the first turn takes it for the cleanup after that turn
+    /// ([`Self::cleanup_runtime_after_completion_outcome`]), which retires
+    /// the runtime of a turn whose build failed, with every input queued on
+    /// it; a request that has waited therefore takes the session over only
+    /// after that cleanup ([`StagedTakeoverHold`]).
+    ///
+    /// A wait that outlasts [`Self::FIRST_TURN_BUILD_WAIT`] is answered the
+    /// typed, retryable `SESSION_BUSY`.
+    async fn lock_registration_after_first_turn_build<'a>(
+        &self,
+        registration_lock: &'a RuntimeRegistrationLockLease,
+        session_id: &SessionId,
+    ) -> Result<tokio::sync::MutexGuard<'a, ()>, RpcError> {
+        let (bound, recheck) = self.first_turn_build_wait();
+        let deadline = tokio::time::Instant::now() + bound;
+        let mut waited = false;
+        loop {
+            let guard = registration_lock.mutex().lock().await;
+            if !self.first_turn_still_building(session_id, waited).await {
+                return Ok(guard);
+            }
+            drop(guard);
+            waited = true;
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return Err(RpcError {
+                    code: error::SESSION_BUSY,
+                    message: format!("session {session_id} is already being materialized"),
+                    data: None,
+                });
+            }
+            #[cfg(test)]
+            Self::wait_pending_promotion_pre_turn_hook(&self.first_turn_build_wait_hook).await;
+            tokio::time::sleep(recheck.min(deadline - now)).await;
+            // A shutdown may have begun during the wait.
+            self.refuse_admission_after_shutdown(session_id)?;
+        }
+    }
+
+    /// Whether a request that reserves the capacity of `session_id` waits
+    /// for a first turn: the session is staged and its capacity is with a
+    /// turn that has not built it yet or, for a request that has `waited`
+    /// already, the session is staged again and a hold still stands on it
+    /// ([`StagedTakeoverHold`]). Asked under the session's registration
+    /// lock.
+    async fn first_turn_still_building(&self, session_id: &SessionId, waited: bool) -> bool {
+        if !self.staged_sessions.contains(session_id).await {
+            return false;
+        }
+        if self.has_staged_capacity_admission(session_id) {
+            // The session holds its capacity: no turn has taken it, or the
+            // turn that had has given it back.
+            return waited
+                && self
+                    .staged_takeover_holds
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .contains_key(session_id);
+        }
+        // A first turn has the capacity. The session is built once the
+        // session service takes a turn for it. The admission asked for here
+        // is given back at once: the caller reserves its own under the same
+        // hold of the lock.
+        matches!(
+            self.service
+                .reserve_runtime_turn_admission(session_id)
+                .await,
+            Err(SessionError::NotFound { .. })
+        )
+    }
+
     async fn reserve_active_turn(
         &self,
         session_id: &SessionId,
@@ -5453,6 +5636,18 @@ impl SessionRuntime {
             session_id: session_id.clone(),
             built,
         }
+    }
+
+    /// Hold `session_id` for the `session/create` that runs its first turn,
+    /// for as long as the returned guard lasts. A create whose first turn is
+    /// refused before a build leaves no session; until the create has
+    /// answered, a request that waited for that turn's build does not take
+    /// the staged-again session over ([`StagedTakeoverHold`]).
+    pub(crate) fn hold_staged_session_for_create(
+        &self,
+        session_id: &SessionId,
+    ) -> StagedTakeoverHold {
+        StagedTakeoverHold::new(&self.staged_takeover_holds, session_id)
     }
 
     /// The connections the turn applying `input_ids` writes its
@@ -6167,6 +6362,10 @@ impl SessionRuntime {
     > {
         let runtime = Arc::clone(self);
         let (outcome_tx, outcome_rx) = tokio::sync::oneshot::channel();
+        // Held from before the input can complete until the cleanup below
+        // has run: a request that waits for a first turn's build takes the
+        // session over only then (see `first_turn_still_building`).
+        let takeover_hold = StagedTakeoverHold::new(&self.staged_takeover_holds, &session_id);
         tokio::spawn(async move {
             let completion = handle.try_wait_with_cleanup_observation().await;
             match completion {
@@ -6182,6 +6381,9 @@ impl SessionRuntime {
                                     &input_id,
                                 );
                             }
+                            // The cleanup is done before the request is
+                            // answered, here and in the arms below.
+                            drop(takeover_hold);
                             // The result payload is released (or its
                             // disclosure refused) only after cleanup.
                             let _ = outcome_tx.send(release.release().await);
@@ -6199,6 +6401,7 @@ impl SessionRuntime {
                                 error = %cleanup_failure.error,
                                 "runtime completion outcome withheld because required cleanup failed"
                             );
+                            drop(takeover_hold);
                             let _ = outcome_tx.send(Err(cleanup_failure.error));
                         }
                     }
@@ -6217,6 +6420,7 @@ impl SessionRuntime {
                         error = %error,
                         "runtime completion waiter failed before RPC completion cleanup"
                     );
+                    drop(takeover_hold);
                     let _ = outcome_tx.send(Err(error));
                 }
             }
@@ -10717,7 +10921,13 @@ impl SessionRuntime {
         help_session?;
 
         let runtime_registration_lock = self.runtime_registration_lock(session_id);
-        let runtime_registration_guard = runtime_registration_lock.mutex().lock().await;
+        // A turn start reserves the session's capacity under this lock. While
+        // the first turn of a session created with a deferred first turn is
+        // still building it, the lock is taken only once that build has
+        // ended.
+        let runtime_registration_guard = self
+            .lock_registration_after_first_turn_build(&runtime_registration_lock, session_id)
+            .await?;
         // AN ADMISSION RESTRICTION, NOT THE DESIGN. A level is judged before
         // admission and again when the turn starts. A level refused at a
         // turn's start ends that turn alone while the session is live, but
@@ -15928,6 +16138,36 @@ impl SessionRuntime {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&hook));
         PrePromotionPause {
             slot: Arc::clone(&self.runtime_routed_pre_promotion_hook),
+            hook,
+        }
+    }
+
+    /// Replaces the bound and the interval of a request's wait for a first
+    /// turn's build ([`Self::FIRST_TURN_BUILD_WAIT`],
+    /// [`Self::FIRST_TURN_BUILD_RECHECK`]).
+    #[cfg(test)]
+    pub(crate) fn set_first_turn_build_wait_for_testing(
+        &self,
+        bound: std::time::Duration,
+        recheck: std::time::Duration,
+    ) {
+        *self
+            .first_turn_build_wait_for_testing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((bound, recheck));
+    }
+
+    /// Holds every request that waits for a first turn's build, each time
+    /// before it asks again, until the returned pause is released.
+    #[cfg(test)]
+    pub(crate) fn pause_waits_for_first_turn_build(&self) -> PrePromotionPause {
+        let hook = Arc::new(PendingPromotionPreTurnHook::default());
+        *self
+            .first_turn_build_wait_hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&hook));
+        PrePromotionPause {
+            slot: Arc::clone(&self.first_turn_build_wait_hook),
             hook,
         }
     }

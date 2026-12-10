@@ -13506,6 +13506,100 @@ mod tests {
                 "the peer response after the first turn let it in: {terminal:?}"
             );
         }
+
+        /// A session that is gone when the waiting request asks again is
+        /// answered by the session service: not found. Here the first turn's
+        /// build is refused and the session is archived before the waiting
+        /// request, held by the row, asks again.
+        #[tokio::test]
+        async fn a_waiting_turn_start_is_answered_not_found_when_the_session_is_gone() {
+            let (router, _notifications) = only_high_router().await;
+            let session_id = deferred_create(
+                &router,
+                serde_json::json!({
+                    "prompt": "seed",
+                    "initial_turn": "deferred",
+                    "reasoning_effort": "low",
+                }),
+            )
+            .await;
+            let pause = router.runtime.pause_first_turns_before_promotion();
+            let waits = router.runtime.pause_waits_for_first_turn_build();
+            let first = turn(&router, &session_id, "first prompt");
+            tokio::time::timeout(FAILURE_BOUND, pause.reached())
+                .await
+                .expect("the first turn reaches the pause before its build");
+            let second = turn(&router, &session_id, "second prompt");
+            tokio::time::timeout(FAILURE_BOUND, waits.reached())
+                .await
+                .expect("the second request waits for the first turn's build");
+            pause.release();
+
+            let first = answer_of(first, "the first turn").await;
+            assert_refused_for_its_level(&first, "low", "the first turn");
+            let archived = call(
+                &router,
+                "session/archive",
+                serde_json::json!({ "session_id": session_id }),
+            )
+            .await;
+            assert!(archived.error.is_none(), "the archive: {archived:?}");
+            waits.release();
+
+            let second = answer_of(second, "the waiting turn").await;
+            assert_eq!(
+                second.error.as_ref().map(|error| error.code),
+                Some(error::SESSION_NOT_FOUND),
+                "the waiting request after the session was archived: {second:?}"
+            );
+        }
+
+        /// A request that outwaits the first turn's build is answered that
+        /// the session is busy, typed and retryable, and costs the first
+        /// turn nothing. The row shortens the wait; the answer is the one
+        /// the real bound gives.
+        #[tokio::test]
+        async fn a_turn_start_that_outwaits_the_first_build_is_answered_busy() {
+            let deferred = deferred_session().await;
+            deferred
+                .router
+                .runtime
+                .set_first_turn_build_wait_for_testing(
+                    Duration::from_millis(200),
+                    Duration::from_millis(10),
+                );
+            let pause = deferred.router.runtime.pause_first_turns_before_promotion();
+            let first = deferred.turn("first prompt");
+            tokio::time::timeout(FAILURE_BOUND, pause.reached())
+                .await
+                .expect("the first turn reaches the pause before its build");
+
+            let second = answer_of(deferred.turn("second prompt"), "the second turn").await;
+            let busy = second
+                .error
+                .as_ref()
+                .unwrap_or_else(|| panic!("expected the busy refusal, got {second:?}"));
+            assert_eq!(busy.code, error::SESSION_BUSY, "{busy:?}");
+            assert_eq!(
+                busy.message,
+                format!(
+                    "session {} is already being materialized",
+                    deferred.session_id
+                ),
+            );
+            pause.release();
+
+            deferred.provider_calls(1).await;
+            deferred.release.add_permits(1);
+            let first = answer_of(first, "the first turn").await;
+            assert!(first.error.is_none(), "the first turn: {first:?}");
+            let requests = deferred.provider_requests();
+            assert_eq!(requests.len(), 1, "the first turn alone ran: {requests:?}");
+            assert!(
+                requests[0].contains("first prompt") && !requests[0].contains("second prompt"),
+                "nothing of the refused request was admitted: {requests:?}"
+            );
+        }
     }
 
     /// A `session/create` whose reasoning effort level the model's route

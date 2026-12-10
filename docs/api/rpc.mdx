@@ -1782,6 +1782,13 @@ The cases are in the table under
 [Model settings on a busy session](#model-settings-on-a-busy-session). A
 later release is planned to queue it.
 
+From 0.9.23, a `turn/start` for a session created with
+`"initial_turn": "deferred"` that arrives while the session's first turn is
+still building the session waits for that build (up to 0.9.22 it was
+answered `-32001`): it is then queued as above, and a build that has not
+ended after 30 seconds answers it `-32002` (`SESSION_BUSY`), which is
+retryable.
+
 Since 0.9.5, `"session_events": false` asks that the turn's events not be
 written as `session/event` notifications. A caller that reads them from a
 `session/stream_open` subscription, or reads only the run result, sends it so

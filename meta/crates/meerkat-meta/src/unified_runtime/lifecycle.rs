@@ -913,11 +913,14 @@ impl UnifiedRuntime {
     /// published, which may change the next instant, and in which "a Stop
     /// owed" covers a Stop that began and failed as well as one in progress,
     /// and "nothing owed" covers a Stop that is queued as well as one that
-    /// was refused.
+    /// was refused. `actor_failure_read_now` says whether those handles read
+    /// a failure the actor stopped with (it fail-stopped, or its task ended
+    /// while the mob was live): a mob in that state admits no command, a
+    /// Stop included, until a restart recovers it.
     ///
     /// It takes the mob's runtime from its caller and reads no mob of its
     /// own: the shutdown that calls it is the one that says which mob.
-    fn warn_mob_teardown_skipped(
+    pub(crate) fn warn_mob_teardown_skipped(
         mob_runtime: &crate::mob_handle_runtime::MobRuntime,
         stop_error: &MobRuntimeError,
         stop_cut_while_waiting_on: Option<super::mob_stop::StopWaitPoint>,
@@ -946,6 +949,9 @@ impl UnifiedRuntime {
             identity_authority_attached = mob_runtime.installed_identity_runtime().is_some(),
             lifecycle_phase_read_now = ?lifecycle.phase,
             owed_intent_read_now = ?lifecycle.owed_intent,
+            // Whether the mob's actor had stopped with a failure on record
+            // when the line was written: a fact, without the failure's text.
+            actor_failure_read_now = lifecycle.failure.is_some(),
             "the mob's stop routine did not complete: the mob's terminal teardown is skipped, \
              and so is the stand-down of child mobs where this runtime owns a child root (the \
              field child_mob_stand_down says which); shutdown goes on to close the event router \
@@ -1506,11 +1512,11 @@ comms = true
     /// What a `tracing_subscriber::fmt` subscriber writes on the thread that
     /// holds its guard.
     #[derive(Clone, Default)]
-    struct CapturedLog(Arc<std::sync::Mutex<Vec<u8>>>);
+    pub(crate) struct CapturedLog(Arc<std::sync::Mutex<Vec<u8>>>);
 
     impl CapturedLog {
         /// Capture this thread's log lines until the guard drops.
-        fn begin(&self) -> (tracing::Dispatch, tracing::subscriber::DefaultGuard) {
+        pub(crate) fn begin(&self) -> (tracing::Dispatch, tracing::subscriber::DefaultGuard) {
             let subscriber = tracing_subscriber::fmt()
                 .with_writer(self.clone())
                 .with_ansi(false)
@@ -1521,7 +1527,7 @@ comms = true
             (anchor, tracing::subscriber::set_default(subscriber))
         }
 
-        fn lines_with(&self, text: &str) -> Vec<String> {
+        pub(crate) fn lines_with(&self, text: &str) -> Vec<String> {
             String::from_utf8_lossy(
                 &self
                     .0
@@ -1559,11 +1565,11 @@ comms = true
 
     /// The words of the one warning a shutdown logs when it skips the mob's
     /// terminal teardown.
-    const TEARDOWN_SKIPPED: &str = "the mob's terminal teardown is skipped";
+    pub(crate) const TEARDOWN_SKIPPED: &str = "the mob's terminal teardown is skipped";
 
     /// The value of the field `name` in a line the fmt subscriber wrote, for
     /// a value that holds no space.
-    fn field<'a>(line: &'a str, name: &str) -> Option<&'a str> {
+    pub(crate) fn field<'a>(line: &'a str, name: &str) -> Option<&'a str> {
         let start = line.find(&format!(" {name}="))? + name.len() + 2;
         line[start..].split(' ').next()
     }
@@ -1672,6 +1678,12 @@ comms = true
             "{line}"
         );
         assert_eq!(field(line, "owed_intent_read_now"), Some("None"), "{line}");
+        // The mob's actor is alive: no failure is on record.
+        assert_eq!(
+            field(line, "actor_failure_read_now"),
+            Some("false"),
+            "{line}"
+        );
         // A kind, ids and counts: nothing of the error's own text.
         assert_eq!(field(line, "stop_error"), None, "{line}");
         for error_text in [text.as_str(), "did not answer in time", "no stop refusal"] {
@@ -1705,8 +1717,10 @@ comms = true
         let report = runtime.shutdown().await;
         drop(logged);
 
-        // The report as it is without this change: a completed mob refuses
-        // Stop, and the refusal is returned as is.
+        // What a shutdown gives today for a mob that is Completed, with or
+        // without this change: the mob refuses Stop, the refusal is returned
+        // as is, and the report is not complete. The row reads the warning
+        // on that report; it does not say the report should be so.
         let refusal = match &report.mob_stop {
             Err(
                 refusal @ MobRuntimeError::Mob(meerkat_mob::MobError::InvalidTransition {
@@ -1758,6 +1772,11 @@ comms = true
         assert_eq!(
             field(line, "mob_terminal_shutdown"),
             Some("skipped_mob_stop_failed"),
+            "{line}"
+        );
+        assert_eq!(
+            field(line, "actor_failure_read_now"),
+            Some("false"),
             "{line}"
         );
         // A kind and typed states: nothing of the refusal's own text.

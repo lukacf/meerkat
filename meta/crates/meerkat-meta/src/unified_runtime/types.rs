@@ -501,6 +501,47 @@ impl UnifiedRuntimeShutdownReport {
             )
     }
 
+    /// The phases [`Self::cleanup_completed`] requires that did not reach
+    /// their boundary, each as one fixed word, in the order the shutdown
+    /// runs them: empty exactly when cleanup completed. For a log line: no
+    /// member, no count and none of an error's text.
+    pub(crate) fn phases_not_completed(&self) -> Vec<&'static str> {
+        let mut phases = Vec::new();
+        if self.drain.timed_out {
+            phases.push("event_drain");
+        }
+        if self.mob_stop.is_err() {
+            phases.push("mob_stop");
+        }
+        if !matches!(
+            &self.identity_authority_release,
+            IdentityAuthorityReleaseOutcome::NotConfigured
+                | IdentityAuthorityReleaseOutcome::Released { .. }
+        ) {
+            phases.push("identity_authority_release");
+        }
+        if self.module_shutdown.orphan_processes != 0
+            || self.module_shutdown.physical_cleanup.phase
+                != crate::runtime::ModuleCleanupPhase::Settled
+        {
+            phases.push("module_shutdown");
+        }
+        if !matches!(
+            &self.retired_supervisor_cleanup,
+            RetiredSupervisorCleanupOutcome::NothingPending
+                | RetiredSupervisorCleanupOutcome::Joined { .. }
+        ) {
+            phases.push("retired_supervisor_cleanup");
+        }
+        if !self.member_mcp_settlement.is_settled() {
+            phases.push("member_mcp_settlement");
+        }
+        if !self.child_mob_stand_down.cleanup_complete() {
+            phases.push("child_mob_stand_down");
+        }
+        phases
+    }
+
     fn authority_phases_completed(&self) -> bool {
         !self.drain.timed_out
             && self.mob_stop.is_ok()

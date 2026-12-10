@@ -1021,6 +1021,50 @@ pub struct GatewayRuntimeShutdown {
     pub member_mcp_at_exit: crate::MemberMcpSettlement,
 }
 
+/// What a gateway may say of its runtime's shutdown in its closing log line.
+/// It says "complete" only on a report that attests the runtime's cleanup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum GatewayRuntimeClosing {
+    /// The runtime reported, and its cleanup completed.
+    CleanupCompleted,
+    /// The runtime reported, every other phase reached its boundary, and its
+    /// durable child mobs are held until this process exits
+    /// ([`UnifiedRuntimeShutdownReport::cleanup_retained_until_process_exit`]).
+    /// Cleanup is not complete; ending the process is what releases them.
+    CleanupRetainedUntilProcessExit,
+    /// The runtime reported, and its cleanup did not complete: the phases
+    /// that did not reach their boundary, each as one fixed word.
+    CleanupNotCompleted {
+        /// `event_drain`, `mob_stop`, `identity_authority_release`,
+        /// `module_shutdown`, `retired_supervisor_cleanup`,
+        /// `member_mcp_settlement` or `child_mob_stand_down`.
+        not_completed: Vec<&'static str>,
+    },
+    /// There is no report: the gateway's horizon cut the observation off, or
+    /// the shutdown task failed. Nothing is attested.
+    ReportAbsent,
+}
+
+impl GatewayRuntimeShutdown {
+    /// What the gateway's closing line may say of the runtime's shutdown, by
+    /// the report the gateway observed.
+    pub fn closing(&self) -> GatewayRuntimeClosing {
+        let Some(report) = &self.report else {
+            return GatewayRuntimeClosing::ReportAbsent;
+        };
+        if report.cleanup_completed() {
+            GatewayRuntimeClosing::CleanupCompleted
+        } else if report.cleanup_retained_until_process_exit() {
+            GatewayRuntimeClosing::CleanupRetainedUntilProcessExit
+        } else {
+            GatewayRuntimeClosing::CleanupNotCompleted {
+                not_completed: report.phases_not_completed(),
+            }
+        }
+    }
+}
+
 async fn ordered_shutdown_tail<
     BeforeRuntime,
     BeforeFuture,
@@ -4349,6 +4393,71 @@ default_binding = "local"
         fn make_writer(&'a self) -> Self::Writer {
             self.clone()
         }
+    }
+
+    /// What a gateway's closing line may say of its runtime: "complete" only
+    /// on a report that attests the cleanup. Durable child mobs held until
+    /// the process exits are said as that, a report whose cleanup did not
+    /// complete names the phases that did not, and no report attests
+    /// nothing.
+    #[tokio::test]
+    async fn the_gateway_closing_says_complete_only_on_a_report_that_attests_it()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let runtime = crate::unified_runtime::lifecycle::stop_degrade_tests::empty_runtime(
+            "gateway-closing-line",
+        )
+        .await;
+        let report = runtime.shutdown().await;
+        assert!(report.cleanup_completed());
+        assert!(report.phases_not_completed().is_empty());
+        let mut observed = GatewayRuntimeShutdown {
+            report: Some(report),
+            member_mcp_at_exit: crate::MemberMcpSettlement::NothingOwned,
+        };
+        assert_eq!(observed.closing(), GatewayRuntimeClosing::CleanupCompleted);
+
+        // Every other phase at its boundary, the durable child mobs held
+        // until the process exits: not complete, and said as that.
+        let report = observed.report.as_mut().ok_or("the report")?;
+        report.child_mob_stand_down =
+            crate::ChildMobStandDownOutcome::HeldUntilProcessExit { child_mobs: 1 };
+        assert!(!report.cleanup_completed());
+        assert_eq!(report.phases_not_completed(), ["child_mob_stand_down"]);
+        assert_eq!(
+            observed.closing(),
+            GatewayRuntimeClosing::CleanupRetainedUntilProcessExit
+        );
+
+        // A stop that failed and a drain that timed out: the phases are
+        // named, in the order the shutdown runs them.
+        let report = observed.report.as_mut().ok_or("the report")?;
+        report.mob_stop = Err(crate::mob_handle_runtime::MobRuntimeError::InvalidInput(
+            "a stand-in for a stop that failed",
+        ));
+        report.drain.timed_out = true;
+        assert!(!report.cleanup_completed());
+        assert_eq!(
+            observed.closing(),
+            GatewayRuntimeClosing::CleanupNotCompleted {
+                not_completed: vec!["event_drain", "mob_stop", "child_mob_stand_down"],
+            }
+        );
+
+        // One phase alone is enough.
+        let report = observed.report.as_mut().ok_or("the report")?;
+        report.drain.timed_out = false;
+        report.child_mob_stand_down = crate::ChildMobStandDownOutcome::NotConfigured;
+        assert_eq!(
+            observed.closing(),
+            GatewayRuntimeClosing::CleanupNotCompleted {
+                not_completed: vec!["mob_stop"],
+            }
+        );
+
+        // No report: the horizon cut the observation off, or the task failed.
+        observed.report = None;
+        assert_eq!(observed.closing(), GatewayRuntimeClosing::ReportAbsent);
+        Ok(())
     }
 
     /// The warning a gateway logs for a shutdown whose cleanup is not

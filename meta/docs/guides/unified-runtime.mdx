@@ -787,10 +787,12 @@ mob stop fails.
 - **Flow runs:** the mob stop settles active flow runs first, because
   meerkat's Stop refuses while a flow run is active. It cancels each one,
   awaits its terminal on the mob event ledger, and then stops the mob.
-- **Bound:** the stop is bounded by `MOB_STOP_FLOW_SETTLE_BUDGET`. A run
-  that does not end in time is reported as
-  `MobRuntimeError::MobStopFlowRunsUnsettled`, naming the runs and the last
-  stop refusal.
+- **Bound:** the stop is bounded by `MOB_STOP_FLOW_SETTLE_BUDGET`. Past it
+  the stop is reported as `MobRuntimeError::MobStopFlowRunsUnsettled`, in one
+  of two shapes. With flow runs that did not end in time, or with a Stop that
+  was refused and not admitted since, it names the runs and the last stop
+  refusal. With neither, the mob did not answer in time: its text says so,
+  speaks of no flow run, and says nothing of what the mob did with the Stop.
 - **Other refusals:** any other refusal is returned as is. Teardown never
   re-sends the stop on a timer and never cancels member work, because
   meerkat's Stop settles member runs itself.
@@ -802,7 +804,8 @@ let report: UnifiedRuntimeShutdownReport = runtime.shutdown().await;
 Read the report before assuming that shutdown completed. In Meta 0.9.18,
 if `report.mob_stop` is an error, `report.mob_terminal_shutdown` is
 `SkippedMobStopFailed`: the runtime did not attempt terminal teardown of the
-root mob or stand down any durable child mobs it owns.
+root mob or stand down any durable child mobs it owns. The runtime logs one
+warning on that path, which says how the stop ended and what was skipped.
 
 Even when `mob_terminal_shutdown` is `Completed`, check its member report:
 not every member necessarily settled. The runtime waits for the root actor

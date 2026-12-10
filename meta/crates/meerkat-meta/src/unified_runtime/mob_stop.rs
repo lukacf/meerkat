@@ -38,13 +38,20 @@ use crate::mob_handle_runtime::MobRuntimeError;
 /// counts.
 pub const MOB_STOP_FLOW_SETTLE_BUDGET: Duration = Duration::from_secs(10);
 
-/// A teardown stop that did not settle the mob's flow runs within
-/// [`MOB_STOP_FLOW_SETTLE_BUDGET`].
+/// A teardown stop that did not complete within
+/// [`MOB_STOP_FLOW_SETTLE_BUDGET`]. It has two shapes:
+///
+/// - with `runs` or a `last_refusal`: flow runs the teardown cancelled were
+///   not seen to end, or a Stop was refused and none was admitted since;
+/// - with neither: the mob did not answer in time. No flow run was being
+///   settled and no Stop was refused. The error says nothing of what the
+///   mob did with the Stop.
 #[derive(Debug)]
 pub struct MobStopFlowRunsUnsettled {
     /// Flow runs the teardown cancelled whose terminal it had not observed.
     pub runs: Vec<RunId>,
-    /// The last Stop refusal, if a Stop was refused.
+    /// The last Stop refusal, if a Stop was refused: also when the bound
+    /// ran out before the teardown had listed the flow runs behind it.
     pub last_refusal: Option<MobError>,
     pub budget: Duration,
 }
@@ -233,8 +240,10 @@ pub(crate) enum StopEndKind {
     MobDidNotAnswerWithinBound,
     /// The bound ran out with flow runs listed as active and not seen to end.
     FlowRunsUnsettledWithinBound,
-    /// The bound ran out with every flow run settled and the Stop still
-    /// refused.
+    /// The bound ran out with a refusal as the last answer a Stop got and no
+    /// flow run left unsettled: the runs behind the refusal had settled and
+    /// no Stop was admitted since, or the bound ran out before they were
+    /// listed. What the routine was waiting on says which.
     StopStillRefusedAtTheBound,
     /// The routine ended before its bound with an error: a refusal returned
     /// as is, or a failure of the subscription, a listing, a cancel or the
@@ -367,15 +376,20 @@ pub(crate) async fn attempt_settle_flow_runs_then_stop<T: MobStopTarget>(
         while terminals.try_next_terminal().is_some() {
             settled += 1;
         }
+        // The refusal is recorded before the listing: a bound that runs out
+        // there leaves an error that says a Stop was refused.
+        last_refusal = Some(refusal);
         waiting_on = StopWaitPoint::FlowRunListing;
         for run_id in target.active_flow_runs().await? {
             unsettled.insert(run_id);
         }
         if unsettled.is_empty() && settled == 0 {
-            // No flow run held the Stop: another guard refused it.
-            return Err(refusal);
+            // No flow run held the Stop: another guard refused it, and its
+            // refusal is returned as is.
+            if let Some(refusal) = last_refusal.take() {
+                return Err(refusal);
+            }
         }
-        last_refusal = Some(refusal);
         waiting_on = StopWaitPoint::FlowRunCancel;
         for run_id in unsettled.clone() {
             target.cancel_flow(run_id).await?;
@@ -580,6 +594,9 @@ mod tests {
         cancel: Option<Fault>,
         /// Every Stop is left without an answer.
         stop_unanswered: bool,
+        /// The Stops from this call on, counted from 0, are left without an
+        /// answer; the ones before it take the scripted answers.
+        stop_unanswered_from: Option<usize>,
         /// The terminal stream handed out has already ended.
         terminal_stream_ended: bool,
         refusal_commits: AtomicUsize,
@@ -605,6 +622,7 @@ mod tests {
                 listing: None,
                 cancel: None,
                 stop_unanswered: false,
+                stop_unanswered_from: None,
                 terminal_stream_ended: false,
                 refusal_commits: AtomicUsize::new(usize::MAX),
                 stop_answers: Mutex::new(stop_answers.into()),
@@ -687,8 +705,8 @@ mod tests {
         }
 
         async fn stop(&self) -> Result<(), MobError> {
-            self.stop_calls.fetch_add(1, Ordering::SeqCst);
-            if self.stop_unanswered {
+            let call = self.stop_calls.fetch_add(1, Ordering::SeqCst);
+            if self.stop_unanswered || self.stop_unanswered_from.is_some_and(|from| call >= from) {
                 std::future::pending::<()>().await;
             }
             let answer = self
@@ -1040,27 +1058,99 @@ mod tests {
     }
 
     /// The bound runs out at the listing of the flow runs, after a Stop that
-    /// was answered with a refusal: the mob did not answer the listing. The
-    /// refusal received is recorded by nothing, so the end is not a Stop
-    /// still refused; the wait's name says a refused Stop came before it.
+    /// was answered with a refusal: the refusal is in the error, so its text
+    /// says a Stop was refused and never that none was recorded. The end is
+    /// a refusal as the last answer a Stop got, with no run counted, and the
+    /// wait's name says the listing after a refused Stop had no answer.
     #[tokio::test(start_paused = true)]
-    async fn a_bound_that_runs_out_at_the_listing_after_a_refused_stop_is_a_mob_that_did_not_answer()
-     {
+    async fn a_bound_that_runs_out_at_the_listing_after_a_refused_stop_keeps_the_refusal() {
         let mut target = FakeTarget::new(Vec::new(), true, vec![Err(refusal())]);
         target.listing = Some(Fault::NoAnswer);
-        let (end, waiting_on, text) = end_of(&target).await;
-        assert_eq!(end, MOB_DID_NOT_ANSWER_END);
-        assert_eq!(waiting_on, Some(StopWaitPoint::FlowRunListing));
+        let attempt =
+            attempt_settle_flow_runs_then_stop(&target, MOB_STOP_FLOW_SETTLE_BUDGET).await;
+        let error = attempt.result.expect_err("the bound runs out");
+        let MobRuntimeError::MobStopFlowRunsUnsettled(unsettled) = &error else {
+            panic!("the typed error of the bound: {error:?}");
+        };
+        assert!(unsettled.runs.is_empty());
+        assert!(
+            matches!(
+                unsettled.last_refusal,
+                Some(MobError::InvalidTransition {
+                    from: MobState::Running,
+                    to: MobState::Stopped,
+                })
+            ),
+            "the refused Stop is recorded: {unsettled:?}"
+        );
+        assert_eq!(
+            stop_end(&error),
+            StopEnd {
+                kind: StopEndKind::StopStillRefusedAtTheBound,
+                unsettled_flow_runs: 0,
+                invalid_transition: Some((MobState::Running, MobState::Stopped)),
+                error_kind: StopErrorKind::BoundRanOut,
+            }
+        );
+        assert_eq!(
+            attempt.cut_while_waiting_on,
+            Some(StopWaitPoint::FlowRunListing)
+        );
         assert_eq!(
             StopWaitPoint::FlowRunListing.as_str(),
             "flow_run_listing_after_a_refused_stop"
         );
-        assert_eq!(text, MOB_DID_NOT_ANSWER);
+        let text = error.to_string();
+        assert_eq!(
+            text,
+            format!(
+                "mob stop did not settle its flow runs within 10s: unsettled runs []; last stop \
+                 refusal: {}",
+                refusal()
+            )
+        );
+        assert_ne!(text, MOB_DID_NOT_ANSWER);
+        assert!(!text.contains("no stop refusal"), "{text}");
         assert_eq!(
             target.stop_calls.load(Ordering::SeqCst),
             1,
             "one Stop, refused"
         );
+    }
+
+    /// A Stop sent again after the flow runs settled gets no answer: the
+    /// wait is the Stop's answer, as for the first Stop, and the end keeps
+    /// the refusal the first Stop got. Two Stops were sent.
+    #[tokio::test(start_paused = true)]
+    async fn a_bound_that_runs_out_on_a_stop_sent_again_names_the_stop_answer() {
+        let mut target = FakeTarget::new(vec![RunId::new()], true, Vec::new());
+        target.stop_unanswered_from = Some(1);
+        let (end, waiting_on, text) = end_of(&target).await;
+        assert_eq!(waiting_on, Some(StopWaitPoint::StopAnswer));
+        assert_eq!(StopWaitPoint::StopAnswer.as_str(), "stop_answer");
+        assert_eq!(
+            end,
+            StopEnd {
+                kind: StopEndKind::StopStillRefusedAtTheBound,
+                unsettled_flow_runs: 0,
+                invalid_transition: Some((MobState::Running, MobState::Stopped)),
+                error_kind: StopErrorKind::BoundRanOut,
+            }
+        );
+        assert_eq!(
+            text,
+            format!(
+                "mob stop did not settle its flow runs within 10s: unsettled runs []; last stop \
+                 refusal: {}",
+                refusal()
+            )
+        );
+        assert_eq!(
+            target.stop_calls.load(Ordering::SeqCst),
+            2,
+            "the first Stop was refused and the second had no answer"
+        );
+        assert_eq!(target.cancels.load(Ordering::SeqCst), 1);
     }
 
     /// The bound runs out after the flow runs settled, with a refusal

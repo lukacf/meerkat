@@ -27,6 +27,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   and everything that depends on the held decision stay with the gateway,
   which answers as before. A mapping is still accepted in both places and
   is sent as it is.
+- Python and TypeScript SDKs: a host can observe the gateway's startup
+  phases while `connect()` waits. `MetaBuilder.on_init_progress(handler)`
+  (Python) and `MetaBuilder.onInitProgress(handler)` (TypeScript) call the
+  handler once for each `meta/init_progress` phase the gateway names
+  (`storage`, `owner_publication`, `prepare`, `roster`, `register_owners`,
+  `activate`, `restore`, `schedules`, `serve`, and `cleanup` before a failed
+  settlement). The handler gets an `InitProgress` with the init id and the
+  phase as the gateway sent them, in the gateway's order, and every call
+  happens before `connect()` returns or raises. If the wait ends with
+  `InitOutcomeUnknownError`, the error's last phase is the last one the
+  handler was given. The handler only observes: its return value is ignored,
+  an exception it raises is logged as a warning and dropped, and the
+  gateway, which asks for no answer to a progress notification, never waits
+  for the handler itself. A handler that blocks holds up the host's event
+  loop, which also runs the provider callbacks the gateway makes during
+  startup and notices the host's own init deadline: a callback that arrives
+  meanwhile starts only when the handler returns, and an init that has
+  settled by the time a deadline is noticed late is reported as it settled.
+  A config built without the builder takes the same value as
+  `init_progress_handler` (Python) or `initProgressHandler` (TypeScript).
+  Nothing changes on the wire or in the gateway, which has sent these
+  notifications since Meta 0.9.0; an older gateway that answers `meta/init`
+  once never calls the handler.
 - Forge: `meta-forge`, a terminal command beside `start.sh` in the Forge
   folder, drives a running Forge from the same computer, over SSH too: talk
   to the guide, accept a plan, install an agent team on this computer and
@@ -36,6 +59,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   earlier does not have it.
 
 ### Changed
+
+- Forge: a start that Forge runs follows the steps the application reports
+  (an application built by this Forge reports them, and Forge shows them)
+  and ends after 240 seconds without a step or 1,200 seconds in all, where
+  every start had 240 seconds in all; an application that reports no step,
+  and a package started from a terminal by its own commands, keep that one
+  limit. From `Starting the agent runtime.` to `The agent runtime is ready.`
+  only the 1,200 seconds apply, because a restart that restores agents
+  which were in the middle of a run is silent for the length of the restore
+  (in one measurement with a debug gateway on one computer about 25 seconds
+  for six agents with about 800 MB of stored state, about 160 seconds on
+  one processor core), at the price that a gateway which hangs there
+  without exiting is noticed only when the 1,200 seconds end; see "A start
+  runs out of time" in Forge's troubleshooting page.
+- WorkGraph waits: a holder that a claim names by the session owner key of a
+  member's session is judged as that member (see Fixed), which changes what
+  a gateway answers for such a holder. A shared member named so in the realm
+  of its mob is woken once, as before, and a session that is no member's is
+  woken as before.
+  - A member's session named as a holder in the realm of another mob, or in
+    a realm that is no mob's, is woken no longer. Nobody takes a turn, the
+    wait is told, `owner_wake` reads `owed`, and the wake ends as
+    `undeliverable` at the wait's deadline plus seven days.
+  - A member that moved to another session after the claim is woken in the
+    session it is in when the wake arrives, and no longer in the session the
+    claim names.
+  - A member whose life ended, named as a holder by the key of the session
+    it had, is answered as when it is named by its member owner key: nobody
+    takes a turn, the wait is told, `owner_wake` reads `owed`, and the wake
+    ends as `undeliverable` at the wait's deadline plus seven days, and no
+    longer as soon as a pass finds that session ended.
+  - The wake of a member woken so has the form of a member's wake: its
+    facts are the last line of the prompt.
+  - On a store that keeps named audiences, what the wake says is judged for
+    the key the claim wrote, as before, and once more for the member under
+    its member owner key: the member is told why the wait ended only where
+    the host gives the item to both, and otherwise only that a wait on the
+    item ended.
 
 - Python and TypeScript SDKs: the declared type of
   `DecisionAttestation.presentation` is the typed `DecisionPresentation` or
@@ -59,6 +120,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   carries. It reads the same in the activity rail, the logs, the Today story
   and the transcript. A reason the Console does not know still shows the row
   and the skill.
+- WorkGraph waits: a holder that a claim names by the session owner key of a
+  member's session is judged as that member (see Changed). The gateway reads
+  whose member's session it is from its stored record of the session, and
+  the lane of the member's mob says whether the member can hold work itself,
+  as for a holder named by its name or by its member owner key. A shared
+  member is woken once, in the session it is in then. A member private to a
+  person that is named as a holder by the key of its session is not woken as
+  a holder, as when it is named by its name or by its member owner key:
+  nobody takes a turn, the wait is told, `owner_wake` reads `owed`, and the
+  wake ends as `undeliverable` at the wait's deadline plus seven days. Where
+  the record of the session cannot be read now, the gateway asks again after
+  its pause, unless the session has ended, which ends the wake as before. A
+  waiter is woken as before, whoever it is.
+
+- Python and TypeScript SDKs: an init deadline (`init_deadline(seconds)`,
+  `initDeadline(ms)`) no longer fails an init that the gateway settled while
+  the host's event loop was busy. The deadline is noticed on the host's
+  loop. A loop held by other work noticed it late, after the settlement had
+  arrived, and `connect()` still raised `InitOutcomeUnknownError` and asked
+  the gateway to shut down. An init that has settled by the time the
+  deadline is noticed is now reported as it settled, `ready` or `failed`. In
+  TypeScript the old behaviour took work that held the thread from an I/O
+  callback or what follows one; work in a timer callback did not show it.
 
 ### Known issues
 
@@ -90,6 +174,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   respawn or reset the member either. A member without a grant gate is not
   affected, and neither is a start that follows a normal stop. The 0.9.22
   notes do not name this. The repair is planned.
+- A gate that names a tool of the host's agent customizer is affected more
+  widely: a member in a run at any stop, a normal one included, is broken
+  at the next start and at the starts after it. Its `error` in
+  `broken_members` ends `scoped tool grant gate refused: '<tool>' is
+  grant-gated, but no tool source of this build provides it`. Until it is
+  repaired, either give the tool from the host's session builder
+  (`callback/build_agent`) in place of its agent customizer, which brings
+  the member back at the next start with the gate holding throughout, or
+  declare the mob definition without the gate entry (a one-shot mob
+  definition update) and start: that brings the member back and its run
+  goes on, but the tool is open while the entry is out; declare the entry
+  again at a start that finds the member idle. A normal stop and start
+  alone does not help. This stands on runs of a gateway built from the
+  0.9.22 tag, after a normal stop. The repair is planned.
 
 ## [0.9.22] - 2026-12-10
 

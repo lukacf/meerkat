@@ -635,6 +635,22 @@ pub trait SurfaceScheduleSessionHost: Send + Sync {
         Ok(None)
     }
 
+    /// Which identity the session of a session target is the session of,
+    /// as this host's own record of that session says: for a session that
+    /// is a mob member's, the member's identity target with the binding's
+    /// action; `None` for a session whose record names no such identity.
+    ///
+    /// The schedule driver asks it for a schedule's session target whose
+    /// session it does not find, and delivers to the identity it answers.
+    /// The wait host asks it for the holder a claim names by a session
+    /// owner key, with a resumable session target of that session: a holder
+    /// whose session is a mob member's is woken as that member, by the
+    /// member's mob host and in the realm of the member's mob alone, and
+    /// not as a session. What decides is this host's record, never what a
+    /// caller wrote.
+    ///
+    /// The default states nothing: the sessions of such a host are woken
+    /// as sessions.
     async fn recover_session_target_identity(
         &self,
         binding: &SessionTargetBinding,
@@ -932,6 +948,14 @@ pub trait SurfaceScheduleMobHost: Send + Sync {
     /// of the key's own mob, inside the fired occurrence that would deliver
     /// the wake and before that delivery, and for nothing else: a waiter
     /// named by such a key is not asked for.
+    ///
+    /// The wait host asks the same of a holder that a claim names by a
+    /// session owner key, where the session host's record of that session
+    /// says it is the session of a member of this mob
+    /// ([`SurfaceScheduleSessionHost::recover_session_target_identity`]):
+    /// `member_id` is then the id that record names, the three answers mean
+    /// what they mean for a member owner key, and a wake that is delivered
+    /// goes to the member and not to the session the key names.
     ///
     /// A host that answers states whom it wakes as a holder under the id.
     /// [`MobMemberNamed::Member`]: a member, and the wake is then delivered
@@ -2060,6 +2084,15 @@ impl SharedScheduleTargetAdapter {
             Some(waits) => Some(waits.deliver_owed_within(occurrence).await),
             None => None,
         }
+    }
+
+    /// For how many owed wakes the wait host remembers the member of the
+    /// holder's session; `None` when this adapter serves no waits.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn workgraph_wait_holders_members_remembered(&self) -> Option<usize> {
+        self.workgraph_waits
+            .as_ref()
+            .map(|waits| waits.holders_members_remembered())
     }
 
     /// One pass as a timer's run makes it: observe the waits due at

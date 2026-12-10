@@ -363,7 +363,10 @@ fn changes_of(state: &ScopeState, export: &ScopeExport) -> Vec<(String, Option<A
 /// session, loaded or not: a view always has them, each as memory answered
 /// it, a failure included. Nothing a host does makes one of the three fail;
 /// a view that left a failed answer out would send its reader to the
-/// scope's lock, behind whatever save holds the session. The answers that
+/// scope's lock, behind whatever save holds the session. A failure is not
+/// kept past the hold it was read under: a read that is told one asks
+/// memory again when the scope is free, and so does the next call that
+/// takes the scope ([`SpiRuntimeStore::committed_read`]). The answers that
 /// need the session's body are in `body`, which a view published while the
 /// body was still on the host does not have: a read of one of them then
 /// goes on under the scope's lock, and is never told a default in its
@@ -373,6 +376,16 @@ struct CommittedSession {
     machine_lifecycle_record: Result<Option<Vec<u8>>, RuntimeStoreError>,
     machine_lifecycle: Result<MachineLifecycleObservation, RuntimeStoreError>,
     body: Option<Arc<CommittedBody>>,
+}
+
+impl CommittedSession {
+    /// Whether one of memory's reads of the session's status failed when
+    /// this view was built.
+    fn holds_a_failed_read(&self) -> bool {
+        self.catalog_entry.is_err()
+            || self.machine_lifecycle_record.is_err()
+            || self.machine_lifecycle.is_err()
+    }
 }
 
 /// The answers of a [`CommittedSession`] that need the session's body in
@@ -803,9 +816,6 @@ impl SpiRuntimeStore {
         // read succeeded: the first failure fails the open, with no runtime
         // in memory and no scope marked loaded. The runtimes are then
         // installed one by one in key order, as a serial open installed them.
-        // Each runtime's scope stays held from its read until its status is
-        // published, at the end of the open.
-        let mut imported: Vec<ScopeGuard> = Vec::new();
         let reader: &SpiRealm = &realm;
         let reads = realm
             .claim(RUNTIME_FAMILY)?
@@ -843,9 +853,12 @@ impl SpiRuntimeStore {
             } else if unfolded {
                 unfolded_heads.insert(state.id().key.clone());
             }
-            imported.push(state);
         }
-        let store = Self {
+        // No session gets a committed view here: the open does nothing per
+        // session beyond what memory needs. A session's first view is built
+        // by the first read or call that names it
+        // ([`Self::committed_read`], [`Self::locked`]).
+        Ok(Self {
             realm,
             memory,
             gate: Arc::new(RwLock::new(())),
@@ -861,15 +874,7 @@ impl SpiRuntimeStore {
             armed_park: Arc::default(),
             #[cfg(any(test, feature = "test-support"))]
             armed_parked: Arc::default(),
-        };
-        // Memory holds every runtime's facts now, and no call has taken a
-        // scope yet: each session's status is published before one can, so
-        // that a read of it never has to wait for the session's scope.
-        for state in &imported {
-            store.publish_committed_session(state).await;
-        }
-        drop(imported);
-        Ok(store)
+        })
     }
 
     /// Test support: until the answer is dropped, a mutating call of this
@@ -1324,6 +1329,14 @@ impl SpiRuntimeStore {
     /// with the scopes. Nothing is armed yet: dropping this future, or its
     /// answer, changes nothing. `holder` is the name a call that waits for
     /// one of these scopes is told.
+    ///
+    /// This is the one way a store call takes a session's scope and keeps
+    /// it across a wait, and it publishes the session's status as soon as it
+    /// has the scope ([`Self::publish_committed_session`]): a read of that
+    /// status then answers whatever this call waits for next. A row of the
+    /// adapter's tests names every function of this file that takes a
+    /// scope; one that is added to it publishes the same way before it
+    /// waits, or holds the scope for no wait.
     async fn locked(
         &self,
         holder: &'static str,
@@ -1349,18 +1362,29 @@ impl SpiRuntimeStore {
         } else {
             self.realm.check_realm().map_err(refuse)?;
         }
-        scopes.lock_for(holder, ids).await;
-        for guard in scopes.guards_mut() {
-            self.realm.check_scope(guard).map_err(refuse)?;
-            // The scope is locked and nothing has changed memory under this
-            // lock. A session that has no committed view gets one here,
-            // before its body is asked of the host: of its status alone
-            // while the body is not in memory, so that a read of its status
-            // does not wait for the load below.
-            if !self.committed_view_is_current(guard) {
-                self.publish_committed_session(guard).await;
+        // The scopes are taken one at a time, in their order, each once, and
+        // each is dealt with as soon as this call has it. A scope that
+        // refuses its calls ends the call there. A session that has no
+        // committed view gets one, of its status alone while its body is
+        // not in memory: nothing has changed memory under this lock. So a
+        // read of a session's status waits for nothing this call waits for
+        // once it has the session: not the next scope, not a load of a body
+        // (the session's or another scope's), not a batch. Between the take
+        // and the publish there is the check below, which waits for
+        // nothing, and memory's own reads of the status, which wait for the
+        // in-memory image's lock alone.
+        let in_order: std::collections::BTreeSet<&ScopeId> = ids.iter().collect();
+        for id in in_order {
+            scopes.lock_next_for(holder, id).await;
+            if let Some(guard) = scopes.guards().last() {
+                self.realm.check_scope(guard).map_err(refuse)?;
+                if !self.committed_view_is_current(guard) {
+                    self.publish_committed_session(guard).await;
+                }
             }
-            if bodies {
+        }
+        if bodies {
+            for guard in scopes.guards_mut() {
                 self.ensure_loaded(guard).await.map_err(refuse)?;
                 // The body is in memory now and memory is still the
                 // session's committed state: the view of its status alone
@@ -1551,12 +1575,16 @@ impl SpiRuntimeStore {
 
     /// Whether the session `state` is the scope of has the committed view
     /// its memory allows: one with the body's answers once the body is in
-    /// memory, one of its status alone while the body is on the host.
+    /// memory, one of its status alone while the body is on the host. A view
+    /// that holds a failure of one of memory's reads is never that: the next
+    /// call that has the scope asks memory again.
     fn committed_view_is_current(&self, state: &ScopeState) -> bool {
         self.realm
             .committed_view(state.id())
             .and_then(|view| view.downcast::<CommittedSession>().ok())
-            .is_some_and(|view| view.body.is_some() || !state.is_loaded())
+            .is_some_and(|view| {
+                (view.body.is_some() || !state.is_loaded()) && !view.holds_a_failed_read()
+            })
     }
 
     /// Publish what the reads of the session `state` is the scope of are
@@ -1683,23 +1711,92 @@ impl SpiRuntimeStore {
         Ok(answer)
     }
 
+    /// [`Self::told_by_the_view`] for a session whose view does not answer
+    /// yet: take the session's scope when it is free, publish what memory
+    /// holds of the session now ([`Self::publish_committed_session`]), and
+    /// answer from that view, under the same hold. `None` when another call
+    /// holds the scope, and when the view just published does not hold what
+    /// the read needs (a read of the body, of a session whose body is on the
+    /// host): the caller goes on as [`Self::committed_read`] describes. A
+    /// scope that refuses its calls answers its refusal, as it does under
+    /// [`Self::call`]. `name` is the calling method's, as for
+    /// [`Self::call`].
+    ///
+    /// This is how a session gets its first view when a read names it
+    /// before any call has: nothing is built for a session that nothing
+    /// asks about. The take is a try through the realm's hand-over record,
+    /// as [`Self::prepare_commit`]'s take of a stray scope is: the read
+    /// joins no queue, neither the gate's nor the scope's, and holds the
+    /// scope for memory's own reads alone, which ask the host nothing. It
+    /// takes no share of the gate: it changes nothing in memory, and a read
+    /// across the scopes, which has the gate whole, reads memory and no
+    /// view.
+    async fn told_by_a_view_taken_now<T>(
+        &self,
+        name: &'static str,
+        runtime_id: &LogicalRuntimeId,
+        told: &impl Fn(&CommittedSession) -> Option<Result<T, RuntimeStoreError>>,
+    ) -> Result<Option<Result<T, RuntimeStoreError>>, RuntimeStoreError> {
+        let id = runtime_id_scope(runtime_id);
+        let cell = self.realm.cell(&id);
+        let guard = match self
+            .realm
+            .handoff()
+            .try_or_queue_scope(&id, &cell, Some(name))
+        {
+            Ok(guard) => guard,
+            Err(refused) => {
+                // The refused take is dropped at once, which takes it out of
+                // the record's count: this read waits in no queue here.
+                drop(refused);
+                return Ok(None);
+            }
+        };
+        // Let go through the record when this function ends, as every scope
+        // a call holds. Nothing is armed: the read changes nothing.
+        let scopes = ArmedScopes::new(Arc::clone(&self.realm), vec![guard]);
+        for state in scopes.guards() {
+            self.realm.check_scope(state).map_err(SpiError::into_read)?;
+            self.publish_committed_session(state).await;
+        }
+        // Asked under the hold: no adopted batch, poison or eviction takes
+        // the view out between its publish and this look.
+        self.told_by_the_view(name, runtime_id, told)
+    }
+
     /// Run one read of a session's committed state: `told` over the
     /// session's committed view when the view holds what the read needs
     /// ([`Self::told_by_the_view`]), and otherwise `op`, the in-memory read,
     /// under the session's scope ([`Self::call`] with `mode`). `name` is the
     /// calling method's, as for [`Self::call`].
     ///
+    /// A session that has no view yet is asked of memory at once when its
+    /// scope is free ([`Self::told_by_a_view_taken_now`]), which publishes
+    /// its view: every later read answers from that. So is a session whose
+    /// view holds a failure of one of memory's reads, which is not kept
+    /// past the hold it was read under; while a call holds the scope, that
+    /// failure is the read's answer, at once.
+    ///
     /// A read that has to wait, for the store's gate or for the scope, keeps
     /// its place in the queue and listens for a published view meanwhile;
     /// when the session's view holds what the read needs it answers from it
-    /// and leaves the queue. Two waits end that way. A read of the session's
-    /// body while a call loads that body from the host: the call publishes
-    /// the full view once the body is in memory and before it changes
-    /// anything ([`Self::locked`], [`Self::save_whole`]), so the read waits
-    /// for the load and not for the batch of the save that loaded it. And a
-    /// read that fell between an adopted batch, which takes the view out,
-    /// and the publish that follows it under the same hold of the scope: it
-    /// answers at that publish, whatever else is queued for the gate.
+    /// and leaves the queue. Three waits end that way. A read that found the
+    /// scope taken by a call that has not published yet: every call
+    /// publishes the status of a session as soon as it has the session's
+    /// scope, before it waits for anything else ([`Self::locked`]). A read
+    /// of the session's body while a call loads that body from the host:
+    /// the call publishes the full view once the body is in memory and
+    /// before it changes anything ([`Self::locked`], [`Self::save_whole`]),
+    /// so the read waits for the load and not for the batch of the save
+    /// that loaded it. And a read that fell between an adopted batch, which
+    /// takes the view out, and the publish that follows it under the same
+    /// hold of the scope: it answers at that publish, whatever else is
+    /// queued for the gate.
+    ///
+    /// A scope that refuses its calls has no view and gets none. A read
+    /// that finds such a scope taken answers its refusal from the realm's
+    /// record of the scope ([`SpiRealm::scope_refusal`]): it does not wait
+    /// for the call that has the scope, whatever that call waits for.
     ///
     /// Cancel safety: as [`Self::call`]. Leaving the queue drops a read that
     /// has armed nothing, which changes nothing.
@@ -1715,11 +1812,28 @@ impl SpiRuntimeStore {
         F: std::future::Future<Output = Result<T, RuntimeStoreError>> + Send,
         T: Send,
     {
-        if let Some(answer) = self.told_by_the_view(name, runtime_id, &told)? {
+        let failed = match self.told_by_the_view(name, runtime_id, &told)? {
+            Some(Ok(answer)) => return Ok(answer),
+            Some(Err(failed)) => Some(failed),
+            None => None,
+        };
+        let id = runtime_id_scope(runtime_id);
+        let no_view = self.realm.committed_view(&id).is_none();
+        if (no_view || failed.is_some())
+            && let Some(answer) = self
+                .told_by_a_view_taken_now(name, runtime_id, &told)
+                .await?
+        {
             return answer;
         }
-        let mut under_the_scope =
-            std::pin::pin!(self.call(name, mode, vec![runtime_id_scope(runtime_id)], op));
+        // A call holds the scope. A failure the session's view holds is what
+        // memory answered under that call's hold, before the call changed
+        // anything: it is this read's answer, and the read does not wait
+        // for the call.
+        if let Some(failed) = failed {
+            return Err(failed);
+        }
+        let mut under_the_scope = std::pin::pin!(self.call(name, mode, vec![id.clone()], op));
         loop {
             // Listening before the view is looked at: a view published from
             // here on wakes this read.
@@ -1727,6 +1841,12 @@ impl SpiRuntimeStore {
             published.as_mut().enable();
             if let Some(answer) = self.told_by_the_view(name, runtime_id, &told)? {
                 return answer;
+            }
+            // No view answers, and a call has the scope or the gate. A scope
+            // that refuses its calls answers its refusal here, as it would
+            // under the lock.
+            if let Some(refusal) = self.realm.scope_refusal(&id) {
+                return Err(refusal.into_read());
             }
             tokio::select! {
                 answer = &mut under_the_scope => return answer,
@@ -2056,13 +2176,19 @@ impl SpiRuntimeStore {
     /// Lock one mob's host record scopes: gate shared, self-fence (again
     /// after the locks for a change), locks, poison checks. The gate
     /// travels with the scopes. `name` is the calling method's, as for
-    /// [`Self::call`].
+    /// [`Self::call`]. The scopes are the adapter's own record scopes,
+    /// never a session's: a session's scope is taken through
+    /// [`Self::locked`], which publishes its status.
     async fn mob_host_scopes(
         &self,
         name: &'static str,
         ids: &[ScopeId],
         mutate: bool,
     ) -> Result<ArmedScopes, RuntimeStoreError> {
+        debug_assert!(
+            ids.iter().all(|id| id.family.tag != RUNTIME_FAMILY.tag),
+            "a session's scope is taken through `locked`"
+        );
         let refuse = |error: SpiError| {
             if mutate {
                 error.into_write()
@@ -2295,8 +2421,8 @@ impl SpiRuntimeStore {
     }
 
     /// `count` views of the status alone of `runtime_id`'s session, each
-    /// built as the one the open publishes for a session whose body is on
-    /// the host: what such a view holds, for a row that measures it.
+    /// built as the one a read or a call publishes for a session whose body
+    /// is on the host: what such a view holds, for a row that measures it.
     pub(crate) async fn committed_statuses_for_test(
         &self,
         runtime_id: &LogicalRuntimeId,

@@ -1430,6 +1430,31 @@ impl SpiRealm {
         state.poisoned_scopes.contains_key(&key) || state.quarantined_keys.contains(&key)
     }
 
+    /// The refusal a call on the scope `id` answers while the scope is
+    /// poisoned or quarantined, read from the writer fence's record without
+    /// the scope's lock; `None` for a scope that takes calls. For a reader
+    /// that finds the scope taken and must not wait for the call that has
+    /// it: what the scope refuses with does not depend on that call. A
+    /// poisoned scope's refusal is the one [`Self::check_scope`] answers
+    /// under the lock. A quarantined scope's names every conflicted
+    /// incarnation as that one does, and not the live incarnation, which
+    /// only the scope's own state names.
+    pub(crate) fn scope_refusal(&self, id: &ScopeId) -> Option<SpiError> {
+        let key = codec::scope_key(id.family.tag, &id.key);
+        let classification = lock(&self.writer_fence).classification(&key, None);
+        match classification {
+            Classification::Usable => None,
+            Classification::Poisoned(cause) => Some(SpiError::ScopePoisoned {
+                scope: id.to_string(),
+                cause,
+            }),
+            Classification::Quarantined(cause) => Some(SpiError::ScopeQuarantined {
+                scope: id.to_string(),
+                cause,
+            }),
+        }
+    }
+
     /// Every poisoned scope, in scope order, with its cause. A scope stays
     /// poisoned until the realm is reopened.
     #[must_use]
@@ -4220,6 +4245,23 @@ impl ArmedScopes {
         debug_assert!(self.guards.is_empty(), "these scopes are locked already");
         let realm = Arc::clone(&self.realm);
         self.guards = realm.lock_scopes_for(call, ids).await;
+    }
+
+    /// Lock the scope `id` into these scopes for the store call `call`
+    /// ([`SpiRealm::lock_scopes_for`]), after the ones they hold: for an
+    /// adapter that deals with each scope as soon as it has it, before it
+    /// waits for the next. The caller asks for its scopes in [`ScopeId`]
+    /// order, each once, which is what keeps two calls from waiting for
+    /// each other. A call dropped in the wait lets go what it holds as a
+    /// release does.
+    pub(crate) async fn lock_next_for(&mut self, call: &'static str, id: &ScopeId) {
+        debug_assert!(
+            self.guards.last().is_none_or(|held| held.id() < id),
+            "scopes are locked in their order, each once"
+        );
+        let realm = Arc::clone(&self.realm);
+        let mut next = realm.lock_scopes_for(call, std::slice::from_ref(id)).await;
+        self.guards.append(&mut next);
     }
 
     /// From now on a drop poisons every held scope: call it right before the

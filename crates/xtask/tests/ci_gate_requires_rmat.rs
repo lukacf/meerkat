@@ -1520,6 +1520,7 @@ if [ "$FAIL_TLC" = 1 ]; then exit 43; fi
         .expect("groups");
     let mut semantic_calls = 0;
     let mut structural_enum_calls = 0;
+    let mut operation_source_calls = 0;
     let mut oom_calls = 0;
     let mut claim_calls = 0;
     let mut kickoff_calls = 0;
@@ -1554,6 +1555,11 @@ if [ "$FAIL_TLC" = 1 ]; then exit 43; fi
             .count();
         assert_eq!(structural_enums, usize::from(name == "session_document"));
         structural_enum_calls += structural_enums;
+        let operation_sources = calls
+            .matches("--test operation_source_domains operation_source_domains_validate_complete_records_and_reject_field_erasure")
+            .count();
+        assert_eq!(operation_sources, usize::from(name == "session_document"));
+        operation_source_calls += operation_sources;
         let oom = calls
             .matches("--lib exclusivity_tlc_oom_is_a_visible_failure")
             .count();
@@ -1647,9 +1653,10 @@ if [ "$FAIL_TLC" = 1 ]; then exit 43; fi
     assert_eq!(submit_rejection_calls, 1);
     assert_eq!(finite_approval_calls, 1);
     assert_eq!(structural_enum_calls, 1);
+    assert_eq!(operation_source_calls, 1);
     let all = run("", "", false);
     assert!(all.contains("--all"));
-    assert_eq!(all.matches("nextest run").count(), 16);
+    assert_eq!(all.matches("nextest run").count(), 17);
     run("meerkat", "meerkat_rotation_witness_tlc_controls", false);
     run("meerkat", "recovery_cancellation_tlc_controls", false);
     run("meerkat", "image_terminal_tlc_controls", false);
@@ -1667,8 +1674,12 @@ if [ "$FAIL_TLC" = 1 ]; then exit 43; fi
     assert!(!run("workgraph", "", true).contains("nextest run"));
     let failed = run("session_document", "artifacts_semantic_model", false);
     assert!(!failed.contains("structural_enum_domains"));
+    assert!(!failed.contains("operation_source_domains"));
     assert!(!failed.contains("exclusivity_tlc_oom_is_a_visible_failure"));
     let failed = run("session_document", "structural_enum_domains", false);
+    assert!(!failed.contains("operation_source_domains"));
+    assert!(!failed.contains("exclusivity_tlc_oom_is_a_visible_failure"));
+    let failed = run("session_document", "operation_source_domains", false);
     assert!(!failed.contains("exclusivity_tlc_oom_is_a_visible_failure"));
     run(
         "session_document",

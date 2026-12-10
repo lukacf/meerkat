@@ -1031,7 +1031,7 @@ rkat mob revoke-grant <MOB_ID> <PRINCIPAL> [--scope <SCOPE>...]
 rkat mob grants <MOB_ID> [--json]
 rkat mob respawn <MOB_ID> <AGENT_IDENTITY> [--initial-message <MESSAGE>]
 rkat mob wait-kickoff <MOB_ID> [--member <AGENT_IDENTITY>...] [--timeout-ms <MS>] [--json]
-rkat mob host [--listen-tcp <ADDR>] [--advertise-tcp <ADDR>] [--live-ws <ADDR> --live-ws-advertise <URL>] [--identity-dir <DIR>] [--descriptor-out <FILE>] [--allow-remote] [--pairing-password-env <ENV>|--pairing-password-file <PATH>|--pairing-password <PASSWORD>]
+rkat mob host [--listen-tcp <ADDR>] [--advertise-tcp <ADDR>] [--live-ws <ADDR> --live-ws-advertise <URL>] [--identity-dir <DIR>] [--descriptor-out <FILE>] [--allow-remote] [--member-work-orders] [--pairing-password-env <ENV>|--pairing-password-file <PATH>|--pairing-password <PASSWORD>]
 rkat mob bind-host <MOB_ID> --descriptor <DESCRIPTOR.json>
 rkat mob revoke-host <MOB_ID> <HOST_ID>
 rkat mob hosts <MOB_ID> [--json]
@@ -1056,6 +1056,14 @@ Multi-host notes:
   Pairing is accepted only on an IP loopback listener because it returns the
   one-time binding descriptor over the plaintext comms transport. Use the 0600
   descriptor out-of-band for remote hosts, or tunnel a loopback listener.
+- `--member-work-orders` makes the host declare the `member_work_orders`
+  capability in its capability record. It is off unless given, no
+  `[mob_host]` key sets it, and a host started without it answers as before.
+  The mob admits a placed member that requires member work orders only on a
+  host that declares them, and that host must go on declaring them while the
+  member is placed there: a bind, a supervisor rotation or a status poll that
+  finds the declaration gone names `member_work_orders` as the missing
+  capability. Retire such members before starting the host without the flag.
 - `rkat mob bind-host` consumes the descriptor JSON written by
   `rkat mob host --descriptor-out`; the 0600 descriptor carries a single-use
   bootstrap token, and the bind report (host id, authority epoch, capability

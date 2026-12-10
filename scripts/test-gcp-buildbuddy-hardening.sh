@@ -216,7 +216,10 @@ chmod +x "${FAKE_BIN}/gcloud"
 # request, fake-bb.cache-credentials for a cache request: host, then the
 # helper's answer), and unless BB_DISABLE_SIDECAR is set the real client
 # starts a sidecar and points Bazel's build event backend at it
-# (fake-bb.sidecar).
+# (fake-bb.sidecar). The rc files the real client reads are those named with
+# --bazelrc and, unless --nohome_rc is among its startup options, the
+# .bazelrc of HOME (and, unless --nosystem_rc, a system-wide file, which this
+# fake has none of).
 cat >"${FAKE_BIN}/bb" <<'SH'
 #!/usr/bin/env bash
 printf '%s\n' "$@" >"${TMPDIR}/fake-bb.argv"
@@ -227,20 +230,33 @@ rm -f "${TMPDIR}/fake-bb.sidecar"
 if [[ "${BB_DISABLE_SIDECAR:-}" != "1" ]]; then
   : >"${TMPDIR}/fake-bb.sidecar"
 fi
+rc_options_to_bazel() {
+  local rc="$1" line
+  local -a tokens
+  [[ -f "${rc}" ]] || return 0
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    case "${line}" in
+      "" | "#"*) continue ;;
+    esac
+    read -r -a tokens <<<"${line}"
+    if [[ "${#tokens[@]}" -gt 1 ]]; then
+      printf '%s\n' "${tokens[@]:1}" >>"${TMPDIR}/fake-bazel.argv"
+    fi
+  done <"${rc}"
+}
+home_rc=1
+for arg in "$@"; do
+  if [[ "${arg}" == "--nohome_rc" ]]; then
+    home_rc=0
+  fi
+done
+if [[ "${home_rc}" -eq 1 ]]; then
+  rc_options_to_bazel "${HOME}/.bazelrc"
+fi
 for arg in "$@"; do
   case "${arg}" in
     --bazelrc=*)
-      rc="${arg#--bazelrc=}"
-      [[ -f "${rc}" ]] || continue
-      while IFS= read -r line || [[ -n "${line}" ]]; do
-        case "${line}" in
-          "" | "#"*) continue ;;
-        esac
-        read -r -a tokens <<<"${line}"
-        if [[ "${#tokens[@]}" -gt 1 ]]; then
-          printf '%s\n' "${tokens[@]:1}" >>"${TMPDIR}/fake-bazel.argv"
-        fi
-      done <"${rc}"
+      rc_options_to_bazel "${arg#--bazelrc=}"
       ;;
     --credential_helper=*)
       printf '%s\n' "${arg}" >>"${TMPDIR}/fake-bazel.argv"
@@ -375,9 +391,33 @@ expect_refused "the API key for an explicit --remote_cache=grpc:// flag" "${NON_
 run_wrapper flag-split -- --bes_backend grpc://bes.example.invalid:1985
 expect_refused "the API key for an explicit two-token --bes_backend grpc:// flag" "${NON_TLS}"
 
+# The downloader is an endpoint the key goes to as well.
+run_wrapper flag-downloader -- --remote_downloader=grpc://downloader.example.invalid:1985
+expect_refused "the API key for an explicit --remote_downloader=grpc:// flag" "${NON_TLS}"
+
+run_wrapper flag-downloader-split -- --remote_downloader grpc://downloader.example.invalid:1985
+expect_refused "the API key for an explicit two-token --remote_downloader grpc:// flag" "${NON_TLS}"
+
 run_wrapper hosted --
 expect_ran "the hosted default (grpcs:// from .bazelrc)" "--config=buildbuddy"
 expect_helper_hosts "the hosted default" remote.buildbuddy.io
+
+# The client reads the home rc file and a system-wide one besides the
+# repository's, and the wrapper scans the repository's alone, so it starts
+# the client with both off. The case that matters is a plaintext endpoint on
+# a host the credential helper is named for: no scan would have seen it.
+mkdir -p "${TEST_ROOT}/wrapper-home-rc/home"
+printf '%s\n' "build --remote_cache=grpc://remote.buildbuddy.io:80" >"${TEST_ROOT}/wrapper-home-rc/home/.bazelrc"
+run_wrapper home-rc --
+expect_ran "the hosted default beside a home rc file" "--config=buildbuddy" "--nohome_rc" "--nosystem_rc"
+expect_helper_hosts "the hosted default beside a home rc file" remote.buildbuddy.io
+if [[ ! -e "${wrapper_work}/tmp/fake-bazel.argv" ]]; then
+  fail "the client did not run beside a home rc file"
+elif grep -qF -- "grpc://remote.buildbuddy.io:80" "${wrapper_work}/tmp/fake-bazel.argv"; then
+  fail "a plaintext endpoint of the home rc file is among Bazel's options, where no scan saw it"
+else
+  pass "a plaintext endpoint of the home rc file is not among Bazel's options: the client does not read that file"
+fi
 
 run_wrapper client-without-switch BUILDBUDDY_BB="${FAKE_BIN}/bb-without-switch" --
 expect_refused "a bb client without the sidecar switch" "does not name BB_DISABLE_SIDECAR"
@@ -406,6 +446,16 @@ expect_refused "a .bazelrc that imports an unscanned rc file" "imported rc files
 scratch_workspace quoted-line "build:buildbuddy \"--remote_cache=grpc://plain.example.invalid:9092\""
 run_wrapper rc-quoted --
 expect_refused "a .bazelrc line with a quoted endpoint flag" "quoted endpoint flags are not scanned"
+# The downloader's endpoint in the three shapes the scan tells apart.
+scratch_workspace downloader-line "build:buildbuddy --remote_downloader=grpc://plain.example.invalid:1985"
+run_wrapper rc-downloader-line --
+expect_refused "a .bazelrc line with a plaintext --remote_downloader" "grpc://plain.example.invalid:1985"
+scratch_workspace downloader-split-line "build:buildbuddy --remote_downloader grpc://plain.example.invalid:1985"
+run_wrapper rc-downloader-split-line --
+expect_refused "a .bazelrc line with a two-token plaintext --remote_downloader" "grpc://plain.example.invalid:1985"
+scratch_workspace quoted-downloader-line "build:buildbuddy \"--remote_downloader=grpc://plain.example.invalid:1985\""
+run_wrapper rc-quoted-downloader --
+expect_refused "a .bazelrc line with a quoted --remote_downloader" "quoted endpoint flags are not scanned"
 scratch_workspace tls-line "build:buildbuddy --remote_cache=grpcs://a.example.invalid --bes_backend=grpcs://b.example.invalid"
 run_wrapper rc-tls-line --
 expect_ran "a .bazelrc line with only TLS endpoints" "--config=buildbuddy"
@@ -420,6 +470,13 @@ if grep -qF -- "git config --local --unset buildbuddy.api-key" "${wrapper_work}/
   pass "the refusal of a stored bb login key names the command that removes it from the repository's configuration"
 else
   fail "the refusal of a stored bb login key does not name the command that removes it from the repository's configuration"
+fi
+# The check asks git whether the key is there; what git prints for it is the
+# key, and none of it belongs in the wrapper's output, which a log keeps.
+if grep -qF -- "fake-stored-login-key-0123456789" "${wrapper_work}/out"; then
+  fail "the refusal of a stored bb login key prints the key"
+else
+  pass "the refusal of a stored bb login key prints nothing git read of it"
 fi
 # A repository configuration git cannot read may hold one: such a checkout
 # does not run. (The wrapper's first git call already stops on it, so this

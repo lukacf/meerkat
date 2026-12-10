@@ -232,31 +232,35 @@ them.
   running or waiting to start, those words were also passed to it as part of
   its request. There was no time limit, and a text turn in between changed
   nothing, so the job could act on words that were not meant for it. Now only
-  the rest of the same sentence continues a request: words that begin more
-  than 1.6 s after the user's previous word ended, measured on the positions
-  the provider gives for the user's words, are a new turn. The voice model
-  answers that turn or delegates it as a request of its own, and none of it
-  reaches the earlier job. Words within that pause still join the request,
-  which is what carries on a request that was delegated at a pause in
-  mid-sentence. A transcript fragment without words (the transcriber can
-  deliver a lone space) is no word: it neither ends the sentence nor counts as
-  the user's previous word. A delegation that is refused for want of a request
-  now also ends an earlier request's continuation, as an accepted one does.
-  Earlier releases are affected. Not covered: words the user begins within
-  that pause of a delegated request still join that request, also when they
-  were meant as a new one, since a new request begun that quickly cannot be
-  told from the rest of the sentence; if a provider stream reported positions
-  that do not advance, the earlier behaviour would remain; when the user
-  pauses in the middle of a request for more than 1.6 s as those positions
-  measure it, or the provider's transcript drops more than 1.6 s of the user's
-  words there, the rest is a new turn, and the user may have to say it again;
+  the rest of the same sentence continues a request. The measure is the
+  provider's transcript, which gives each piece of the user's speech a
+  position, in steps of 0.2 s, that in recordings marks where the piece ends:
+  a piece positioned more than 2.2 s after the previous one is a new turn. The
+  ends of two such pieces are about 2.5 s apart, which leaves room for an
+  audible pause of up to about 1.6 s before words that take up to about 0.8 s
+  to say. The voice model answers the new turn or delegates it as a request of
+  its own, and none of it reaches the earlier job. Words inside that gap still
+  join the request, which is what carries on a request that was delegated at a
+  pause in mid-sentence. A transcript fragment without words (the transcriber
+  can deliver a lone space) is no word: it neither ends the sentence nor
+  counts as the user's previous word. A delegation that is refused for want of
+  a request now also ends an earlier request's continuation, as an accepted
+  one does. Earlier releases are affected. Not covered: two requests spoken
+  less than that apart are joined into one, since a request begun that quickly
+  cannot be told from the rest of the sentence; a longer pause inside one
+  request, or as much speech dropped by the transcript, splits the request, so
+  the rest is a new turn and the user may have to say it again; the bound of
+  2.2 s is derived from recordings of one provider model, in which a position
+  added at most 0.6 s to a pause, so before a longer piece of speech than any
+  recorded a shorter pause already splits a request; if a provider stream
+  reported positions that do not advance, the earlier behaviour would remain;
   a word of the delegated sentence that the provider delivers out of order,
-  after the first word of something the user said more than 1.6 s later, is
-  part of that later turn and does not join the request (no recording shows
-  that order); and words of the same sentence that are still in an unfinished
-  turn when the user speaks again after such a pause (the voice model said
-  nothing in between) do not join the request either, because a turn joins a
-  request whole or not at all.
+  after the first word of something the user said after such a gap, is part of
+  that later turn and does not join the request (no recording shows that
+  order); and words of the same sentence that are still in an unfinished turn
+  when the user speaks again after such a gap (the voice model said nothing in
+  between) do not join the request either, because a turn joins a request
+  whole or not at all.
 
 - A session that had loaded a tool from the catalog (`tool_catalog_load`) is
   built again on a runtime registration that outlived its session's task.

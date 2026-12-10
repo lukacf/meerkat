@@ -45,6 +45,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   and everything that depends on the held decision stay with the gateway,
   which answers as before. A mapping is still accepted in both places and
   is sent as it is.
+- Python and TypeScript SDKs: a host can name the root of the members'
+  comms key pairs. `MetaBuilder.session_identity_config_root(path)` (Python)
+  and `MetaBuilder.sessionIdentityConfigRoot(path)` (TypeScript) send
+  `runtime_options.session_identity_config_root`, which the gateway already
+  takes and the Rust builder already sets. With it the gateway keeps each
+  member session's key pair under `<path>/.rkat/session_comms_identity` and
+  looks nowhere else; without it the key pairs stay under the per-user
+  default of the account that runs the gateway, as before. Until now a host
+  on either SDK could send the key only from a hand-built `meta/init`
+  payload. It matters for a state directory that moves to another machine:
+  a restored member's comms endpoint must match the one its state recorded,
+  and a start that does not find the key pairs brings every restored member
+  up broken. The option's row in the configuration reference is new as
+  well. An empty path is refused by both builders before anything is sent.
 - Python and TypeScript SDKs: a host can observe the gateway's startup
   phases while `connect()` waits. `MetaBuilder.on_init_progress(handler)`
   (Python) and `MetaBuilder.onInitProgress(handler)` (TypeScript) call the

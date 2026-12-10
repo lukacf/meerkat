@@ -63,6 +63,19 @@ them.
   reason for a name the session already holds a load of from another source
   (see Fixed). The enum is in no wire schema and in no SDK type.
 
+- Behaviour-only (not measured by the gate), Rust API of `meerkat-runtime`:
+  `EphemeralRuntimeDriver::drain_events` and
+  `PersistentRuntimeDriver::drain_events` keep their signatures and return
+  the undrained runtime events oldest first, as before, but a driver now
+  keeps at most the newest 256 undrained events. With more than 256 events
+  undrained, a drain returns the newest 256 and the older ones are gone: a
+  caller that needs every event drains before more than 256 are undrained.
+  An operation of the driver that fails and rolls its state back still
+  removes the events it recorded; it does not bring back an event the bound
+  dropped in between. The doc comments of both methods state the bound.
+  Until now the record grew without bound for the life of a session, by
+  about 3 KiB a turn, and nothing in a stock host reads it.
+
 ### Added
 
 - One controller restart is exercised with two recoveries at once: a turn

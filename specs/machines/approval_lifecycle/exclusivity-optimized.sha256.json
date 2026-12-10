@@ -8,7 +8,7 @@
     "model_sha256": "8c6f2c0187ac090a77fb0c6c825d750c0ba6f1bda31185ad3ee22128db69a901",
     "config_sha256": "4fc711ef74078319201965e0da573700e60f0a28a0b0e14cc88644d2f544ba14",
     "incoming_companion_sha256": "cc5a963894fd0a58ed4b9d9188d1a9680a287fb25d6d9822475073030ba380fd",
-    "output_companion_sha256": "0523f8e78a6c16567ea7d27fd5b532a8f5123786b895bbaba18a8e5f7e1f6a95",
+    "output_companion_sha256": "63b17b37ff3873471e46266784f4afc509875fec61d8486db6f48a98248bb62d",
     "admitted_transitions": {
       "ConsumeConsentRejectedAlreadyConsumed": [
         "StringValues",
@@ -327,6 +327,26 @@
         "review_id",
         "reason"
       ]
+    },
+    "dead_bindings": {
+      "RetireReviewRejectedConsentLinked": [
+        "reason"
+      ],
+      "RetireReviewRejectedMissing": [
+        "reason"
+      ],
+      "RetireReviewRejectedRetired": [
+        "reason"
+      ],
+      "RetireReviewRejectedSettled": [
+        "reason"
+      ],
+      "WithdrawConsentRejectedMismatch": [
+        "reason"
+      ],
+      "WithdrawConsentRejectedMissing": [
+        "reason"
+      ]
     }
   },
   "deep": {
@@ -336,7 +356,7 @@
     "model_sha256": "8c6f2c0187ac090a77fb0c6c825d750c0ba6f1bda31185ad3ee22128db69a901",
     "config_sha256": "1d85892a28fba7407e3c1a6d817568b0304afa28f5a727cf6a4bae6f7e206b74",
     "incoming_companion_sha256": "cc5a963894fd0a58ed4b9d9188d1a9680a287fb25d6d9822475073030ba380fd",
-    "output_companion_sha256": "0523f8e78a6c16567ea7d27fd5b532a8f5123786b895bbaba18a8e5f7e1f6a95",
+    "output_companion_sha256": "63b17b37ff3873471e46266784f4afc509875fec61d8486db6f48a98248bb62d",
     "admitted_transitions": {
       "ConsumeConsentRejectedAlreadyConsumed": [
         "StringValues",
@@ -653,6 +673,26 @@
       "WithdrawConsentSettled": [
         "approval_id",
         "review_id",
+        "reason"
+      ]
+    },
+    "dead_bindings": {
+      "RetireReviewRejectedConsentLinked": [
+        "reason"
+      ],
+      "RetireReviewRejectedMissing": [
+        "reason"
+      ],
+      "RetireReviewRejectedRetired": [
+        "reason"
+      ],
+      "RetireReviewRejectedSettled": [
+        "reason"
+      ],
+      "WithdrawConsentRejectedMismatch": [
+        "reason"
+      ],
+      "WithdrawConsentRejectedMissing": [
         "reason"
       ]
     }

@@ -118,6 +118,14 @@ build computer:
 `installer/tests/test_installer_record_release.py` runs the recorder against a
 stubbed release, with no network and no release binary.
 
+Record each Meta release once it is published. The in-repository pin check
+(`scripts/check_inrepo_version_pins.py`, run by `make verify-version-parity`)
+passes while these inputs name Meta's version in the tree or the release
+before it, and fails once they are a second release behind. Meta's bump
+script goes on past that failure, so the version bump of the next Meta release
+is made; the format and governance job of its pull request then fails, and no
+tag follows until the refresh has landed.
+
 ## Forge CI evidence
 
 A candidate does not rerun Forge's own suite. Instead it binds a green

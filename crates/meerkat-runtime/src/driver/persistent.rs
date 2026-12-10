@@ -6119,4 +6119,69 @@ mod tests {
              replay; never a first authentication"
         );
     }
+
+    /// A durable operation that fails and rolls back removes the events it
+    /// recorded and keeps the ones recorded before it, through the
+    /// persistent driver's own rollback checkpoint. The control: the same
+    /// operation, committing, leaves more events to drain.
+    #[tokio::test]
+    async fn a_failed_durable_operation_removes_only_the_events_it_recorded() {
+        async fn driver_with_one_pending_input(name: &str) -> PersistentRuntimeDriver {
+            let store = Arc::new(crate::store::InMemoryRuntimeStore::new());
+            let blob_store: Arc<dyn BlobStore> = Arc::new(meerkat_store::MemoryBlobStore::new());
+            let mut driver =
+                PersistentRuntimeDriver::new(LogicalRuntimeId::new(name), store, blob_store);
+            let outcome = driver
+                .accept_input(make_prompt("pending work"))
+                .await
+                .unwrap();
+            assert!(outcome.is_accepted());
+            driver
+        }
+
+        // What the admission alone records.
+        let mut admitted = driver_with_one_pending_input("event-record-admitted").await;
+        let admission_events = admitted.drain_events().len();
+        assert!(admission_events > 0, "the admission records events");
+
+        // The control: an abandon that commits records more.
+        let mut committed = driver_with_one_pending_input("event-record-committed").await;
+        committed
+            .abandon_pending_inputs(InputAbandonReason::Reset)
+            .await
+            .unwrap();
+        let committed_events = committed.drain_events().len();
+        assert!(
+            committed_events > admission_events,
+            "a committed abandon records events of its own: {committed_events} after \
+             {admission_events}"
+        );
+
+        // The abandon that fails and rolls back leaves the admission's.
+        let mut failed = driver_with_one_pending_input("event-record-failed").await;
+        failed.force_input_snapshot_failure_for_test = true;
+        let result = failed
+            .abandon_pending_inputs(InputAbandonReason::Reset)
+            .await;
+        assert!(result.is_err(), "the forced failure propagates");
+        assert_eq!(
+            failed.drain_events().len(),
+            admission_events,
+            "the failed abandon's events are removed and the admission's stay"
+        );
+
+        // The same after a drain between the admission and the failed abandon.
+        let mut drained = driver_with_one_pending_input("event-record-drained").await;
+        assert_eq!(drained.drain_events().len(), admission_events);
+        drained.force_input_snapshot_failure_for_test = true;
+        let result = drained
+            .abandon_pending_inputs(InputAbandonReason::Reset)
+            .await;
+        assert!(result.is_err(), "the forced failure propagates");
+        assert_eq!(
+            drained.drain_events().len(),
+            0,
+            "the failed abandon's events are removed"
+        );
+    }
 }

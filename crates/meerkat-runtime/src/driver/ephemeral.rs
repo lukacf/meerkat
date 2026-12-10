@@ -12342,4 +12342,59 @@ mod tests {
             "the restore keeps the events recorded before it that the bound still holds",
         );
     }
+
+    /// A drain does not move the count a snapshot is taken against. A
+    /// restore after a drain still drops what was recorded since its
+    /// snapshot, the events recorded after the drain included, and the
+    /// record works on.
+    #[test]
+    fn a_rollback_restore_after_a_drain_drops_what_was_recorded_since_its_snapshot() {
+        let mut driver =
+            EphemeralRuntimeDriver::new(LogicalRuntimeId::new("event-record-restore-after-drain"));
+        record_events(&mut driver, 5);
+        let snapshot = driver.rollback_snapshot();
+        record_events(&mut driver, 3);
+        assert_eq!(
+            driver.drain_events().len(),
+            8,
+            "the drain hands out all eight"
+        );
+        record_events(&mut driver, 2);
+
+        driver.restore_rollback_snapshot(snapshot);
+        let restored = driver.drain_events().len();
+        assert_eq!(
+            restored, 0,
+            "the two events recorded after the snapshot are dropped by its restore"
+        );
+        let later = record_events(&mut driver, 4);
+        assert_drained_inputs(
+            &drain_named_inputs(&mut driver),
+            &later,
+            "the record works on after the restore",
+        );
+    }
+
+    /// Restores out of stack order, the outer snapshot first and then the
+    /// inner: the inner one's mark is above the count by then. It drops
+    /// nothing more and brings nothing back.
+    #[test]
+    fn rollback_restores_out_of_stack_order_drop_nothing_more() {
+        let mut driver =
+            EphemeralRuntimeDriver::new(LogicalRuntimeId::new("event-record-out-of-order"));
+        let before = record_events(&mut driver, 4);
+        let outer = driver.rollback_snapshot();
+        record_events(&mut driver, 3);
+        let inner = driver.rollback_snapshot();
+        record_events(&mut driver, 2);
+
+        driver.restore_rollback_snapshot(outer);
+        driver.restore_rollback_snapshot(inner);
+        let after = record_events(&mut driver, 1);
+        assert_drained_inputs(
+            &drain_named_inputs(&mut driver),
+            &[before, after].concat(),
+            "the outer restore, the inner restore, then one more event",
+        );
+    }
 }

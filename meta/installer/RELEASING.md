@@ -61,8 +61,8 @@ Meta release (`SELECTED_VERSION` in `launchkit/guide_sdk.py`), so packaging
 refuses inputs of another release. These pins exist only once that release is
 published: after a release, fill them from it together with the agent-team
 runtime (`launchkit/public_meta_runtime.py`: its wheel's SHA-256, its release
-fixture under `installer/tests/fixtures/` and its model catalog, recorded with
-`python -m launchkit.public_meta_runtime`).
+fixture under `installer/tests/fixtures/` and its model catalog), as
+"Recording a published Meta release" below describes.
 The installer workflow tests the release commit's own `meta/sdk/python`, while
 the package carries that release's published client, so a candidate and its
 publication refuse unless the commit's `meta/sdk/python` is the tree at
@@ -80,6 +80,38 @@ and paths, whose files are not listed yet. The release protocol never reads the
 skeleton, and the inputs schema refuses it until every value is filled. Add the
 owner's selection, its paths and their pinned files, then replace
 `forge-release-inputs.json` with it.
+
+## Recording a published Meta release
+
+The model catalog and the storage reports of the release fixture come from
+running the release's own binaries. That is done on a GitHub-hosted runner, by
+the dispatch-only workflow `.github/workflows/meta-installer-record.yml`
+(`installer/tests/installer_record_release.py`), never on a development or
+build computer:
+
+1. On a branch, set `VERSION` and `SDK_WHEEL_SHA256` in
+   `launchkit/public_meta_runtime.py` to the release and to the SHA-256 the
+   index records for its wheel (`https://pypi.org/pypi/meerkat-meta/<version>/json`),
+   and push the branch.
+2. `gh workflow run meta-installer-record.yml --ref <branch> -f tag=meta-v<version>`.
+   The run downloads the release's manifests, the two gateway archives for
+   `x86_64-unknown-linux-gnu` and the wheel, and checks each one (the archives
+   against the release's `checksums.sha256`, the wheel against the pinned
+   digest) before it runs anything. It then reads the catalog through the
+   release's `rpc_gateway`, compiles, installs and starts the starter agent
+   team once, and has the release's `meta_gateway` write the five storage
+   reports. It holds no secret and pushes nothing.
+3. The run's artifact `meta-release-record-<attempt>` holds the catalog and
+   the fixture folder at their places under `installer/`, `guide-pins.json`
+   with the Guide rows (`guide`, `files/guide/rpc_gateway`, the client wheel's
+   file entry and `guide_sdk`) for `forge-release-inputs.json`, its skeleton
+   and the stable copy, and `RECORD.json`, which says for each recorded file
+   whether the branch already held the same bytes. Commit the catalog and the
+   fixture folder in place of the earlier release's, and put the Guide rows
+   into the three input files.
+
+`installer/tests/test_installer_record_release.py` runs the recorder against a
+stubbed release, with no network and no release binary.
 
 ## Forge CI evidence
 

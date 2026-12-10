@@ -23,7 +23,7 @@ use super::*;
 
 /// The realm the members of the mob `mob` build in, and so the one realm
 /// their WorkGraph tools write to.
-fn realm_of(mob: &str) -> String {
+pub(super) fn realm_of(mob: &str) -> String {
     meerkat_core::mob_realm_id(mob)
         .expect("the realm of a mob")
         .as_str()
@@ -31,13 +31,13 @@ fn realm_of(mob: &str) -> String {
 }
 
 /// The stores of one host whose WorkGraph tools write to `realm`.
-fn fixture_in(realm: &str) -> Fixture {
+pub(super) fn fixture_in(realm: &str) -> Fixture {
     fixture_over_in(Arc::new(MemoryWorkGraphStore::new()), realm)
 }
 
 /// The stores of one host over the WorkGraph store `wg_store`, whose
 /// WorkGraph tools write to `realm`.
-fn fixture_over_in(wg_store: Arc<dyn WorkGraphStore>, realm: &str) -> Fixture {
+pub(super) fn fixture_over_in(wg_store: Arc<dyn WorkGraphStore>, realm: &str) -> Fixture {
     let schedule_store = Arc::new(MemoryScheduleStore::new()) as Arc<dyn ScheduleStore>;
     Fixture {
         wg: WorkGraphService::with_scope(
@@ -53,7 +53,7 @@ fn fixture_over_in(wg_store: Arc<dyn WorkGraphStore>, realm: &str) -> Fixture {
 }
 
 /// The wait `wait_id` of `realm`, as the store holds it.
-async fn stored_in(fx: &Fixture, realm: &str, wait_id: &str) -> WorkWait {
+pub(super) async fn stored_in(fx: &Fixture, realm: &str, wait_id: &str) -> WorkWait {
     fx.wg_store
         .get_wait(
             realm,
@@ -66,7 +66,7 @@ async fn stored_in(fx: &Fixture, realm: &str, wait_id: &str) -> WorkWait {
 }
 
 /// How the wake the wait `wait_id` of `realm` owes the item's holder stands.
-async fn holders_wake(fx: &Fixture, realm: &str, wait_id: &str) -> WorkWaitWakeState {
+pub(super) async fn holders_wake(fx: &Fixture, realm: &str, wait_id: &str) -> WorkWaitWakeState {
     stored_in(fx, realm, wait_id)
         .await
         .wake_state(WorkWaitWakeRecipientKind::Owner)
@@ -78,19 +78,19 @@ fn agent_named(name: &str) -> Value {
 }
 
 /// The key of the wake the wait `wait_id` owes the item's holder.
-fn holders_key(wait_id: &str) -> String {
+pub(super) fn holders_key(wait_id: &str) -> String {
     format!("workgraph-wait:{wait_id}:owner")
 }
 
 /// The time a wake that ages may end at, counted as the wait counts it: from
 /// the whole millisecond at or after the deadline.
-fn may_end_at(wait: &WorkWait) -> DateTime<Utc> {
+pub(super) fn may_end_at(wait: &WorkWait) -> DateTime<Utc> {
     wait.deadline_at + owner_not_found_age() + chrono::Duration::milliseconds(1)
 }
 
 /// A fired occurrence of the one live carrier, as a pass made by hand
 /// delivers inside it; no driver fires it.
-async fn an_occurrence_of_the_one_carrier(fx: &Fixture) -> Occurrence {
+pub(super) async fn an_occurrence_of_the_one_carrier(fx: &Fixture) -> Occurrence {
     let carriers = fx.carriers().await;
     let [carrier] = &carriers[..] else {
         panic!("one live carrier: {carriers:?}");
@@ -137,7 +137,7 @@ async fn holders_wake_as_the_waiter_reads_it(
 
 /// A session waits, under a running host, on an item `holder` has claimed,
 /// and the wait's deadline passes ([`a_wait_that_timed_out_on`]).
-async fn a_wait_that_timed_out_on_an_item_held_by(
+pub(super) async fn a_wait_that_timed_out_on_an_item_held_by(
     fx: &Fixture,
     adapter: &Arc<SharedScheduleTargetAdapter>,
     realm: &str,
@@ -767,7 +767,7 @@ async fn a_holder_named_by_its_member_key_is_woken_once_at_the_deadline_in_the_r
 
 /// The owner key of the member `member` of the mob `mob`, as a claim under
 /// it writes it.
-fn member_key(mob: &str, member: &str) -> Value {
+pub(super) fn member_key(mob: &str, member: &str) -> Value {
     let key = WorkOwnerKey::mob_agent(mob, member).expect("member key");
     json!({ "kind": "agent", "id": key.id })
 }
@@ -775,7 +775,11 @@ fn member_key(mob: &str, member: &str) -> Value {
 /// The row of the wait `wait_id` as the waiting session reads it through the
 /// status tool an agent is given, without what is this wait's alone: its
 /// ids and its times.
-async fn the_wait_as_the_waiter_reads_it(fx: &Fixture, waiter: &SessionId, wait_id: &str) -> Value {
+pub(super) async fn the_wait_as_the_waiter_reads_it(
+    fx: &Fixture,
+    waiter: &SessionId,
+    wait_id: &str,
+) -> Value {
     let read = dispatched(
         &fx.tools_of_session(waiter),
         "workgraph_wait_status",

@@ -50,6 +50,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   Nothing changes on the wire or in the gateway, which has sent these
   notifications since Meta 0.9.0; an older gateway that answers `meta/init`
   once never calls the handler.
+- Forge: the terminal command drives only the server of its own folder's
+  build. Forge's local `/api/capabilities` answer gains `guide_runtime`, the
+  runtime selected for Forge's own setup team: its Meta and Core versions
+  and, for a selected gateway file, the file's digest; `null` without a
+  selection; never a path. The browser pages do not read it. `meta-forge
+  version` shows the Forge release, the agent team runtime and the guide
+  runtime of its folder and of the server. Every other command that drives
+  the server stops with exit code 80 and names both sides when one of the
+  three differs. A server that does not report its guide runtime is served,
+  and the command says so on standard error.
 - Forge: `meta-forge`, a terminal command beside `start.sh` in the Forge
   folder, drives a running Forge from the same computer, over SSH too: talk
   to the guide, accept a plan, install an agent team on this computer and
@@ -91,6 +101,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   steps of that start suspend both in the same way for up to 1,200 seconds
   of their own, so an update can now take up to 3,600 seconds where it
   took up to 2,400.
+- WorkGraph waits: a holder that a claim names by the session owner key of a
+  member's session is judged as that member (see Fixed), which changes what
+  a gateway answers for such a holder. A shared member named so in the realm
+  of its mob is woken once, as before, and a session that is no member's is
+  woken as before.
+  - A member's session named as a holder in the realm of another mob, or in
+    a realm that is no mob's, is woken no longer. Nobody takes a turn, the
+    wait is told, `owner_wake` reads `owed`, and the wake ends as
+    `undeliverable` at the wait's deadline plus seven days.
+  - A member that moved to another session after the claim is woken in the
+    session it is in when the wake arrives, and no longer in the session the
+    claim names.
+  - A member whose life ended, named as a holder by the key of the session
+    it had, is answered as when it is named by its member owner key: nobody
+    takes a turn, the wait is told, `owner_wake` reads `owed`, and the wake
+    ends as `undeliverable` at the wait's deadline plus seven days, and no
+    longer as soon as a pass finds that session ended.
+  - The wake of a member woken so has the form of a member's wake: its
+    facts are the last line of the prompt.
+  - On a store that keeps named audiences, what the wake says is judged for
+    the key the claim wrote, as before, and once more for the member under
+    its member owner key: the member is told why the wait ended only where
+    the host gives the item to both, and otherwise only that a wait on the
+    item ended.
+
 - Python and TypeScript SDKs: the declared type of
   `DecisionAttestation.presentation` is the typed `DecisionPresentation` or
   the mapping (Python `DecisionPresentation | dict[str, Any] | None`,
@@ -113,6 +148,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   carries. It reads the same in the activity rail, the logs, the Today story
   and the transcript. A reason the Console does not know still shows the row
   and the skill.
+- WorkGraph waits: a holder that a claim names by the session owner key of a
+  member's session is judged as that member (see Changed). The gateway reads
+  whose member's session it is from its stored record of the session, and
+  the lane of the member's mob says whether the member can hold work itself,
+  as for a holder named by its name or by its member owner key. A shared
+  member is woken once, in the session it is in then. A member private to a
+  person that is named as a holder by the key of its session is not woken as
+  a holder, as when it is named by its name or by its member owner key:
+  nobody takes a turn, the wait is told, `owner_wake` reads `owed`, and the
+  wake ends as `undeliverable` at the wait's deadline plus seven days. Where
+  the record of the session cannot be read now, the gateway asks again after
+  its pause, unless the session has ended, which ends the wake as before. A
+  waiter is woken as before, whoever it is.
+
 - Python and TypeScript SDKs: an init deadline (`init_deadline(seconds)`,
   `initDeadline(ms)`) no longer fails an init that the gateway settled while
   the host's event loop was busy. The deadline is noticed on the host's

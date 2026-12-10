@@ -96,22 +96,19 @@ function chat(draft = "", onSend: () => boolean | Promise<boolean> = () => true)
 
 describe("the chat composer's height", () => {
   it("is the stylesheet's two lines until the draft is measured", () => {
-    const { rows, input, textarea } = chat();
+    const { rows, textarea } = chat();
     expect(rows()).toBe("");
-    expect(input.hasAttribute("data-fits")).toBe(false);
     expect(textarea.rows).toBe(2);
   });
 
   it("follows the measured draft from two lines to ten, and down again", () => {
-    const { measured, rows, input } = chat();
+    const { measured, rows } = chat();
     const seen: string[] = [];
     for (const lines of [1, 2, 3, 7, 10, 11, 40, 10, 4, 1]) {
       measured(lines);
-      seen.push(`${lines}:${rows() || "2"}${input.hasAttribute("data-fits") ? "" : " scrolls"}`);
+      seen.push(`${lines}:${rows() || "2"}`);
     }
-    expect(seen).toEqual([
-      "1:2", "2:2", "3:3", "7:7", "10:10", "11:10 scrolls", "40:10 scrolls", "10:10", "4:4", "1:2",
-    ]);
+    expect(seen).toEqual(["1:2", "2:2", "3:3", "7:7", "10:10", "11:10", "40:10", "10:10", "4:4", "1:2"]);
   });
 
   it("gives the measure the draft as it is typed, pasted and cleared by a send", async () => {

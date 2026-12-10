@@ -1268,6 +1268,8 @@ async function composerState(page, selector) {
         height: input.getBoundingClientRect().height,
         overflow: textarea.scrollHeight - textarea.clientHeight,
         scrollbar: textarea.offsetWidth - textarea.clientWidth,
+        // Whether a person can scroll the draft: by the wheel or a scrollbar.
+        byHand: style.overflowY !== "hidden",
         // In view: within half a line of the draft's end (a caret is shown
         // by its own height, which is less than its line's).
         atEnd: scrollTop + textarea.clientHeight >= textarea.scrollHeight - line / 2,
@@ -1284,6 +1286,7 @@ async function composerState(page, selector) {
         rows: (shown.height - pad) / line,
         overflow: shown.overflow,
         scrollbar: shown.scrollbar,
+        byHand: shown.byHand,
         scrollTop,
         atEnd: shown.atEnd,
         offEdge: Math.round(body.scrollHeight - body.scrollTop - body.clientHeight),
@@ -1307,6 +1310,7 @@ function judgeComposer(label, state, edge) {
   if (state.lines > 10) {
     // More than a rounded pixel: a line is out of view.
     if (state.overflow <= state.line / 2) problems.push("a draft of more than ten lines does not scroll inside the input");
+    if (!state.byHand) problems.push("a draft of more than ten lines cannot be scrolled by hand");
   } else {
     if (state.overflow > 1) problems.push(`${state.overflow}px of the draft are out of view`);
     if (state.scrollTop > 1) problems.push(`the input is scrolled ${state.scrollTop}px inside`);
@@ -1316,7 +1320,7 @@ function judgeComposer(label, state, edge) {
   if (state.covered > 0) problems.push(`the composer covers ${state.covered}px of the transcript`);
   process.stdout.write(
     `[typing-lag-browser] composer ${label}: draft of ${state.lines} line(s) (${state.breaks} by line breaks), ` +
-      `input ${fmt2(state.rows)} line(s) tall${state.overflow > 1 ? `, ${state.overflow}px scroll inside` : ""}` +
+      `input ${fmt2(state.rows)} line(s) tall${state.overflow > 1 ? `, ${state.overflow}px scroll inside, its scrollbar ${state.scrollbar}px wide` : ""}` +
       `${problems.length ? ` FAIL ${problems.join("; ")}` : ""}\n`,
   );
   return problems.map((problem) => `composer ${label}: ${problem}`);
@@ -1330,9 +1334,59 @@ async function composerRowsCheck(browser, baseUrl, panes) {
   const errors = [];
   page.on("pageerror", (error) => errors.push(error.message));
   // An undelivered resize observation is reported to the window, not thrown.
+  // And what each frame painted of the first chat's composer, read in the
+  // first task after the frame's own callback, when the frame has been
+  // produced: how tall the input was, whether it was scrolled inside, and
+  // whether the composer lay over the transcript.
   await page.addInitScript(() => {
     window.__windowErrors = [];
     window.addEventListener("error", (event) => window.__windowErrors.push(String(event.message)));
+    window.__composerFrames = [];
+    // A draft that changes after a frame's callback and before this read
+    // (a render between the two) is in the page but was not in that frame:
+    // such a read is not a painted state and is left out. The draft's copy
+    // in the composer's measure changes exactly when the draft does, and a
+    // composer that is mounted brings a new copy.
+    let draftChangedSinceFrame = false;
+    new MutationObserver((records) => {
+      for (const record of records) {
+        if (record.type === "attributes") {
+          draftChangedSinceFrame = true;
+          return;
+        }
+        for (const node of record.addedNodes) {
+          if (node.nodeType === 1 && (node.matches(".composer__measure") || node.querySelector(".composer__measure"))) {
+            draftChangedSinceFrame = true;
+            return;
+          }
+        }
+      }
+    }).observe(document, { subtree: true, childList: true, attributes: true, attributeFilter: ["data-value"] });
+    const afterFrame = new MessageChannel();
+    afterFrame.port1.onmessage = () => {
+      const textarea = document.querySelector('textarea[data-testid="chat-composer:router:main"]');
+      if (!textarea || draftChangedSinceFrame) return;
+      const input = textarea.closest(".composer__input") ?? textarea.parentElement;
+      const conv = textarea.closest(".conv");
+      const style = getComputedStyle(textarea);
+      const line = Number.parseFloat(style.lineHeight);
+      const pad = Number.parseFloat(style.paddingTop) + Number.parseFloat(style.paddingBottom);
+      window.__composerFrames.push({
+        rows: (input.getBoundingClientRect().height - pad) / line,
+        scrollTop: textarea.scrollTop,
+        chars: textarea.value.length,
+        covered: Math.round(
+          conv.querySelector(".conv__body").getBoundingClientRect().bottom - conv.querySelector(".composer").getBoundingClientRect().top,
+        ),
+      });
+      if (window.__composerFrames.length > 6000) window.__composerFrames.shift();
+    };
+    const tick = () => {
+      draftChangedSinceFrame = false;
+      afterFrame.port2.postMessage(0);
+      requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
   });
   await page.goto(`${baseUrl}/?turns=60${panes === 2 ? "&panes=2" : ""}`);
   await page.waitForFunction(() => document.querySelectorAll("[data-chat-turn-index]").length > 0, null, { timeout: 120_000 });
@@ -1360,7 +1414,11 @@ async function composerRowsCheck(browser, baseUrl, panes) {
   await check(first, "empty", edge);
   // Typed, one numbered line at a time.
   for (let line = 1; line <= 12; line += 1) {
-    if (line > 1) await newline();
+    if (line > 1) {
+      await newline();
+      // The new line counts while it is still empty: the caret is on it.
+      await check(first, `a line break after ${line - 1} line(s)`, edge);
+    }
     await page.keyboard.type(String(line));
     const state = await check(first, `${line} numbered line(s) typed`, edge);
     if (state.breaks !== line) failures.push(`composer ${where}typing: the draft holds ${state.breaks} lines after ${line} were typed`);
@@ -1409,6 +1467,41 @@ async function composerRowsCheck(browser, baseUrl, panes) {
     wrapped = await check(first, `the long line deleted back to ${downTo} wrapped line(s)`, edge);
   }
   await clear();
+  if (panes === 1) {
+    // While a reply streams into the transcript, which follows its live
+    // edge: each line still has its row in the frame it is typed in, so no
+    // frame paints the input scrolled inside.
+    await page.evaluate(() => {
+      window.__composerFrames = [];
+      window.__stopStream = window.__perf.streamReply(25);
+    });
+    await page.waitForFunction(() => window.__perf.streamed > 5, null, { timeout: 30_000 });
+    const before = await page.evaluate(() => window.__perf.streamed);
+    for (let line = 1; line <= 7; line += 1) {
+      if (line > 1) await newline();
+      await page.keyboard.type(String(line), { delay: 30 });
+    }
+    // The transcript's edge is not judged here: a streamed token can arrive
+    // between a frame and this read, and the transcript follows it a frame later.
+    await check(first, "seven lines typed while a reply streams", Number.POSITIVE_INFINITY);
+    const stream = await page.evaluate(() => {
+      const frames = window.__composerFrames;
+      window.__composerFrames = [];
+      const streamed = window.__perf.streamed;
+      window.__stopStream?.();
+      return { frames, streamed };
+    });
+    const scrolledInside = stream.frames.filter((frame) => frame.rows < 9.95 && frame.scrollTop > 1).length;
+    const overTranscript = stream.frames.filter((frame) => frame.covered > 0).length;
+    process.stdout.write(
+      `[typing-lag-browser] composer ${where}while a reply streams: ${stream.streamed - before} tokens streamed during the typing, ` +
+        `${stream.frames.length} frames painted, the input scrolled inside in ${scrolledInside}, the composer over the transcript in ${overTranscript}\n`,
+    );
+    if (stream.streamed - before < 5) failures.push(`composer ${where}while a reply streams: only ${stream.streamed - before} tokens streamed during the typing`);
+    if (scrolledInside > 0) failures.push(`composer ${where}while a reply streams: ${scrolledInside} frame(s) painted the input scrolled inside`);
+    await page.waitForTimeout(500);
+    await clear();
+  }
   // Shift+Enter keeps a line in the draft; Enter sends it, and the input is two lines again.
   await page.keyboard.type("a");
   await newline();
@@ -1472,6 +1565,35 @@ async function composerRowsCheck(browser, baseUrl, panes) {
   }
   const windowErrors = await page.evaluate(() => window.__windowErrors);
   for (const message of [...errors, ...windowErrors]) failures.push(`composer ${where}page error: ${message}`);
+  if (panes === 1) {
+    // A draft the console saved, restored when the page is loaded again: the
+    // input is as tall as the draft in the first frame that shows it.
+    await page.goto(`${baseUrl}/?turns=60`);
+    await page.waitForFunction(() => document.querySelectorAll("[data-chat-turn-index]").length > 0, null, { timeout: 120_000 });
+    await page.click(first);
+    for (let line = 1; line <= 7; line += 1) {
+      if (line > 1) await newline();
+      await page.keyboard.type(`saved ${line}`);
+    }
+    // The console saves a draft once the typing has paused.
+    await page.waitForTimeout(1500);
+    await page.goto(`${baseUrl}/?turns=60&keep=1`);
+    await page.waitForFunction(() => document.querySelectorAll("[data-chat-turn-index]").length > 0, null, { timeout: 120_000 });
+    await page.waitForFunction((sel) => (document.querySelector(sel)?.value.length ?? 0) > 0, first, { timeout: 15_000 }).catch(() => {});
+    const restored = await composerState(page, first);
+    failures.push(...judgeComposer("a saved draft, the page loaded again", restored, restored.offEdge));
+    if (restored.breaks !== 7) failures.push(`composer a saved draft: the page loaded again holds ${restored.breaks} line(s) of the 7 saved`);
+    const shown = await page.evaluate(() => window.__composerFrames.filter((frame) => frame.chars > 0));
+    const notSeven = shown.filter((frame) => Math.abs(frame.rows - 7) > 0.05).length;
+    process.stdout.write(
+      `[typing-lag-browser] composer a saved draft: ${shown.length} frames showed it, the first with the input ` +
+        `${shown.length ? fmt2(shown[0].rows) : "?"} line(s) tall, ${notSeven} with another height than seven lines\n`,
+    );
+    if (shown.length === 0) failures.push("composer a saved draft: no frame showed the saved draft");
+    else if (Math.abs(shown[0].rows - 7) > 0.05) failures.push(`composer a saved draft: the first frame that showed it painted the input ${fmt2(shown[0].rows)} lines tall`);
+    const laterErrors = await page.evaluate(() => window.__windowErrors);
+    for (const message of laterErrors) failures.push(`composer a saved draft, page error: ${message}`);
+  }
   await context.close();
   return failures;
 }
@@ -1480,7 +1602,13 @@ async function main() {
   await buildHarness();
   const server = await serve();
   const baseUrl = `http://127.0.0.1:${server.address().port}`;
-  const browser = await chromium.launch({ headless: !HEADED, args: EQUIVALENCE ? PIXEL_STABLE_TEXT : [] });
+  // The composer check keeps the browser's scrollbars: one that takes width
+  // from a draft wraps it, which a browser that hides them cannot show.
+  const browser = await chromium.launch({
+    headless: !HEADED,
+    args: EQUIVALENCE ? PIXEL_STABLE_TEXT : [],
+    ...(COMPOSER_ROWS ? { ignoreDefaultArgs: ["--hide-scrollbars"] } : {}),
+  });
   if (COMPOSER_ROWS) {
     try {
       const failures = [];

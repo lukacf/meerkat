@@ -116,6 +116,9 @@ const transport: MetaConsoleTransport = {
   blobUrl: (blobId) => `/blobs/${blobId}`,
 };
 
+// ?keep=1 loads the page over the storage an earlier load of this tab left
+// (a saved composer draft), where every other load starts from none.
+const KEEP_STORAGE = params.get("keep") === "1";
 // ?panes=2 docks a second agent's chat beside the first, in two columns.
 const PANES = Number(params.get("panes") ?? "1");
 const SECOND_CHAT_IDENTITY = "identity:agent-001";
@@ -192,7 +195,7 @@ window.__perf = {
     };
   },
 };
-window.localStorage.clear();
+if (!KEEP_STORAGE) window.localStorage.clear();
 seedDockedChat();
 createRoot(document.getElementById("root")!).render(<ConsoleApp baseUrl="" transport={transport} storageNamespace={RUNTIME_ID} />);
 }

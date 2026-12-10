@@ -961,10 +961,6 @@
   outline: none;
   line-height: 1.5;
 }
-/* A draft that fits shows no scrollbar: one would take width from the text
-   and wrap it into more lines than were measured. A draft of more than ten
-   lines, and one not yet measured, scrolls as a textarea does. */
-.composer__input[data-fits] textarea { overflow-y: hidden; }
 .composer textarea::placeholder { color: var(--ink-faint); }
 .composer__row { display: flex; align-items: center; gap: 6px; }
 .composer__chip {

@@ -1885,8 +1885,7 @@ const ComposerTextarea = React.memo(function ComposerTextarea({
       if (!entry) return;
       const lineHeight = Number.parseFloat(getComputedStyle(measure).lineHeight);
       const next = composerRows(entry.contentRect.height, lineHeight);
-      input.toggleAttribute("data-fits", !next.scrolls);
-      if (next.rows === rows) return;
+      if (next === rows) return;
       // The input takes its height in this frame, written to the element and
       // not through a render, which would come a frame late. The transcript
       // above must not change size in this frame: its own observer could no
@@ -1894,8 +1893,8 @@ const ComposerTextarea = React.memo(function ComposerTextarea({
       // observer loop instead). So the composer covers, or uncovers, the
       // rows it owes for this one frame, and the next frame settles them,
       // where the transcript's observer is told in time.
-      owed += next.rows - rows;
-      rows = next.rows;
+      owed += next - rows;
+      rows = next;
       input.style.setProperty("--composer-rows", String(rows));
       if (!composer || typeof requestAnimationFrame !== "function") return;
       composer.style.setProperty("--composer-rows-owed", String(owed));

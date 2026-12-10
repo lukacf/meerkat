@@ -186,6 +186,49 @@ describe("contextual transcript controls", () => {
       expect(observer!.nodes.size).toBe(0);
     } finally { bounds.mockRestore(); globalThis.ResizeObserver = previous; }
   });
+  it("works the turn rail's height out again when the transcript changes height", () => {
+    const previous = globalThis.ResizeObserver;
+    const observations: Array<{ callback: ResizeObserverCallback; nodes: Set<Element> }> = [];
+    globalThis.ResizeObserver = class {
+      item: { callback: ResizeObserverCallback; nodes: Set<Element> };
+      constructor(callback: ResizeObserverCallback) { this.item = { callback, nodes: new Set() }; observations.push(this.item); }
+      observe(node: Element) { this.item.nodes.add(node); }
+      unobserve(node: Element) { this.item.nodes.delete(node); }
+      disconnect() { this.item.nodes.clear(); }
+    } as unknown as typeof ResizeObserver;
+    let transcriptBottom = 800;
+    const bounds = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      const top = this.classList.contains("conv") ? 100 : this.classList.contains("conv__body") ? 160 : 0;
+      const bottom = this.classList.contains("conv") ? 1000 : this.classList.contains("conv__body") ? transcriptBottom : 0;
+      return { x: 0, y: top, top, bottom, left: 0, right: 600, width: 600, height: bottom - top, toJSON() {} };
+    });
+    try {
+      // Sixty turns: more than a short rail has room for.
+      const entries = Array.from({ length: 120 }, (_, index) => ({
+        id: `rail-${index}`, kind: "message" as const, variant: "plain" as const,
+        identity: { id: index % 2 ? "agent" : "user", label: index % 2 ? "Agent" : "You", role: index % 2 ? "assistant" as const : "user" as const },
+        text: index % 2 ? `answer ${index}` : `request ${index}`, createdAt: new Date(Date.UTC(2026, 8, 26, 0, 0, index)).toISOString(),
+      }));
+      const view = render(<ChatPane identity="router:main" agentLabel="Router" agent={null} entries={entries} phase={null}
+        draft="" sending={false} staged={[]} onDraftChange={vi.fn()} onStagedChange={vi.fn()} onSend={vi.fn()} />);
+      const body = view.container.querySelector<HTMLElement>(".conv__body")!;
+      const observer = observations.find(item => item.nodes.has(body) && item.nodes.has(body.parentElement!))!;
+      const ticks = () => view.container.querySelectorAll(".conv-turn-rail__item").length;
+      // The pane is 900 px tall and the rail's offsets are 76 and 264: it is 560 px tall.
+      const tall = ticks();
+      // The transcript shrinks to 140 px: the offsets are 76 and 764, the rail 60 px.
+      transcriptBottom = 300;
+      act(() => observer.callback([{ target: body, contentRect: { height: 140 } } as ResizeObserverEntry], {} as ResizeObserver));
+      const short = ticks();
+      expect(short).toBeLessThan(tall);
+      // A rail too short for its turns keeps five of them and the jump to the rest.
+      expect(short).toBe(6);
+      // And it grows back with the transcript.
+      transcriptBottom = 800;
+      act(() => observer.callback([{ target: body, contentRect: { height: 640 } } as ResizeObserverEntry], {} as ResizeObserver));
+      expect(ticks()).toBe(tall);
+    } finally { bounds.mockRestore(); globalThis.ResizeObserver = previous; }
+  });
   it("shows an icon only for a local selection and adds its exact text without sending", () => {
     const onQuote = vi.fn(); render(<SelectionFixture onQuote={onQuote} />);
     expect(screen.queryByRole("button", { name: "Add to message" })).toBeNull();

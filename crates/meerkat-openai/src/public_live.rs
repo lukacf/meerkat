@@ -2752,12 +2752,12 @@ struct SessionState {
     /// sentence is still going on. A user turn without words in between is
     /// no part of it and leaves the mark. A later client delegation ends it
     /// whether it is accepted or refused for want of a request, and so does
-    /// the pause that ends a sentence
+    /// a gap on the transcript positions longer than one sentence shows
     /// ([`Self::end_continuation_after_a_sentence_pause`]).
     continuation_of: Option<String>,
     /// Session-timeline end of the user's speech so far: the furthest
-    /// `end_ms` of an input transcript delta that carried words. The point a
-    /// sentence pause is measured from.
+    /// `end_ms` of an input transcript delta that carried words. The point
+    /// the gap that ends a continuation is measured from.
     user_speech_end_ms: Option<f64>,
     window: DelegationWindow,
     seen_delegation_ids: HashSet<String>,
@@ -4110,41 +4110,45 @@ impl SessionState {
     /// before the delta joins a turn.
     ///
     /// A delegation created at a pause inside the user's sentence is
-    /// continued by the rest of that sentence, and by nothing else: a word
-    /// that begins more than [`USER_FLOOR_SILENCE_RELEASE_MS`] after the
-    /// user's speech so far ended starts a new utterance, and from then on
-    /// what the user says is not more words for the earlier request's job
-    /// (with no such end, a question asked 18 s later, which the voice
+    /// continued by the rest of that sentence, and by nothing else: a delta
+    /// with words positioned more than [`CONTINUATION_TRANSCRIPT_GAP_MS`]
+    /// after the user's speech so far starts a new utterance, and from then
+    /// on what the user says is not more words for the earlier request's
+    /// job (with no such end, a question asked 18 s later, which the voice
     /// answered itself, was reported as continuing the delegation and
-    /// steered into its job). The bound is the one that ends the user's
-    /// floor: a pause inside a sentence never reaches it.
+    /// steered into its job). The bound is what a pause in which the user
+    /// still holds the floor can read on transcript positions; the constant
+    /// says how it is derived and what the comparison is at exactly the
+    /// bound.
     ///
-    /// The pause is read from positions on the session timeline, never from
+    /// The gap is read from positions on the session timeline, never from
     /// arrival or from the model's speech, so a word of the delegated
-    /// sentence that is transcribed late still continues it. It is measured
-    /// from the user's speech so far, not from the delegation, so a
-    /// sentence carried on word by word stays one sentence. A turn that
-    /// holds words from both sides of the pause is not reported at all: a
+    /// sentence that is transcribed late still continues it, unless a word
+    /// of a later utterance arrived before it: that word has ended the
+    /// continuation, and the late word joins the later turn. The gap is
+    /// measured from the user's speech so far, not from the delegation, so
+    /// a sentence carried on word by word stays one sentence. A turn that
+    /// holds words from both sides of such a gap is not reported at all: a
     /// turn is reported whole.
     ///
     /// A delta without words is not speech (the transcriber's lone space
     /// once the model has begun to answer) and no part of an utterance: it
-    /// neither ends a continuation nor moves the point the pause is
-    /// measured from.
+    /// neither ends a continuation nor moves the point the gap is measured
+    /// from.
     fn end_continuation_after_a_sentence_pause(&mut self, delta: &str, start_ms: f64, end_ms: f64) {
         if delta.trim().is_empty() {
             return;
         }
         #[allow(clippy::cast_precision_loss)]
-        let sentence_pause_ms = USER_FLOOR_SILENCE_RELEASE_MS as f64;
+        let sentence_gap_ms = CONTINUATION_TRANSCRIPT_GAP_MS as f64;
         if self.continuation_of.is_some()
             && self
                 .user_speech_end_ms
-                .is_some_and(|speech_end_ms| start_ms - speech_end_ms > sentence_pause_ms)
+                .is_some_and(|speech_end_ms| start_ms - speech_end_ms > sentence_gap_ms)
         {
             tracing::debug!(
                 start_ms,
-                "public Live user speech began after a sentence pause; the earlier delegation's continuation ended"
+                "public Live user speech is positioned after more than a sentence's gap; the earlier delegation's continuation ended"
             );
             self.continuation_of = None;
         }
@@ -4550,6 +4554,48 @@ const USER_FLOOR_SPEECH_DBFS: f64 = -50.0;
 /// Frozen like the Turbo S bounds: an utterance whose own pause exceeds it is
 /// a finding, never a bump.
 const USER_FLOOR_SILENCE_RELEASE_MS: u64 = 1_600;
+
+/// Largest gap on transcript positions, between the end of the user's
+/// speech so far and the start of the next delta with words, that still
+/// continues a delegation
+/// ([`SessionState::end_continuation_after_a_sentence_pause`]).
+///
+/// The rule it serves is in audio terms: the rest of a sentence follows
+/// after a pause in which the user still holds the floor, fewer than
+/// [`USER_FLOOR_SILENCE_RELEASE_MS`] (1600 ms) of reflected-input silence.
+/// A transcript position does not show that pause. The provider gives each
+/// delta a 200 ms step, and the committed recordings place a delta in the
+/// step in which its words end, so the gap before a delta holds the pause
+/// and the time its words take to say.
+///
+/// Derived from the two committed provider recordings (S104 and S106: 163
+/// deltas with words, each one step long) against the audio of their clips
+/// (20 ms windows against [`USER_FLOOR_SPEECH_DBFS`]). The 151 gaps inside
+/// an utterance read 0 ms (69), 200 ms (61), 400 ms (19) and 600 ms (2),
+/// also in a clip whose audio holds no pause above 100 ms (600 ms in
+/// `haul_e9`); across the five audible pauses of 160 to 460 ms the gap
+/// reads between 260 ms less and 140 ms more than the audio. A gap inside
+/// an utterance thus exceeds the audible pause under it by at most 600 ms,
+/// and 1600 ms of audio plus 600 ms is this bound.
+///
+/// The comparison is strict: a gap of exactly 2200 ms continues, the next
+/// step (2400 ms) does not. The floor's silence is counted in whole 200 ms
+/// reflected frames, and a frame the pause only begins or ends in counts as
+/// speech, so a pause that still holds the floor can last just under
+/// 1800 ms of audio; with 600 ms on top it stays under 2400 ms, which on
+/// 200 ms steps is at most 2200 ms.
+///
+/// The longest pause inside one scripted utterance, 1020 ms, reads 1400 or
+/// 1600 ms before a delta whose words take 600 ms and 1600 or 1800 ms
+/// before one of 800 ms. The other side has no measurement behind it: the
+/// smallest gap between two utterances in the recordings, 3400 ms, is the
+/// spacing of the scenario's clips. Two requests whose gap is 2200 ms or
+/// less are one request to this rule.
+///
+/// The 600 ms is what two recordings of one model show, not a bound the
+/// provider states: a delta whose words take longer to say than any
+/// recorded one adds more, and a continuation then ends inside a sentence.
+const CONTINUATION_TRANSCRIPT_GAP_MS: u64 = 2_200;
 
 /// Audio-clock length of model output silence after which a response is
 /// treated as ended and a deferred result cue is sent
@@ -10236,11 +10282,10 @@ mod tests {
         assert_eq!(markers[0].1, "dlg_two");
     }
 
-    /// The longest pause one sentence holds, on the session timeline: the
-    /// bound that ends the user's floor is the bound that ends a
-    /// continuation.
+    /// The largest gap one sentence shows on transcript positions: the bound
+    /// of the continuation rule.
     #[allow(clippy::cast_precision_loss)]
-    const SENTENCE_PAUSE_MS: f64 = USER_FLOOR_SILENCE_RELEASE_MS as f64;
+    const SENTENCE_PAUSE_MS: f64 = CONTINUATION_TRANSCRIPT_GAP_MS as f64;
 
     /// Session-timeline end of the delegated words in
     /// [`state_with_mid_utterance_delegation`].
@@ -10334,9 +10379,9 @@ mod tests {
         );
     }
 
-    /// The bound itself. Words that begin at most the sentence pause after
-    /// the user's previous word are the same sentence and continue the
-    /// delegation; one millisecond more and they are a new utterance.
+    /// The bound itself. A delta with words positioned at most the bound
+    /// after the user's speech so far is the same sentence and continues the
+    /// delegation; one millisecond more and it is a new utterance.
     #[test]
     fn the_sentence_pause_decides_whether_speech_continues_a_delegation() {
         let continues = |pause_ms: f64| {
@@ -10370,18 +10415,18 @@ mod tests {
             );
             !markers.is_empty()
         };
-        assert!(continues(0.0), "no pause at all");
+        assert!(continues(0.0), "no gap at all");
         assert!(
             continues(1020.0),
-            "the longest pause inside a scripted utterance"
+            "a gap as long as the longest pause inside a scripted utterance"
         );
         assert!(
             continues(SENTENCE_PAUSE_MS),
-            "a pause of exactly the bound is still inside the sentence"
+            "a gap of exactly the bound is still inside the sentence"
         );
         assert!(
             !continues(SENTENCE_PAUSE_MS + 1.0),
-            "words that began after more than the sentence pause were reported as continuing the delegation"
+            "words positioned after more than the bound were reported as continuing the delegation"
         );
     }
 
@@ -10616,13 +10661,13 @@ mod tests {
         assert_eq!(markers[0].1, "dlg_note");
     }
 
-    /// The point a sentence pause is measured from is the furthest end of
-    /// the user's speech so far, not the end of the delta that arrived
-    /// last: an earlier word transcribed late never moves it back. Here the
-    /// sentence goes on at 2400 ms, an earlier word (1400 to 1600 ms)
-    /// arrives after it, and the next word begins at 3800 ms: 1200 ms after
-    /// the speech so far, but 2200 ms after the late word's end. The turn
-    /// still continues the delegation.
+    /// The point the gap is measured from is the furthest end of the user's
+    /// speech so far, not the end of the delta that arrived last: an
+    /// earlier word transcribed late never moves it back. Here the sentence
+    /// goes on at 2400 ms, an earlier word (1400 to 1600 ms) arrives after
+    /// it, and the next word is positioned at 4400 ms: 1800 ms after the
+    /// speech so far, but 2800 ms after the late word's end, which is more
+    /// than the bound. The turn still continues the delegation.
     #[test]
     fn a_late_earlier_word_does_not_move_the_pause_reference_back() {
         let mut state = state_with_mid_utterance_delegation("dlg_note");
@@ -10633,10 +10678,10 @@ mod tests {
             .apply_frame(frame(input_delta_span(" please", 1400.0, 1600.0)))
             .unwrap();
         state
-            .apply_frame(frame(input_delta_span(" notes dot md", 3800.0, 4000.0)))
+            .apply_frame(frame(input_delta_span(" notes dot md", 4400.0, 4600.0)))
             .unwrap();
         state
-            .apply_frame(frame(output_delta_span("On it.", 4400.0, 4600.0)))
+            .apply_frame(frame(output_delta_span("On it.", 5000.0, 5200.0)))
             .unwrap();
         let observations = drain(&mut state);
         let continued: Vec<(&str, &str)> = observations
@@ -10728,11 +10773,12 @@ mod tests {
 
     /// A transcript delta without words is not speech (the transcriber's
     /// lone space once the model has begun to answer): it does not move the
-    /// point a sentence pause is measured from. Here it lies 800 ms after
-    /// the delegated words and opens a user turn of its own, which the
-    /// model's next words finish. The user's next words begin 2400 ms after
-    /// the delegated words, but only 1400 ms after the delta without words:
-    /// they are a new utterance, not the rest of the delegated sentence.
+    /// point the gap is measured from. Here it lies 800 ms after the
+    /// delegated words and opens a user turn of its own, which the model's
+    /// next words finish. The user's next words are positioned 3000 ms
+    /// after the delegated words, but only 2000 ms after the delta without
+    /// words: they are a new utterance, not the rest of the delegated
+    /// sentence.
     #[test]
     fn a_delta_without_words_does_not_move_the_point_a_sentence_pause_is_measured_from() {
         let mut state = state_with_mid_utterance_delegation("dlg_note");
@@ -10754,10 +10800,10 @@ mod tests {
             continuation_markers(&without_words).is_empty(),
             "a turn without words continues nothing: {without_words:?}"
         );
-        let start_ms = DELEGATED_WORDS_END_MS + 2400.0;
+        let start_ms = DELEGATED_WORDS_END_MS + 3000.0;
         assert!(
             start_ms - (DELEGATED_WORDS_END_MS + 1000.0) <= SENTENCE_PAUSE_MS,
-            "the words begin within the sentence pause of the delta without words"
+            "the words are positioned within the bound of the delta without words"
         );
         state
             .apply_frame(frame(input_delta_span(
@@ -10781,7 +10827,7 @@ mod tests {
         );
         assert!(
             continuation_markers(&observations).is_empty(),
-            "words spoken 2.4 s after the delegated sentence were reported as continuing its delegation, measured from a delta without words: {observations:?}"
+            "words positioned 3.0 s after the delegated sentence were reported as continuing its delegation, measured from a delta without words: {observations:?}"
         );
     }
 
@@ -11775,10 +11821,10 @@ mod tests {
     ///
     /// The same sequence WITHOUT the refused delegation still reports the
     /// next spoken turn as continuing the earlier delegation: a typed turn
-    /// alone does not end a continuation. The next turn is spoken inside
-    /// the pause one sentence holds ([`USER_FLOOR_SILENCE_RELEASE_MS`] after
-    /// the delegated words), the only stretch in which a turn can continue
-    /// a delegation at all; past it the turn is ordinary either way
+    /// alone does not end a continuation. The next turn is positioned
+    /// inside the gap one sentence shows ([`CONTINUATION_TRANSCRIPT_GAP_MS`]
+    /// after the delegated words), the only stretch in which a turn can
+    /// continue a delegation at all; past it the turn is ordinary either way
     /// (`words_spoken_after_a_typed_turn_and_a_pause_do_not_continue_the_earlier_delegation`).
     #[test]
     fn a_refused_delegation_ends_the_earlier_continuation() {

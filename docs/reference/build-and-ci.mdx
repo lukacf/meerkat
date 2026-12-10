@@ -1223,6 +1223,16 @@ only the swap makes up for it.
 `scripts/test_run_memory_limited.py` holds the script's contract and runs
 with the release doctor's contract test on every pull request.
 
+Meta's gateway build legs run without that limit (the Linux legs build in a
+container, where it cannot be set), so they only read: a step before the
+build starts a sampler, and the step after it stops the sampler and prints
+one reading for each minute, the reading for the moment the build ended and
+a summary of the extremes, also when the build failed. The Linux legs use
+`scripts/sample-build-memory` and the macOS legs
+`scripts/sample-build-memory-macos`, which reads `vm_stat`, `sysctl`, `ps`
+and `df` and whose contract is `scripts/test_sample_build_memory_macos.py`.
+Neither step can fail a leg, and the Windows leg is not read.
+
 `rkat`'s docs-examples test parses
 `crates/meerkat-cli/tests/fixtures/doc_examples.txt`, which the package
 carries, instead of reading `docs/`. The repository test

@@ -61,7 +61,12 @@ them.
   second load once a boundary mounts it. Only recovery paths leave such a
   registration (a session task that ended by a fault, a failed hot-swap
   rollback, a restore over a registration without an owner), and the build
-  step and the guard are in the source since 0.9.0.
+  step and the guard are in the source since 0.9.0. One refusal of this kind
+  remains. A registration kept after its session's task ended by a fault
+  inside a turn that carried an allow list of tools (`allowed_tools`) still
+  holds that list, and a build whose tools lack one of its names is refused,
+  the generated authority rejecting `ReplaceFilterToolAuthorityCatalog`,
+  until the process is restarted or a build mounts every tool of the list.
 
 ## [0.9.22] - 2026-12-10
 

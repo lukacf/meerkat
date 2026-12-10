@@ -23543,7 +23543,8 @@ external_addressable = true
                 bridge: Some(bridge_arc),
                 default_timeout: None,
             })
-            .with_runtime_services(AgentRuntimeServices::new(mob_handle)),
+            .with_runtime_services(AgentRuntimeServices::new(mob_handle))
+            .with_compaction_floors(Arc::clone(&compaction_floors)),
         );
         irt.set_error_hook(Some(gateway_error_hook.clone()));
         // The native storage migration leaves the first-boot manifest of a

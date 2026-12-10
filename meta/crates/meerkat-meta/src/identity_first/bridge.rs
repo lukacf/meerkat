@@ -5882,6 +5882,24 @@ pub trait SessionBridge: Send + Sync {
         None
     }
 
+    /// Whether the runtime of this process holds work for `session_id` now:
+    /// an accepted input that is queued, held or running
+    /// (`MeerkatMachine::session_has_active_inputs`), or a run it records as
+    /// current (`MeerkatMachine::current_run`). `None` when this bridge
+    /// cannot observe it.
+    ///
+    /// The answer is the runtime's own record at the moment of the read, and
+    /// work can arrive right after it. A session this process's runtime does
+    /// not host holds no work in it, so the answer says nothing of a member
+    /// another host runs: a caller asks it only of a member whose session
+    /// this process hosts or holds dormant.
+    async fn member_session_holds_work(
+        &self,
+        _session_id: &meerkat_core::types::SessionId,
+    ) -> Option<bool> {
+        None
+    }
+
     /// Spawn a new mob member for a freshly-created identity.
     ///
     /// The caller names no runtime id and no session: MobMachine mints both,
@@ -10301,6 +10319,21 @@ impl SessionBridge for MobSessionBridge {
             .await
     }
 
+    async fn member_session_holds_work(
+        &self,
+        session_id: &meerkat_core::types::SessionId,
+    ) -> Option<bool> {
+        let machine = crate::mob_handle_runtime::observed_runtime_adapter(
+            self.session_service.as_ref()?.as_ref(),
+        )?;
+        // The inputs first: an input accepted after this read and started
+        // before the next one is the run the next one reads.
+        Some(
+            machine.session_has_active_inputs(session_id).await
+                || machine.current_run(session_id).await.is_some(),
+        )
+    }
+
     async fn raw_member_alias_exists(&self, alias: &str) -> Result<bool, BridgeError> {
         Ok(self
             .raw_member_aliases(&BTreeSet::from([alias.to_string()]))
@@ -12964,6 +12997,13 @@ impl SessionBridge for super::PublicSessionBridge {
         session_id: &meerkat_core::types::SessionId,
     ) -> Option<meerkat_runtime::RuntimeSessionRegistrationWitness> {
         self.bridge.member_registration(session_id).await
+    }
+
+    async fn member_session_holds_work(
+        &self,
+        session_id: &meerkat_core::types::SessionId,
+    ) -> Option<bool> {
+        self.bridge.member_session_holds_work(session_id).await
     }
 
     async fn create_session(

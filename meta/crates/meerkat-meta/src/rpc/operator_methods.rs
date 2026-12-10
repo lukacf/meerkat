@@ -2755,13 +2755,14 @@ mod tests {
         /// Run one turn on `text` and answer how its exact input ended, read
         /// from the input's finalized receipt.
         async fn exact_turn_outcome(&self, text: &str) -> meerkat_runtime::CompletionOutcome {
-            use meerkat_runtime::SessionServiceRuntimeExt;
-            let owner = meerkat_mob::MobSessionService::acquire_runtime_adapter(
-                self.concrete.as_ref(),
-                None,
-            )
-            .expect("acquire the operator fixture runtime owner")
-            .expect("persistent completion owner");
+            let admitted = self.admit_exact_turn(text).await;
+            self.exact_outcome(&admitted).await
+        }
+
+        /// Admit one turn on `text` and name its input (its session and its
+        /// idempotency key), so that how that exact input ended can be read
+        /// later ([`Self::exact_outcome`]).
+        async fn admit_exact_turn(&self, text: &str) -> (meerkat_core::SessionId, String) {
             let session = self
                 .identity_runtime
                 .status(&self.identity)
@@ -2781,19 +2782,35 @@ mod tests {
                 )
                 .await
                 .expect("exact probe admitted");
+            (session, key)
+        }
+
+        /// How the input [`Self::admit_exact_turn`] named ended, read from
+        /// its finalized receipt.
+        async fn exact_outcome(
+            &self,
+            (session, key): &(meerkat_core::SessionId, String),
+        ) -> meerkat_runtime::CompletionOutcome {
+            use meerkat_runtime::SessionServiceRuntimeExt;
+            let owner = meerkat_mob::MobSessionService::acquire_runtime_adapter(
+                self.concrete.as_ref(),
+                None,
+            )
+            .expect("acquire the operator fixture runtime owner")
+            .expect("persistent completion owner");
             tokio::time::timeout(Duration::from_secs(30), async {
                 let mut input_id = None;
                 loop {
                     if input_id.is_none() {
                         input_id = owner
-                            .input_state_by_idempotency_key(&session, &key)
+                            .input_state_by_idempotency_key(session, key)
                             .await
                             .expect("probe input read")
                             .map(|state| state.state.input_id);
                     }
                     if let Some(id) = &input_id
                         && let Some(outcome) = owner
-                            .input_terminal_completion(&session, id)
+                            .input_terminal_completion(session, id)
                             .await
                             .expect("probe terminal read")
                     {
@@ -3312,15 +3329,20 @@ comms = true
         let lease_provider = Arc::new(LocalLeaseProvider::new());
         let bridge = MobSessionBridge::with_session_service(handle.clone(), concrete.clone());
         let floors = bridge.compaction_floors();
-        let identity_runtime = Arc::new(IdentityRuntime::new(IdentityRuntimeConfig {
-            continuity_store,
-            lease_provider,
-            runtime_instance_id: "operator-verb-test".to_string(),
-            has_runtime_store: true,
-            durability_policy: DurabilityPolicy::SyncWriteThrough,
-            bridge: Some(Arc::new(bridge)),
-            default_timeout: None,
-        }));
+        // The runtime holds the verb's registry, as a gateway's composition
+        // hands it: its delivery door reads it.
+        let identity_runtime = Arc::new(
+            IdentityRuntime::new(IdentityRuntimeConfig {
+                continuity_store,
+                lease_provider,
+                runtime_instance_id: "operator-verb-test".to_string(),
+                has_runtime_store: true,
+                durability_policy: DurabilityPolicy::SyncWriteThrough,
+                bridge: Some(Arc::new(bridge)),
+                default_timeout: None,
+            })
+            .with_compaction_floors(Arc::clone(&floors)),
+        );
         if record_is_its_row {
             assert!(
                 identity_runtime
@@ -3908,6 +3930,173 @@ comms = true
             (true, Some(true), None, None),
             "with a place for the wake, a call compacts: (no error, compaction applied, the \
              registry's floor, the seat's threshold): {compacted:#}"
+        );
+        harness.teardown().await;
+    }
+
+    /// A host customizer that composes every build and counts the builds it
+    /// is asked for.
+    struct CountsBuilds {
+        asked: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl crate::identity_first::contracts::AgentCustomizer for CountsBuilds {
+        async fn customize_build(
+            &self,
+            _context: &crate::identity_first::AgentBuildContext,
+            _spec: &DurableAgentSpec,
+            _draft: &mut crate::identity_first::AgentBuildDraft,
+        ) -> Result<(), crate::identity_first::CustomizerError> {
+            self.asked.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    /// The removal a `meta/compact_member` call left owed (its first
+    /// rebuild seated the temporary threshold and could not take it off
+    /// again, as in the row above) is tried at the member's deliveries, on
+    /// the stock bridge and a real Core:
+    ///
+    /// - a delivery while the host still refuses the seat's build is
+    ///   admitted on the seat with the threshold, and the member runs;
+    /// - a delivery that finds the member in that run asks the host for
+    ///   nothing and leaves the run and the owed removal as they are;
+    /// - the run ends on its own, completed;
+    /// - the first delivery after the runtime has recorded the run's end
+    ///   takes the threshold off before it is admitted: the registry entry
+    ///   is gone, the seat carries no threshold, and the delivery's turn
+    ///   runs on that seat and does not compact.
+    ///
+    /// RED before the delivery door tried the removal: after the delivery
+    /// that found the member without work the registry still owed 256 and
+    /// the seat still read 256.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_owed_threshold_is_taken_off_at_the_first_delivery_that_finds_the_member_idle() {
+        let harness =
+            operator_verb_harness("worker:main", "operator-compact-owed-at-delivery").await;
+        let registry_and_seat = async |harness: &OperatorVerbHarness| {
+            (
+                harness.floors.get(&harness.identity).map(NonZeroU64::get),
+                harness.seat_threshold().await,
+            )
+        };
+        let deliver = async |harness: &OperatorVerbHarness, text: &str| {
+            harness
+                .identity_runtime
+                .send_admission_tracked(
+                    &harness.identity,
+                    None,
+                    &meerkat_core::ContentInput::Text(text.to_string()),
+                    meerkat_core::types::HandlingMode::Queue,
+                    None,
+                )
+                .await
+                .expect("the delivery is admitted")
+        };
+        seed_a_long_conversation(&harness).await;
+        let places = take_every_session_place(&harness).await;
+        harness
+            .identity_runtime
+            .set_agent_customizer(Some(Arc::new(ComposesOneBuild {
+                asked: std::sync::atomic::AtomicUsize::new(0),
+            })
+                as Arc<dyn crate::identity_first::contracts::AgentCustomizer>))
+            .await;
+
+        let response = compact_with_a_low_floor(&harness).await;
+
+        assert_eq!(
+            (
+                response["error"]["data"]["kind"].as_str(),
+                registry_and_seat(&harness).await,
+            ),
+            (
+                Some("compact_member_rebuild_failed"),
+                (Some(256), Some(256)),
+            ),
+            "the call leaves its removal owed: (kind, (the registry's floor, the seat's \
+             threshold)): {response:#}"
+        );
+        drop(places);
+
+        // A delivery while the host still refuses the seat's build: the
+        // member takes it on the seat with the threshold, and its run is
+        // held at its first model call.
+        harness.gate_armed.store(true, Ordering::SeqCst);
+        let in_flight = harness
+            .admit_exact_turn("a turn while the host still refuses the seat")
+            .await;
+        tokio::time::timeout(Duration::from_secs(30), harness.entered.notified())
+            .await
+            .expect("the turn's model call parks at the gate");
+        assert_eq!(
+            registry_and_seat(&harness).await,
+            (Some(256), Some(256)),
+            "a delivery whose removal the host refuses: (the registry's floor, the seat's \
+             threshold)"
+        );
+
+        // The host composes builds again. A delivery that finds the member
+        // in its run asks for nothing.
+        let host = Arc::new(CountsBuilds {
+            asked: std::sync::atomic::AtomicUsize::new(0),
+        });
+        harness
+            .identity_runtime
+            .set_agent_customizer(Some(
+                Arc::clone(&host) as Arc<dyn crate::identity_first::contracts::AgentCustomizer>
+            ))
+            .await;
+        deliver(&harness, "a delivery while the member is in a run").await;
+        assert_eq!(
+            (
+                registry_and_seat(&harness).await,
+                host.asked.load(Ordering::SeqCst),
+                harness.in_call.load(Ordering::SeqCst),
+            ),
+            ((Some(256), Some(256)), 0, true),
+            "a delivery to a member in a run: ((the registry's floor, the seat's threshold), \
+             the builds the host was asked for, whether the run's model call is still held)"
+        );
+
+        // The run ends on its own.
+        harness.gate_armed.store(false, Ordering::SeqCst);
+        harness.release.notify_one();
+        let outcome = harness.exact_outcome(&in_flight).await;
+        assert!(
+            matches!(outcome, meerkat_runtime::CompletionOutcome::Completed(_)),
+            "the run the deliveries met completes: {outcome:?}"
+        );
+        harness
+            .wait_for_runtime_settled("after the run the deliveries met")
+            .await;
+
+        // The first delivery that finds the member without work.
+        let summaries_before = harness.summary_requests.load(Ordering::SeqCst);
+        let admission = deliver(&harness, "the first delivery after the run").await;
+        assert_eq!(
+            (
+                registry_and_seat(&harness).await,
+                host.asked.load(Ordering::SeqCst) > 0,
+            ),
+            ((None, None), true),
+            "the first delivery that finds the member without work: ((the registry's floor, \
+             the seat's threshold), whether the host was asked for the seat's build)"
+        );
+        harness
+            .identity_runtime
+            .wait_for_completion(
+                &harness.identity,
+                admission.completion_baseline,
+                Duration::from_secs(30),
+            )
+            .await
+            .expect("the turn on the seat without the threshold completes");
+        assert_eq!(
+            harness.summary_requests.load(Ordering::SeqCst),
+            summaries_before,
+            "that turn follows the role's threshold and does not compact"
         );
         harness.teardown().await;
     }

@@ -3939,6 +3939,10 @@ pub struct IdentityRuntime {
     runtime_instance_id: String,
     has_runtime_store: bool,
     bridge: Option<Arc<dyn SessionBridge>>,
+    /// The floor registry of the `meta/compact_member` verb, when the
+    /// composition shares it with this runtime
+    /// ([`Self::with_compaction_floors`]).
+    compaction_floors: Option<Arc<super::bridge::CompactionFloorRegistry>>,
     reset_roster_source: StdRwLock<Option<ResetRosterSource>>,
     /// The mob's instruction records as this process first read them
     /// ([`instruction_append::InstructionRecordsAtStart`]).
@@ -5064,6 +5068,7 @@ impl IdentityRuntime {
             runtime_instance_id: config.runtime_instance_id,
             has_runtime_store: config.has_runtime_store,
             bridge: config.bridge,
+            compaction_floors: None,
             reset_roster_source: StdRwLock::new(None),
             instruction_records_at_start: Default::default(),
             runtime_services: AgentRuntimeServices::empty(),
@@ -5138,6 +5143,19 @@ impl IdentityRuntime {
 
     pub fn with_runtime_services(mut self, runtime_services: AgentRuntimeServices) -> Self {
         self.runtime_services = runtime_services;
+        self
+    }
+
+    /// Share the floor registry of the `meta/compact_member` verb with this
+    /// runtime: the registry of its session bridge
+    /// (`MobSessionBridge::compaction_floors`), which the verb's request
+    /// context holds too. A runtime that holds none never reads one.
+    #[must_use]
+    pub fn with_compaction_floors(
+        mut self,
+        floors: Arc<super::bridge::CompactionFloorRegistry>,
+    ) -> Self {
+        self.compaction_floors = Some(floors);
         self
     }
 

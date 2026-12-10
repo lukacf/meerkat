@@ -306,14 +306,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   retire and the wake of any rebuild of such a member does (read from the
   source; not run). The threshold is off, the answer is the plain failure
   and the gateway logs a warning.
-  Not changed: an owed removal is tried again only by the next
-  `meta/compact_member` for the identity, not at the member's next
-  delivery, and a gateway restart forgets that it is owed; a gateway that
-  stops while the threshold is on the seat leaves it there with no record,
-  and nothing at a start takes it off; no RPC method reads whether a seat
-  carries the threshold, or how an operation ended after an early answer
-  (the gateway's log has it); and a member that an earlier release left
-  with the threshold keeps it through the upgrade. The
+  An owed removal is tried again by the next `meta/compact_member` for the
+  identity, and also at the member's next delivery through the gateway
+  (`meta/send`, `meta/dispatch`), while the member holds no work: a
+  delivery that finds the member in a run asks for nothing, and no run is
+  ended for a removal. A try the host refuses leaves the member on its seat
+  with the threshold and is made again at the next delivery. Only a removal
+  that leaves the member seated throughout is made at a delivery. A member
+  that would have to be retired first (the four kinds above, and a member
+  the same-session step does not serve) keeps the threshold until the next
+  `meta/compact_member` for the identity, and so does a member of a
+  composition whose session bridge does not say whether its session holds
+  work. A peer's message does not pass the gateway: it never tries the
+  removal, and a run it starts while a try is under way can be ended by
+  the try's step; the peer is then told once that its message was taken up
+  and ended before a run finished with it, and may send it again. For a
+  Rust host that composes its own runtime: the
+  runtime takes the bridge's floor registry with
+  `IdentityRuntime::with_compaction_floors`, as the stock gateways hand it,
+  and a session bridge of the host's own answers the new provided method
+  `SessionBridge::member_session_holds_work` (its default is that it cannot
+  say, so no delivery tries the removal).
+  Not changed: a gateway restart forgets that a removal is owed; a gateway
+  that stops while the threshold is on the seat leaves it there with no
+  record, and nothing at a start takes it off; no RPC method reads whether a
+  seat carries the threshold, or how an operation ended after an early
+  answer (the gateway's log has it); and a member that an earlier release
+  left with the threshold keeps it through the upgrade. The
   `meta/compact_member` section of the RPC reference lists the answers and
   what clears the threshold.
 - WorkGraph waits: a holder that a claim names by the session owner key of a

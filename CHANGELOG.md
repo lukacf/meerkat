@@ -87,6 +87,20 @@ them.
   the rescheduled companion, and failed checks retain exact inputs for
   reproduction.
 
+- Web SDK (`@rkat/web`): an event whose `type` is outside the generated
+  inventory is refused with the SDK's `MeerkatError` and the code
+  `UNKNOWN_EVENT_TYPE`, the code the Python and TypeScript SDKs give the
+  same case. `Session.pollEvents()`, `Session.subscribe()`, a member's
+  `subscribe()`, `Mob.subscribeMemberEvents()` and `Mob.subscribeEvents()`
+  threw a plain `Error` for it, so a caller could tell it from another
+  refused frame only by the message text. The message is unchanged and the
+  value is still an `Error`. Its `name` is `MeerkatError` where it was
+  `Error`, so its string form starts with `MeerkatError:`. The read is
+  refused as before: the call still throws and returns no event. An event
+  without a `type`, and a `skills_resolved` or `skill_resolution_failed`
+  event whose payload fails its structural checks, still throw a plain
+  `Error` without a code.
+
 - Finite-routing persistence tests replay captured fixtures without waiting
   for a host lease to expire, preserving the existing recovery checks.
 

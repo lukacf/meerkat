@@ -134,7 +134,15 @@ not opt in never receives `accepted`.
    `register_owners`, `activate`, `restore`, `schedules`, `serve`, and
    `cleanup` (failure cleanup). Meta 0.9.4 no longer reports `prewarm`.
    Progress events are non-terminal, and their order follows the native init
-   order. Callback requests continue to arrive between them.
+   order. Callback requests continue to arrive between them. An SDK host can
+   observe them: Python `MetaBuilder.on_init_progress(handler)` and
+   TypeScript `MetaBuilder.onInitProgress(handler)` hand each phase to the
+   handler with its `init_id`, in this order, before `connect()` returns. The
+   handler only observes: a progress notification asks for no answer, so the
+   gateway never waits for the handler itself. What a handler that blocks
+   holds up on the host is described for
+   [Python](/sdks/python#startup-no-built-in-total-deadline) and
+   [TypeScript](/sdks/typescript#startup-no-built-in-total-deadline).
 
    ```json
    { "jsonrpc": "2.0", "method": "meta/init_progress", "params": { "init_id": "init-6f1c...", "phase": "restore" } }

@@ -1302,7 +1302,7 @@ accounted for by `workspace-int-aggregate`),
 `e2e-fast`, `dense-topology` (`mob-dense-topology.yml`),
 `machine-verify` (bounded TLC, including every non-skipped composition
 witness with its completion proof, under a 2400 s per-run cap,
-`TLC_RUN_CAP_SECS`, and a 120-minute job limit; the manual job of
+`TLC_RUN_CAP_SECS`, and a 150-minute job limit; the manual job of
 `cargo.yml` has the same two values, and the xtask row
 `cargo_diagnostic_workflow_preserves_the_full_gate_set` holds them equal),
 `machine-verify-deep` (`make
@@ -1388,7 +1388,10 @@ The Windows cross-build takes one Cargo job per 7 GiB of the runner's memory
 as the published-floor builds of the Meta and Connect release workflows and
 three nightly jobs do (`workspace-unit`, `lint` and
 `check-rust-release-packaging`, each after `sccache --stop-server`, so that
-no compile runs in a server outside the limit):
+no compile runs in a server outside the limit; the xtask row
+`nightly_memory_limited_lanes_stop_sccache_first_and_cannot_fail_softly`
+holds that line, and that none of the three steps or their jobs continues
+on error):
 the script tops swap up to 16 GiB, moves the build into a control group that
 may hold the machine's memory less 2 GiB, so that a build that outgrows the
 runner pages or fails with its log and does not take the runner with it, and

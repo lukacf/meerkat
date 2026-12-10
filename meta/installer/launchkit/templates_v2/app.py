@@ -424,6 +424,27 @@ async def report_host_readiness(runtime, console_url=None, *, stop=None):
         channel.flush()
 
 
+def report_startup_step(step, **detail):
+    """Tell a local launcher that follows startup steps which one was reached.
+
+    One short line on the launcher's private pipe, before readiness only. A
+    step can start the launcher's wait again and nothing else: readiness is
+    report_host_readiness alone. A launcher that does not follow steps, a
+    start without a launcher and a line that cannot be written get nothing.
+    """
+    supplied = os.environ.get("MOBKIT_LAUNCH_READY_FD")
+    if supplied is None or os.environ.get("MOBKIT_LAUNCH_READY_STEPS") != "1":
+        return
+    line = (json.dumps({"progress": {"step": step, **detail}}) + "\n").encode()
+    # One write of a short line reaches a pipe whole or not at all.
+    if len(line) > 1024:
+        return
+    try:
+        os.write(int(supplied), line)
+    except (OSError, ValueError):
+        pass
+
+
 async def await_service_shutdown(stop, console_front):
     if console_front is None:
         await stop.wait()
@@ -1645,6 +1666,7 @@ async def run(spec, args, *, application_startup=None):
             agent = agent if agent is not None else by_profile.get(draft.profile_name)
             if agent is None and (not application.dynamic or draft.profile_name not in spec.get("applicationProfiles", {}).values()):
                 raise ValueError("An unknown profile requested host tools.")
+            report_startup_step("agent", **({} if agent is None else {"identity": agent["identity"]}))
             if agent is not None:
                 # The published gateway builds fixed seeds before attaching its
                 # identity customizer. Their unique profiles identify one seed;
@@ -1698,6 +1720,11 @@ async def run(spec, args, *, application_startup=None):
         access = console_access_file(ROOT)
         if access is not None:
             config.access_config_path = str(access)
+        if not preparing and hasattr(config, "init_progress_handler"):
+            # An SDK that names the gateway's startup phases to its host. An
+            # earlier one has no such field, and the launcher sees no phase.
+            config.init_progress_handler = lambda progress: report_startup_step(
+                "gateway_phase", phase=progress.phase)
         if shell_meta:
             return await connect_application_runtime(config, application, meta=True)
         return await connect_application_runtime(config, application, application_startup=application_startup)
@@ -1707,6 +1734,7 @@ async def run(spec, args, *, application_startup=None):
         await application.load(console_setup_sources=console_setup_sources)
         if stop.is_set():
             return
+        report_startup_step("application_loaded")
         if application_startup is not None:
             if args.activate_revision is not None:
                 raise ValueError("Fresh application preparation is separate from retained definition updates.")
@@ -1721,6 +1749,10 @@ async def run(spec, args, *, application_startup=None):
                 console_front.frontend_management = application.frontend_management
                 console_front.frontend_host = application.frontend_host
                 console_front.frontend_private_fields = application.frontend_private_fields()
+        # The pool connects one tool server after another, each within its own
+        # connect timeout; each one that is ready is a startup step.
+        pool.connected = lambda index, total, connection_id: report_startup_step(
+            "tool_connection", index=index, total=total, id=connection_id)
         await pool.start()
         if stop.is_set():
             return
@@ -1757,6 +1789,7 @@ async def run(spec, args, *, application_startup=None):
             await application.require_tool_policy_current()
         if stop.is_set():
             return
+        report_startup_step("runtime_starting")
         runtime = await build()
         await application.require_tool_policy_current()
         application.context.runtime = runtime
@@ -1768,6 +1801,7 @@ async def run(spec, args, *, application_startup=None):
             raise RuntimeError(f"Some identities did not start: {detail}")
         if stop.is_set():
             return
+        report_startup_step("runtime_ready")
         population = (f"{len(application._snapshot[0])} desired durable agents" if application.dynamic
                       else f"{len(spec['agents'])} durable agents")
         print(f"\n{spec['name']}: {len(spec['classes'])} classes, {population}\n", flush=True)
@@ -1798,6 +1832,7 @@ async def run(spec, args, *, application_startup=None):
             await application.start(runtime)
             if stop.is_set():
                 return
+            report_startup_step("application_started")
             if console_front:
                 # The default factory enrolls only through a selected native Toolkit
                 # runtime. A startup without one keeps the configured password login.

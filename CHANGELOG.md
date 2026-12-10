@@ -54,6 +54,28 @@ them.
   handed the level in this field and is the one to send it as
   `thinkingLevel`; a client that reports no route is never handed it.
 
+- **Rust hosts that hold a session's operations registry or build a job
+  delivery sink (behavior change):** a
+  `meerkat_runtime::RuntimeOpsLifecycleRegistry` whose registration left its
+  session without an unregister (`owner_admission()` answers `Sealed`) now
+  refuses every change of an operation with
+  `OpsLifecycleError::OwnerRetired`. Up to 0.9.22 it applied the change in
+  memory and answered `Ok`. Its reads are unchanged.
+  `meerkat::JobAwaitCoordinator::apply_terminal` answers the new
+  `JobCompositionError::RegistryNotLive` when its registry is sealed or
+  retired and holds no wait on the job, where it answered `Ok`. A
+  `JobAwaitDeliverySink` built with the released constructor `new` answers
+  `JobDeliveryApplyError::Infrastructure` for that, so it now leaves
+  pending a delivery it used to acknowledge. The commonest case is a
+  delivery routed before its session was unregistered, for a job the
+  session does not await: the unregistered registry holds no wait on it.
+  A host that builds its sink for each route sees one pending pass, and
+  the route it builds next answers. The stock delivery hosts build their
+  sink with the new `JobAwaitDeliverySink::with_registration_now`, which
+  has the job's end told to the session's registration now and lets a
+  delivery for an unregistered session go on (see Fixed). No signature
+  changes, and `JobCompositionError` is `#[non_exhaustive]`.
+
 - **Rust hosts matching `ToolCatalogLoadRejectedReason` exhaustively:**
   `meerkat_core::ToolCatalogLoadRejectedReason` gains `HeldByAnotherSource`,
   after the last variant already published, `TemporarilyUnavailable`. No
@@ -62,6 +84,19 @@ them.
   `held_by_another_source` in a resolution of `tool_catalog_load`. It is the
   reason for a name the session already holds a load of from another source
   (see Fixed). The enum is in no wire schema and in no SDK type.
+
+- Behaviour-only (not measured by the gate), Rust API of `meerkat-runtime`:
+  `EphemeralRuntimeDriver::drain_events` and
+  `PersistentRuntimeDriver::drain_events` keep their signatures and return
+  the undrained runtime events oldest first, as before, but a driver now
+  keeps at most the newest 256 undrained events. With more than 256 events
+  undrained, a drain returns the newest 256 and the older ones are gone: a
+  caller that needs every event drains before more than 256 are undrained.
+  An operation of the driver that fails and rolls its state back still
+  removes the events it recorded; it does not bring back an event the bound
+  dropped in between. The doc comments of both methods state the bound.
+  Until now the record grew without bound for the life of a session, by
+  about 3 KiB a turn, and nothing in a stock host reads it.
 
 ### Added
 
@@ -139,6 +174,44 @@ them.
 - The Ci transition-exclusivity audit limits MeerkatMachine's empty pair
   domains to 81 and neither-seen pairs to 6, using the completed Ci census.
   Deep limits remain unchanged.
+
+- WorkGraph waits: a holder that a claim names by the session owner key of a
+  mob member's session is woken as that member (see Fixed), which changes
+  what a deployment reads for such a holder. A holder that is a session no
+  member has, and every waiter that is a session, is woken as before.
+  - **In another realm.** Such a holder is woken only in the realm of the
+    member's own mob, and no longer in every realm. In the realm of another
+    mob, and in a realm that is no mob's, nobody is woken: the wait is told,
+    `owner_wake` reads `owed`, and the wake ends as `undeliverable` at the
+    wait's deadline plus seven days, as for a holder named by a member owner
+    key there.
+  - **After the member moved.** The member is woken in the session it is in
+    when the wake arrives, and no longer in the session the claim names. A
+    claim that names a session that has since ended no longer ends the wake
+    as `undeliverable` while the member goes on in another session. One
+    surface differs: the JSON-RPC server's session host answers nothing for
+    an archived session, as it does for a schedule's session target, so
+    there the wake of an archived session ends as before.
+  - **The form of the wake.** It is a member's wake: it is delivered by the
+    mob's host inside a fired occurrence of the wait's timer or its carrier,
+    its facts are the last line of the prompt, and a host that binds an
+    agent judges it by its schedule mandate as it judges a member's wake.
+  - **What the wake says.** On a store that keeps named audiences the wake
+    is judged for the key the claim wrote, as before, and once more for the
+    member under its member owner key: the member is told why the wait
+    ended only where the host gives the item to both, and otherwise only
+    that a wait on the item ended.
+  - **For a host.** A session host that implements
+    `SurfaceScheduleSessionHost::recover_session_target_identity` is now
+    asked by the wait host too, with a resumable session target, for each
+    holder named by a session owner key. The wait host keeps an answer that
+    names a member in memory for as long as the wake stays owed and its
+    passes reach the wake, and does not ask again; where the answer names
+    none, it asks again at each pass. The runtime-backed session host
+    answers from the member binding of the stored session. A session host
+    that keeps the trait's default states nothing, and its sessions are
+    woken as sessions, as before. `SurfaceScheduleMobHost::member_keyed` is
+    asked with the id that record names.
 
 - Generated TLA `OperationSource` samples now include optional `realm_id`
   and `job_id` fields used by recovery helpers, preserving existing sample
@@ -239,6 +312,23 @@ them.
   event whose payload fails its structural checks, still throw a plain
   `Error` without a code.
 
+- A job delivery that meets the operations registry of a registration
+  removed without an unregister, while its session shows no other
+  registration, is applied one pass of the delivery owner later than
+  before (see Fixed). The pass that meets the registry applies nothing for
+  it and reports the session in `RuntimeDeliveryPass::blocked_sessions`,
+  and the owner applies the delivery at its next pass over it. The owner
+  runs no timer for this, and a registration alone starts no pass. It
+  takes a blocked session up again when an executor attachment is
+  committed as serving or the runtime signals that a run may have ended
+  (after each iteration and each exit of a runtime loop), for any session
+  of the runtime; when its continuation sources or the continuations it
+  owes change; when another delivery is committed for the same session's
+  runtime; and at a reconcile. On an idle runtime the delivery waits for
+  the first of these. The removal of a registration by an archive is the
+  case in which no registration follows: a delivery routed while the
+  archive held its recovered registration is applied at that next pass.
+
 - Finite-routing persistence tests replay captured fixtures without waiting
   for a host lease to expire, preserving the existing recovery checks.
 
@@ -248,6 +338,45 @@ them.
   field names with different payload types, including terminal-operation
   receipts. Distinct variant markers prevent TLC comparison errors without
   dropping samples; Rust kernels and stored formats are unchanged.
+
+- A run no longer fails when the model asks `tool_catalog_load` for a tool
+  that its source brought while the model was writing that answer. The load
+  reads the tool sources as they stand at the call, and a session backs the
+  deferred names its last model request mounted. A name that arrived in
+  between (a callback tool a JSON-RPC client registers while its turn runs,
+  or a tool of a host's own source whose list changes outside a model-call
+  boundary) was accepted by the load and then refused by the generated
+  authority, and that refusal failed the run (`failed to record requested
+  deferred tool authorities`, the generated authority rejecting
+  `RequestDeferredTools`; over JSON-RPC the turn was abandoned with
+  `runtime_apply_failure`). 0.9.22 has this defect. The
+  load now asks the session's visibility owner which deferred names it backs
+  and answers such a name with the released reason `temporarily_unavailable`:
+  the other names of the same load are judged as before, the run goes on,
+  and the same load in the model's next step is accepted, because the
+  boundary before that step backs the name. A name another source took over
+  since the last model request, of which the session holds no load, is
+  answered the same way. The names are read from the generated authority's
+  own state, through `ToolScope::deferred_authority_catalog` and the new
+  defaulted `ToolVisibilityOwner::deferred_tool_authority_catalog`
+  (`meerkat-core`); an owner that keeps no such catalog answers `None`, and
+  the load judges as before. The stock MCP adapter changes its tool list only
+  at a boundary, so MCP tools did not meet this.
+
+- WorkGraph waits: at a wait's deadline, a holder that its claim names by
+  the session owner key of a mob member's session is woken as that member,
+  by the rule a holder named by a member owner key
+  (`mob/<mob_id>/agent/<id>`) already has. The session host's own stored
+  record of the session says whose member's session it is; the key, and who
+  wrote it, decide nothing. The member's mob host is asked which member it
+  wakes as a holder under the member's id, before the wake is delivered:
+  where it wakes none, nobody takes a turn, the wait is told, `owner_wake`
+  reads `owed`, and the wake ends as `undeliverable` at the wait's deadline
+  plus seven days.
+  - While the record of the session cannot be read, no member is woken and
+    the session is not woken in a member's place: the wake stays owed and
+    the host asks again, unless the session has ended, which ends the wake
+    as before.
 
 - On a GPT Live voice channel, a typed message no longer makes the previous
   spoken request run again when the voice model then hands off with nothing
@@ -288,31 +417,107 @@ them.
   running or waiting to start, those words were also passed to it as part of
   its request. There was no time limit, and a text turn in between changed
   nothing, so the job could act on words that were not meant for it. Now only
-  the rest of the same sentence continues a request: words that begin more
-  than 1.6 s after the user's previous word ended, measured on the positions
-  the provider gives for the user's words, are a new turn. The voice model
-  answers that turn or delegates it as a request of its own, and none of it
-  reaches the earlier job. Words within that pause still join the request,
-  which is what carries on a request that was delegated at a pause in
-  mid-sentence. A transcript fragment without words (the transcriber can
-  deliver a lone space) is no word: it neither ends the sentence nor counts as
-  the user's previous word. A delegation that is refused for want of a request
-  now also ends an earlier request's continuation, as an accepted one does.
-  Earlier releases are affected. Not covered: words the user begins within
-  that pause of a delegated request still join that request, also when they
-  were meant as a new one, since a new request begun that quickly cannot be
-  told from the rest of the sentence; if a provider stream reported positions
-  that do not advance, the earlier behaviour would remain; when the user
-  pauses in the middle of a request for more than 1.6 s as those positions
-  measure it, or the provider's transcript drops more than 1.6 s of the user's
-  words there, the rest is a new turn, and the user may have to say it again;
+  the rest of the same sentence continues a request. The measure is the
+  provider's transcript, which gives each piece of the user's speech a
+  position, in steps of 0.2 s, that in recordings marks where the piece ends:
+  a piece positioned more than 2.2 s after the previous one is a new turn. The
+  ends of two such pieces are about 2.5 s apart, which leaves room for an
+  audible pause of up to about 1.6 s before words that take up to about 0.8 s
+  to say. The voice model answers the new turn or delegates it as a request of
+  its own, and none of it reaches the earlier job. Words inside that gap still
+  join the request, which is what carries on a request that was delegated at a
+  pause in mid-sentence. A transcript fragment without words (the transcriber
+  can deliver a lone space) is no word: it neither ends the sentence nor
+  counts as the user's previous word. A delegation that is refused for want of
+  a request now also ends an earlier request's continuation, as an accepted
+  one does. Earlier releases are affected. Not covered: two requests spoken
+  less than that apart are joined into one, since a request begun that quickly
+  cannot be told from the rest of the sentence; a longer pause inside one
+  request, or as much speech dropped by the transcript, splits the request, so
+  the rest is a new turn and the user may have to say it again; the bound of
+  2.2 s is derived from recordings of one provider model, in which a position
+  added at most 0.6 s to a pause, so before a longer piece of speech than any
+  recorded a shorter pause already splits a request; if a provider stream
+  reported positions that do not advance, the earlier behaviour would remain;
   a word of the delegated sentence that the provider delivers out of order,
-  after the first word of something the user said more than 1.6 s later, is
-  part of that later turn and does not join the request (no recording shows
-  that order); and words of the same sentence that are still in an unfinished
-  turn when the user speaks again after such a pause (the voice model said
-  nothing in between) do not join the request either, because a turn joins a
-  request whole or not at all.
+  after the first word of something the user said after such a gap, is part of
+  that later turn and does not join the request (no recording shows that
+  order); and words of the same sentence that are still in an unfinished turn
+  when the user speaks again after such a gap (the voice model said nothing in
+  between) do not join the request either, because a turn joins a request
+  whole or not at all.
+
+- A job's end is no longer told to the operations registry of a
+  registration its session no longer has, and that registry no longer
+  replaces the session's stored operations row. Two paths take a
+  registration out of a session without unregistering it: a predecessor
+  settlement removes the registration it published for its drain, and an
+  archive removes the one it recovered. Neither closed that registration's
+  operations registry or ended its persistence worker. A job's delivery
+  routed while the registration stood kept the registry, told it the job's
+  end afterwards and was answered `Ok`, and the registry stored a snapshot
+  of its own over the session's operations row. Where the session had
+  registered again by then, the row lost what the new registration had
+  stored, and the new registration still held the wait as running, so its
+  next stored end took the job's end out of the row again: the end of an
+  awaited job was acknowledged and then lost. Both removals now seal the
+  registry before the registration leaves, which takes its persistence
+  worker's producer, and wait for that worker to end before the session
+  can register again. A caller that drops an archive's lease release or
+  terminal convergence during that wait lets the session register sooner;
+  the worker has nothing left to write by then. A sealed registry keeps
+  what it held readable, stores nothing and refuses every change of an
+  operation (see Breaking). That also holds for a registry sealed by a
+  durability reload: inside a run that the reload is tearing down, a
+  shell job call (a start, or a status, list or cancel call that has an
+  ended job's end still to apply), `mob_wait_ready` and `await_job` can
+  now be refused where they were answered. A run that goes on belongs to
+  a registration that stands, whose registry is open, so none of its
+  calls is answered differently. A delivery that meets a registry that is
+  no longer its session's is not acknowledged on that registry's word.
+  The stock delivery hosts ask the runtime for the registry of the
+  session's registration now and tell the job's end to the wait held
+  there, at most three times
+  (`JobAwaitDeliverySink::with_registration_now`, with the new
+  `SessionOperationsSource`). While the session shows no other registry, a
+  delivery routed with an unregistered registration goes on as before,
+  since an unregistered registry holds no running wait. One routed with a
+  sealed registration is left pending by that application, for one pass of
+  the delivery owner: the owner applies it again at its next pass over it,
+  through a route built then (see Changed). A registration the session has
+  by then is told the job's end. If the session still has none, the
+  delivery is acknowledged as any delivery for a session without a
+  registration is. The two removals are in the source since 0.9.0 (the
+  archive's) and 0.9.6 (the settlement's).
+
+- `meerkat-mob-mcp`: a healthy mob store is no longer quarantined by an
+  earlier load's late answer. A load of a mob's store books its result at
+  the end of its task, after the step that made the mob managed, and the
+  store's record was found by the store's path and judged by its phase
+  alone. When the mob was unloaded and its load admitted again in between,
+  the first load's result was booked against the second load's record: that
+  load was failed and the store was quarantined as `store_unavailable`,
+  with the cause
+  `the restore of this mob store ended without registering its mob`,
+  although the store was fine, and the second load's own completion was
+  then refused. One operation leads there: redefining a stopped mob
+  (`MobMcpState::mob_redefine`, which unloads its mob with no quiet time
+  and takes the next load itself) while another load of that mob, a
+  request's or the start's, has made the mob managed and has not booked its
+  result yet. The redefinition then answered
+  `MobMcpRedefineError::LoadFailed` with its new definition committed, and
+  the mob was listed as quarantined until the next lookup of it by id,
+  which re-attempts the restore and served the mob with the new definition.
+  The same booking held when the record had moved on to a re-attempt, and
+  an earlier attempt's late failure would have quarantined the store under
+  the class that failure carried (`resume_refused`, for one); no order of
+  the product is known in which an attempt fails that late. A load's or a
+  re-attempt's result is now booked only for the attempt the record
+  admitted last; an earlier attempt's result is returned to its caller and
+  changes nothing. Affected: 0.9.18 through 0.9.22. This does not bring
+  back a mob that is already quarantined this way in a running process: a
+  lookup of the mob by id re-attempts its restore, as for any store that
+  could not serve. No error code, wire shape or public type changes.
 
 - A session that had loaded a tool from the catalog (`tool_catalog_load`) is
   built again on a runtime registration that outlived its session's task.

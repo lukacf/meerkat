@@ -676,8 +676,8 @@ for await (const { event } of rt.mobHandle().subscribeAgent("assistant")) {
   `handle.queryEvents({ eventTypes: ["turn_completed"] }, ...)`. The log
   keeps its newest rows only, so ask for a complete answer at the first read
   (`{ requireComplete: true }` as the second argument) and page on from the
-  last row's `seq`. An `EventLogCursorRefusedError` means rows are missing:
-  what was summed is then a lower bound (see
+  last row's `seq`. An `EventLogCursorRefusedError` means rows are or may be
+  missing: what was summed is then a lower bound (see
   [`meta/query_events`](/api/rpc#meta%2Fquery_events)).
 
 **Missing is not zero.**

@@ -1135,8 +1135,8 @@ async for event in handle.subscribe_agent("agent-1"):
   `handle.query_events(event_types=["turn_completed"], ...)`. The log keeps
   its newest rows only, so ask for a complete answer at the first read
   (`require_complete=True`) and page on from the last row's `seq`. An
-  `EventLogCursorRefusedError` means rows are missing: what was summed is
-  then a lower bound (see
+  `EventLogCursorRefusedError` means rows are or may be missing: what was
+  summed is then a lower bound (see
   [`meta/query_events`](/api/rpc#meta%2Fquery_events)).
 
 **Missing is not zero.**

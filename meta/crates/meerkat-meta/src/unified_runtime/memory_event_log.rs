@@ -531,9 +531,10 @@ impl State {
 /// cuts to `limit`; it copies the rows it answers and no other, after it
 /// has let go of the lock, so an append does not wait for a copy. While it
 /// holds the lock it walks the rows after its cursor until `limit` rows
-/// match, comparing and copying nothing: a query that matches little walks
-/// every row held, which the limits bound and `unbounded` does not. The
-/// other filters of [`EventQuery`] are not read.
+/// match, comparing each row with the query and copying none: a query that
+/// matches little walks every row after its cursor, which the limits bound
+/// and `unbounded` does not. The other filters of [`EventQuery`] are not
+/// read.
 ///
 /// **A reader behind the rows kept.** A query whose `after_seq` is 1 or more
 /// is refused with an [`EventLogCursorRefusal`] when a row it could have

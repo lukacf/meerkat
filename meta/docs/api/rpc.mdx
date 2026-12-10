@@ -11177,9 +11177,9 @@ row's JSON: a short text delta row of about 430 bytes of JSON counts about
 1,400. A launch with `unbounded: true` keeps every row until the gateway
 stops, as every gateway before 0.9.23 did. A request reads the rows after
 its cursor until `limit` rows match, and copies only the rows it answers:
-one that selects few rows still reads every row kept, and an append waits
-while it reads. The limits bound that; `unbounded: true` does not. A
-gateway that bounds its log
+one that selects few rows still reads every row after its cursor, and an
+append waits while it reads. The limits bound that; `unbounded: true` does
+not. A gateway that bounds its log
 lists the feature capability `event_log_retention` in `meta/capabilities`;
 one that does not list it keeps every row, ignores `max_events`,
 `max_bytes`, `unbounded` and `require_complete`, and never answers `-32063`.

@@ -8369,6 +8369,107 @@ mod tests {
         Ok(())
     }
 
+    /// The tail read holds the rows it reads to a strictly falling sequence,
+    /// as the validating read holds every row of a log to a strictly rising
+    /// one. A log written again byte for byte, under a head written again
+    /// for it, still answers its last page from its end. With two
+    /// neighbouring rows of that page carrying each other's sequence, under
+    /// a head that is as current for the file, the page is not answered from
+    /// the end of the log: it is left to the validating read, which refuses
+    /// the log.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn file_event_store_tail_read_leaves_rows_out_of_sequence_to_the_validating_read()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("events");
+        let session_id = SessionId::new();
+        let store = FileEventStore::new(&root);
+        let events: Vec<_> = (0..128)
+            .map(|turn_number| AgentEvent::TurnStarted {
+                turn_number,
+                assistant_message_id: None,
+            })
+            .collect();
+        store.append(&session_id, &events).await?;
+        let head = store
+            .read_exact_event_log_head(&session_id)
+            .await?
+            .ok_or("the log has a current head")?;
+        let path = store.log_path(&session_id);
+        let mut bytes = tokio::fs::read(&path).await?;
+
+        // The log written again as it is. Its times change, so the head is
+        // written again for the file as it now stands: the same boundary and
+        // last row, the file's present identity and times.
+        tokio::fs::write(&path, &bytes).await?;
+        let mut current = head.clone();
+        current.covered_log_fingerprint =
+            FileEventStore::event_log_fingerprint_from_metadata(&std::fs::metadata(&path)?);
+        store.write_event_log_head(&session_id, current).await?;
+        let cold = FileEventStore::new(&root);
+        cold.reset_decoded_rows();
+        let page = cold.read_from_bounded(&session_id, 113, 16).await?;
+        assert_eq!(
+            page.iter().map(|row| row.seq).collect::<Vec<_>>(),
+            (113..=128).collect::<Vec<u64>>()
+        );
+        assert!(
+            cold.decoded_rows() <= 16 + 1,
+            "the page and the row before it, from the end of the rewritten log: {} of 128",
+            cold.decoded_rows()
+        );
+
+        // Rows 120 and 121 take each other's sequence in place, lengths
+        // kept. A row begins with its sequence; its stream sequence, further
+        // on in the row, stays. The last row is untouched, so the head's
+        // last row still holds.
+        let row_start = |bytes: &[u8], needle: &[u8]| {
+            bytes
+                .windows(needle.len())
+                .position(|window| window == needle)
+        };
+        let earlier_row = b"{\"seq\":120,";
+        let later_row = b"{\"seq\":121,";
+        let earlier = row_start(&bytes, earlier_row).ok_or("row 120 begins with its sequence")?;
+        let later = row_start(&bytes, later_row).ok_or("row 121 begins with its sequence")?;
+        bytes[earlier + earlier_row.len() - 2] = b'1';
+        bytes[later + later_row.len() - 2] = b'0';
+        tokio::fs::write(&path, &bytes).await?;
+        let mut current = head;
+        current.covered_log_fingerprint =
+            FileEventStore::event_log_fingerprint_from_metadata(&std::fs::metadata(&path)?);
+        store.write_event_log_head(&session_id, current).await?;
+        assert!(
+            store
+                .read_exact_event_log_head(&session_id)
+                .await?
+                .is_some(),
+            "the head is current for the changed file"
+        );
+
+        // A process that has not read the log asks for its last page. On its
+        // way back from the end the tail read meets the higher sequence
+        // after the lower one and declines; the validating read refuses the
+        // log.
+        let cold = FileEventStore::new(&root);
+        let error = match cold.read_from_bounded(&session_id, 113, 16).await {
+            Ok(page) => {
+                return Err(format!(
+                    "the last page was answered from rows out of sequence: {:?}",
+                    page.iter().map(|row| row.seq).collect::<Vec<_>>()
+                )
+                .into());
+            }
+            Err(error) => error,
+        };
+        assert!(
+            error.to_string().contains("is not strictly greater than"),
+            "the validating read refuses the log for its sequence: {error}"
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     #[cfg(unix)]
     async fn file_event_store_index_tracks_clone_and_independent_append_growth()

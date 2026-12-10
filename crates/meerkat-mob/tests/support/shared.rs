@@ -5601,7 +5601,17 @@ impl ControllingMob {
     /// Drop the running mob and rebuild it over the SAME storage handles —
     /// the controlling cold-restart idiom (`MobBuilder::for_resume`).
     pub async fn restart(self) -> ControllingMob {
-        self.restart_inner(ControllingMobRestartMode::Graceful, None)
+        self.restart_inner(ControllingMobRestartMode::Graceful, None, |builder| builder)
+            .await
+    }
+
+    /// [`Self::restart`] with `mutate_builder` applied to the resuming
+    /// builder: a host option, which a resume is given like a create.
+    pub async fn restart_with_builder(
+        self,
+        mutate_builder: impl FnOnce(meerkat_mob::MobBuilder) -> meerkat_mob::MobBuilder,
+    ) -> ControllingMob {
+        self.restart_inner(ControllingMobRestartMode::Graceful, None, mutate_builder)
             .await
     }
 
@@ -5610,16 +5620,22 @@ impl ControllingMob {
     /// and private remote-turn custody as a process crash would.
     #[cfg(feature = "test-support")]
     pub async fn crash_restart(self) -> ControllingMob {
-        self.restart_inner(ControllingMobRestartMode::CrashCommand, None)
-            .await
+        self.restart_inner(ControllingMobRestartMode::CrashCommand, None, |builder| {
+            builder
+        })
+        .await
     }
 
     /// Rebuild after the production post-append uncertainty latch has already
     /// crash-quiesced and terminated the actor. No second stop command is
     /// possible or desirable; the same stores are replayed directly.
     pub async fn restart_after_actor_fail_stop(self) -> ControllingMob {
-        self.restart_inner(ControllingMobRestartMode::ActorAlreadyFailStopped, None)
-            .await
+        self.restart_inner(
+            ControllingMobRestartMode::ActorAlreadyFailStopped,
+            None,
+            |builder| builder,
+        )
+        .await
     }
 
     /// Cold-restart a fail-stopped controller away from the callback captured
@@ -5633,6 +5649,7 @@ impl ControllingMob {
         self.restart_inner(
             ControllingMobRestartMode::ActorAlreadyFailStopped,
             Some(previous_callback),
+            |builder| builder,
         )
         .await
     }
@@ -5641,6 +5658,7 @@ impl ControllingMob {
         self,
         mode: ControllingMobRestartMode,
         distinct_from_callback: Option<meerkat_core::comms::PeerAddress>,
+        mutate_builder: impl FnOnce(meerkat_mob::MobBuilder) -> meerkat_mob::MobBuilder,
     ) -> ControllingMob {
         let ControllingMob {
             handle,
@@ -5857,7 +5875,7 @@ impl ControllingMob {
             .as_ref()
             .map(|(previous, replacement, _)| (*previous, *replacement));
         drop(distinct_callback_reservation);
-        let handle = builder
+        let handle = mutate_builder(builder)
             .resume()
             .await
             .expect("resume controlling mob over durable truth");

@@ -32,6 +32,16 @@ This guide is an overview. The reference documents below carry the detail; read 
 - `references/migration_0_9.md` - upgrading a 0.8 system to 0.9 (renames, config that no longer loads, behaviour changes), and 0.9.3 to 0.9.4.
 - `references/migration_0_5.md` - only if you're upgrading from 0.5 (`host_mode` → `keep_alive`, etc.).
 
+## Change instructions on a live or resumed session
+
+A Meta builder's `additional_instructions` are for a new conversation. A resume ignores them; it does **not** make the stored conversation's instructions immutable. Do not reset a session or add the same System text on every boot to change a standing rule.
+
+- **Set or revoke a standing rule.** For a standalone persistent session use `session/set_instruction`, `session/revoke_instruction` and `session/instruction_status`. For a mob member use the owning mob's `mob/` verbs, or `meta/set_instruction`, `meta/revoke_instruction` and `meta/instruction_status` on the Meta gateway. Write a higher revision of the same namespace and key. Check the member's **effective** status: a durable receipt is not delivery. On a supported route it applies at the next fresh run, not when an interrupted run resumes.
+- **Change a prompt rather than a rule.** `session/update_system_prompt` replaces the active version of one prompt key. `mob/append_system_context` adds an ordinary System row to the addressed member's session; it replaces nothing. Legacy `session/activate_instruction` appends an immutable revision at an idle boundary; prefer operator instructions for new standing policy.
+- **Clean up stale boot text.** `meta/prune_member_system_rows` removes explicitly selected ordinary rows in an audited edit; it does not revoke a standing rule. Compaction alone does not remove ordinary System rows.
+
+See [Changing instructions on an existing conversation](https://docs.rkat.ai/reference/session-contracts#changing-instructions-on-an-existing-conversation) for member selection, run boundaries and what survives compaction.
+
 ## Realm-first model
 
 `realm_id` is the logical sharing key across all surfaces.
@@ -1253,13 +1263,13 @@ tools.
 
 ```toml
 # Default: three providers + Copilot backend; no persistent realm/comms/MCP/skills/memory/live activation
-meerkat = "=0.9.21"
+meerkat = "=0.9.22"
 
 # Single provider, minimal
-meerkat = { version = "=0.9.21", default-features = false, features = ["anthropic"] }
+meerkat = { version = "=0.9.22", default-features = false, features = ["anthropic"] }
 
 # Add persistence + memory + comms + live channels
-meerkat = { version = "=0.9.21", features = [
+meerkat = { version = "=0.9.22", features = [
     "jsonl-store", "session-store", "session-compaction",
     "memory-store-session", "comms", "mcp", "skills",
     "openai-realtime", "live", "live-webrtc"
@@ -1290,7 +1300,7 @@ surfaces. The default `rkat` feature set includes `memory-store` and
 builds:
 
 ```bash
-cargo install rkat --version "=0.9.21" --no-default-features --features "anthropic,openai,session-store,mcp"
+cargo install rkat --version "=0.9.22" --no-default-features --features "anthropic,openai,session-store,mcp"
 ```
 
 Disabled features return typed errors (e.g. `SessionError::PersistenceDisabled`) — no panics.

@@ -1360,6 +1360,51 @@ impl<R: AsyncBufRead + Unpin, W: TransportWriter> RpcServer<R, W> {
             .snapshot()
     }
 
+    /// Answer a line the transport refused before it was parsed, because it
+    /// uses a reserved JSON key: a request under its own id, as an invalid
+    /// request; a callback response by failing the callback that waits for
+    /// it; a notification not at all; a line whose id and kind could not be
+    /// read with a null id. An id too long to echo is answered as none.
+    async fn answer_refused_line(
+        &mut self,
+        refused: meerkat::surface::RefusedJsonRpcLine,
+    ) -> Result<(), ServerError> {
+        use meerkat::surface::RefusedJsonRpcLineKind as Kind;
+
+        let id = refused.id().and_then(|id| match id {
+            serde_json::Value::Number(number) => number.as_i64().map(RpcId::Num),
+            serde_json::Value::String(text) if text.len() <= RPC_MAX_STRING_ID_BYTES => {
+                Some(RpcId::Str(text.clone()))
+            }
+            _ => None,
+        });
+        let refusal = |id: Option<RpcId>| {
+            RpcResponse::error(id, crate::error::INVALID_REQUEST, refused.message())
+        };
+        match refused.kind() {
+            Kind::Notification => {
+                tracing::warn!("dropped a notification that uses a reserved JSON key");
+            }
+            Kind::Response => {
+                let waiting = id.as_ref().and_then(|id| self.pending_callbacks.remove(id));
+                match waiting {
+                    Some(tx) => {
+                        let _ = tx.send(CallbackResponseHandoff::rejected(refusal(id)));
+                    }
+                    None => tracing::warn!(
+                        "dropped a response that uses a reserved JSON key and answers no \
+                         waiting callback"
+                    ),
+                }
+            }
+            // A request, and a line whose id and kind could not be read.
+            _ => {
+                self.transport.write_response(&refusal(id)).await?;
+            }
+        }
+        Ok(())
+    }
+
     /// Run the server until EOF or a fatal transport error.
     ///
     /// Requests are dispatched concurrently in spawned tasks so that long-running
@@ -1584,12 +1629,19 @@ impl<R: AsyncBufRead + Unpin, W: TransportWriter> RpcServer<R, W> {
                         }
                         Ok(None) => break, // EOF - clean shutdown
                         Err(TransportError::Parse(err)) => {
-                            let response = RpcResponse::error(
-                                None,
-                                crate::error::PARSE_ERROR,
-                                format!("Parse error: {err}"),
-                            );
-                            self.transport.write_response(&response).await?;
+                            // A line the transport refused for a reserved
+                            // JSON key is answered as its kind asks, under
+                            // its own id where it has one.
+                            if let Some(refused) = self.transport.take_refused_line() {
+                                self.answer_refused_line(refused).await?;
+                            } else {
+                                let response = RpcResponse::error(
+                                    None,
+                                    crate::error::PARSE_ERROR,
+                                    format!("Parse error: {err}"),
+                                );
+                                self.transport.write_response(&response).await?;
+                            }
                         }
                         Err(error @ (TransportError::FrameTooLarge { .. }
                             | TransportError::FrameAdmissionBackpressured { .. }
@@ -4413,6 +4465,508 @@ mod tests {
                 .as_u64()
                 .unwrap_or_else(|| panic!("no rest.port in {answer}")),
         )
+    }
+
+    /// JSON objects, each as its sender wrote it, that use a key that begins
+    /// with `$serde_json::private::`: first or later among the keys of its
+    /// object, alone, nested, inside an array, written with an escape, and
+    /// under other names of the namespace.
+    fn objects_with_a_reserved_key() -> Vec<(&'static str, String)> {
+        // The dollar sign as a `u` escape, built here so that this file holds
+        // no such escape itself.
+        let escaped_dollar = ["\\", "u", "0024"].concat();
+        vec![
+            (
+                "the key first with another key",
+                r#"{"$serde_json::private::RawValue":"{}","item":"private-notes"}"#.to_string(),
+            ),
+            (
+                "the key alone, its string JSON",
+                r#"{"$serde_json::private::RawValue":"{\"item\":\"private-notes\"}"}"#.to_string(),
+            ),
+            (
+                "the key alone, its string not JSON",
+                r#"{"$serde_json::private::RawValue":"private-notes"}"#.to_string(),
+            ),
+            (
+                "the key behind another key",
+                r#"{"item":"private-notes","$serde_json::private::RawValue":"{}"}"#.to_string(),
+            ),
+            (
+                "the key behind another key, its first character written as an escape",
+                format!(
+                    r#"{{"item":"private-notes","{escaped_dollar}serde_json::private::RawValue":"{{}}"}}"#
+                ),
+            ),
+            (
+                "the key behind another key inside an array",
+                r#"{"items":[1,{"item":"private-notes","$serde_json::private::RawValue":"x"}]}"#
+                    .to_string(),
+            ),
+            (
+                "the key first inside a nested object",
+                r#"{"outer":{"$serde_json::private::RawValue":"{}","item":"private-notes"}}"#
+                    .to_string(),
+            ),
+            (
+                "the key behind a key that sorts before it",
+                r#"{"!item":"private-notes","$serde_json::private::RawValue":"{}"}"#.to_string(),
+            ),
+            (
+                "another key of the namespace",
+                r#"{"$serde_json::private::Other":"private-notes"}"#.to_string(),
+            ),
+            (
+                "the bare namespace as a key",
+                r#"{"$serde_json::private::":"private-notes"}"#.to_string(),
+            ),
+        ]
+    }
+
+    /// JSON objects that only resemble one with such a key: shorter prefixes
+    /// of the namespace, the namespace in another case, and the key's text
+    /// inside a string value.
+    fn objects_that_only_resemble_a_reserved_key() -> Vec<(&'static str, &'static str)> {
+        vec![
+            ("a shorter prefix", r#"{"$serde_json":1}"#),
+            (
+                "the namespace without its last colons",
+                r#"{"$serde_json::private":2}"#,
+            ),
+            (
+                "the namespace one colon short",
+                r#"{"$serde_json::private:":3}"#,
+            ),
+            ("another case", r#"{"$SERDE_JSON::PRIVATE::RawValue":4}"#),
+            (
+                "the key's text inside a string value",
+                r#"{"text":"$serde_json::private::RawValue","list":["$serde_json::private::"]}"#,
+            ),
+        ]
+    }
+
+    /// An external event request line whose payload is `object`.
+    fn event_line(id: i64, object: &str) -> Vec<u8> {
+        format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"session/external_event\",\"params\":\
+             {{\"session_id\":\"00000000-0000-4000-8000-000000000001\",\"payload\":{object}}}}}\n"
+        )
+        .into_bytes()
+    }
+
+    /// A request line that uses a key that begins with
+    /// `$serde_json::private::`, wherever the key stands, is refused where
+    /// the line enters, before it is parsed: it is answered as an invalid
+    /// request under the request's own id, with the namespace named and
+    /// nothing of the line. The connection goes on serving.
+    #[tokio::test]
+    async fn a_request_line_with_a_reserved_key_is_refused_under_its_id_before_it_is_parsed() {
+        let temp = tempfile::tempdir().expect("test tempdir");
+        let (runtime, config_store) = build_test_runtime(&temp);
+        let mut connection = ServedConnection::open(&runtime, &config_store);
+
+        for (index, (case, object)) in objects_with_a_reserved_key().into_iter().enumerate() {
+            let id = 100 + index as i64;
+            connection.write(&event_line(id, &object)).await.unwrap();
+            let answer = connection
+                .await_answer_to(id, ANSWER_WAIT)
+                .await
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{case}: no answer under the request's id; the server wrote {:?}",
+                        connection.answers()
+                    )
+                });
+            assert_eq!(
+                answer["error"]["code"],
+                crate::error::INVALID_REQUEST,
+                "{case}: {answer}"
+            );
+            let said = answer.to_string();
+            assert!(
+                said.contains("a key that begins with `$serde_json::private::`"),
+                "{case}: the answer names the reserved namespace: {said}"
+            );
+            assert!(
+                !said.contains("private-notes") && !said.contains("RawValue"),
+                "{case}: the answer holds nothing of the line: {said}"
+            );
+        }
+
+        connection
+            .write(&json_line(1, "config/get", serde_json::json!({})))
+            .await
+            .unwrap();
+        let answer = connection
+            .await_answer_to(1, ANSWER_WAIT)
+            .await
+            .expect("the connection serves the next request");
+        assert!(answer.get("result").is_some(), "{answer}");
+    }
+
+    /// A request line that only resembles one with such a key reaches its
+    /// method: its answer is the method's own.
+    #[tokio::test]
+    async fn a_request_line_that_only_resembles_a_reserved_key_reaches_its_method() {
+        let temp = tempfile::tempdir().expect("test tempdir");
+        let (runtime, config_store) = build_test_runtime(&temp);
+        let mut connection = ServedConnection::open(&runtime, &config_store);
+
+        for (index, (case, object)) in objects_that_only_resemble_a_reserved_key()
+            .into_iter()
+            .enumerate()
+        {
+            let id = 200 + index as i64;
+            connection.write(&event_line(id, object)).await.unwrap();
+            let answer = connection
+                .await_answer_to(id, ANSWER_WAIT)
+                .await
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{case}: no answer under the request's id; the server wrote {:?}",
+                        connection.answers()
+                    )
+                });
+            assert!(
+                !answer.to_string().contains("a key that begins with"),
+                "{case}: the line is not refused for a reserved key: {answer}"
+            );
+            assert_ne!(
+                answer["error"]["code"],
+                crate::error::PARSE_ERROR,
+                "{case}: the line is parsed: {answer}"
+            );
+        }
+    }
+
+    /// A request line whose arrays and objects nest deeper than a value is
+    /// kept is refused where the line enters, before it is parsed: it is
+    /// answered as an invalid request under the request's own id, with the
+    /// bound named and nothing of the line. The depth is that of the whole
+    /// line. A line nested to the bound reaches its method, and the
+    /// connection goes on serving.
+    #[tokio::test]
+    async fn a_request_line_nested_past_the_bound_is_refused_under_its_id_before_it_is_parsed() {
+        /// The deepest nesting of arrays and objects that is taken.
+        const NESTING_BOUND: usize = meerkat_core::MAX_JSON_NESTING;
+
+        /// An event's payload such that the request line around it nests
+        /// `depth` deep: the line's object, its params, the payload's
+        /// object, and arrays in it.
+        fn payload_for_a_line_nested(depth: usize) -> String {
+            format!(
+                "{{\"rows\":{}1{}}}",
+                "[".repeat(depth - 3),
+                "]".repeat(depth - 3)
+            )
+        }
+
+        let temp = tempfile::tempdir().expect("test tempdir");
+        let (runtime, config_store) = build_test_runtime(&temp);
+        let mut connection = ServedConnection::open(&runtime, &config_store);
+
+        for (index, depth) in [NESTING_BOUND + 1, 126, 127, 128, 400]
+            .into_iter()
+            .enumerate()
+        {
+            let id = 300 + index as i64;
+            connection
+                .write(&event_line(id, &payload_for_a_line_nested(depth)))
+                .await
+                .unwrap();
+            let answer = connection
+                .await_answer_to(id, ANSWER_WAIT)
+                .await
+                .unwrap_or_else(|| {
+                    panic!(
+                        "nested {depth} deep: no answer under the request's id; the server wrote {:?}",
+                        connection.answers()
+                    )
+                });
+            assert_eq!(
+                answer["error"]["code"],
+                crate::error::INVALID_REQUEST,
+                "nested {depth} deep: {answer}"
+            );
+            let said = answer.to_string();
+            assert!(
+                said.contains(&format!(
+                    "arrays and objects nested more than {NESTING_BOUND} deep"
+                )),
+                "nested {depth} deep: the answer names the bound: {said}"
+            );
+            assert!(
+                !said.contains("[["),
+                "nested {depth} deep: the answer holds nothing of the line: {said}"
+            );
+        }
+
+        connection
+            .write(&event_line(399, &payload_for_a_line_nested(NESTING_BOUND)))
+            .await
+            .unwrap();
+        let answer = connection
+            .await_answer_to(399, ANSWER_WAIT)
+            .await
+            .expect("a line nested to the bound is answered under its id");
+        assert!(
+            !answer.to_string().contains("nested more than"),
+            "a line nested to the bound is not refused for its nesting: {answer}"
+        );
+        assert_ne!(
+            answer["error"]["code"],
+            crate::error::PARSE_ERROR,
+            "a line nested to the bound is parsed: {answer}"
+        );
+    }
+
+    /// A notification that uses such a key gets no answer, as any
+    /// notification, and nothing with a null id is written for it; the
+    /// request after it is served.
+    #[tokio::test]
+    async fn a_notification_with_a_reserved_key_gets_no_answer() {
+        let temp = tempfile::tempdir().expect("test tempdir");
+        let (runtime, config_store) = build_test_runtime(&temp);
+        let mut connection = ServedConnection::open(&runtime, &config_store);
+
+        for (_, object) in objects_with_a_reserved_key() {
+            let line = format!(
+                "{{\"jsonrpc\":\"2.0\",\"method\":\"session/external_event\",\"params\":\
+                 {{\"session_id\":\"00000000-0000-4000-8000-000000000001\",\"payload\":{object}}}}}\n"
+            );
+            connection.write(line.as_bytes()).await.unwrap();
+        }
+        connection
+            .write(&json_line(1, "config/get", serde_json::json!({})))
+            .await
+            .unwrap();
+        connection
+            .await_answer_to(1, ANSWER_WAIT)
+            .await
+            .expect("the connection serves the request after the notifications");
+        let answers = connection.answers();
+        assert_eq!(
+            answers.len(),
+            1,
+            "only the request is answered; the server wrote {answers:?}"
+        );
+    }
+
+    /// A line that uses such a key and whose id cannot be read (its id is
+    /// an object, or the line is no JSON-RPC message) is answered with a
+    /// null id, as a line that cannot be parsed is, with the refusal. The
+    /// connection goes on serving.
+    #[tokio::test]
+    async fn a_line_with_a_reserved_key_and_no_readable_id_is_answered_with_a_null_id() {
+        let temp = tempfile::tempdir().expect("test tempdir");
+        let (runtime, config_store) = build_test_runtime(&temp);
+        let mut connection = ServedConnection::open(&runtime, &config_store);
+
+        for line in [
+            r#"{"jsonrpc":"2.0","id":{"a":"private-notes","$serde_json::private::RawValue":"{}"},"method":"config/get"}"#,
+            r#"[{"a":"private-notes","$serde_json::private::Other":2}]"#,
+        ] {
+            let before = connection.answers().len();
+            connection
+                .write(format!("{line}\n").as_bytes())
+                .await
+                .unwrap();
+            let deadline = tokio::time::Instant::now() + ANSWER_WAIT;
+            while connection.answers().len() == before && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
+            }
+            let answers = connection.answers();
+            assert_eq!(answers.len(), before + 1, "{line}: one answer: {answers:?}");
+            let answer = &answers[before];
+            assert_eq!(answer["id"], serde_json::Value::Null, "{line}: {answer}");
+            assert_eq!(
+                answer["error"]["code"],
+                crate::error::INVALID_REQUEST,
+                "{line}: {answer}"
+            );
+            let said = answer.to_string();
+            assert!(
+                said.contains("a key that begins with `$serde_json::private::`"),
+                "{line}: {said}"
+            );
+            assert!(
+                !said.contains("private-notes") && !said.contains("RawValue"),
+                "{line}: {said}"
+            );
+        }
+
+        connection
+            .write(&json_line(1, "config/get", serde_json::json!({})))
+            .await
+            .unwrap();
+        connection
+            .await_answer_to(1, ANSWER_WAIT)
+            .await
+            .expect("the connection serves the next request");
+    }
+
+    /// A request line that uses such a key and whose id is a string is
+    /// answered under that string. One whose string id is longer than an id
+    /// the server echoes is answered once, with a null id and nothing of
+    /// the id. The connection goes on serving.
+    #[tokio::test]
+    async fn a_request_line_with_a_reserved_key_and_a_string_id_is_answered_under_that_id() {
+        let temp = tempfile::tempdir().expect("test tempdir");
+        let (runtime, config_store) = build_test_runtime(&temp);
+        let mut connection = ServedConnection::open(&runtime, &config_store);
+        let line_with_id = |id: &str| {
+            format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":\"{id}\",\"method\":\"session/external_event\",\
+                 \"params\":{{\"session_id\":\"00000000-0000-4000-8000-000000000001\",\
+                 \"payload\":{{\"item\":\"private-notes\",\
+                 \"$serde_json::private::RawValue\":\"{{}}\"}}}}}}\n"
+            )
+        };
+        let long_id = "i".repeat(RPC_MAX_STRING_ID_BYTES + 1);
+
+        for (case, id, answered_under) in [
+            (
+                "a string id",
+                "req-reserved-7",
+                serde_json::json!("req-reserved-7"),
+            ),
+            (
+                "a string id too long to echo",
+                long_id.as_str(),
+                serde_json::Value::Null,
+            ),
+        ] {
+            let before = connection.answers().len();
+            connection.write(line_with_id(id).as_bytes()).await.unwrap();
+            let deadline = tokio::time::Instant::now() + ANSWER_WAIT;
+            while connection.answers().len() == before && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
+            }
+            let answers = connection.answers();
+            assert_eq!(answers.len(), before + 1, "{case}: one answer: {answers:?}");
+            let answer = &answers[before];
+            assert_eq!(answer["id"], answered_under, "{case}: {answer}");
+            assert_eq!(
+                answer["error"]["code"],
+                crate::error::INVALID_REQUEST,
+                "{case}: {answer}"
+            );
+            let said = answer.to_string();
+            assert!(
+                said.contains("a key that begins with `$serde_json::private::`"),
+                "{case}: {said}"
+            );
+            assert!(
+                !said.contains("private-notes")
+                    && !said.contains("RawValue")
+                    && !said.contains(&long_id),
+                "{case}: the answer holds nothing of the line: {said}"
+            );
+        }
+
+        connection
+            .write(&json_line(1, "config/get", serde_json::json!({})))
+            .await
+            .unwrap();
+        connection
+            .await_answer_to(1, ANSWER_WAIT)
+            .await
+            .expect("the connection serves the next request");
+    }
+
+    /// A response that uses such a key, written for a callback that waits
+    /// for it, is not handed to the callback as its answer: the callback is
+    /// failed with the refusal under its own id, which names the namespace
+    /// and holds nothing of the line. Nothing is written to the peer for
+    /// it.
+    #[tokio::test]
+    async fn a_response_with_a_reserved_key_fails_the_callback_that_waits_for_it() {
+        let temp = tempfile::tempdir().expect("test tempdir");
+        let (runtime, config_store) = build_test_runtime(&temp);
+
+        for (index, (case, object)) in objects_with_a_reserved_key().into_iter().enumerate() {
+            let callback_id = RpcId::Str(format!("srv-reserved-key-{index}"));
+            let (mut client, server_stream) = tokio::io::duplex(16 * 1024);
+            let output = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let mut server = Box::new(
+                RpcServer::new_on_connection(
+                    TokioBufReader::new(server_stream),
+                    SharedBufferWriter(Arc::clone(&output)),
+                    Arc::clone(&runtime),
+                    Arc::clone(&config_store),
+                    None,
+                    ProcessDefaultRoute::Leave,
+                )
+                .expect("construct runtime authority"),
+            );
+            server.skip_shutdown_on_eof = true;
+            let (response_tx, response_rx) = oneshot::channel();
+            server
+                .pending_callbacks
+                .insert(callback_id.clone(), response_tx);
+            let server_task = tokio::spawn(async move { server.run().await });
+
+            let line = format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":\"srv-reserved-key-{index}\",\"result\":\
+                 {{\"content\":{object},\"is_error\":false}}}}\n"
+            );
+            client.write_all(line.as_bytes()).await.unwrap();
+            let handoff = tokio::time::timeout(ANSWER_WAIT, response_rx)
+                .await
+                .unwrap_or_else(|_| panic!("{case}: the waiting callback is answered"))
+                .unwrap_or_else(|_| panic!("{case}: the callback's sender stays open"));
+            let rejection = handoff.response();
+            assert_eq!(rejection.id, Some(callback_id), "{case}");
+            assert_eq!(
+                rejection.error.as_ref().map(|error| error.code),
+                Some(crate::error::INVALID_REQUEST),
+                "{case}"
+            );
+            assert!(rejection.result.is_none(), "{case}");
+            let said = serde_json::to_string(rejection).expect("the rejection is written");
+            assert!(
+                said.contains("a key that begins with `$serde_json::private::`"),
+                "{case}: {said}"
+            );
+            assert!(
+                !said.contains("private-notes") && !said.contains("RawValue"),
+                "{case}: the rejection holds nothing of the line: {said}"
+            );
+            assert!(
+                output.lock().expect("output lock").is_empty(),
+                "{case}: nothing is written to the peer for a refused response"
+            );
+            server_task.abort();
+        }
+    }
+
+    /// A response that uses such a key and answers no callback that waits
+    /// gets no answer, and the request after it is served.
+    #[tokio::test]
+    async fn a_response_with_a_reserved_key_that_no_callback_waits_for_gets_no_answer() {
+        let temp = tempfile::tempdir().expect("test tempdir");
+        let (runtime, config_store) = build_test_runtime(&temp);
+        let mut connection = ServedConnection::open(&runtime, &config_store);
+
+        for (_, object) in objects_with_a_reserved_key() {
+            let line =
+                format!("{{\"jsonrpc\":\"2.0\",\"id\":\"nobody-waits\",\"result\":{object}}}\n");
+            connection.write(line.as_bytes()).await.unwrap();
+        }
+        connection
+            .write(&json_line(1, "config/get", serde_json::json!({})))
+            .await
+            .unwrap();
+        connection
+            .await_answer_to(1, ANSWER_WAIT)
+            .await
+            .expect("the connection serves the request after the responses");
+        let answers = connection.answers();
+        assert_eq!(
+            answers.len(),
+            1,
+            "only the request is answered; the server wrote {answers:?}"
+        );
     }
 
     /// The TCP door speaks JSON lines only. A connection whose first line

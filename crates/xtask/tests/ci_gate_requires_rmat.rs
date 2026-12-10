@@ -988,8 +988,16 @@ fn cargo_diagnostic_workflow_preserves_the_full_gate_set() {
         tlc_audits
             .get("timeout-minutes")
             .and_then(serde_json::Value::as_u64),
-        Some(30),
-        "a TLC shard times out at 30 minutes, as in ci.yml"
+        Some(60),
+        "a TLC shard times out at 60 minutes, as in ci.yml"
+    );
+    assert_eq!(
+        tlc_audits
+            .get("env")
+            .and_then(|env| env.get("TLC_RUN_CAP_SECS"))
+            .and_then(serde_json::Value::as_str),
+        Some("1800"),
+        "cargo.yml's tlc-audits job has ci.yml's per-run TLC cap for the same shards"
     );
     let tlc_audits_text = job_step_text(tlc_audits);
     for required in [
@@ -1328,12 +1336,12 @@ fn nightly_exclusivity_runs_real_controls_with_its_own_budget() {
         ),
         (
             "mob",
-            65,
+            70,
             1,
-            19.25 + 100.0 + 100.0 + 75.0 + 75.0 + 75.0 + 100.0,
+            19.25 + 100.0 + 100.0 + 75.0 + 75.0 + 75.0 + 100.0 + 50.0 + 50.0 + 25.0,
         ),
         ("workgraph", 100, 1, 889.06 + 300.0),
-        ("session_document", 80, 1, 709.41 + 145.0),
+        ("session_document", 80, 1, 709.41 + 145.0 + 10.0),
         ("remaining", 135, 25, 2012.59 + 10.0 + 15.0),
     ];
     assert_eq!(groups.len(), expected.len());
@@ -1511,6 +1519,7 @@ if [ "$FAIL_TLC" = 1 ]; then exit 43; fi
         .as_array()
         .expect("groups");
     let mut semantic_calls = 0;
+    let mut structural_enum_calls = 0;
     let mut oom_calls = 0;
     let mut claim_calls = 0;
     let mut kickoff_calls = 0;
@@ -1523,6 +1532,7 @@ if [ "$FAIL_TLC" = 1 ]; then exit 43; fi
     let mut live_token_calls = 0;
     let mut run_start_calls = 0;
     let mut handoff_calls = 0;
+    let mut finite_approval_calls = 0;
     let mut declared_calls = 0;
     for group in groups {
         let name = group["group"].as_str().expect("group name");
@@ -1539,6 +1549,11 @@ if [ "$FAIL_TLC" = 1 ]; then exit 43; fi
         let semantic = calls
             .matches("--test artifacts_semantic_model exclusivity_")
             .count();
+        let structural_enums = calls
+            .matches("--test structural_enum_domains structural_enum_domains_preserve_values_and_reject_marker_erasure")
+            .count();
+        assert_eq!(structural_enums, usize::from(name == "session_document"));
+        structural_enum_calls += structural_enums;
         let oom = calls
             .matches("--lib exclusivity_tlc_oom_is_a_visible_failure")
             .count();
@@ -1595,6 +1610,11 @@ if [ "$FAIL_TLC" = 1 ]; then exit 43; fi
         let handoffs = calls.matches("--lib routing_handoff_tlc_controls").count();
         assert_eq!(handoffs, usize::from(name == "meerkat"));
         handoff_calls += handoffs;
+        let finite_approvals = calls
+            .matches("--lib finite_switch_approval_tlc_controls")
+            .count();
+        assert_eq!(finite_approvals, usize::from(name == "meerkat"));
+        finite_approval_calls += finite_approvals;
         let declared = calls
             .matches("--lib work_declared_release_tlc_controls")
             .count();
@@ -1625,13 +1645,16 @@ if [ "$FAIL_TLC" = 1 ]; then exit 43; fi
     );
     assert_eq!(live_token_calls, 1);
     assert_eq!(submit_rejection_calls, 1);
+    assert_eq!(finite_approval_calls, 1);
+    assert_eq!(structural_enum_calls, 1);
     let all = run("", "", false);
     assert!(all.contains("--all"));
-    assert_eq!(all.matches("nextest run").count(), 14);
+    assert_eq!(all.matches("nextest run").count(), 16);
     run("meerkat", "meerkat_rotation_witness_tlc_controls", false);
     run("meerkat", "recovery_cancellation_tlc_controls", false);
     run("meerkat", "image_terminal_tlc_controls", false);
     run("meerkat", "image_admission_tlc_controls", false);
+    run("meerkat", "finite_switch_approval_tlc_controls", false);
     run("meerkat", "live_token_tlc_controls", false);
     run("meerkat", "run_start_release_tlc_controls", false);
     run("meerkat", "routing_handoff_tlc_controls", false);
@@ -1643,6 +1666,9 @@ if [ "$FAIL_TLC" = 1 ]; then exit 43; fi
     run("workgraph", "workgraph_claim_witness_tlc_controls", false);
     assert!(!run("workgraph", "", true).contains("nextest run"));
     let failed = run("session_document", "artifacts_semantic_model", false);
+    assert!(!failed.contains("structural_enum_domains"));
+    assert!(!failed.contains("exclusivity_tlc_oom_is_a_visible_failure"));
+    let failed = run("session_document", "structural_enum_domains", false);
     assert!(!failed.contains("exclusivity_tlc_oom_is_a_visible_failure"));
     run(
         "session_document",
@@ -1847,8 +1873,15 @@ fn ci_runs_the_bounded_tlc_audits_on_machine_authority_changes() {
     assert_eq!(
         job.get("timeout-minutes")
             .and_then(serde_json::Value::as_u64),
-        Some(30),
-        "a TLC shard times out at 30 minutes: a shard (audits-r) has run past 20 hosted"
+        Some(60),
+        "a TLC shard times out at 60 minutes: a shard (audits-az) needs about 35 hosted"
+    );
+    assert_eq!(
+        job.get("env")
+            .and_then(|env| env.get("TLC_RUN_CAP_SECS"))
+            .and_then(serde_json::Value::as_str),
+        Some("1800"),
+        "one TLC run of an audit shard is capped at 1800 s: the largest control of audits-az needs 12 to 15 minutes hosted"
     );
     let job_text = job_step_text(job);
     for required in [
@@ -2098,6 +2131,56 @@ fn nightly_placed_kickoff_custody_controls_run_only_in_mob_group() {
         control["run"].as_str(),
         Some(
             "./scripts/repo-cargo nextest run -p xtask --features machine-authority --lib mob_placed_kickoff_custody_ --no-tests=fail --test-threads=1"
+        )
+    );
+    assert_eq!(
+        control["env"]["JAVA_TOOL_OPTIONS"].as_str(),
+        Some("${{ env.JAVA_TOOL_OPTIONS }} -Djava.io.tmpdir=${{ runner.temp }}")
+    );
+}
+
+#[test]
+fn nightly_mob_binding_helper_controls_run_only_in_mob_group() {
+    let doc = read_workflow(&workflow_yml_path("nightly.yml"));
+    let job = &doc["jobs"]["machine-verify-exclusivity"];
+    let steps = job["steps"].as_array().expect("steps");
+    let controls: Vec<_> = steps
+        .iter()
+        .filter(|step| step["name"].as_str() == Some("Mob binding helper conformance controls"))
+        .collect();
+    assert_eq!(controls.len(), 1);
+    let control = controls[0];
+    assert_eq!(control["if"].as_str(), Some("${{ matrix.group == 'mob' }}"));
+    assert!(control.get("continue-on-error").is_none());
+    assert_eq!(
+        control["run"].as_str(),
+        Some(
+            "./scripts/repo-cargo nextest run -p xtask --features machine-authority --lib mob_binding_helpers_tlc_controls --no-tests=fail --test-threads=1"
+        )
+    );
+    assert_eq!(
+        control["env"]["JAVA_TOOL_OPTIONS"].as_str(),
+        Some("${{ env.JAVA_TOOL_OPTIONS }} -Djava.io.tmpdir=${{ runner.temp }}")
+    );
+}
+
+#[test]
+fn nightly_host_generation_recovery_controls_run_only_in_mob_group() {
+    let doc = read_workflow(&workflow_yml_path("nightly.yml"));
+    let job = &doc["jobs"]["machine-verify-exclusivity"];
+    let steps = job["steps"].as_array().expect("steps");
+    let controls: Vec<_> = steps
+        .iter()
+        .filter(|step| step["name"].as_str() == Some("Host-generation recovery controls"))
+        .collect();
+    assert_eq!(controls.len(), 1);
+    let control = controls[0];
+    assert_eq!(control["if"].as_str(), Some("${{ matrix.group == 'mob' }}"));
+    assert!(control.get("continue-on-error").is_none());
+    assert_eq!(
+        control["run"].as_str(),
+        Some(
+            "./scripts/repo-cargo nextest run -p xtask --features machine-authority --lib mob_generation_recovery_ --no-tests=fail --test-threads=1"
         )
     );
     assert_eq!(

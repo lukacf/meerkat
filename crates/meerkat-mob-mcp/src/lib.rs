@@ -25858,12 +25858,28 @@ mod tests {
         // one answer.
         let logged = |error: MobError, view: &DestroyMemberView| {
             let log = CapturedLog::default();
-            let subscriber = tracing_subscriber::fmt()
-                .with_max_level(tracing::Level::WARN)
-                .with_ansi(false)
-                .with_writer(log.clone())
-                .finish();
-            let answered = tracing::subscriber::with_default(subscriber, || {
+            let subscriber = || {
+                tracing_subscriber::fmt()
+                    .with_max_level(tracing::Level::WARN)
+                    .with_ansi(false)
+                    .with_writer(log.clone())
+                    .finish()
+            };
+            // Keep registration interested when another test thread without
+            // a subscriber reaches this callsite first.
+            let _callsite_anchor = tracing::Dispatch::new(subscriber());
+            let answered = tracing::subscriber::with_default(subscriber(), || {
+                // Register the real warning from an unsubscribed thread
+                // before this capture's call, as a parallel row can do.
+                std::thread::spawn(|| {
+                    let _ = destroy_refusal_for_caller(
+                        &MobId::from("unsubscribed-destroy"),
+                        MobError::Internal("another row's refusal".into()),
+                        &DestroyMemberView::of_agent(Vec::new(), BTreeSet::new()),
+                    );
+                })
+                .join()
+                .expect("the unsubscribed destroy refusal completes");
                 destroy_refusal_for_caller(&mob_id, error, view)
             });
             (answered, log.text())
@@ -38349,10 +38365,17 @@ mod tests {
             .await
             .expect("create explicit mob");
         let storage_path = destroy_test_storage_path(root.path(), &mob_id);
+        // The handle is taken through a command the mob's actor answered.
+        // The actor reads the store on its own while it starts (it scans the
+        // mob's identity intents, through the same read-only door) and takes
+        // no command before that scan returned. Were that scan the read that
+        // takes the park below, no command of the destroy would be answered,
+        // the hook would never be called a second time, and nothing would
+        // release the park.
         let events = state
-            .handle_for(&mob_id)
+            .admitted_handle_for(&mob_id, ControlScope::List)
             .await
-            .expect("mob handle")
+            .expect("mob handle, once the mob's actor answers")
             .events();
 
         // The next store read of the database parks with its connection
@@ -38393,9 +38416,15 @@ mod tests {
 
         // The released read may still be returning when the cleanup's bounded
         // retries end; the same caller's retry continues the cleanup then.
+        // Each destroy is bounded: one whose commands the mob's actor never
+        // takes would otherwise wait without end, since only the destroy's
+        // own cleanup calls the hook that releases the park.
         let deadline = Instant::now() + Duration::from_mins(1);
         let report = loop {
-            match state.mob_destroy(&mob_id).await {
+            let answered = tokio::time::timeout(HANG_GUARD, state.mob_destroy(&mob_id))
+                .await
+                .expect("the destroy answers while a store read of its mob is parked");
+            match answered {
                 Ok(report) => break report,
                 Err(MobMcpDestroyError::Incomplete { report }) if Instant::now() < deadline => {
                     assert!(
@@ -39881,12 +39910,29 @@ mod tests {
         let temporary = MobId::from("council--seats-nobody");
         let logged = |error: &MobError| {
             let log = CapturedLog::default();
-            let subscriber = tracing_subscriber::fmt()
-                .with_max_level(tracing::Level::WARN)
-                .with_ansi(false)
-                .with_writer(log.clone())
-                .finish();
-            let detail = tracing::subscriber::with_default(subscriber, || {
+            let subscriber = || {
+                tracing_subscriber::fmt()
+                    .with_max_level(tracing::Level::WARN)
+                    .with_ansi(false)
+                    .with_writer(log.clone())
+                    .finish()
+            };
+            // Keep registration interested when another test thread without
+            // a subscriber reaches this callsite first.
+            let _callsite_anchor = tracing::Dispatch::new(subscriber());
+            let detail = tracing::subscriber::with_default(subscriber(), || {
+                // Use the same warning on another thread while this capture
+                // is installed, without sharing its subscriber or its log.
+                std::thread::spawn(|| {
+                    let _ = creation_detail(
+                        &MobId::from("unsubscribed-council"),
+                        &MobError::ProvenanceUnavailable {
+                            mob_id: Some(MobId::from("another-row")),
+                        },
+                    );
+                })
+                .join()
+                .expect("the unsubscribed creation refusal completes");
                 creation_detail(&temporary, error)
             });
             (detail, log.text())
@@ -40610,13 +40656,18 @@ mod tests {
         // refusal answered whole writes nothing.
         let logged = |has_audience: bool, error: MobError| {
             let log = CapturedLog::default();
-            let subscriber = tracing_subscriber::fmt()
-                .with_max_level(tracing::Level::WARN)
-                .with_ansi(false)
-                .with_writer(log.clone())
-                .finish();
+            let subscriber = || {
+                tracing_subscriber::fmt()
+                    .with_max_level(tracing::Level::WARN)
+                    .with_ansi(false)
+                    .with_writer(log.clone())
+                    .finish()
+            };
+            // Keep registration interested when another test thread without
+            // a subscriber reaches this callsite first.
+            let _callsite_anchor = tracing::Dispatch::new(subscriber());
             let answered =
-                tracing::subscriber::with_default(subscriber, || answer(has_audience, error));
+                tracing::subscriber::with_default(subscriber(), || answer(has_audience, error));
             (answered, log.text())
         };
         let free_text = || MobError::Internal("restore of member other-worker failed".into());
@@ -46735,6 +46786,55 @@ mod tests {
                 .collect()
         }
 
+        /// Start a task and acknowledge its first pending poll. Poll without
+        /// Tokio's cooperative budget so an exhausted budget cannot stand in
+        /// for the wait the row is arranging.
+        async fn pending_task<T: Send + 'static>(
+            future: impl std::future::Future<Output = T> + Send + 'static,
+            what: &'static str,
+        ) -> tokio::task::JoinHandle<T> {
+            let (polled, pending) = tokio::sync::oneshot::channel();
+            let task = tokio::spawn(async move {
+                tokio::pin!(future);
+                let first = tokio::task::unconstrained(std::future::poll_fn(|cx| {
+                    std::task::Poll::Ready(std::future::Future::poll(future.as_mut(), cx))
+                }))
+                .await;
+                assert!(first.is_pending(), "{what} waits");
+                polled.send(()).expect("the row waits for the pending poll");
+                future.await
+            });
+            at_once(pending, "the task's first poll")
+                .await
+                .expect("the task reached its wait");
+            task
+        }
+
+        /// Finish the census, then observe a pending poll of each lookup
+        /// before serving the launch. A separate waiter below observes the
+        /// launch gate itself; a lookup can also wait on the set's locks.
+        async fn lookups_pending_before_launch(
+            state: &Arc<MobMcpState>,
+            mob_id: &MobId,
+            count: usize,
+        ) -> Vec<tokio::task::JoinHandle<Result<MobState, MobError>>> {
+            state.ensure_restored().await.expect("the census finishes");
+            assert_eq!(state.launch_serve_awaited().await.as_ref(), Some(mob_id));
+            let mut held = Vec::new();
+            for _ in 0..count {
+                let state = Arc::clone(state);
+                let mob_id = mob_id.clone();
+                held.push(
+                    pending_task(
+                        async move { state.mob_status(&mob_id).await },
+                        "a lookup before the launch's serve",
+                    )
+                    .await,
+                );
+            }
+            held
+        }
+
         /// Give the tasks time to run, then check that none has answered.
         async fn all_still_wait<T>(tasks: &[tokio::task::JoinHandle<T>], why: &str) {
             tokio::time::sleep(Duration::from_millis(500)).await;
@@ -46766,9 +46866,16 @@ mod tests {
             );
         }
 
-        /// The answer of a task that must end now.
+        /// Wait for work the row started, with the library's hang guard.
+        async fn eventually<T>(call: impl std::future::Future<Output = T>, what: &str) -> T {
+            tokio::time::timeout(HANG_GUARD, call)
+                .await
+                .unwrap_or_else(|_| panic!("timed out waiting for {what} to complete"))
+        }
+
+        /// The answer of a task whose work must complete.
         async fn answer_of<T>(task: tokio::task::JoinHandle<T>) -> T {
-            tokio::time::timeout(Duration::from_mins(1), task)
+            tokio::time::timeout(HANG_GUARD, task)
                 .await
                 .expect("the task ends")
                 .expect("the task")
@@ -49546,14 +49653,24 @@ mod tests {
                 MobRestorePolicy::Eager,
             );
             let launch = MobId::from(LAUNCH);
-            let held = lookups(&state, &launch, 4);
-            all_still_wait(
-                &held,
-                "a lookup of the default mob waits for the launch's serve",
-            )
-            .await;
+            let held = lookups_pending_before_launch(&state, &launch, 4).await;
+            // Observe the gate itself separately from a released lookup's
+            // store reload and actor status query.
+            let released = {
+                let state = Arc::clone(&state);
+                let launch = launch.clone();
+                pending_task(
+                    async move { state.hosted.await_launch_wait_end(&launch).await },
+                    "the launch gate before the serve",
+                )
+                .await
+            };
             still_awaits_its_serve(LAUNCH, &state, &composition).await;
 
+            assert!(
+                held.iter().all(|lookup| !lookup.is_finished()),
+                "all lookups stay held until the launch's first serve"
+            );
             composition
                 .panic_once
                 .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -49566,19 +49683,26 @@ mod tests {
                         .map(|served| served.created)
                 })
             };
-            let ended = tokio::time::timeout(Duration::from_mins(1), serve)
+            let ended = tokio::time::timeout(HANG_GUARD, serve)
                 .await
                 .expect("the serve ends");
             assert!(
-                !matches!(ended, Ok(Ok(_))),
-                "the serve whose build panicked served no mob: {ended:?}"
+                ended.as_ref().is_err_and(tokio::task::JoinError::is_panic),
+                "the serve ends with the composition's panic: {ended:?}"
             );
+            assert!(state.launch_serve_awaited().await.is_none());
+            eventually(released, "the registered launch waiter")
+                .await
+                .expect("the launch waiter was woken");
             // The lookups are released and read the set as it is. The load
             // the serve abandoned left its store without an outcome: a
             // lookup answers that store's typed quarantine, or the mob once
             // a lookup's own attempt has loaded it.
             for lookup in held {
-                match answer_of(lookup).await {
+                match eventually(lookup, "a lookup after the launch gate opened")
+                    .await
+                    .expect("the lookup task")
+                {
                     Ok(phase) => assert_eq!(phase, MobState::Running),
                     Err(answer) => assert_eq!(
                         quarantine_data(&answer)["kind"],
@@ -49623,12 +49747,18 @@ mod tests {
                 ))
                 .expect("the default mob is declared once")
                 .into_shared();
-            let held = lookups(&state, &launch, 4);
-            all_still_wait(
-                &held,
-                "a lookup of the default mob waits for the launch's serve",
-            )
-            .await;
+            let held = lookups_pending_before_launch(&state, &launch, 4).await;
+            // Observe the gate itself separately from a released lookup's
+            // store reload and actor status query.
+            let released = {
+                let state = Arc::clone(&state);
+                let launch = launch.clone();
+                pending_task(
+                    async move { state.hosted.await_launch_wait_end(&launch).await },
+                    "the launch gate before the serve",
+                )
+                .await
+            };
 
             // The serve is held before its body, and its caller goes away.
             let hold = Arc::new(InsertHold::default());
@@ -49646,27 +49776,25 @@ mod tests {
                     let _ = state.serve_default_mob(explicit_definition(LAUNCH)).await;
                 })
             };
-            tokio::time::timeout(Duration::from_secs(30), async {
-                while !hold.reached.load(std::sync::atomic::Ordering::SeqCst) {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            })
-            .await
-            .expect("the serve reaches its body");
+            hold_reached(&hold, "the serve reaches its body").await;
             caller.abort();
             let _ = caller.await;
-            all_still_wait(
-                &held,
-                "the wait goes on while the serve, which nobody waits for any more, has not ended",
-            )
-            .await;
+            assert_eq!(state.launch_serve_awaited().await, Some(launch.clone()));
+            assert!(
+                !released.is_finished() && held.iter().all(|lookup| !lookup.is_finished()),
+                "the registered waiters stay held while the dropped caller's serve is parked"
+            );
 
             // The serve goes on without its caller and ends the wait.
             hold.release.notify_one();
+            eventually(released, "the registered launch waiter")
+                .await
+                .expect("the launch waiter was woken");
             for lookup in held {
                 assert_eq!(
-                    answer_of(lookup)
+                    eventually(lookup, "a lookup after the launch gate opened")
                         .await
+                        .expect("the lookup task")
                         .expect("a held lookup is served once the dropped serve has ended"),
                     MobState::Running
                 );

@@ -5819,6 +5819,19 @@ GuardEnabled_RevokeHost(host_id, binding_generation) ==
     /\ (IF ((IF (host_id \in DOMAIN host_binding_generations) THEN Some((IF host_id \in DOMAIN host_binding_generations THEN host_binding_generations[host_id] ELSE 0)) ELSE None) = Some(binding_generation)) THEN TRUE ELSE ((IF (host_id \in DOMAIN replacement_host_binding_generations) THEN Some((IF host_id \in DOMAIN replacement_host_binding_generations THEN replacement_host_binding_generations[host_id] ELSE 0)) ELSE None) = Some(binding_generation)))
     /\ mob_machine_placed_kickoff_custody_absent_for_host(pending_placed_kickoff_outcomes, resolved_placed_kickoff_outcomes, host_id)
 
+GuardEnabled_RevokeHostNotRunningStopped(host_id, binding_generation) ==
+    /\ phase = "Stopped"
+    /\ (IF ((host_id \in DOMAIN host_bind_phase) = TRUE) THEN TRUE ELSE ((host_id \in DOMAIN replacement_host_bind_endpoints) = TRUE))
+    /\ (IF ((IF (host_id \in DOMAIN host_binding_generations) THEN Some((IF host_id \in DOMAIN host_binding_generations THEN host_binding_generations[host_id] ELSE 0)) ELSE None) = Some(binding_generation)) THEN TRUE ELSE ((IF (host_id \in DOMAIN replacement_host_binding_generations) THEN Some((IF host_id \in DOMAIN replacement_host_binding_generations THEN replacement_host_binding_generations[host_id] ELSE 0)) ELSE None) = Some(binding_generation)))
+    /\ mob_machine_placed_kickoff_custody_absent_for_host(pending_placed_kickoff_outcomes, resolved_placed_kickoff_outcomes, host_id)
+
+GuardEnabled_RevokeHostNotRunningCompleted(host_id, binding_generation) ==
+    /\ phase = "Completed"
+    /\ (destroy_admitted = TRUE)
+    /\ (IF ((host_id \in DOMAIN host_bind_phase) = TRUE) THEN TRUE ELSE ((host_id \in DOMAIN replacement_host_bind_endpoints) = TRUE))
+    /\ (IF ((IF (host_id \in DOMAIN host_binding_generations) THEN Some((IF host_id \in DOMAIN host_binding_generations THEN host_binding_generations[host_id] ELSE 0)) ELSE None) = Some(binding_generation)) THEN TRUE ELSE ((IF (host_id \in DOMAIN replacement_host_binding_generations) THEN Some((IF host_id \in DOMAIN replacement_host_binding_generations THEN replacement_host_binding_generations[host_id] ELSE 0)) ELSE None) = Some(binding_generation)))
+    /\ mob_machine_placed_kickoff_custody_absent_for_host(pending_placed_kickoff_outcomes, resolved_placed_kickoff_outcomes, host_id)
+
 GuardEnabled_RecoverOrdinaryHostBindRequestRunning(host_id, binding_generation, replacement) ==
     /\ phase = "Running"
     /\ (replacement = FALSE)
@@ -5911,25 +5924,21 @@ GuardEnabled_RecoverHostBindingDestroyed(host_id, binding_generation) ==
     /\ ((host_id \in DOMAIN host_bind_phase) = FALSE)
     /\ ((IF ((host_id \in DOMAIN host_binding_generation_highwater) = FALSE) THEN TRUE ELSE (host_id \in DOMAIN host_binding_generation_highwater)) /\ (IF ((host_id \in DOMAIN host_binding_generation_highwater) = FALSE) THEN TRUE ELSE (binding_generation >= (host_binding_generation_highwater)[host_id])))
 
-GuardEnabled_RecoverHostBindingGenerationHighwaterRunning(host_id, binding_generation) ==
+GuardEnabled_RecoverHostBindingGenerationHighwaterRunning(binding_generation) ==
     /\ phase = "Running"
     /\ (binding_generation > 0)
-    /\ ((IF ((host_id \in DOMAIN host_binding_generation_highwater) = FALSE) THEN TRUE ELSE (host_id \in DOMAIN host_binding_generation_highwater)) /\ (IF ((host_id \in DOMAIN host_binding_generation_highwater) = FALSE) THEN TRUE ELSE (binding_generation >= (host_binding_generation_highwater)[host_id])))
 
-GuardEnabled_RecoverHostBindingGenerationHighwaterStopped(host_id, binding_generation) ==
+GuardEnabled_RecoverHostBindingGenerationHighwaterStopped(binding_generation) ==
     /\ phase = "Stopped"
     /\ (binding_generation > 0)
-    /\ ((IF ((host_id \in DOMAIN host_binding_generation_highwater) = FALSE) THEN TRUE ELSE (host_id \in DOMAIN host_binding_generation_highwater)) /\ (IF ((host_id \in DOMAIN host_binding_generation_highwater) = FALSE) THEN TRUE ELSE (binding_generation >= (host_binding_generation_highwater)[host_id])))
 
-GuardEnabled_RecoverHostBindingGenerationHighwaterCompleted(host_id, binding_generation) ==
+GuardEnabled_RecoverHostBindingGenerationHighwaterCompleted(binding_generation) ==
     /\ phase = "Completed"
     /\ (binding_generation > 0)
-    /\ ((IF ((host_id \in DOMAIN host_binding_generation_highwater) = FALSE) THEN TRUE ELSE (host_id \in DOMAIN host_binding_generation_highwater)) /\ (IF ((host_id \in DOMAIN host_binding_generation_highwater) = FALSE) THEN TRUE ELSE (binding_generation >= (host_binding_generation_highwater)[host_id])))
 
-GuardEnabled_RecoverHostBindingGenerationHighwaterDestroyed(host_id, binding_generation) ==
+GuardEnabled_RecoverHostBindingGenerationHighwaterDestroyed(binding_generation) ==
     /\ phase = "Destroyed"
     /\ (binding_generation > 0)
-    /\ ((IF ((host_id \in DOMAIN host_binding_generation_highwater) = FALSE) THEN TRUE ELSE (host_id \in DOMAIN host_binding_generation_highwater)) /\ (IF ((host_id \in DOMAIN host_binding_generation_highwater) = FALSE) THEN TRUE ELSE (binding_generation >= (host_binding_generation_highwater)[host_id])))
 
 GuardEnabled_RecoverConfirmedHostBindingRevocationRunning(binding_generation) ==
     /\ phase = "Running"
@@ -19732,6 +19741,14 @@ Checked_RevokeHost(host_id, binding_generation) ==
     /\ RevokeHost(host_id, binding_generation)
     /\ ambiguous_transition' = FALSE
 
+Checked_RevokeHostNotRunningStopped(host_id, binding_generation) ==
+    /\ RevokeHostNotRunningStopped(host_id, binding_generation)
+    /\ ambiguous_transition' = FALSE
+
+Checked_RevokeHostNotRunningCompleted(host_id, binding_generation) ==
+    /\ RevokeHostNotRunningCompleted(host_id, binding_generation)
+    /\ ambiguous_transition' = FALSE
+
 Checked_RecoverOrdinaryHostBindRequestRunning(host_id, expected_endpoint, binding_generation, replacement) ==
     /\ GuardEnabled_RecoverOrdinaryHostBindRequestRunning(host_id, binding_generation, replacement)
     /\ IF ((GuardEnabled_RecoverReplacementHostBindRequestRunning(host_id, binding_generation, replacement)))
@@ -29224,6 +29241,8 @@ ExclusivityNext ==
     \/ (phase = "Running") /\ \E host_id \in HostIdValues : \E epoch \in 0..2 : \E binding_generation \in 0..2 : \E protocol_min \in 0..2 : \E protocol_max \in 0..2 : \E engine_version \in StringValues : \E durable_sessions \in BOOLEAN : \E autonomous_members \in BOOLEAN : \E hard_cancel_member \in BOOLEAN : \E tracked_input_cancel \in BOOLEAN : \E memory_store \in BOOLEAN : \E mcp \in BOOLEAN : \E resolvable_providers \in SetOfStringValues : \E approval_forwarding \in BOOLEAN : \E live_endpoint \in OptionLiveWsEndpointUrlValues : Checked_HostRebound(host_id, epoch, binding_generation, protocol_min, protocol_max, engine_version, durable_sessions, autonomous_members, hard_cancel_member, tracked_input_cancel, memory_store, mcp, resolvable_providers, approval_forwarding, live_endpoint)
     \/ (phase = "Running") /\ \E host_id \in HostIdValues : \E epoch \in 0..2 : \E binding_generation \in 0..2 : \E protocol_min \in 0..2 : \E protocol_max \in 0..2 : \E engine_version \in StringValues : \E durable_sessions \in BOOLEAN : \E autonomous_members \in BOOLEAN : \E hard_cancel_member \in BOOLEAN : \E tracked_input_cancel \in BOOLEAN : \E memory_store \in BOOLEAN : \E mcp \in BOOLEAN : \E resolvable_providers \in SetOfStringValues : \E approval_forwarding \in BOOLEAN : \E live_endpoint \in OptionLiveWsEndpointUrlValues : Checked_RefreshHostCapabilities(host_id, epoch, binding_generation, protocol_min, protocol_max, engine_version, durable_sessions, autonomous_members, hard_cancel_member, tracked_input_cancel, memory_store, mcp, resolvable_providers, approval_forwarding, live_endpoint)
     \/ (phase = "Running") /\ \E host_id \in HostIdValues : \E binding_generation \in 0..2 : Checked_RevokeHost(host_id, binding_generation)
+    \/ (phase = "Stopped") /\ \E host_id \in HostIdValues : \E binding_generation \in 0..2 : Checked_RevokeHostNotRunningStopped(host_id, binding_generation)
+    \/ (phase = "Completed") /\ \E host_id \in HostIdValues : \E binding_generation \in 0..2 : Checked_RevokeHostNotRunningCompleted(host_id, binding_generation)
     \/ (phase = "Running") /\ \E host_id \in HostIdValues : \E expected_endpoint \in PeerAddressValues : \E binding_generation \in 0..2 : Checked_RecoverOrdinaryHostBindRequestRunning(host_id, expected_endpoint, binding_generation, FALSE)
     \/ (phase = "Stopped") /\ \E host_id \in HostIdValues : \E expected_endpoint \in PeerAddressValues : \E binding_generation \in 0..2 : Checked_RecoverOrdinaryHostBindRequestStopped(host_id, expected_endpoint, binding_generation, FALSE)
     \/ (phase = "Completed") /\ \E host_id \in HostIdValues : \E expected_endpoint \in PeerAddressValues : \E binding_generation \in 0..2 : Checked_RecoverOrdinaryHostBindRequestCompleted(host_id, expected_endpoint, binding_generation, FALSE)

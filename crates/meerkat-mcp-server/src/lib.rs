@@ -3619,6 +3619,19 @@ pub async fn handle_tools_call_with_notifier(
     notifier: Option<EventNotifier>,
     request_context: Option<RequestContext>,
 ) -> Result<Value, ToolCallError> {
+    // Arguments that use a key the JSON layer reserves for itself, or that
+    // nest deeper than a value is kept, are refused where the call enters,
+    // whatever the tool: a value with such a key is not read back as it was
+    // written, a value nested near the depth the layer reads is kept in a
+    // document that cannot be read back, and a call's arguments carry
+    // values the server keeps (an app context, an output schema, a tool
+    // definition's schema, a schedule's payload).
+    if let Some(found) = meerkat_core::JsonEntryFault::in_json_value(arguments) {
+        return Err(ToolCallError::invalid_params(format!(
+            "Invalid arguments: the arguments use {found}; the call was not run"
+        )));
+    }
+
     #[cfg(feature = "mob")]
     if meerkat_mob_mcp::public_tool_names().contains(&tool_name) {
         let payload =
@@ -4280,8 +4293,9 @@ impl LaunchingConfigEntry {
 /// does not say which program it runs.
 ///
 /// Every section of the document, every field of the three sections that
-/// hold a launching entry, and every transport and hook runtime is named
-/// here with no rest pattern and no wildcard arm: a new section, field,
+/// hold a launching entry (the skills section's in
+/// [`HostAdministeredSkills::of`]), and every transport and hook runtime is
+/// named with no rest pattern and no wildcard arm: a new section, field,
 /// transport or runtime does not compile until it is placed as launching or
 /// not.
 fn added_or_changed_launching_entry(
@@ -4290,7 +4304,7 @@ fn added_or_changed_launching_entry(
 ) -> Result<Option<LaunchingConfigEntry>, serde_json::Error> {
     use meerkat_core::config::{HookAdapterConfig, HooksConfig, ToolsConfig};
     use meerkat_core::mcp_config::McpTransportConfig;
-    use meerkat_core::skills_config::{SkillRepoTransport, SkillsConfig};
+    use meerkat_core::skills_config::SkillRepoTransport;
 
     let Config {
         tools,
@@ -4344,14 +4358,9 @@ fn added_or_changed_launching_entry(
         payload_max_bytes: _,
         background_max_concurrency: _,
     } = hooks;
-    let SkillsConfig {
-        repositories,
-        enabled: _,
-        max_injection_bytes: _,
-        inventory_threshold: _,
-        health_thresholds: _,
-        identity: _,
-    } = skills;
+    // The resource declarations of the section are judged by what they
+    // grant, in `widened_skill_resources`.
+    let repositories = HostAdministeredSkills::of(skills).repositories;
 
     for server in mcp_servers {
         let launches = match &server.transport {
@@ -4392,6 +4401,113 @@ fn added_or_changed_launching_entry(
         }
     }
     Ok(None)
+}
+
+/// What of the skills section this tool does not administer. Every field of
+/// the section is named in [`Self::of`] with no rest pattern: a new field
+/// does not compile until it is placed as the host's or not.
+struct HostAdministeredSkills<'a> {
+    /// Judged entry by entry, by transport: a stdio or git repository
+    /// launches a process ([`added_or_changed_launching_entry`]), and a
+    /// filesystem repository of a source id that a resource declaration
+    /// names decides where the declared skills are read from
+    /// ([`moved_declared_skill_repository`]).
+    repositories: &'a [meerkat_core::skills_config::SkillRepositoryConfig],
+    /// Judged by what it grants ([`widened_skill_resources`]): which files
+    /// of the host a skill resource tool reads.
+    resources: &'a meerkat_core::skills_config::SkillResourcesConfig,
+}
+
+impl<'a> HostAdministeredSkills<'a> {
+    fn of(skills: &'a meerkat_core::skills_config::SkillsConfig) -> Self {
+        let meerkat_core::skills_config::SkillsConfig {
+            repositories,
+            resources,
+            // No field of these names a file of the host or a launch.
+            enabled: _,
+            max_injection_bytes: _,
+            inventory_threshold: _,
+            health_thresholds: _,
+            identity: _,
+        } = skills;
+        Self {
+            repositories,
+            resources,
+        }
+    }
+}
+
+/// Whether the skill resource declarations (`skills.resources`) of
+/// `candidate` grant something those of `committed` do not: a skill named
+/// for its own resources, or a shared document a skill is served. Like a
+/// launching entry, a declaration may be taken away: a section that is
+/// kept, written in another order or narrowed is not refused. The two are
+/// compared by what the skill source takes from them
+/// ([`meerkat::skill_resource_declarations_widen`]), so a removal after
+/// which a skill is served a file it is not served now (the removal of a
+/// shared document that kept a later one of the same name from being
+/// served) is a widening too.
+///
+/// The refusal runs it twice, as for launching entries: on the realm's own
+/// document and on what the realm composes along its parent chain.
+fn widened_skill_resources(committed: &Config, candidate: &Config) -> bool {
+    meerkat::skill_resource_declarations_widen(
+        HostAdministeredSkills::of(&committed.skills).resources,
+        HostAdministeredSkills::of(&candidate.skills).resources,
+    )
+}
+
+/// Whether `candidate` holds, for a source id that its skill resource
+/// declarations name, a filesystem skills repository that `committed` does
+/// not hold as the same whole entry: one added, changed or pointed at
+/// another directory. A declaration follows its source id, so the directory
+/// that id's skills are read from is part of what the declaration grants,
+/// and choosing it is the host's as the declaration is. A repository of a
+/// source id no declaration names is not looked at, and neither is a
+/// removal: without its repository a declaration serves nothing.
+///
+/// The declarations are the ones in force after the write, read as the
+/// skill source takes them ([`meerkat::skill_resource_declared_sources`]);
+/// this tool adds none, so each of them is the host's. Every transport is
+/// named with no wildcard arm.
+///
+/// The refusal runs it twice, as for launching entries: on the realm's own
+/// document and on what the realm composes along its parent chain.
+fn moved_declared_skill_repository(
+    committed: &Config,
+    candidate: &Config,
+) -> Result<bool, serde_json::Error> {
+    use meerkat_core::skills_config::SkillRepoTransport;
+
+    let skills = HostAdministeredSkills::of(&candidate.skills);
+    let declared = meerkat::skill_resource_declared_sources(skills.resources);
+    if declared.is_empty() {
+        return Ok(false);
+    }
+    // A skills repository has no equality of its own: whole entries are
+    // compared as they serialize.
+    let committed_repositories = HostAdministeredSkills::of(&committed.skills)
+        .repositories
+        .iter()
+        .map(serde_json::to_value)
+        .collect::<Result<Vec<_>, _>>()?;
+    for repository in skills.repositories {
+        let takes_declarations = match &repository.transport {
+            SkillRepoTransport::Filesystem { .. } => true,
+            // Only a filesystem source takes a declaration. A stdio or a
+            // git repository is a launching entry and judged as one.
+            SkillRepoTransport::Stdio { .. }
+            | SkillRepoTransport::Git { .. }
+            | SkillRepoTransport::Http { .. } => false,
+        };
+        if takes_declarations
+            && declared.contains(&repository.source_uuid)
+            && !committed_repositories.contains(&serde_json::to_value(repository)?)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// What a write changes in the shell section a realm composes, when the
@@ -4654,19 +4770,28 @@ fn servers_the_bindings_name(
 /// Refuse a write that adds an entry that launches a process on the host,
 /// or changes what one runs, or that changes where a credential the host
 /// supplies is read from or sent (a realm's provider routes:
-/// [`added_or_changed_credential_route`]), with the refusal of a write that
-/// would administer `[confinement]`. Nothing is written. Two comparisons,
-/// either refuses:
+/// [`added_or_changed_credential_route`]), or that adds to or widens which
+/// files of the host a skill resource tool reads (`skills.resources`:
+/// [`widened_skill_resources`]; the filesystem repository of a source id a
+/// declaration names: [`moved_declared_skill_repository`]), with the
+/// refusal of a write that would administer `[confinement]`. Nothing is
+/// written. Two comparisons, either refuses:
 ///
 /// - the realm's own document holds, after the write, a launching entry or
 ///   a route entry it does not hold now as the same whole entry (so a copy
-///   of a parent's entry is not written into the realm either);
+///   of a parent's entry is not written into the realm either), or skill
+///   resource declarations that grant something its declarations do not
+///   grant now, or another filesystem repository for a source id its
+///   declarations name;
 /// - the realm composes, after the write, a launching entry, a shell
 ///   program, a looser shell command policy or a route entry that it does
-///   not compose now: a realm composes its parent chain's entries and realm
-///   sections and takes its shell section whole, so a change of its own
-///   parent edge, the removal of an own entry that shadowed a parent's, or
-///   a write of another shell key alone can bring one into force.
+///   not compose now, or skill resource declarations that grant something
+///   the ones it composes now do not, or another filesystem repository for
+///   a source id they name: a realm composes its parent chain's entries,
+///   declarations and realm sections and takes its shell section whole, so
+///   a change of its own parent edge, the removal of an own entry that
+///   shadowed a parent's, or a write of another shell key alone can bring
+///   one into force.
 ///
 /// The compositions are the ones a session of the realm is built from,
 /// with the hooks as a session layers them (the first entry of an id, then
@@ -4696,6 +4821,8 @@ async fn refuse_launching_entries(
                             runs, is the host's to administer";
     const ROUTES: &str = "where a credential the host supplies is read from, and where it is \
                           sent, is the host's to administer";
+    const RESOURCES: &str = "which files of the host a skill resource tool reads is the host's \
+                             to administer";
     let own_launching =
         added_or_changed_launching_entry(&committed, candidate).map_err(serialize_error)?;
     let (refused, reason) = if let Some(entry) = own_launching {
@@ -4707,6 +4834,23 @@ async fn refuse_launching_entries(
         (
             format!("this tool does not add or change {}", entry.describe()),
             ROUTES,
+        )
+    } else if widened_skill_resources(&committed, candidate) {
+        (
+            "this tool does not add or widen a skill resource declaration \
+             (`skills.resources`): after this write a skill would be served a resource it is \
+             not served now"
+                .to_string(),
+            RESOURCES,
+        )
+    } else if moved_declared_skill_repository(&committed, candidate).map_err(serialize_error)? {
+        (
+            "this tool does not add or change the filesystem skills repository \
+             (`skills.repositories`) of a source id that a skill resource declaration names: \
+             a declaration follows its source id, so where that id's skills are read from is \
+             part of what it grants"
+                .to_string(),
+            RESOURCES,
         )
     } else {
         let reader =
@@ -4774,6 +4918,27 @@ async fn refuse_launching_entries(
                 ),
                 ROUTES,
             )
+        } else if widened_skill_resources(&composed_committed, &composed_candidate) {
+            (
+                "after this write the realm would compose skill resource declarations \
+                 (`skills.resources`) that serve a skill a resource it is not served now (a \
+                 realm composes the declarations of its parent chain), and this tool does not \
+                 bring one into force"
+                    .to_string(),
+                RESOURCES,
+            )
+        } else if moved_declared_skill_repository(&composed_committed, &composed_candidate)
+            .map_err(serialize_error)?
+        {
+            (
+                "after this write the realm would compose, for a source id that a skill \
+                 resource declaration in force names, a filesystem skills repository \
+                 (`skills.repositories`) that it does not compose now (a realm composes the \
+                 repositories and the declarations of its parent chain), and this tool does \
+                 not bring one into force"
+                    .to_string(),
+                RESOURCES,
+            )
         } else {
             return Ok(());
         }
@@ -4814,15 +4979,47 @@ fn validate_config_for_commit(config: &Config) -> Result<(), ToolCallError> {
         .map_err(|e| {
             ToolCallError::invalid_params(format!("Invalid skills source-identity config: {e}"))
         })?;
+    // A skill resource declaration that is wrong without a look at the
+    // file system is refused here; nothing was written. This tool adds no
+    // declaration (`refuse_launching_entries`), so this meets one the
+    // document already holds; the refusal's data names its configuration
+    // key and the reason code, as on JSON-RPC and REST.
+    meerkat::validate_skill_resource_declarations(config).map_err(|refused| {
+        match serde_json::to_value(refused.wire()) {
+            Ok(data) => {
+                ToolCallError::new(-32602, format!("Invalid config: {refused}"), Some(data))
+            }
+            Err(serialize_error) => ToolCallError::new(
+                -32603,
+                format!("failed to serialize config refusal data: {serialize_error}"),
+                None,
+            ),
+        }
+    })?;
     Ok(())
 }
 
+/// A full replace states every member the typed configuration answers, and
+/// no member it does not hold. One member is answered only when it declares
+/// something: `skills.resources`. A payload may state it with nothing
+/// declared (it reads as the configuration that leaves it out), so it is
+/// taken out of the payload's shape before the two are compared.
 fn reject_config_payload_defaulting(raw: &Value, config: &Config) -> Result<(), ToolCallError> {
     let typed = serde_json::to_value(config).map_err(|e| {
         ToolCallError::internal(format!(
             "Failed to serialize typed config for validation: {e}"
         ))
     })?;
+    if config.skills.resources.is_empty()
+        && let Some(skills) = raw.get("skills").and_then(Value::as_object)
+        && skills.contains_key("resources")
+    {
+        let mut raw = raw.clone();
+        if let Some(skills) = raw.get_mut("skills").and_then(Value::as_object_mut) {
+            skills.remove("resources");
+        }
+        return compare_config_payload_shape(&raw, &typed, "config");
+    }
     compare_config_payload_shape(raw, &typed, "config")
 }
 
@@ -6084,6 +6281,8 @@ async fn handle_meerkat_run_with_help_tools(
                     .as_ref()
                     .map(|(_, tool_access_policy)| tool_access_policy.clone()),
                 declared_tool_restriction: None,
+                // No tool discovery choice: the build does what it did before.
+                tool_discovery: Default::default(),
                 tool_dispatch_admission: None,
                 application_tool_policy: meerkat_core::ApplicationToolPolicyBinding::Unmanaged,
                 tool_consequence_policy_registry: None,
@@ -6539,6 +6738,8 @@ pub(crate) fn mcp_resume_plan(
         model_fallback: None,
         tool_access_policy: None,
         declared_tool_restriction: None,
+        // No tool discovery choice: the build does what it did before.
+        tool_discovery: Default::default(),
         tool_dispatch_admission: None,
         application_tool_policy: meerkat_core::ApplicationToolPolicyBinding::Unmanaged,
         tool_consequence_policy_registry: None,
@@ -7510,6 +7711,7 @@ mod tests {
     mod live_turn_failure_tests;
     mod schedule_stored_session_rows;
     mod secret_slot_subject_tests;
+    mod skill_resources_config_tests;
     use meerkat::surface::{
         CancelActionInstallOutcome, SurfaceRequestExecutor, noop_request_action,
     };
@@ -7626,6 +7828,167 @@ mod tests {
             state.service.has_event_projection(),
             "MCP must pass the complete realm persistence bundle to the shared runtime-backed service"
         );
+    }
+
+    /// A tool call whose arguments use a key that begins with
+    /// `$serde_json::private::` is refused where the call enters the
+    /// server, whatever the tool and wherever the key stands: the answer is
+    /// the server's invalid-params error, names the namespace and holds
+    /// nothing of the arguments. Arguments that only resemble such a key
+    /// are taken as before.
+    #[tokio::test]
+    async fn a_tool_call_whose_arguments_use_a_reserved_key_is_refused_where_it_enters() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let state = MeerkatMcpState::new_with_bootstrap_and_test_client(
+            RuntimeBootstrap {
+                realm: meerkat_core::RealmConfig {
+                    selection: RealmSelection::Explicit {
+                        realm_id: "mcp-reserved-key".to_string(),
+                    },
+                    instance_id: None,
+                    backend_hint: Some("sqlite".to_string()),
+                    state_root: Some(temp.path().to_path_buf()),
+                },
+                context: meerkat_core::ContextConfig {
+                    user_config_root: Some(temp.path().join("user")),
+                    ..Default::default()
+                },
+            },
+            false,
+        )
+        .await
+        .expect("MCP realm bootstrap");
+
+        for (case, arguments) in [
+            (
+                "the key behind another key in an app context",
+                json!({
+                    "prompt": "private-notes",
+                    "app_context": { "client": { "view": 1, "$serde_json::private::RawValue": "{}" } }
+                }),
+            ),
+            (
+                "the key alone in an output schema",
+                json!({
+                    "prompt": "private-notes",
+                    "output_schema": { "$serde_json::private::RawValue": "{}" }
+                }),
+            ),
+            (
+                "another key of the namespace inside an array",
+                json!({ "prompt": "private-notes", "list": [1, { "$serde_json::private::Other": 2 }] }),
+            ),
+            (
+                "the bare namespace as a key",
+                json!({ "$serde_json::private::": "private-notes" }),
+            ),
+        ] {
+            for tool in [
+                "meerkat_run",
+                "meerkat_capabilities",
+                "a_tool_the_server_does_not_have",
+            ] {
+                let error = match handle_tools_call(&state, tool, &arguments).await {
+                    Err(error) => error,
+                    Ok(answer) => panic!("{case}, {tool}: the call is refused, not run: {answer}"),
+                };
+                assert_eq!(error.code, -32602, "{case}, {tool}: {}", error.message);
+                assert!(
+                    error
+                        .message
+                        .contains("a key that begins with `$serde_json::private::`"),
+                    "{case}, {tool}: the answer names the reserved namespace: {}",
+                    error.message
+                );
+                assert!(
+                    !error.message.contains("private-notes") && !error.message.contains("RawValue"),
+                    "{case}, {tool}: the answer holds nothing of the arguments: {}",
+                    error.message
+                );
+            }
+        }
+
+        handle_tools_call(
+            &state,
+            "meerkat_capabilities",
+            &json!({
+                "$serde_json": 1,
+                "$serde_json::private": 2,
+                "$SERDE_JSON::PRIVATE::RawValue": 3,
+                "text": "$serde_json::private::RawValue"
+            }),
+        )
+        .await
+        .expect("arguments that only resemble such a key are taken");
+    }
+
+    /// A tool call whose arguments nest arrays and objects deeper than a
+    /// value is kept is refused where the call enters the server, whatever
+    /// the tool: the answer is the server's invalid-params error and names
+    /// the bound. Arguments nested to the bound are taken as before.
+    #[tokio::test]
+    async fn a_tool_call_whose_arguments_nest_past_the_bound_is_refused_where_it_enters() {
+        /// The deepest nesting of arrays and objects that is taken.
+        const NESTING_BOUND: usize = meerkat_core::MAX_JSON_NESTING;
+
+        /// Arguments whose arrays and objects nest `depth` deep: the
+        /// arguments' object, an app context's object, and arrays in it.
+        fn arguments_nested(depth: usize) -> serde_json::Value {
+            let mut value = json!(1);
+            for _ in 2..depth {
+                value = serde_json::Value::Array(vec![value]);
+            }
+            json!({ "app_context": { "rows": value } })
+        }
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let state = MeerkatMcpState::new_with_bootstrap_and_test_client(
+            RuntimeBootstrap {
+                realm: meerkat_core::RealmConfig {
+                    selection: RealmSelection::Explicit {
+                        realm_id: "mcp-nesting".to_string(),
+                    },
+                    instance_id: None,
+                    backend_hint: Some("sqlite".to_string()),
+                    state_root: Some(temp.path().to_path_buf()),
+                },
+                context: meerkat_core::ContextConfig {
+                    user_config_root: Some(temp.path().join("user")),
+                    ..Default::default()
+                },
+            },
+            false,
+        )
+        .await
+        .expect("MCP realm bootstrap");
+
+        for tool in [
+            "meerkat_run",
+            "meerkat_capabilities",
+            "a_tool_the_server_does_not_have",
+        ] {
+            let arguments = arguments_nested(NESTING_BOUND + 1);
+            let error = match handle_tools_call(&state, tool, &arguments).await {
+                Err(error) => error,
+                Ok(answer) => panic!("{tool}: the call is refused, not run: {answer}"),
+            };
+            assert_eq!(error.code, -32602, "{tool}: {}", error.message);
+            assert!(
+                error.message.contains(&format!(
+                    "arrays and objects nested more than {NESTING_BOUND} deep"
+                )),
+                "{tool}: the answer names the bound: {}",
+                error.message
+            );
+        }
+
+        handle_tools_call(
+            &state,
+            "meerkat_capabilities",
+            &arguments_nested(NESTING_BOUND),
+        )
+        .await
+        .expect("arguments nested to the bound are taken");
     }
 
     /// Through the MCP server's own door (`meerkat_run`, on the composition

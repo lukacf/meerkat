@@ -965,14 +965,40 @@ fn named_operation(
 
 impl IdentityFamilySurface<'_> {
     /// Whether the caller reads the operation `operation_id`: its own
-    /// always, and another requester's on the stdio gateway or as a Console
-    /// caller that administers the runtime. To every other caller another
-    /// requester's operation reads as one nobody asked.
+    /// always ([`Self::requesters_operations_are_the_callers`]), and
+    /// another requester's on the stdio gateway or as a Console caller that
+    /// administers the runtime. To every other caller another requester's
+    /// operation reads as one nobody asked.
     fn reads_operation(&self, operation_id: &OperationId) -> bool {
-        operation_id.is_of(&self.requester.recorded())
+        (operation_id.is_of(&self.requester.recorded())
+            && self.requesters_operations_are_the_callers())
             || self
                 .access
                 .is_none_or(|view| view.allows(crate::access::ACTION_RUNTIME_ADMIN))
+    }
+
+    /// Whether the operations of this surface's requester are this caller's
+    /// own. They are where the requester is the caller: a verified person,
+    /// and the stdio gateway's host. A Console caller that is no verified
+    /// person is the host on its console surface, as every such caller of
+    /// that Console is, so an operation asked there is no one caller's own.
+    /// Such a caller reads them where its rules give it `agent.view` with
+    /// no resource selector, which every caller the Console's door let
+    /// reach this read held before the door admitted a caller who views
+    /// some agents by a selector. To a caller admitted by a selector they
+    /// read as operations nobody asked: an outcome names the agents its
+    /// change made or changed, and one of them may be an agent that caller
+    /// may not view.
+    fn requesters_operations_are_the_callers(&self) -> bool {
+        !matches!(
+            &self.requester,
+            ChangeRequester::Host {
+                operator: false,
+                ..
+            }
+        ) || self
+            .access
+            .is_none_or(|view| view.allows(crate::access::ACTION_AGENT_VIEW))
     }
 
     /// `agent` with the open operations the caller reads
@@ -997,6 +1023,15 @@ impl IdentityFamilySurface<'_> {
     }
 }
 
+/// What a withdrawal answers a caller that is neither the verified
+/// requester that asked for the held change nor the host's operator.
+fn withdrawal_by_neither() -> IdentityRefusal {
+    IdentityRefusal::new(IdentityRefusalKind::DecisionNotFound).with_detail(
+        "A held change is withdrawn by the signed-in person that asked for it, or by the host: \
+         this caller is neither, and nothing was withdrawn.",
+    )
+}
+
 async fn withdraw(
     surface: &IdentityFamilySurface<'_>,
     params: &Value,
@@ -1011,13 +1046,19 @@ async fn withdraw(
             ..
         }
     ) {
-        return Err(
-            IdentityRefusal::new(IdentityRefusalKind::DecisionNotFound).with_detail(
-                "A held change is withdrawn by the signed-in person that asked for it, or by                  the host: this caller is neither, and nothing was withdrawn.",
-            ),
-        );
+        return Err(withdrawal_by_neither());
     }
     let operation_id = named_operation(surface, params)?;
+    // Another requester's change is none of this caller's to withdraw, and
+    // what became of it is none of this caller's to learn here. Where the
+    // caller does not read the operation (`reads_operation`, which the
+    // operation read asks too), the withdrawal answers what an operation
+    // no decision holds answers, before the family is asked and so before
+    // anything of the decision is read: a decision that has ended would
+    // otherwise say how it ended.
+    if !surface.reads_operation(&operation_id) {
+        return Err(IdentityRefusal::new(IdentityRefusalKind::DecisionNotFound));
+    }
     let withdrawn = surface
         .family
         .withdraw(
@@ -1156,6 +1197,15 @@ async fn directory(
             if let Some(view) = surface.access {
                 page.peers
                     .retain(|peer| view.allows_agent(crate::access::ACTION_AGENT_VIEW, &peer.name));
+                // The mob's profiles are named to a caller whose rules give
+                // it `agent.view` with no resource selector, as they were
+                // while the Console's door admitted no other caller to this
+                // read. A caller the door admits because it views some
+                // agents by a selector is named those agents and no
+                // profile.
+                if !view.allows(crate::access::ACTION_AGENT_VIEW) {
+                    page.profiles.clear();
+                }
             }
             serialized(&page)
         }
@@ -2410,5 +2460,20 @@ mod tests {
             done.to_json()
         );
         assert_eq!(done.to_json()["outcome"], json!("done"));
+    }
+
+    /// A caller that is neither the requester of a held change nor the
+    /// host's operator withdraws nothing, and is told so in a sentence with
+    /// single spaces between the words: a caller shows the sentence as it is
+    /// given.
+    #[test]
+    fn a_withdrawal_by_neither_says_its_sentence_with_single_spaces() {
+        let refusal = withdrawal_by_neither();
+        assert_eq!(refusal.kind_token(), "decision_not_found");
+        assert_eq!(
+            refusal.detail(),
+            "A held change is withdrawn by the signed-in person that asked for it, or by the \
+             host: this caller is neither, and nothing was withdrawn."
+        );
     }
 }

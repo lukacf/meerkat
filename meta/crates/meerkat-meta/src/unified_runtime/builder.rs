@@ -164,6 +164,7 @@ pub struct UnifiedRuntimeBuilder {
     extension_store: Option<crate::storage_provider::OpenedExtensionState>,
     agent_memory_engines: Option<crate::memory_wiring::MemoryEnginesConfig>,
     steward_write_scopes: crate::memory::StewardWriteScopes,
+    memory_engines_options: crate::memory_wiring::MemoryEnginesOptions,
     identity_bootstrap_mode: IdentityBootstrapMode,
     identity_bootstrap_mode_configured: bool,
     identity_runtime_instance_id: Option<String>,
@@ -201,6 +202,7 @@ pub struct UnifiedRuntimeBuilder {
     /// store: the realm and the per-host cache the build composes over.
     host_store: Option<HostStoreComposition>,
     console_log_store: Option<Arc<dyn ConsoleLogStore>>,
+    console_log_retention: Option<crate::console_aggregator::ConsoleLogRetention>,
 
     // --- Common fields ---
     module_config: Option<MetaConfig>,
@@ -806,6 +808,20 @@ impl UnifiedRuntimeBuilder {
         self
     }
 
+    /// What the memory engines are given beside their configuration, in
+    /// the launch mob and in each hosted mob with its own memory engines:
+    /// each stage's options, such as the deployment's guidance for it
+    /// ([`crate::memory::StageGuidance`]). This does not enable an engine.
+    /// The default is engines without options.
+    #[must_use]
+    pub fn memory_engines_options(
+        mut self,
+        options: crate::memory_wiring::MemoryEnginesOptions,
+    ) -> Self {
+        self.memory_engines_options = options;
+        self
+    }
+
     /// Override identity-first memory tooling for a specific durable profile.
     ///
     /// Inline profiles inherit `profiles.<name>.tools.memory` automatically.
@@ -1159,6 +1175,26 @@ impl UnifiedRuntimeBuilder {
     /// cursor-based history replay) with otherwise ephemeral mob state.
     pub fn with_console_log_store(mut self, store: Arc<dyn ConsoleLogStore>) -> Self {
         self.console_log_store = Some(store);
+        self
+    }
+
+    /// Declare how long the console log keeps the frames retention removes:
+    /// the builder-path equivalent of the gateway's
+    /// `runtime_options.console_log.retention_ms`. Without it the log keeps
+    /// every frame.
+    ///
+    /// `build()` fails with
+    /// [`UnifiedRuntimeBuilderError::ConflictingConfiguration`] when the
+    /// console log store the runtime is built over cannot remove frames by
+    /// age ([`ConsoleLogStore::supports_removal_by_age`]): a custom store
+    /// that keeps the trait's provided form. See
+    /// [`UnifiedRuntime::set_console_log_retention`] for what a declared
+    /// retention does.
+    pub fn with_console_log_retention(
+        mut self,
+        retention: crate::console_aggregator::ConsoleLogRetention,
+    ) -> Self {
+        self.console_log_retention = Some(retention);
         self
     }
 
@@ -2187,7 +2223,10 @@ impl UnifiedRuntimeBuilder {
                     // lies; fresh deployments get the canonical
                     // `agent-memory/` root.
                     let memory_path = layout.agent_memory_root()?.path;
-                    let store = open_bundled_memory_store(&memory_path)?;
+                    let store = open_bundled_memory_store(
+                        &memory_path,
+                        mob_spec.composition_authority.speaks_for_composition(),
+                    )?;
                     bundled_memory_store = Some(store.clone());
                     Some(Arc::new(store))
                 }
@@ -2373,6 +2412,15 @@ impl UnifiedRuntimeBuilder {
             } else {
                 Arc::new(InMemoryConsoleLogStore::new())
             };
+        // A host does not run with a retention that removes nothing: the
+        // store the runtime is built over must remove frames by age.
+        if self.console_log_retention.is_some() && !console_log_store.supports_removal_by_age() {
+            return Err(UnifiedRuntimeBuilderError::ConflictingConfiguration(
+                "with_console_log_retention(): the console log store does not remove frames by \
+                 age, so a retention cannot be declared over it"
+                    .to_string(),
+            ));
+        }
         // §10.1 dispatch-time taint join: keep the spec's late-bound slot so
         // the full-stack path below can bind the stack's tracker into every
         // member build (including bootstrap members built before the stack
@@ -2414,19 +2462,21 @@ impl UnifiedRuntimeBuilder {
             let launch_mob_id = launch_definition.id.to_string();
             (
                 Some(
-                    provider
-                        .roster(&RosterContext {
+                    crate::identity_first::contracts::taken_roster(
+                        provider.as_ref(),
+                        &RosterContext {
                             mob_definition: Some(launch_definition),
                             previous_identities: Vec::new(),
-                        })
-                        .await
-                        .map_err(|error| {
-                            UnifiedRuntimeBuilderError::Bootstrap(
-                                UnifiedRuntimeBootstrapError::IdentityFirst(format!(
-                                    "roster provider failed before mob preparation: {error}"
-                                )),
-                            )
-                        })?,
+                        },
+                    )
+                    .await
+                    .map_err(|error| {
+                        UnifiedRuntimeBuilderError::Bootstrap(
+                            UnifiedRuntimeBootstrapError::IdentityFirst(format!(
+                                "roster provider failed before mob preparation: {error}"
+                            )),
+                        )
+                    })?,
                 ),
                 Some(launch_mob_id),
             )
@@ -2522,11 +2572,17 @@ impl UnifiedRuntimeBuilder {
         if self.console_audit_limits.is_some() || self.console_tool_call_audit_limits.is_some() {
             let limits = self.console_audit_limits.unwrap_or_default();
             let tool_call_limits = self.console_tool_call_audit_limits.unwrap_or(limits);
+            // A candidate launch prunes no page of the log, whatever the
+            // bounds: the pages are the authoritative launch's.
+            let prunes = runtime.speaks_for_composition();
             runtime.console_audit = crate::console_audit::ConsoleAuditLog::over(
                 Arc::clone(&runtime.persistent_metadata),
                 limits,
             )
-            .map(|log| Arc::new(log.with_tool_call_limits(tool_call_limits)));
+            .map(|log| {
+                let log = log.with_tool_call_limits(tool_call_limits);
+                Arc::new(if prunes { log } else { log.pruning_nothing() })
+            });
         }
         // Restored before anything can evaluate a gating action.
         if self.keep_gating_state {
@@ -2796,6 +2852,7 @@ impl UnifiedRuntimeBuilder {
                 drain_timeout: self.drain_timeout.unwrap_or(DEFAULT_DRAIN_TIMEOUT),
                 contact_directory: self.contact_directory,
                 console_log_store,
+                console_log_retention: self.console_log_retention,
                 ..core
             },
             public_owner,
@@ -2976,6 +3033,7 @@ impl UnifiedRuntimeBuilder {
                 self.provider_auth_persistence.clone(),
                 crate::memory_wiring::MemoryStackOver {
                     steward_write_scopes: self.steward_write_scopes,
+                    engines_options: self.memory_engines_options.clone(),
                     taint: None,
                     transcripts,
                     #[cfg(test)]
@@ -3095,6 +3153,7 @@ impl UnifiedRuntimeBuilder {
                                     sessions,
                                 )
                                 .with_steward_write_scopes(self.steward_write_scopes)
+                                .with_options(self.memory_engines_options.clone())
                                 .with_provider_auth(self.provider_auth_persistence.clone())
                             });
                         crate::gateway_wiring::HostMobMemory::new(
@@ -4339,15 +4398,23 @@ fn root_host_store_mob_storage_failure(
     }
 }
 
-/// Open the bundled agent memory store under `memory_path`.
+/// Open the bundled agent memory store under `memory_path`, for a launch
+/// that speaks for its composition (`speaks`) or for a candidate launch,
+/// whose store makes nothing in the directory and writes to no realm file.
 #[allow(
     clippy::result_large_err,
     reason = "UnifiedRuntimeBuilderError is the published builder error; boxing it would change that public type"
 )]
 fn open_bundled_memory_store(
     memory_path: &std::path::Path,
+    speaks: bool,
 ) -> Result<crate::memory::sqlite_store::SqliteAgentMemoryStore, UnifiedRuntimeBuilderError> {
-    crate::memory::sqlite_store::SqliteAgentMemoryStore::open(memory_path).map_err(|e| {
+    let opened = if speaks {
+        crate::memory::sqlite_store::SqliteAgentMemoryStore::open(memory_path)
+    } else {
+        crate::memory::sqlite_store::SqliteAgentMemoryStore::open_for_candidate_launch(memory_path)
+    };
+    opened.map_err(|e| {
         UnifiedRuntimeBuilderError::Io(format!(
             "failed to open agent memory store at {}: {e}",
             memory_path.display()

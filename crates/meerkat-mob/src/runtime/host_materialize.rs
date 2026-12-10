@@ -706,6 +706,9 @@ fn decompile_portable_spec_with_env(
             web_search: spec.profile.tools.web_search,
             read_only: spec.profile.tools.read_only,
             deny: spec.profile.tools.deny.clone(),
+            // Nor does the portable spec carry a discovery choice: a member
+            // placed on this host is built with none.
+            discovery: Default::default(),
             // The host-surface MCP allowlist and rust bundles are
             // structurally absent from the portable vocabulary (A4) —
             // nothing to map.
@@ -3103,17 +3106,24 @@ impl HostMemberMaterializer {
             },
         };
 
+        // No composition of local tool sources precedes this build, so it is
+        // handed no tool discovery choice and reads the role itself. It calls
+        // the build's own function, so that the build is polled at the depth
+        // it had on this worker stack before the handed pair existed.
         let mut config = match resumed_session {
             Some(session) => {
-                crate::build::build_resumed_agent_config(BuildResumedAgentConfigParams {
-                    base,
-                    expected_session_id: session_id,
-                    resume_from_role,
-                    resumed_session: session,
-                })
+                crate::build::build_resumed_agent_config_reading(
+                    BuildResumedAgentConfigParams {
+                        base,
+                        expected_session_id: session_id,
+                        resume_from_role,
+                        resumed_session: session,
+                    },
+                    None,
+                )
                 .await?
             }
-            None => crate::build::build_agent_config(base).await?,
+            None => crate::build::build_agent_config_reading(base, None).await?,
         };
 
         if matches!(decompiled.system_prompt, DecompiledSystemPrompt::Disable)

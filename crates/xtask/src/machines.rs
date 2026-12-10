@@ -39,15 +39,23 @@ use syn::visit::Visit;
 
 mod detached_delivery;
 mod exclusivity_groups;
+#[cfg(test)]
+mod finite_switch;
 mod image_admission;
 mod image_terminal;
 mod live_context_deferral;
 mod live_token;
+#[cfg(test)]
+mod mob_binding_helpers;
+#[cfg(test)]
+mod mob_generation_recovery;
 mod mob_member_removal;
 mod mob_placed_completion_custody;
 mod mob_placed_kickoff_custody;
 mod mob_remote_turn_custody;
 mod recovery_cancellation;
+#[cfg(test)]
+mod rotation_receipt_boundary;
 mod routing_handoff;
 mod run_start_release;
 mod submit_rejection;
@@ -1083,7 +1091,9 @@ fn run_tlc_lane(
                         census.both,
                         census.neither
                     );
-                    if let Err(err) = check_exclusivity_action_ratchet(&machine.schema, &census) {
+                    if let Err(err) =
+                        check_exclusivity_action_ratchet(&machine.schema, profile, &census)
+                    {
                         failures.push(format!("machine {}: {err:#}", machine.schema.machine));
                     }
                 }
@@ -1426,6 +1436,8 @@ fn run_workgraph_claim_witness(
 
 // These named successor requirements are independent of the static baseline.
 // Every phase is entered through original actions from the original Init.
+// The witness binds no runtime, so the arms that take it to Retired and to
+// Destroyed are the unbound ones.
 fn meerkat_rotation_witness_actions() -> BTreeSet<String> {
     let mut actions = [
         "Initialize",
@@ -1434,7 +1446,7 @@ fn meerkat_rotation_witness_actions() -> BTreeSet<String> {
         "PrepareIdle",
         "RuntimeExecutorExitedFromIdle",
         "RetireRequestedFromIdleUnbound",
-        "Destroy",
+        "DestroyUnbound",
     ]
     .into_iter()
     .map(str::to_owned)
@@ -5719,8 +5731,8 @@ fn check_exclusivity_domain_ratchet(
     // Mob includes pairs whose record domains alias empty *ValuesCi
     // operators, as evaluated by TLC (not just literal {} in the config).
     let ceiling = match (profile, schema.machine.as_str()) {
-        (VerifyProfile::Ci, "MeerkatMachine") => 114,
-        (VerifyProfile::Ci, "MobMachine") => 63,
+        (VerifyProfile::Ci, "MeerkatMachine") => 81,
+        (VerifyProfile::Ci, "MobMachine") => 59,
         _ => 0,
     };
     if census.empty > ceiling {
@@ -5783,13 +5795,16 @@ fn exclusivity_action_census(
 
 fn check_exclusivity_action_ratchet(
     schema: &MachineSchema,
+    profile: VerifyProfile,
     census: &ExclusivityActionCensus,
 ) -> Result<()> {
-    // Initial measured CI allowance. Lower this after improving coverage.
-    // Deep runs use the same ceiling: they must not lose checked pairs.
-    let ceiling = match schema.machine.as_str() {
-        "MeerkatMachine" => 12,
-        "MobMachine" => 7,
+    // Ci includes checked witnesses that Deep does not run. Tighten only the
+    // measured profile; larger Deep payload domains do not imply that its
+    // aggregate checked-action coverage includes those Ci witnesses.
+    let ceiling = match (profile, schema.machine.as_str()) {
+        (VerifyProfile::Ci, "MeerkatMachine") => 6,
+        (VerifyProfile::Deep, "MeerkatMachine") => 12,
+        (_, "MobMachine") => 2,
         _ => 0,
     };
     if census.neither > ceiling {

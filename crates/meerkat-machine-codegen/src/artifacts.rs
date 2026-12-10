@@ -2151,15 +2151,17 @@ fn push_cfg_assignment_operator_definitions(
         }
         let sample_cardinality =
             profile_sample_cardinality_for_domain(profile, name, ty, named_bindings);
-        let assignment = explicit.map(render_explicit_values).unwrap_or_else(|| {
-            render_default_domain_assignment(
-                ty,
-                sample_cardinality,
-                profile.named_samples,
-                named_bindings,
-                profile.include_string_samples,
-            )
-        });
+        let assignment = explicit
+            .map(|values| render_typed_explicit_values(values, ty, named_bindings))
+            .unwrap_or_else(|| {
+                render_default_domain_assignment(
+                    ty,
+                    sample_cardinality,
+                    profile.named_samples,
+                    named_bindings,
+                    profile.include_string_samples,
+                )
+            });
         writeln!(
             out,
             "{} == {}",
@@ -2260,6 +2262,138 @@ fn render_explicit_value(value: &meerkat_machine_schema::TlcValue) -> String {
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
+    }
+}
+
+fn render_typed_explicit_values(
+    values: &[meerkat_machine_schema::TlcValue],
+    ty: &TypeRef,
+    bindings: &BTreeMap<String, meerkat_machine_schema::RustTypeAtom>,
+) -> String {
+    format!(
+        "{{{}}}",
+        values
+            .iter()
+            .map(|value| render_typed_explicit_value(value, ty, bindings))
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
+}
+
+/// Source fixtures retain their validated Rust shape. Representation-only enum
+/// markers are inserted here, including inside typed records and collections.
+#[allow(
+    clippy::expect_used,
+    reason = "Public render entry points validate typed fixtures before this infallible emitter"
+)]
+fn render_typed_explicit_value(
+    value: &meerkat_machine_schema::TlcValue,
+    ty: &TypeRef,
+    bindings: &BTreeMap<String, meerkat_machine_schema::RustTypeAtom>,
+) -> String {
+    use meerkat_machine_schema::{RustTypeAtom, TlcValue, TypePathStructFieldAtom};
+    match (ty, value) {
+        (TypeRef::Option(inner), TlcValue::Some(value)) => {
+            format!(
+                "Some({})",
+                render_typed_explicit_value(value, inner, bindings)
+            )
+        }
+        (TypeRef::Set(inner), TlcValue::Set(values)) => {
+            render_typed_explicit_values(values, inner, bindings)
+        }
+        (TypeRef::Named(_) | TypeRef::Enum(_), TlcValue::Record(values)) => {
+            let name = match ty {
+                TypeRef::Named(name) => name.as_str(),
+                TypeRef::Enum(name) => name.as_str(),
+                _ => unreachable!(),
+            };
+            match require_named_binding(bindings, name) {
+                RustTypeAtom::TypePathStruct { fields, .. } => {
+                    let fields = fields
+                        .iter()
+                        .map(|field| {
+                            let value = &values[&field.name];
+                            let rendered = match &field.atom {
+                                TypePathStructFieldAtom::String => render_explicit_value(value),
+                                TypePathStructFieldAtom::Named(name) => {
+                                    render_typed_explicit_value(
+                                        value,
+                                        &TypeRef::Named(name.clone()),
+                                        bindings,
+                                    )
+                                }
+                                TypePathStructFieldAtom::OptionalNamed(name) => {
+                                    render_typed_explicit_value(
+                                        value,
+                                        &TypeRef::Option(Box::new(TypeRef::Named(name.clone()))),
+                                        bindings,
+                                    )
+                                }
+                            };
+                            format!("{} |-> {rendered}", tla_ident(field.name.as_str()))
+                        })
+                        .collect::<Vec<_>>();
+                    format!("[{}]", fields.join(", "))
+                }
+                RustTypeAtom::TypePathEnum {
+                    structural_variants,
+                    ..
+                } if !structural_variants.is_empty() => {
+                    let tag = values
+                        .iter()
+                        .find_map(|(name, value)| {
+                            if name.as_str() == "tag" {
+                                if let TlcValue::String(tag) = value {
+                                    return Some(tag.as_str());
+                                }
+                            }
+                            None
+                        })
+                        .expect("validated structural enum tag");
+                    let fields = structural_variants
+                        .iter()
+                        .find(|variant| variant.variant.as_str() == tag)
+                        .map(|variant| {
+                            variant
+                                .fields
+                                .iter()
+                                .map(|field| {
+                                    let value = &values[&field.name];
+                                    let rendered = match &field.atom {
+                                        TypePathEnumPayloadAtom::Named(name) => {
+                                            render_typed_explicit_value(
+                                                value,
+                                                &TypeRef::Named(name.clone()),
+                                                bindings,
+                                            )
+                                        }
+                                        TypePathEnumPayloadAtom::NamedSet(name) => {
+                                            render_typed_explicit_value(
+                                                value,
+                                                &TypeRef::Set(Box::new(TypeRef::Named(
+                                                    name.clone(),
+                                                ))),
+                                                bindings,
+                                            )
+                                        }
+                                        TypePathEnumPayloadAtom::String
+                                        | TypePathEnumPayloadAtom::OptionalString
+                                        | TypePathEnumPayloadAtom::StringSet => {
+                                            render_explicit_value(value)
+                                        }
+                                    };
+                                    format!("{} |-> {rendered}", tla_ident(field.name.as_str()))
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default();
+                    render_structural_enum_record(tag, structural_variants, fields)
+                }
+                _ => render_explicit_value(value),
+            }
+        }
+        _ => render_explicit_value(value),
     }
 }
 
@@ -5226,6 +5360,14 @@ fn render_named_variant_value(
     named_bindings: &BTreeMap<String, meerkat_machine_schema::RustTypeAtom>,
 ) -> String {
     let label = tla_string(string_enum_wire_label(enum_name, variant));
+    if let Some(meerkat_machine_schema::RustTypeAtom::TypePathEnum {
+        structural_variants,
+        ..
+    }) = named_bindings.get(enum_name)
+        && !structural_variants.is_empty()
+    {
+        return render_structural_enum_record(variant, structural_variants, Vec::new());
+    }
     if named_bindings
         .get(enum_name)
         .is_some_and(CfgRecordRendering::renders_cfg_hostile_record)
@@ -5234,6 +5376,39 @@ fn render_named_variant_value(
     } else {
         label
     }
+}
+
+/// TLC compares record domains before their values, but orders field names by
+/// interned token, not spelling. A distinct fresh field for each enum variant
+/// prevents cross-variant comparison of heterogeneous payload fields. Erasing
+/// the marker recovers the original tag and payload without dropping samples.
+fn render_structural_enum_record(
+    variant: &str,
+    variants: &[TypePathEnumStructuralVariant],
+    fields: Vec<String>,
+) -> String {
+    let encoded = variant
+        .as_bytes()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    let mut marker = format!("__meerkat_enum_variant_{encoded}");
+    // Hex contains no underscores: prepending underscores to avoid an existing
+    // payload name cannot make two different variants share a marker. Check
+    // every variant's payload names, not merely this variant's own fields.
+    while variants
+        .iter()
+        .flat_map(|variant| &variant.fields)
+        .any(|field| tla_ident(field.name.as_str()) == marker)
+    {
+        marker.insert(0, '_');
+    }
+    let mut rendered = vec![
+        format!("{marker} |-> TRUE"),
+        format!("tag |-> {}", tla_string(variant)),
+    ];
+    rendered.extend(fields);
+    format!("[{}]", rendered.join(", "))
 }
 
 fn type_path_enum_variant_samples(
@@ -5249,7 +5424,7 @@ fn type_path_enum_variant_samples(
         .map(|variant| {
             let tag = tla_string(variant.as_str());
             if unit_variants_are_records {
-                format!("[tag |-> {tag}]")
+                render_structural_enum_record(variant.as_str(), structural_variants, Vec::new())
             } else {
                 tag
             }
@@ -5259,6 +5434,7 @@ fn type_path_enum_variant_samples(
         samples.extend(structural_variants.iter().flat_map(|variant| {
             render_type_path_enum_structural_samples(
                 variant,
+                structural_variants,
                 sample_cardinality,
                 named_samples,
                 named_bindings,
@@ -5392,14 +5568,12 @@ fn type_path_struct_field_samples(
 
 fn render_type_path_enum_structural_samples(
     variant: &TypePathEnumStructuralVariant,
+    variants: &[TypePathEnumStructuralVariant],
     sample_cardinality: usize,
     named_samples: &BTreeMap<String, BTreeSet<String>>,
     named_bindings: &BTreeMap<String, meerkat_machine_schema::RustTypeAtom>,
 ) -> Vec<String> {
-    let mut samples = vec![vec![format!(
-        "tag |-> {}",
-        tla_string(variant.variant.as_str())
-    )]];
+    let mut samples = vec![Vec::new()];
     for field in &variant.fields {
         let values = match &field.atom {
             TypePathEnumPayloadAtom::StringSet => string_set_payload_samples(sample_cardinality),
@@ -5457,7 +5631,7 @@ fn render_type_path_enum_structural_samples(
     }
     samples
         .into_iter()
-        .map(|fields| format!("[{}]", fields.join(", ")))
+        .map(|fields| render_structural_enum_record(variant.variant.as_str(), variants, fields))
         .collect()
 }
 
@@ -6855,7 +7029,7 @@ mod tests {
     }
 
     #[test]
-    fn mob_placed_native_helpers_are_defined_in_the_tla_model() {
+    fn mob_placed_helpers_are_defined_in_the_tla_model() {
         let model = render_machine_semantic_model(&mob_machine()).expect("render MobMachine model");
 
         for operator in [
@@ -6876,10 +7050,33 @@ mod tests {
             assert!(
                 model
                     .lines()
-                    .any(|line| line.starts_with(operator) && line.ends_with(" ==")),
-                "MobMachine TLA model must define native operator {operator}"
+                    .any(|line| line.starts_with(operator) && line.contains(" ==")),
+                "MobMachine TLA model must define operator {operator}"
             );
         }
+    }
+
+    #[test]
+    fn mob_symbolic_binding_helper_follows_its_native_constructor() {
+        let model = render_machine_semantic_model(&mob_machine()).expect("Mob model");
+        let constructor = "mob_machine_host_binding_generation_tombstone(";
+        let helper = "mob_machine_placed_carrier_binding_confirmed_revoked(";
+        let constructor_definition = model
+            .lines()
+            .position(|line| line.starts_with(constructor))
+            .expect("constructor definition");
+        let helper_definition = model
+            .lines()
+            .position(|line| line.starts_with(helper))
+            .expect("helper definition");
+        assert!(constructor_definition < helper_definition);
+        assert_eq!(
+            model
+                .lines()
+                .filter(|line| line.starts_with(constructor))
+                .count(),
+            1
+        );
     }
 
     /// The two peer id invariants call a native predicate each. The Rust
@@ -8161,6 +8358,9 @@ impl<'a> CompositionTlaCompiler<'a> {
             let machine = self.machine(instance.instance_id.as_str());
             let helper_prefix = format!("{}__", tla_ident(&instance.instance_id));
             let mut compiler = self.instance_compiler(instance.instance_id.as_str(), helper_prefix);
+            if machine.machine.as_str() == "MobMachine" {
+                compiler.render_mob_helper_prerequisites(&mut out);
+            }
             for derived in helper_dependency_order(machine)? {
                 compiler.render_helper(&mut out, derived);
                 pushln!(&mut out);
@@ -9483,6 +9683,9 @@ impl<'a> CompositionTlaCompiler<'a> {
             let helper_prefix = format!("{}__entry_packet__", tla_ident(&instance.instance_id));
             let mut compiler = self.instance_compiler(instance.instance_id.as_str(), helper_prefix);
 
+            if machine.machine.as_str() == "MobMachine" {
+                compiler.render_mob_helper_prerequisites(out);
+            }
             for derived in helper_dependency_order(machine)? {
                 compiler.render_helper(out, derived);
                 pushln!(out);
@@ -11395,7 +11598,7 @@ impl<'a> MachineTlaCompiler<'a> {
                 &mut out,
                 "{} == {}",
                 cfg_assignment_operator_name(constant, "Ci"),
-                render_explicit_values(samples)
+                render_typed_explicit_values(samples, ty, &self.named_bindings)
             )
             .expect("write to string");
             writeln!(
@@ -11494,6 +11697,9 @@ impl<'a> MachineTlaCompiler<'a> {
         pushln!(&mut out, "vars == << {} >>", vars.join(", "));
         pushln!(&mut out);
 
+        if self.schema.machine.as_str() == "MobMachine" {
+            self.render_mob_helper_prerequisites(&mut out);
+        }
         for helper in helper_dependency_order(self.schema)? {
             self.render_helper(&mut out, helper);
         }
@@ -12256,6 +12462,22 @@ impl<'a> MachineTlaCompiler<'a> {
         .expect("write to string");
     }
 
+    /// The symbolic binding predicate calls this record constructor. TLA
+    /// operators must be defined before use, including both composition
+    /// namespaces. Keep the other native helpers in their existing order.
+    fn render_mob_helper_prerequisites(&self, out: &mut String) {
+        writeln!(
+            out,
+            "{}(arg_host_id, arg_binding_generation) ==",
+            self.scoped_helper_name("mob_machine_host_binding_generation_tombstone")
+        )
+        .expect("write to string");
+        pushln!(
+            out,
+            "    [host_id |-> arg_host_id, binding_generation |-> arg_binding_generation]"
+        );
+    }
+
     fn render_mob_machine_native_helpers(&self, out: &mut String) {
         let prefix = |name: &str| self.scoped_helper_name(name);
         let local = |name: &str| self.local_binding_name(name);
@@ -12720,99 +12942,6 @@ impl<'a> MachineTlaCompiler<'a> {
         pushln!(
             out,
             "    [agent_identity |-> arg_agent_identity, spawn_id |-> arg_spawn_id, generation |-> arg_generation, fence_token |-> arg_fence_token, provision_operation_id |-> arg_provision_operation_id, operation_owner_session_id |-> arg_operation_owner_session_id, expected_phase |-> arg_expected_phase]"
-        );
-        // A placed carrier is live only at the exact currently bound host
-        // generation. Keep every partial-map read behind a TLA IF so sampled
-        // malformed/partial states evaluate to FALSE instead of indexing an
-        // absent function key.
-        writeln!(
-            out,
-            "{}(arg_member_placement, arg_current_binding_generations, arg_host_bind_phase, arg_host_binding_generations, arg_agent_identity) ==",
-            prefix("mob_machine_placed_carrier_binding_active")
-        )
-        .expect("write to string");
-        pushln!(
-            out,
-            "    IF arg_agent_identity \\notin DOMAIN arg_member_placement"
-        );
-        pushln!(out, "    THEN FALSE");
-        pushln!(
-            out,
-            "    ELSE LET host == arg_member_placement[arg_agent_identity]"
-        );
-        pushln!(
-            out,
-            "         IN IF host \\notin DOMAIN arg_host_bind_phase"
-        );
-        pushln!(out, "            THEN FALSE");
-        pushln!(
-            out,
-            "            ELSE IF arg_host_bind_phase[host] # \"Bound\""
-        );
-        pushln!(out, "                 THEN FALSE");
-        pushln!(
-            out,
-            "                 ELSE IF arg_agent_identity \\notin DOMAIN arg_current_binding_generations"
-        );
-        pushln!(out, "                      THEN FALSE");
-        pushln!(
-            out,
-            "                      ELSE LET generation == arg_current_binding_generations[arg_agent_identity]"
-        );
-        pushln!(out, "                           IN /\\ generation > 0");
-        pushln!(
-            out,
-            "                              /\\ host \\in DOMAIN arg_host_binding_generations"
-        );
-        pushln!(
-            out,
-            "                              /\\ arg_host_binding_generations[host] = generation"
-        );
-        writeln!(
-            out,
-            "{}(arg_host_id, arg_binding_generation) ==",
-            prefix("mob_machine_host_binding_generation_tombstone")
-        )
-        .expect("write to string");
-        pushln!(
-            out,
-            "    [host_id |-> arg_host_id, binding_generation |-> arg_binding_generation]"
-        );
-        // Cleanup after a revoke is authorized only when the exact retained
-        // carrier generation has a durable revocation tombstone and that host
-        // is no longer Bound.
-        writeln!(
-            out,
-            "{}(arg_member_placement, arg_current_binding_generations, arg_host_bind_phase, arg_confirmed_revocations, arg_agent_identity) ==",
-            prefix("mob_machine_placed_carrier_binding_confirmed_revoked")
-        )
-        .expect("write to string");
-        pushln!(
-            out,
-            "    IF arg_agent_identity \\notin DOMAIN arg_member_placement"
-        );
-        pushln!(out, "    THEN FALSE");
-        pushln!(
-            out,
-            "    ELSE LET host == arg_member_placement[arg_agent_identity]"
-        );
-        pushln!(
-            out,
-            "         IN IF arg_agent_identity \\notin DOMAIN arg_current_binding_generations"
-        );
-        pushln!(out, "            THEN FALSE");
-        pushln!(
-            out,
-            "            ELSE LET generation == arg_current_binding_generations[arg_agent_identity]"
-        );
-        pushln!(out, "                 IN /\\ generation > 0");
-        pushln!(
-            out,
-            "                    /\\ (IF host \\in DOMAIN arg_host_bind_phase THEN arg_host_bind_phase[host] # \"Bound\" ELSE TRUE)"
-        );
-        pushln!(
-            out,
-            "                    /\\ [host_id |-> host, binding_generation |-> generation] \\in arg_confirmed_revocations"
         );
         // Mob-coordination temporal predicates (work-intent / resource-claim
         // expiry). The DSL emits calls to these guards but they had no TLA+

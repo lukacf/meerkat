@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.9.22
+
 ### Added
 
 - `RunCompletedEvent` and `TurnCompletedEvent` gain an optional `usage`
@@ -21,6 +23,27 @@
     counter above `Number.MAX_SAFE_INTEGER` does not fit: `JSON.parse` has
     already rounded it. The SDK computes nothing.
   - See the Meta changelog for what to add up and what not to.
+- `agentMemory({ distiller: {...}, steward: {...} })` takes `guidance` in
+  both blocks: a deployment's text, at most 4096 bytes of UTF-8, on what
+  belongs in agent memory and what belongs in another system. The builder
+  sends the value as written; the gateway checks it at init and refuses a
+  text that is longer, empty, no string or holds a marker of its own
+  section. See the Meta changelog.
+- A review-by time on an agent's memory records: the time after which a
+  record is due for a second look. `rememberAgentMemory` takes
+  `reviewByMs` (milliseconds since the Unix epoch). `updateAgentMemory`
+  takes `reviewByMs` too: a number sets or moves the time, `null` clears
+  it, and an update that leaves the member out keeps the time as it is.
+  `AgentMemoryRecord` and `AgentMemoryRecordMeta` carry `reviewByMs` where
+  the record holds a time, so a recall and a manifest show it, and
+  `AgentMemoryUpdateResult` carries it after an update that named one
+  (`null` once cleared). The record is written first and its time second:
+  where the time could not be stored the write stands, and
+  `reviewByNotStored` on `AgentMemoryRecord` and `AgentMemoryUpdateResult`
+  says why, with `reviewByNotStoredKind` as its token (`held`,
+  `storage_of_a_later_version`, `not_supported`, `refused` or `failed`; a
+  token of a newer gateway is kept as it is). A gateway that keeps no
+  review-by times ignores the member, and its answer names none of them.
 - `handle.listAgentMemoryVerdicts(identity, { realm?, cursor?, limit? })`
   reads the records of an identity that an open usage-audit verdict of the
   memory steward stands against (`meta/agent_memory/verdicts`). It resolves
@@ -43,6 +66,22 @@
   - An answer that says both `kept` and `notApplied` is refused.
   - The six types are exported, with `ListAgentMemoryVerdictsOptions` and
     `KeepAgentMemoryOptions`.
+- The time limit of a host tool call is readable and its cut is typed.
+  `MetaRuntime.hostToolCallTimeLimitMs` is the limit the gateway advertised
+  (120000 with the stock gateway; `null` from a gateway that advertises
+  none). A tool handler's optional third argument is a `HostToolCall`:
+  `tool`, `timeLimitMs` (what the call had left when the gateway sent it)
+  and `signal`. When the gateway tells the host that it stopped waiting for
+  a call (`callback/call_tool/cut`), the SDK aborts `call.signal` with a
+  `HostToolCallCutError` (`reason`, `limitMs`, `tool`) and writes no answer,
+  not even a late one. The SDK's own 125-second wait for a handler stays as
+  the backstop under a gateway that tells of no cut, and aborts the signal
+  with the reason `host_completion_deadline`. `HostToolCallCutError`,
+  `HOST_TOOL_CALL_CUT_REASONS`, `parseHostToolCallCut` and the types
+  `HostToolCall` and `HostToolCallCut` are exported. Every tool handler is
+  now called with that third positional argument: a JavaScript handler that
+  declares an optional third parameter of its own receives the call there,
+  and TypeScript reports the mismatch at compile time.
 
 - `identities.launchPreview()` reads what the next start of the mob would
   do with each agent of the launch's roster, without starting anything
@@ -64,6 +103,86 @@
   agents only: a stored agent the roster no longer lists is not in it. The
   call takes no roster. A candidate launch answers it too; it wakes no
   agent and writes nothing.
+- `MobHandle.hosts()`, `MobHandle.bindHost(descriptor)` and
+  `MobHandle.revokeHost(hostId)` list, bind and revoke the member hosts
+  (`rkat mob host`) of a running mob (`meta/mob_hosts/list`,
+  `meta/mob_hosts/bind` and `meta/mob_hosts/revoke`), on the handle of the
+  launch's mob and on the handle of a named mob. The mob is not recreated
+  and its agents keep their sessions. They need a gateway that serves the
+  three methods.
+  - `hosts()` resolves a `MobHostStatus` for each host a bind was started
+    for: `hostId`, `bindPhase` (`"bound"` or `"requested"`), `bound`,
+    `materializedMemberCount`, and for a bound host `endpoint`,
+    `authorityEpoch`, `capabilities` (a `MobHostCapabilities`) and what the
+    mob observed of it (`controlReachability`, `lastSeenMs`,
+    `freshnessReason`).
+  - `bindHost` takes the object of the binding descriptor file the member
+    host wrote and resolves a `MobBindHostResult` (`hostId`, `capabilities`,
+    `authorityEpoch`); `hostId` is the `placement` of an agent to be placed
+    on the host. `revokeHost` resolves a `MobRevokeHostResult` (`hostId`,
+    `releasedMembers`).
+  - The descriptor holds the host's one-time bootstrap token. It is sent
+    once, in the bind request, and nothing of it is kept or quoted: no
+    property, no cache, no log line, no error.
+  - What the mob answers rejects with the `RpcError` the gateway answered,
+    with the mob's code, data and message: `-32026` with the host named
+    when the request made no connection to the host's address, `-32602`
+    when the host rejected the bind, `-32028` when the host has since ended
+    the binding the mob's entry names. The mob keeps running after each. A
+    candidate launch's refusal of a bind or a revoke rejects with
+    `AnnouncementRefusedError` (`candidate_launch`).
+  - `MobHostOutcomeUncertainError` (an `RpcError`, `-32602` with data
+    `kind` `MOB_HOST_OUTCOME_UNCERTAIN_KIND`) is thrown when the host's
+    address took a bind or a revoke and no usable answer came: the outcome
+    is not known, and the mob's actor has stopped until the gateway is
+    started again. It has `command`, `hostId` and `actorStopped`.
+  - The transport waits at least 90 seconds for the answer of a bind and
+    150 for that of a revoke. `PersistentTransport.requestTimeoutMs` reads
+    the transport's own request timeout.
+  - The types `MobHostBindPhase`, `MobHostCapabilities`, `MobHostStatus`,
+    `MobBindHostResult` and `MobRevokeHostResult` and their parsers
+    (`parseMobHosts`, `parseMobHostStatus`, `parseMobHostCapabilities`,
+    `parseMobBindHostResult`, `parseMobRevokeHostResult`) are exported.
+- `DecisionFieldInvalidError`: `gatingAnswer()`, `gatingDismiss()` and
+  `gatingAcknowledge()` reject with it when the gateway refuses a request
+  for an open question set or alert that is at fault in one field
+  (`-32602` with data `kind` `decision_field_invalid`). `field` names the
+  field (`DecisionFieldName`, one of `DECISION_FIELD_NAMES`), `questionId`
+  the question an `answer` belongs to (`null` for every other field), and
+  `reason` the rule the field breaks (`DecisionFieldReason`, one of
+  `DECISION_FIELD_REASONS`); `refusal` holds the three, and
+  `parseDecisionFieldRefusal(data)` reads them from an error's data.
+  Nothing was decided or recorded: correct the field and call again with
+  the same `pendingId`. It is an `RpcError` with the same code and message,
+  so code that catches `RpcError` is unaffected. Both vocabularies are
+  closed and the error is raised only for a field and a rule of them: a
+  gateway that names another, and a gateway that does not name fields yet,
+  reject with the plain `RpcError` with the gateway's `data` kept. A set or
+  an alert that is no longer open names no field and rejects as before.
+
+### Changed
+
+- A stage of `agentMemory` (`distiller`, `steward`, `hygienist`) that is
+  given `maxOutputTokens` and `max_output_tokens` with different values is
+  refused (`agentMemory <stage> got maxOutputTokens and max_output_tokens
+  with different values`). For the steward and the hygienist such a call
+  passed until now, and `maxOutputTokens` won without a word; the
+  distiller's ceiling was refused under either spelling (see Fixed). The
+  same value under both spellings is forwarded.
+- The steward and the hygienist forward the output-token ceiling under the
+  snake spelling `max_output_tokens` too. That spelling passed the check
+  for unknown options and was then left out, so a plain JavaScript caller's
+  value was dropped without a word. A caller that wrote it now has it sent:
+  the steward runs under that ceiling, and a value the gateway refuses
+  (anything but a positive integer) fails `meta/init`. The hygienist is
+  parked, so its ceiling travels on its disabled form and nothing reads it.
+
+### Fixed
+
+- `agentMemory({ distiller })` takes the output-token ceiling of the
+  distill call, as `maxOutputTokens` or `max_output_tokens`, and forwards
+  it as `max_output_tokens`. The builder refused it as an unsupported
+  option; the steward and the hygienist already took `maxOutputTokens`.
 
 ## 0.9.21
 

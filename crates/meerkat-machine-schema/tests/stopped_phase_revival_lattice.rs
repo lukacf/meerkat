@@ -78,8 +78,10 @@ fn stopped_phase_exit_lattice_is_exactly_the_pinned_set() {
         // Disposal: retiring a stopped session is a machine transition.
         ("RetireRequestedFromIdle", "Retired"),
         ("RetireRequestedFromIdleUnbound", "Retired"),
-        // Destruction.
+        // Destruction: announced with a whole runtime binding, silent
+        // without one.
         ("Destroy", "Destroyed"),
+        ("DestroyUnbound", "Destroyed"),
     ]
     .into_iter()
     .map(|(name, to)| (name.to_string(), to.to_string()))

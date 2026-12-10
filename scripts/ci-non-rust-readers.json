@@ -1413,6 +1413,14 @@
         "sources": [
           "tests/integration/tests/e2e_fast_lane.rs"
         ]
+      },
+      {
+        "package": "meerkat-integration-tests",
+        "target": "test:host_council_ceiling",
+        "scope": "target",
+        "sources": [
+          "tests/integration/tests/host_council_ceiling.rs"
+        ]
       }
     ],
     "crates/meerkat-mob/src/": [
@@ -1454,6 +1462,16 @@
         ]
       }
     ],
+    "crates/meerkat-mob/tests/forked_participant_host_ceiling.rs": [
+      {
+        "package": "meerkat-integration-tests",
+        "target": "test:host_council_ceiling",
+        "scope": "target",
+        "sources": [
+          "tests/integration/tests/host_council_ceiling.rs"
+        ]
+      }
+    ],
     "crates/meerkat-mob/tests/support/live_plane.rs": [
       {
         "package": "meerkat-integration-tests",
@@ -1471,6 +1489,14 @@
         "scope": "target",
         "sources": [
           "tests/integration/tests/e2e_fast_lane.rs"
+        ]
+      },
+      {
+        "package": "meerkat-integration-tests",
+        "target": "test:host_council_ceiling",
+        "scope": "target",
+        "sources": [
+          "crates/meerkat-mob/tests/forked_participant_host_ceiling.rs"
         ]
       }
     ],
@@ -1493,6 +1519,14 @@
       {
         "package": "meerkat-integration-tests",
         "target": "test:e2e_fast_lane",
+        "scope": "target",
+        "sources": [
+          "crates/meerkat-mob/tests/support/shared.rs"
+        ]
+      },
+      {
+        "package": "meerkat-integration-tests",
+        "target": "test:host_council_ceiling",
         "scope": "target",
         "sources": [
           "crates/meerkat-mob/tests/support/shared.rs"
@@ -2995,6 +3029,8 @@
         "target": "lib",
         "scope": "target",
         "tests": [
+          "mob_generation_recovery_tlc_accepts_both_durable_source_orders",
+          "mob_generation_recovery_tlc_rejects_refusal_and_regression_mutants",
           "mob_member_removal_profile_preserves_authority_and_requires_scenario_successors",
           "mob_member_removal_tlc_controls",
           "mob_placed_completion_custody_profile_preserves_authority_and_requires_successors",
@@ -3029,7 +3065,8 @@
           "crates/xtask/src/machines/mob_remote_turn_custody.rs",
           "crates/xtask/src/machines/submit_rejection.rs",
           "crates/xtask/src/machines/mob_placed_completion_custody.rs",
-          "crates/xtask/src/machines/mob_placed_kickoff_custody.rs"
+          "crates/xtask/src/machines/mob_placed_kickoff_custody.rs",
+          "crates/xtask/src/machines/mob_generation_recovery.rs"
         ]
       }
     ],
@@ -3039,6 +3076,8 @@
         "target": "lib",
         "scope": "target",
         "tests": [
+          "mob_generation_recovery_tlc_accepts_both_durable_source_orders",
+          "mob_generation_recovery_tlc_rejects_refusal_and_regression_mutants",
           "mob_member_removal_profile_preserves_authority_and_requires_scenario_successors",
           "mob_member_removal_tlc_controls",
           "mob_placed_completion_custody_profile_preserves_authority_and_requires_successors",
@@ -3073,7 +3112,8 @@
           "crates/xtask/src/machines/mob_remote_turn_custody.rs",
           "crates/xtask/src/machines/submit_rejection.rs",
           "crates/xtask/src/machines/mob_placed_completion_custody.rs",
-          "crates/xtask/src/machines/mob_placed_kickoff_custody.rs"
+          "crates/xtask/src/machines/mob_placed_kickoff_custody.rs",
+          "crates/xtask/src/machines/mob_generation_recovery.rs"
         ]
       }
     ],
@@ -3083,6 +3123,8 @@
         "target": "lib",
         "scope": "target",
         "tests": [
+          "mob_generation_recovery_tlc_accepts_both_durable_source_orders",
+          "mob_generation_recovery_tlc_rejects_refusal_and_regression_mutants",
           "mob_member_removal_profile_preserves_authority_and_requires_scenario_successors",
           "mob_member_removal_tlc_controls",
           "mob_placed_completion_custody_profile_preserves_authority_and_requires_successors",
@@ -3117,7 +3159,8 @@
           "crates/xtask/src/machines/mob_remote_turn_custody.rs",
           "crates/xtask/src/machines/submit_rejection.rs",
           "crates/xtask/src/machines/mob_placed_completion_custody.rs",
-          "crates/xtask/src/machines/mob_placed_kickoff_custody.rs"
+          "crates/xtask/src/machines/mob_placed_kickoff_custody.rs",
+          "crates/xtask/src/machines/mob_generation_recovery.rs"
         ]
       }
     ],
@@ -3138,6 +3181,8 @@
         "target": "lib",
         "scope": "target",
         "tests": [
+          "mob_generation_recovery_tlc_accepts_both_durable_source_orders",
+          "mob_generation_recovery_tlc_rejects_refusal_and_regression_mutants",
           "mob_member_removal_profile_preserves_authority_and_requires_scenario_successors",
           "mob_member_removal_tlc_controls",
           "mob_placed_completion_custody_profile_preserves_authority_and_requires_successors",
@@ -3172,7 +3217,8 @@
           "crates/xtask/src/machines/mob_remote_turn_custody.rs",
           "crates/xtask/src/machines/submit_rejection.rs",
           "crates/xtask/src/machines/mob_placed_completion_custody.rs",
-          "crates/xtask/src/machines/mob_placed_kickoff_custody.rs"
+          "crates/xtask/src/machines/mob_placed_kickoff_custody.rs",
+          "crates/xtask/src/machines/mob_generation_recovery.rs"
         ]
       }
     ],
@@ -3452,6 +3498,21 @@
       "source": "crates/meerkat-contracts/src/bin/emit-schemas.rs",
       "literal": "artifacts/schemas",
       "why": "The schema emitter (make regen-schemas) writes artifacts/schemas; no test reads it through this binary."
+    },
+    {
+      "source": "crates/meerkat-mcp-server/src/tests/skill_resources_config_tests.rs",
+      "literal": "docs",
+      "why": "The documents directory of a plugin fixture that Plugin::new builds below a tempdir; the skill resource rows write and read only that fixture, not the repository's docs."
+    },
+    {
+      "source": "crates/meerkat-rest/src/tests/skill_resources_config_tests.rs",
+      "literal": "docs",
+      "why": "The documents directory of a plugin fixture that Plugin::new builds below a tempdir; the skill resource rows write and read only that fixture, not the repository's docs."
+    },
+    {
+      "source": "crates/meerkat-rpc/src/router.rs",
+      "literal": "docs",
+      "why": "The documents directory of a plugin fixture that SkillResourcePlugin::new builds below a tempdir in the router's skill resource rows; they write and read only that fixture, not the repository's docs."
     },
     {
       "source": "crates/meerkat-workgraph/src/store/attention_weighing/witness.rs",

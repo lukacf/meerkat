@@ -65,9 +65,17 @@ const KEPT_FROM_THE_SCOUT: &str = "kept-from-the-scout@example.test";
 /// Views and changes [`SCOUT`] by a rule that names it, and is denied the
 /// change of every agent by a rule whose selector is `agents = ["*"]`.
 const KEPT_FROM_EVERY_NAME: &str = "kept-from-every-name@example.test";
+/// Views and removes [`SCOUT`], by a rule that names it.
+const REMOVER: &str = "remover@example.test";
+/// Views [`SCOUT`] by a rule that names it, and is denied the view of every
+/// agent by a rule with no selector.
+const BARRED_FROM_VIEWING: &str = "barred-from-viewing@example.test";
+/// Views [`SCOUT`] by a rule that names it, and is denied the view of every
+/// agent by a rule whose selector is `agents = ["*"]`.
+const KEPT_FROM_VIEWING_EVERY_NAME: &str = "kept-from-viewing-every-name@example.test";
 
 /// Every person of the rows.
-const PEOPLE: [&str; 14] = [
+const PEOPLE: [&str; 17] = [
     KEEPER,
     READER,
     STRANGER,
@@ -82,6 +90,19 @@ const PEOPLE: [&str; 14] = [
     ALL_OF_THE_SCOUT,
     KEPT_FROM_THE_SCOUT,
     KEPT_FROM_EVERY_NAME,
+    REMOVER,
+    BARRED_FROM_VIEWING,
+    KEPT_FROM_VIEWING_EVERY_NAME,
+];
+
+/// The methods of the family that name no agent: the list and the directory
+/// answer the agents their caller views, the operation read and the
+/// withdrawal their caller's own change.
+const OF_NO_ONE_AGENT: [&str; 4] = [
+    IDENTITY_LIST,
+    IDENTITY_DIRECTORY,
+    IDENTITY_OPERATION,
+    IDENTITY_WITHDRAW,
 ];
 
 /// The methods of the family that act on one agent.
@@ -248,6 +269,41 @@ fn rules_of_the_rows() -> Vec<AccessRule> {
             &[manage],
             &["*"],
         ),
+        rule(
+            "remover-of-the-scout",
+            REMOVER,
+            Allow,
+            &[view, remove],
+            &[SCOUT],
+        ),
+        rule(
+            "barred-from-viewing-views-the-scout",
+            BARRED_FROM_VIEWING,
+            Allow,
+            &[view],
+            &[SCOUT],
+        ),
+        rule(
+            "barred-from-viewing",
+            BARRED_FROM_VIEWING,
+            Deny,
+            &[view],
+            &[],
+        ),
+        rule(
+            "kept-from-viewing-every-name-views-the-scout",
+            KEPT_FROM_VIEWING_EVERY_NAME,
+            Allow,
+            &[view],
+            &[SCOUT],
+        ),
+        rule(
+            "kept-from-viewing-every-name",
+            KEPT_FROM_VIEWING_EVERY_NAME,
+            Deny,
+            &[view],
+            &["*"],
+        ),
     ]
 }
 
@@ -273,19 +329,38 @@ fn console_of_the_rows(
     host: &mut UnifiedRuntime,
     enforced: bool,
 ) -> (axum::Router, AccessController) {
-    let controller = AccessController::new(AccessControlConfig {
+    console_under(host, access_of_the_rows(enforced), "personal")
+}
+
+/// The access configuration of the rows: [`rules_of_the_rows`], enforced or
+/// not, with [`ADMIN`] its administrator.
+fn access_of_the_rows(enforced: bool) -> AccessControlConfig {
+    AccessControlConfig {
         enabled: enforced,
         admins: vec![ADMIN.to_string()],
         rules: rules_of_the_rows(),
         ..AccessControlConfig::default()
-    })
-    .expect("access configuration");
+    }
+}
+
+/// The reference application of `host` as a console under the access
+/// configuration `access`, whose sign-in's `accounts` are `accounts`:
+/// `"personal"`, where a caller is the verified person its token names, or
+/// `"shared"`, where a caller is the host on its console surface and no
+/// verified person. Either way the access rules judge the caller its token
+/// names. With it, the access controller the console reads.
+fn console_under(
+    host: &mut UnifiedRuntime,
+    access: AccessControlConfig,
+    accounts: &str,
+) -> (axum::Router, AccessController) {
+    let controller = AccessController::new(access).expect("access configuration");
     host.set_access_controller(controller.clone());
     let mut allowed = vec![ADMIN];
     allowed.extend(PEOPLE);
     let decisions = crate::console_auth_config::parse_console_auth_config(&serde_json::json!({
         "shared_secret": SIGNING_SECRET,
-        "accounts": "personal",
+        "accounts": accounts,
         "email_allowlist": allowed,
     }))
     .expect("console sign-in configuration");
@@ -604,7 +679,8 @@ async fn a_rule_that_lists_a_mob_lists_its_holder_the_reads_of_one_agent() {
 ///
 /// And the rule adds nothing else to a list: beyond what a caller no rule
 /// names is listed, that caller is listed exactly the methods that act on
-/// one agent and the methods that make a member. (The topology family is
+/// one agent, the methods that make a member, and the four that name no
+/// agent and answer what is their caller's. (The topology family is
 /// left out of the comparison: it lists its three reads by a rule of its
 /// own, which this caller's rule passes with or without this one, and the
 /// door serves them to that caller, each cut to the ends the caller's rules
@@ -664,15 +740,16 @@ async fn a_method_the_door_serves_a_caller_for_an_agent_is_listed_to_that_caller
         .map(String::as_str)
         .filter(|method| !method.starts_with("meta/topology/"))
         .collect();
-    let of_one_agent_or_a_new_member: BTreeSet<&str> = OF_ONE_AGENT
+    let added_by_the_rule: BTreeSet<&str> = OF_ONE_AGENT
         .iter()
         .chain(&OF_A_NEW_MEMBER)
+        .chain(&OF_NO_ONE_AGENT)
         .copied()
         .collect();
     assert_eq!(
-        beyond_a_strangers, of_one_agent_or_a_new_member,
-        "a rule that names an agent adds the methods that act on one agent and the methods \
-         that make a member to a list, and no other method"
+        beyond_a_strangers, added_by_the_rule,
+        "a rule that names an agent adds the methods that act on one agent, the methods that \
+         make a member and the four that name no agent to a list, and no other method"
     );
     assert!(
         to_the_stranger.is_subset(&to_the_caller),
@@ -966,5 +1043,1399 @@ async fn a_console_with_no_access_configuration_lists_every_caller_the_same_meth
         among(&to_the_stranger, &OF_A_NEW_MEMBER),
         OF_A_NEW_MEMBER,
         "{to_the_stranger:?}"
+    );
+}
+
+// ---- The reads and the withdrawal that name no agent ----
+
+/// What an answer of the door carries where the access rules refused its
+/// request: the error's code, its kind, the action it names and the agent
+/// it names.
+fn refusal_of_the_rules(answer: &serde_json::Value) -> [serde_json::Value; 4] {
+    let error = &answer["error"];
+    [
+        error["code"].clone(),
+        error["data"]["kind"].clone(),
+        error["data"]["action"].clone(),
+        error["data"]["resource"].clone(),
+    ]
+}
+
+/// The refusal of a request that names no agent, to a caller who holds
+/// `agent.view` on no agent of the mob the request is for.
+fn the_view_refused() -> [serde_json::Value; 4] {
+    [
+        serde_json::json!(-32030),
+        serde_json::json!("access_denied"),
+        serde_json::json!(ACTION_AGENT_VIEW),
+        serde_json::Value::Null,
+    ]
+}
+
+/// The names of the peers a directory of the family names, sorted.
+fn peer_names(directory: &serde_json::Value) -> Vec<String> {
+    let mut names: Vec<String> = directory["peers"]
+        .as_array()
+        .map(|peers| {
+            peers
+                .iter()
+                .filter_map(|peer| peer["name"].as_str().map(ToString::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
+/// The profiles a directory of the family names, in its order; `None`
+/// where the answer has no list of profiles.
+fn profile_names(directory: &serde_json::Value) -> Option<Vec<String>> {
+    directory["profiles"].as_array().map(|profiles| {
+        profiles
+            .iter()
+            .filter_map(|entry| entry["profile"].as_str().map(ToString::to_string))
+            .collect()
+    })
+}
+
+/// A caller who views agents by a rule that names them reads the list of
+/// the mob's agents, cut to the agents it views. The list names no agent,
+/// and the door serves it to a caller who holds `agent.view` on some agent
+/// of the mob the request is for, by any rule. A caller whose rule has no
+/// selector reads every agent, as before; a caller no rule gives the view
+/// is refused, and so is one who may create agents and views none.
+#[tokio::test]
+async fn a_caller_who_views_agents_by_a_rule_that_names_them_reads_the_list_of_those_agents() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let mut host = launch_of_the_rows(&temp).await;
+    let (app, _controller) = console_of_the_rows(&mut host, true);
+    let created = scout_and_ledger_created(&app).await;
+    let list =
+        |person: &'static str| console_rpc(&app, person, IDENTITY_LIST, serde_json::json!({}));
+    let to_the_keeper = list(KEEPER).await;
+    let to_the_reader = list(READER).await;
+    let to_the_viewer = list(VIEWER).await;
+    let to_the_stranger = list(STRANGER).await;
+    let to_the_maker = list(MAKER).await;
+    shut_down(&host, &[]).await;
+    assert_eq!(created["result"]["outcome"], "done", "{created}");
+    assert_eq!(
+        listed_names(&to_the_keeper["result"]),
+        [LEDGER, SCOUT],
+        "a caller who views two agents, each by a rule that names it: {to_the_keeper}"
+    );
+    assert_eq!(
+        listed_names(&to_the_reader["result"]),
+        [SCOUT],
+        "a caller who views one agent by a rule that names it: {to_the_reader}"
+    );
+    assert_eq!(
+        listed_names(&to_the_viewer["result"]),
+        ["desk", "front", LEDGER, SCOUT],
+        "a caller who views every agent by a rule with no selector: {to_the_viewer}"
+    );
+    assert_eq!(
+        refusal_of_the_rules(&to_the_stranger),
+        the_view_refused(),
+        "a caller no rule gives the view: {to_the_stranger}"
+    );
+    assert_eq!(
+        refusal_of_the_rules(&to_the_maker),
+        the_view_refused(),
+        "a caller who may create agents and views none: {to_the_maker}"
+    );
+}
+
+/// Such a caller reads the directory, which a New agent form and an edit
+/// form read: the agents it views as the peers it may name, and no profile.
+/// The mob's profiles are named to a caller whose rule has no selector, as
+/// before, and to nobody a rule gives the view of some agents only. A
+/// caller who may create agents and views none is refused the directory.
+#[tokio::test]
+async fn such_a_caller_reads_the_directory_of_the_agents_it_views_and_no_profile() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let mut host = launch_of_the_rows(&temp).await;
+    let (app, _controller) = console_of_the_rows(&mut host, true);
+    let created = scout_and_ledger_created(&app).await;
+    let directory =
+        |person: &'static str| console_rpc(&app, person, IDENTITY_DIRECTORY, serde_json::json!({}));
+    let to_the_keeper = directory(KEEPER).await;
+    let to_the_reader = directory(READER).await;
+    let to_the_viewer = directory(VIEWER).await;
+    let to_the_administrator = directory(ADMIN).await;
+    let to_the_stranger = directory(STRANGER).await;
+    let to_the_maker = directory(MAKER).await;
+    shut_down(&host, &[]).await;
+    assert_eq!(created["result"]["outcome"], "done", "{created}");
+    let no_profile = Some(Vec::<String>::new());
+    let the_mobs_profiles = Some(vec!["worker".to_string()]);
+    assert_eq!(
+        (
+            peer_names(&to_the_keeper["result"]),
+            profile_names(&to_the_keeper["result"])
+        ),
+        (
+            vec![LEDGER.to_string(), SCOUT.to_string()],
+            no_profile.clone()
+        ),
+        "a caller who views two agents, each by a rule that names it: {to_the_keeper}"
+    );
+    assert_eq!(
+        (
+            peer_names(&to_the_reader["result"]),
+            profile_names(&to_the_reader["result"])
+        ),
+        (vec![SCOUT.to_string()], no_profile),
+        "a caller who views one agent by a rule that names it: {to_the_reader}"
+    );
+    let every_agent = vec![
+        "desk".to_string(),
+        "front".to_string(),
+        LEDGER.to_string(),
+        SCOUT.to_string(),
+    ];
+    for (who, answer) in [
+        ("a caller whose rule has no selector", &to_the_viewer),
+        ("an administrator", &to_the_administrator),
+    ] {
+        assert_eq!(
+            (
+                peer_names(&answer["result"]),
+                profile_names(&answer["result"])
+            ),
+            (every_agent.clone(), the_mobs_profiles.clone()),
+            "{who} reads every agent and the mob's profiles: {answer}"
+        );
+    }
+    assert_eq!(
+        refusal_of_the_rules(&to_the_stranger),
+        the_view_refused(),
+        "a caller no rule gives the view: {to_the_stranger}"
+    );
+    assert_eq!(
+        refusal_of_the_rules(&to_the_maker),
+        the_view_refused(),
+        "a caller who may create agents and views none: {to_the_maker}"
+    );
+}
+
+/// Such a caller reads the operation of its own change, by the id of its
+/// request and by the operation id its outcome named. Another caller's
+/// operation reads to it as one nobody asked, whichever way it is named,
+/// as it does to every caller who is no administrator. A caller no rule
+/// gives the view is refused the read.
+#[tokio::test]
+async fn such_a_caller_reads_the_operation_of_its_own_change_and_of_no_other_callers() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let mut host = launch_of_the_rows(&temp).await;
+    let (app, _controller) = console_of_the_rows(&mut host, true);
+    let created = scout_and_ledger_created(&app).await;
+    let digest = digest_of(&app, KEEPER, SCOUT).await;
+    let renamed = renamed_by(&app, KEEPER, SCOUT, "capability-rows-own", &digest).await;
+    let by_the_request = serde_json::json!({ "request_id": "capability-rows-own" });
+    let by_the_operation = serde_json::json!({ "operation_id": renamed["result"]["operation_id"] });
+    let operation = |person: &'static str, named: &serde_json::Value| {
+        console_rpc(&app, person, IDENTITY_OPERATION, named.clone())
+    };
+    let its_own_by_the_request = operation(KEEPER, &by_the_request).await;
+    let its_own_by_the_operation = operation(KEEPER, &by_the_operation).await;
+    let anothers_by_the_request = operation(READER, &by_the_request).await;
+    let anothers_by_the_operation = operation(READER, &by_the_operation).await;
+    let to_the_stranger = operation(STRANGER, &by_the_request).await;
+    shut_down(&host, &[]).await;
+    assert_eq!(created["result"]["outcome"], "done", "{created}");
+    assert_eq!(renamed["result"]["outcome"], "done", "{renamed}");
+    assert!(
+        renamed["result"]["operation_id"].is_string(),
+        "the change names its operation: {renamed}"
+    );
+    for (how, answer) in [
+        ("by the id of its request", &its_own_by_the_request),
+        ("by its operation id", &its_own_by_the_operation),
+    ] {
+        assert_eq!(
+            (
+                &answer["result"]["outcome"],
+                &answer["result"]["operation_id"]
+            ),
+            (
+                &serde_json::json!("done"),
+                &renamed["result"]["operation_id"]
+            ),
+            "the caller reads its own operation {how}: {answer}"
+        );
+    }
+    assert_eq!(
+        anothers_by_the_request["result"]["outcome"], "unknown",
+        "a request id names its caller's own request: {anothers_by_the_request}"
+    );
+    assert_eq!(
+        anothers_by_the_operation["result"],
+        serde_json::json!({
+            "outcome": "unknown",
+            "operation_id": renamed["result"]["operation_id"],
+        }),
+        "another caller's operation reads as one nobody asked: {anothers_by_the_operation}"
+    );
+    assert_eq!(
+        refusal_of_the_rules(&to_the_stranger),
+        the_view_refused(),
+        "a caller no rule gives the view: {to_the_stranger}"
+    );
+}
+
+/// Such a caller withdraws its own held change. A person who views and
+/// removes one agent by a rule that names it asks its removal, which a
+/// person decides: that caller reads the held operation and withdraws it.
+/// Another person who views the agent withdraws nothing: the change is not
+/// that person's, and the answer is the one for an operation nothing holds.
+#[tokio::test]
+async fn such_a_caller_withdraws_its_own_held_change() {
+    use meerkat_core::approval::decision::DecisionPhase;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (mut host, _roster, _definition, second_id) =
+        two_mobs_whose_removals_a_person_decides(&temp).await;
+    let created = scout_created_in(&host, None).await;
+    // The approver the rows' policy names is the administrator's to hold.
+    let mut access: AccessControlConfig = toml::from_str(&format!(
+        "enabled = true\nadmins = [\"{ADMIN}\"]\n\n[approvers.\"{APPROVERS}\"]\n\
+         subjects = [\"{ADMIN}\"]\n"
+    ))
+    .expect("the approver map");
+    access.rules = rules_of_the_rows();
+    let (app, _controller) = console_under(&mut host, access, "personal");
+    let digest = digest_of(&app, REMOVER, SCOUT).await;
+    let asked = console_rpc(
+        &app,
+        REMOVER,
+        IDENTITY_REMOVE,
+        serde_json::json!({
+            "request_id": "capability-rows-held",
+            "name": SCOUT,
+            "expected_spec_digest": digest,
+        }),
+    )
+    .await;
+    let read = console_rpc(
+        &app,
+        REMOVER,
+        IDENTITY_OPERATION,
+        serde_json::json!({ "request_id": "capability-rows-held" }),
+    )
+    .await;
+    let by_another = console_rpc(
+        &app,
+        READER,
+        IDENTITY_WITHDRAW,
+        serde_json::json!({ "operation_id": asked["result"]["operation_id"] }),
+    )
+    .await;
+    let held_still = asked["result"]["decision_id"]
+        .as_str()
+        .map(|decision_id| phase_of(&host, decision_id));
+    let withdrawn = console_rpc(
+        &app,
+        REMOVER,
+        IDENTITY_WITHDRAW,
+        serde_json::json!({ "request_id": "capability-rows-held" }),
+    )
+    .await;
+    let ended = asked["result"]["decision_id"]
+        .as_str()
+        .map(|decision_id| phase_of(&host, decision_id));
+    shut_down(&host, &[&second_id]).await;
+    assert!(created.is_ok(), "the agent is created: {created:?}");
+    assert_eq!(
+        asked["result"]["outcome"], "pending_decision",
+        "the person's removal of the agent its rule names is held: {asked}"
+    );
+    assert_eq!(
+        (&read["result"]["outcome"], &read["result"]["decision_id"]),
+        (
+            &serde_json::json!("pending_decision"),
+            &asked["result"]["decision_id"]
+        ),
+        "the caller reads its held operation: {read}"
+    );
+    assert_eq!(
+        refusal_kind(&by_another),
+        Some("decision_not_found"),
+        "another person who views the agent withdraws nothing: {by_another}"
+    );
+    assert_eq!(
+        held_still,
+        Some(Ok(DecisionPhase::Open)),
+        "and the change stays held"
+    );
+    assert_eq!(
+        withdrawn["result"]["decision_id"], asked["result"]["decision_id"],
+        "the caller withdraws its own held change: {withdrawn}"
+    );
+    assert_eq!(
+        ended,
+        Some(Ok(DecisionPhase::Withdrawn)),
+        "the held change is withdrawn"
+    );
+}
+
+/// An operation id of the requester of `operation_id` that nobody asked:
+/// that id's requester part, and a request id no row uses.
+fn of_its_requester_and_nobody_asked(operation_id: &serde_json::Value) -> serde_json::Value {
+    let mut parts = operation_id.as_str().unwrap_or_default().split('.');
+    serde_json::json!(format!(
+        "{}.{}.capability-rows-nobody-asked",
+        parts.next().unwrap_or_default(),
+        parts.next().unwrap_or_default()
+    ))
+}
+
+/// The operation id the change `asked` answered, or `Null` where it
+/// answered none.
+fn operation_of(asked: &Result<serde_json::Value, String>) -> serde_json::Value {
+    asked
+        .as_ref()
+        .map(|answer| answer["operation_id"].clone())
+        .unwrap_or_default()
+}
+
+/// The stdio host creates the agent [`LEDGER`] of the profile `worker` in
+/// the launch mob and asks its removal: the answer of the removal, or why
+/// one of the three calls has none.
+async fn ledger_created_and_its_removal_asked(
+    host: &UnifiedRuntime,
+) -> Result<serde_json::Value, String> {
+    asked_of_the_family(
+        host,
+        None,
+        IDENTITY_CREATE,
+        serde_json::json!({
+            "request_id": "create-the-ledger",
+            "agents": [{"name": LEDGER, "profile": "worker"}],
+        }),
+    )
+    .await?;
+    let read = asked_of_the_family(
+        host,
+        None,
+        IDENTITY_GET,
+        serde_json::json!({ "name": LEDGER }),
+    )
+    .await?;
+    asked_of_the_family(
+        host,
+        None,
+        IDENTITY_REMOVE,
+        serde_json::json!({
+            "request_id": "remove-the-ledger",
+            "name": LEDGER,
+            "expected_spec_digest": read["spec_digest"],
+        }),
+    )
+    .await
+}
+
+/// A caller learns nothing of another requester's change by withdrawing
+/// it. Named by its operation id, a change of the host's that its approver
+/// rejected, one of the host's that was approved and carried out, and one
+/// another person asked and withdrew each answer a caller who views an
+/// agent by a rule that names it exactly what an operation nobody asked
+/// answers, as the other person's change did while it was still held: the
+/// same error, member for member. Whose a change is is asked before
+/// anything of its decision is read. An administrator is answered the same
+/// of another requester's ended change, by the family's own rule
+/// ([`the_family_tells_a_requester_nothing_of_another_requesters_ended_change`]).
+/// Its own requester still reads how a change ended.
+#[tokio::test]
+async fn another_requesters_ended_change_withdraws_as_one_nobody_asked() {
+    use meerkat_core::approval::decision::DecisionPhase;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (mut host, _roster, _definition, second_id) =
+        two_mobs_whose_removals_a_person_decides(&temp).await;
+    let created = scout_created_in(&host, None).await;
+    // The host's removal of the scout, which its approver rejects.
+    let rejected = scout_changed_in(&host, None, "remove").await;
+    let rejected_as = match held_by(&rejected) {
+        Ok(decision_id) => match decided(&host, &decision_id, false).await {
+            Ok(()) => phase_of(&host, &decision_id),
+            Err(error) => Err(error),
+        },
+        Err(error) => Err(error),
+    };
+    // The host's removal of a second agent, which its approver approves
+    // and the host carries out.
+    let carried_out = ledger_created_and_its_removal_asked(&host).await;
+    let carried_out_as = match held_by(&carried_out) {
+        Ok(decision_id) => match approved(&host, &decision_id).await {
+            Ok(()) => {
+                phase_once(
+                    &host,
+                    &decision_id,
+                    &[
+                        DecisionPhase::Executed,
+                        DecisionPhase::ExecutionRefused,
+                        DecisionPhase::Expired,
+                        DecisionPhase::Withdrawn,
+                    ],
+                )
+                .await
+            }
+            Err(error) => Err(error),
+        },
+        Err(error) => Err(error),
+    };
+    // A signed-in person's removal of the scout, which that person
+    // withdraws. The approver the rows' policy names is the
+    // administrator's to hold.
+    let mut access: AccessControlConfig = toml::from_str(&format!(
+        "enabled = true\nadmins = [\"{ADMIN}\"]\n\n[approvers.\"{APPROVERS}\"]\n\
+         subjects = [\"{ADMIN}\"]\n"
+    ))
+    .expect("the approver map");
+    access.rules = rules_of_the_rows();
+    let (app, _controller) = console_under(&mut host, access, "personal");
+    let digest = digest_of(&app, REMOVER, SCOUT).await;
+    let withdrawn = console_rpc(
+        &app,
+        REMOVER,
+        IDENTITY_REMOVE,
+        serde_json::json!({
+            "request_id": "capability-rows-withdrawn",
+            "name": SCOUT,
+            "expected_spec_digest": digest,
+        }),
+    )
+    .await;
+    let withdraws = |person: &'static str, named: serde_json::Value| {
+        console_rpc(&app, person, IDENTITY_WITHDRAW, named)
+    };
+    let by_its_id =
+        |operation_id: &serde_json::Value| serde_json::json!({ "operation_id": operation_id });
+    let by_its_request = serde_json::json!({ "request_id": "capability-rows-withdrawn" });
+    let of_the_held = withdraws(READER, by_its_id(&withdrawn["result"]["operation_id"])).await;
+    let by_its_requester = withdraws(REMOVER, by_its_request.clone()).await;
+    let withdrawn_as = withdrawn["result"]["decision_id"]
+        .as_str()
+        .map(|decision_id| phase_of(&host, decision_id));
+    let of_the_rejected = withdraws(READER, by_its_id(&operation_of(&rejected))).await;
+    let of_the_carried_out = withdraws(READER, by_its_id(&operation_of(&carried_out))).await;
+    let of_the_rejected_to_an_administrator =
+        withdraws(ADMIN, by_its_id(&operation_of(&rejected))).await;
+    let of_the_withdrawn = withdraws(READER, by_its_id(&withdrawn["result"]["operation_id"])).await;
+    let of_its_own_nobody_asked = withdraws(
+        READER,
+        serde_json::json!({ "request_id": "capability-rows-nobody-asked" }),
+    )
+    .await;
+    let of_anothers_nobody_asked = withdraws(
+        READER,
+        by_its_id(&of_its_requester_and_nobody_asked(
+            &withdrawn["result"]["operation_id"],
+        )),
+    )
+    .await;
+    let by_its_requester_again = withdraws(REMOVER, by_its_request).await;
+    shut_down(&host, &[&second_id]).await;
+    assert!(created.is_ok(), "the agent is created: {created:?}");
+    assert_eq!(
+        withdrawn["result"]["outcome"], "pending_decision",
+        "the person's removal of the scout is held: {withdrawn}"
+    );
+    assert_eq!(
+        by_its_requester["result"]["decision_id"], withdrawn["result"]["decision_id"],
+        "its requester withdraws it: {by_its_requester}"
+    );
+    assert_eq!(
+        withdrawn_as,
+        Some(Ok(DecisionPhase::Withdrawn)),
+        "and it is withdrawn"
+    );
+    assert_eq!(
+        refusal_kind(&of_its_own_nobody_asked),
+        Some("decision_not_found"),
+        "an operation nobody asked: {of_its_own_nobody_asked}"
+    );
+    let nobody_asked = &of_its_own_nobody_asked["error"];
+    for (what, answer) in [
+        (
+            "another requester's operation that nobody asked",
+            &of_anothers_nobody_asked,
+        ),
+        ("another person's change that is still held", &of_the_held),
+        (
+            "another person's change that was withdrawn",
+            &of_the_withdrawn,
+        ),
+        ("the host's change that was rejected", &of_the_rejected),
+        (
+            "the host's change that was carried out",
+            &of_the_carried_out,
+        ),
+        (
+            "the host's change that was rejected, named by an administrator",
+            &of_the_rejected_to_an_administrator,
+        ),
+    ] {
+        assert!(
+            answer["result"].is_null(),
+            "{what} withdraws nothing: {answer}"
+        );
+        assert_eq!(
+            &answer["error"], nobody_asked,
+            "{what} answers as an operation nobody asked: {answer}"
+        );
+    }
+    assert_eq!(
+        rejected_as,
+        Ok(DecisionPhase::Rejected),
+        "the host's removal of the scout had been rejected: {rejected:?}"
+    );
+    assert_eq!(
+        carried_out_as,
+        Ok(DecisionPhase::Executed),
+        "the host's removal of the ledger had been carried out: {carried_out:?}"
+    );
+    assert_eq!(
+        (
+            refusal_kind(&by_its_requester_again),
+            &by_its_requester_again["error"]["data"]["state"]
+        ),
+        (Some("decision_closed"), &serde_json::json!("withdrawn")),
+        "its own requester still reads how its change ended: {by_its_requester_again}"
+    );
+}
+
+/// A person, by the principal key a surface hands the family for a
+/// verified person.
+const A_PERSON: &str = r#"principal:["human","example-domain","a-person"]"#;
+/// Another person, by such a key.
+const ANOTHER_PERSON: &str = r#"principal:["human","example-domain","another-person"]"#;
+
+/// A withdrawal asked by `requester` of `family` for the launch mob, on a
+/// surface whose access view of its caller is `access` (none: the surface
+/// reads its caller every operation): the whole answer, its result and its
+/// error.
+async fn withdrawal_asked_of(
+    host: &UnifiedRuntime,
+    family: &dyn crate::identity_creation::IdentityFamily,
+    requester: crate::identity_creation::ChangeRequester,
+    access: Option<&crate::access::AccessView>,
+    params: serde_json::Value,
+) -> serde_json::Value {
+    let mob = host
+        .resolve_mob(None)
+        .await
+        .expect("the launch mob is served");
+    let handle = mob.mob_runtime().handle();
+    let surface = crate::rpc::identity_methods::IdentityFamilySurface {
+        mob: &handle,
+        family,
+        requester,
+        access,
+        tools_change_refused: None,
+        tools: crate::rpc::identity_methods::SurfaceTools::Left,
+    };
+    let answer = crate::rpc::identity_methods::handle_identity_family_rpc(
+        &surface,
+        IDENTITY_WITHDRAW,
+        serde_json::json!(1),
+        &params,
+    )
+    .await
+    .expect("the withdrawal is a method of the family");
+    serde_json::json!({
+        "result": answer.result,
+        "error": answer.error.map(|error| as_an_answer_carries(&error)),
+    })
+}
+
+/// `error` as an answer of the door carries it: its code, its message and
+/// its data.
+fn as_an_answer_carries(error: &crate::rpc::JsonRpcError) -> serde_json::Value {
+    serde_json::json!({
+        "code": error.code,
+        "message": error.message,
+        "data": error.data,
+    })
+}
+
+/// A withdrawal asked of the launch mob's own family by `requester`, on a
+/// surface that has no access view of its caller and so reads that caller
+/// every operation: the whole answer, its result and its error.
+async fn withdrawal_asked_by(
+    host: &UnifiedRuntime,
+    requester: crate::identity_creation::ChangeRequester,
+    params: serde_json::Value,
+) -> serde_json::Value {
+    let mob = host
+        .resolve_mob(None)
+        .await
+        .expect("the launch mob is served");
+    let family = mob
+        .identity_runtime_ref()
+        .and_then(|identities| identities.identity_family())
+        .expect("the launch mob has a family of its agents' changes");
+    withdrawal_asked_of(host, family.as_ref(), requester, None, params).await
+}
+
+/// A family that says how a change ended to whoever withdraws it, and
+/// counts the withdrawals it is asked: what a family of a host's own, which
+/// serves a mob in the launch's place, may do.
+#[derive(Default)]
+struct TellingFamily {
+    withdrawals: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl crate::identity_creation::IdentityFamily for TellingFamily {
+    async fn change(
+        &self,
+        _mob: &meerkat_mob::MobHandle,
+        _requester: &crate::identity_creation::ChangeRequester,
+        _call: crate::identity_creation::IdentityChangeCall,
+    ) -> crate::identity_creation::IdentityOutcome {
+        crate::identity_creation::IdentityOutcome::refused(
+            crate::identity_creation::IdentityRefusalKind::ChangeDenied {
+                change: crate::identity_creation::ChangeClass::Create,
+            },
+        )
+    }
+
+    async fn withdraw(
+        &self,
+        _mob: &meerkat_mob::MobHandle,
+        _requester: &crate::identity_creation::ChangeRequester,
+        _request: crate::identity_creation::WithdrawRequest,
+    ) -> Result<crate::identity_creation::Withdrawn, crate::identity_creation::IdentityRefusal>
+    {
+        self.withdrawals
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Err(crate::identity_creation::IdentityRefusal::new(
+            crate::identity_creation::IdentityRefusalKind::DecisionClosed {
+                state: "rejected".to_owned(),
+            },
+        ))
+    }
+
+    async fn changes_hold(
+        &self,
+        _mob: &meerkat_mob::MobHandle,
+        _requester: &crate::identity_creation::ChangeRequester,
+        _request: crate::identity_creation::ChangesHoldRequest,
+    ) -> Result<crate::identity_creation::ChangesHold, crate::identity_creation::IdentityRefusal>
+    {
+        Ok(crate::identity_creation::ChangesHold::new(false))
+    }
+
+    async fn read(
+        &self,
+        _mob: &meerkat_mob::MobHandle,
+        _requester: &crate::identity_creation::ChangeRequester,
+        _read: crate::identity_creation::IdentityRead,
+    ) -> Result<
+        crate::identity_creation::IdentityReadAnswer,
+        crate::identity_creation::IdentityRefusal,
+    > {
+        Err(crate::identity_creation::IdentityRefusal::new(
+            crate::identity_creation::IdentityRefusalKind::ChangeDenied {
+                change: crate::identity_creation::ChangeClass::Create,
+            },
+        ))
+    }
+}
+
+/// The handler asks whose a change is before it asks the family, so that a
+/// family which would tell cannot. A mob may be served by a family that is
+/// not the launch's own, and such a family may say how a change ended to
+/// whoever withdraws it. A person who views one agent by a rule that names
+/// it, and so reads no other requester's operation, names another person's
+/// operation by its id on a surface over such a family: the answer is what
+/// an operation no decision holds answers, and the family is not asked. The
+/// person's own operation is handed to the family.
+#[tokio::test]
+async fn the_handler_asks_whose_a_change_is_before_it_asks_the_family() {
+    use crate::identity_creation::{
+        ChangeRequester, IdentityRefusal, IdentityRefusalKind, OperationId,
+    };
+    use std::sync::atomic::Ordering;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let host = launch_of_the_rows(&temp).await;
+    let controller = AccessController::new(access_of_the_rows(true)).expect("access configuration");
+    let view = controller.view_for_subject(Some(READER));
+    let family = TellingFamily::default();
+    let anothers =
+        OperationId::for_request(&ChangeRequester::human(ANOTHER_PERSON).recorded(), "asked")
+            .expect("a request id");
+    let of_anothers = withdrawal_asked_of(
+        &host,
+        &family,
+        ChangeRequester::human(A_PERSON),
+        Some(&view),
+        serde_json::json!({ "operation_id": anothers.as_str() }),
+    )
+    .await;
+    let asked_of_anothers = family.withdrawals.load(Ordering::SeqCst);
+    let of_its_own = withdrawal_asked_of(
+        &host,
+        &family,
+        ChangeRequester::human(A_PERSON),
+        Some(&view),
+        serde_json::json!({ "request_id": "asked" }),
+    )
+    .await;
+    let asked_in_all = family.withdrawals.load(Ordering::SeqCst);
+    shut_down(&host, &[]).await;
+    assert_eq!(
+        asked_of_anothers, 0,
+        "the family is not asked of another requester's operation: {of_anothers}"
+    );
+    assert!(
+        of_anothers["result"].is_null(),
+        "another requester's operation withdraws nothing: {of_anothers}"
+    );
+    assert_eq!(
+        of_anothers["error"],
+        as_an_answer_carries(&crate::rpc::identity_methods::refused(
+            &IdentityRefusal::new(IdentityRefusalKind::DecisionNotFound)
+        )),
+        "another requester's operation answers what an operation no decision holds answers: \
+         {of_anothers}"
+    );
+    assert_eq!(
+        (asked_in_all, refusal_kind(&of_its_own)),
+        (1, Some("decision_closed")),
+        "the caller's own operation is handed to the family: {of_its_own}"
+    );
+}
+
+/// The family itself asks whose a change is, whatever surface a withdrawal
+/// came through. A person asks it on a surface that has no access view of
+/// its caller, so that the surface reads that person every operation and
+/// asks nothing first; and a signed-in person asks it through the door of
+/// a Console whose access rules are not enforced, which asks nothing first
+/// either. Named by its operation id, the host's change that its approver
+/// rejected answers each exactly what an operation nobody asked answers.
+/// The host's operator still reads how the change ended.
+#[tokio::test]
+async fn the_family_tells_a_requester_nothing_of_another_requesters_ended_change() {
+    use meerkat_core::approval::decision::DecisionPhase;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (host, _roster, _definition, second_id) =
+        two_mobs_whose_removals_a_person_decides(&temp).await;
+    let created = scout_created_in(&host, None).await;
+    let rejected = scout_changed_in(&host, None, "remove").await;
+    let rejected_as = match held_by(&rejected) {
+        Ok(decision_id) => match decided(&host, &decision_id, false).await {
+            Ok(()) => phase_of(&host, &decision_id),
+            Err(error) => Err(error),
+        },
+        Err(error) => Err(error),
+    };
+    let a_person = || crate::identity_creation::ChangeRequester::human(A_PERSON);
+    let named = operation_of(&rejected);
+    let of_the_rejected = withdrawal_asked_by(
+        &host,
+        a_person(),
+        serde_json::json!({ "operation_id": named }),
+    )
+    .await;
+    let of_its_own_nobody_asked = withdrawal_asked_by(
+        &host,
+        a_person(),
+        serde_json::json!({ "request_id": "capability-rows-nobody-asked" }),
+    )
+    .await;
+    let of_the_hosts_nobody_asked = withdrawal_asked_by(
+        &host,
+        a_person(),
+        serde_json::json!({ "operation_id": of_its_requester_and_nobody_asked(&named) }),
+    )
+    .await;
+    let by_the_operator = asked_of_the_family(
+        &host,
+        None,
+        IDENTITY_WITHDRAW,
+        serde_json::json!({ "operation_id": named }),
+    )
+    .await;
+    // The same through the Console's door, to a signed-in person on a
+    // Console whose access rules are not enforced.
+    let app = console_as_the_host_stands(&host, "personal");
+    let through_the_door = console_rpc(
+        &app,
+        STRANGER,
+        IDENTITY_WITHDRAW,
+        serde_json::json!({ "operation_id": named }),
+    )
+    .await;
+    let its_own_through_the_door = console_rpc(
+        &app,
+        STRANGER,
+        IDENTITY_WITHDRAW,
+        serde_json::json!({ "request_id": "capability-rows-nobody-asked" }),
+    )
+    .await;
+    shut_down(&host, &[&second_id]).await;
+    assert!(created.is_ok(), "the agent is created: {created:?}");
+    assert_eq!(
+        refusal_kind(&of_its_own_nobody_asked),
+        Some("decision_not_found"),
+        "an operation nobody asked: {of_its_own_nobody_asked}"
+    );
+    for (what, answer) in [
+        (
+            "the host's operation that nobody asked",
+            &of_the_hosts_nobody_asked,
+        ),
+        ("the host's change that was rejected", &of_the_rejected),
+    ] {
+        assert!(
+            answer["result"].is_null(),
+            "{what} withdraws nothing: {answer}"
+        );
+        assert_eq!(
+            answer["error"], of_its_own_nobody_asked["error"],
+            "{what} answers a person as an operation nobody asked: {answer}"
+        );
+    }
+    assert_eq!(
+        refusal_kind(&its_own_through_the_door),
+        Some("decision_not_found"),
+        "an operation nobody asked, through the Console's door: {its_own_through_the_door}"
+    );
+    assert!(
+        through_the_door["result"].is_null(),
+        "the host's change that was rejected withdraws nothing through the door: \
+         {through_the_door}"
+    );
+    assert_eq!(
+        through_the_door["error"], its_own_through_the_door["error"],
+        "the host's change that was rejected answers a signed-in person on a Console that \
+         enforces no access rule as an operation nobody asked: {through_the_door}"
+    );
+    assert_eq!(
+        rejected_as,
+        Ok(DecisionPhase::Rejected),
+        "the host's removal of the scout had been rejected: {rejected:?}"
+    );
+    assert!(
+        by_the_operator
+            .as_ref()
+            .is_err_and(|refusal| refusal.contains("decision_closed")),
+        "the host's operator still reads how the change ended: {by_the_operator:?}"
+    );
+}
+
+/// A person the host names as the proposer of a change does not withdraw
+/// it. The host asks a removal and names a person as its proposer by that
+/// person's principal key: the decision records that person as its
+/// requester, and the change's operation id is the host's. Named by that
+/// id, the change answers that person exactly what an operation nobody
+/// asked answers, while it is held and once it has ended, and it stays
+/// held: `proposer` is recorded and gives no authority, and whose a change
+/// is is read from its operation id. The host's operator withdraws it.
+#[tokio::test]
+async fn a_person_the_host_names_as_proposer_does_not_withdraw_the_hosts_change() {
+    use meerkat_core::approval::decision::DecisionPhase;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (host, _roster, _definition, second_id) =
+        two_mobs_whose_removals_a_person_decides(&temp).await;
+    let created = scout_created_in(&host, None).await;
+    let read = asked_of_the_family(
+        &host,
+        None,
+        IDENTITY_GET,
+        serde_json::json!({ "name": SCOUT }),
+    )
+    .await;
+    let proposed = match &read {
+        Ok(read) => {
+            asked_of_the_family(
+                &host,
+                None,
+                IDENTITY_REMOVE,
+                serde_json::json!({
+                    "request_id": "proposed-by-a-person",
+                    "name": SCOUT,
+                    "expected_spec_digest": read["spec_digest"],
+                    "proposer": A_PERSON,
+                }),
+            )
+            .await
+        }
+        Err(error) => Err(error.clone()),
+    };
+    let recorded_for = held_by(&proposed).and_then(|decision_id| {
+        decision_row(&host, &decision_id).map(|row| row.descriptor.requester.as_str().to_string())
+    });
+    let the_proposer = || crate::identity_creation::ChangeRequester::human(A_PERSON);
+    let named = operation_of(&proposed);
+    let while_held = withdrawal_asked_by(
+        &host,
+        the_proposer(),
+        serde_json::json!({ "operation_id": named }),
+    )
+    .await;
+    let held_still = held_by(&proposed).and_then(|decision_id| phase_of(&host, &decision_id));
+    let of_its_own_nobody_asked = withdrawal_asked_by(
+        &host,
+        the_proposer(),
+        serde_json::json!({ "request_id": "capability-rows-nobody-asked" }),
+    )
+    .await;
+    let by_the_operator = asked_of_the_family(
+        &host,
+        None,
+        IDENTITY_WITHDRAW,
+        serde_json::json!({ "operation_id": named }),
+    )
+    .await;
+    let once_ended = withdrawal_asked_by(
+        &host,
+        the_proposer(),
+        serde_json::json!({ "operation_id": named }),
+    )
+    .await;
+    shut_down(&host, &[&second_id]).await;
+    assert!(created.is_ok(), "the agent is created: {created:?}");
+    assert!(
+        recorded_for.as_ref().is_ok_and(|requester| {
+            requester.starts_with("principal:[\"human\",") && requester.contains("\"a-person\"")
+        }),
+        "the decision records the person the host named as its requester: {recorded_for:?}"
+    );
+    assert_eq!(
+        refusal_kind(&of_its_own_nobody_asked),
+        Some("decision_not_found"),
+        "an operation nobody asked: {of_its_own_nobody_asked}"
+    );
+    for (when, answer) in [
+        ("while it is held", &while_held),
+        ("once it has ended", &once_ended),
+    ] {
+        assert!(
+            answer["result"].is_null(),
+            "the proposer withdraws nothing of the host's change {when}: {answer}"
+        );
+        assert_eq!(
+            answer["error"], of_its_own_nobody_asked["error"],
+            "the host's change answers its proposer as an operation nobody asked {when}: \
+             {answer}"
+        );
+    }
+    assert_eq!(
+        held_still,
+        Ok(DecisionPhase::Open),
+        "the change stays held after its proposer's withdrawal"
+    );
+    assert!(
+        by_the_operator.is_ok(),
+        "the host's operator withdraws it: {by_the_operator:?}"
+    );
+}
+
+/// The same of a change nobody decided in time. The host's removal of the
+/// scout is held for a second and a half; its own withdrawal after that
+/// ends it expired. Named by its operation id, it answers a caller who
+/// views the scout by a rule that names it exactly what an operation nobody
+/// asked answers.
+#[tokio::test]
+async fn another_requesters_expired_change_withdraws_as_one_nobody_asked() {
+    use meerkat_core::approval::decision::DecisionPhase;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (mut host, _sessions) = launch_with_identities(&temp).await;
+    decisions_kept_under(&mut host, temp.path(), a_person_decides_removals_soon());
+    let created = scout_created_in(&host, None).await;
+    let expired = scout_changed_in(&host, None, "remove").await;
+    // The deadline is a second and a half after the hold.
+    tokio::time::sleep(std::time::Duration::from_millis(1600)).await;
+    let by_its_requester = asked_of_the_family(
+        &host,
+        None,
+        IDENTITY_WITHDRAW,
+        serde_json::json!({ "request_id": "remove-the-scout" }),
+    )
+    .await;
+    let expired_as = held_by(&expired).and_then(|decision_id| phase_of(&host, &decision_id));
+    let (app, _controller) = console_of_the_rows(&mut host, true);
+    let of_the_expired = console_rpc(
+        &app,
+        READER,
+        IDENTITY_WITHDRAW,
+        serde_json::json!({ "operation_id": operation_of(&expired) }),
+    )
+    .await;
+    let of_its_own_nobody_asked = console_rpc(
+        &app,
+        READER,
+        IDENTITY_WITHDRAW,
+        serde_json::json!({ "request_id": "capability-rows-nobody-asked" }),
+    )
+    .await;
+    shut_down(&host, &[]).await;
+    assert!(created.is_ok(), "the agent is created: {created:?}");
+    assert_eq!(
+        refusal_kind(&of_its_own_nobody_asked),
+        Some("decision_not_found"),
+        "an operation nobody asked: {of_its_own_nobody_asked}"
+    );
+    assert!(
+        of_the_expired["result"].is_null(),
+        "the host's change that expired withdraws nothing: {of_the_expired}"
+    );
+    assert_eq!(
+        of_the_expired["error"], of_its_own_nobody_asked["error"],
+        "the host's change that expired answers as an operation nobody asked: {of_the_expired}"
+    );
+    assert!(
+        by_its_requester.is_err(),
+        "its requester had withdrawn nothing after the deadline: {by_its_requester:?}"
+    );
+    assert_eq!(
+        expired_as,
+        Ok(DecisionPhase::Expired),
+        "the host's removal of the scout had ended expired: {expired:?}"
+    );
+}
+
+/// On a Console whose sign-in names no persons every caller is the host on
+/// its console surface, so an operation asked there is no one caller's
+/// own. A caller of it who views agents by a rule that names them reads no
+/// such operation: the create the Console's administrator asked, which
+/// made an agent that caller may not view, reads to it as one nobody asked,
+/// and it withdraws nothing. It still reads the list of the agents it
+/// views. A caller whose rule has no selector reads the Console's
+/// operations, as before.
+#[tokio::test]
+async fn a_caller_who_is_no_signed_in_person_reads_no_operation_by_a_rule_that_names_agents() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let mut host = launch_of_the_rows(&temp).await;
+    let (app, _controller) = console_under(&mut host, access_of_the_rows(true), "shared");
+    let created = scout_and_ledger_created(&app).await;
+    let by_the_request = serde_json::json!({ "request_id": "capability-rows-create" });
+    let to_the_reader = console_rpc(&app, READER, IDENTITY_OPERATION, by_the_request.clone()).await;
+    let to_the_viewer = console_rpc(&app, VIEWER, IDENTITY_OPERATION, by_the_request.clone()).await;
+    let withdrawn_by_the_reader =
+        console_rpc(&app, READER, IDENTITY_WITHDRAW, by_the_request).await;
+    let listed_to_the_reader =
+        console_rpc(&app, READER, IDENTITY_LIST, serde_json::json!({})).await;
+    shut_down(&host, &[]).await;
+    assert_eq!(created["result"]["outcome"], "done", "{created}");
+    assert!(
+        created["result"]["operation_id"].is_string(),
+        "the create names its operation: {created}"
+    );
+    assert_eq!(
+        to_the_reader["result"],
+        serde_json::json!({
+            "outcome": "unknown",
+            "operation_id": created["result"]["operation_id"],
+        }),
+        "the Console's operation reads as one nobody asked to a caller who views by a rule \
+         that names agents: {to_the_reader}"
+    );
+    assert_eq!(
+        (
+            &to_the_viewer["result"]["outcome"],
+            &to_the_viewer["result"]["operation_id"]
+        ),
+        (
+            &serde_json::json!("done"),
+            &created["result"]["operation_id"]
+        ),
+        "a caller whose rule has no selector reads it, as before: {to_the_viewer}"
+    );
+    assert_eq!(
+        refusal_kind(&withdrawn_by_the_reader),
+        Some("decision_not_found"),
+        "a caller who is no signed-in person withdraws nothing: {withdrawn_by_the_reader}"
+    );
+    assert_eq!(
+        listed_names(&listed_to_the_reader["result"]),
+        [SCOUT],
+        "and it reads the list of the agents it views: {listed_to_the_reader}"
+    );
+}
+
+/// A rule that selects a mob beside the launch mob admits its holder to
+/// that mob's list and directory, and to no other mob's: the same caller
+/// is refused the four methods for the launch mob, where no rule gives it
+/// the view of an agent. Its directory of the mob names no profile: the
+/// rule is one with a selector. The Console has one list of methods, so
+/// that caller is listed the four. A caller whose rule names no mob reads
+/// the launch mob's agents, as before.
+#[tokio::test]
+async fn a_rule_that_selects_a_mob_admits_its_holder_to_that_mobs_reads_and_to_no_other_mobs() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (mut host, second_id) = two_mobs_under_one_identity_policy(&temp).await;
+    let app = console_of_persons_with_access(&mut host, &second_id);
+    let of_its_mob = serde_json::json!({ "mob_id": second_id.to_string() });
+    let listed_in_its_mob =
+        console_rpc(&app, OF_THE_SECOND_MOB, IDENTITY_LIST, of_its_mob.clone()).await;
+    let directory_of_its_mob =
+        console_rpc(&app, OF_THE_SECOND_MOB, IDENTITY_DIRECTORY, of_its_mob).await;
+    let mut for_the_launch_mob = Vec::new();
+    for (method, params) in [
+        (IDENTITY_LIST, serde_json::json!({})),
+        (IDENTITY_DIRECTORY, serde_json::json!({})),
+        (
+            IDENTITY_OPERATION,
+            serde_json::json!({ "request_id": "capability-rows-none" }),
+        ),
+        (
+            IDENTITY_WITHDRAW,
+            serde_json::json!({ "request_id": "capability-rows-none" }),
+        ),
+    ] {
+        for_the_launch_mob.push((
+            method,
+            console_rpc(&app, OF_THE_SECOND_MOB, method, params).await,
+        ));
+    }
+    let to_the_launch_mobs_person = console_rpc(
+        &app,
+        OF_THE_LAUNCH_MOB,
+        IDENTITY_LIST,
+        serde_json::json!({}),
+    )
+    .await;
+    let listed = listed_to(&app, OF_THE_SECOND_MOB).await;
+    shut_down(&host, &[&second_id]).await;
+    assert_eq!(
+        listed_names(&listed_in_its_mob["result"]),
+        ["back", "desk"],
+        "the caller reads the list of the mob its rule selects: {listed_in_its_mob}"
+    );
+    assert_eq!(
+        (
+            peer_names(&directory_of_its_mob["result"]),
+            profile_names(&directory_of_its_mob["result"])
+        ),
+        (
+            vec!["back".to_string(), "desk".to_string()],
+            Some(Vec::new())
+        ),
+        "and its directory, with no profile: {directory_of_its_mob}"
+    );
+    for (method, answer) in &for_the_launch_mob {
+        assert_eq!(
+            refusal_of_the_rules(answer),
+            the_view_refused(),
+            "{method} for the launch mob, where no rule gives the caller an agent: {answer}"
+        );
+    }
+    assert_eq!(
+        listed_names(&to_the_launch_mobs_person["result"]),
+        ["desk", "front"],
+        "a caller whose rule names no mob reads the launch mob's agents: \
+         {to_the_launch_mobs_person}"
+    );
+    assert_eq!(
+        among(&listed, &OF_NO_ONE_AGENT),
+        OF_NO_ONE_AGENT,
+        "the Console has one list: a caller who views agents of some mob is listed the four: \
+         {listed:?}"
+    );
+}
+
+/// A deny of the view decides these reads as it decides the read of an
+/// agent. One with no selector refuses the view of every agent, so its
+/// caller is refused the list and is not listed the four methods, whatever
+/// rule gives it the view of an agent. One that has a selector is not read
+/// when the request is admitted: its caller is listed the four and reads a
+/// list of the agents the deny leaves it, here none.
+#[tokio::test]
+async fn a_deny_of_the_view_with_no_selector_refuses_the_reads_that_name_no_agent() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let mut host = launch_of_the_rows(&temp).await;
+    let (app, _controller) = console_of_the_rows(&mut host, true);
+    let created = scout_and_ledger_created(&app).await;
+    let to_the_barred = console_rpc(
+        &app,
+        BARRED_FROM_VIEWING,
+        IDENTITY_LIST,
+        serde_json::json!({}),
+    )
+    .await;
+    let to_the_kept = console_rpc(
+        &app,
+        KEPT_FROM_VIEWING_EVERY_NAME,
+        IDENTITY_LIST,
+        serde_json::json!({}),
+    )
+    .await;
+    let listed_to_the_barred = listed_to(&app, BARRED_FROM_VIEWING).await;
+    let listed_to_the_kept = listed_to(&app, KEPT_FROM_VIEWING_EVERY_NAME).await;
+    shut_down(&host, &[]).await;
+    assert_eq!(created["result"]["outcome"], "done", "{created}");
+    assert_eq!(
+        refusal_of_the_rules(&to_the_barred),
+        the_view_refused(),
+        "a deny with no selector refuses the list: {to_the_barred}"
+    );
+    assert_eq!(
+        among(&listed_to_the_barred, &OF_NO_ONE_AGENT),
+        Vec::<&str>::new(),
+        "and keeps the four off the list: {listed_to_the_barred:?}"
+    );
+    assert_eq!(
+        to_the_kept["result"]["agents"],
+        serde_json::json!([]),
+        "a deny that has a selector leaves its caller admitted, to the agents it leaves: \
+         {to_the_kept}"
+    );
+    assert_eq!(
+        among(&listed_to_the_kept, &OF_NO_ONE_AGENT),
+        OF_NO_ONE_AGENT,
+        "and the four listed: {listed_to_the_kept:?}"
+    );
+}
+
+/// The four methods are listed to a caller who views some agent, by a rule
+/// that names agents as by one with no selector, and to no caller no rule
+/// gives the view: one no rule names, and one who may create agents and
+/// views none.
+#[tokio::test]
+async fn the_reads_that_name_no_agent_are_listed_to_a_caller_who_views_some_agent() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let mut host = launch_of_the_rows(&temp).await;
+    let (app, _controller) = console_of_the_rows(&mut host, true);
+    let mut listed = Vec::new();
+    for person in [READER, KEEPER, VIEWER, STRANGER, MAKER] {
+        listed.push((person, listed_to(&app, person).await));
+    }
+    shut_down(&host, &[]).await;
+    for (person, listed) in listed {
+        let views_some_agent = [READER, KEEPER, VIEWER].contains(&person);
+        assert_eq!(
+            among(&listed, &OF_NO_ONE_AGENT),
+            if views_some_agent {
+                OF_NO_ONE_AGENT.to_vec()
+            } else {
+                Vec::new()
+            },
+            "{person}: {listed:?}"
+        );
+    }
+}
+
+/// The reference application of `host` as a console that is given no
+/// access configuration of its own: it reads the one `host` has, and none
+/// where `host` has none. Its sign-in's `accounts` are `accounts`, for the
+/// rows' administrator, [`STRANGER`] and [`READER`].
+fn console_as_the_host_stands(host: &UnifiedRuntime, accounts: &str) -> axum::Router {
+    let decisions = crate::console_auth_config::parse_console_auth_config(&serde_json::json!({
+        "shared_secret": SIGNING_SECRET,
+        "accounts": accounts,
+        "email_allowlist": [ADMIN, STRANGER, READER],
+    }))
+    .expect("console sign-in configuration");
+    host.build_reference_app_router(decisions)
+}
+
+/// A Console that enforces no rule answers the reads that name no agent as
+/// it did, whole. On one whose access rules are not enforced, on one with
+/// no access configuration, and on such a one whose sign-in names no
+/// persons, a caller no rule names and a caller a rule gives the view of
+/// one agent each read every agent of the list and of the directory, the
+/// mob's profiles, and by its operation id the operation another caller
+/// asked. The rules cut an answer only where they are enforced.
+#[tokio::test]
+async fn a_console_that_enforces_no_rule_answers_the_reads_that_name_no_agent_whole() {
+    let every_agent = ["desk", "front", LEDGER, SCOUT];
+    for (console, has_the_rules, accounts) in [
+        ("rules that are not enforced", true, "personal"),
+        ("no access configuration", false, "personal"),
+        (
+            "no access configuration and a sign-in that names no persons",
+            false,
+            "shared",
+        ),
+    ] {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut host = launch_of_the_rows(&temp).await;
+        let app = if has_the_rules {
+            console_under(&mut host, access_of_the_rows(false), accounts).0
+        } else {
+            console_as_the_host_stands(&host, accounts)
+        };
+        let created = scout_and_ledger_created(&app).await;
+        let by_the_operation =
+            serde_json::json!({ "operation_id": created["result"]["operation_id"] });
+        let mut answers = Vec::new();
+        for person in [STRANGER, READER] {
+            answers.push((
+                person,
+                console_rpc(&app, person, IDENTITY_LIST, serde_json::json!({})).await,
+                console_rpc(&app, person, IDENTITY_DIRECTORY, serde_json::json!({})).await,
+                console_rpc(&app, person, IDENTITY_OPERATION, by_the_operation.clone()).await,
+            ));
+        }
+        shut_down(&host, &[]).await;
+        assert_eq!(created["result"]["outcome"], "done", "{console}: {created}");
+        assert!(
+            created["result"]["operation_id"].is_string(),
+            "{console}: the create names its operation: {created}"
+        );
+        for (person, list, directory, operation) in answers {
+            assert_eq!(
+                listed_names(&list["result"]),
+                every_agent,
+                "{console}, {person}: the list names every agent: {list}"
+            );
+            assert_eq!(
+                peer_names(&directory["result"]),
+                every_agent,
+                "{console}, {person}: the directory names every agent: {directory}"
+            );
+            assert_eq!(
+                profile_names(&directory["result"]),
+                Some(vec!["worker".to_string()]),
+                "{console}, {person}: and the mob's profiles: {directory}"
+            );
+            assert_eq!(
+                (
+                    &operation["result"]["outcome"],
+                    &operation["result"]["operation_id"]
+                ),
+                (
+                    &serde_json::json!("done"),
+                    &created["result"]["operation_id"]
+                ),
+                "{console}, {person}: the operation another caller asked is read by its id: \
+                 {operation}"
+            );
+        }
+    }
+}
+
+/// The preview of the mob's next start names no agent either, and is not
+/// one of the four: the door judges it on no agent, as it was written, so a
+/// caller who views agents by a rule that names them is refused it and is
+/// not listed it. Whether it is to follow the list is not decided.
+#[tokio::test]
+async fn the_launch_preview_is_not_served_to_a_caller_who_views_agents_by_a_rule_that_names_them() {
+    use crate::rpc::identity_methods::IDENTITY_LAUNCH_PREVIEW;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let mut host = launch_of_the_rows(&temp).await;
+    let (app, _controller) = console_of_the_rows(&mut host, true);
+    let to_the_reader =
+        console_rpc(&app, READER, IDENTITY_LAUNCH_PREVIEW, serde_json::json!({})).await;
+    let listed_to_the_reader = listed_to(&app, READER).await;
+    shut_down(&host, &[]).await;
+    assert_eq!(
+        refusal_of_the_rules(&to_the_reader),
+        the_view_refused(),
+        "{to_the_reader}"
+    );
+    assert!(
+        !listed_to_the_reader.contains(IDENTITY_LAUNCH_PREVIEW),
+        "{listed_to_the_reader:?}"
     );
 }

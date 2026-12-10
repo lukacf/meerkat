@@ -18,13 +18,18 @@
 //! answer: the arm goes on as for an id that is not pending, so the caller
 //! cannot tell such an alert from an id that names nothing. For an alert
 //! the caller may see, the caller must be a verified person
-//! ([`ConsoleApprovalDecider`], `approver_unauthenticated`). An alert takes
-//! one decision, `approve` with the presented digest and nothing else: that
-//! is the acknowledgement. `reject`, `deny` and `escalate` are invalid
-//! params and decide nothing, and so is a request that carries `answers`.
-//! A request the alert would not take is refused before anything is
-//! recorded for it (`not_open`, `subject_changed`, typed, in the form the
-//! decision methods give them). The acknowledgement is then handed to the
+//! ([`ConsoleApprovalDecider`], `approver_unauthenticated`). An alert that
+//! is no longer open is then answered with the decision's own refusal
+//! (`not_open`), before any field of the request is read. An open alert
+//! takes one decision, `approve` with the presented digest and nothing
+//! else: that is the acknowledgement. `reject`, `deny` and `escalate`
+//! decide nothing, and neither does a request that carries `answers` or
+//! lacks its digest: each is invalid params that name the field at fault,
+//! typed ([`crate::ask_user::decide_field`]), the alert is as it was held,
+//! and it takes the corrected request. A request on another digest than
+//! the alert's is refused before anything is recorded for it
+//! (`subject_changed`, typed, in the form the decision methods give it).
+//! The acknowledgement is then handed to the
 //! decision owner ([`crate::ask_user::alerts::acknowledge_alert`]) as one
 //! attested human decision: person authenticated, in the login it was made
 //! in, on the ingress `console`, at the time this route observed it. The
@@ -44,12 +49,15 @@ use meerkat_core::approval::consent::AuthenticatedApprover;
 use meerkat_core::approval::decision::{DecisionIngress, DecisionReference};
 use meerkat_runtime::decision::{DecisionClock, SystemDecisionClock};
 
-use super::question_sets::{FencedPerson, Ineligible, internal_error};
+use super::question_sets::{
+    FencedPerson, Ineligible, field_invalid, internal_error, requested_decision,
+};
 use super::*;
 use crate::ask_user::alerts::{
     AlertAcknowledge, AlertRefusal, HeldAlert, acknowledge_alert, acknowledgement_request,
     alerts_result, held_alert, open_alerts,
 };
+use crate::ask_user::decide_field::{DecideField, DecideFieldInvalid, DecideFieldReason};
 use crate::ask_user::{CONSOLE_CHANNEL, QuestionSetEvent, refused_answer};
 use crate::durable_decisions::{DecisionEventBinding, RuntimeDecisions};
 
@@ -124,25 +132,39 @@ pub(super) async fn decide(
     else {
         return Some(approver_unauthenticated_rpc_error(response_id));
     };
-    let Some(raw_decision) = params.get("decision").and_then(Value::as_str) else {
-        return Some(invalid_params(response_id, "decision required"));
+    // An alert that is no longer open takes no acknowledgement, so no
+    // correction either: the decision's own refusal, before any field is
+    // read.
+    if let Some(refusal) = alert.not_open() {
+        return Some(refused_answer(&response_id, alert.decision_id(), refusal));
+    }
+    // An alert takes `approve` and no other decision.
+    let not_taken = |sentence: &str| {
+        DecideFieldInvalid::new(
+            DecideField::Decision,
+            DecideFieldReason::NotAccepted,
+            sentence,
+        )
     };
-    match console_gating_decision(raw_decision) {
+    match requested_decision(params) {
         Ok(GatingDecision::Approve) => {}
         Ok(GatingDecision::Reject) => {
-            return Some(invalid_params(
+            return Some(field_invalid(
                 response_id,
-                "an alert cannot be rejected: it is acknowledged with approve",
+                &not_taken("an alert cannot be rejected: it is acknowledged with approve"),
             ));
         }
         Ok(GatingDecision::Escalate) => {
-            return Some(invalid_params(response_id, "an alert cannot be escalated"));
+            return Some(field_invalid(
+                response_id,
+                &not_taken("an alert cannot be escalated"),
+            ));
         }
-        Err(message) => return Some(invalid_params(response_id, message)),
+        Err(invalid) => return Some(field_invalid(response_id, &invalid)),
     }
     let presented_digest = match acknowledgement_request(params) {
         Ok(digest) => digest,
-        Err(message) => return Some(invalid_params(response_id, message)),
+        Err(invalid) => return Some(field_invalid(response_id, &invalid)),
     };
     // A request the alert would not take is refused before anything is
     // recorded for it.

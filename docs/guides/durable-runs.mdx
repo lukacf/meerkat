@@ -46,11 +46,16 @@ final round, in which the model answers without calling tools, ends the run
 with the usual end-of-run save, which also removes the cursor.
 Structured-output extraction takes no round commits.
 
-The one exception is a round whose model response contains an image: the run
-cursor cannot hold images, so that round takes only the second commit. If the
-process stops during its tools, the run asks the model again for that round,
-as it does when the process stops during a model call, and the new
-response's tool calls are dispatched as new calls.
+Two kinds of round take only the second commit. The first is a round whose
+model response contains an image: the run cursor cannot hold images. The
+second is a round with a tool call whose arguments are refused where they
+enter, because they use a reserved key (an object key that begins with
+`$serde_json::private::`) or nest arrays and objects more than 96 deep: that
+call is answered with a tool error and is not run, and the run cursor cannot
+hold the refusal.
+If the process stops during the tools of such a round, the run asks the model
+again for that round, as it does when the process stops during a model call,
+and the new response's tool calls are dispatched as new calls.
 
 If a round commit fails, the run ends with the error. When the first commit
 fails, none of the round's tools has run.
@@ -77,12 +82,22 @@ store, so its cost depends on the backend:
 |-------|---------------|------------------------|
 | `sqlite` | HeadCanonical | The rows the round added |
 | `jsonl` | WholeBlob | The whole session document |
-| host store | WholeBlob | The whole session document |
+| host store | WholeBlob | The whole session document, or the parts of it the round changed when the store declares segmented session documents |
 
 A WholeBlob realm writes the whole document twice per tool round, so over a
 run of N rounds the bytes it writes grow with N squared. Long, tool-heavy
 runs are cheapest on a `sqlite` realm. A round without tool calls adds no
 commit.
+
+A host store can declare segmented session documents
+(`HostStore::session_document_layout`, from 0.9.22). Core then keeps a
+session's document as segments in the session's own scope, and a commit
+writes the segments the round changed and a small manifest, in one batch,
+however long the session is. The declaration is off by default, because
+0.9.21 and earlier cannot read a session saved that way. A host that
+declared it and goes back to such a release first withdraws the declaration
+and saves every session document whole again with one call: see
+[Going Back To A Release Without Segments](/reference/host-store-spi#going-back-to-a-release-without-segments).
 
 ## After A Crash
 
@@ -548,7 +563,9 @@ the round's tool calls are dispatched again under the same call ids. Each one
 goes through authorization, approval review and pre- and post-tool hooks
 again; no approval given before the crash is reused. MCP tools and host callback tools
 are dispatched again the same way, and a callback request to a client is
-sent again.
+sent again. The calls that are not dispatched again, a staged call whose
+arguments use a reserved key among them, are listed under
+[Calls Answered As Interrupted](#calls-answered-as-interrupted).
 
 A run that a store fence gap suspends (see
 [One writer, fenced](#one-writer-fenced)) resumes the same way, in the same
@@ -634,7 +651,15 @@ This applies to:
 - a call to one of Core's comms tools that sends to another agent (every
   comms tool except the roster read);
 - a call that would run as a detached job under a runner that declares it
-  cannot resume or repeat work.
+  cannot resume or repeat work;
+- a call whose staged arguments use a reserved key (an object key that
+  begins with `$serde_json::private::`) or nest arrays and objects more
+  than 96 deep, whatever its tool, also where the process custody records
+  say that its process never started. The error names the namespace or
+  the bound. A round with such a call takes no first
+  commit (see [What A Round Commits](#what-a-round-commits)), so only a
+  run that a release without that check staged holds one, and that run may
+  have run the call.
 
 Process custody records are not kept on every host. Where there are none,
 the first case does not apply and a foreground shell call is dispatched
@@ -688,7 +713,7 @@ effect that the dedupe key does not catch.
 **Process custody records are not kept on every host.** Core records the
 processes a session's shell calls start on Linux and macOS, when the agent
 factory has a runtime root (`AgentFactory::runtime_root`; the CLI, the RPC,
-REST and MCP servers and Meerkat Meta's HTTP gateway set one). On Windows, and
+REST and MCP servers and Meerkat Meta's gateways set one). On Windows, and
 in a Rust embedding whose factory has no runtime root, Core holds no record
 that a call's process may have run. A foreground shell call of the
 interrupted round is then dispatched again like any other call, under the
@@ -1015,7 +1040,9 @@ lists every read and the re-base rule.
   restart or a takeover, start the login again. Completed credentials are not
   affected.
 - **Write volume.** A host-store realm's runtime store is WholeBlob (see
-  [Cost By Realm Backend](#cost-by-realm-backend)).
+  [Cost By Realm Backend](#cost-by-realm-backend)): unless the store declares
+  segmented session documents, every commit writes the whole session
+  document.
 
 Before you run a host store in production, run the host store chapter of the
 `meerkat-store-conformance` crate against it (see
@@ -1029,15 +1056,18 @@ Before you run a host store in production, run the host store chapter of the
   dedupe key.
 - A run that crashes before its first commit runs its input again as a new
   run.
-- A round whose model response contains an image takes no first commit; a
-  crash during its tools asks the model again for that round.
+- A round whose model response contains an image, or a tool call whose
+  arguments use a reserved key, takes no first commit; a crash during its
+  tools asks the model again for that round.
 - Round commits serve crash recovery only. A run that fails and whose inputs
   are queued for another attempt discards its round commits and starts again
   from its inputs, as before 0.9.5. On a WholeBlob realm, once a round
   commit after a compaction has made the compacted document the committed
   base, the run's inputs are committed with it, so a later failure ends the
   run without running its inputs again.
-- A WholeBlob realm writes the whole session document at every commit.
+- A WholeBlob realm writes the whole session document at every commit,
+  except a host store that declares segmented session documents (see
+  [Cost By Realm Backend](#cost-by-realm-backend)).
 - On a `jsonl` or host-store realm, a run whose final save follows a
   compaction with no round commit since, and whose process stops before the
   run ends, is closed as interrupted although its transcript is whole: it

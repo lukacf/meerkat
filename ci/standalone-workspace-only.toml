@@ -90,6 +90,7 @@ tests = [
     "agent::runner::skill_activation_effect_tests::a_declaration_in_an_application_call_is_refused_typed",
     "agent::runner::skill_activation_effect_tests::a_start_dropped_mid_send_owes_the_stream_no_terminal",
     "agent::runner::skill_activation_effect_tests::a_terminal_dropped_mid_send_is_owed_to_the_stream_only",
+    "agent::runner::skill_activation_effect_tests::an_application_call_with_a_reserved_key_in_its_arguments_is_answered_by_a_tool_error_naming_the_reserved_key",
     "agent::runner::skill_activation_effect_tests::an_external_tool_call_refusal_reaches_the_host_observer",
     "agent::runner::skill_activation_effect_tests::an_unreadable_fork_seed_is_dropped_with_one_notice_and_runs_go_on",
     "agent::runner::skill_activation_effect_tests::an_unreadable_fork_seed_keeps_copied_skill_bodies_from_the_model",
@@ -284,6 +285,8 @@ tests = [
     "agent::state::tests::generic_fatal_llm_failure_uses_machine_terminal_cause_and_preserves_detail",
     "agent::state::tests::governed_authorization::a_compaction_summary_rebuilds_after_a_stale_read_whose_change_completed",
     "agent::state::tests::governed_authorization::a_compaction_summary_waits_out_an_owner_change_in_progress",
+    "agent::state::tests::governed_authorization::a_consented_retained_attempt_appends_no_block_the_session_cannot_keep",
+    "agent::state::tests::governed_authorization::a_consented_retained_attempt_whose_result_uses_a_reserved_key_is_not_kept",
     "agent::state::tests::governed_authorization::a_controller_request_carries_no_session_reasoning_effort_level",
     "agent::state::tests::governed_authorization::a_controller_summary_carries_no_session_reasoning_effort_level",
     "agent::state::tests::governed_authorization::a_declaration_in_a_consented_retained_attempt_is_refused_typed",
@@ -676,6 +679,7 @@ target = "src/lib.rs"
 reason = "needs meerkat-runtime, which depends on this crate"
 modules = [
     "inproc::wake_route_tests",
+    "io_task::tests::kept_close_rows",
     "io_task::tests::marks_rows",
     "io_task::tests::order_rows",
     "mcp::tools::tests::marks_carry_rows",
@@ -683,6 +687,7 @@ modules = [
     "runtime::comms_runtime::tests::inbox_read_rows",
     "runtime::comms_runtime::tests::injected_subscription_rows",
     "runtime::comms_runtime::tests::marks_receipt_rows",
+    "runtime::comms_runtime::tests::not_sent_rows",
     "runtime::comms_runtime::tests::send_attachment_tests",
     "runtime::comms_runtime::tests::send_size_tests",
 ]
@@ -719,8 +724,8 @@ tests = [
     "event_injector::tests::test_comms_event_injector_sends_to_inbox",
     "event_injector::tests::test_inject_with_subscription_cleans_up_on_full",
     "event_injector::tests::test_inject_with_subscription_stores_subscriber_and_sends_item",
-    "host_acceptor::tests::a_kept_envelope_whose_sender_hung_up_is_not_taken_on_a_multi_thread_runtime",
-    "host_acceptor::tests::a_kept_envelope_whose_sender_hung_up_is_not_taken_when_the_row_lands",
+    "host_acceptor::tests::a_kept_envelope_is_not_taken_after_observed_close_on_a_current_thread_runtime",
+    "host_acceptor::tests::a_kept_envelope_is_not_taken_after_observed_close_on_a_multi_thread_runtime",
     "host_acceptor::tests::a_marked_message_kept_while_its_row_is_owed_is_taken_with_its_marks",
     "host_acceptor::tests::a_reference_to_a_senders_blob_is_taken_through_the_hosts_listener",
     "host_acceptor::tests::a_refusal_that_is_not_about_trust_is_never_followed_by_a_second_admission",

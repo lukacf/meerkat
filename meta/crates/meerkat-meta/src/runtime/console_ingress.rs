@@ -1345,10 +1345,14 @@ fn apply_access_to_experience(body: &mut Value, view: &AccessView) {
         {
             intersect_bool(capabilities, "can_send_messages", any_can_send);
             intersect_bool(capabilities, "can_retire_members", any_can_retire);
+            // Whether the caller may make members under names of its own
+            // choosing (a side chat's): the door's own decision for a spawn
+            // under a name no rule lists, which `meta/capabilities` reads
+            // for its flag of the same name.
             intersect_bool(
                 capabilities,
                 "can_spawn_members",
-                view.allows(crate::access::ACTION_AGENT_SPAWN),
+                view.may_spawn_under_a_new_name(),
             );
             intersect_bool(
                 capabilities,

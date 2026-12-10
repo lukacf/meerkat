@@ -316,6 +316,9 @@ pub(crate) fn rehydrate_portable_profile(portable: &PortableProfile) -> Result<P
             web_search: portable.tools.web_search,
             read_only: portable.tools.read_only,
             deny: portable.tools.deny.clone(),
+            // The portable vocabulary carries no discovery choice: a profile
+            // that leaves its definition states none.
+            discovery: Default::default(),
             mcp: Vec::new(),
             mcp_servers,
             rust_bundles: Vec::new(),
@@ -427,6 +430,7 @@ mod tests {
                 web_search: None,
                 read_only: false,
                 deny: vec!["mob_wire".to_string()],
+                discovery: Default::default(),
                 mcp: Vec::new(),
                 mcp_servers: vec![stdio, sse, selected.clone()],
                 rust_bundles: Vec::new(),
@@ -679,6 +683,27 @@ mod tests {
         assert_eq!(portable.tools.deny, ["shell", "council"]);
         let rehydrated = rehydrate_portable_profile(&portable).expect("rehydrate");
         assert_eq!(rehydrated.tools.deny, ["shell", "council"]);
+    }
+
+    /// The portable form of a profile carries no tool discovery choice: a
+    /// profile that states one is projected as the same profile without it,
+    /// and the profile rehydrated from that form states none.
+    #[test]
+    fn a_tool_discovery_choice_does_not_travel_in_the_portable_profile() {
+        let without = access_profile(Vec::new());
+        let mut with = without.clone();
+        with.tools.discovery = crate::profile::ToolDiscoveryConfig {
+            mode: Some(meerkat_core::ToolDiscoveryMode::Deferred),
+            inline: vec!["orders_lookup".to_string()],
+        };
+        let portable = project(&with).expect("a profile that states a choice is projected");
+        assert_eq!(
+            portable,
+            project(&without).expect("forward projection"),
+            "the choice is no part of the portable form"
+        );
+        let rehydrated = rehydrate_portable_profile(&portable).expect("rehydrate");
+        assert!(rehydrated.tools.discovery.is_unset());
     }
 
     #[test]

@@ -3030,6 +3030,12 @@ enum ConfigCommands {
         with_generation: bool,
     },
     /// Replace the config with the provided content
+    ///
+    /// The write is refused, and nothing is written, while the config it
+    /// would store holds a skill resource declaration (`skills.resources`)
+    /// that is wrong without a look at the file system, whether or not this
+    /// write states it. The refusal prints the declaration's key and a
+    /// reason code; take the declaration out, with a write or by hand.
     Set {
         /// Path to a TOML or JSON config file
         #[arg(
@@ -3049,6 +3055,12 @@ enum ConfigCommands {
         expected_generation: Option<u64>,
     },
     /// Apply a JSON merge patch to the config
+    ///
+    /// The write is refused, and nothing is written, while the config it
+    /// would store holds a skill resource declaration (`skills.resources`)
+    /// that is wrong without a look at the file system, whether or not the
+    /// patch states it. The refusal prints the declaration's key and a
+    /// reason code; take the declaration out, with a patch or by hand.
     Patch {
         /// Path to a JSON patch file
         #[arg(value_name = "FILE", required_unless_present = "json")]
@@ -5437,7 +5449,9 @@ fn parse_cli_control_scope(
     let wire: meerkat_contracts::WireControlScope =
         serde_json::from_value(serde_json::Value::String(raw.to_string())).map_err(|_| {
             anyhow::anyhow!(
-                "invalid scope '{raw}' (expected one of: list, read_history,                  subscribe_events, send_command, cancel, retire, wire_topology,                  live, admin_host, admin_grants)"
+                "invalid scope '{raw}' (expected one of: list, read_history, \
+                 subscribe_events, send_command, cancel, retire, wire_topology, \
+                 live, admin_host, admin_grants)"
             )
         })?;
     Ok(meerkat_mob::machines::mob_machine::ControlScope::from(wire))
@@ -6982,6 +6996,12 @@ async fn handle_config_set(
         }
     };
 
+    // A skill resource declaration that is wrong without a look at the file
+    // system is refused here; the failure names its configuration key and
+    // the reason code, and nothing is written.
+    meerkat::validate_skill_resource_declarations(&config)
+        .map_err(|e| exit_status::typed_failure(e, |e| format!("Failed to persist config: {e}")))?;
+
     let (store, base_dir) = resolve_config_store(scope).await?;
     let runtime =
         meerkat_core::ConfigRuntime::new(Arc::clone(&store), base_dir.join("config_state.json"));
@@ -7084,6 +7104,16 @@ async fn handle_config_patch(
     let (store, base_dir) = resolve_config_store(scope).await?;
     let runtime =
         meerkat_core::ConfigRuntime::new(Arc::clone(&store), base_dir.join("config_state.json"));
+    // The document the patch would commit. A skill resource declaration in
+    // it that is wrong without a look at the file system is refused here;
+    // the failure names its configuration key and the reason code, and
+    // nothing is written.
+    let preview = runtime
+        .patch_preview(&ConfigDelta(patch_value.clone()))
+        .await
+        .map_err(|e| exit_status::typed_failure(e, |e| format!("Failed to patch config: {e}")))?;
+    meerkat::validate_skill_resource_declarations(&preview)
+        .map_err(|e| exit_status::typed_failure(e, |e| format!("Failed to patch config: {e}")))?;
     let snapshot = runtime
         .patch(ConfigDelta(patch_value), expected_generation)
         .await
@@ -17138,6 +17168,8 @@ async fn run_agent_with_llm_override(
             model_fallback: None,
             tool_access_policy: help_tool_access_policy,
             declared_tool_restriction: None,
+            // No tool discovery choice: the build does what it did before.
+            tool_discovery: Default::default(),
             tool_dispatch_admission: None,
             application_tool_policy: meerkat_core::ApplicationToolPolicyBinding::Unmanaged,
             tool_consequence_policy_registry: None,
@@ -24756,26 +24788,42 @@ async fn handle_mob_live_command(
     }
 }
 
-#[cfg(all(test, feature = "mob"))]
-#[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
-mod mob_typed_exit_tests {
-    use super::*;
+#[cfg(test)]
+mod cli_log_capture {
+    use std::sync::{Arc, Mutex};
 
-    #[derive(Clone)]
-    struct CaptureWriter(Arc<Mutex<Vec<u8>>>);
+    #[derive(Clone, Default)]
+    pub(super) struct Buffer(pub(super) Arc<Mutex<Vec<u8>>>);
 
-    impl std::io::Write for CaptureWriter {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            if let Ok(mut sink) = self.0.lock() {
-                sink.extend_from_slice(buf);
-            }
-            Ok(buf.len())
+    impl std::io::Write for Buffer {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extend_from_slice(bytes);
+            Ok(bytes.len())
         }
 
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
     }
+
+    // One factory keeps the capture and its anchor the same concrete
+    // subscriber type, including the writer closure.
+    pub(super) fn subscriber(buffer: Buffer) -> impl tracing::Subscriber + Send + Sync {
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .with_writer(move || buffer.clone())
+            .finish()
+    }
+}
+
+#[cfg(all(test, feature = "mob"))]
+#[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+mod mob_typed_exit_tests {
+    use super::*;
 
     /// T-B10 (DEC-P7B-13): `rkat mob live open` prints the verbatim
     /// `LiveOpenResult` JSON on stdout only; the single-use token appears
@@ -24804,12 +24852,12 @@ mod mob_typed_exit_tests {
             advisories: Vec::new(),
         };
 
-        let captured = Arc::new(Mutex::new(Vec::<u8>::new()));
-        let writer = CaptureWriter(Arc::clone(&captured));
-        let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::level_filters::LevelFilter::TRACE)
-            .with_writer(move || writer.clone())
-            .finish();
+        let captured = cli_log_capture::Buffer::default();
+        // Ask every registered dispatch when an unsubscribed thread reaches
+        // a callsite first, rather than caching that thread's empty interest.
+        let _interest_anchor =
+            tracing::Dispatch::new(cli_log_capture::subscriber(Default::default()));
+        let subscriber = cli_log_capture::subscriber(captured.clone());
 
         let (stdout_doc, stderr_note) = tracing::subscriber::with_default(subscriber, || {
             // Probe event proves the capture pipeline works — the token
@@ -24830,7 +24878,7 @@ mod mob_typed_exit_tests {
 
         // tracing: probe present, token absent.
         let logs =
-            String::from_utf8_lossy(captured.lock().expect("capture lock poisoned").as_slice())
+            String::from_utf8_lossy(captured.0.lock().expect("capture lock poisoned").as_slice())
                 .to_string();
         assert!(
             logs.contains("live-open-capture-probe"),
@@ -37391,20 +37439,6 @@ default_model = "gemma"
         );
     }
 
-    #[derive(Clone, Default)]
-    struct CanaryLogBuffer(Arc<std::sync::Mutex<Vec<u8>>>);
-
-    impl std::io::Write for CanaryLogBuffer {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
     /// CLI entry point of the MCP OAuth canary (ADR-001 secret-canary requirement):
     /// the CLI host login (loopback, advisory launch, completion), a launch
     /// that reports failure but navigated, a refused exchange, and the
@@ -37418,14 +37452,12 @@ default_model = "gemma"
         };
         use tracing_subscriber::util::SubscriberInitExt;
 
-        let logs = CanaryLogBuffer::default();
-        let writer = logs.clone();
-        let _capture = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::TRACE)
-            .with_ansi(false)
-            .with_writer(move || writer.clone())
-            .finish()
-            .set_default();
+        let logs = cli_log_capture::Buffer::default();
+        // Keep a second dispatch registered while another test thread may
+        // reach the same callsite without a subscriber.
+        let _interest_anchor =
+            tracing::Dispatch::new(cli_log_capture::subscriber(Default::default()));
+        let _capture = cli_log_capture::subscriber(logs.clone()).set_default();
 
         let fixture = McpOAuthFixture::spawn().await.unwrap();
         let runtime = meerkat_runtime::MeerkatMachine::ephemeral();
@@ -37533,21 +37565,33 @@ default_model = "gemma"
         let authorize_url = format!(
             "https://auth.example.test/authorize?client_id=c&state={STATE}&code_challenge={CHALLENGE}&code_challenge_method=S256"
         );
-        let logs = CanaryLogBuffer::default();
-        let writer = logs.clone();
-        let _capture = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::TRACE)
-            .with_ansi(false)
-            .with_writer(move || writer.clone())
-            .finish()
-            .set_default();
+        let logs = cli_log_capture::Buffer::default();
+        // Keep a second dispatch registered while another test thread may
+        // reach the same callsite without a subscriber.
+        let _interest_anchor =
+            tracing::Dispatch::new(cli_log_capture::subscriber(Default::default()));
+        let _capture = cli_log_capture::subscriber(logs.clone()).set_default();
         let captured = || String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
 
-        // Positive control: an opener that logs what it spawns is caught.
-        assert!(launch_provider_authorize_url(&authorize_url, |url| {
+        fn logging_opener(url: &str) -> std::io::Result<()> {
             tracing::debug!("background spawn: {url}");
             Ok(())
-        }));
+        }
+
+        // Register this exact logging callsite first on a thread with no
+        // subscriber. In a fresh process, one capture alone can then miss
+        // the logging opener below even though its subscriber enables DEBUG.
+        std::thread::spawn(|| {
+            logging_opener("unsubscribed opener").expect("the first opener succeeds");
+        })
+        .join()
+        .expect("the unsubscribed opener finished");
+
+        // Positive control: an opener that logs what it spawns is caught.
+        assert!(launch_provider_authorize_url(
+            &authorize_url,
+            logging_opener
+        ));
         assert!(
             captured().contains(STATE),
             "positive control: a logging opener's record is captured"

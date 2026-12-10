@@ -4657,6 +4657,92 @@ mod tests {
         );
     }
 
+    /// A seat's context is a free value from outside (a spawn's context, a
+    /// roster row's). The stored row keeps it four levels deeper than it
+    /// nests alone: the row, the event, its kind and the seat's build
+    /// inputs. A context nested to the bound of `meerkat_core`'s entry
+    /// check, and eight levels more, survives the stored roundtrip; and the
+    /// deepest context that does is pinned, so that a new wrapper around it
+    /// shows here.
+    #[test]
+    fn a_stored_seat_context_nested_to_the_bound_reads_back() {
+        /// The deepest nesting the JSON layer reads.
+        const READ_BY_THE_JSON_LAYER: usize = 127;
+        /// The levels the stored row adds around a seat's context.
+        const LEVELS_AROUND_THE_CONTEXT: usize = 4;
+        /// The room that must stay under what the JSON layer reads.
+        const ROOM: usize = 8;
+
+        // A context whose arrays and objects nest `depth` deep.
+        fn nested(depth: usize) -> serde_json::Value {
+            let mut value = serde_json::json!(1);
+            for _ in 1..depth {
+                value = serde_json::Value::Array(vec![value]);
+            }
+            serde_json::json!({ "rows": value })
+        }
+
+        // Whether a seat whose context nests `depth` deep is stored and
+        // read back as it was.
+        fn reads_back(depth: usize) -> bool {
+            let sid = SessionId::from_uuid(Uuid::nil());
+            let identity = AgentIdentity::from("seated");
+            let inputs = crate::runtime::SeatBuildInputs {
+                context: Some(nested(depth)),
+                ..Default::default()
+            };
+            let seat = MobEvent {
+                cursor: 1,
+                timestamp: Utc::now(),
+                mob_id: MobId::from("test-mob"),
+                kind: MobEventKind::MemberSpawned(
+                    MemberSpawnedEvent::new(
+                        identity.clone(),
+                        Generation::new(1),
+                        FenceToken::new(2),
+                        AgentRuntimeId::new(identity, Generation::new(1)),
+                        ProfileName::from("worker"),
+                    )
+                    .with_bridge_member_ref(Some(MemberRef::from_bridge_session_id(sid)))
+                    .with_seat_session_unborn(true)
+                    .with_seat_build_inputs(Some(inputs.clone())),
+                ),
+            };
+            let Ok(encoded) = encode_stored_mob_event(&seat) else {
+                return false;
+            };
+            match decode_stored_mob_event(&encoded) {
+                Ok(decoded) => matches!(
+                    &decoded.kind,
+                    MobEventKind::MemberSpawned(spawned)
+                        if spawned.seat_build_inputs() == Some(&inputs)
+                ),
+                Err(_) => false,
+            }
+        }
+
+        let bound = meerkat_core::MAX_JSON_NESTING;
+        for depth in [bound, bound + ROOM] {
+            assert!(
+                reads_back(depth),
+                "a seat's context nested {depth} deep is stored and reads back"
+            );
+        }
+        let deepest = (bound..=READ_BY_THE_JSON_LAYER + 1)
+            .rev()
+            .find(|depth| reads_back(*depth))
+            .expect("a depth reads back");
+        assert_eq!(
+            READ_BY_THE_JSON_LAYER - deepest,
+            LEVELS_AROUND_THE_CONTEXT,
+            "the deepest context that reads back nests {deepest} deep"
+        );
+        assert!(
+            bound + LEVELS_AROUND_THE_CONTEXT + ROOM <= READ_BY_THE_JSON_LAYER,
+            "the bound leaves room"
+        );
+    }
+
     /// The identity entry origin of an entry's member rides on its
     /// MemberSpawned row and on a legacy adoption's binding row, stored by
     /// the internal codec only: the public payload never carries it, the

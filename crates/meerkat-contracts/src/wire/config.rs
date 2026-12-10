@@ -190,6 +190,28 @@ pub enum WireConfigWriteRefusal {
     ConfinementAdministrationRequired,
 }
 
+/// Typed `data` of a config write refused for a declaration it states. RPC
+/// and the MCP server attach it to their invalid-params refusal, and REST
+/// carries it as the `details` of its `400`, so a caller reads which key
+/// was refused and why without reading the refusal's text. More kinds can
+/// be added.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum WireConfigDeclarationRefusal {
+    /// A declaration of `skills.resources` is wrong without a look at the
+    /// file system. Nothing was written.
+    SkillResourceDeclarationRefused {
+        /// The configuration key of the refused declaration, for example
+        /// `skills.resources.shared_documents[1]`: the second shared
+        /// document of the list as the write states it, counted from zero.
+        key: String,
+        /// Why it is refused, as a stable code.
+        reason: meerkat_core::skills_config::SkillResourceRefusalReason,
+    },
+}
+
 /// Parameters for the RPC `config/set` method — replace the config (bare
 /// config or wrapped with an optimistic-concurrency generation).
 // The doc comment above is the type's description in the schema artifacts.
@@ -692,6 +714,37 @@ mod tests {
             serde_json::to_value(WireConfigWriteRefusal::ConfinementAdministrationRequired)?,
             serde_json::json!({ "type": "confinement_administration_required" })
         );
+        Ok(())
+    }
+
+    /// The typed data of a refused declaration: its discriminator, the
+    /// configuration key, and one code for each reason.
+    #[test]
+    fn config_declaration_refusal_keeps_its_wire_shape() -> Result<(), Box<dyn std::error::Error>> {
+        use meerkat_core::skills_config::SkillResourceRefusalReason as Reason;
+        for (reason, code) in [
+            (Reason::NoSkill, "no_skill"),
+            (Reason::PluginRootNotAbsolute, "plugin_root_not_absolute"),
+            (Reason::DocumentPathRefused, "document_path_refused"),
+            (Reason::ListingNameTaken, "listing_name_taken"),
+            (Reason::TooManySharedDocuments, "too_many_shared_documents"),
+        ] {
+            let refusal = WireConfigDeclarationRefusal::SkillResourceDeclarationRefused {
+                key: "skills.resources.shared_documents[1]".to_string(),
+                reason,
+            };
+            let wire = serde_json::json!({
+                "type": "skill_resource_declaration_refused",
+                "key": "skills.resources.shared_documents[1]",
+                "reason": code,
+            });
+            assert_eq!(serde_json::to_value(&refusal)?, wire);
+            assert_eq!(
+                serde_json::from_value::<WireConfigDeclarationRefusal>(wire)?,
+                refusal
+            );
+            assert_eq!(reason.as_str(), code);
+        }
         Ok(())
     }
 

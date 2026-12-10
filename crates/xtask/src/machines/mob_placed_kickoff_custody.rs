@@ -10,6 +10,7 @@ use super::{
 };
 
 const INVARIANT: &str = "placed_kickoff_custody_sets_are_disjoint";
+const PHASE_INVARIANT: &str = "kickoff_starting_excludes_pending_and_cancelled";
 const PHASES: &[&str] = &["Running", "Stopped", "Completed"];
 const FAMILIES: &[&str] = &[
     "StartPlacedKickoffPendingReplay",
@@ -82,6 +83,7 @@ fn profile(model: &str, companion: &str, config: &str) -> Result<(String, String
     if constraint.matches("model_step_count <= 8").count() != 1
         || config.matches("  CiStateConstraint\n").count() != 1
         || config.matches(&format!("  {INVARIANT}\n")).count() != 1
+        || config.matches(&format!("  {PHASE_INVARIANT}\n")).count() != 1
         || config
             .matches("  retained_placed_kickoff_correlations_are_injective_and_live\n")
             .count()
@@ -523,7 +525,38 @@ mod tests {
                 body.replace(update, "member_kickoff_starting' = member_kickoff_starting")
             },
         );
+        assert_invariant_failure(capture(dir.path(), budget()), PHASE_INVARIANT);
+
+        // The ambiguity check must still detect this defect independently of
+        // the newly declared state invariant.
+        let config_path = dir.path().join("exclusivity-placed-kickoff-custody.cfg");
+        let config = fs::read_to_string(&config_path).expect("config");
+        assert_eq!(config.matches(&format!("  {PHASE_INVARIANT}\n")).count(), 1);
+        fs::write(
+            config_path,
+            config.replace(&format!("  {PHASE_INVARIANT}\n"), ""),
+        )
+        .expect("remove only phase invariant");
         assert_invariant_failure(capture(dir.path(), budget()), "NoAmbiguousTransition");
+    }
+
+    #[test]
+    fn mob_placed_kickoff_custody_tlc_detects_pending_starting_overlap() {
+        if std::env::var("MEERKAT_EXCLUSIVITY_TLC").as_deref() != Ok("1") {
+            return;
+        }
+        let dir = tempdir().expect("directory");
+        prepare(&source(), dir.path()).expect("prepare");
+        mutate_operator(
+            &dir.path().join("model.tla"),
+            "KickoffMarkStarting",
+            |body| {
+                let update = r"member_kickoff_pending' = (member_kickoff_pending \ {member_id})";
+                assert_eq!(body.matches(update).count(), 1);
+                body.replace(update, "member_kickoff_pending' = member_kickoff_pending")
+            },
+        );
+        assert_invariant_failure(capture(dir.path(), budget()), PHASE_INVARIANT);
     }
     #[test]
     fn mob_placed_kickoff_custody_tlc_detects_weakened_cancellation_guard() {

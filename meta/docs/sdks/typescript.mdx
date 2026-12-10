@@ -494,8 +494,9 @@ and is not the identity's generation.
 any other value; unset, the gateway's 16 applies. Set it well above the
 number of agent sessions (members, helpers and scheduled runs included) that
 can be in a turn, or built and waiting for their first turn, at one moment:
-past it a member's first wake leaves the member broken, and a live member's
-turn is dropped. See
+past it a start leaves members broken, a send that wakes a member is refused
+for a retry (from 0.9.22; up to 0.9.21 it left the member broken), and a
+live member's turn is dropped. See
 [Session limit](/reference/configuration#session-limit).
 
 ## Waiting for a turn
@@ -549,7 +550,7 @@ retiring or deleted identity, or gateway shutdown) rejects with the typed
 
 ## Token usage on completion events
 
-The typed `usage` fields below are on main, after Meta 0.9.21. The 0.9.21 SDK does not expose them on its typed completion events, even when the gateway sends `usage` on the wire.
+The typed `usage` fields below are in Meta 0.9.22. The 0.9.21 SDK does not expose them on its typed completion events, even when the gateway sends `usage` on the wire.
 
 The `usage` of `run_completed` is the session's total to date, not this
 run's share, and the `usage` of `turn_completed` is one model call's
@@ -997,7 +998,8 @@ return another id, and clearing the field changes nothing: the build stays on
 the session it was given. Leave it as it arrived unless the build is to
 resume a session. A builder can leave `additionalInstructions` empty when
 `resumeSessionId` is set: a resumed build ignores them, and the gateway logs
-a warning each time they are returned.
+a warning each time they are returned. To update the existing conversation instead, see
+[Changing instructions on an existing conversation](https://docs.rkat.ai/reference/session-contracts#changing-instructions-on-an-existing-conversation).
 
 ## Durable detached tools
 
@@ -1050,6 +1052,136 @@ machine-authorized claim or retry does. Credentials are resolved per attempt
 and never serialized into durable job state. `ctx.requester` is the requester
 of the run that submitted the job (see below), recorded with the job, or
 `undefined` when that run had none.
+
+## Callback tools behind discovery
+
+The gateway sends the definition of every callback tool (its name,
+description and argument schema) to the model with every request. A host
+that registers many tools can let some of them wait behind the member's
+[deferred tool catalog](https://docs.rkat.ai/reference/builtin-tools#deferred-tool-catalog-control-plane)
+instead, one tool at a time:
+
+```typescript
+draft.registerTool("weekly_report", buildWeeklyReport, {
+  description: "Build the weekly report",
+  discovery: "deferred",
+});
+```
+
+The option is the same on a session builder's `registerTool` and on a
+customizer draft's (`customizeBuild`), in the options form. The model finds
+such a tool with `tool_catalog_search`, asks for it with
+`tool_catalog_load`, and is sent its definition from its next request on.
+`discovery: "inline"`, or no `discovery`, sends the definition with every
+request, as before, and a tool that says nothing crosses the build wire in
+the shape it always had. The choice crosses as the tool object's `discovery`
+key; its type is `ToolDiscovery`.
+
+- **Discovery grants no access.** A tool the member's tool policy denies is
+  not found by a search and not loaded, no request carries its definition,
+  and a call of it is refused, exactly as for a tool that is sent inline.
+- **A small set stays inline.** A session defers tools only when the ones
+  that may wait are two or more, or together hold 160 bytes of name,
+  description and schema. One short opted-in tool is sent with every
+  request.
+- **Mob members opt in through their profile.** A member whose profile
+  mounts the mob tools has no deferred catalog unless its
+  `[profiles.<name>.tools.discovery]` section sets `mode = "deferred"`.
+  Without that profile setting it is sent every permitted tool with every
+  request, even when a callback tool is marked for deferred discovery, and
+  is offered no `tool_catalog_search`. With the profile setting, eligible
+  MCP tools and callbacks can wait under the thresholds above; permitted
+  mob and comms tools stay inline. Deferred discovery for Meta announcement
+  tools and remote/upcall members is not supported in 0.9.22.
+- **A build decides.** The catalog's two control tools are composed when a
+  member is built. A live member that was built while none of its tools
+  could wait is sent a tool that opts in later with every request, until
+  its next build.
+- **Realtime sessions are not covered.** A realtime session is offered the
+  tools the member's text turns have made visible: the tools that never
+  wait, the catalog's two control tools and what a text turn has already
+  loaded. A tool that waits behind the catalog is not among them, and
+  asking for it from the realtime session does not make it callable there:
+  the load waits for the member's next text turn, and the realtime session
+  is offered the tool when its channel is refreshed or opened again. Keep a
+  tool inline, which is the default, if a realtime session must call it.
+- **An earlier gateway ignores `discovery`** and sends the tool with every
+  request. A value other than `"inline"` or `"deferred"` throws here, and a
+  gateway that reads the key refuses a build whose answer carries any other
+  value.
+
+## How long a tool call may take
+
+The gateway waits for a tool handler's answer for a limited time: the host
+tool call time limit, 120 seconds, counted from the moment the agent's call
+is dispatched. It applies to every tool the host serves, registered in
+`buildAgent` or in `customizeBuild`. The gateway advertises the limit and the
+runtime reports it:
+
+```typescript
+runtime.hostToolCallTimeLimitMs; // 120000; null when the gateway advertised none
+```
+
+One call can have less than the limit. The operator's tool timeout for the
+agent (`tools.tool_timeouts.<tool>`, or `tools.default_timeout`, in the host
+configuration the gateway was given) ends a call sooner when it is shorter.
+It never extends the limit. So every call names what it has left, and a tool
+handler's optional third argument is the call (`HostToolCall`: `tool`,
+`timeLimitMs`, `signal`):
+
+```typescript
+import { HostToolCallCutError } from "@rkat/meta-sdk";
+
+draft.registerTool("verify", async (args, _requester, call) => {
+  // The host's own bound, under what the call has.
+  const budgetMs = (call?.timeLimitMs ?? 120_000) - 5_000;
+  try {
+    return await runVerifier(args, { signal: call?.signal, timeoutMs: budgetMs });
+  } catch (error) {
+    const cut = call?.signal.reason;
+    if (cut instanceof HostToolCallCutError) {
+      console.warn(`cut: ${cut.reason} after ${cut.limitMs} ms`);
+    }
+    throw error;
+  }
+});
+```
+
+A call's time counts from the dispatch of the agent's call, so a call that
+waits for a free dispatch slot uses its time while it waits (an agent runs
+`tools.max_concurrent` tool calls at once, ten unless the operator says
+otherwise). A call that would reach the host with less than one second of
+its time left, or less than a tenth of a bound shorter than ten seconds, is
+not sent to the host: the agent is given the timeout and the handler is not
+called.
+
+When a call outlasts a time bound, the gateway stops waiting, and says so to
+each party:
+
+- The agent is given an error tool result with the code `timeout`
+  (`Tool '<name>' timed out after <ms>ms`), and its run goes on. When the
+  bound was the gateway's own limit, the result also carries `data`:
+  `{"kind": "host_tool_call_time_limit", "limit_ms": 120000}`.
+- The gateway logs one warning that starts `host tool call cut`, with the
+  fields `tool`, `limit_ms`, `reason` and `scope_id`
+  (see [Gateway logging](#gateway-logging-stderr)).
+- The gateway tells the host. The SDK aborts `call.signal` with a
+  `HostToolCallCutError` (`reason`, `limitMs`, `tool`) and writes no answer.
+  A promise cannot be cancelled: a handler that ignores the signal runs on,
+  and its late answer is dropped.
+
+| `reason` | The bound that ended the call |
+|----------|-------------------------------|
+| `host_tool_call_time_limit` | The gateway's host tool call time limit |
+| `tool_timeout` | The operator's tool timeout for the agent |
+| `caller_wait` | The agent's session runs for a caller that stopped waiting, such as a `delegate` helper |
+| `dispatch_deadline` | Another deadline of the call's dispatch |
+| `host_completion_deadline` | The SDK's own 125-second wait for a handler: the backstop under a gateway that tells the host of no cut |
+
+The reasons are the values of `HOST_TOOL_CALL_CUT_REASONS`; a reason a newer
+gateway sends is kept as it came. A cut is pre-commit, like every
+cancellation: observe the signal before committing an effect. Work that must
+outlast the limit is a [detached tool](#durable-detached-tools).
 
 ## Who a tool call serves
 
@@ -1106,11 +1238,24 @@ const newest = await handle.recallAgentMemory("scout", {
 });
 ```
 
-A record of a shared scope is retired with `handle.forgetAgentMemoryInScope({ kind: "mob", key: mobId }, memoryId, { realm })` (or `{ kind: "realm" }`), and the content of a retired record is blanked for good with `handle.purgeAgentMemory({ kind: "identity", key: identity }, memoryId, { realm })`, which answers `{ memoryId, purged, purgedIds }`. The memory steward's write limit is `agentMemory({ steward: { writeScopes: "all" | "identity" | "own_identity" } })`. See [Removing and purging records](/concepts/memory#removing-and-purging-records) and [Where the memory steward writes](/concepts/memory#where-the-memory-steward-writes).
+A record can hold a review-by time, after which it is due for a second look:
+it is still recalled and listed, after the records that are not past theirs
+(see [Review-by times](/concepts/memory#review-by-times)).
+`rememberAgentMemory(identity, { ..., reviewByMs })` sets it, in
+milliseconds since the Unix epoch. In `updateAgentMemory`, a `reviewByMs`
+number sets or moves it, `null` clears it, and an update without the member
+keeps it. `reviewByMs` on a recalled record and a manifest row is the time
+the record holds, and on an update's result the time it holds after an
+update that named one (`null` once cleared). Where a time the call named
+could not be stored, the record write stands and the result's
+`reviewByNotStored` says why, with `reviewByNotStoredKind` as its token (the
+[RPC reference](/api/rpc#review-by-times) lists the tokens).
 
-On main after 0.9.21, the records of an identity that an open usage-audit verdict stands against are read in pages with `handle.listAgentMemoryVerdicts(identity, { cursor, limit, realm })`, which answers `{ records, nextCursor }` (each record whole, with its `usage` and its open `verdicts`), and a record is answered as kept with `handle.keepAgentMemory(identity, recordId, { reason, resolver, realm })`, which answers `{ recordId, memoryId, kept, settled, notApplied }`. A keep recorded as the member's (`resolver: "member"`) is not applied while what that identity writes is held for review: `kept` is `false`, nothing is settled and `notApplied` is `{ kind, reason }` (`kind` is `"writes_held"`; the kinds may grow, and a keep with a `kind` you do not know was not applied either). See [Usage-audit verdicts](/concepts/memory#usage-audit-verdicts).
+A record of a shared scope is retired with `handle.forgetAgentMemoryInScope({ kind: "mob", key: mobId }, memoryId, { realm })` (or `{ kind: "realm" }`), and the content of a retired record is blanked for good with `handle.purgeAgentMemory({ kind: "identity", key: identity }, memoryId, { realm })`, which answers `{ memoryId, purged, purgedIds }`. The memory steward's write limit is `agentMemory({ steward: { writeScopes: "all" | "identity" | "own_identity" } })`. In 0.9.22, a deployment's guidance to a memory stage is `agentMemory({ distiller: { guidance: "..." }, steward: { guidance: "..." } })`. See [Removing and purging records](/concepts/memory#removing-and-purging-records), [Where the memory steward writes](/concepts/memory#where-the-memory-steward-writes) and [Deployment guidance for the distiller and the steward](/concepts/memory#deployment-guidance-for-the-distiller-and-the-steward).
 
-On main after 0.9.21, who decides the steward's promotion gates and how long one stays open is `agentMemory({ steward: { promotionGate: { requestedApprover: "archivist", approvalTimeoutMs: 1_800_000 } } })`, and `handle.pendingAgentMemoryPromotions({ realm })` lists the promotions that wait, each with its gate (`requestedApprover`, `deadlineAtMs`), the steward's rationale and the source whole. The texts are untrusted content: show them as data. See [Promotion gates](/concepts/memory#promotion-gates).
+In 0.9.22, the records of an identity that an open usage-audit verdict stands against are read in pages with `handle.listAgentMemoryVerdicts(identity, { cursor, limit, realm })`, which answers `{ records, nextCursor }` (each record whole, with its `usage` and its open `verdicts`), and a record is answered as kept with `handle.keepAgentMemory(identity, recordId, { reason, resolver, realm })`, which answers `{ recordId, memoryId, kept, settled, notApplied }`. A keep recorded as the member's (`resolver: "member"`) is not applied while what that identity writes is held for review: `kept` is `false`, nothing is settled and `notApplied` is `{ kind, reason }` (`kind` is `"writes_held"`; the kinds may grow, and a keep with a `kind` you do not know was not applied either). See [Usage-audit verdicts](/concepts/memory#usage-audit-verdicts).
+
+In 0.9.22, who decides the steward's promotion gates and how long one stays open is `agentMemory({ steward: { promotionGate: { requestedApprover: "archivist", approvalTimeoutMs: 1_800_000 } } })`, and `handle.pendingAgentMemoryPromotions({ realm })` lists the promotions that wait, each with its gate (`requestedApprover`, `deadlineAtMs`), the steward's rationale and the source whole. The texts are untrusted content: show them as data. See [Promotion gates](/concepts/memory#promotion-gates).
 
 ## Type definitions
 
@@ -1184,7 +1329,8 @@ for (const alert of await handle.gatingAlerts()) {
 that kind and outcome. The agent that raised the alert is told that it was
 acknowledged and when; the approver the host names stays in the decision's
 evidence and is not told to the agent. A refused acknowledgement rejects
-with `RpcError` (`-32602`); see
+with `RpcError` (`-32602`), and with `DecisionFieldInvalidError` where the
+request for an open alert is at fault in one field; see
 [Acknowledging an alert](/api/rpc#acknowledging-an-alert).
 
 From 0.9.15. `handle.gatingQuestions()` lists the open
@@ -1215,13 +1361,49 @@ anything is sent); a question left out reaches the agent as `unanswered`, and
 free text is allowed only where the question sets `allowFreeText`.
 `handle.gatingDismiss(pendingId, { approverId, presentedDigest })` tells the
 agent no answer is coming. Both return a `GatingQuestionSetResult`
-(`pendingId`, `kind`, `outcome`: `answered` or `dismissed`, `decidedAtMs`). The
-gateway refuses an invalid answer set as invalid params (`-32602`). A set that
-itself refuses the decide (it is no longer open, or `presentedDigest` is not
-its digest) is refused `-32602` with the typed refusal in the error's data:
-`data.kind = "decision_refused"` and `data.decision_refusal.kind` (`not_open`,
-`subject_changed`, `expired` or `not_eligible`); see
+(`pendingId`, `kind`, `outcome`: `answered` or `dismissed`, `decidedAtMs`). A
+set that itself refuses the decide (it is no longer open, or `presentedDigest`
+is not its digest) is refused `-32602` with the typed refusal in the error's
+data: `data.kind = "decision_refused"` and `data.decision_refusal.kind`
+(`not_open`, `subject_changed`, `expired` or `not_eligible`); see
 [Answering a question set](/api/rpc#answering-a-question-set).
+
+A request for an open set that is at fault in one field rejects with
+`DecisionFieldInvalidError` (an `RpcError`, `-32602`). Nothing was decided or
+recorded, the set is as it was held, and the same `pendingId` takes the
+corrected request, so a host corrects the one answer and sends again:
+
+```ts
+import { DecisionFieldInvalidError } from "@rkat/meta-sdk";
+
+try {
+  await handle.gatingAnswer(pendingId, { approverId: "operator", presentedDigest, answers });
+} catch (refused) {
+  if (!(refused instanceof DecisionFieldInvalidError)) throw refused;
+  // refused.field === "answer", refused.questionId === "region",
+  // refused.reason === "unknown_choice": ask the person again for that one
+  // question, keep the other answers, and answer the same request.
+}
+```
+
+`field` is the name of the field at fault, one of `DECISION_FIELD_NAMES`
+(`decision`, `presented_digest`, `answers`, `answer`, `approver_id`,
+`reason`); for `answer`, one entry of `answers`, `questionId` is the question
+it answers, and it is `null` for every other field. `reason` is the rule the
+field breaks, one of `DECISION_FIELD_REASONS` (`required`, `malformed`,
+`not_accepted`, `no_answers`, `unknown_question`, `repeated_question`,
+`unanswered_given`, `unknown_choice`, `free_text_not_allowed`,
+`empty_free_text`, `free_text_too_long`). Both are closed vocabularies
+(`DecisionFieldName`, `DecisionFieldReason`), and the error is raised only for
+a field and a rule of them: an answer that names a field or a rule this SDK
+does not list, as a later gateway may, rejects with a plain `RpcError` with
+the same code and sentence and the gateway's `data` kept.
+`parseDecisionFieldRefusal(data)` reads the three from an error's data, or
+`null`. `gatingDismiss()` and `gatingAcknowledge()` reject with the same error
+for their fields. A set or an alert that is no longer open, and a decide a
+candidate launch refuses, name no field and reject as before. A gateway that
+does not name fields yet rejects with a plain `RpcError` with the same code
+and sentence. See [Correcting a field](/api/rpc#correcting-a-field).
 
 There is no Meta SDK for the browser: the browser client of these methods is
 the Console's own `@console-core` package (`normalizeQuestionSet`,
@@ -1253,6 +1435,130 @@ export interface RosterContext {
   readonly previousIdentities: readonly string[];
 }
 ```
+
+## Member hosts
+
+A mob can place agents on other machines, each running a member host
+(`rkat mob host`; see
+[Multi-Host Placement](https://docs.rkat.ai/guides/mobs#multi-host-placement)).
+A handle binds, lists and revokes the member hosts of its mob while the mob
+runs: the mob is not recreated, and its agents keep their sessions.
+
+```typescript
+import { readFileSync } from "node:fs";
+
+const mob = rt.mobHandle();                // or rt.mob(mobId)
+
+// The file the member host wrote (rkat mob host --descriptor-out). It holds
+// the host's one-time bootstrap token: read it when you bind, keep no copy.
+const descriptor = JSON.parse(readFileSync("worker-west.host.json", "utf8"));
+const bound = await mob.bindHost(descriptor);
+console.log(bound.hostId, bound.capabilities.engineVersion);
+
+for (const host of await mob.hosts()) {
+  console.log(host.hostId, host.bindPhase, host.materializedMemberCount);
+}
+
+const revoked = await mob.revokeHost(bound.hostId);
+console.log(revoked.releasedMembers);      // the agents the host ended
+```
+
+| Method | Resolves | Description |
+|--------|----------|-------------|
+| `hosts()` | `MobHostStatus[]` | The member hosts the mob tracks (`meta/mob_hosts/list`): one entry for each host a bind was started for. Asks no host anything and changes nothing. A mob no host was bound to answers an empty array |
+| `bindHost(descriptor)` | `MobBindHostResult` | Bind a member host (`meta/mob_hosts/bind`). `descriptor` is the object of the host's binding descriptor file. The result's `hostId` is the `placement` of an agent to be placed on the host, with the host's declared `capabilities` and the binding's `authorityEpoch` |
+| `revokeHost(hostId)` | `MobRevokeHostResult` | Revoke a member host (`meta/mob_hosts/revoke`). A bound host is told first and ends the agents the mob placed on it; `releasedMembers` names them, and their placement stays recorded. A host that is only `requested` is cleared without a word to any host |
+
+A `MobHostStatus` has `hostId`, `bindPhase` (`"bound"` or `"requested"`;
+`bound` is true for the first) and `materializedMemberCount`. A bound host
+also has `endpoint`, `authorityEpoch` and `capabilities` (a
+`MobHostCapabilities`: the protocol range, the engine version and what the
+host can run), and once the mob has observed it `controlReachability`,
+`lastSeenMs` and `freshnessReason`. A requested host, whose bind is open,
+was refused or is unfinished, has `null` for all of them.
+
+- **The token.** The descriptor holds the host's one-time bootstrap token.
+  The SDK sends it once, in the bind request, and keeps nothing of it: no
+  property, no cache, no log line, and no error quotes it. An argument that
+  is not an object (the file's text, for one) is refused with a `TypeError`
+  that quotes nothing. The host writes a new descriptor once a bind has used
+  its token, so read the file again for a later bind.
+- **Access.** The calls reach what the gateway's own connection may already
+  do with the mob and no more. What the mob answers rejects with the
+  `RpcError` the gateway answered, with the mob's code, data and message. A
+  candidate launch refuses `bindHost` and `revokeHost` with
+  `AnnouncementRefusedError` (`-32047`, `kind` `candidate_launch`) and still
+  answers `hosts()`. The Console serves none of the three.
+- **A refusal changes nothing on the host, and the mob keeps running.** Its
+  agents and their sessions are as they were. Read `code` and `data`:
+  - `-32026` with `data` `{host: hostId}`: the request made no connection to
+    the host's address, and nothing was sent. After a bind the host is
+    listed as `requested` until `revokeHost` clears it; bind again once the
+    host listens, with the descriptor it then holds, or with the descriptor
+    that names the right address. After a revoke the host stays `bound` and
+    the revoke is owed: a bind of that host is refused until it has gone
+    through, so send the same `revokeHost` again once the host serves
+    again. A gateway that is started again sends the owed revoke itself,
+    and tries again while nothing takes a connection at the host's address
+    (started while the host is down, it still lists it `bound`, with the
+    revoke still owed).
+  - `-32026` with `data` `{timeout_ms}` and no host: the mob could not send
+    the request within its wait. Nothing was sent, and the mob holds what it
+    holds after the refusal above.
+  - `-32602` with no data, for a bind the host rejected: the token is not
+    the host's or was already used, or another mob of the same id holds the
+    host. The host is listed as `requested`; `revokeHost` clears it.
+  - `-32028`: the host has since ended the binding the mob's `requested`
+    entry was made against. `revokeHost` the entry, then bind again.
+  - Binding a host that is already bound to this mob answers the same
+    binding.
+- **Waits.** The gateway waits for the member host before it answers, so the
+  transport waits at least 90 seconds for a bind and 150 for a revoke (and
+  its own request timeout when that is longer). The mob takes no other
+  command while it waits: a `send` to a member is answered only when the
+  bind or the revoke has ended, and `hosts()`, the roster and the status
+  still answer. A caller whose wait ends first reads `hosts()` to learn what
+  the mob holds.
+- **An outcome that is not known** is not a refusal. When the host's address
+  took a bind or a revoke and no usable answer came, the call rejects with
+  `MobHostOutcomeUncertainError` (an `RpcError`, `-32602`): `command` is
+  `"bind_host"` or `"revoke_host"`, `hostId` names the host and
+  `actorStopped` is `true`. The mob's actor has stopped: `hosts()` and
+  `listMembers()` still answer, sends and host changes are refused, and
+  `shutdown()` rejects because the gateway cannot complete its own. Start
+  the gateway again. After a bind the mob runs, the host is listed as
+  `requested`, and a bind of the same host at the same address, with the
+  descriptor it holds now, settles it. After a revoke the gateway sends the
+  revoke again itself: once the host answers it, the host leaves the
+  listing; while nothing listens at the host's address, the mob runs and the
+  revoke stays owed; while the host takes connections and does not answer,
+  the mob does not run. See
+  [When the outcome is not known](/api/rpc#when-the-outcome-is-not-known)
+  for what to do when the host is gone or hangs.
+
+```typescript
+import { MobHostOutcomeUncertainError, RpcError } from "@rkat/meta-sdk";
+
+try {
+  await mob.bindHost(descriptor);
+} catch (error) {
+  if (error instanceof MobHostOutcomeUncertainError) {
+    // Not a refusal: the mob stopped. Restart the gateway, then bind again.
+  } else if (error instanceof RpcError && error.code === -32026) {
+    // Nothing listens at the descriptor's address; nothing was sent.
+  }
+  throw error;
+}
+```
+
+A binding is the mob's durable state: a gateway started again on the same
+state directory lists the hosts as the mob left them.
+
+The three methods need a gateway that serves them (`meta/capabilities` lists
+them): upgrade the gateway before the SDKs that call them. The parsers
+`parseMobHosts`, `parseMobHostStatus`, `parseMobHostCapabilities`,
+`parseMobBindHostResult` and `parseMobRevokeHostResult` are exported for a
+host that reads the wire itself.
 
 ## More than one mob on a gateway
 
@@ -2103,6 +2409,8 @@ Raw gateway memory config accepts `{ backend: "local_json", health_check_endpoin
 The builder exposes no `roleMigrations(...)` setter and sends no `role_migrations` init param, so a TypeScript host cannot authorize a role-migrating resume: a durable member whose role changed keeps refusing to resume with `MobError::MemberRoleMigrationRequired`. Declaring the migration currently requires the Python builder's `.role_migrations([...])` or a hand-built `meta/init` payload; see the [configuration reference](/reference/configuration#member-role-migrations).
 
 The builder forwards `consoleConfig(path)` as `runtime_options.console_config_path`, which lets the bundled console consume the same `console_config` contract projected by `/console/experience`. The console default is fail-closed: with neither `auth(...)` nor `consoleAuthRequired(false)` the gateway trusts no signing key and refuses every console request with 401 (it logs a startup warning naming this). `consoleAuthRequired(false)` is the explicit opt-out; use it only for a local or host-protected console. The Python twin is `.console_auth_required(False)`.
+
+In 0.9.22, `consoleLog({ retentionMs })` declares how long the console log keeps the frames retention removes (`runtime_options.console_log.retention_ms`, a whole number of milliseconds, at least 3600000): the gateway removes older frames and keeps send records, private replies, agent lifecycle records and app locators however old. Without the call nothing is sent and the log keeps every frame. See [Console log retention](/reference/configuration#console-log-retention). The Python twin is `.console_log(retention_ms=N)`.
 
 `DurableAgentSpec` carries the two per-identity knobs the Rust type deserializes: `runtimeModeOverride` (`"autonomous_host"` or `"turn_driven"`; `null` defers to the profile's `runtime_mode`, whose meerkat default is `autonomous_host`) and `initialMessage` (the first turn a fresh `autonomous_host` member runs on: a string or `DispatchContentBlock[]`, Rust `ContentInput`; `null` leaves meerkat's fallback spawn prompt). Both are omitted from the roster payload when unset. `durableAgentSpecToDict` and `parseDurableAgentSpec` translate them (`runtime_mode_override`, `initial_message`). The Python twins are `runtime_mode_override` and `initial_message` on `DurableAgentSpec`.
 

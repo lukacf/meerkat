@@ -139,11 +139,22 @@ with no build step. It is where an operation is actually run from.
 - **The runtime tells the model the truth about interrupted work.** A durable
   session commits twice per tool round. After `kill -9` in the middle of a
   tool batch the same run continues under the same run id. Every tool call
-  carries an idempotency key. A call that cannot safely be repeated, such as
-  a shell command that may already have run, is neither re-run silently nor
-  assumed finished: the model is told a restart interrupted it and the
-  outcome is uncertain, which hands the judgment to the party that can make
-  it. A deploy suspends a running turn and continues it.
+  carries an idempotency key, and a call of the interrupted round is made
+  again under the same key, so a tool whose effect must not happen twice
+  deduplicates on it. Three kinds of call are not made again, because no key
+  would make the repeat safe: a call whose process may have run, such as a
+  shell command; a message to another agent; and a detached job whose runner
+  cannot resume. The model is told that a restart interrupted them and that
+  their outcome is uncertain, which hands the judgment to the party that can
+  make it. Whether a process may have run is known from process custody
+  records, which Core keeps on Linux and macOS on a host whose agent factory
+  has a runtime root (the CLI, the RPC, REST and MCP servers, and Meerkat
+  Meta's HTTP and stdio gateways); a host without them (Windows, and a Rust
+  embedding that sets no runtime root, of which Meerkat Meta's library
+  runtime is one) makes an interrupted foreground shell command again. A
+  stdio gateway launched without a state directory keeps none either, and
+  continues no run after a restart. A deploy suspends a running turn and
+  continues it.
   `docs/guides/durable-runs.mdx`
 - **Standing members and teams.** An `AgentIdentity` survives restarts,
   redeploys and moves between hosts. Teams have role profiles, a wiring graph,
@@ -197,7 +208,8 @@ Follow one day through all four layers.
    answer this agent is allowed to see. *(Reach)*
 5. **A host dies in the middle of a tool batch.** The run continues under the
    same run id; the one shell command that may already have run is reported as
-   uncertain, not repeated. *(Run)*
+   uncertain, not repeated, because the host keeps process custody records.
+   *(Run)*
 6. **One finding calls for a change to a production setting.** The operation
    is held. *(Run)*
 7. **08:30, the on-call engineer opens the console.** "Needs you" shows the
@@ -239,8 +251,10 @@ parent's approval on their phone.
   whether their content is trusted.
 - The state of shared work is a ledger you read, not something you reconstruct
   from chat history.
-- A crash does not cost you the run, and you are told exactly which of your
-  calls has an uncertain outcome.
+- A crash does not cost you the run. A call that may already have run and
+  cannot safely be repeated is reported to you as uncertain (a shell command
+  where the host keeps process custody records); the other calls of the
+  interrupted round are made again under the same key.
 - What you may do is explicit, and a person's decision is a recorded fact.
 - If the work needs another standing colleague, you can ask for one.
 
@@ -925,6 +939,19 @@ release's product does not depend on (`require_ci_green`):
   `CARGO_INCREMENTAL` says: without its dependency graph rustc numbers every
   task of that compilation afresh, and Clippy over that target passes a
   32-bit limit about an hour in (`assertion failed: value <= 0xFFFF_FF00`).
+  So the wrapper stays when a Clippy job is left without sccache (the
+  release could not be downloaded, or its server did not start): the setup
+  action empties `RUSTC_WRAPPER` only for a job whose wrapper is sccache
+  itself, and gives a job with a wrapper of its own a pass-through at
+  `SCCACHE_PATH` that runs each compiler command. The jobs that run the
+  planner's rows over its packages (`unit`, `integration`, `main-unit`,
+  `main-unit-rest`, `main-unit-archive-build`, `closure-check`) take the
+  same wrapper: it gives a build or a check of `meerkat-meta`'s library test
+  target rustc's dependency graph (`-C incremental`), without which that one
+  compilation passes the compiler's 32-bit task limit, and hands every other
+  crate to sccache unchanged. `meta-ci.yml`'s three unit part jobs (pull
+  requests only, hosted runners) keep sccache itself: that compilation with
+  the graph needs about 15 GiB.
 - `unit`: `nextest --lib --bins --profile ci-pr` (`fast` plus a 4-minute hung-test kill; a
   row names only the target kinds its packages have, so the binary-only
   rkat and surface-build-fixtures run `--bins`) for
@@ -1026,8 +1053,10 @@ release's product does not depend on (`require_ci_green`):
   row that would select no test of its own. `scripts/affected-tests.mjs`
   prints the same part rows for a local run. A row of this lane
   whose packages name meerkat-meta
-  gets the unit jobs' steps for such a row: swap before the build, one
-  build job, the memory readings after it. In-crate documentation the
+  gets the unit jobs' steps for such a row: swap before the build, the
+  unit jobs' build-job count (one on a runner with less than 48 GiB of
+  memory, eight from there on), the memory readings after it. In-crate
+  documentation the
   crate compiles in (`include_str!` of
   its `skills/*/SKILL.md`) is a build input of that crate.
   The unit lanes run `--lib --bins` only; `closure-tests` runs the
@@ -1155,17 +1184,20 @@ release's product does not depend on (`require_ci_green`):
   and `wasm-timers` to the push (`example_web_wasm` false, named in
   `deferred_to_push`): the cold wasm build of the runtime's closure alone
   took about 20 minutes. On a push or dispatch `example-web` gets 100 minutes,
-  `integration` 110, `mcp-confinement-positive` 50 and `published-floor` 180
+  `integration` 150, `mcp-confinement-positive` 50 and `published-floor` 180
   (a pull request keeps 25, 30, 40 and 60), `feature-check` 120,
   `closure-check` 90 (120 for a
-  product's all-target part), `clippy` and
-  `closure-tests` 120 (a pull request's Clippy 90; a Clippy row that names
-  meerkat-meta and lints every target 300 on every event) and `main-unit`
+  product's all-target part), `rustdoc` 90, `clippy` 120 (a pull request's
+  Clippy 90; a Clippy row that names
+  meerkat-meta and lints every target 300 on every event), `closure-tests`
+  180 and `main-unit`
   300:
   caps sized from cold runs after a meerkat-core change or a release
-  version bump, which recompiles every workspace crate, and the published
-  floor's from the first push after a Core release, when no cache holds the
-  registry copies of the new version yet.
+  version bump, which recompiles every workspace crate, the published
+  floor's for the first push after a Core release, when no cache holds the
+  registry copies of the new version yet, and the rustdoc job's for a
+  product's row, which compiles the product's whole dependency graph
+  (55m57s on one push, cancelled at 60 minutes on the next).
 - `push: main` only (no budget): `main-unit` over the whole workspace (the
   unit lane's rows verbatim, then the rest of the workspace in packed
   shards; meerkat-mob's own lanes, its feature suites' included, are no rows
@@ -1722,7 +1754,7 @@ despite the error is skipped as published.
 - **Never hand-maintain a second list of workspace crates** - `scripts/release-rust-crates.sh` is the one hand-ordered enumeration; the patch config derives from it and `make check-rust-release-config` fails when the documented order, count, or patch map disagrees
 - **Never write a bare crate count in this file that nothing derives** - `make check-rust-release-config` rejects any `N crates` / `N path deps` claim it cannot bind to a computed quantity. Register the new claim in `documented_count_claim_errors` (`scripts/check_rust_release_packaging.py`) alongside the artifact that owns the number, or write it as an approximation with a leading `~`. Release crate count and internal path-dep count are different facts with different owners; they are not interchangeable even when they happen to be equal
 - **Never size a thread stack in a host binary or bypass the budget with `#[tokio::main]`** - every Core host binary and meerkat-connect's main run through `meerkat_runtime::host_stack::run_host` on the one documented 8 MiB default budget (`HOST_WORKER_STACK_BUDGET`); `rkat-rpc` makes the same budget call itself (`HostStackBudget::from_env(..).run(..)`), so that it also reads its legacy variable `RKAT_RPC_WORKER_STACK_BYTES`. A deep frame is fixed with `meerkat_runtime::stack_relief`, not a bigger stack. The debug canary `rpc_dispatch_path_fits_debug_worker_stack_budget` (4 MiB) and nightly `make stack-budget-release` (1 MiB release) pin the numbers. Off that budget as the tree stands, which is a fact of the tree and no ground for another: Meta's two gateways and Connect's toolkit gateway build their own multi-thread runtime with a 16 MiB thread stack (`gateway_tokio_runtime` in `meta/crates/meerkat-meta/src/gateway_composition.rs`) and mark its threads themselves
-- **A host that builds its own multi-thread tokio runtime passes `meerkat_runtime::host_stack::mark_runtime_thread` as the builder's `on_thread_start`** - a thread that waits for a durable write of an operations registry hands its worker back to the runtime only where the runtime's threads carry that mark; `meerkat_runtime::host_stack::run_host`, the two internal runtimes (the runtime-loop serving runtime and the machine cleanup runtime) and Meta's gateways set it themselves, and without it each such wait keeps its worker and Meerkat logs one warning the first time that happens
+- **A host that builds its own multi-thread tokio runtime passes `meerkat_runtime::host_stack::mark_runtime_thread` as the builder's `on_thread_start`** - a thread that waits for a durable write of an operations registry hands its worker back to the runtime only where the runtime's threads carry that mark; `meerkat_runtime::host_stack::run_host`, the two internal runtimes (the runtime-loop serving runtime and the machine cleanup runtime) and Meta's gateways set it themselves (Connect's toolkit gateway too, through the builder of Meta's gateways), and without it each such wait keeps its worker and Meerkat logs one warning the first time that happens
 - **Use cargo-release for releases** - the configured `./scripts/repo-cargo release patch --execute` flow handles version projections, changelog stamping, schema/codegen refresh, BuildBuddy metadata, and parity verification through the release hook. Never manually bump versions or create tags; also satisfy the exact-tree CI and semver-readiness prerequisites above
 
 ## Testing with Multiple Providers

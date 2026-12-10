@@ -123,6 +123,10 @@ _GATEWAY_CASES = {
     "test_mob_announcements.py": (
         "test_announcement_sources_round_trip",
     ),
+    "test_profile_capabilities_real_gateway.py": (
+        "test_real_gateway_reset_reprofile_materializes_shell_tools",
+        "test_real_gateway_schedule_tools_name_a_schedule_granted_member_surface",
+    ),
     "test_question_opens_while_host_is_connected_real_gateway.py": (
         "test_a_question_an_agent_asks_while_the_host_is_connected_is_noticed_read_and_answered",
     ),

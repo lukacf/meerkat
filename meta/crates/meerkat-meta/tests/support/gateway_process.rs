@@ -22,6 +22,7 @@
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -34,6 +35,9 @@ pub const RPC_TIMEOUT: Duration = Duration::from_mins(1);
 pub const SETTLE_TIMEOUT: Duration = Duration::from_mins(2);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_mins(3);
 const EXIT_TIMEOUT: Duration = Duration::from_mins(1);
+/// The thread that reads the gateway's standard error keeps this many lines
+/// and drops the ones after them.
+const STDERR_LINES_KEPT: usize = 4_000;
 
 /// Every request the loopback model received, in arrival order.
 pub type ModelLog = Arc<Mutex<Vec<Value>>>;
@@ -359,6 +363,9 @@ pub struct Gateway {
     stdin: Option<ChildStdin>,
     lines: mpsc::Receiver<String>,
     stderr: Arc<Mutex<Vec<String>>>,
+    /// Set by the thread that reads the gateway's standard error when the
+    /// stream has ended: `stderr` then holds every line it will keep.
+    stderr_ended: Arc<AtomicBool>,
     next_id: u64,
     roster: Vec<Value>,
     http_base_url: String,
@@ -405,14 +412,17 @@ impl Gateway {
         });
         let stderr = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&stderr);
+        let stderr_ended = Arc::new(AtomicBool::new(false));
+        let ended = Arc::clone(&stderr_ended);
         thread::spawn(move || {
             for line in BufReader::new(child_stderr).lines() {
                 let Ok(line) = line else { break };
                 let Ok(mut sink) = sink.lock() else { break };
-                if sink.len() < 4_000 {
+                if sink.len() < STDERR_LINES_KEPT {
                     sink.push(line);
                 }
             }
+            ended.store(true, Ordering::Release);
         });
         Self {
             label: label.to_string(),
@@ -420,6 +430,7 @@ impl Gateway {
             stdin: Some(stdin),
             lines: rx,
             stderr,
+            stderr_ended,
             next_id: 0,
             roster,
             http_base_url: String::new(),
@@ -490,6 +501,57 @@ impl Gateway {
             .filter(|line| line.contains(needle))
             .cloned()
             .collect()
+    }
+
+    /// The lines of the gateway's standard error that hold `needle`, read
+    /// once `count` of them are there or `deadline` has passed. A line the
+    /// gateway wrote before an answer can arrive here after that answer:
+    /// the two travel on different pipes, each read by a thread of its own.
+    /// The gateway's callbacks are answered meanwhile.
+    pub fn stderr_lines_with_at_least(
+        &mut self,
+        needle: &str,
+        count: usize,
+        deadline: Duration,
+    ) -> Vec<String> {
+        let sink = Arc::clone(&self.stderr);
+        self.eventually(deadline, || {
+            sink.lock().is_ok_and(|lines| {
+                lines.iter().filter(|line| line.contains(needle)).count() >= count
+            })
+        });
+        self.stderr_lines_with(needle)
+    }
+
+    /// Every line of the gateway's standard error that holds `needle`, read
+    /// after the stream has ended, so the lines are all the process wrote.
+    /// The stream ends when the process has ended: call it after
+    /// [`Self::shutdown_and_reap`]. Panics when the stream has not ended
+    /// within `deadline`, and when as many lines were kept as are kept at
+    /// most: the process may then have written lines that were dropped.
+    pub fn whole_stderr_lines_with(&self, needle: &str, deadline: Duration) -> Vec<String> {
+        let start = Instant::now();
+        while !self.stderr_ended.load(Ordering::Acquire) {
+            assert!(
+                start.elapsed() < deadline,
+                "[{}] the gateway's standard error did not end within {deadline:?}\n{}",
+                self.label,
+                self.stderr_tail()
+            );
+            thread::sleep(Duration::from_millis(25));
+        }
+        let kept = self
+            .stderr
+            .lock()
+            .expect("the standard error lines are readable")
+            .len();
+        assert!(
+            kept < STDERR_LINES_KEPT,
+            "[{}] {kept} lines of the gateway's standard error were kept, the limit; later \
+             ones may have been dropped, so the whole stream cannot be counted",
+            self.label
+        );
+        self.stderr_lines_with(needle)
     }
 
     fn send(&mut self, value: &Value) {

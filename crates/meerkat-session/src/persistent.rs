@@ -4671,6 +4671,35 @@ fn view_from_authoritative_session(session: &Session) -> SessionView {
     }
 }
 
+/// The summary a session listing answers for one entry of the runtime
+/// store's session catalog, or `None` for an entry the listing leaves out:
+/// an archived session, and one whose runtime is retired or destroyed.
+fn listed_session_summary(
+    entry: meerkat_runtime::store::RuntimeSessionCatalogEntry,
+) -> Option<SessionSummary> {
+    if entry.lifecycle_terminal() == Some(meerkat_core::SessionLifecycleTerminal::Archived)
+        || matches!(
+            entry.runtime_state(),
+            Some(RuntimeState::Retired | RuntimeState::Destroyed)
+        )
+    {
+        return None;
+    }
+    Some(SessionSummary {
+        session_id: entry.session_id().clone(),
+        created_at: entry.created_at(),
+        updated_at: entry.updated_at(),
+        message_count: entry.message_count(),
+        total_tokens: entry.total_tokens(),
+        // `SessionSummary::is_active` means that a turn is in progress, not
+        // merely that the runtime is live and ready. Idle and Attached
+        // remain catalog-visible but must project as inactive so read-side
+        // callers can take the rich idle snapshot path.
+        is_active: matches!(entry.runtime_state(), Some(RuntimeState::Running)),
+        labels: entry.labels().clone(),
+    })
+}
+
 /// A realtime-open snapshot that never waits behind a running turn (see
 /// [`PersistentSessionService::export_realtime_open_session_snapshot_without_waiting_for_turn`]).
 #[derive(Debug)]
@@ -5632,6 +5661,42 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
                 authority.session_id()
             )))),
         }
+    }
+
+    /// What [`SessionService::list`] answers for the one session `id`: its
+    /// summary, read from the session's own entry of the runtime store's
+    /// session catalog and mapped as the listing maps every entry.
+    ///
+    /// `None` for a session the listing leaves out: one the catalog holds no
+    /// entry for, an archived one, and one whose runtime is retired or
+    /// destroyed. The summary is the committed one, as in the listing:
+    /// every field is read from the session's catalog entry, `is_active`
+    /// from the runtime state the entry records.
+    ///
+    /// A caller that asks about one session asks here. The listing reads
+    /// the whole catalog, and over a host store it waits for every save in
+    /// flight in the realm; this reads one entry, and over a host store it
+    /// does not wait for a save of the session.
+    ///
+    /// # Errors
+    /// A store that could not read the entry.
+    pub async fn session_summary(
+        &self,
+        id: &SessionId,
+    ) -> Result<Option<SessionSummary>, SessionError> {
+        let entry = self
+            .runtime_store
+            .load_runtime_session_catalog_entry(&Self::runtime_id_for_session(id))
+            .await
+            .map_err(|error| {
+                SessionError::Agent(AgentError::InternalError(format!(
+                    "failed to read the runtime-owned session catalog entry of session {id}: \
+                     {error}"
+                )))
+            })?;
+        Ok(entry
+            .filter(|entry| entry.session_id() == id)
+            .and_then(listed_session_summary))
     }
 
     fn runtime_id_for_session(id: &SessionId) -> LogicalRuntimeId {
@@ -21198,27 +21263,7 @@ impl<B: SessionAgentBuilder + 'static> SessionService for PersistentSessionServi
             })?;
         let mut summaries: Vec<SessionSummary> = catalog
             .into_iter()
-            .filter(|entry| {
-                entry.lifecycle_terminal() != Some(meerkat_core::SessionLifecycleTerminal::Archived)
-                    && !matches!(
-                        entry.runtime_state(),
-                        Some(RuntimeState::Retired | RuntimeState::Destroyed)
-                    )
-            })
-            .map(|entry| SessionSummary {
-                session_id: entry.session_id().clone(),
-                created_at: entry.created_at(),
-                updated_at: entry.updated_at(),
-                message_count: entry.message_count(),
-                total_tokens: entry.total_tokens(),
-                // `SessionSummary::is_active` means that a turn is in
-                // progress, not merely that the runtime is live and ready.
-                // Idle and Attached remain catalog-visible but must project
-                // as inactive so read-side callers can take the rich idle
-                // snapshot path.
-                is_active: matches!(entry.runtime_state(), Some(RuntimeState::Running)),
-                labels: entry.labels().clone(),
-            })
+            .filter_map(listed_session_summary)
             .collect();
 
         // Filter by labels if specified (all k/v pairs must match).

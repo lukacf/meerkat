@@ -14397,29 +14397,24 @@ impl SessionRuntime {
             }
         }
 
-        // Use `list()` instead of `read()` to avoid blocking on a
-        // `ReadSnapshot` command while a turn is in progress. `list()`
-        // reads state from non-blocking watch receivers.
-        let summaries = self
+        // The session's own summary, not `read()` and not a listing: one
+        // entry of the catalog, read without waiting for a running turn,
+        // and without reading (or, over a host store, waiting for) any
+        // other session.
+        let summary = self
             .service
-            .list(Default::default())
+            .session_summary(session_id)
             .await
             .map_err(session_error_to_rpc)?;
-        for summary in summaries {
-            if summary.session_id == *session_id {
-                return Ok(Some(SessionInfo {
-                    session_id: summary.session_id,
-                    state: if summary.is_active {
-                        SessionState::Running
-                    } else {
-                        SessionState::Idle
-                    },
-                    labels: summary.labels,
-                }));
-            }
-        }
-
-        Ok(None)
+        Ok(summary.map(|summary| SessionInfo {
+            session_id: summary.session_id,
+            state: if summary.is_active {
+                SessionState::Running
+            } else {
+                SessionState::Idle
+            },
+            labels: summary.labels,
+        }))
     }
 
     pub async fn pending_session_exists(&self, session_id: &SessionId) -> bool {
@@ -14824,9 +14819,13 @@ impl SessionRuntime {
     /// Read a session as a canonical wire info object, checking pending and materialized.
     ///
     /// Returns `Ok(None)` only when the session genuinely does not exist. A
-    /// store-layer failure on `list()` or `read()` is surfaced as a typed
-    /// `RpcError` rather than collapsed to `Ok(None)`: collapsing would launder
-    /// a control-plane fault into a "session not found" at the wire boundary.
+    /// store-layer failure of the session's summary or of `read()` is
+    /// surfaced as a typed `RpcError` rather than collapsed to `Ok(None)`:
+    /// collapsing would launder a control-plane fault into a "session not
+    /// found" at the wire boundary.
+    ///
+    /// It asks for this session alone: its summary is the session's own
+    /// entry of the catalog, not a listing of every session.
     pub async fn read_session_rich(
         &self,
         session_id: &SessionId,
@@ -14854,63 +14853,64 @@ impl SessionRuntime {
             return Ok(Some(wire));
         }
 
-        // Try list() first — non-blocking (uses watch receivers).
-        let summaries = self
+        // The session's own summary first: one entry of the catalog, read
+        // without waiting for a running turn and without reading any other
+        // session.
+        let summary = self
             .service
-            .list(Default::default())
+            .session_summary(session_id)
             .await
             .map_err(session_error_to_rpc)?;
-        for summary in summaries {
-            if summary.session_id == *session_id {
-                if !summary.is_active {
-                    // Idle session: safe to call read() without blocking,
-                    // which provides last_assistant_text.
-                    match self.service.read(session_id).await {
-                        Ok(view) => {
-                            let mut info = view.state.into();
-                            self.attach_resolved_capabilities_to_wire_info(&mut info)
-                                .await?;
-                            return Ok(Some(info));
-                        }
-                        // The session was archived between list() and read():
-                        // fall through to build from the summary below.
-                        Err(SessionError::NotFound { .. }) => {}
-                        // Any other store failure is a genuine control-plane
-                        // fault and must not be laundered into a summary-only
-                        // success or a not-found.
-                        Err(other) => return Err(session_error_to_rpc(other)),
+        if let Some(summary) = summary {
+            if !summary.is_active {
+                // Idle session: safe to call read() without blocking,
+                // which provides last_assistant_text.
+                match self.service.read(session_id).await {
+                    Ok(view) => {
+                        let mut info = view.state.into();
+                        self.attach_resolved_capabilities_to_wire_info(&mut info)
+                            .await?;
+                        return Ok(Some(info));
                     }
+                    // The session was archived between the summary and
+                    // read(): fall through to build from the summary below.
+                    Err(SessionError::NotFound { .. }) => {}
+                    // Any other store failure is a genuine control-plane
+                    // fault and must not be laundered into a summary-only
+                    // success or a not-found.
+                    Err(other) => return Err(session_error_to_rpc(other)),
                 }
-                // Active session: return summary without last_assistant_text
-                // to avoid blocking the caller during a running turn.
-                let wire: meerkat_contracts::WireSessionSummary = summary.into();
-                let llm_identity = self
-                    .service
-                    .live_session_llm_identity(session_id)
-                    .await
-                    .map_err(session_error_to_rpc)?;
-                let mut info = meerkat_contracts::WireSessionInfo {
-                    session_id: wire.session_id,
-                    session_ref: None,
-                    created_at: wire.created_at,
-                    updated_at: wire.updated_at,
-                    message_count: wire.message_count,
-                    is_active: wire.is_active,
-                    model: llm_identity.model,
-                    provider: llm_identity.provider.as_str().to_string(),
-                    last_assistant_text: None,
-                    resolved_capabilities: None,
-                    labels: wire.labels,
-                };
-                self.attach_resolved_capabilities_to_wire_info(&mut info)
-                    .await?;
-                return Ok(Some(info));
             }
+            // Active session: return summary without last_assistant_text
+            // to avoid blocking the caller during a running turn.
+            let wire: meerkat_contracts::WireSessionSummary = summary.into();
+            let llm_identity = self
+                .service
+                .live_session_llm_identity(session_id)
+                .await
+                .map_err(session_error_to_rpc)?;
+            let mut info = meerkat_contracts::WireSessionInfo {
+                session_id: wire.session_id,
+                session_ref: None,
+                created_at: wire.created_at,
+                updated_at: wire.updated_at,
+                message_count: wire.message_count,
+                is_active: wire.is_active,
+                model: llm_identity.model,
+                provider: llm_identity.provider.as_str().to_string(),
+                last_assistant_text: None,
+                resolved_capabilities: None,
+                labels: wire.labels,
+            };
+            self.attach_resolved_capabilities_to_wire_info(&mut info)
+                .await?;
+            return Ok(Some(info));
         }
 
-        // Fallback: try read() for archived/persisted sessions not in the live
-        // list. A genuine not-found is reported as Ok(None); any other store
-        // failure is surfaced as a typed error.
+        // Fallback: try read() for a session the summary leaves out (an
+        // archived one, or one whose runtime retired or was destroyed). A
+        // genuine not-found is reported as Ok(None); any other store failure
+        // is surfaced as a typed error.
         match self.service.read(session_id).await {
             Ok(view) => {
                 let mut info = view.state.into();

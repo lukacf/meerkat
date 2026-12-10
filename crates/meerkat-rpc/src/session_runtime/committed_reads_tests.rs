@@ -1303,16 +1303,15 @@ async fn a_clients_reads_of_a_session_answer_while_the_host_store_keeps_its_runs
 }
 
 /// A client's reads of a session during every save of one of its turns. The
-/// host keeps each batch the turn sends, one after the other (the admission
-/// of its input, the commit that records the run, its rounds, its boundary,
-/// the commit that records the session idle again), and at each the row
-/// reads the session as a client does. Every read answers while the host
-/// keeps the batch, whichever save it is.
+/// host keeps each batch the turn sends, one after the other, from the
+/// first its input causes to the last after its final round, and at each
+/// the row reads the session as a client does. Every read answers while the
+/// host keeps the batch, whichever save it is.
 ///
-/// The status `session/read` reports is the committed one, so it can be one
-/// save behind the turn: idle while the commit that records the run is with
-/// the host, running while the one that records the session idle again is.
-/// It never goes back.
+/// `session/read` says whether the session runs as `read(id)` gives it,
+/// from the session's live actor while that one is the authority: not yet
+/// while the turn's first saves are with the host, then running, then idle
+/// again. It goes from idle to running and back at most once.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_clients_reads_of_a_session_answer_during_every_save_of_its_turn() {
     let root = tempfile::tempdir().expect("tempdir");
@@ -1513,5 +1512,159 @@ async fn a_client_reads_a_session_beside_one_whose_save_the_host_refused() {
     assert!(
         listing.get("error").is_some(),
         "the listing answers for every session, and refuses while one does: {listing:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// One session's summary
+// ---------------------------------------------------------------------------
+
+/// What the listing answers for the session `id`: its summary there, or
+/// `None` when the listing leaves the session out.
+async fn listed(runtime: &SessionRuntime, id: &SessionId) -> Option<serde_json::Value> {
+    runtime
+        .service
+        .list(SessionQuery::default())
+        .await
+        .expect("the listing")
+        .into_iter()
+        .find(|summary| summary.session_id == *id)
+        .map(|summary| serde_json::to_value(summary).expect("a summary is JSON"))
+}
+
+/// The summary of one session is the listing's answer for that session, read
+/// from the session's own catalog entry and not from a listing of every
+/// session. A session held in a run, an idle one, an archived one, one whose
+/// runtime retired, one whose runtime was destroyed and an id no session
+/// has: for each the summary is what the listing answers for it, field by
+/// field (its counts, both times, its labels, `is_active`), and none where
+/// the listing leaves the session out. Both read the session's catalog
+/// entry, the committed one: the row says that the two agree on a session
+/// in a run, not what the entry reports of the run.
+async fn a_sessions_summary_is_what_the_listing_answers_for_it(head_canonical: bool) {
+    let held = HeldRun::start(head_canonical).await;
+    let runtime = Arc::clone(&held.runtime);
+    let idle = one_turn_session(&runtime).await;
+    let archived = one_turn_session(&runtime).await;
+    runtime
+        .archive_session(&archived)
+        .await
+        .expect("archive the session");
+    let retired = one_turn_session(&runtime).await;
+    meerkat_runtime::SessionServiceRuntimeExt::retire_runtime(
+        runtime.runtime_adapter.as_ref(),
+        &retired,
+    )
+    .await
+    .expect("retire the session's runtime");
+    let destroyed = one_turn_session(&runtime).await;
+    meerkat_runtime::RuntimeControlPlane::destroy(
+        runtime.runtime_adapter.as_ref(),
+        &meerkat_runtime::LogicalRuntimeId::for_session(&destroyed),
+    )
+    .await
+    .expect("destroy the session's runtime");
+    let unknown = SessionId::new();
+
+    for (state, id, is_listed) in [
+        ("in a run", &held.session_id, true),
+        ("idle", &idle, true),
+        ("archived", &archived, false),
+        ("retired", &retired, false),
+        ("destroyed", &destroyed, false),
+        ("unknown", &unknown, false),
+    ] {
+        let listing = listed(&runtime, id).await;
+        let summary = runtime
+            .service
+            .session_summary(id)
+            .await
+            .expect("the summary")
+            .map(|summary| serde_json::to_value(summary).expect("a summary is JSON"));
+        assert_eq!(
+            summary, listing,
+            "{state}: the summary is not the listing's answer for the session"
+        );
+        assert_eq!(listing.is_some(), is_listed, "{state}: {listing:?}");
+    }
+    let at_rest = listed(&runtime, &idle)
+        .await
+        .expect("the idle session is listed");
+    assert_eq!(
+        at_rest["is_active"], false,
+        "an idle session is not active: {at_rest:?}"
+    );
+    assert!(
+        at_rest["message_count"]
+            .as_u64()
+            .is_some_and(|count| count > 0),
+        "the entry counts the session's messages: {at_rest:?}"
+    );
+
+    held.model.release();
+    held.completes().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sessions_summary_is_what_the_listing_answers_for_it_head_canonical() {
+    a_sessions_summary_is_what_the_listing_answers_for_it(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sessions_summary_is_what_the_listing_answers_for_it_whole_blob() {
+    a_sessions_summary_is_what_the_listing_answers_for_it(false).await;
+}
+
+/// A store failure of one session's summary is that session's own. Over a
+/// host store, a session whose save the host refused answers its refusal
+/// for its summary, worded as the read of that session's entry; the summary
+/// of a session beside it still answers; and the listing, which answers for
+/// every session, refuses with its own wording.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_sessions_summary_fails_alone_and_names_the_read_that_failed() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let surface = HostStoreSurface::open(root.path()).await;
+    let beside = one_turn_session(&surface.runtime).await;
+    let refused = one_turn_session(&surface.runtime).await;
+    surface.host.refuse_the_next_batch();
+    let turn = tokio::time::timeout(
+        DEADLINE,
+        run_turn(
+            &surface.runtime,
+            &refused,
+            "a turn whose save the host refuses",
+        ),
+    )
+    .await
+    .expect("the turn ends");
+    assert!(turn.is_err(), "the turn's save failed: {turn:?}");
+
+    let service = &surface.runtime.service;
+    let failed = service
+        .session_summary(&refused)
+        .await
+        .expect_err("the refused session's summary fails")
+        .to_string();
+    assert!(
+        failed.contains("failed to read the runtime-owned session catalog entry of session")
+            && failed.contains(&refused.to_string()),
+        "the failure names the read and the session: {failed}"
+    );
+    assert!(
+        service
+            .session_summary(&beside)
+            .await
+            .expect("the summary of the session beside it")
+            .is_some(),
+        "the session beside the refused one has its summary"
+    );
+    let listing = service
+        .list(SessionQuery::default())
+        .await
+        .expect_err("the listing refuses while one session does")
+        .to_string();
+    assert!(
+        listing.contains("failed to list runtime-owned session catalog"),
+        "the listing's failure is worded as a listing: {listing}"
     );
 }

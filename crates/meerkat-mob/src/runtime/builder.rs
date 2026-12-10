@@ -6811,9 +6811,11 @@ fn recover_current_committed_placed_carrier_signals(
                 operation_owner_session_id: mob_dsl::SessionId(
                     entry.record.operation_owner_session_id.to_string(),
                 ),
-                // The committed carrier does not record yet whether its
-                // spawn required member work orders.
-                member_work_orders: false,
+                // The committed carrier's digest-covered spec says whether
+                // its spawn gave the member the work order tools
+                // (`PortableSpawnOverlay.work_orders`), which is what the
+                // remote opener told the machine at that spawn.
+                member_work_orders: entry.record.spec.overlay.work_orders,
             },
             "recover_committed_placed_carrier",
         )?;

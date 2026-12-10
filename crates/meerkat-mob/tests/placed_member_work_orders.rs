@@ -47,9 +47,14 @@ fn declare_placed_work_order_tools(builder: meerkat_mob::MobBuilder) -> meerkat_
     builder.with_placed_member_work_order_tools([PROFILE])
 }
 
-/// A scripted member host that declares it serves work order tools.
+/// A scripted member host that declares it serves work order tools: its
+/// bind reply and its status replies carry the member work orders
+/// capability, which MobMachine records for the host and requires of a
+/// placed spawn whose profile was declared.
 async fn member_host_that_serves_work_orders(name: &str) -> support::ScriptedHostPeer {
-    spawn_scripted_host_peer(name).await
+    let scripted = spawn_scripted_host_peer(name).await;
+    scripted.declare_member_work_orders();
+    scripted
 }
 
 /// The host's WorkGraph service, as a host hands it to its mobs.

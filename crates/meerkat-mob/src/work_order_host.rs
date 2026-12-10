@@ -102,8 +102,10 @@ pub(crate) enum MemberStanding {
     /// member's included), any key once the mob is destroyed, a member
     /// whose retirement is under way, one whose runtime is not live, a
     /// state that does not name one incarnation of the identity, and a
-    /// member THIS HOST CANNOT BIND: one placed on a member host, and one
-    /// that has no session here.
+    /// member THIS HOST CANNOT BIND: one that has no session here, and one
+    /// placed on a member host unless its placed spawn was admitted with
+    /// member work orders (such a member acts through the member upcall
+    /// lane and stands here).
     NoStanding,
     /// The mob places the member in `seat`: it is bound to a live runtime
     /// at that generation and is not being retired. Whether this process
@@ -541,8 +543,17 @@ pub(crate) fn member_standing(
     // built by nobody here. Nothing can act from such a member's seat on
     // this host's work graph, so work offered to it could never be
     // accepted: it is given no seat, an offer to it is refused, and it
-    // holds nothing an order could wait on. (Carrying a placed member's
-    // order inputs to the host that holds the graph is not done.)
+    // holds nothing an order could wait on.
+    //
+    // One kind of placed member does stand here: a member whose placed
+    // spawn MobMachine admitted with member work orders
+    // (`placed_members_with_work_orders`, written by the remote opener of
+    // that spawn, restored from its committed carrier at a start, and
+    // removed with the member's placement). Its order inputs reach this
+    // host on the member upcall lane, where the mob binds its WorkGraph
+    // service to the member the machine admitted, so it can receive an
+    // offer and answer it from its seat. Every other placed member has no
+    // standing, as before.
     //
     // Two limits of this read, as they stand. A backend peer that is
     // bridged to a session on this host has a session binding and keeps
@@ -553,9 +564,14 @@ pub(crate) fn member_standing(
     // its order is not severed, since its seat has not ended (`seat_end`
     // answers from the generation alone); nothing is written in between,
     // and both resume when the machine's state moves on.
-    if state.member_placement.contains_key(&dsl_identity)
-        || !state.member_session_bindings.contains_key(&dsl_identity)
-    {
+    if state.member_placement.contains_key(&dsl_identity) {
+        if !state
+            .placed_members_with_work_orders
+            .contains(&dsl_identity)
+        {
+            return MemberStanding::NoStanding;
+        }
+    } else if !state.member_session_bindings.contains_key(&dsl_identity) {
         return MemberStanding::NoStanding;
     }
     // The roster as applied: the identities MobMachine holds bound to a
@@ -603,9 +619,17 @@ impl WorkOrderHostFacts for MobWorkOrderHostFacts {
     /// identity this mob does not hold, a retired member, a member whose
     /// retirement is under way, a member whose runtime is not live, every
     /// member of a destroyed mob, and a member this host cannot bind: one
-    /// placed on a member host, and one with no session here. Such a
-    /// member's WorkGraph service is not bound by this mob, so it can act
-    /// on no order, and with no seat nothing is offered to it either.
+    /// with no session here, and one placed on a member host that was not
+    /// given the work order tools at its placement. Such a member's
+    /// WorkGraph service is not bound by this mob, so it can act on no
+    /// order, and with no seat nothing is offered to it either.
+    ///
+    /// A member placed on a member host WITH the work order tools
+    /// ([`crate::MobBuilder::with_placed_member_work_order_tools`]) has its
+    /// seat: MobMachine admitted its placed spawn with member work orders,
+    /// its order inputs reach this host on the member upcall lane, and the
+    /// mob binds its WorkGraph service to the member the machine admitted
+    /// for each of them.
     ///
     /// A member being retired has no seat to act from: its accept of an
     /// offer made before the retirement started, and every other input of

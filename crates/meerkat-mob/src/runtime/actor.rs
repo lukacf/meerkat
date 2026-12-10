@@ -42920,9 +42920,13 @@ impl MobActor {
                 effective_model_override_present: effective_model_override.is_some(),
                 entry_custody,
                 created_custody,
-                // No placed spawn requires member work orders yet: the
-                // profile's declaration is not read here.
-                member_work_orders_required: false,
+                // The profile's declaration, read above
+                // (`placed_member_work_order_profiles`): the same fact
+                // that puts the work order tools into the member's spec.
+                // The machine refuses the spawn where the host did not
+                // declare member work orders, and records the member as
+                // one admitted with them otherwise.
+                member_work_orders_required: placed_work_orders,
             },
             "enqueue_spawn_remote_open",
         ) {

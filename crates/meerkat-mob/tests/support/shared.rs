@@ -3196,6 +3196,11 @@ pub struct ScriptedHostPeer {
     /// Both replies read the same value so a status refresh can never
     /// contradict the negotiated bind-time capability contract.
     protocol_versions: Arc<std::sync::Mutex<Vec<BridgeProtocolVersion>>>,
+    /// Whether this scripted host declares member work orders. Read by the
+    /// bind reply and by every status reply, so a status refresh never
+    /// contradicts what the bind declared. Off unless a row turns it on
+    /// before the bind ([`ScriptedHostPeer::declare_member_work_orders`]).
+    member_work_orders: Arc<AtomicBool>,
     /// Probe-as-member endpoints (ADJ-P4-10): identities bound here have
     /// accepted trust installs/removals APPLIED to the real test-held
     /// endpoint, so retry rows assert REAL delivery differentials instead
@@ -3666,6 +3671,14 @@ impl ScriptedHostPeer {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = versions;
     }
 
+    /// Declare member work orders: the members placed on this host act on
+    /// work orders offered to them, through the controlling host. Applied to
+    /// the bind reply and to every status reply from here on, so call it
+    /// before the host is bound.
+    pub fn declare_member_work_orders(&self) {
+        self.member_work_orders.store(true, Ordering::SeqCst);
+    }
+
     /// Next `CreateForkedParticipant` replies `Rejected { cause, reason }`.
     pub fn reject_next_create_forked_participant(&self, cause: BridgeRejectionCause, reason: &str) {
         self.forked_participants().reject_next_create = Some((cause, reason.to_string()));
@@ -4051,6 +4064,7 @@ pub async fn spawn_scripted_host_peer(name: &str) -> ScriptedHostPeer {
     let protocol_versions = Arc::new(std::sync::Mutex::new(
         BridgeProtocolVersion::supported().to_vec(),
     ));
+    let member_work_orders = Arc::new(AtomicBool::new(false));
     let v7 = Arc::new(std::sync::Mutex::new(ScriptedV7State::default()));
     let member_endpoints = Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::<
         String,
@@ -4069,6 +4083,7 @@ pub async fn spawn_scripted_host_peer(name: &str) -> ScriptedHostPeer {
     let responder_trust = Arc::clone(&trust);
     let responder_forked_participants = Arc::clone(&forked_participants);
     let responder_protocol_versions = Arc::clone(&protocol_versions);
+    let responder_member_work_orders = Arc::clone(&member_work_orders);
     let responder_v7 = Arc::clone(&v7);
     let responder_member_endpoints = Arc::clone(&member_endpoints);
     let responder_address = endpoint.runtime.advertised_address();
@@ -4374,6 +4389,8 @@ pub async fn spawn_scripted_host_peer(name: &str) -> ScriptedHostPeer {
                                             .lock()
                                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                                             .clone(),
+                                        member_work_orders: responder_member_work_orders
+                                            .load(Ordering::SeqCst),
                                         ..BridgeCapabilities::default()
                                     },
                                 },
@@ -4439,6 +4456,8 @@ pub async fn spawn_scripted_host_peer(name: &str) -> ScriptedHostPeer {
                                                     std::sync::PoisonError::into_inner,
                                                 )
                                                 .clone(),
+                                        member_work_orders: responder_member_work_orders
+                                            .load(Ordering::SeqCst),
                                         ..BridgeCapabilities::default()
                                     },
                                     live_endpoint: None,
@@ -4565,6 +4584,7 @@ pub async fn spawn_scripted_host_peer(name: &str) -> ScriptedHostPeer {
         forked_participants,
         v7,
         protocol_versions,
+        member_work_orders,
         member_endpoints,
         task,
     }

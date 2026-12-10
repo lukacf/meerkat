@@ -4921,3 +4921,7 @@ mod slow_wait;
 
 /// A token is presented only on the handle whose acquire returned it.
 mod own_handle;
+
+/// A read of a session whose save is with the host answers the committed
+/// state at once.
+mod held_save_reads;

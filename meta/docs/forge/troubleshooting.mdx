@@ -578,6 +578,7 @@ selected Python (`PYTHON_BIN`, default `python3`) was not found, and
 | `This project is already running. Stop its other process first.` | Another process of the same installation holds its lock. Stop the running application first; commands such as `--list-flows` and `--run-flow` take the same lock. |
 | `Unknown flow ID. Use --list-flows.` | Use a flow ID that `bash start.sh --list-flows` prints. |
 | `Activating an edited definition is not available for this Meta package.` | Agent teams keep their installed definition. Build the changed team and install it into a new folder. |
+| `Unrecognized Forge storage marker. Preserve the state and inspect .mobkit/launch-storage.json.` | The folder's storage marker does not name this package: another team was installed here, or the same team compiled for another Meta release. The state is left as it is. Install this package into a new folder, and keep this folder for the package that was installed in it. |
 | `[needs setup]` lines from `--doctor` | Install the missing prerequisite or complete the named setting, then run `--doctor` again. |
 
 Startup failures print `Deployment needs attention:` followed by the reason.

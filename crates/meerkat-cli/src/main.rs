@@ -12775,6 +12775,10 @@ fn realm_removal_fence(
     )?])
 }
 
+/// Test record of every realms root synced after a realm's removal.
+#[cfg(test)]
+static REALMS_ROOT_SYNCS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
 async fn remove_realm_root_with_retries(
     paths: &meerkat_store::RealmPaths,
     force: bool,
@@ -46060,6 +46064,86 @@ supports_reasoning = true
             .await
             .expect("delete with --force");
         assert!(!tokio::fs::try_exists(&paths.root).await.unwrap());
+    }
+
+    /// The realms roots under `state_root` that were synced after a removal.
+    fn realms_root_syncs_under(state_root: &std::path::Path) -> Vec<PathBuf> {
+        REALMS_ROOT_SYNCS
+            .lock()
+            .expect("realms root syncs")
+            .iter()
+            .filter(|path| path.starts_with(state_root))
+            .cloned()
+            .collect()
+    }
+
+    async fn generated_realm(state_root: &std::path::Path, realm_id: &str) {
+        let _manifest = meerkat_store::ensure_realm_manifest_in(
+            state_root,
+            realm_id,
+            Some(meerkat_store::RealmBackend::Sqlite),
+            Some(meerkat_store::RealmOrigin::Generated),
+        )
+        .await
+        .expect("create manifest");
+    }
+
+    /// `rkat realm delete` makes the removal durable itself: one sync of
+    /// the realms root once the realm's directory is gone. Nothing else is
+    /// certain to sync that directory afterwards.
+    #[tokio::test]
+    async fn realm_delete_syncs_the_realms_root_after_the_removal() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let state_root = temp.path().join("realms");
+        let realm_id = "removed-for-good";
+        generated_realm(&state_root, realm_id).await;
+        let paths = meerkat_store::realm_paths_in(&state_root, realm_id);
+        assert_eq!(paths.root.parent(), Some(state_root.as_path()));
+
+        delete_realm(&state_root, realm_id, false)
+            .await
+            .expect("delete");
+        assert!(
+            !tokio::fs::try_exists(&paths.root)
+                .await
+                .expect("look for the realm directory")
+        );
+        assert_eq!(
+            realms_root_syncs_under(&state_root),
+            vec![state_root.clone()],
+            "one sync of the realms root after the removal"
+        );
+
+        // A directory that is already gone answers Ok, and its removal is
+        // made durable all the same.
+        remove_realm_root_with_retries(&paths, false)
+            .await
+            .expect("already gone");
+        assert_eq!(
+            realms_root_syncs_under(&state_root),
+            vec![state_root.clone(), state_root.clone()]
+        );
+    }
+
+    /// The same for prune: one sync of the realms root after each realm it
+    /// removes.
+    #[tokio::test]
+    async fn realm_prune_syncs_the_realms_root_after_each_removal() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let state_root = temp.path().join("realms");
+        generated_realm(&state_root, "pruned-one").await;
+        generated_realm(&state_root, "pruned-two").await;
+
+        let outcome = prune_realms_inner(&state_root, true, 0, false)
+            .await
+            .expect("prune outcome");
+        assert_eq!(outcome.removed, 2);
+        assert!(outcome.leftovers.is_empty());
+        assert_eq!(
+            realms_root_syncs_under(&state_root),
+            vec![state_root.clone(), state_root.clone()],
+            "one sync of the realms root after each removal"
+        );
     }
 
     #[test]

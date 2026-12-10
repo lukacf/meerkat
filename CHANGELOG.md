@@ -153,6 +153,44 @@ them.
   domains to 81 and neither-seen pairs to 6, using the completed Ci census.
   Deep limits remain unchanged.
 
+- WorkGraph waits: a holder that a claim names by the session owner key of a
+  mob member's session is woken as that member (see Fixed), which changes
+  what a deployment reads for such a holder. A holder that is a session no
+  member has, and every waiter that is a session, is woken as before.
+  - **In another realm.** Such a holder is woken only in the realm of the
+    member's own mob, and no longer in every realm. In the realm of another
+    mob, and in a realm that is no mob's, nobody is woken: the wait is told,
+    `owner_wake` reads `owed`, and the wake ends as `undeliverable` at the
+    wait's deadline plus seven days, as for a holder named by a member owner
+    key there.
+  - **After the member moved.** The member is woken in the session it is in
+    when the wake arrives, and no longer in the session the claim names. A
+    claim that names a session that has since ended no longer ends the wake
+    as `undeliverable` while the member goes on in another session. One
+    surface differs: the JSON-RPC server's session host answers nothing for
+    an archived session, as it does for a schedule's session target, so
+    there the wake of an archived session ends as before.
+  - **The form of the wake.** It is a member's wake: it is delivered by the
+    mob's host inside a fired occurrence of the wait's timer or its carrier,
+    its facts are the last line of the prompt, and a host that binds an
+    agent judges it by its schedule mandate as it judges a member's wake.
+  - **What the wake says.** On a store that keeps named audiences the wake
+    is judged for the key the claim wrote, as before, and once more for the
+    member under its member owner key: the member is told why the wait
+    ended only where the host gives the item to both, and otherwise only
+    that a wait on the item ended.
+  - **For a host.** A session host that implements
+    `SurfaceScheduleSessionHost::recover_session_target_identity` is now
+    asked by the wait host too, with a resumable session target, for each
+    holder named by a session owner key. The wait host keeps an answer that
+    names a member in memory for as long as the wake stays owed and its
+    passes reach the wake, and does not ask again; where the answer names
+    none, it asks again at each pass. The runtime-backed session host
+    answers from the member binding of the stored session. A session host
+    that keeps the trait's default states nothing, and its sessions are
+    woken as sessions, as before. `SurfaceScheduleMobHost::member_keyed` is
+    asked with the id that record names.
+
 - Generated TLA `OperationSource` samples now include optional `realm_id`
   and `job_id` fields used by recovery helpers, preserving existing sample
   order and counts.
@@ -192,6 +230,21 @@ them.
   field names with different payload types, including terminal-operation
   receipts. Distinct variant markers prevent TLC comparison errors without
   dropping samples; Rust kernels and stored formats are unchanged.
+
+- WorkGraph waits: at a wait's deadline, a holder that its claim names by
+  the session owner key of a mob member's session is woken as that member,
+  by the rule a holder named by a member owner key
+  (`mob/<mob_id>/agent/<id>`) already has. The session host's own stored
+  record of the session says whose member's session it is; the key, and who
+  wrote it, decide nothing. The member's mob host is asked which member it
+  wakes as a holder under the member's id, before the wake is delivered:
+  where it wakes none, nobody takes a turn, the wait is told, `owner_wake`
+  reads `owed`, and the wake ends as `undeliverable` at the wait's deadline
+  plus seven days.
+  - While the record of the session cannot be read, no member is woken and
+    the session is not woken in a member's place: the wake stays owed and
+    the host asks again, unless the session has ended, which ends the wake
+    as before.
 
 - On a GPT Live voice channel, a typed message no longer makes the previous
   spoken request run again when the voice model then hands off with nothing

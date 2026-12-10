@@ -4338,7 +4338,19 @@ async fn a_private_side_chat_of(host: &UnifiedRuntime, mob_id: &MobId, source: &
 /// whether its life ended there within a minute (the roster holds it no
 /// more and its retirement is recorded).
 async fn a_member_whose_life_ended(host: &UnifiedRuntime, mob_id: &MobId, name: &str) -> bool {
-    seat(host, mob_id, name).await;
+    a_member_whose_life_ended_and_the_session_it_had(host, mob_id, name)
+        .await
+        .0
+}
+
+/// [`a_member_whose_life_ended`], with the session the member was seated in
+/// before it was retired.
+async fn a_member_whose_life_ended_and_the_session_it_had(
+    host: &UnifiedRuntime,
+    mob_id: &MobId,
+    name: &str,
+) -> (bool, meerkat_core::types::SessionId) {
+    let session = seat(host, mob_id, name).await;
     let identity = meerkat_mob::AgentIdentity::from(name);
     set_of(host)
         .mob_retire(mob_id, identity.clone())
@@ -4357,7 +4369,7 @@ async fn a_member_whose_life_ended(host: &UnifiedRuntime, mob_id: &MobId, name: 
             .is_none()
             && handle.member_life_ended(&identity).unwrap_or(false);
         if ended || tokio::time::Instant::now() >= until {
-            return ended;
+            return (ended, session);
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
@@ -6967,4 +6979,348 @@ fn the_wake_of_a_private_agent_with_no_seated_member_reads_as_the_wake_of_no_mem
 fn the_wake_of_a_private_agent_of_a_served_mob_with_no_seated_member_reads_as_the_wake_of_no_member()
  {
     a_private_agents_wake_reads_as_nobodys("unseated-read-alike", Lane::OfAServedMob);
+}
+
+// ---- A holder its claim names by the session owner key of a member's session ----
+
+/// The session owner key of `session`, as a claim writes it.
+fn session_owner_key(session: &meerkat_core::types::SessionId) -> Value {
+    json!({ "kind": "session", "id": session.to_string() })
+}
+
+/// [`a_member_waits_for_what_is_held_under_a_key`] where the claim names its
+/// holder by a session owner key: the key of the session the member `holder`
+/// of the mob `holders_mob` is seated in now. The item is of `service`'s
+/// realm and a member of the mob `mob_id` (called `mob` in the row) waits on
+/// it; `tag` is the row's word for the holder in the words of its turns and
+/// in its call ids.
+async fn a_member_waits_for_what_is_held_under_the_session_of(
+    launch: &Launched,
+    model: &Scripted,
+    service: &WorkGraphService,
+    waiters: (&MobId, &'static str),
+    holder: (&MobId, &str),
+    tag: &str,
+    deadline_after: chrono::Duration,
+) -> HeldUnderAKey {
+    let (mob_id, mob) = waiters;
+    let (holders_mob, holder) = holder;
+    let session = session_of(&launch.host, holders_mob, holder).await;
+    a_member_waits_for_what_is_held_under(
+        launch,
+        model,
+        service,
+        mob_id,
+        mob,
+        (session_owner_key(&session), tag),
+        deadline_after,
+    )
+    .await
+}
+
+/// A member its mob holds as private to a person takes no turn for a wait on
+/// an item whose claim names the member's session as its holder, as it takes
+/// none where the claim names it by its member owner key. In the launch mob
+/// and in a second mob the host serves, a person opens a side chat of a
+/// shared member; an item is claimed under the session owner key of the side
+/// chat's session, and a member waits on it with its own tool. The item
+/// stays open. When the deadline passes the waiter takes exactly one more
+/// turn, told that its wait ended; no member takes a turn as a holder; and
+/// the wait reads as the wait of a member owner key its mob wakes no holder
+/// under: ended at the deadline, the waiter woken, the holder's wake owed,
+/// and the wait's carrier armed for the time that wake may end at.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_private_to_a_person_takes_no_turn_as_a_holder_named_by_the_key_of_its_session() {
+    let launch_definition = definition("session-holder-private");
+    let launch_id = launch_definition.id.clone();
+    let stored = StoredHost::of(launch_definition);
+    let model = Arc::new(Scripted::default());
+    let launch = launched(&stored, &launch_id, &model, Speaks::ForTheComposition).await;
+    let second = second_mob(&launch.host, definition("session-holder-private-second")).await;
+    let of_the_second = meerkat_mob::mob_scoped_workgraph_service(&launch.workgraph, &second)
+        .expect("the second mob has a realm")
+        .expect("the launch's store has a WorkGraph");
+
+    let mut held_as_the_row_says = Vec::new();
+    let mut wakes = Vec::new();
+    for (mob, mob_id, service) in [
+        ("launch", &launch_id, &launch.workgraph),
+        ("second", &second, &of_the_second),
+    ] {
+        held_as_the_row_says.push(members_of_a_keyed_holders_row(&launch.host, mob_id).await);
+        let waited_for = a_member_waits_for_what_is_held_under_the_session_of(
+            &launch,
+            &model,
+            service,
+            (mob_id, mob),
+            (mob_id, SIDE_CHAT),
+            "side-chats-session",
+            chrono::Duration::seconds(8),
+        )
+        .await;
+        wakes.push(
+            keyed_holders_wake(
+                &launch,
+                &model,
+                service,
+                mob,
+                Keyed::APrivateSideChat,
+                &waited_for,
+                Awaited::CarrierArmedForTheAge,
+            )
+            .await,
+        );
+    }
+    launch.ended(&[&second]).await;
+
+    assert_eq!(
+        held_as_the_row_says,
+        [true, true],
+        "each mob holds the side chat as private to a person, the shared member not, and the \
+         retired member no more"
+    );
+    assert_eq!(
+        wakes,
+        [
+            KeyedHoldersWake::only_the_waiter_woken("launch", Keyed::APrivateSideChat),
+            KeyedHoldersWake::only_the_waiter_woken("second", Keyed::APrivateSideChat),
+        ],
+        "a member private to a person takes a turn as the holder the key of its session names, \
+         or its wait reads another way than the wait of a member owner key its mob wakes no \
+         holder under"
+    );
+}
+
+/// A shared member is woken as the holder the key of its session names. In
+/// the launch mob and in a second mob the host serves, an item is claimed
+/// under the session owner key of a shared member's session and a member
+/// waits on it with its own tool; a side chat private to a person sits in
+/// the same mob. When the deadline passes the waiter and the holder each
+/// take exactly one more turn, the wait reads both wakes delivered, and no
+/// carrier of the wait is left armed for a later time.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shared_member_is_woken_as_a_holder_named_by_the_key_of_its_session() {
+    let launch_definition = definition("session-holder-shared");
+    let launch_id = launch_definition.id.clone();
+    let stored = StoredHost::of(launch_definition);
+    let model = Arc::new(Scripted::default());
+    let launch = launched(&stored, &launch_id, &model, Speaks::ForTheComposition).await;
+    let second = second_mob(&launch.host, definition("session-holder-shared-second")).await;
+    let of_the_second = meerkat_mob::mob_scoped_workgraph_service(&launch.workgraph, &second)
+        .expect("the second mob has a realm")
+        .expect("the launch's store has a WorkGraph");
+
+    let mut held_as_the_row_says = Vec::new();
+    let mut wakes = Vec::new();
+    for (mob, mob_id, service) in [
+        ("launch", &launch_id, &launch.workgraph),
+        ("second", &second, &of_the_second),
+    ] {
+        held_as_the_row_says.push(members_of_a_keyed_holders_row(&launch.host, mob_id).await);
+        let waited_for = a_member_waits_for_what_is_held_under_the_session_of(
+            &launch,
+            &model,
+            service,
+            (mob_id, mob),
+            (mob_id, SHARED_HOLDER),
+            "shared-members-session",
+            chrono::Duration::seconds(4),
+        )
+        .await;
+        wakes.push(
+            keyed_holders_wake(
+                &launch,
+                &model,
+                service,
+                mob,
+                Keyed::ASharedMember,
+                &waited_for,
+                Awaited::HoldersTurn,
+            )
+            .await,
+        );
+    }
+    launch.ended(&[&second]).await;
+
+    assert_eq!(
+        held_as_the_row_says,
+        [true, true],
+        "each mob holds the side chat as private to a person, the shared member not, and the \
+         retired member no more"
+    );
+    assert_eq!(
+        wakes,
+        [
+            KeyedHoldersWake::both_woken_once("launch", Keyed::ASharedMember),
+            KeyedHoldersWake::both_woken_once("second", Keyed::ASharedMember),
+        ],
+        "the waiter and the shared member the key of its session names are each woken once"
+    );
+}
+
+/// A member is woken as a holder only in the realm of its own mob, whichever
+/// way the claim names it. In the launch mob and in a second mob the host
+/// serves, an item of the mob's realm is claimed under the session owner key
+/// of the session of a shared member of the other mob, and a member of the
+/// mob waits on it with its own tool. When the deadline passes the waiter
+/// takes exactly one more turn; the member of the other mob takes no turn as
+/// a holder; and the wait reads the holder's wake owed, with the wait's
+/// carrier armed for the time that wake may end at.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_of_another_mob_takes_no_turn_as_a_holder_named_by_the_key_of_its_session() {
+    let launch_definition = definition("session-holder-elsewhere");
+    let launch_id = launch_definition.id.clone();
+    let stored = StoredHost::of(launch_definition);
+    let model = Arc::new(Scripted::default());
+    // Both mobs' members are seated before either wait is opened: the launch
+    // has room for all of them at once.
+    let launch = launched_with_room_before_its_schedule_host(
+        &stored,
+        &launch_id,
+        &model,
+        Speaks::ForTheComposition,
+        16,
+    )
+    .await
+    .with_its_schedule_host(Handed::TheWorkGraphService)
+    .await;
+    let second = second_mob(&launch.host, definition("session-holder-elsewhere-second")).await;
+    let of_the_second = meerkat_mob::mob_scoped_workgraph_service(&launch.workgraph, &second)
+        .expect("the second mob has a realm")
+        .expect("the launch's store has a WorkGraph");
+
+    let mobs = [
+        ("launch", &launch_id, &launch.workgraph),
+        ("second", &second, &of_the_second),
+    ];
+    let mut held_as_the_row_says = Vec::new();
+    for (_, mob_id, _) in mobs {
+        held_as_the_row_says.push(members_of_a_keyed_holders_row(&launch.host, mob_id).await);
+    }
+    let mut wakes = Vec::new();
+    for ((mob, mob_id, service), the_other_mob) in mobs.into_iter().zip([&second, &launch_id]) {
+        let waited_for = a_member_waits_for_what_is_held_under_the_session_of(
+            &launch,
+            &model,
+            service,
+            (mob_id, mob),
+            (the_other_mob, SHARED_HOLDER),
+            "other-mobs-members-session",
+            chrono::Duration::seconds(8),
+        )
+        .await;
+        wakes.push(
+            keyed_holders_wake(
+                &launch,
+                &model,
+                service,
+                mob,
+                Keyed::ASharedMember,
+                &waited_for,
+                Awaited::CarrierArmedForTheAge,
+            )
+            .await,
+        );
+    }
+    launch.ended(&[&second]).await;
+
+    assert_eq!(
+        held_as_the_row_says,
+        [true, true],
+        "each mob holds the side chat as private to a person, the shared member not, and the \
+         retired member no more"
+    );
+    assert_eq!(
+        wakes,
+        [
+            KeyedHoldersWake::only_the_waiter_woken("launch", Keyed::ASharedMember),
+            KeyedHoldersWake::only_the_waiter_woken("second", Keyed::ASharedMember),
+        ],
+        "a member of another mob takes a turn as the holder the key of its session names, or \
+         the wait reads another way than the wait of a member owner key outside the realm of \
+         its mob"
+    );
+}
+
+/// The member of a row of a holder named by the key of the session it had,
+/// whose life ends before the wait is opened.
+const ENDED_HOLDER_OF_A_SESSION: &str = "leaver-of-a-session";
+
+/// A member whose life ended takes no turn for a wait on an item whose claim
+/// names the session that member had, and the wait reads as the wait of the
+/// member's own member owner key. In the launch mob and in a second mob the
+/// host serves, a member is seated and then retired; an item is claimed
+/// under the session owner key of the session it was seated in, and a member
+/// waits on it with its own tool. The item stays open. When the deadline
+/// passes the waiter takes exactly one more turn, told that its wait ended;
+/// no member takes a turn as a holder; and the wait reads the holder's wake
+/// owed, with the wait's carrier armed for the time that wake may end at.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_whose_life_ended_takes_no_turn_as_a_holder_named_by_the_key_of_the_session_it_had()
+ {
+    let launch_definition = definition("session-holder-ended");
+    let launch_id = launch_definition.id.clone();
+    let stored = StoredHost::of(launch_definition);
+    let model = Arc::new(Scripted::default());
+    let launch = launched(&stored, &launch_id, &model, Speaks::ForTheComposition).await;
+    let second = second_mob(&launch.host, definition("session-holder-ended-second")).await;
+    let of_the_second = meerkat_mob::mob_scoped_workgraph_service(&launch.workgraph, &second)
+        .expect("the second mob has a realm")
+        .expect("the launch's store has a WorkGraph");
+
+    let mut lives_ended = Vec::new();
+    let mut wakes = Vec::new();
+    for (mob, mob_id, service) in [
+        ("launch", &launch_id, &launch.workgraph),
+        ("second", &second, &of_the_second),
+    ] {
+        let (ended, the_session_it_had) = a_member_whose_life_ended_and_the_session_it_had(
+            &launch.host,
+            mob_id,
+            ENDED_HOLDER_OF_A_SESSION,
+        )
+        .await;
+        lives_ended.push(ended);
+        let waited_for = a_member_waits_for_what_is_held_under(
+            &launch,
+            &model,
+            service,
+            mob_id,
+            mob,
+            (
+                session_owner_key(&the_session_it_had),
+                "ended-members-session",
+            ),
+            chrono::Duration::seconds(8),
+        )
+        .await;
+        wakes.push(
+            keyed_holders_wake(
+                &launch,
+                &model,
+                service,
+                mob,
+                Keyed::AnEndedMember,
+                &waited_for,
+                Awaited::CarrierArmedForTheAge,
+            )
+            .await,
+        );
+    }
+    launch.ended(&[&second]).await;
+
+    assert_eq!(
+        lives_ended,
+        [true, true],
+        "in each mob the member's life ended before the wait was opened"
+    );
+    assert_eq!(
+        wakes,
+        [
+            KeyedHoldersWake::only_the_waiter_woken("launch", Keyed::AnEndedMember),
+            KeyedHoldersWake::only_the_waiter_woken("second", Keyed::AnEndedMember),
+        ],
+        "a member whose life ended takes a turn as the holder the key of the session it had \
+         names, or its wait reads another way than the wait of its member owner key"
+    );
 }

@@ -3936,21 +3936,24 @@ impl meerkat::RuntimeDeliveryHost for SessionRuntimeDeliveryHost {
         let base: Arc<dyn meerkat::JobDeliverySink> = Arc::new(SessionRuntimeJobDeliverySink {
             runtime: Arc::clone(&runtime),
         });
-        let sink: Arc<dyn meerkat::JobDeliverySink> = match runtime
-            .runtime_adapter
-            .ops_lifecycle_registry(session_id)
-            .await
-        {
-            Some(operations) => Arc::new(meerkat::JobAwaitDeliverySink::new(
-                meerkat::JobAwaitCoordinator::new(
-                    self.realm_id.clone(),
-                    runtime.detached_job_service(),
-                    operations,
-                ),
-                base,
-            )),
-            None => base,
-        };
+        let machine: Arc<MeerkatMachine> = Arc::clone(&runtime.runtime_adapter);
+        let sink: Arc<dyn meerkat::JobDeliverySink> =
+            match machine.ops_lifecycle_registry(session_id).await {
+                // The registry is the one of the session's registration at this
+                // moment. A registration can leave the session before the
+                // delivery is applied, so the sink asks the runtime again when
+                // it meets a registry that is no longer the session's.
+                Some(operations) => Arc::new(meerkat::JobAwaitDeliverySink::with_registration_now(
+                    meerkat::JobAwaitCoordinator::new(
+                        self.realm_id.clone(),
+                        runtime.detached_job_service(),
+                        operations,
+                    ),
+                    machine,
+                    base,
+                )),
+                None => base,
+            };
         Some(match serving {
             meerkat_runtime::SessionServing::HeldHere => meerkat::DeliveryRoute::ServedHere(sink),
             meerkat_runtime::SessionServing::NotHeldInThisProcess => {
@@ -22103,6 +22106,122 @@ mod tests {
             )
             .expect("compose the RPC session runtime"),
         )
+    }
+
+    /// This host routes a job's delivery with the operations registry of the
+    /// session's registration at that moment, and the sink it builds follows
+    /// the session when that registration has left. The session is
+    /// unregistered and registers again, its new registration awaits the
+    /// job, and the delivery routed before tells the job's end to the wait
+    /// held there.
+    #[tokio::test]
+    async fn a_job_delivery_routed_before_an_unregister_tells_the_wait_of_the_next_registration() {
+        use meerkat_core::ops_lifecycle::{OperationStatus, OpsLifecycleRegistry};
+
+        const REALM: &str = "delivery-realm";
+        let temp = tempfile::tempdir().expect("tempdir");
+        let runtime = make_runtime(temp_factory(&temp), 4);
+        let session_id = SessionId::new();
+        runtime
+            .runtime_adapter
+            .register_session(session_id.clone())
+            .await
+            .expect("the session registers");
+        let host = SessionRuntimeDeliveryHost {
+            runtime: Arc::downgrade(&runtime),
+            realm_id: REALM.into(),
+        };
+        let sink = match meerkat::RuntimeDeliveryHost::delivery_route(&host, &session_id).await {
+            Some(
+                meerkat::DeliveryRoute::ServedHere(sink) | meerkat::DeliveryRoute::Unserved(sink),
+            ) => sink,
+            _ => panic!("the session's delivery is routed through this host"),
+        };
+
+        runtime
+            .runtime_adapter
+            .unregister_session(&session_id)
+            .await
+            .expect("the session is unregistered");
+        runtime
+            .runtime_adapter
+            .register_session(session_id.clone())
+            .await
+            .expect("the session registers again");
+        let successor = runtime
+            .runtime_adapter
+            .ops_lifecycle_registry(&session_id)
+            .await
+            .expect("the new registration has an operations registry");
+
+        // The job the new registration awaits, and its end.
+        let jobs = runtime.detached_job_service();
+        let receipt = jobs
+            .submit(meerkat::JobSpec::new(
+                REALM,
+                session_id.clone(),
+                meerkat::ExecutionIntentId::new(),
+                meerkat::InteractionLineageId::new(),
+                meerkat::ToolIdentity::new("scan", "v1").expect("tool"),
+                meerkat::RunnerIdentity::new("runner.scan", "v1").expect("runner"),
+                meerkat::RestartClass::Adoptable,
+                meerkat::CanonicalArgumentsHash::new("sha256:scan").expect("hash"),
+                meerkat::JobSubmissionKey::new("awaited-after-the-unregister").expect("key"),
+            ))
+            .await
+            .expect("submit");
+        let claim = jobs
+            .claim_attempt(
+                &receipt.job_id,
+                meerkat::AttemptClaim::new(
+                    meerkat::WorkerId::new("worker-awaited").expect("worker"),
+                    1,
+                    1_000,
+                    meerkat::RunnerHandleRef::new("runner:awaited").expect("handle"),
+                ),
+            )
+            .await
+            .expect("claim");
+        let reference =
+            meerkat::JobReference::new(REALM, receipt.job_id.clone()).expect("reference");
+        let waiting = meerkat::JobAwaitCoordinator::new(REALM, jobs.clone(), successor.clone())
+            .await_job(&session_id, &reference)
+            .await
+            .expect("the new registration awaits the job");
+        let terminal = jobs
+            .complete_attempt(
+                &receipt.job_id,
+                meerkat::AttemptWriteAuthority::from(&claim),
+                2,
+                None,
+            )
+            .await
+            .expect("the job succeeds")
+            .terminal_result
+            .expect("terminal result");
+
+        let answered = sink
+            .apply(meerkat::JobDeliveryApplication::Record {
+                job_id: receipt.job_id.clone(),
+                delivery_sequence: 1,
+                subscription: meerkat::JobSubscription::new(
+                    meerkat::JobSubscriptionId::new("origin-record").expect("subscription id"),
+                    session_id.clone(),
+                    meerkat::JobDeliveryKind::Record,
+                ),
+                content: meerkat::JobDeliveryContent::Terminal(terminal),
+            })
+            .await;
+
+        assert_eq!(answered, Ok(()));
+        assert_eq!(
+            successor
+                .snapshot(&waiting.operation_id)
+                .expect("snapshot")
+                .map(|wait| wait.status),
+            Some(OperationStatus::Completed),
+            "the job's end is told to the wait the session's registration holds now"
+        );
     }
 
     /// In-memory realm documents for realm-inheritance tests.

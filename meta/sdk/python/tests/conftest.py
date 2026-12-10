@@ -82,6 +82,12 @@ _GATEWAY_CASES = {
         "test_a_typed_presentation_that_shows_nothing_is_refused_incomplete_by_the_gateway",
         "test_the_typed_value_rules_are_the_gateways_own_and_no_stricter",
     ),
+    "test_host_tool_call_cut_real_gateway.py": (
+        "test_a_host_tool_cut_at_the_operators_tool_timeout_ends_its_handler_with_a_typed_cut[session_builder]",
+        "test_a_host_tool_cut_at_the_operators_tool_timeout_ends_its_handler_with_a_typed_cut[agent_customizer]",
+        "test_an_answered_host_tool_call_names_its_time_limit_and_is_not_cut[session_builder]",
+        "test_an_answered_host_tool_call_names_its_time_limit_and_is_not_cut[agent_customizer]",
+    ),
     "test_question_opens_while_host_is_connected_real_gateway.py": (
         "test_a_question_an_agent_asks_while_the_host_is_connected_is_noticed_read_and_answered",
     ),

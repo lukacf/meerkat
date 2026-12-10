@@ -413,6 +413,20 @@ them.
 
 ### Fixed
 
+- The Python and TypeScript SDKs read history rows that hold the system
+  notices Core writes after a restart and at a fork. Their history validators
+  checked a notice's kind and its blocks' types against lists written by hand
+  that lacked the kind `tool_process_recovery` and the block types
+  `tool_process_interrupted` and `fork_boundary`, so a session history page,
+  a transcript revision or a mob member's history (Python: also one session
+  message) that held such a notice was refused as `INVALID_RESPONSE`: a
+  forked session's history from its first page, a session interrupted
+  during a tool process after its restart. Both lists now name every kind and
+  block type the generated wire types name, and a test in each SDK fails when
+  they differ (TypeScript also at compile time). The two new block types are
+  checked for their required fields; a variant Core does not know inside them
+  is accepted, as Core accepts it.
+
 - TLA model generation preserves structural enum domains whose variants share
   field names with different payload types, including terminal-operation
   receipts. Distinct variant markers prevent TLC comparison errors without

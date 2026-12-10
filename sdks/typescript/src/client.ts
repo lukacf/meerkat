@@ -621,9 +621,36 @@ import {
   type WorkWaitStatusPage,
   type WorkWaitStatusRequest,
 } from "./generated/types.js";
+import type { SystemNoticeBlock, SystemNoticeKind } from "./generated/types.js";
 
 // Runtime domains mirror the generated unions, which are erased by TypeScript.
 // Exhaustive tables make canonical additions a compile-time integration check.
+const SYSTEM_NOTICE_KINDS = {
+  generic: true,
+  comms: true,
+  external_event: true,
+  mcp_pending: true,
+  mcp: true,
+  background_job: true,
+  tool_scope: true,
+  tool_scope_warning: true,
+  auth_reauth_required: true,
+  tool_process_recovery: true,
+} as const satisfies Record<SystemNoticeKind, true>;
+
+const SYSTEM_NOTICE_BLOCK_TYPES = {
+  comms: true,
+  external_event: true,
+  tool_config: true,
+  mcp: true,
+  background_job: true,
+  auth: true,
+  runtime_notice: true,
+  tool_process_interrupted: true,
+  fork_boundary: true,
+  unknown: true,
+} as const satisfies Record<SystemNoticeBlock["type"], true>;
+
 const SETTLEMENT_ADMISSION_SOURCES = {
   configured_gate: true,
   context_gate: true,
@@ -7187,16 +7214,7 @@ export class MeerkatClient {
     const type = MeerkatClient.requireClosedStringField(
       raw,
       "type",
-      [
-        "comms",
-        "external_event",
-        "tool_config",
-        "mcp",
-        "background_job",
-        "auth",
-        "runtime_notice",
-        "unknown",
-      ],
+      Object.keys(SYSTEM_NOTICE_BLOCK_TYPES),
       context,
     );
     const validateContent = (): void => {
@@ -7290,6 +7308,27 @@ export class MeerkatClient {
       MeerkatClient.requirePresentStringField(raw, "category", context);
       MeerkatClient.validateOptionalStringField(raw, "detail", context);
       validateContent();
+    } else if (type === "tool_process_interrupted") {
+      MeerkatClient.requireStringField(raw, "run_id", context);
+      if (raw.tool_call_id !== null) {
+        MeerkatClient.validateOptionalStringField(raw, "tool_call_id", context);
+      }
+      // Core decodes a variant it does not know as unknown, so only the tag
+      // is required here: a newer kind is not a malformed row.
+      for (const field of ["spawner", "cessation", "disposition"] as const) {
+        const tagged = MeerkatClient.requireRecord(raw[field], field, context);
+        MeerkatClient.requireStringField(tagged, "kind", `${context}: ${field}`);
+      }
+    } else if (type === "fork_boundary") {
+      for (const field of ["child_session_id", "summary"] as const) {
+        MeerkatClient.requirePresentStringField(raw, field, context);
+      }
+      for (const field of ["fork", "source_system_prompt"] as const) {
+        MeerkatClient.requireStringField(raw, field, context);
+      }
+      MeerkatClient.requireRecord(raw.source, "source", context);
+      const tools = MeerkatClient.requireRecord(raw.tools, "tools", context);
+      MeerkatClient.requireStringField(tools, "comparison", `${context}: tools`);
     } else {
       MeerkatClient.validateOptionalStringField(raw, "summary", context);
     }
@@ -7457,19 +7496,7 @@ export class MeerkatClient {
     }
     if (role === "system_notice") {
       const kind = MeerkatClient.requireStringField(raw, "kind", context);
-      if (
-        ![
-          "generic",
-          "comms",
-          "external_event",
-          "mcp_pending",
-          "mcp",
-          "background_job",
-          "tool_scope",
-          "tool_scope_warning",
-          "auth_reauth_required",
-        ].includes(kind)
-      ) {
+      if (!Object.prototype.hasOwnProperty.call(SYSTEM_NOTICE_KINDS, kind)) {
         throw new MeerkatError(
           "INVALID_RESPONSE",
           `${context}: unsupported kind ${JSON.stringify(kind)}`,

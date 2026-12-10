@@ -636,6 +636,40 @@ async fn dedup_not_persisted() {
     assert_eq!(states.len(), 1);
 }
 
+/// The persistent driver hands out its inner driver's bounded record of
+/// undrained events: after more events than the documented bound of 256, a
+/// drain returns exactly the newest 256 and a second drain returns nothing.
+#[tokio::test]
+async fn drain_events_returns_the_newest_bounded_events_and_then_nothing() {
+    let store = Arc::new(InMemoryRuntimeStore::new());
+    let rid = LogicalRuntimeId::new("test");
+    let mut driver = PersistentRuntimeDriver::new(rid, store, memory_blob_store());
+
+    let mut last_admitted = serde_json::Value::Null;
+    for index in 0..150 {
+        let input = make_prompt(&format!("prompt {index}"));
+        last_admitted = serde_json::to_value(input.id()).unwrap();
+        let outcome = driver.accept_input(input).await.unwrap();
+        assert!(outcome.is_accepted());
+    }
+
+    let drained = driver.drain_events();
+    assert_eq!(
+        drained.len(),
+        256,
+        "150 admissions record more events than the bound; a drain returns exactly the bound"
+    );
+    let newest = serde_json::to_value(&drained[drained.len() - 1].event).unwrap();
+    assert_eq!(
+        newest["data"]["input_id"], last_admitted,
+        "the newest drained event names the last admitted input"
+    );
+    assert!(
+        driver.drain_events().is_empty(),
+        "a second drain returns nothing"
+    );
+}
+
 #[tokio::test]
 async fn recover_from_store() {
     let store = Arc::new(InMemoryRuntimeStore::new());

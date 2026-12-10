@@ -172,9 +172,15 @@
 //! real overlaps, reachable after a supervisor revoke, go: 183 remain
 //! (108 attributed, 75 unproven).
 //!
-//! Follow-up (0.9.22): triage the remaining `unproven-1811` entries (a checker
-//! gap, an undeclared invariant, or an overlap outside the explored bounds),
-//! and assert exclusivity in the generated dispatch chain in debug builds.
+//! Of those 75 pairs, 60 rotation pairs now name
+//! `supervisor_rotation_pending_excludes_terminal_receipt`, six finite-admission
+//! pairs name `finite_pending_switch_excludes_active_turn`, and three live-close
+//! pairs name `live_closed_channels_are_revoked_and_unbound`. The six remaining
+//! intentional-priority pairs are structurally disjoint and removed, leaving
+//! 177 baseline entries. This completes classification of the original 75;
+//! it does not establish unrestricted reachability or full-state coverage.
+//! Canonical Deep exploration remains incomplete, with zero empty-domain
+//! allowance and the existing action-coverage ceilings unchanged.
 
 use std::collections::BTreeSet;
 

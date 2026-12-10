@@ -478,6 +478,29 @@ describe("MetaRuntime", () => {
     assert.equal("provider_credentials_root" in params.runtime_options, false);
   });
 
+  it("builds session_identity_config_root runtime option", () => {
+    const { rt } = createMockRuntime();
+    (rt as any)._config.sessionIdentityConfigRoot = "/srv/meta/volume";
+
+    const params = (rt as any)._buildInitParams();
+
+    assert.equal(
+      params.runtime_options.session_identity_config_root,
+      "/srv/meta/volume",
+    );
+  });
+
+  it("omits session_identity_config_root runtime option when unset", () => {
+    const { rt } = createMockRuntime();
+
+    const params = (rt as any)._buildInitParams();
+
+    assert.equal(
+      "session_identity_config_root" in params.runtime_options,
+      false,
+    );
+  });
+
   it("builds native_realm and member_auth_binding runtime options", () => {
     const { rt } = createMockRuntime();
     (rt as any)._config.nativeRealm = {

@@ -141,7 +141,7 @@ fn run_tlc(name: &str, model: &str, missing_field: Option<&str>) {
         err.read_to_end(&mut bytes).expect("stderr EOF");
         bytes
     });
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = Instant::now() + Duration::from_mins(1);
     let mut capped = false;
     let status = loop {
         if let Some(status) = child.try_wait().expect("TLC status") {
@@ -293,12 +293,12 @@ Checked == /\ step = 0
             .collect::<Vec<_>>()
             .join(", ");
         let broken = format!(
-            r#"{preamble}
+            r"{preamble}
 Broken == [{broken_fields}]
 ASSUME operation_source_valid(Some(Broken))
 Checked == step = 0
 ====
-"#
+"
         );
         run_tlc(name, &broken, Some(field));
     }

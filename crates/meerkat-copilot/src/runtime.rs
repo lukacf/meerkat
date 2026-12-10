@@ -1091,6 +1091,63 @@ impl CopilotHttpTransport for ScriptedAnswersTransport {
             rate_limit_reset: None,
         })
     }
+
+    /// The sign-in's own refresh grant is answered from the same script, so
+    /// that nothing of a scripted runtime leaves the host. The next answer
+    /// is the token endpoint's: a redirect is refused by its status, any
+    /// other status outside 2xx is the endpoint's error with its body, and
+    /// a 2xx body is a grant when it holds `access_token` (with
+    /// `refresh_token`, `expires_in` and `scope` when it holds them) and an
+    /// answer that cannot be decoded otherwise.
+    async fn refresh_grant(
+        &self,
+        _http: &reqwest::Client,
+        _endpoints: &OAuthEndpoints,
+        _refresh_token: &str,
+    ) -> Result<OAuthTokenResult, TokenRequestFailure> {
+        self.requests.0.fetch_add(1, Ordering::SeqCst);
+        let answer = self
+            .answers
+            .lock()
+            .pop_front()
+            .unwrap_or_else(|| CopilotScriptedAnswer {
+                status: 599,
+                body: serde_json::json!({"message": "the script holds no answer for this request"}),
+            });
+        let answered = meerkat_auth_core::auth_oauth::TokenRequestProgress::Status(answer.status);
+        if (300..=399).contains(&answer.status) {
+            return Err(TokenRequestFailure::new(
+                meerkat_auth_core::auth_oauth::OAuthError::RedirectRefused {
+                    status: answer.status,
+                },
+                answered,
+            ));
+        }
+        if !(200..=299).contains(&answer.status) {
+            return Err(TokenRequestFailure::new(
+                meerkat_auth_core::auth_oauth::OAuthError::TokenEndpoint {
+                    status: answer.status,
+                    body: answer.body.to_string(),
+                },
+                answered,
+            ));
+        }
+        let Some(access_token) = answer.body["access_token"].as_str() else {
+            return Err(TokenRequestFailure::new(
+                meerkat_auth_core::auth_oauth::OAuthError::Network(
+                    "decode: error decoding response body".to_string(),
+                ),
+                answered,
+            ));
+        };
+        Ok(OAuthTokenResult {
+            access_token: access_token.to_string(),
+            refresh_token: answer.body["refresh_token"].as_str().map(str::to_string),
+            id_token: None,
+            expires_in_secs: answer.body["expires_in"].as_u64(),
+            scope: answer.body["scope"].as_str().map(str::to_string),
+        })
+    }
 }
 
 /// An account seated by [`CopilotRuntime::seat_account_for_tests`]: the
@@ -17419,6 +17476,12 @@ mod tests {
             /// No status: the request failed before one in a way that names
             /// no failed connection.
             Unanswered,
+            /// No status: the host's egress profile refused the destination
+            /// and nothing was sent.
+            EgressRefused,
+            /// The endpoint answered with a redirect, which is refused by
+            /// its status.
+            Redirected,
             /// The endpoint answered this status, with this OAuth `error`
             /// code when it stated one.
             Answered(u16, Option<&'static str>),
@@ -17497,6 +17560,16 @@ mod tests {
                     ScriptedGrant::Unanswered => Err(TokenRequestFailure::new(
                         OAuthError::Network("the request ended before an answer".to_string()),
                         TokenRequestProgress::NoStatus,
+                    )),
+                    ScriptedGrant::EgressRefused => Err(TokenRequestFailure::new(
+                        OAuthError::EgressRefused(
+                            meerkat_core::auth::HttpEgressRefusal::HostNotAdmitted,
+                        ),
+                        TokenRequestProgress::NoStatus,
+                    )),
+                    ScriptedGrant::Redirected => Err(TokenRequestFailure::new(
+                        OAuthError::RedirectRefused { status: 302 },
+                        TokenRequestProgress::Status(302),
                     )),
                     ScriptedGrant::TimedOut => Err(TokenRequestFailure::new(
                         OAuthError::Timeout,
@@ -17634,13 +17707,16 @@ mod tests {
         /// While the sign-in's own refresh cannot be reached, the derived
         /// token minted from that sign-in keeps serving until it expires, as
         /// during a token exchange outage. The refresh is not tried again for
-        /// every request, and the first refresh that succeeds brings the
-        /// sign-in's own new token.
+        /// every request: it is asked again thirty seconds after an attempt
+        /// that got no answer, the token exchange's own retry delay, and the
+        /// requests in between do not move that instant. The first refresh
+        /// that succeeds brings the sign-in's own new token.
         #[tokio::test]
         async fn a_sign_in_refresh_that_cannot_be_reached_keeps_serving_the_derived_token() {
             for (case, grant) in unreachable_grants() {
                 let clock = TestClock::new();
-                let back = SOURCE_DUE + 120;
+                let pause = TOKEN_EXCHANGE_RETRY_SECONDS as i64;
+                let back = SOURCE_DUE + pause;
                 let transport = SourceRefreshTransport::new(
                     first_derived_token(&clock)
                         .into_iter()
@@ -17662,14 +17738,17 @@ mod tests {
                     "{case}: the sign-in's refresh was tried"
                 );
 
-                clock.set(SOURCE_DUE + 5);
-                let events = session.turn().await;
-                assert!(events.is_empty(), "{case}: {events:?}");
-                assert_eq!(
-                    transport.grants_asked(),
-                    1,
-                    "{case}: the refresh is not tried again for every request"
-                );
+                for later in [5, pause - 1] {
+                    clock.set(SOURCE_DUE + later);
+                    let events = session.turn().await;
+                    assert!(events.is_empty(), "{case}, {later} s later: {events:?}");
+                    assert_eq!(
+                        transport.grants_asked(),
+                        1,
+                        "{case}, {later} s later: the refresh is not tried again for every \
+                         request"
+                    );
+                }
                 assert_eq!(
                     transport.inner.request_count(),
                     2,
@@ -17691,6 +17770,7 @@ mod tests {
                 assert_eq!(
                     session.bearers(),
                     [
+                        "Bearer derived-one",
                         "Bearer derived-one",
                         "Bearer derived-one",
                         "Bearer derived-one",
@@ -18002,6 +18082,50 @@ mod tests {
                 Some(meerkat_core::handles::AuthLeasePhase::Expiring)
             );
             assert_eq!(session.bearers(), ["Bearer derived-one"]);
+        }
+
+        /// Control. A refresh the host itself refused to send (its egress
+        /// profile) and a redirect from the endpoint say nothing about
+        /// whether the endpoint can be reached: neither keeps the derived
+        /// token serving. The first got no status, as an endpoint that
+        /// cannot be reached does; only its error tells the two apart.
+        #[tokio::test]
+        async fn a_refresh_the_host_refused_or_a_redirect_does_not_keep_serving() {
+            for (case, grant) in [
+                (
+                    "the egress profile refused it",
+                    ScriptedGrant::EgressRefused,
+                ),
+                ("a redirect", ScriptedGrant::Redirected),
+            ] {
+                let clock = TestClock::new();
+                let transport = SourceRefreshTransport::new(first_derived_token(&clock), [grant]);
+                let (account, session) = session_on_an_expiring_sign_in(&transport, &clock).await;
+
+                clock.set(SOURCE_DUE);
+                let events = session.turn().await;
+                let [Err(error)] = events.as_slice() else {
+                    panic!("{case}: the turn fails once: {events:?}");
+                };
+                assert!(
+                    matches!(
+                        error.failure_reason(),
+                        meerkat_core::error::LlmFailureReason::AuthError
+                    ) && !retried(error),
+                    "{case}: the turn fails as before: {error:?}"
+                );
+                assert_eq!(transport.grants_asked(), 1, "{case}");
+                assert_eq!(
+                    account.source_phase(),
+                    Some(meerkat_core::handles::AuthLeasePhase::Expiring),
+                    "{case}"
+                );
+                assert_eq!(
+                    session.bearers(),
+                    ["Bearer derived-one"],
+                    "{case}: the derived token is not served on it"
+                );
+            }
         }
     }
 

@@ -458,19 +458,63 @@ def test_the_team_is_not_started_with_other_binaries_than_the_ones_checked(tmp_p
     assert not (work / "team/.bin/meta_gateway.release").exists()
 
 
+# What a row hands the recorder as its view of the environment: a mapping in memory. No row sets a provider
+# variable in a process's environment, and the rows that use this mapping start no process.
+HELD = {"OPENAI_API_KEY": "held-openai", "ANTHROPIC_API_KEY": "held-anthropic", "GEMINI_API_KEY": "held-gemini",
+        "MOBKIT_RPC_GATEWAY_BIN": "/elsewhere/rpc_gateway", "MOBKIT_PORT": "1"}
+
+
 def test_what_the_recording_runs_gets_no_provider_key_and_no_gateway_override(tmp_path, monkeypatch):
-    held = {"OPENAI_API_KEY": "held-openai", "ANTHROPIC_API_KEY": "held-anthropic", "GEMINI_API_KEY": "held-gemini",
-            "MOBKIT_RPC_GATEWAY_BIN": "/elsewhere/rpc_gateway", "MOBKIT_PORT": "1"}
-    assert recorder.clean_environment({**held, "PATH": "/usr/bin"}) == {"PATH": "/usr/bin"}
-    for key, value in held.items():
-        monkeypatch.setenv(key, value)
-    probe = [sys.executable, "-c", f"import os; print(sorted(set(os.environ) & set({sorted(held)!r})))"]
-    # The release's tool, and every command of the recording itself.
-    assert recorder.HostedSteps().tool(probe) == (0, "[]\n")
-    recorder.logged(probe, tmp_path / "log", timeout=60)
-    assert (tmp_path / "log").read_text().splitlines()[-1] == "[]"
-    # The catalog read alone is given a key: the placeholder, which is no provider's.
-    assert recorder.PLACEHOLDER_KEY not in held.values() and "placeholder" in recorder.PLACEHOLDER_KEY
+    assert recorder.clean_environment({**HELD, "PATH": "/usr/bin"}) == {"PATH": "/usr/bin"}
+    # The release's tool, and every command of the recording itself. Nothing is started here: the recorder's
+    # view of the environment and its way of starting a process are stand-ins.
+    started = []
+
+    def run(command, **options):
+        started.append(([str(part) for part in command], options))
+        return types.SimpleNamespace(returncode=0, stdout="printed")
+
+    monkeypatch.setattr(recorder, "os", types.SimpleNamespace(environ={**HELD, "PATH": "/usr/bin"}))
+    monkeypatch.setattr(recorder, "subprocess", types.SimpleNamespace(
+        run=run, DEVNULL=subprocess.DEVNULL, STDOUT=subprocess.STDOUT))
+    assert recorder.HostedSteps().tool(["meta_gateway", "storage-migrate"]) == (0, "printed")
+    recorder.logged(["python", "-m", "venv", "somewhere"], tmp_path / "log", timeout=60)
+    assert [command for command, _ in started] == [
+        ["meta_gateway", "storage-migrate"], ["python", "-m", "venv", "somewhere"]]
+    assert [options["env"] for _, options in started] == [{"PATH": "/usr/bin"}] * 2
+    assert (tmp_path / "log").read_text() == "$ python -m venv somewhere\n"
+
+
+def test_the_catalog_is_read_by_the_pinned_wheel_alone_and_not_with_the_callers_environment(tmp_path, monkeypatch):
+    release = Release()
+    downloads = tmp_path / "downloads"
+    inputs = {"version": VERSION, "wheel": {"sha256": release.pins["wheel_sha256"], "path": downloads / "wheel" / WHEEL},
+              "binaries": {"rpc_gateway": {"archive_path": downloads / release.archive("rpc_gateway")}},
+              "manifests": {"checksums.sha256": downloads / "checksums.sha256"}}
+    ran = []
+    # Stand-ins again: the catalog step's three commands are taken down, not run.
+    monkeypatch.setattr(recorder, "os", types.SimpleNamespace(environ={**HELD, "PATH": "/usr/bin"}))
+    monkeypatch.setattr(recorder, "logged", lambda command, log, **options: ran.append(
+        ([str(part) for part in command], log, options)))
+    work, logs, catalog = tmp_path / "work", tmp_path / "logs", tmp_path / "catalog.json"
+    work.mkdir()
+    recorder.HostedSteps().catalog(inputs, work, catalog, logs)
+    python = str(work / "catalog-environment/bin/python")
+    assert [command for command, _, _ in ran] == [
+        [sys.executable, "-m", "venv", str(work / "catalog-environment")],
+        [python, "-m", "pip", "install", "--no-deps", "--no-index", "--require-hashes", "--find-links",
+         str(downloads / "wheel"), "-r", str(work / "requirements.sdk.txt")],
+        [python, "-m", "launchkit.public_meta_runtime", "--archive", str(downloads / release.archive("rpc_gateway")),
+         "--manifest", str(downloads / "checksums.sha256"), "--output", str(catalog)]]
+    # The one wheel by its pinned digest: with --no-deps, --no-index and --require-hashes nothing else is installed.
+    assert (work / "requirements.sdk.txt").read_text() == (
+        f"meerkat-meta=={VERSION} --hash=sha256:{release.pins['wheel_sha256']}\n")
+    # The two installs take the cleaned environment that every logged command takes. The catalog read takes it
+    # with launchkit's place and the placeholder, which is no provider's key, and nothing else of the caller's.
+    assert [options.get("environment") for _, _, options in ran] == [None, None, {
+        "PATH": "/usr/bin", "PYTHONPATH": str(recorder.INSTALLER), "OPENAI_API_KEY": recorder.PLACEHOLDER_KEY}]
+    assert recorder.PLACEHOLDER_KEY not in HELD.values() and "placeholder" in recorder.PLACEHOLDER_KEY
+    assert ran[2][2]["cwd"] == work and all(log == logs / "catalog.log" for _, log, _ in ran)
 
 
 def test_a_report_that_names_a_runner_path_is_not_recorded(tmp_path):
@@ -547,8 +591,8 @@ def test_the_shim_copies_the_state_once_before_the_first_apply(tmp_path):
         f"storage-migrate --state-dir {state} --json --apply"]
 
 
-# The three commands the job runs, the four lines that hold an expression, and the one job, line for line
-# (an action's pin and the comment after it left out).
+# The three commands the job runs, the four lines that hold an expression, and the whole file, line for line
+# (comment and blank lines, an action's pin and the comment after it left out).
 RUNS = [
     "python -m pip install ./sdk/python",
     "python -m pip install -e ./installer",
@@ -561,7 +605,23 @@ EXPRESSIONS = [
     "name: meta-release-record-${{ github.run_attempt }}",
     "path: ${{ runner.temp }}/meta-release-record/",
 ]
-JOB = f"""\
+WORKFLOW_LINES = f"""\
+name: Meta installer release record
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "The published Meta release to record, as its tag: meta-vX.Y.Z"
+        required: true
+        type: string
+permissions:
+  contents: read
+concurrency:
+  {EXPRESSIONS[0]}
+  cancel-in-progress: false
+defaults:
+  run:
+    working-directory: meta
 jobs:
   record:
     runs-on: ubuntu-24.04
@@ -595,6 +655,10 @@ def test_the_workflow_is_dispatch_only_holds_no_grant_and_pushes_nothing():
     text = WORKFLOW.read_text()
     lines = [line for line in text.splitlines() if line.strip() and not line.lstrip().startswith("#")]
     body = "\n".join(lines) + "\n"
+    # The file holds these lines and no other: no further event, input, permission, variable, default, job or
+    # step, no other checkout, and no other place for the record than the folder that is uploaded.
+    assert re.sub(r"@[0-9a-f]{40}(?: # \S+)?$", "@<pin>", body, flags=re.M) == WORKFLOW_LINES
+    # What those lines say, each held on its own as well.
     # One event, with the release named by a tag input.
     events = re.search(r"^on:\n((?:  .*\n)+)", body, re.M).group(1)
     assert re.findall(r"^  ([a-z_]+):", events, re.M) == ["workflow_dispatch"], events
@@ -606,11 +670,8 @@ def test_the_workflow_is_dispatch_only_holds_no_grant_and_pushes_nothing():
                  "github.token", "continue-on-error", "container:", "services:"):
         assert word not in body, word
     assert re.findall(r"persist-credentials: (\S+)", body) == ["false"]
-    # One job, on a GitHub-hosted runner named outright, and no line of it but these: no further step, no
-    # other checkout, no other place for the record than the folder that is uploaded.
+    # One job, on a GitHub-hosted runner named outright.
     assert body.count("runs-on") == 1 and re.findall(r"runs-on: (.+)", body) == ["ubuntu-24.04"]
-    job = re.sub(r"@[0-9a-f]{40}(?: # \S+)?$", "@<pin>", body[body.index("jobs:\n"):], flags=re.M)
-    assert job == JOB
     # The tag reaches the script through the environment, never through the shell's text: the job runs these
     # three commands, each on its own line, and an expression stands in these four lines only.
     assert re.findall(r"^ +(?:- )?run: (.+)$", body, re.M) == RUNS

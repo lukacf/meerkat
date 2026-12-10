@@ -10,7 +10,8 @@ import socket
 import stat
 import sys
 
-from .. import FORGE_ROOT, cli_version, port_number
+from .. import FORGE_ROOT, cli_pairing, port_number
+from ..client import GUIDE_RUNTIME_UNREPORTED, PAIR_RUNTIMES, pairing_report, runtime_text
 from ..errors import CliError, step
 
 # Provider credentials a caller's shell may hold. serve forwards none of them
@@ -206,7 +207,7 @@ async def doctor_command(context):
     if client is not None:
         port = int(client.base_url.rsplit(":", 1)[1])
         try:
-            capabilities = await client.check_compatible(cli_version())
+            capabilities = await client.check_compatible(cli_pairing())
         except CliError as error:
             if error.code == "server_unavailable":
                 add("warn", "server", f"no Forge server answers at {client.base_url}; start one with meta-forge serve")
@@ -217,6 +218,8 @@ async def doctor_command(context):
                 add("fail", "server", error.detail)
     if capabilities is not None:
         add("ok", "server", f"Forge {capabilities.get('version')} answers at {client.base_url}")
+        if "guide_runtime" in client.unreported:
+            add("warn", "server", GUIDE_RUNTIME_UNREPORTED)
         try:
             checker = await client.get("/api/checker-setup")
             ready = checker.get("status") == "ready"
@@ -236,19 +239,40 @@ async def doctor_command(context):
     return 0
 
 
+def server_runtime_text(part, capabilities, unreported):
+    """One of the server's runtimes in words: the one it reports, that it names none, or that it does not say
+    (pairing_report's unreported)."""
+    if part in unreported:
+        return "not reported"
+    runtime = capabilities.get(part)
+    if runtime is None:
+        return "none selected by this launcher"
+    digest = runtime.get("gateway_sha256")
+    return runtime_text(runtime) + (f", gateway sha256 {digest[:12]}" if isinstance(digest, str) else "")
+
+
 async def version_command(context):
-    cli = cli_version()
+    pairing = cli_pairing()
+    cli = pairing["version"]
     client = await context.client(compatible=False)
     server = {"url": client.base_url, "capabilities": None, "compatible": False}
-    lines = [f"meta-forge {cli} (Forge folder {FORGE_ROOT})"]
+    lines = [f"meta-forge {cli} (Forge folder {FORGE_ROOT})",
+             f"  this folder's agent team runtime {runtime_text(pairing['agent_team_runtime'])}, "
+             f"guide runtime {runtime_text(pairing['guide_runtime'])}"]
     try:
         capabilities = await client.get("/api/capabilities")
-        server.update(capabilities=capabilities, compatible=capabilities.get("version") == cli)
-        lines.append(f"Forge server at {client.base_url}: {capabilities.get('version')} ("
-                     + ("compatible" if server["compatible"] else "another Forge release: use its own meta-forge")
-                     + ")")
-        team = capabilities.get("agent_team_runtime") or {}
-        lines.append(f"Agent team runtime: {team.get('sdk')} {team.get('version')}")
+        if not isinstance(capabilities, dict):
+            raise CliError("server_incompatible", f"The server at {client.base_url} answered /api/capabilities "
+                           "in an unknown form; it is not a compatible Forge server.")
+        differs, unreported = pairing_report(pairing, capabilities)
+        server.update(capabilities=capabilities, compatible=not differs, differs=differs, unreported=unreported)
+        verdict = ("compatible" if not differs else "another Forge release: use its own meta-forge"
+                   if "version" in differs else "another build of this Forge release, by its "
+                   + " and ".join(part.replace("_", " ") for part in differs) + ": use its own meta-forge")
+        lines.append(f"Forge server at {client.base_url}: {capabilities.get('version')} ({verdict})")
+        lines.append("Agent team runtime: " + server_runtime_text("agent_team_runtime", capabilities, unreported))
+        lines.append("Guide runtime: " + server_runtime_text("guide_runtime", capabilities, unreported)
+                     + (". " + GUIDE_RUNTIME_UNREPORTED if "guide_runtime" in unreported else ""))
         ordinary = capabilities.get("ordinary_runtime")
         lines.append("Application runtime: " + (f"{ordinary.get('sdk')} {ordinary.get('version')} ({ordinary.get('target')})"
                                                 if isinstance(ordinary, dict) else "none selected by this launcher"))
@@ -258,7 +282,8 @@ async def version_command(context):
     except CliError as error:
         server["problem"] = {"code": error.code, "detail": error.detail}
         lines.append(f"Forge server at {client.base_url}: {error.detail}")
-    result = {"cli": {"version": cli, "folder": str(FORGE_ROOT), "python": platform.python_version()},
+    result = {"cli": {"version": cli, "folder": str(FORGE_ROOT), "python": platform.python_version(),
+                      **{part: pairing[part] for part in PAIR_RUNTIMES}},
               "server": server}
     context.output.success("version", result, lines=lines)
     return 0

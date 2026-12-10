@@ -441,8 +441,12 @@ docker pull "${EXECUTOR_IMAGE}"
 docker pull "${CI_IMAGE}" || true
 docker rm -f buildbuddy-executor >/dev/null 2>&1 || true
 
-millicpu="$(nproc)"
-millicpu="$((millicpu * 1000))"
+# The executor's CPU capacity, in cores, under SYS_CPU. The executor reads
+# the older SYS_MILLICPU as a core count too (it multiplies the value by 1000:
+# "misnamed", server/resources/resources.go), so nproc * 1000 under that name
+# registered a 64-vCPU executor with 64,000,000 millicores and the
+# scheduler's CPU accounting never held an action back.
+cpus="$(nproc)"
 memory_bytes="$(awk '/MemTotal/ { printf "%.0f", $2 * 1024 }' /proc/meminfo)"
 
 docker run -d \
@@ -453,7 +457,7 @@ docker run -d \
   -e "MY_POOL=${POOL}" \
   -e "MY_NODENAME=$(hostname)" \
   -e "MY_HOSTNAME=$(hostname -I | awk '{print $1}')" \
-  -e "SYS_MILLICPU=${millicpu}" \
+  -e "SYS_CPU=${cpus}" \
   -e "SYS_MEMORY_BYTES=${memory_bytes}" \
   -e SSL_CERT_FILE=/etc/buildbuddy/ca-bundle.pem \
   -e PODMAN_IGNORE_CGROUPSV1_WARNING=true \

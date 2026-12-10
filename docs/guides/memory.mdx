@@ -510,6 +510,17 @@ offered the tool: where a tool filter hides `memory_handover` or the session
 has no such tool, the model is told nothing. A compaction a host asks for
 directly comes without the notice.
 
+A host can switch the notice off for a realm: `near_notice = false` in the
+`[compaction]` section of its configuration (see
+[Compaction settings](/concepts/configuration#compaction-settings)). This is
+for a host that asks its agents for the handover in its own way, for example
+with a prepare step before the compaction it requests. With the notice off
+the model is told nothing when a compaction is near, and everything else on
+this page holds: the session is offered `memory_handover`, a call records the
+handover, and each compaction carries it. The switch is the host's; an agent,
+a mob profile and a mobpack cannot set it. A session whose agent is already
+built when the key is written keeps its choice until its agent is built again.
+
 The notice ends by saying what a refused call leaves: "A call that is refused
 (where the host has not permitted it, or its arguments are invalid) records
 nothing, and nothing of it is carried over." Every notice says so, whatever

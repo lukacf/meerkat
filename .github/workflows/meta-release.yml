@@ -1088,10 +1088,10 @@ jobs:
               break
             fi
             if (( $(date +%s) >= deadline )); then
-              echo "::error::${#missing[@]} of ${#crates[@]} Core crates are not on crates.io at ${CORE_VERSION} after 60 minutes (${missing[*]}); release Core first (lockstep: tag v${CORE_VERSION} before meta-v)" >&2
+              echo "::error::${#missing[@]} of the ${#crates[@]} awaited Core crates are not on crates.io at ${CORE_VERSION} after 60 minutes (${missing[*]}); release Core first (lockstep: tag v${CORE_VERSION} before meta-v)" >&2
               exit 1
             fi
-            echo "waiting for ${#missing[@]} of ${#crates[@]} Core crates at ${CORE_VERSION} in the crates.io index: ${missing[*]}"
+            echo "waiting for ${#missing[@]} of the ${#crates[@]} awaited Core crates at ${CORE_VERSION} in the crates.io index: ${missing[*]}"
             pending=("${missing[@]}")
             sleep 30
           done
@@ -1131,10 +1131,17 @@ jobs:
       # checkout; the build just resolved against crates.io and its report
       # lists what that resolution took. At a released commit the two are one
       # list (at 0.9.22, 38 of Core's 47 crates). This step says so, or says
-      # which crates only one of them names. It fails nothing: the build has
-      # resolved and compiled by now, so a difference costs this release
-      # nothing, and it is a warning to correct the wait's list before the
-      # next one (a tree that names too few would wait too briefly then).
+      # which crates only one of them names. A crate only the tree names is
+      # no defect and is only printed: the report lists the resolution of
+      # the default features, which leaves out a Meta crate's own optional
+      # dependency that no default feature enables, while the lock holds it.
+      # A crate the resolution took and the tree does not name is the
+      # defect, since the wait did not read it (a dependency's optional
+      # dependency that only a weak dependency feature refers to is such a
+      # crate). Even that fails nothing: the build has resolved and compiled
+      # by now, so it costs this release nothing, and it is a warning to
+      # correct the wait's list before the next one (a tree that names too
+      # few would wait too briefly then).
       - name: Compare the wait's crates with the crates the floor check resolved
         if: >-
           (needs.resolve_release.outputs.mode == 'candidate' &&
@@ -1144,7 +1151,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if verdict="$(python3 .release-tools/scripts/published_crates_standalone.py floor-needs --product meta --root "${PWD}" --equals-report "${RUNNER_TEMP}/meta-floor/floor.json" 2>&1)"; then
+          if verdict="$(python3 .release-tools/scripts/published_crates_standalone.py floor-needs --product meta --root "${PWD}" --covers-report "${RUNNER_TEMP}/meta-floor/floor.json" 2>&1)"; then
             echo "${verdict}"
           else
             echo "${verdict}"

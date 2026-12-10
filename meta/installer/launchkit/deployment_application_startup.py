@@ -29,6 +29,7 @@ from .connect_installer_caller import (
 )
 from .connect_policy_input import application_tool_policy_selection
 from .deployment import read_receipt, verify_destination
+from .deployment_deadlines import selected_startup_timeout
 from . import deployment_updates as updates
 
 
@@ -312,7 +313,8 @@ class ReplacementFactory:
                 prior_tool_policy=_artifact_pin(inputs["prior_tool_policy"]),
                 preparation_plan=_artifact_pin(inputs["preparation_plan"]),
                 association_directory=_path(inputs["association_directory"]),
-                expected_revision=inputs["expected_revision"], startup_timeout=240)
+                expected_revision=inputs["expected_revision"],
+                startup_timeout=selected_startup_timeout(os.environ))
             yield self.startup
         finally:
             # The generated host also owns shutdown. A retained runtime here

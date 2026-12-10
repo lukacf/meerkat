@@ -16355,6 +16355,10 @@
             "description": "Host can connect declarative MCP servers.",
             "type": "boolean"
           },
+          "member_work_orders": {
+            "description": "Members placed on the host act on work orders offered to them,\nthrough the controlling host. Declared by the host's operator and\noff unless stated: a payload without the member reads as not\ndeclared, and an undeclared one is not written.",
+            "type": "boolean"
+          },
           "memory_store": {
             "description": "Host has a semantic memory store available.",
             "type": "boolean"
@@ -16575,6 +16579,10 @@
       },
       "mcp": {
         "description": "Host can connect declarative MCP servers.",
+        "type": "boolean"
+      },
+      "member_work_orders": {
+        "description": "Members placed on the host act on work orders offered to them,\nthrough the controlling host. Declared by the host's operator and\noff unless stated: a payload without the member reads as not\ndeclared, and an undeclared one is not written.",
         "type": "boolean"
       },
       "memory_store": {
@@ -24593,6 +24601,10 @@
             "description": "Host can connect declarative MCP servers.",
             "type": "boolean"
           },
+          "member_work_orders": {
+            "description": "Members placed on the host act on work orders offered to them,\nthrough the controlling host. Declared by the host's operator and\noff unless stated: a payload without the member reads as not\ndeclared, and an undeclared one is not written.",
+            "type": "boolean"
+          },
           "memory_store": {
             "description": "Host has a semantic memory store available.",
             "type": "boolean"
@@ -24945,6 +24957,10 @@
             "description": "Host can connect declarative MCP servers.",
             "type": "boolean"
           },
+          "member_work_orders": {
+            "description": "Members placed on the host act on work orders offered to them,\nthrough the controlling host. Declared by the host's operator and\noff unless stated: a payload without the member reads as not\ndeclared, and an undeclared one is not written.",
+            "type": "boolean"
+          },
           "memory_store": {
             "description": "Host has a semantic memory store available.",
             "type": "boolean"
@@ -25222,6 +25238,10 @@
           },
           "mcp": {
             "description": "Host can connect declarative MCP servers.",
+            "type": "boolean"
+          },
+          "member_work_orders": {
+            "description": "Members placed on the host act on work orders offered to them,\nthrough the controlling host. Declared by the host's operator and\noff unless stated: a payload without the member reads as not\ndeclared, and an undeclared one is not written.",
             "type": "boolean"
           },
           "memory_store": {
@@ -48092,6 +48112,10 @@
             "description": "Host can connect declarative MCP servers.",
             "type": "boolean"
           },
+          "member_work_orders": {
+            "description": "Members placed on the host act on work orders offered to them,\nthrough the controlling host. Declared by the host's operator and\noff unless stated: a payload without the member reads as not\ndeclared, and an undeclared one is not written.",
+            "type": "boolean"
+          },
           "memory_store": {
             "description": "Host has a semantic memory store available.",
             "type": "boolean"
@@ -65500,6 +65524,10 @@
           },
           "mcp": {
             "description": "Host can connect declarative MCP servers.",
+            "type": "boolean"
+          },
+          "member_work_orders": {
+            "description": "Members placed on the host act on work orders offered to them,\nthrough the controlling host. Declared by the host's operator and\noff unless stated: a payload without the member reads as not\ndeclared, and an undeclared one is not written.",
             "type": "boolean"
           },
           "memory_store": {
@@ -91613,6 +91641,10 @@
           },
           "mcp": {
             "description": "Host can connect declarative MCP servers.",
+            "type": "boolean"
+          },
+          "member_work_orders": {
+            "description": "Members placed on the host act on work orders offered to them,\nthrough the controlling host. Declared by the host's operator and\noff unless stated: a payload without the member reads as not\ndeclared, and an undeclared one is not written.",
             "type": "boolean"
           },
           "memory_store": {
@@ -138214,6 +138246,10 @@
           "mcp": {
             "type": "boolean"
           },
+          "member_work_orders": {
+            "description": "The host's operator declared that members placed on the host act on\nwork orders offered to them. Absent when not declared.",
+            "type": "boolean"
+          },
           "memory_store": {
             "type": "boolean"
           },
@@ -141932,6 +141968,10 @@
           "mcp": {
             "type": "boolean"
           },
+          "member_work_orders": {
+            "description": "The host's operator declared that members placed on the host act on\nwork orders offered to them. Absent when not declared.",
+            "type": "boolean"
+          },
           "memory_store": {
             "type": "boolean"
           },
@@ -142164,6 +142204,10 @@
             ]
           },
           "mcp": {
+            "type": "boolean"
+          },
+          "member_work_orders": {
+            "description": "The host's operator declared that members placed on the host act on\nwork orders offered to them. Absent when not declared.",
             "type": "boolean"
           },
           "memory_store": {
@@ -201576,6 +201620,10 @@
         ]
       },
       "mcp": {
+        "type": "boolean"
+      },
+      "member_work_orders": {
+        "description": "The host's operator declared that members placed on the host act on\nwork orders offered to them. Absent when not declared.",
         "type": "boolean"
       },
       "memory_store": {

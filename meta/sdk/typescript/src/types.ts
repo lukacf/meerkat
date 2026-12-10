@@ -7790,7 +7790,9 @@ export type MobHostBindPhase = "requested" | "bound";
  * the vocabulary is open, and a name this SDK does not know is kept.
  * `liveEndpoint` is the host's live base URL, and `null` for a host that
  * serves no live channel. `trackedInputCancel` is false for a host that did
- * not state it.
+ * not state it. `memberWorkOrders` is true for a host that declared that
+ * members placed on it may act on work orders offered to them, and absent
+ * for a host that did not state it.
  */
 export interface MobHostCapabilities {
   readonly protocolMin: number;
@@ -7805,6 +7807,7 @@ export interface MobHostCapabilities {
   readonly approvalForwarding: boolean;
   readonly resolvableProviders: readonly string[];
   readonly liveEndpoint: string | null;
+  readonly memberWorkOrders?: boolean;
 }
 
 /**
@@ -7961,6 +7964,9 @@ export function parseMobHostCapabilities(
     approvalForwarding: hostFlag(answer, "approval_forwarding", owner),
     resolvableProviders: [...(providers as string[])],
     liveEndpoint: hostOptionalText(answer, "live_endpoint", owner),
+    ...(answer.member_work_orders === undefined
+      ? {}
+      : { memberWorkOrders: hostFlag(answer, "member_work_orders", owner) }),
   };
 }
 

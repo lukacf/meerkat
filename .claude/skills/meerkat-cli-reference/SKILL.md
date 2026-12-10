@@ -481,7 +481,7 @@ rkat mob wait-kickoff <mob_id> [--member <agent_identity>...] [--timeout-ms N] [
 rkat mob grant <mob_id> <principal> --scope <scope>... [--expires-at-ms N | --expires-in DURATION]
 rkat mob revoke-grant <mob_id> <principal> [--scope <scope>...]
 rkat mob grants <mob_id> [--json]
-rkat mob host [--listen-tcp <ADDR>] [--advertise-tcp tcp://<HOST>:<PORT>] [--live-ws <ADDR> --live-ws-advertise <URL>] [--identity-dir <DIR>] [--descriptor-out <FILE>] [--allow-remote] [--pairing-password <SECRET> | --pairing-password-env <ENV> | --pairing-password-file <FILE>]
+rkat mob host [--listen-tcp <ADDR>] [--advertise-tcp tcp://<HOST>:<PORT>] [--live-ws <ADDR> --live-ws-advertise <URL>] [--identity-dir <DIR>] [--descriptor-out <FILE>] [--allow-remote] [--member-work-orders] [--pairing-password <SECRET> | --pairing-password-env <ENV> | --pairing-password-file <FILE>]
 rkat mob bind-host <mob_id> --descriptor <FILE>
 rkat mob revoke-host <mob_id> <host_id>
 rkat mob hosts <mob_id> [--json]
@@ -527,7 +527,10 @@ placed member's remote session through the controller.
 `admin_grants`; `revoke-grant` without `--scope` revokes the whole grant.
 `rkat mob host` uses the workspace-derived (or `--realm`) realm, rejects
 `--isolated`, and accepts pairing only on a loopback listener; pairing secrets
-must be at least 32 bytes. Typed mob errors exit with their own codes (scope
+must be at least 32 bytes. `--member-work-orders` (a flag only, off unless
+given, no `[mob_host]` key) makes the host declare the `member_work_orders`
+capability, which a placed member that requires member work orders needs on
+its host for as long as it is placed there. Typed mob errors exit with their own codes (scope
 denied 45, host unavailable 46, stale cursor 47, stale fence 48, stale delivery
 scope 56; since 0.9.1 also member reload required 49, supervisor protocol
 upgrade required 44, pending or timed-out lifecycle work 11, capability or

@@ -4388,6 +4388,10 @@ enum MobCommands {
         /// Allow non-loopback TCP binds (transport exposure opt-in, not auth).
         #[arg(long)]
         allow_remote: bool,
+        /// Declare that members placed on this host may act on work orders
+        /// offered to them (off unless given).
+        #[arg(long)]
+        member_work_orders: bool,
         /// Runtime-only pairing secret enabling the acceptor pairing branch.
         #[arg(
             long,
@@ -25513,6 +25517,7 @@ async fn handle_mob_command(command: MobCommands, scope: &RuntimeScope) -> anyho
         identity_dir,
         descriptor_out,
         allow_remote,
+        member_work_orders,
         pairing_password,
         pairing_password_env,
         pairing_password_file,
@@ -25527,6 +25532,7 @@ async fn handle_mob_command(command: MobCommands, scope: &RuntimeScope) -> anyho
                 identity_dir: identity_dir.clone(),
                 descriptor_out: descriptor_out.clone(),
                 allow_remote: *allow_remote,
+                member_work_orders: *member_work_orders,
                 pairing_password: pairing_password.clone(),
                 pairing_password_env: pairing_password_env.clone(),
                 pairing_password_file: pairing_password_file.clone(),
@@ -39161,6 +39167,38 @@ requirement = { baseline = "command_runtime_v1", read = { kind = "paths", paths 
                 "clap must reject multiple mob-host pairing secret sources"
             );
         }
+    }
+
+    /// A member host declares member work orders only when its operator
+    /// gave the flag: off without it, and it takes no value.
+    #[cfg(all(
+        feature = "mob",
+        feature = "comms",
+        feature = "schedule",
+        feature = "rpc-surface"
+    ))]
+    #[test]
+    fn test_cli_mob_host_member_work_orders_is_off_unless_given() {
+        for (argv, declared) in [
+            (vec!["rkat", "mob", "host"], false),
+            (vec!["rkat", "mob", "host", "--member-work-orders"], true),
+        ] {
+            let cli = Cli::try_parse_from(argv.clone())
+                .unwrap_or_else(|error| panic!("{argv:?} should parse: {error}"));
+            match cli.command.expect("test invocation parses a subcommand") {
+                Commands::Mob {
+                    command:
+                        MobCommands::Host {
+                            member_work_orders, ..
+                        },
+                } => assert_eq!(member_work_orders, declared, "{argv:?}"),
+                _ => unreachable!("expected mob host command"),
+            }
+        }
+        assert!(
+            Cli::try_parse_from(["rkat", "mob", "host", "--member-work-orders", "true"]).is_err(),
+            "the flag takes no value"
+        );
     }
 
     #[cfg(feature = "mob")]

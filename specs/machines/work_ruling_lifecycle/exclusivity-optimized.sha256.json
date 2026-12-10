@@ -8,7 +8,7 @@
     "model_sha256": "6467f4dcf221e9cb09de6fde7ba6173465ab6ba0b01828d70b2e5ac59caae9ae",
     "config_sha256": "155e32ad5e4ea112d1549febfd184593cc9668d8890d655b01672b8931113426",
     "incoming_companion_sha256": "e75895bd1aacef8a6b9c7cf79304a0d4a0b2782e8a46e4d6098e387885d76adf",
-    "output_companion_sha256": "859ba93e4993986cc2789267e6d7d0a31d0cb7336b95c3e00052df81ddd548f3",
+    "output_companion_sha256": "2178338897d0ba5b9e957a732c7a83c7ac742c605c51f3db78836bde90613ba1",
     "admitted_transitions": {
       "AnswerNoPartAbsent": [
         "WorkRulingActorRelationValues",
@@ -372,6 +372,15 @@
         "BOOLEAN",
         "BOOLEAN",
         "WorkRulingGrantAnswerValues"
+      ],
+      "SupersedeNotOperativeAbsent": [
+        "BOOLEAN"
+      ],
+      "SupersedeNotOperativeProposed": [
+        "BOOLEAN"
+      ],
+      "SupersedeNotOperativeSuperseded": [
+        "BOOLEAN"
       ]
     },
     "domain_recipes": {
@@ -715,6 +724,26 @@
         "replacement_covers",
         "host_answers_installed",
         "grant"
+      ],
+      "SupersedeNotOperativeAbsent": [
+        "of_this_responsibility"
+      ],
+      "SupersedeNotOperativeProposed": [
+        "of_this_responsibility"
+      ],
+      "SupersedeNotOperativeSuperseded": [
+        "of_this_responsibility"
+      ]
+    },
+    "dead_bindings": {
+      "SupersedeNotOperativeAbsent": [
+        "of_this_responsibility"
+      ],
+      "SupersedeNotOperativeProposed": [
+        "of_this_responsibility"
+      ],
+      "SupersedeNotOperativeSuperseded": [
+        "of_this_responsibility"
       ]
     }
   },
@@ -725,7 +754,7 @@
     "model_sha256": "6467f4dcf221e9cb09de6fde7ba6173465ab6ba0b01828d70b2e5ac59caae9ae",
     "config_sha256": "13323857577e1d6387e6c777311a20929bfef1fec78fc387a64609d51b22a39c",
     "incoming_companion_sha256": "e75895bd1aacef8a6b9c7cf79304a0d4a0b2782e8a46e4d6098e387885d76adf",
-    "output_companion_sha256": "859ba93e4993986cc2789267e6d7d0a31d0cb7336b95c3e00052df81ddd548f3",
+    "output_companion_sha256": "2178338897d0ba5b9e957a732c7a83c7ac742c605c51f3db78836bde90613ba1",
     "admitted_transitions": {
       "AnswerNoPartAbsent": [
         "WorkRulingActorRelationValues",
@@ -1089,6 +1118,15 @@
         "BOOLEAN",
         "BOOLEAN",
         "WorkRulingGrantAnswerValues"
+      ],
+      "SupersedeNotOperativeAbsent": [
+        "BOOLEAN"
+      ],
+      "SupersedeNotOperativeProposed": [
+        "BOOLEAN"
+      ],
+      "SupersedeNotOperativeSuperseded": [
+        "BOOLEAN"
       ]
     },
     "domain_recipes": {
@@ -1432,6 +1470,26 @@
         "replacement_covers",
         "host_answers_installed",
         "grant"
+      ],
+      "SupersedeNotOperativeAbsent": [
+        "of_this_responsibility"
+      ],
+      "SupersedeNotOperativeProposed": [
+        "of_this_responsibility"
+      ],
+      "SupersedeNotOperativeSuperseded": [
+        "of_this_responsibility"
+      ]
+    },
+    "dead_bindings": {
+      "SupersedeNotOperativeAbsent": [
+        "of_this_responsibility"
+      ],
+      "SupersedeNotOperativeProposed": [
+        "of_this_responsibility"
+      ],
+      "SupersedeNotOperativeSuperseded": [
+        "of_this_responsibility"
       ]
     }
   }

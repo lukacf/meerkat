@@ -79,9 +79,9 @@ class Release:
         self.index(sha256(self.wheel))
         self.files[WHEEL_URL] = self.wheel
 
-    def index(self, digest, *, yanked=False):
+    def index(self, digest, *, yanked=False, url=WHEEL_URL):
         self.files[INDEX] = json.dumps({"info": {"name": "meerkat-meta", "version": VERSION}, "urls": [
-            {"filename": WHEEL, "packagetype": "bdist_wheel", "url": WHEEL_URL, "size": len(self.wheel),
+            {"filename": WHEEL, "packagetype": "bdist_wheel", "url": url, "size": len(self.wheel),
              "digests": {"sha256": digest}, "yanked": yanked},
             {"filename": f"meerkat_meta-{VERSION}.tar.gz", "packagetype": "sdist",
              "url": "https://files.pythonhosted.org/packages/cc/dd/x/meerkat_meta-9.9.9.tar.gz", "size": 3,
@@ -259,7 +259,8 @@ def refused(tmp_path, release, **changes):
 @pytest.mark.parametrize("case", [
     "archive-not-the-listed-bytes", "archive-listed-twice", "archive-not-listed", "two-members", "another-member-name",
     "member-is-a-link", "wheel-not-the-pinned-bytes", "index-lists-another-digest", "wheel-yanked",
-    "index-names-another-tag", "a-manifest-is-missing", "tags-name-two-commits", "tag-names-no-commit"])
+    "wheel-kept-elsewhere", "index-names-another-tag", "a-manifest-is-missing", "tags-name-two-commits",
+    "tag-names-no-commit"])
 def test_a_download_that_fails_its_check_refuses_the_recording_before_anything_runs(tmp_path, case):
     release = Release()
     name = release.archive("meta_gateway")
@@ -282,6 +283,10 @@ def test_a_download_that_fails_its_check_refuses_the_recording_before_anything_r
         release.index("f" * 64)
     elif case == "wheel-yanked":
         release.index(sha256(release.wheel), yanked=True)
+    elif case == "wheel-kept-elsewhere":
+        elsewhere = f"https://example.test/packages/{WHEEL}"
+        release.files[elsewhere] = release.wheel
+        release.index(sha256(release.wheel), url=elsewhere)
     elif case == "index-names-another-tag":
         release.files[RELEASE + "index.json"] = release.files[RELEASE + "index.json"].replace(
             TAG.encode(), b"meta-v9.9.8")
@@ -316,6 +321,17 @@ def test_a_download_past_its_bound_is_refused(tmp_path):
     release = Release()
     release.files[RELEASE + "index-trailing.json"] = b" " * (recorder.MAX_MANIFEST_BYTES + 1)
     assert "bound" in refused(tmp_path, release)
+
+
+def test_only_this_repositorys_release_and_the_index_are_read(tmp_path):
+    opened = []
+    for url in ("https://example.test/meta-rpc-gateway.tar.gz",
+                "http://github.com/lukacf/meerkat/releases/download/meta-v9.9.9/index.json",
+                "https://github.com/another/repository/releases/download/meta-v9.9.9/index.json",
+                "https://pypi.org/pypi/another-package/9.9.9/json", "file:///etc/hostname"):
+        with pytest.raises(recorder.Refused):
+            recorder.download(url, tmp_path / "file", 10, opened.append)
+    assert opened == [] and not (tmp_path / "file").exists()
 
 
 def test_a_report_that_names_a_runner_path_is_not_recorded(tmp_path):
@@ -386,6 +402,7 @@ def test_the_shim_copies_the_state_once_before_the_first_apply(tmp_path):
     assert (copy / "continuity.sqlite3").read_text() == "after the first boot"
     subprocess.run([str(shim), "storage-migrate", "--state-dir", state, "--json", "--apply"], check=True, timeout=30)
     assert (copy / "continuity.sqlite3").read_text() == "after the first boot", "only the first --apply is copied"
+    assert sorted(path.name for path in copy.iterdir()) == ["continuity.sqlite3"], "and nothing is copied into it"
     assert (team / ".bin/calls").read_text().splitlines() == [
         f"storage-migrate --state-dir {state} --json", f"storage-migrate --state-dir {state} --json --apply",
         f"storage-migrate --state-dir {state} --json --apply"]

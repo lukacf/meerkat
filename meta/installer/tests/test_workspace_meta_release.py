@@ -64,6 +64,63 @@ def test_compiled_agent_teams_install_the_release_the_packaged_guide_carries():
     assert public_meta_runtime.RELEASE_URL == f"{MONOREPO_META}{public_meta_runtime.VERSION}"
 
 
+# The Guide's gateway and client are named in three files: the release inputs, their
+# skeleton, and the stable inputs of one target. The recorded release of the pinned
+# runtime, which is the Guide's release, says what two of their values are.
+GUIDE_INPUTS = (*RELEASE_INPUTS, "release/inputs/linux-x86_64-stable-inputs.json")
+RECORDED_RELEASE = INSTALLER / f"tests/fixtures/meta_release_{public_meta_runtime.VERSION.replace('.', '_')}"
+
+
+def guide_rows(name):
+    """Each target's Guide gateway row and Guide client row in one of the three files."""
+    value = json.loads((INSTALLER / name).read_text())
+    # The stable inputs hold one target's entry at the top; the other two hold an entry per target.
+    entries = value["targets"] if "targets" in value else {value["target"]: value}
+    return {target: (entry["files"][entry["gateway"]], entry["files"][entry["guide_sdk"]])
+            for target, entry in entries.items()}
+
+
+def recorded_archive_digests(archive):
+    rows = [line.split() for manifest in ("checksums.sha256", "checksums-trailing.sha256")
+            for line in (RECORDED_RELEASE / manifest).read_text().splitlines() if line.strip()]
+    return [digest for digest, name in rows if name.lstrip("*") == archive]
+
+
+@pytest.mark.parametrize("name", GUIDE_INPUTS)
+def test_the_guide_gateway_row_is_the_recorded_release_s_archive_and_binary(name):
+    binaries = json.loads((RECORDED_RELEASE / "SOURCE.json").read_text())["binaries"]
+    rows = guide_rows(name)
+    assert rows
+    for target, (gateway, _) in rows.items():
+        archive = gateway["url"].rsplit("/", 1)[1]
+        # The archive's digest is the one the release's own checksum manifest gives for it.
+        assert recorded_archive_digests(archive) == [gateway["archive_sha256"]], (name, target)
+        # The binary's size is the size recorded when the release's archive was unpacked.
+        assert gateway["size"] == binaries[TRIPLES[target]][gateway["member"]], (name, target)
+
+
+@pytest.mark.parametrize("name", GUIDE_INPUTS)
+def test_the_guide_client_row_is_the_wheel_compiled_agent_teams_pin(name):
+    rows = guide_rows(name)
+    assert rows
+    for target, (_, client) in rows.items():
+        assert client["sha256"] == public_meta_runtime.SDK_WHEEL_SHA256, (name, target)
+
+
+def test_the_three_input_files_hold_one_guide_gateway_row_and_one_client_row():
+    # No second record in the tree holds the archive's size, the binary's digest or the wheel's
+    # size, so a value changed in one file shows only against the other two.
+    rows = {name: guide_rows(name) for name in GUIDE_INPUTS}
+    first = rows[GUIDE_INPUTS[0]]
+    shared = set(first)
+    for name in GUIDE_INPUTS[1:]:
+        assert set(rows[name]) <= set(first), name
+        shared &= set(rows[name])
+        for target, pair in rows[name].items():
+            assert pair == first[target], (name, target)
+    assert shared, "no target is in all three files"
+
+
 @pytest.fixture
 def gateway(tmp_path):
     tmp_path.chmod(0o700)

@@ -6551,6 +6551,14 @@ mod tests {
                 if reason == "mob_machine_host_id_matches_peer_id expected HostId"
                     || reason == "mob_machine_host_id_matches_peer_id expected HostId text"
         ));
+        // A correct outer tag must not hide a different nominal inner value.
+        assert!(matches!(
+            evaluate(KernelValue::Named {
+                type_name: named_type_id("HostId"),
+                value: Box::new(named_string("PeerId", "same-id")),
+            }),
+            Err(TransitionRefusal::EvaluationError { .. })
+        ));
     }
 
     #[test]
@@ -6581,6 +6589,14 @@ mod tests {
             TransitionRefusal::EvaluationError { reason, .. }
                 if reason == "mob_machine_host_id_matches_peer_id expected PeerId"
                     || reason == "mob_machine_host_id_matches_peer_id expected PeerId text"
+        ));
+        // A correct outer tag must not hide a different nominal inner value.
+        assert!(matches!(
+            evaluate(KernelValue::Named {
+                type_name: named_type_id("PeerId"),
+                value: Box::new(named_string("HostId", "same-id")),
+            }),
+            Err(TransitionRefusal::EvaluationError { .. })
         ));
     }
 

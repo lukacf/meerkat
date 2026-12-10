@@ -428,6 +428,12 @@ impl GeminiCopilotChatClient {
             (tag.google_search.is_some(), "google_search"),
             (tag.candidate_count.is_some(), "candidate_count"),
             (tag.cached_content_name.is_some(), "cached_content_name"),
+            // The request-local level names a level this route's effort
+            // field cannot carry; it is never resolved for this route.
+            (
+                tag.resolved_thinking_level.is_some(),
+                "resolved_thinking_level",
+            ),
         ]
         .into_iter()
         .find_map(|(present, field)| present.then_some(field));
@@ -2717,6 +2723,48 @@ mod tests {
             };
             assert_eq!(tag.reasoning_effort, Some(effort), "{level:?}");
             assert_eq!(tag.supports_reasoning_override, Some(true), "{level:?}");
+        }
+    }
+
+    /// The Gemini tag's request-local level names a level the Chat
+    /// Completions effort field of this route cannot carry. It is never
+    /// resolved for the route, so a copy that carries it is refused typed,
+    /// with or without a thinking level beside it, and nothing is handed to
+    /// the Chat Completions client.
+    #[cfg(all(feature = "copilot", not(target_arch = "wasm32")))]
+    #[test]
+    fn the_request_local_thinking_level_is_refused_on_copilot() {
+        use meerkat_core::lifecycle::run_primitive::{
+            GeminiProviderTag, GeminiResolvedThinkingLevel, GeminiThinkingLevel, ProviderTag,
+        };
+
+        for thinking_level in [None, Some(GeminiThinkingLevel::High)] {
+            let seen = Arc::new(Mutex::new(None));
+            let client = GeminiCopilotChatClient {
+                inner: Arc::new(CapturingCopilotChatClient {
+                    diagnostic_calls: Arc::default(),
+                    source_refreshes: Arc::default(),
+                    seen_provider_params: Arc::clone(&seen),
+                }),
+            };
+            let mut request = meerkat_llm_core::LlmRequest::new("gemini-test", Vec::new());
+            request.provider_params = Some(ProviderTag::Gemini(GeminiProviderTag {
+                thinking_level,
+                resolved_thinking_level: Some(GeminiResolvedThinkingLevel::Xhigh),
+                ..Default::default()
+            }));
+            match client.request_pressure(&request) {
+                Err(meerkat_llm_core::LlmError::InvalidRequest { message }) => assert!(
+                    message.contains("resolved_thinking_level"),
+                    "{thinking_level:?}: {message}"
+                ),
+                Err(other) => panic!("{thinking_level:?}: expected a typed refusal, got {other}"),
+                Ok(_) => panic!("{thinking_level:?}: the request must be refused"),
+            }
+            assert!(
+                seen.lock().expect("capture lock").is_none(),
+                "{thinking_level:?}: nothing reaches the Chat Completions client"
+            );
         }
     }
 

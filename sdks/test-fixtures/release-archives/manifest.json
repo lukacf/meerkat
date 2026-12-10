@@ -1,0 +1,407 @@
+{
+  "schema": 1,
+  "archives": [
+    {
+      "file": "tar-root-member.tar.gz",
+      "sha256": "18512251bc26e38f207b5760b903031d9384b3ed62c3e658e36a36a81ad335cc",
+      "kind": "tar.gz",
+      "binary_name": "rkat-rpc",
+      "member_cap": 1048576,
+      "verdict": "accepted",
+      "why": "one plain ustar regular file at the root",
+      "binary_sha256": "8182ab6464f485314247442a873e775ce757921b1e607f6543694bc4944275a5"
+    },
+    {
+      "file": "tar-root-member-gnu.tar.gz",
+      "sha256": "14acd5905f772ab92c358b3885d7c32833138d3c7568ac578d2058cc886dc525",
+      "kind": "tar.gz",
+      "binary_name": "rkat-rpc",
+      "member_cap": 1048576,
+      "verdict": "accepted",
+      "why": "the form the released archives have: GNU magic, zero padding to a 10240-byte record",
+      "binary_sha256": "8182ab6464f485314247442a873e775ce757921b1e607f6543694bc4944275a5"
+    },
+    {
+      "file": "tar-gzip-named.tar.gz",
+      "sha256": "44620a8667f97dfd385f5c21e2cce7e7db44c9b0758d483279a72156bfc51772",
+      "kind": "tar.gz",
+      "binary_name": "rkat-rpc",
+      "member_cap": 1048576,
+      "verdict": "accepted",
+      "why": "the gzip header names the original file, as gzip run on a tar file writes it",
+      "binary_sha256": "8182ab6464f485314247442a873e775ce757921b1e607f6543694bc4944275a5"
+    },
+    {
+      "file": "tar-gzip-header-fields.tar.gz",
+      "sha256": "dde8b0d7ead6cf1a3cc04fcf6e4928346ef2274a105bd26d60a094064a3f3aa4",
+      "kind": "tar.gz",
+      "binary_name": "rkat-rpc",
+      "member_cap": 1048576,
+      "verdict": "accepted",
+      "why": "the gzip header carries an extra field, a name, a comment and a checksum that matches it",
+      "binary_sha256": "8182ab6464f485314247442a873e775ce757921b1e607f6543694bc4944275a5"
+    },
+    {
+      "file": "tar-nested-member.tar.gz",
+      "sha256": "2f07ceb20a7788683e00c63c950f2afe234a219cbc02ad7763771afb596ffdd7",
+      "kind": "tar.gz",
+      "binary_name": "rkat-rpc",
+      "member_cap": 1048576,
+      "verdict": "refused",
+      "why": "the binary sits in a directory"
+    },
+    {
+      "file": "tar-prefixed-member.tar.gz",
+      "sha256": "8610335dbb96331eb718aa94d82046eec43de47148a98b967daf58ce825a68c8",
+      "kind": "tar.gz",
+      "binary_name": "rkat-rpc",
+      "member_cap": 1048576,
+      "verdict": "refused",
+      "why": "the name field is the binary's, but the ustar prefix field puts it in a directory"
+    },
+    {
+      "file": "tar-two-members.tar.gz",
+      "sha256": "c903bf4079a4c0b12ce636ac980d1527b28454cdab02a0a7ffb8504e9f37dddb",
+      "kind": "tar.gz",
+      "binary_name": "rkat-rpc",
+      "member_cap": 1048576,
+      "verdict": "refused",
+      "why": "a second member follows the binary"
+    },
+    {
+      "file": "tar-apple-double.tar.gz",
+      "sha256": "eaaf45674ca50d47805c0f7844b26f6c0d3c5a4711643f773e398bd34788b7df",
+      "kind": "tar.gz",
+      "binary_name": "rkat-rpc",
+      "member_cap": 1048576,
+      "verdict": "refused",
+      "why": "an AppleDouble member precedes the binary, as a macOS tar can write"
+    },
+    {
+      "file": "tar-member-over-cap.tar.gz",
+      "sha256": "729564017675429ea7dceed74e11c68db8b2d4a034db5d52df7a1e8fbbda6ad3",
+      "kind": "tar.gz",
+      "binary_name": "rkat-rpc",
+      "member_cap": 1024,
+      "verdict": "refused",
+      "why": "the header declares a member larger than the cap"
+    },
+    {
+      "file": "tar-pax-header.tar.gz",
+      "sha256": "ee0116eba0ac31837eeb3ee2cb49b4fcb9c8b7d06d1b9b2f0d272b0ce74ca1ef",
+      "kind": "tar.gz",
+      "binary_name": "rkat-rpc",
+      "member_cap": 1048576,
+      "verdict": "refused",
+      "why": "a pax extended header precedes the binary"
+    },
+    {
+      "file": "tar-gnu-long-name.tar.gz",
+      "sha256": "1f19a8256a1efa53207f9c3a310804cd29309c87a269d58b21244822deb05524",
+      "kind": "tar.gz",
+      "binary_name": "rkat-rpc",
+      "member_cap": 1048576,
+      "verdict": "refused",
+      "why": "a GNU long-name header renames the member that follows to a nested path"
+    },
+    {
+      "file": "tar-symlink-member.tar.gz",
+      "sha256": "bc3e1afbf7e038dcb55385327ab49e2a450354c900570d7845400baac786ed5a",
+      "kind": "tar.gz",
+      "binary_name": "rkat-rpc",
+      "member_cap": 1048576,
+      "verdict": "refused",
+      "why": "the member is a symbolic link"
+    },
+    {
+      "file": "tar-empty-member.tar.gz",
+      "sha256": "ed51ee4fe0c7dd1323e1ba87bcbce7ae7f2079630eec1acbba27fd98dc7e57af",
+      "kind": "tar.gz",
+      "binary_name": "rkat-rpc",
+      "member_cap": 1048576,
+      "verdict": "refused",
+      "why": "the binary is empty"
+    },
+    {
+      "file": "tar-bad-checksum.tar.gz",
+      "sha256": "352c0a808dc56d176d4ee169b0f29bab688407894a595009922acc36ebcae485",
+      "kind": "tar.gz",
+      "binary_name": "rkat-rpc",
+      "member_cap": 1048576,
+      "verdict": "refused",
+      "why": "the header checksum does not match the header"
+    },
+    {
+      "file": "tar-short-member.tar.gz",
+      "sha256": "d3080ef79625c87076dc4d0471813907876a011dc5e369333a6a3b01d3ac3689",
+      "kind": "tar.gz",
+      "binary_name": "rkat-rpc",
+      "member_cap": 1048576,
+      "verdict": "refused",
+      "why": "the stream ends before the declared size is read"
+    },
+    {
+      "file": "tar-no-end-blocks.tar.gz",
+      "sha256": "d2e5f88438ad2eae56b46cb7ee30395feafb537ff38e750744f65568bf34dc56",
+      "kind": "tar.gz",
+      "binary_name": "rkat-rpc",
+      "member_cap": 1048576,
+      "verdict": "refused",
+      "why": "the stream ends right after the data, without the end-of-archive blocks"
+    },
+    {
+      "file": "tar-trailing-data.tar.gz",
+      "sha256": "4868e4c116e1b1fa766d09dbf3be5754d35fc4bedcde693d9c95558188874106",
+      "kind": "tar.gz",
+      "binary_name": "rkat-rpc",
+      "member_cap": 1048576,
+      "verdict": "refused",
+      "why": "bytes that are not zero follow the end of the archive"
+    },
+    {
+      "file": "tar-truncated.tar.gz",
+      "sha256": "4ea99521520b3e383d7fd8fb9527e9d5a8724fbf689e877fbaed485e40c4198b",
+      "kind": "tar.gz",
+      "binary_name": "rkat-rpc",
+      "member_cap": 1048576,
+      "verdict": "refused",
+      "why": "the gzip stream is cut off"
+    },
+    {
+      "file": "tar-gzip-two-members.tar.gz",
+      "sha256": "a8c2ad2375766e0fcfbca980469f081f46c009b09a5ac1557980b0e8f36fb27b",
+      "kind": "tar.gz",
+      "binary_name": "rkat-rpc",
+      "member_cap": 1048576,
+      "verdict": "refused",
+      "why": "the file is two gzip members that together read as the archive"
+    },
+    {
+      "file": "tar-gzip-trailing-zeros.tar.gz",
+      "sha256": "a196207c07b1d734acc70be569663e92f782305cca5ce8c0193effc5a2a492a4",
+      "kind": "tar.gz",
+      "binary_name": "rkat-rpc",
+      "member_cap": 1048576,
+      "verdict": "refused",
+      "why": "zero bytes follow the gzip stream"
+    },
+    {
+      "file": "tar-gzip-trailing-data.tar.gz",
+      "sha256": "090a6a1e30c4c89593ba2623bf8e06e7ad30b490f09076b8767018be7e35cfbb",
+      "kind": "tar.gz",
+      "binary_name": "rkat-rpc",
+      "member_cap": 1048576,
+      "verdict": "refused",
+      "why": "bytes follow the gzip stream"
+    },
+    {
+      "file": "tar-gzip-bad-header-crc.tar.gz",
+      "sha256": "f0f77119d81b2836931174b2c8c5dd30ea6def9a3028ec653f59905b0847a6a2",
+      "kind": "tar.gz",
+      "binary_name": "rkat-rpc",
+      "member_cap": 1048576,
+      "verdict": "refused",
+      "why": "the gzip header's checksum does not match the header"
+    },
+    {
+      "file": "tar-gzip-reserved-flag.tar.gz",
+      "sha256": "688e7b4fa8b23081eafb0896ff79dd1a7c95a3fcb9a790271e7affbbe37ea507",
+      "kind": "tar.gz",
+      "binary_name": "rkat-rpc",
+      "member_cap": 1048576,
+      "verdict": "refused",
+      "why": "the gzip header sets a flag the format reserves"
+    },
+    {
+      "file": "tar-gzip-bad-crc.tar.gz",
+      "sha256": "da9fef916c47e99261cb707ba4b25a4b5043459bc0360a35a0cfa75bee8d7014",
+      "kind": "tar.gz",
+      "binary_name": "rkat-rpc",
+      "member_cap": 1048576,
+      "verdict": "refused",
+      "why": "the gzip trailer's CRC-32 does not match the contents"
+    },
+    {
+      "file": "tar-gzip-bad-length.tar.gz",
+      "sha256": "4e28dc878ccef7bf84ef044bb99ab4aec074b9f09e2f48f4feda8dd0ba3c9b20",
+      "kind": "tar.gz",
+      "binary_name": "rkat-rpc",
+      "member_cap": 1048576,
+      "verdict": "refused",
+      "why": "the gzip trailer's length does not match the contents"
+    },
+    {
+      "file": "tar-not-gzip.tar.gz",
+      "sha256": "c3b16ea9bc4c2adc062ebe23056f8d3b8b980ed7454c60d7bd3f74ec004e49fc",
+      "kind": "tar.gz",
+      "binary_name": "rkat-rpc",
+      "member_cap": 1048576,
+      "verdict": "refused",
+      "why": "the file is a tar without gzip compression"
+    },
+    {
+      "file": "zip-root-member.zip",
+      "sha256": "c41d484b6dac8491ee7cbdc7278905b0ba0082e71fe8ffebeaf0ea6bfead8957",
+      "kind": "zip",
+      "binary_name": "rkat-rpc.exe",
+      "member_cap": 1048576,
+      "verdict": "accepted",
+      "why": "one deflated entry at the root",
+      "binary_sha256": "8182ab6464f485314247442a873e775ce757921b1e607f6543694bc4944275a5"
+    },
+    {
+      "file": "zip-root-member-stored.zip",
+      "sha256": "2b2da415b840de343f8afcad89837f6d57bbd435db35314309af7bb72a43cfb6",
+      "kind": "zip",
+      "binary_name": "rkat-rpc.exe",
+      "member_cap": 1048576,
+      "verdict": "accepted",
+      "why": "one stored entry at the root",
+      "binary_sha256": "8182ab6464f485314247442a873e775ce757921b1e607f6543694bc4944275a5"
+    },
+    {
+      "file": "zip-nested-member.zip",
+      "sha256": "d25bd48d392cc24c1c12744efef6f00c50b81cc12759107eaf9ff359743b3757",
+      "kind": "zip",
+      "binary_name": "rkat-rpc.exe",
+      "member_cap": 1048576,
+      "verdict": "refused",
+      "why": "the binary sits in a directory"
+    },
+    {
+      "file": "zip-two-members.zip",
+      "sha256": "a423966cf8307fef450f611fbc14412d509946a67d22a80b572b8cc0bfc9d8c2",
+      "kind": "zip",
+      "binary_name": "rkat-rpc.exe",
+      "member_cap": 1048576,
+      "verdict": "refused",
+      "why": "a second entry follows the binary"
+    },
+    {
+      "file": "zip-member-over-cap.zip",
+      "sha256": "0c40641b35bf7609cffe6aa6da96e80904593370e8212fbb7a7925efe82ab80b",
+      "kind": "zip",
+      "binary_name": "rkat-rpc.exe",
+      "member_cap": 1024,
+      "verdict": "refused",
+      "why": "the directory declares an entry larger than the cap"
+    },
+    {
+      "file": "zip-understated-size.zip",
+      "sha256": "9d429f7060bb28a973d66a54b39a33ce3016645a9e03078ad6df2f24e74920d7",
+      "kind": "zip",
+      "binary_name": "rkat-rpc.exe",
+      "member_cap": 1048576,
+      "verdict": "refused",
+      "why": "the data inflates to more than the size the directory declares"
+    },
+    {
+      "file": "zip-overstated-size.zip",
+      "sha256": "d9eaf9e5d19ab59676efa13e668c5ef83f4667195096ed670f4fe72d7617ecf5",
+      "kind": "zip",
+      "binary_name": "rkat-rpc.exe",
+      "member_cap": 1048576,
+      "verdict": "refused",
+      "why": "the data inflates to less than the size the directory declares"
+    },
+    {
+      "file": "zip-bad-crc.zip",
+      "sha256": "7f88078da30da18d6f4c7b560094486ffd1b0cd86eef88e43caf4b7690e60ece",
+      "kind": "zip",
+      "binary_name": "rkat-rpc.exe",
+      "member_cap": 1048576,
+      "verdict": "refused",
+      "why": "the data does not match its CRC-32"
+    },
+    {
+      "file": "zip-local-header-differs.zip",
+      "sha256": "ff5d6a6fdaccb711ed67f329282e144ac8cbaf7f66df40cdfe4fe5d0dc75a139",
+      "kind": "zip",
+      "binary_name": "rkat-rpc.exe",
+      "member_cap": 1048576,
+      "verdict": "refused",
+      "why": "the entry's local header states another size than its directory entry"
+    },
+    {
+      "file": "zip-slack-in-entry.zip",
+      "sha256": "b5b85e7cf924b764cac5de5620894defa6e21cb1f427de4b523b1f787a0ff901",
+      "kind": "zip",
+      "binary_name": "rkat-rpc.exe",
+      "member_cap": 1048576,
+      "verdict": "refused",
+      "why": "bytes follow the deflate stream inside the entry's compressed size"
+    },
+    {
+      "file": "zip-encrypted-flag.zip",
+      "sha256": "4d65d525409e97dc2b2746450d89af8dc31ec1965dff36814b9d48eb18046299",
+      "kind": "zip",
+      "binary_name": "rkat-rpc.exe",
+      "member_cap": 1048576,
+      "verdict": "refused",
+      "why": "the entry is marked encrypted"
+    },
+    {
+      "file": "zip-data-descriptor-flag.zip",
+      "sha256": "0a25f9b5e65f4271e4638a6c2265e47c9d474dfd3ed41436e37b9596069bdae6",
+      "kind": "zip",
+      "binary_name": "rkat-rpc.exe",
+      "member_cap": 1048576,
+      "verdict": "refused",
+      "why": "the entry is marked as followed by a data descriptor"
+    },
+    {
+      "file": "zip-unsupported-method.zip",
+      "sha256": "e42d7b61e7980bcca6e73d0f25deeded591b9d4084bf6355a7dd9a333780bb0a",
+      "kind": "zip",
+      "binary_name": "rkat-rpc.exe",
+      "member_cap": 1048576,
+      "verdict": "refused",
+      "why": "the entry uses a compression method other than stored or deflate"
+    },
+    {
+      "file": "zip-archive-comment.zip",
+      "sha256": "27dcf3236ac2b8d01c82078ee93cf20484ba2c6ba4673f11e0aee46bf7bc09c8",
+      "kind": "zip",
+      "binary_name": "rkat-rpc.exe",
+      "member_cap": 1048576,
+      "verdict": "refused",
+      "why": "the end record carries a comment"
+    },
+    {
+      "file": "zip-leading-data.zip",
+      "sha256": "ea34f8c8dc6da88f2d98ae5f28cefa7d69b665ad8ecf0b7c330f53c918ed44ca",
+      "kind": "zip",
+      "binary_name": "rkat-rpc.exe",
+      "member_cap": 1048576,
+      "verdict": "refused",
+      "why": "the entry does not start at offset 0"
+    },
+    {
+      "file": "zip-empty-member.zip",
+      "sha256": "3631e0d879a475163afab639e632e1bf92ca6fdcf538377905f92a335e9bbca9",
+      "kind": "zip",
+      "binary_name": "rkat-rpc.exe",
+      "member_cap": 1048576,
+      "verdict": "refused",
+      "why": "the binary is empty"
+    },
+    {
+      "file": "zip-truncated.zip",
+      "sha256": "89ac6787a2679c3d1b3f9e709465bb4b1abc3724b6a0e99c2396a1740616891a",
+      "kind": "zip",
+      "binary_name": "rkat-rpc.exe",
+      "member_cap": 1048576,
+      "verdict": "refused",
+      "why": "the file is cut off inside its end record"
+    },
+    {
+      "file": "zip-not-a-zip.zip",
+      "sha256": "306dd75289584f36ed2491b76f151702d5535c722337074d638f62a0a63b572e",
+      "kind": "zip",
+      "binary_name": "rkat-rpc.exe",
+      "member_cap": 1048576,
+      "verdict": "refused",
+      "why": "the file is not a zip archive"
+    }
+  ]
+}

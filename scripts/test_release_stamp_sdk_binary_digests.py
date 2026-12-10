@@ -21,6 +21,8 @@ failed, counts a failed API call as "not yet", and gives up at its deadline.
 from __future__ import annotations
 
 import hashlib
+import importlib.machinery
+import importlib.util
 import io
 import json
 import math
@@ -39,7 +41,19 @@ SCRIPTS = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPTS.parent
 STAMP = SCRIPTS / "release-stamp-sdk-binary-digests"
 AWAIT = SCRIPTS / "release-await-binary-manifest"
+# The archives both SDK suites run their installers over (see its generate.py).
+ARCHIVE_FIXTURES = REPO_ROOT / "sdks/test-fixtures/release-archives"
 REPO = "example/meerkat"
+
+
+def load_stamp():
+    """The stamp script as a module, for the rows that call one of its functions."""
+    loader = importlib.machinery.SourceFileLoader("release_stamp_under_test", str(STAMP))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    assert spec is not None
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
 # The release workflow run from main or from the tag, anchored at both ends.
 IDENTITY = (
     r"^https://github\.com/example/meerkat/\.github/workflows/release\.yml"
@@ -337,6 +351,48 @@ class StampTests(unittest.TestCase):
             self.fixture.stamp(), "must hold exactly one regular file 'rkat-rpc.exe' at its root"
         )
 
+    def test_reads_an_archive_as_the_sdks_do(self) -> None:
+        # The archives the two SDK suites run their installers over, with the
+        # verdict each must reach: the stamp reaches the same one, so a
+        # release cannot pin an archive an SDK would refuse to install from.
+        stamp = load_stamp()
+        manifest = json.loads((ARCHIVE_FIXTURES / "manifest.json").read_text(encoding="utf-8"))
+        rows = manifest["archives"]
+        self.assertEqual(
+            {(row["kind"], row["verdict"]) for row in rows},
+            {(kind, verdict) for kind in ("tar.gz", "zip") for verdict in ("accepted", "refused")},
+        )
+        targets = {"tar.gz": "x86_64-unknown-linux-gnu", "zip": "x86_64-pc-windows-msvc"}
+        for row in rows:
+            with self.subTest(archive=row["file"]):
+                data = (ARCHIVE_FIXTURES / row["file"]).read_bytes()
+                self.assertEqual(sha256(data), row["sha256"], "the fixture the manifest names")
+                target = targets[row["kind"]]
+                self.assertEqual(binary_name(target), row["binary_name"])
+                asset = self.fixture.root / rpc_asset(target, row["kind"])
+                asset.write_bytes(data)
+                stamp.BINARY_MAX_BYTES = row["member_cap"]
+                if row["verdict"] == "accepted":
+                    self.assertEqual(
+                        stamp.archived_binary_sha256(asset, target), row["binary_sha256"]
+                    )
+                    continue
+                with self.assertRaises(stamp.StampError) as refused:
+                    stamp.archived_binary_sha256(asset, target)
+                self.assertIn(
+                    f"must hold exactly one regular file {row['binary_name']!r} at its root",
+                    str(refused.exception),
+                )
+
+    def test_the_sdk_reader_the_stamp_loads_needs_only_the_standard_library(self) -> None:
+        # The stamp runs where the SDK package is not installed and loads the
+        # reader by path, so the reader may import nothing of the package.
+        source = (REPO_ROOT / "sdks/python/meerkat/_release_archive.py").read_text(encoding="utf-8")
+        imported = re.findall(r"^(?:from|import) +([\w.]+)", source, flags=re.MULTILINE)
+        self.assertEqual(
+            sorted(set(imported)), ["__future__", "hashlib", "pathlib", "struct", "typing", "zlib"]
+        )
+
     def test_verifies_every_archive_attestation_against_the_release_workflow(self) -> None:
         self.assertEqual(self.fixture.stamp().returncode, 0)
         self.assertEqual(
@@ -485,6 +541,27 @@ class StampTests(unittest.TestCase):
                 r"^const RELEASE_ARCHIVE_MAX_BYTES = ([0-9 *]+);$",
             ),
             mib_256,
+        )
+        # And the cap on the binary inside the archive: a release must not pin
+        # an archive whose binary an SDK would stop reading.
+        gib = 1024 * 1024 * 1024
+        self.assertEqual(
+            cap(Path("scripts/release-stamp-sdk-binary-digests"), r"^BINARY_MAX_BYTES = ([0-9 *]+)$"),
+            gib,
+        )
+        self.assertEqual(
+            cap(
+                Path("sdks/python/meerkat/client.py"),
+                r"^_RKAT_RPC_BINARY_MAX_BYTES = ([0-9 *]+)$",
+            ),
+            gib,
+        )
+        self.assertEqual(
+            cap(
+                Path("sdks/typescript/src/client.ts"),
+                r"^const RELEASE_BINARY_MAX_BYTES = ([0-9 *]+);$",
+            ),
+            gib,
         )
 
     def test_refuses_without_the_github_cli(self) -> None:

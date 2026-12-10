@@ -12541,6 +12541,12 @@ pub struct MeerkatMachineShared {
     /// Source of [`RuntimeSessionRegistrationUse`] stamps: one machine-wide
     /// sequence, so no two stamps this machine hands out are equal.
     registration_use_sequence: std::sync::atomic::AtomicU64,
+    /// Whether this machine is on the process's list for the idle pass
+    /// (`idle_pass`). Its first registration sets it and takes the list's
+    /// lock; every later registration reads it here and takes no lock that
+    /// machines share.
+    #[cfg(not(target_arch = "wasm32"))]
+    idle_pass_membership: idle_pass::Membership,
     /// The issuing consent owner's owner-loss settlement, installed by the
     /// composition before any session is registered. Empty: nothing is
     /// settled and nothing is recorded as settled.
@@ -14869,6 +14875,8 @@ impl MeerkatMachine {
                 starter_job_end_carrier: std::sync::OnceLock::new(),
                 peer_ingress_binder: std::sync::OnceLock::new(),
                 registration_use_sequence: std::sync::atomic::AtomicU64::new(0),
+                #[cfg(not(target_arch = "wasm32"))]
+                idle_pass_membership: idle_pass::Membership::default(),
                 hosting_owner: meerkat_core::session_hosting::HostingOwner::mint(),
                 sessions: RwLock::new(HashMap::new()),
                 unsettled_run_last_completed_count: std::sync::atomic::AtomicUsize::new(0),
@@ -15165,6 +15173,8 @@ impl MeerkatMachine {
                 starter_job_end_carrier: std::sync::OnceLock::new(),
                 peer_ingress_binder: std::sync::OnceLock::new(),
                 registration_use_sequence: std::sync::atomic::AtomicU64::new(0),
+                #[cfg(not(target_arch = "wasm32"))]
+                idle_pass_membership: idle_pass::Membership::default(),
                 hosting_owner: meerkat_core::session_hosting::HostingOwner::mint(),
                 sessions: RwLock::new(HashMap::new()),
                 unsettled_run_last_completed_count: std::sync::atomic::AtomicUsize::new(0),
@@ -16307,12 +16317,14 @@ impl MeerkatMachine {
     /// Every registration of a session takes its stamp here, a new one and
     /// an adopted one alike, so this is also where a machine joins the
     /// process's list for the idle pass (`idle_pass`): at its first
-    /// registration, when it first has a session to look at. A machine that
-    /// was only built is not listed: it is still its builder's alone, and the
-    /// installation of a work authorization host proves exactly that by
-    /// taking the machine's shared state exclusively, which a handle on a
-    /// list would refuse. On wasm32, which has no idle memory return, nothing
-    /// is listed.
+    /// registration, when it first has a session to look at. Only that first
+    /// registration takes the list's lock, the one lock the machines of a
+    /// process share; every later one reads the machine's own word that it
+    /// is listed. A machine that was only built is not listed: it is still
+    /// its builder's alone, and the installation of a work authorization
+    /// host proves exactly that by taking the machine's shared state
+    /// exclusively, which a handle on a list would refuse. On wasm32, which
+    /// has no idle memory return, nothing is listed.
     fn next_registration_use(&self) -> u64 {
         #[cfg(not(target_arch = "wasm32"))]
         idle_pass::enlist(&self.shared);

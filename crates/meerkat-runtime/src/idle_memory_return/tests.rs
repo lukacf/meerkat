@@ -46,6 +46,11 @@ fn zero_seconds_is_off_and_any_other_number_is_the_period() {
 
 // ---------------------------------------------------------------------------
 // The idle decision
+//
+// The rows that call `observe` hand the tracker no reading of the resident
+// memory: they hold the decision by the sessions alone, which returns memory
+// once per idle stretch. The rows that call `observe_with` hold what a
+// reading adds.
 // ---------------------------------------------------------------------------
 
 /// SAME SESSIONS, SAME GENERATIONS = IDLE. One look proves nothing about the
@@ -256,24 +261,206 @@ fn two_returns_are_at_least_a_minute_apart() {
     assert_eq!(tracker.observe(second(), secs(90)), IdleDecision::Wait);
 }
 
+const MIB: u64 = 1024 * 1024;
+
+/// What a read of the process's resident memory answers at a look.
+fn resident(mib: u64) -> impl FnOnce() -> Option<u64> {
+    move || Some(mib * MIB)
+}
+
+/// RETURNED AGAIN WHEN IT GREW BACK. The sessions rest, but the work a burst
+/// left behind touches returned memory again. A later look of the same idle
+/// stretch returns memory once the resident memory is 64 MiB or more above
+/// what the last return left, and not for less.
+#[test]
+fn memory_that_grew_back_is_returned_again_in_the_same_idle_stretch() {
+    assert_eq!(REGROWTH_BYTES, 64 * MIB);
+    let mut tracker = IdleTracker::new();
+    let sessions = || look([("alpha", standing(1, 7))]);
+
+    assert_eq!(
+        tracker.observe_with(sessions(), secs(60), resident(3_000)),
+        IdleDecision::Wait
+    );
+    assert_eq!(
+        tracker.observe_with(sessions(), secs(120), resident(3_000)),
+        IdleDecision::ReturnMemory
+    );
+    tracker.returned(Some(2_000 * MIB));
+
+    assert_eq!(
+        tracker.observe_with(sessions(), secs(180), resident(2_063)),
+        IdleDecision::Wait,
+        "63 MiB grew back"
+    );
+    assert_eq!(
+        tracker.observe_with(sessions(), secs(240), resident(2_064)),
+        IdleDecision::ReturnMemory,
+        "64 MiB grew back"
+    );
+    tracker.returned(Some(2_010 * MIB));
+    assert_eq!(
+        tracker.observe_with(sessions(), secs(300), resident(2_064)),
+        IdleDecision::Wait,
+        "54 MiB above what the second return left"
+    );
+    assert_eq!(
+        tracker.observe_with(sessions(), secs(86_400), resident(2_010)),
+        IdleDecision::Wait,
+        "a process at rest is not asked again"
+    );
+}
+
+/// MEMORY THAT GREW BACK WAITS OUT THE MINUTE TOO. With looks ten seconds
+/// apart the memory has grown back at the first look after a return: it is
+/// returned again when the last return is a minute old.
+#[test]
+fn memory_that_grew_back_is_not_returned_within_a_minute_of_the_last_return() {
+    let mut tracker = IdleTracker::new();
+    let sessions = || look([("alpha", standing(1, 7))]);
+    assert_eq!(
+        tracker.observe_with(sessions(), secs(10), resident(3_000)),
+        IdleDecision::Wait
+    );
+    assert_eq!(
+        tracker.observe_with(sessions(), secs(20), resident(3_000)),
+        IdleDecision::ReturnMemory
+    );
+    tracker.returned(Some(2_000 * MIB));
+
+    for at in [30, 40, 50, 60, 70] {
+        assert_eq!(
+            tracker.observe_with(sessions(), secs(at), resident(3_000)),
+            IdleDecision::Wait,
+            "grown back, but the last return is {} s old",
+            at - 20
+        );
+    }
+    assert_eq!(
+        tracker.observe_with(sessions(), secs(80), resident(3_000)),
+        IdleDecision::ReturnMemory,
+        "the last return is a minute old"
+    );
+}
+
+/// A PROCESS WHOSE RESIDENT MEMORY CANNOT BE READ IS ASKED ONCE PER IDLE
+/// STRETCH: where the return could not say what it left, and where a later
+/// look cannot read the level.
+#[test]
+fn memory_that_cannot_be_read_is_returned_once_per_idle_stretch() {
+    let sessions = || look([("alpha", standing(1, 7))]);
+
+    let mut unread_at_the_return = IdleTracker::new();
+    assert_eq!(
+        unread_at_the_return.observe_with(sessions(), secs(60), resident(3_000)),
+        IdleDecision::Wait
+    );
+    assert_eq!(
+        unread_at_the_return.observe_with(sessions(), secs(120), resident(3_000)),
+        IdleDecision::ReturnMemory
+    );
+    unread_at_the_return.returned(None);
+    assert_eq!(
+        unread_at_the_return.observe_with(sessions(), secs(180), resident(9_000)),
+        IdleDecision::Wait
+    );
+
+    let mut unread_at_the_look = IdleTracker::new();
+    assert_eq!(
+        unread_at_the_look.observe_with(sessions(), secs(60), || None),
+        IdleDecision::Wait
+    );
+    assert_eq!(
+        unread_at_the_look.observe_with(sessions(), secs(120), || None),
+        IdleDecision::ReturnMemory
+    );
+    unread_at_the_look.returned(Some(2_000 * MIB));
+    assert_eq!(
+        unread_at_the_look.observe_with(sessions(), secs(180), || None),
+        IdleDecision::Wait
+    );
+}
+
+/// THE RESIDENT MEMORY IS READ ONLY WHERE IT DECIDES: at an idle look after
+/// a return that is at least a minute old. Not at a look that is activity,
+/// not at the look that makes a stretch's first return, and not inside the
+/// minute.
+#[test]
+fn the_resident_memory_is_read_only_at_an_idle_look_after_a_return() {
+    let mut tracker = IdleTracker::new();
+    let sessions = |generation| look([("alpha", standing(1, generation))]);
+    let not_read = || -> Option<u64> { panic!("the resident memory is not read at this look") };
+
+    assert_eq!(
+        tracker.observe_with(sessions(7), secs(10), not_read),
+        IdleDecision::Wait,
+        "a first look is activity"
+    );
+    assert_eq!(
+        tracker.observe_with(sessions(7), secs(20), not_read),
+        IdleDecision::ReturnMemory,
+        "the first return of the stretch"
+    );
+    tracker.returned(Some(2_000 * MIB));
+    assert_eq!(
+        tracker.observe_with(sessions(7), secs(30), not_read),
+        IdleDecision::Wait,
+        "inside the minute"
+    );
+    assert_eq!(
+        tracker.observe_with(sessions(9), secs(90), not_read),
+        IdleDecision::Wait,
+        "activity"
+    );
+    assert_eq!(
+        tracker.observe_with(sessions(9), secs(100), not_read),
+        IdleDecision::ReturnMemory,
+        "the first return of the next stretch"
+    );
+    tracker.returned(Some(2_000 * MIB));
+
+    let reads = std::cell::Cell::new(0_u32);
+    assert_eq!(
+        tracker.observe_with(sessions(9), secs(170), || {
+            reads.set(reads.get() + 1);
+            Some(2_000 * MIB)
+        }),
+        IdleDecision::Wait
+    );
+    assert_eq!(reads.get(), 1, "read once, where it decides");
+}
+
 // ---------------------------------------------------------------------------
 // The task
 // ---------------------------------------------------------------------------
 
 /// Counts the calls the task makes where the process would call its
-/// allocator.
+/// allocator, and stands for what the process reads of its own resident
+/// memory: a row sets the level, and by how much a return lowers it.
 #[derive(Default)]
 struct CountingMemory {
     calls: AtomicUsize,
+    /// The resident memory a read answers now, in bytes.
+    resident: AtomicU64,
+    /// By how many bytes a return lowers it.
+    returns: AtomicU64,
 }
 
 impl ReturnFreeMemory for CountingMemory {
     fn return_free_memory(&self) -> MemoryReturned {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        let before = self.resident.load(Ordering::SeqCst);
+        let after = before.saturating_sub(self.returns.load(Ordering::SeqCst));
+        self.resident.store(after, Ordering::SeqCst);
         MemoryReturned {
-            bytes: Some(0),
+            bytes: Some(before - after),
+            resident_after: Some(after),
             took: Duration::ZERO,
         }
+    }
+
+    fn resident_bytes(&self) -> Option<u64> {
+        Some(self.resident.load(Ordering::SeqCst))
     }
 }
 
@@ -334,6 +521,188 @@ async fn the_task_returns_memory_once_per_idle_stretch() {
     task.abort();
 }
 
+/// CALLED AGAIN WHEN THE MEMORY GREW BACK. The sessions rest, the process's
+/// own work touches returned memory again: the task returns it at the next
+/// look, and stops when nothing more grows.
+#[tokio::test(start_paused = true)]
+async fn the_task_returns_memory_again_when_it_grew_back_while_the_sessions_rest() {
+    let memory = Arc::new(CountingMemory::default());
+    memory.resident.store(3_000 * MIB, Ordering::SeqCst);
+    memory.returns.store(1_000 * MIB, Ordering::SeqCst);
+    let task = tokio::spawn(run(
+        IdleMemoryReturn { period: secs(60) },
+        || look([("alpha", standing(1, 1))]),
+        Arc::clone(&memory) as Arc<dyn ReturnFreeMemory>,
+    ));
+
+    tokio::time::sleep(secs(121)).await;
+    assert_eq!(
+        memory.calls.load(Ordering::SeqCst),
+        1,
+        "the second look agrees with the first"
+    );
+    assert_eq!(memory.resident.load(Ordering::SeqCst), 2_000 * MIB);
+
+    // The process's own work after the burst touches 500 MiB again.
+    memory.resident.store(2_500 * MIB, Ordering::SeqCst);
+    tokio::time::sleep(secs(60)).await;
+    assert_eq!(
+        memory.calls.load(Ordering::SeqCst),
+        2,
+        "what grew back is returned at the next look"
+    );
+    assert_eq!(memory.resident.load(Ordering::SeqCst), 1_500 * MIB);
+
+    // 63 MiB more is not worth a call, however long it stands.
+    memory.resident.store(1_563 * MIB, Ordering::SeqCst);
+    tokio::time::sleep(secs(3_600)).await;
+    assert_eq!(
+        memory.calls.load(Ordering::SeqCst),
+        2,
+        "a process at rest is not asked again"
+    );
+    task.abort();
+}
+
+// ---------------------------------------------------------------------------
+// What the task says
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct SharedBuf(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for SharedBuf {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .lock()
+            .expect("log buffer lock")
+            .extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Every line of every level that this thread logs while the guard lives.
+fn capture_logs() -> (
+    Arc<std::sync::Mutex<Vec<u8>>>,
+    (tracing::subscriber::DefaultGuard, tracing::Dispatch),
+) {
+    let buf = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let subscriber = |writer_buf: SharedBuf| {
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .with_writer(move || writer_buf.clone())
+            .finish()
+    };
+    // The anchor and the capture share a subscriber type, with separate
+    // buffers: a thread without a subscriber that registers the call site
+    // first cannot silence the capture.
+    let anchor = tracing::Dispatch::new(subscriber(SharedBuf(Arc::new(std::sync::Mutex::new(
+        Vec::new(),
+    )))));
+    let guard = tracing::subscriber::set_default(subscriber(SharedBuf(Arc::clone(&buf))));
+    (buf, (guard, anchor))
+}
+
+fn captured(buf: &Arc<std::sync::Mutex<Vec<u8>>>) -> String {
+    String::from_utf8(buf.lock().expect("log buffer lock").clone()).expect("captured logs are utf8")
+}
+
+/// SAID SOON AFTER THE START, WHATEVER THE PERIOD. A host that sets a period
+/// of an hour reads that the idle memory return is on a few seconds after
+/// its start, at INFO and once, and not at the first look an hour later.
+#[tokio::test(start_paused = true)]
+async fn the_task_says_that_it_is_on_soon_after_its_start_whatever_the_period() {
+    let (logged, _capture) = capture_logs();
+    let looks = Arc::new(AtomicUsize::new(0));
+    let task = tokio::spawn(run(
+        IdleMemoryReturn {
+            period: secs(3_600),
+        },
+        {
+            let looks = Arc::clone(&looks);
+            move || {
+                looks.fetch_add(1, Ordering::SeqCst);
+                look([("alpha", standing(1, 1))])
+            }
+        },
+        Arc::new(CountingMemory::default()) as Arc<dyn ReturnFreeMemory>,
+    ));
+
+    tokio::time::sleep(ANNOUNCE_AFTER - secs(1)).await;
+    assert_eq!(
+        captured(&logged),
+        "",
+        "nothing is said before a host can have installed its log subscriber"
+    );
+    tokio::time::sleep(secs(2)).await;
+    let said = captured(&logged);
+    assert_eq!(said.lines().count(), 1, "one line: {said}");
+    assert!(said.contains(" INFO "), "{said}");
+    assert!(
+        said.contains("idle memory return is on") && said.contains("period_secs=3600"),
+        "the line says that it is on, and the period: {said}"
+    );
+    assert_eq!(
+        looks.load(Ordering::SeqCst),
+        0,
+        "the first look is one period after the start"
+    );
+
+    tokio::time::sleep(secs(3_600)).await;
+    assert_eq!(looks.load(Ordering::SeqCst), 1);
+    assert_eq!(captured(&logged).lines().count(), 1, "it is said once");
+    task.abort();
+}
+
+/// A RETURN OF 64 MIB OR MORE IS SAID AT INFO, A SMALLER ONE AT DEBUG, so a
+/// host whose returns are small logs the line that says the feature is on
+/// and not one line for every return.
+#[test]
+fn a_notable_return_is_said_at_info_and_a_smaller_one_at_debug() {
+    let (logged, _capture) = capture_logs();
+
+    report(MemoryReturned {
+        bytes: Some(NOTABLE_RETURN_BYTES),
+        resident_after: None,
+        took: Duration::from_millis(213),
+    });
+    report(MemoryReturned {
+        bytes: Some(NOTABLE_RETURN_BYTES - 1),
+        resident_after: None,
+        took: Duration::from_millis(15),
+    });
+    report(MemoryReturned {
+        bytes: None,
+        resident_after: None,
+        took: Duration::from_millis(1),
+    });
+
+    let said = captured(&logged);
+    let lines: Vec<&str> = said.lines().collect();
+    assert_eq!(lines.len(), 3, "one line for each return: {said}");
+    assert!(
+        lines[0].contains(" INFO ")
+            && lines[0].contains("returned_mib=64")
+            && lines[0].contains("took_ms=213"),
+        "{said}"
+    );
+    assert!(
+        lines[1].contains(" DEBUG ")
+            && lines[1].contains("returned_kib=65535")
+            && lines[1].contains("took_ms=15"),
+        "{said}"
+    );
+    assert!(
+        lines[2].contains(" DEBUG ") && lines[2].contains("how much could not be read"),
+        "{said}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // The call
 // ---------------------------------------------------------------------------
@@ -354,6 +723,7 @@ fn the_allocator_is_called_on_glibc_and_nowhere_else() {
             returned,
             MemoryReturned {
                 bytes: None,
+                resident_after: None,
                 took: Duration::ZERO,
             }
         );

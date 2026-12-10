@@ -534,6 +534,95 @@ async fn a_machine_is_listed_from_its_first_registration_until_its_last_handle_i
     assert_eq!(address.strong_count(), 0, "the list kept no machine alive");
 }
 
+/// ONLY A MACHINE'S FIRST REGISTRATION TAKES THE LIST'S LOCK. That lock is
+/// the one lock every machine of a process shares, so a registration must
+/// not queue on it. A machine that was only built has taken it never; its
+/// first registration takes it once; no registration after that takes it,
+/// of a plain session or of one with a runtime loop.
+#[tokio::test]
+async fn only_a_machines_first_registration_takes_the_lists_lock() {
+    let machine = Arc::new(MeerkatMachine::ephemeral());
+    let takes = || machine.shared.idle_pass_membership.list_lock_takes();
+    assert_eq!(takes(), 0, "a machine that was only built took no lock");
+
+    registered(&machine).await;
+    assert_eq!(takes(), 1, "the first registration joins the list");
+    for _ in 0..8 {
+        registered(&machine).await;
+    }
+    registered_with_gated_runs(&machine).await;
+    assert_eq!(takes(), 1, "no later registration takes the list's lock");
+    assert_eq!(listed_times(Arc::as_ptr(&machine.shared)), 1);
+}
+
+/// REGISTRATIONS THAT RACE TO BE THE FIRST TAKE THE LIST'S LOCK ONCE. Many
+/// sessions registered at once on a machine that had none: one of them
+/// joins the list, and the machine is on it once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn registrations_that_race_to_be_the_first_take_the_lists_lock_once() {
+    let machine = Arc::new(MeerkatMachine::ephemeral());
+    let start = Arc::new(tokio::sync::Barrier::new(32));
+    let mut racers = tokio::task::JoinSet::new();
+    for _ in 0..32 {
+        let machine = Arc::clone(&machine);
+        let start = Arc::clone(&start);
+        racers.spawn(async move {
+            start.wait().await;
+            registered(&machine).await;
+        });
+    }
+    tokio::time::timeout(ROW_BOUND, async {
+        while let Some(joined) = racers.join_next().await {
+            joined.expect("a registration that raced");
+        }
+    })
+    .await
+    .expect("every registration ends within the row's bound");
+
+    assert_eq!(machine.shared.idle_pass_membership.list_lock_takes(), 1);
+    assert_eq!(listed_times(Arc::as_ptr(&machine.shared)), 1);
+    assert_eq!(look_at(&machine).await.len(), 32);
+}
+
+/// A MACHINE WITH A WORK AUTHORIZATION HOST REGISTERS AND IS READ LIKE ANY
+/// OTHER. The installation of that host takes the machine's shared state
+/// exclusively, so it must find no handle of the list on it: the machine
+/// joins the list at its first registration, after the installation, and a
+/// look reads its session.
+#[tokio::test]
+async fn a_machine_with_a_work_authorization_host_registers_and_is_read() {
+    let machine = MeerkatMachine::ephemeral();
+    let host = Arc::new(crate::input_authority::tests::TestIngress::isolated(
+        machine.generated_auth_lease_handle(),
+    ));
+    let machine = Arc::new(
+        machine
+            .with_native_work_authorization_host(host)
+            .expect("a machine that was only built takes a work authorization host"),
+    );
+    assert!(
+        !is_listed(Arc::as_ptr(&machine.shared)),
+        "not listed when it is only built"
+    );
+
+    let session_id = registered(&machine).await;
+    assert_eq!(
+        listed_times(Arc::as_ptr(&machine.shared)),
+        1,
+        "listed at its first registration"
+    );
+    let sessions = look_at(&machine).await;
+    assert_eq!(sessions.len(), 1, "{sessions:?}");
+    assert!(!sessions[&session_id].run_in_flight, "{sessions:?}");
+
+    let named = readable_look(process_idle_look).await;
+    assert!(
+        named.keys().any(|key| key.session_id == session_id
+            && key.machine == Arc::as_ptr(&machine.shared).addr()),
+        "the process's look names the governed machine's session"
+    );
+}
+
 /// ONE LOOK FOR THE PROCESS. The process's look names the sessions of every
 /// machine that lives, each under its own machine, and no session of a
 /// machine that is gone.

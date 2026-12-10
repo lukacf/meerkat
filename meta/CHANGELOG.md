@@ -27,6 +27,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   and everything that depends on the held decision stay with the gateway,
   which answers as before. A mapping is still accepted in both places and
   is sent as it is.
+- Python and TypeScript SDKs: a host can observe the gateway's startup
+  phases while `connect()` waits. `MetaBuilder.on_init_progress(handler)`
+  (Python) and `MetaBuilder.onInitProgress(handler)` (TypeScript) call the
+  handler once for each `meta/init_progress` phase the gateway names
+  (`storage`, `owner_publication`, `prepare`, `roster`, `register_owners`,
+  `activate`, `restore`, `schedules`, `serve`, and `cleanup` before a failed
+  settlement). The handler gets an `InitProgress` with the init id and the
+  phase as the gateway sent them, in the gateway's order, and every call
+  happens before `connect()` returns or raises. If the wait ends with
+  `InitOutcomeUnknownError`, the error's last phase is the last one the
+  handler was given. The handler only observes: its return value is ignored,
+  an exception it raises is logged as a warning and dropped, and the
+  gateway, which asks for no answer to a progress notification, never waits
+  for the handler itself. A handler that blocks holds up the host's event
+  loop, which also runs the provider callbacks the gateway makes during
+  startup and notices the host's own init deadline: a callback that arrives
+  meanwhile starts only when the handler returns, and an init that has
+  settled by the time a deadline is noticed late is reported as it settled.
+  A config built without the builder takes the same value as
+  `init_progress_handler` (Python) or `initProgressHandler` (TypeScript).
+  Nothing changes on the wire or in the gateway, which has sent these
+  notifications since Meta 0.9.0; an older gateway that answers `meta/init`
+  once never calls the handler.
 - Forge: `meta-forge`, a terminal command beside `start.sh` in the Forge
   folder, drives a running Forge from the same computer, over SSH too: talk
   to the guide, accept a plan, install an agent team on this computer and
@@ -59,6 +82,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   carries. It reads the same in the activity rail, the logs, the Today story
   and the transcript. A reason the Console does not know still shows the row
   and the skill.
+- Python and TypeScript SDKs: an init deadline (`init_deadline(seconds)`,
+  `initDeadline(ms)`) no longer fails an init that the gateway settled while
+  the host's event loop was busy. The deadline is noticed on the host's
+  loop. A loop held by other work noticed it late, after the settlement had
+  arrived, and `connect()` still raised `InitOutcomeUnknownError` and asked
+  the gateway to shut down. An init that has settled by the time the
+  deadline is noticed is now reported as it settled, `ready` or `failed`. In
+  TypeScript the old behaviour took work that held the thread from an I/O
+  callback or what follows one; work in a timer callback did not show it.
 
 ### Known issues
 

@@ -926,7 +926,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.21",
+        "CARGO_PKG_VERSION": "0.9.22",
         "CARGO_BIN_NAME": "finite_recovery_surfaces",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-rpc",
         "CARGO_BIN_EXE_rkat-rpc": "$(rootpath //crates/meerkat-rpc:rkat_rpc_bin)",

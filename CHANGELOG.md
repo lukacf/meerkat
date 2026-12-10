@@ -370,6 +370,10 @@ them.
   four. The request sent to the model, the measures a
   `Compactor` is given and the observations a host reads are the same byte
   for byte, and no public type or signature changes.
+  Measured on a transcript of about 16,000 rows (92 MB), a turn with one
+  model call took 327 ms where it took 472 ms, and a turn with five model
+  calls and four tool rounds 1509 ms where it took 2017 ms (medians on one
+  shared build machine under load).
 
 - `meerkat-runtime`: mark the recovery fault-injection types
   `RecoveryCandidateObservation` and `RecoveryCandidateHook` with `#[doc(hidden)]`.

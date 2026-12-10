@@ -201,7 +201,7 @@ if let Some(record) = records.first() {
 }
 ```
 
-On main after Meta 0.9.21, a host that decides the memory steward's promotion
+In Meta 0.9.22, a host that decides the memory steward's promotion
 gates reads what waits with
 `runtime.pending_agent_memory_promotions("default")`. Each
 `PendingMemoryPromotion` carries the gate's `pending_id`, the open `gate`
@@ -223,7 +223,7 @@ the runtime was down ends when its restored state is first read, which can be
 before the host has registered anything. A host whose observer is registered
 after a restore therefore reads what ended before it from the gating audit
 (`gating_audit_entries`, `gating_audit_after`), as the stock gateway's start
-does for the memory steward's promotions. On main after Meta 0.9.21, on a
+does for the memory steward's promotions. In Meta 0.9.22, on a
 runtime that keeps its gating state across restarts an observer is told of an
 end once the state that records it is written, in the order the ends were
 decided, and not inside the call that ended the gate.

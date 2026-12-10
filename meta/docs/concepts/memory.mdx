@@ -222,7 +222,7 @@ select as follows:
 | `contextual` (default) | The records that match a word of the query in their tags, title or body, best match first. The words of the query are those of `query_text` and `query_terms`, read as described under this table, without common English stopwords and without words shorter than three characters. A word of five characters or more also matches inside a longer word of the title or body, which counts for less: one such match alone does not select a record. A record that matches no word is left out, however few records there are, and a recall whose query leaves no word (no query, or only stopwords and short words such as `AI`) returns nothing. |
 | `always` | The most recently updated records, newest first, whatever the query. Over more than `max_entries` records it returns the newest `max_entries`, not all of them. |
 
-The word matching below is on main, after 0.9.21. In 0.9.21, contextual
+The word matching below is in 0.9.22. In 0.9.21, contextual
 recall splits words at non-ASCII letters: a query for `blåbär` does not
 use `blåbär` as a single term. This change affects which records match a
 query, not the text stored in those records.
@@ -475,7 +475,7 @@ With or without a limit, a dream writes only into a scope it covers; a create in
 
 ## Promotion gates
 
-On main after Meta 0.9.21, a launch can name who decides its promotion
+In Meta 0.9.22, a launch can name who decides its promotion
 gates and for how long, and a host can read the promotions that wait. The
 `promotion_gate` option, the stdio method named below and its SDK wrappers
 are not available in 0.9.21.
@@ -541,7 +541,7 @@ A gateway that could not read its stored gating state settles nothing either: it
 
 ## Deployment guidance for the distiller and the steward
 
-On main after Meta 0.9.21, a deployment can give the distiller and the
+In Meta 0.9.22, a deployment can give the distiller and the
 memory steward guidance on what belongs in agent memory. The `guidance`
 key of the two stage blocks and the builder options that set it are not
 available in 0.9.21.
@@ -573,7 +573,7 @@ Rust hosts set the same with `MemoryEnginesOptions`: `UnifiedRuntimeBuilder::mem
 
 ## Usage-audit verdicts
 
-On main after Meta 0.9.21, eligible members can list and answer verdicts
+In Meta 0.9.22, eligible members can list and answer verdicts
 on their own records. The member actions, the two stdio RPC methods below
 and their SDK wrappers are not available in 0.9.21.
 

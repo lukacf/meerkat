@@ -1664,7 +1664,7 @@ native generated authority and generic oracle against that previous order,
 including absent operations and the full Rust `u64` upper bound. These finite
 checks establish the stated cases, not all possible runtime histories.
 
-On main after 0.9.21, the non-default `transition-exclusivity-checks` Cargo feature also checks
+In 0.9.22, the non-default `transition-exclusivity-checks` Cargo feature also checks
 generated Rust dispatch when debug assertions are enabled. It is forwarded by
 `meerkat-machine-kernels`, `meerkat-machine-schema`, `meerkat-machine-dsl`,
 `meerkat-runtime`, `meerkat-mob`, and `meerkat-authorization` to the DSL

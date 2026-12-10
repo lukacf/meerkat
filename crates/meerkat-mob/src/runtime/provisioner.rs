@@ -3250,6 +3250,16 @@ pub(crate) mod disposal_reload_test_hooks {
             .push(session.clone());
     }
 
+    /// Whether the refusal [`refuse_next_boundary_reload`] armed for
+    /// `session` is still waiting: the session's disposal has asked for no
+    /// reload at its turn-finalization boundary since.
+    pub(crate) fn boundary_reload_refusal_is_armed(session: &SessionId) -> bool {
+        REFUSED_BOUNDARY_RELOADS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(session)
+    }
+
     pub(super) fn take_boundary_reload_refusal(session: &SessionId) -> bool {
         let mut armed = REFUSED_BOUNDARY_RELOADS
             .lock()

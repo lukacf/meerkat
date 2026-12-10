@@ -2677,8 +2677,8 @@ async fn a_degraded_member_seated_under_another_members_session_is_retired() {
 /// registration while it quiesces the member's runtime. Its turn boundary
 /// then meets the registration that replaced it, which has no runtime owner,
 /// reads the member's binding there and asks for no reload: here a reload
-/// asked for at the boundary is refused, and the retirement answers and
-/// leaves nothing open all the same.
+/// asked for at the boundary would be refused, and the retirement answers,
+/// leaves nothing open and leaves that refusal waiting.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_degraded_member_seated_under_another_members_session_retires_with_no_boundary_reload() {
     use crate::runtime::provisioner::disposal_reload_test_hooks as disposal;
@@ -2700,5 +2700,9 @@ async fn a_degraded_member_seated_under_another_members_session_retires_with_no_
              reload at its turn boundary refused, answered {error:?}"
         );
     }
+    assert!(
+        disposal::boundary_reload_refusal_is_armed(&pair.reporter_session),
+        "the retirement asked for no reload at its turn boundary: the refusal is still waiting"
+    );
     assert_the_seated_member_is_retired(&pair, owner.as_ref(), &standing).await;
 }

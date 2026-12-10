@@ -18,9 +18,10 @@
 //!
 //! The last section replaces the scripted peer with a real member host: one
 //! row lets a placed member's own model call the tool, so the request is
-//! the one the host's forwarding dispatcher writes, and two rows drive the
-//! host alone to hold what a host started without the choice builds and
-//! revives.
+//! the one the host's forwarding dispatcher writes, two rows drive the host
+//! alone to hold what a host started without the choice builds and revives,
+//! and one row holds what the controlling host records when such a host
+//! refuses its revival of a member that was given the tools.
 
 #![cfg(not(target_arch = "wasm32"))]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -1598,6 +1599,129 @@ async fn a_host_started_again_without_the_choice_revives_its_other_members() {
         health_on_host(&supervisor, &fixture, MOB, PLAIN).await,
         Some(true)
     );
+
+    fixture.shutdown().await;
+}
+
+/// The stated limit of the member host's choice, on a host of this release:
+/// the host is started again WITHOUT member work orders while a member that
+/// was given the tools is still placed on it. The controlling host's revival
+/// of that member is refused by the host. The refusal breaks that member
+/// alone: it reads Broken with the refusal as its error, a later wake
+/// answers the recorded refusal, the host has built nothing for it, and the
+/// host's other member still serves a turn.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_revival_the_host_refuses_breaks_that_member_alone() {
+    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
+    const PLAIN: &str = "b3";
+    const PLAIN_PROFILE: &str = "quiet-worker";
+    let fixture = spawn_host_daemon_fixture(
+        HostFixtureOptions::named("orders-revival-host")
+            .with_member_build()
+            .with_member_work_orders(),
+    )
+    .await
+    .expect("the member host starts");
+    let workgraph = host_workgraph();
+    let controlling = create_controlling_mob_with_builder(
+        "orders-revival",
+        configured(workgraph.clone(), Declared::Both),
+    )
+    .await;
+    let report = controlling.bind_fixture(&fixture).await;
+    controlling
+        .spawn_placed(PROFILE, PLACED, &report.host_id)
+        .await
+        .expect("the placed spawn of the member given the tools commits");
+    controlling
+        .spawn_placed(PLAIN_PROFILE, PLAIN, &report.host_id)
+        .await
+        .expect("the placed spawn of the host's other member commits");
+    let row = fixture
+        .host_binding_record(controlling.mob_id.as_ref())
+        .await
+        .materialized
+        .get(PLACED)
+        .cloned()
+        .expect("the host's row of the member given the tools");
+    let session_id = meerkat_core::SessionId::parse(&row.session_id).expect("session id");
+
+    // The host is started again without the option: it does not revive the
+    // member that was given the tools.
+    let fixture = fixture
+        .partition()
+        .await
+        .without_member_work_orders()
+        .restore()
+        .await;
+
+    // The first delivery finds the member gone from its host and drives the
+    // controlling host's revival, which the host refuses. From then on a
+    // wake answers the recorded refusal.
+    let placed = controlling
+        .handle
+        .member(&meerkat_mob::AgentIdentity::from(PLACED))
+        .await
+        .expect("the placed member's handle");
+    let _first = placed
+        .send("are you there?", meerkat_core::HandlingMode::Queue)
+        .await;
+    wait_until("the refused revival to be recorded", || async {
+        matches!(
+            placed
+                .send("again", meerkat_core::HandlingMode::Queue)
+                .await,
+            Err(meerkat_mob::MobError::MemberRestoreFailed { .. })
+        )
+    })
+    .await;
+    let refused = placed
+        .send("once more", meerkat_core::HandlingMode::Queue)
+        .await
+        .expect_err("a Broken member takes no turn");
+    let meerkat_mob::MobError::MemberRestoreFailed { reason, hold, .. } = &refused else {
+        panic!("expected the recorded restore failure, got {refused:?}");
+    };
+    assert!(
+        hold.is_none(),
+        "a host's refusal is no resume hold: {hold:?}"
+    );
+    assert!(
+        reason.contains(&format!("placed revival of '{PLACED}'"))
+            && reason.contains("does not serve them"),
+        "the recorded reason is the host's refusal of the revival: {reason}"
+    );
+
+    let status = controlling
+        .handle
+        .member_status(&meerkat_mob::AgentIdentity::from(PLACED))
+        .await
+        .expect("the member's status");
+    assert_eq!(status.status, meerkat_mob::MobMemberStatus::Broken);
+    let printed = status.error.as_deref().unwrap_or_default();
+    assert!(
+        printed.contains(&format!("placed revival of '{PLACED}'"))
+            && printed.contains("does not serve them"),
+        "the status prints the refusal as the member's error: {printed}"
+    );
+    assert!(
+        !fixture
+            .member_session_service()
+            .has_live_session(&session_id)
+            .await
+            .unwrap_or(false),
+        "the host built nothing for the refused member"
+    );
+
+    // That member alone: the host's other member serves a turn.
+    controlling
+        .handle
+        .member(&meerkat_mob::AgentIdentity::from(PLAIN))
+        .await
+        .expect("the other member's handle")
+        .send("still here?", meerkat_core::HandlingMode::Queue)
+        .await
+        .expect("the host's other member serves a turn");
 
     fixture.shutdown().await;
 }

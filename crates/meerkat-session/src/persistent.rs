@@ -14465,6 +14465,31 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
             .map_err(|err| SessionError::Store(Box::new(err)))
     }
 
+    /// The skills the build of this live session's agent asked for and left
+    /// out, for the surface that answers the first turn after that build
+    /// (see [`EphemeralSessionService::build_skill_resolution_failures`]).
+    /// Empty for a session that is not live.
+    pub async fn build_skill_resolution_failures(
+        &self,
+        id: &SessionId,
+    ) -> Vec<meerkat_core::SkillResolutionFailure> {
+        self.inner.build_skill_resolution_failures(id).await
+    }
+
+    /// [`Self::build_skill_resolution_failures`] for the request whose
+    /// runtime input is `input_id`: the list when the first turn after the
+    /// build applied that input, and empty for every other input (see
+    /// [`EphemeralSessionService::build_skill_resolution_failures_for_input`]).
+    pub async fn build_skill_resolution_failures_for_input(
+        &self,
+        id: &SessionId,
+        input_id: &InputId,
+    ) -> Vec<meerkat_core::SkillResolutionFailure> {
+        self.inner
+            .build_skill_resolution_failures_for_input(id, input_id)
+            .await
+    }
+
     /// Bounded durable event replay used by bridge pagination. Projection
     /// halt checks match `event_log_read_from`; only the row materialization
     /// bound differs.

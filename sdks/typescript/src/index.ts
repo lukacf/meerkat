@@ -274,6 +274,7 @@ export type {
   SystemPromptVersionIdentity,
   SessionToolResult,
   SkillQuarantineDiagnostic,
+  SkillResolutionFailure,
   SkillRuntimeDiagnostics,
   SkillKey,
   SkillRef,

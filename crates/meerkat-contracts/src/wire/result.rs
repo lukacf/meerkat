@@ -3,7 +3,11 @@
 use serde::{Deserialize, Serialize};
 
 use super::WireUsage;
-use meerkat_core::{ExtractionError, RunResult, SchemaWarning, SessionId, TurnTerminalCauseKind};
+use meerkat_core::skills::SkillKey;
+use meerkat_core::{
+    ExtractionError, RunResult, SchemaWarning, SessionId, SkillResolutionFailureReason,
+    TurnTerminalCauseKind,
+};
 
 /// Typed tool-error classification carried on the wire.
 ///
@@ -103,6 +107,76 @@ impl From<RunResult> for WireRunResult {
             skill_diagnostics: r.skill_diagnostics,
             reasoning_effort: r.reasoning_effort,
         }
+    }
+}
+
+/// A skill that a session's build asked for and left out: the skill and why.
+///
+/// These are the two members of the `skill_resolution_failed` event. A
+/// caller that takes a turn's events reads the event; a caller that reads
+/// only the answer reads this.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
+pub struct WireSkillResolutionFailure {
+    /// The skill that was asked for, when the resolution had one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill_key: Option<SkillKey>,
+    /// Why it did not resolve.
+    pub reason: SkillResolutionFailureReason,
+}
+
+impl WireSkillResolutionFailure {
+    /// The failure of `skill_key` for `reason`.
+    pub fn new(skill_key: Option<SkillKey>, reason: SkillResolutionFailureReason) -> Self {
+        Self { skill_key, reason }
+    }
+}
+
+impl From<meerkat_core::SkillResolutionFailure> for WireSkillResolutionFailure {
+    fn from(failure: meerkat_core::SkillResolutionFailure) -> Self {
+        Self::new(failure.skill_key, failure.reason)
+    }
+}
+
+/// What a session create or a turn answers: the run result and, beside it,
+/// the skills the session's build left out.
+///
+/// The run result's members are this object's own members, so an answer
+/// with nothing left out is the JSON of [`WireRunResult`] itself: the list
+/// is written only when it holds something. It is written on the answers of
+/// the first turn after a build, and only to a request that did not take
+/// that turn's events, where the `skill_resolution_failed` event says the
+/// same. Nothing of it is part of the run result or is stored with it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
+pub struct WireRunAnswer {
+    /// The run result, member for member.
+    #[serde(flatten)]
+    pub result: WireRunResult,
+    /// The skills the session's build asked for and left out. The run went
+    /// on without them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skill_resolution_failures: Vec<WireSkillResolutionFailure>,
+}
+
+impl WireRunAnswer {
+    /// The answer of `result` with the skills its session's build left out.
+    pub fn new(
+        result: WireRunResult,
+        skill_resolution_failures: Vec<WireSkillResolutionFailure>,
+    ) -> Self {
+        Self {
+            result,
+            skill_resolution_failures,
+        }
+    }
+}
+
+impl From<WireRunResult> for WireRunAnswer {
+    fn from(result: WireRunResult) -> Self {
+        Self::new(result, Vec::new())
     }
 }
 

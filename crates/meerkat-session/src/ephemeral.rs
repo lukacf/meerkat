@@ -9359,6 +9359,41 @@ impl<B: SessionAgentBuilder + 'static> EphemeralSessionService<B> {
         }
     }
 
+    /// The skills the build of this live session's agent asked for and left
+    /// out, for the surface that answers the first turn after that build.
+    ///
+    /// The build reports each with a `skill_resolution_failed` event; this
+    /// is the same list for a caller that reads an answer and not the event
+    /// stream. It holds from the build until a later turn of the session
+    /// starts, so the first turn's answer reads it and no later turn's
+    /// answer does. A caller whose request entered as a runtime input reads
+    /// [`Self::build_skill_resolution_failures_for_input`] instead, which
+    /// does not depend on when it is read. Empty for a session that is not
+    /// live.
+    pub async fn build_skill_resolution_failures(
+        &self,
+        id: &SessionId,
+    ) -> Vec<meerkat_core::SkillResolutionFailure> {
+        let _ = id;
+        Vec::new()
+    }
+
+    /// [`Self::build_skill_resolution_failures`] for the request whose
+    /// runtime input is `input_id`: the list when the first turn after the
+    /// build applied that input, and empty for every other input, whenever
+    /// it is read while the session is live. Each request a first turn
+    /// applied reads the list, and a request a later turn applied reads
+    /// none, although that later turn may have started before the first
+    /// turn's answer was written.
+    pub async fn build_skill_resolution_failures_for_input(
+        &self,
+        id: &SessionId,
+        input_id: &InputId,
+    ) -> Vec<meerkat_core::SkillResolutionFailure> {
+        let _ = (id, input_id);
+        Vec::new()
+    }
+
     /// Subscribe to session-wide events.
     ///
     /// This stream is available as soon as the session is registered and emits

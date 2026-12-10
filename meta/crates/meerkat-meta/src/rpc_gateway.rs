@@ -33468,12 +33468,46 @@ mod in_flight_drain_tests {
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 mod completed_mob_shutdown_tests {
-    //! The shutdown of a runtime whose mob has completed, and the
-    //! `meta/shutdown` answer the gateway builds from its report.
+    //! The shutdown of a runtime whose mob has completed, alone and after a
+    //! drain of its in-flight turns, and the `meta/shutdown` answer the
+    //! gateway builds from its report. Every mob here has a member, seated
+    //! before the mob completes or shuts down.
 
     use super::*;
 
     use crate::unified_runtime::lifecycle::stop_degrade_tests::empty_runtime;
+
+    /// Seat one member that runs no turn of its own at its spawn: the mob
+    /// has a member, and none of its work is in flight.
+    async fn seat_a_member(runtime: &crate::UnifiedRuntime) {
+        Box::pin(
+            runtime.mob_handle().spawn_spec(
+                meerkat_mob::SpawnMemberSpec::new("worker", "desk")
+                    .with_runtime_mode(meerkat_mob::MobRuntimeMode::TurnDriven),
+            ),
+        )
+        .await
+        .expect("seat a member");
+        assert_eq!(
+            runtime.mob_handle().list_members().await.len(),
+            1,
+            "the mob has its member"
+        );
+    }
+
+    /// Complete the mob of `runtime`: every member is archived before the
+    /// mob is Completed.
+    async fn complete_the_mob(runtime: &crate::UnifiedRuntime) {
+        runtime
+            .mob_handle()
+            .complete()
+            .await
+            .expect("the mob completes");
+        assert_eq!(
+            runtime.mob_handle().status().await.expect("mob status"),
+            meerkat_mob::MobState::Completed
+        );
+    }
 
     /// What a shutdown that attests its cleanup looks like: in its report, at
     /// the mob's actor and on the wire. `actor` watches the mob's actor task
@@ -33505,6 +33539,18 @@ mod completed_mob_shutdown_tests {
             json!({ "shutdown": true, "runtime_cleanup_completed": true }),
             "{of}: the answer both SDK transports take as acknowledged"
         );
+    }
+
+    /// The members a drain of `runtime`'s in-flight turns reports, with a
+    /// window no row here needs: no member has a run in flight.
+    async fn drained_members(runtime: &crate::UnifiedRuntime, of: &str) -> usize {
+        let report = runtime
+            .drain_in_flight_turns(std::time::Instant::now() + std::time::Duration::from_secs(30))
+            .await;
+        match report.outcome {
+            crate::InFlightDrainOutcome::Drained(drained) => drained.members.len(),
+            other => panic!("{of}: the drain did not report drained: {other:?}"),
+        }
     }
 
     /// A runtime over a persistent mob `mob_id` in `dir`, or the refusal of
@@ -33555,6 +33601,7 @@ mod completed_mob_shutdown_tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn the_shutdown_of_a_runtime_whose_mob_runs_attests_its_cleanup() {
         let runtime = empty_runtime("shutdown-of-a-running-mob").await;
+        seat_a_member(&runtime).await;
         let actor = runtime.mob_handle().actor_task_watch();
         assert_eq!(
             runtime.mob_handle().status().await.expect("mob status"),
@@ -33570,24 +33617,52 @@ mod completed_mob_shutdown_tests {
     /// whose mob has completed runs that teardown, waits for the mob's actor
     /// to exit and attests its cleanup, as for a mob it stopped. RED on the
     /// base: the Stop a completed mob refuses is read as a mob that did not
-    /// quiesce, the terminal teardown is skipped and the actor stays, and
-    /// the gateway answers `shutdown: false`, on which both SDK transports
-    /// raise.
+    /// quiesce, the terminal teardown is skipped, and the gateway answers
+    /// `shutdown: false`, on which both SDK transports raise.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_shutdown_of_a_runtime_whose_mob_completed_attests_its_cleanup() {
         let runtime = empty_runtime("shutdown-of-a-completed-mob").await;
+        seat_a_member(&runtime).await;
         let actor = runtime.mob_handle().actor_task_watch();
-        runtime
-            .mob_handle()
-            .complete()
-            .await
-            .expect("the mob completes");
-        assert_eq!(
-            runtime.mob_handle().status().await.expect("mob status"),
-            meerkat_mob::MobState::Completed
-        );
+        complete_the_mob(&runtime).await;
         let report = runtime.shutdown().await;
         assert_attests_cleanup(&report, &actor, "a completed mob");
+    }
+
+    /// A drain of a running mob's in-flight turns stops the mob and reports
+    /// its member, and the shutdown after it attests its cleanup: the
+    /// control for the row below, over the same fixture.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_drained_shutdown_of_a_runtime_whose_mob_runs_attests_its_cleanup() {
+        let runtime = empty_runtime("drained-shutdown-of-a-running-mob").await;
+        seat_a_member(&runtime).await;
+        let actor = runtime.mob_handle().actor_task_watch();
+        assert_eq!(
+            drained_members(&runtime, "a running mob").await,
+            1,
+            "the drain reports the mob's member"
+        );
+        let report = runtime.shutdown().await;
+        assert_attests_cleanup(&report, &actor, "a drained running mob");
+    }
+
+    /// A completed mob has no run in flight, so a drain before its shutdown
+    /// reports that it drained, with no member, and the shutdown after it
+    /// attests its cleanup. RED on the base at the drain: the Stop a
+    /// completed mob refuses is reported as a failed stop.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_drained_shutdown_of_a_runtime_whose_mob_completed_attests_its_cleanup() {
+        let runtime = empty_runtime("drained-shutdown-of-a-completed-mob").await;
+        seat_a_member(&runtime).await;
+        let actor = runtime.mob_handle().actor_task_watch();
+        complete_the_mob(&runtime).await;
+        assert_eq!(
+            drained_members(&runtime, "a completed mob").await,
+            0,
+            "a completed mob has no member left to drain"
+        );
+        let report = runtime.shutdown().await;
+        assert_attests_cleanup(&report, &actor, "a drained completed mob");
     }
 
     /// A stored mob that runs is shut down clean, and a later start over its
@@ -33600,6 +33675,7 @@ mod completed_mob_shutdown_tests {
         let runtime = stored_runtime(dir.path(), mob_id)
             .await
             .expect("the first start");
+        seat_a_member(&runtime).await;
         let actor = runtime.mob_handle().actor_task_watch();
         let report = runtime.shutdown().await;
         assert_attests_cleanup(&report, &actor, "a stored running mob");
@@ -33626,12 +33702,9 @@ mod completed_mob_shutdown_tests {
         let runtime = stored_runtime(dir.path(), mob_id)
             .await
             .expect("the first start");
+        seat_a_member(&runtime).await;
         let actor = runtime.mob_handle().actor_task_watch();
-        runtime
-            .mob_handle()
-            .complete()
-            .await
-            .expect("the mob completes");
+        complete_the_mob(&runtime).await;
         let report = runtime.shutdown().await;
         assert_attests_cleanup(&report, &actor, "a stored completed mob");
         drop(runtime);

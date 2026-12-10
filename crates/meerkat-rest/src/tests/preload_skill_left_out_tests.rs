@@ -4,7 +4,9 @@
 //! session with the skills that do and runs its first turn. The answer names
 //! the skill that was left out in one member beside the run result,
 //! `skill_resolution_failures`; an answer with nothing left out has no such
-//! member, and a later turn's answer does not repeat the report.
+//! member, and a later turn's answer does not repeat the report. The events
+//! of the create's own turn, which `GET /sessions/{id}/events` reads, name
+//! the skill once.
 //!
 //! The rows drive the router in process, composed as the binary composes
 //! it, over a realm document on disk.
@@ -56,14 +58,34 @@ async fn create(state: &AppState, preload_skills: &[&str]) -> Value {
     .await
 }
 
+/// The skills that the events of the turns run so far say were left out, as
+/// a reader of `GET /sessions/{id}/events` gets them. Takes every event the
+/// receiver holds.
+fn skills_left_out_among(turn_events: &mut broadcast::Receiver<SessionEvent>) -> Vec<Value> {
+    let mut left_out = Vec::new();
+    loop {
+        match turn_events.try_recv() {
+            Ok(event) => {
+                if let AgentEvent::SkillResolutionFailed { skill_key, .. } = event.event.payload {
+                    left_out.push(serde_json::to_value(skill_key).expect("a skill key is JSON"));
+                }
+            }
+            Err(broadcast::error::TryRecvError::Lagged(_)) => {}
+            Err(_) => return left_out,
+        }
+    }
+}
+
 /// The create's answer names the preloaded skill that was left out, beside
-/// the result of the run that went on without it. The next turn's answer
-/// says nothing of it.
+/// the result of the run that went on without it, and the events of the
+/// create's own turn name it once. The next turn's answer says nothing of
+/// it, and neither do that turn's events.
 #[tokio::test]
 async fn a_create_names_the_preloaded_skill_it_left_out_in_its_answer() {
     let plugin = Plugin::new();
     let temp = TempDir::new().unwrap();
     let state = state_with_the_plugins_skills(&temp, &plugin).await;
+    let mut turn_events = state.event_tx.subscribe();
 
     let created = create(&state, &["alpha", "gamma"]).await;
     assert_eq!(created["text"], "ok", "the run went on: {created}");
@@ -71,6 +93,11 @@ async fn a_create_names_the_preloaded_skill_it_left_out_in_its_answer() {
         created["skill_resolution_failures"],
         json!([skill_left_out("gamma")]),
         "the answer names the skill that was left out: {created}"
+    );
+    assert_eq!(
+        skills_left_out_among(&mut turn_events),
+        vec![Plugin::key("gamma")],
+        "the events of the create's turn name the skill once"
     );
 
     let session = created["session_id"].as_str().expect("session id");
@@ -87,6 +114,11 @@ async fn a_create_names_the_preloaded_skill_it_left_out_in_its_answer() {
     assert!(
         next.get("skill_resolution_failures").is_none(),
         "a later turn's answer does not repeat the build's report: {next}"
+    );
+    assert_eq!(
+        skills_left_out_among(&mut turn_events),
+        Vec::<Value>::new(),
+        "a later turn's events do not repeat the build's report"
     );
 }
 

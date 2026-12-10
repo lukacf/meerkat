@@ -152,3 +152,24 @@ async def test_a_streamed_call_whose_answer_also_names_the_skill_lists_it_once()
     )
     assert [type(event) for event in events] == [SkillResolutionFailed]
     assert stream.result.skill_resolution_failures == left_out()
+
+
+@pytest.mark.asyncio
+async def test_the_result_lists_what_the_stream_yielded_and_nothing_else() -> None:
+    """An event written after the answer is listed exactly when it was yielded.
+
+    The stream ends at the answer: it yields the events that were queued when
+    it saw the answer and waits for no more.  So an event the server writes
+    after its answer may or may not be yielded, and the result lists it in
+    the one case and not in the other.
+    """
+    events, stream = await streamed(
+        [
+            event_notification("s1", {"type": "text_delta", "delta": "Hi"}, seq=1),
+            response(1, RUN_RESULT),
+            event_notification("s1", FAILED_EVENT, seq=2),
+        ]
+    )
+    yielded = [event for event in events if isinstance(event, SkillResolutionFailed)]
+    assert len(yielded) <= 1
+    assert stream.result.skill_resolution_failures == (left_out() if yielded else None)

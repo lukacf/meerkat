@@ -67,21 +67,33 @@ fn left_out(key: &SkillKey) -> SkillResolutionFailure {
 /// hands the build.
 struct LeavesSkillsOutBuilder {
     left_out: Vec<SkillKey>,
+    /// How many of the agent's first runs end in an error.
+    failing_runs: usize,
 }
 
 impl LeavesSkillsOutBuilder {
     fn leaving_out(names: &[&str]) -> Self {
         Self {
             left_out: names.iter().map(|name| builtin(name)).collect(),
+            failing_runs: 0,
         }
+    }
+
+    /// The agent's first run ends in an error, as a run the model refuses
+    /// does; the runs after it complete.
+    fn whose_first_run_fails(mut self) -> Self {
+        self.failing_runs = 1;
+        self
     }
 }
 
-/// Runs complete at once.
+/// Runs complete at once, after the first `failing_runs` of them, which end
+/// in an error.
 struct ProbeAgent {
     session: meerkat_core::Session,
     identity: SessionLlmIdentity,
     transient_turn_context_state: meerkat_core::TransientTurnContextStateHandle,
+    failing_runs: usize,
 }
 
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
@@ -110,6 +122,7 @@ impl SessionAgentBuilder for LeavesSkillsOutBuilder {
             session: meerkat_core::Session::new(),
             identity: llm_identity(&req.model),
             transient_turn_context_state: meerkat_core::TransientTurnContextStateHandle::new(),
+            failing_runs: self.failing_runs,
         })
     }
 }
@@ -122,6 +135,12 @@ impl SessionAgent for ProbeAgent {
         prompt: ContentInput,
         event_tx: mpsc::Sender<AgentEvent>,
     ) -> Result<RunResult, AgentError> {
+        if self.failing_runs > 0 {
+            self.failing_runs -= 1;
+            return Err(AgentError::InternalError(
+                "the model refused the request".to_string(),
+            ));
+        }
         let session_id = self.session.id().clone();
         let _ = event_tx
             .send(AgentEvent::RunStarted {
@@ -610,6 +629,122 @@ async fn each_input_of_the_first_turn_reads_the_builds_report_and_no_later_input
             .await
             .is_empty(),
         "a session that is not live reports nothing"
+    );
+}
+
+/// A turn that ends without a run result does not use the build's report
+/// up. Its answer is an error and has no place for the list, so the list
+/// stays owed: the first turn that ends with a result answers for the
+/// build, and no later one does. Without this a caller that reads answers
+/// and no events would never learn of a skill left out when its first turn
+/// failed.
+#[tokio::test]
+async fn a_turn_that_ends_without_a_result_leaves_the_builds_report_to_the_next_one() {
+    let service = EphemeralSessionService::new(
+        LeavesSkillsOutBuilder::leaving_out(&["field-notes"]).whose_first_run_fails(),
+        4,
+    );
+    let session_id = service
+        .create_session(create_request(InitialTurnPolicy::Defer, None))
+        .await
+        .expect("create the deferred session")
+        .session_id;
+    let report = vec![left_out(&builtin("field-notes"))];
+    let (failed, answering, later) = (InputId::new(), InputId::new(), InputId::new());
+
+    let (turn_tx, mut turn_rx) = mpsc::channel(64);
+    let mut failing_turn = runtime_turn_request();
+    failing_turn.event_tx = Some(turn_tx);
+    service
+        .apply_runtime_turn(
+            &session_id,
+            RunId::new(),
+            failing_turn,
+            RunApplyBoundary::RunStart,
+            vec![failed.clone()],
+        )
+        .await
+        .expect_err("the first turn ends in an error");
+    assert_eq!(
+        service.build_skill_resolution_failures(&session_id).await,
+        report,
+        "a turn that ended without a result did not use the report up"
+    );
+    assert!(
+        service
+            .build_skill_resolution_failures_for_input(&session_id, &failed)
+            .await
+            .is_empty(),
+        "the failed turn's request has no run result to carry the list"
+    );
+    assert_eq!(
+        reported(&received(&mut turn_rx)),
+        report,
+        "the failed turn's own sink still received the build's report"
+    );
+
+    let (turn_tx, mut turn_rx) = mpsc::channel(64);
+    let mut answering_turn = runtime_turn_request();
+    answering_turn.event_tx = Some(turn_tx);
+    service
+        .apply_runtime_turn(
+            &session_id,
+            RunId::new(),
+            answering_turn,
+            RunApplyBoundary::RunStart,
+            vec![answering.clone()],
+        )
+        .await
+        .expect("the second turn ends with a result");
+    assert!(
+        reported(&received(&mut turn_rx)).is_empty(),
+        "the events were given once, to the first turn that started"
+    );
+    assert_eq!(
+        service
+            .build_skill_resolution_failures_for_input(&session_id, &answering)
+            .await,
+        report,
+        "the first turn that ends with a result answers for the build"
+    );
+    assert_eq!(
+        service.build_skill_resolution_failures(&session_id).await,
+        report,
+        "and a read that names no input answers the list until a later turn starts"
+    );
+
+    service
+        .apply_runtime_turn(
+            &session_id,
+            RunId::new(),
+            runtime_turn_request(),
+            RunApplyBoundary::RunStart,
+            vec![later.clone()],
+        )
+        .await
+        .expect("a later turn runs");
+    assert_eq!(
+        service
+            .build_skill_resolution_failures_for_input(&session_id, &answering)
+            .await,
+        report,
+        "the answering turn's request reads the list whenever it reads"
+    );
+    for (input, which) in [(&failed, "failed"), (&later, "later")] {
+        assert!(
+            service
+                .build_skill_resolution_failures_for_input(&session_id, input)
+                .await
+                .is_empty(),
+            "the {which} turn's request reads no report of the build"
+        );
+    }
+    assert!(
+        service
+            .build_skill_resolution_failures(&session_id)
+            .await
+            .is_empty(),
+        "a later turn's answer reads no report of the build"
     );
 }
 

@@ -27744,6 +27744,87 @@ mod tests {
         );
     }
 
+    /// The durable event log holds the build's report once. The service
+    /// publishes it when the log's projection is in place; the first turn,
+    /// whose own sink receives the same envelope, does not publish it a
+    /// second time.
+    #[tokio::test]
+    async fn the_first_turn_does_not_publish_the_builds_report_a_second_time() {
+        let key = meerkat_core::skills::SkillKey::builtin(
+            meerkat_core::skills::SkillName::parse("field-notes").expect("a skill name"),
+        );
+        let runtime_store: Arc<dyn RuntimeStore> = Arc::new(InMemoryRuntimeStore::new());
+        let event_store = Arc::new(RecordingEventStore::default());
+        let event_store_trait: Arc<dyn EventStore> = event_store.clone();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let service = PersistentSessionService::new(
+            LeavesSkillsOutBuilder {
+                inner: DummyBuilder,
+                left_out: vec![key.clone()],
+            },
+            4,
+            Arc::new(MemoryStore::new()),
+            Arc::clone(&runtime_store),
+            memory_blob_store(),
+        )
+        .with_event_projection(
+            event_store_trait,
+            Arc::new(SessionProjector::new(dir.path().join(".rkat"))),
+        );
+        let report = vec![meerkat_core::SkillResolutionFailure::new(
+            Some(key.clone()),
+            meerkat_core::SkillResolutionFailureReason::NotFound { key },
+        )];
+
+        let session_id = service
+            .create_session(create_request("seed", InitialTurnPolicy::Defer))
+            .await
+            .expect("create the deferred session")
+            .session_id;
+        let (turn_tx, mut turn_rx) = mpsc::channel(64);
+        let mut first_turn = runtime_content_turn_request("go");
+        first_turn.event_tx = Some(turn_tx);
+        service
+            .apply_runtime_turn(
+                &session_id,
+                RunId::new(),
+                first_turn,
+                RunApplyBoundary::RunStart,
+                vec![InputId::new()],
+            )
+            .await
+            .expect("the first turn runs");
+        let mut sink = Vec::new();
+        while let Ok(envelope) = turn_rx.try_recv() {
+            sink.extend(meerkat_core::SkillResolutionFailure::of_event(
+                &envelope.payload,
+            ));
+        }
+        assert_eq!(sink, report, "the first turn's own sink received it once");
+
+        // Shutting the service down closes the projection's input, so the
+        // log is complete once the projection has drained.
+        service.shutdown().await;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            service.event_log_await_projection_drain(&session_id),
+        )
+        .await
+        .expect("the projection drains")
+        .expect("the projection did not fault");
+        let logged = event_store
+            .read_from(&session_id, 1)
+            .await
+            .expect("read the event log")
+            .iter()
+            .filter_map(|stored| meerkat_core::SkillResolutionFailure::of_event(&stored.event))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            logged, report,
+            "the event log holds the build's report once"
+        );
+    }
+
     /// The terminal route is closed at the door and not here. A terminal
     /// whose value makes a row no reader reads back is refused where that
     /// value enters. The store's exact append, which a terminal's publisher

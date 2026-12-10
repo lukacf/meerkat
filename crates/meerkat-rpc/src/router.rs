@@ -15949,6 +15949,72 @@ mod tests {
         }
     }
 
+    /// A deferred create runs no turn: its own answer names the session and
+    /// has no such member. Its first `turn/start` is the first turn after
+    /// the build, so that turn's answer, for a request that took no events,
+    /// names the skill the build left out. The second turn's answer does
+    /// not.
+    #[tokio::test]
+    async fn a_deferred_creates_first_turn_names_the_skill_left_out_and_its_second_does_not() {
+        let plugin = SkillResourcePlugin::new();
+        let (router, _notif_rx, _temp) = test_router_with_the_plugins_skills(&plugin).await;
+
+        let created = skill_resource_call(
+            &router,
+            "session/create",
+            serde_json::json!({
+                "prompt": "seed",
+                "initial_turn": "deferred",
+                "preload_skills": [
+                    SkillResourcePlugin::key("alpha"),
+                    SkillResourcePlugin::key("gamma"),
+                ],
+            }),
+        )
+        .await;
+        assert!(
+            created.get("text").is_none(),
+            "setup: the deferred create ran no turn: {created}"
+        );
+        assert!(
+            created.get("skill_resolution_failures").is_none(),
+            "a create that ran no turn answers no such member: {created}"
+        );
+
+        let first = skill_resource_call(
+            &router,
+            "turn/start",
+            serde_json::json!({
+                "session_id": created["session_id"],
+                "prompt": "hello",
+                "session_events": false,
+            }),
+        )
+        .await;
+        assert_eq!(first["text"], "ok", "the run went on: {first}");
+        assert_eq!(
+            first["skill_resolution_failures"],
+            serde_json::json!([skill_left_out("gamma")]),
+            "the first turn's answer names the skill that was left out: {first}"
+        );
+
+        let second = skill_resource_call(
+            &router,
+            "turn/start",
+            serde_json::json!({
+                "session_id": created["session_id"],
+                "prompt": "again",
+                "session_events": false,
+            }),
+        )
+        .await;
+        assert_eq!(second["text"], "ok");
+        assert!(
+            second.get("skill_resolution_failures").is_none(),
+            "a later turn's answer does not repeat the build's report: {second}"
+        );
+    }
+
     /// A declaration that is wrong without a look at the file system is
     /// refused at the write as invalid params whose typed data names the
     /// configuration key and a reason code, through `config/patch` and

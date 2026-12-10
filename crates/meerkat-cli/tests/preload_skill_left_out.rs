@@ -6,8 +6,9 @@
 //! a self-hosted route. `rkat run --skill NAME` with a name no source has
 //! starts the session without that skill and runs the prompt. The run
 //! succeeds, and it says which skill was left out: once on stderr for the
-//! text output, in the member `skill_resolution_failures` of the JSON
-//! output, and once among the streamed lines of `--stream`.
+//! text and HTML outputs, in the member `skill_resolution_failures` of the
+//! JSON output, and once among the streamed lines of `--stream`. A resumed
+//! run (`rkat run --resume`) says the same of the session it rebuilds.
 
 #![cfg(unix)]
 #![allow(
@@ -75,9 +76,9 @@ fn read_request(socket: &mut TcpStream) -> Option<()> {
     Some(())
 }
 
-/// The loopback provider: answers every chat request with the text "done".
+/// The loopback provider: answers every chat request with the text `reply`.
 /// Returns its port.
-fn start_loopback() -> u16 {
+fn start_loopback(reply: &'static str) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback server");
     let port = listener.local_addr().expect("loopback address").port();
     std::thread::spawn(move || {
@@ -92,7 +93,7 @@ fn start_loopback() -> u16 {
             let chunk = |value: Value| format!("data: {value}\n\n");
             let mut body = String::new();
             body.push_str(&chunk(json!({
-                "choices": [{ "delta": { "content": "done" }, "finish_reason": null }]
+                "choices": [{ "delta": { "content": reply }, "finish_reason": null }]
             })));
             body.push_str(&chunk(
                 json!({ "choices": [{ "delta": {}, "finish_reason": "stop" }] }),
@@ -199,11 +200,9 @@ fn collect(receiver: mpsc::Receiver<Vec<u8>>) -> String {
     .into_owned()
 }
 
-/// `rkat run --skill nonexistent-skill <options> hello` in the loopback
-/// realm, with no provider key in its environment and stdin closed; panics
-/// at the deadline.
-fn run_leaving_a_skill_out(options: &[&str]) -> Finished {
-    let roots = roots(start_loopback());
+/// `rkat run <arguments>` in the loopback realm of `roots`, with no provider
+/// key in its environment and stdin closed; panics at the deadline.
+fn rkat_run(roots: &Roots, arguments: &[&str]) -> Finished {
     let mut command = Command::new(rkat_binary());
     for name in [
         "RKAT_ANTHROPIC_API_KEY",
@@ -232,9 +231,7 @@ fn run_leaving_a_skill_out(options: &[&str]) -> Finished {
         .arg("--user-config-root")
         .arg(&roots.user)
         .args(["run", "-m", MODEL, "--provider", "self-hosted"])
-        .args(["--skill", MISSING])
-        .args(options)
-        .arg("hello")
+        .args(arguments)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -250,7 +247,7 @@ fn run_leaving_a_skill_out(options: &[&str]) -> Finished {
             let _ = child.kill();
             let _ = child.wait();
             panic!(
-                "rkat run {options:?} did not finish within {DEADLINE:?}; stdout:\n{}\nstderr:\n{}",
+                "rkat run {arguments:?} did not finish within {DEADLINE:?}; stdout:\n{}\nstderr:\n{}",
                 collect(stdout),
                 collect(stderr)
             );
@@ -262,6 +259,21 @@ fn run_leaving_a_skill_out(options: &[&str]) -> Finished {
         stdout: collect(stdout),
         stderr: collect(stderr),
     }
+}
+
+/// `rkat run --skill nonexistent-skill <options> hello` in a fresh loopback
+/// realm whose model answers `reply`.
+fn run_leaving_a_skill_out_answering(reply: &'static str, options: &[&str]) -> Finished {
+    let roots = roots(start_loopback(reply));
+    let mut arguments = vec!["--skill", MISSING];
+    arguments.extend_from_slice(options);
+    arguments.push("hello");
+    rkat_run(&roots, &arguments)
+}
+
+/// [`run_leaving_a_skill_out_answering`] with a model that answers "done".
+fn run_leaving_a_skill_out(options: &[&str]) -> Finished {
+    run_leaving_a_skill_out_answering("done", options)
 }
 
 impl Finished {
@@ -342,5 +354,59 @@ fn a_streamed_run_shows_once_which_preloaded_skill_it_left_out() {
         1,
         "the stream names the skill once; stderr:\n{}",
         finished.stderr
+    );
+}
+
+/// The HTML output: the artifact's path on stdout, and one line on stderr
+/// that names the skill that was left out.
+#[test]
+fn an_html_run_says_once_on_stderr_which_preloaded_skill_it_left_out() {
+    let finished = run_leaving_a_skill_out_answering(
+        "<!doctype html><html><body>done</body></html>",
+        &["--output", "html"],
+    );
+    finished.assert_succeeded();
+    assert!(
+        finished.stdout.trim().ends_with(".html"),
+        "the artifact's path is printed; stdout:\n{}\nstderr:\n{}",
+        finished.stdout,
+        finished.stderr
+    );
+    assert_eq!(
+        finished.stderr_lines_naming_the_skill().len(),
+        1,
+        "one line names the skill that was left out; stderr:\n{}",
+        finished.stderr
+    );
+}
+
+/// A resumed run rebuilds its session. A skill it names that no source has
+/// is left out of the rebuilt session, the resumed turn runs, and the run
+/// says which skill it was, as a new run does. The first run, which named
+/// no such skill, printed no such line.
+#[test]
+fn a_resumed_run_says_which_skill_its_rebuild_left_out() {
+    let roots = roots(start_loopback("done"));
+    let first = rkat_run(&roots, &["hello"]);
+    first.assert_succeeded();
+    assert!(
+        first.stderr_lines_naming_the_skill().is_empty(),
+        "setup: the first run left no skill out; stderr:\n{}",
+        first.stderr
+    );
+
+    let resumed = rkat_run(&roots, &["--resume", "last", "--skill", MISSING, "again"]);
+    resumed.assert_succeeded();
+    assert!(
+        resumed.stdout.contains("done"),
+        "the resumed turn's answer is printed; stdout:\n{}\nstderr:\n{}",
+        resumed.stdout,
+        resumed.stderr
+    );
+    assert_eq!(
+        resumed.stderr_lines_naming_the_skill().len(),
+        1,
+        "one line names the skill the rebuild left out; stderr:\n{}",
+        resumed.stderr
     );
 }

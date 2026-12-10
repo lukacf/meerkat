@@ -1,0 +1,88 @@
+{
+  "version": 1,
+  "schema": "GrantAuthorityMachine",
+  "ci": {
+    "requested_profile": "ci",
+    "admission_profile": "ci",
+    "disposition": "optimized",
+    "model_sha256": "e8f6f5c44e2e35a781cbb46be605bc1d2304eda34353f4a1f299260b32208fe2",
+    "config_sha256": "74a0830166ac9451e4f7d2aa643288c0b24a513d839726018abc11870ac101e8",
+    "incoming_companion_sha256": "97200961bce6289bb5298c0b0afe8de059d5b6ba2608fd223f3bc7763669bf1d",
+    "output_companion_sha256": "370b474793c0ba1d7b78b5b689abc26e19e71c901623f24fe336ba527b47e769",
+    "admitted_transitions": {
+      "Configure": [
+        "GrantPrincipalValues",
+        "EvidenceIdValues",
+        "0..2",
+        "GrantAuthorityIncarnationValues"
+      ]
+    },
+    "domain_recipes": {
+      "cfg:EvidenceIdValues": "EvidenceIdValuesCi",
+      "cfg:GrantAuthorityIncarnationValues": "GrantAuthorityIncarnationValuesCi",
+      "cfg:GrantOperationBindingValues": "GrantOperationBindingValuesCi",
+      "cfg:GrantPrincipalValues": "GrantPrincipalValuesCi",
+      "cfg:OriginalWorkRefValues": "OriginalWorkRefValuesCi",
+      "model:EvidenceIdValuesCi": "{\"grant_root\", \"grant_child\"}",
+      "model:GrantAuthorityIncarnationValuesCi": "{\"owner_incarnation\"}",
+      "model:GrantOperationBindingValuesCi": "{\"operation_1\"}",
+      "model:GrantPrincipalValuesCi": "{\"principal_a\", \"principal_b\"}",
+      "model:None": "[tag |-> \"none\", value |-> \"none\"]",
+      "model:OptionGrantOperationBindingValues": "{None} \\cup {Some(x) : x \\in GrantOperationBindingValues}",
+      "model:OptionGrantPrincipalValues": "{None} \\cup {Some(x) : x \\in GrantPrincipalValues}",
+      "model:OptionOriginalWorkRefValues": "{None} \\cup {Some(x) : x \\in OriginalWorkRefValues}",
+      "model:OriginalWorkRefValuesCi": "{\"work_1\"}",
+      "model:Some(v)": "[tag |-> \"some\", value |-> v]"
+    },
+    "binding_orders": {
+      "Configure": [
+        "generation",
+        "root",
+        "namespace",
+        "incarnation"
+      ]
+    }
+  },
+  "deep": {
+    "requested_profile": "deep",
+    "admission_profile": "deep",
+    "disposition": "optimized",
+    "model_sha256": "e8f6f5c44e2e35a781cbb46be605bc1d2304eda34353f4a1f299260b32208fe2",
+    "config_sha256": "c3e35850627b8f82e61ad46824d93f329a66ee5b7f65814343e9fc01a9b1de23",
+    "incoming_companion_sha256": "97200961bce6289bb5298c0b0afe8de059d5b6ba2608fd223f3bc7763669bf1d",
+    "output_companion_sha256": "370b474793c0ba1d7b78b5b689abc26e19e71c901623f24fe336ba527b47e769",
+    "admitted_transitions": {
+      "Configure": [
+        "GrantPrincipalValues",
+        "EvidenceIdValues",
+        "0..2",
+        "GrantAuthorityIncarnationValues"
+      ]
+    },
+    "domain_recipes": {
+      "cfg:EvidenceIdValues": "EvidenceIdValuesDeep",
+      "cfg:GrantAuthorityIncarnationValues": "GrantAuthorityIncarnationValuesDeep",
+      "cfg:GrantOperationBindingValues": "GrantOperationBindingValuesDeep",
+      "cfg:GrantPrincipalValues": "GrantPrincipalValuesDeep",
+      "cfg:OriginalWorkRefValues": "OriginalWorkRefValuesDeep",
+      "model:EvidenceIdValuesDeep": "{\"grant_root\", \"grant_child\"}",
+      "model:GrantAuthorityIncarnationValuesDeep": "{\"owner_incarnation\"}",
+      "model:GrantOperationBindingValuesDeep": "{\"operation_1\"}",
+      "model:GrantPrincipalValuesDeep": "{\"principal_a\", \"principal_b\"}",
+      "model:None": "[tag |-> \"none\", value |-> \"none\"]",
+      "model:OptionGrantOperationBindingValues": "{None} \\cup {Some(x) : x \\in GrantOperationBindingValues}",
+      "model:OptionGrantPrincipalValues": "{None} \\cup {Some(x) : x \\in GrantPrincipalValues}",
+      "model:OptionOriginalWorkRefValues": "{None} \\cup {Some(x) : x \\in OriginalWorkRefValues}",
+      "model:OriginalWorkRefValuesDeep": "{\"work_1\"}",
+      "model:Some(v)": "[tag |-> \"some\", value |-> v]"
+    },
+    "binding_orders": {
+      "Configure": [
+        "generation",
+        "root",
+        "namespace",
+        "incarnation"
+      ]
+    }
+  }
+}

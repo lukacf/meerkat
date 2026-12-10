@@ -65,16 +65,22 @@ fn check_exclusivity_step_environments(job: &serde_json::Value) -> Result<(), St
             continue;
         };
         // The Make sweep and standalone nextest controls inherit the same
-        // matrix group and TLC opt-in. Step env may only relocate Java tmpdir.
+        // matrix group and TLC opt-in. Only the main sweep additionally names
+        // its per-run/per-attempt/per-group failed-input directory.
         if run != "make machine-verify-exclusivity"
             && !run.starts_with("./scripts/repo-cargo nextest run ")
         {
             continue;
         }
         checked += 1;
+        let mut expected = expected.clone();
+        if run == "make machine-verify-exclusivity" {
+            expected["MEERKAT_GUARD_PREFIX_ARTIFACT_DIR"] =
+                "${{ runner.temp }}/guard-prefix-failures-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.group }}".into();
+        }
         if step["env"] != expected {
             return Err(format!(
-                "exclusivity step {:?} must inherit the job environment and only extend JAVA_TOOL_OPTIONS",
+                "exclusivity step {:?} must inherit the job environment with only the exact Java tmpdir and failed-input destination",
                 step["name"]
             ));
         }
@@ -99,7 +105,10 @@ fn exclusivity_environment_contract_rejects_group_and_tlc_overrides() {
             {
                 "name": "Companion sweep",
                 "run": "make machine-verify-exclusivity",
-                "env": {"JAVA_TOOL_OPTIONS": "${{ env.JAVA_TOOL_OPTIONS }} -Djava.io.tmpdir=${{ runner.temp }}"}
+                "env": {
+                    "JAVA_TOOL_OPTIONS": "${{ env.JAVA_TOOL_OPTIONS }} -Djava.io.tmpdir=${{ runner.temp }}",
+                    "MEERKAT_GUARD_PREFIX_ARTIFACT_DIR": "${{ runner.temp }}/guard-prefix-failures-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.group }}"
+                }
             },
             {
                 "name": "Standalone witness controls",
@@ -113,6 +122,7 @@ fn exclusivity_environment_contract_rejects_group_and_tlc_overrides() {
         for (variable, value) in [
             ("MACHINE_EXCLUSIVITY_GROUP", "mob"),
             ("MEERKAT_EXCLUSIVITY_TLC", "0"),
+            ("MEERKAT_GUARD_PREFIX_ARTIFACT_DIR", "/tmp/shared-unscoped"),
         ] {
             let mut mutated = fixture.clone();
             mutated["steps"][step]["env"][variable] = value.into();
@@ -829,6 +839,35 @@ fn machine_authority_classifier_protects_required_gate_owners() {
 }
 
 #[test]
+fn machine_authority_classifier_protects_private_renderer_paths_without_existing_files() {
+    let classifier_path = repository_path("scripts/machine-authority-changed");
+    let fixture = tempfile::tempdir().expect("empty classifier fixture");
+
+    // Classification depends on changed names, including deleted files. Each
+    // positive is the only supplied path, so another owner cannot mask a miss.
+    for (path, expected_code) in [
+        ("crates/xtask/src/private_machine_codegen.rs", 0),
+        ("crates/xtask/src/private_machine_render_tests.rs", 0),
+        ("crates/xtask/src/private_machine_codegen_notes.rs", 1),
+        ("crates/xtask/src/private_machine_render_tests_notes.rs", 1),
+    ] {
+        assert!(!fixture.path().join(path).exists());
+        let output = std::process::Command::new(&classifier_path)
+            .current_dir(fixture.path())
+            .args(["--", path])
+            .output()
+            .unwrap_or_else(|e| panic!("run {}: {e}", classifier_path.display()));
+        assert_eq!(
+            output.status.code(),
+            Some(expected_code),
+            "machine-authority classification for absent `{path}`: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
+}
+
+#[test]
 fn cargo_diagnostic_workflow_preserves_the_full_gate_set() {
     let cargo_yml = workflow_yml_path("cargo.yml");
     let cargo = std::fs::read_to_string(&cargo_yml)
@@ -1340,7 +1379,7 @@ fn nightly_exclusivity_runs_real_controls_with_its_own_budget() {
             1,
             19.25 + 100.0 + 100.0 + 75.0 + 75.0 + 75.0 + 100.0 + 50.0 + 50.0 + 25.0,
         ),
-        ("workgraph", 100, 1, 889.06 + 300.0),
+        ("workgraph", 100, 1, 889.06 + 300.0 + 90.0),
         ("session_document", 80, 1, 709.41 + 145.0 + 10.0),
         ("remaining", 135, 25, 2012.59 + 10.0 + 15.0),
     ];
@@ -1425,6 +1464,25 @@ fn nightly_exclusivity_runs_real_controls_with_its_own_budget() {
         }),
         "the real controls use nextest to reject an empty test selection"
     );
+    let failure_upload = job["steps"]
+        .as_array()
+        .expect("steps")
+        .iter()
+        .find(|step| step["name"].as_str() == Some("Retain failed optimized companion inputs"))
+        .expect("failure artifact upload");
+    assert_eq!(failure_upload["if"].as_str(), Some("${{ failure() }}"));
+    assert_eq!(
+        failure_upload["with"]["path"].as_str(),
+        Some(
+            "${{ runner.temp }}/guard-prefix-failures-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.group }}/"
+        )
+    );
+    assert_eq!(failure_upload["with"]["retention-days"].as_u64(), Some(7));
+    assert_eq!(
+        failure_upload["with"]["if-no-files-found"].as_str(),
+        Some("ignore")
+    );
+    assert!(failure_upload.get("continue-on-error").is_none());
     let delivery_controls = job["steps"]
         .as_array()
         .expect("steps")
@@ -1445,6 +1503,38 @@ fn nightly_exclusivity_runs_real_controls_with_its_own_budget() {
 }
 
 #[test]
+fn guard_prefix_parser_is_in_the_regular_pr_tlc_selftest_lane() {
+    let ci = read_workflow(&workflow_yml_path("ci.yml"));
+    let lane = &ci["jobs"]["tlc-lane-selftest"];
+    assert!(
+        lane.get("if").is_none(),
+        "the PR selftest lane must not be nightly-only"
+    );
+    assert!(
+        lane["steps"]
+            .as_array()
+            .expect("steps")
+            .iter()
+            .any(|step| step["run"].as_str() == Some("make tlc-lane-selftest"))
+    );
+    let makefile = std::fs::read_to_string(repository_path("Makefile")).expect("Makefile");
+    let recipe = makefile
+        .split("tlc-lane-selftest:\n")
+        .nth(1)
+        .expect("selftest target")
+        .split("\n\n")
+        .next()
+        .expect("recipe");
+    assert_eq!(
+        recipe
+            .matches("@python3 scripts/tests/test_exclusivity_guard_prefix.py")
+            .count(),
+        1
+    );
+    assert!(recipe.contains("@bash scripts/tests/xtask_scripts_dogma_gates.sh --lane-rows parts"));
+}
+
+#[test]
 #[cfg(unix)]
 fn exclusivity_make_executes_controls_once_and_preserves_failures() {
     use std::os::unix::fs::PermissionsExt;
@@ -1461,6 +1551,7 @@ fn exclusivity_make_executes_controls_once_and_preserves_failures() {
     let fixture = tempfile::tempdir().expect("fixture");
     let root = fixture.path();
     std::fs::create_dir(root.join("scripts")).expect("scripts");
+    std::fs::create_dir(root.join("scripts/tests")).expect("script tests");
     std::fs::write(root.join("Makefile"), format!(
         "XTASK_BIN := ./xtask\n.PHONY: xtask-build\nxtask-build:;\nmachine-verify-exclusivity: xtask-build\n{recipe}"
     )).expect("recipe fixture");
@@ -1469,6 +1560,14 @@ fn exclusivity_make_executes_controls_once_and_preserves_failures() {
             "scripts/repo-cargo",
             r#"#!/bin/sh
 printf 'cargo %s\n' "$*" >> "$CALLS"
+if [ -n "${MEERKAT_GUARD_PREFIX_CONTROLS:-}" ]; then
+    mkdir -p "$MEERKAT_GUARD_PREFIX_CONTROLS"
+    printf 'exported fixture bytes\n' > "$MEERKAT_GUARD_PREFIX_CONTROLS/fixture.txt"
+fi
+if [ -n "${MEERKAT_GUARD_PERMUTATION_CONTROLS:-}" ]; then
+    mkdir -p "$MEERKAT_GUARD_PERMUTATION_CONTROLS"
+    printf 'exported fixture bytes\n' > "$MEERKAT_GUARD_PERMUTATION_CONTROLS/fixture.txt"
+fi
 if [ -n "$FAIL_CONTROL" ]; then
     case "$*" in *"$FAIL_CONTROL"*) exit 42 ;; esac
 fi
@@ -1492,8 +1591,45 @@ if [ "$FAIL_TLC" = 1 ]; then exit 43; fi
         "process.stdout.write('-p ' + process.argv.at(-1));\n",
     )
     .expect("argument fixture");
+    for path in [
+        "scripts/verify-exclusivity-guard-prefix.py",
+        "scripts/tests/test_exclusivity_guard_prefix.py",
+    ] {
+        std::fs::write(
+            root.join(path),
+            r#"import os
+import pathlib
+import sys
+line = "python " + pathlib.Path(__file__).name + " " + " ".join(sys.argv[1:])
+with open(os.environ["CALLS"], "a") as stream:
+    stream.write(line + "\n")
+failure = os.environ.get("FAIL_CONTROL", "")
+if failure and failure in line:
+    sys.exit(44)
+"#,
+        )
+        .expect("Python fixture");
+    }
     let calls_path = root.join("calls");
+    let roots = || {
+        std::fs::read_dir(root)
+            .expect("fixture roots")
+            .map(|entry| entry.expect("entry").path())
+            .filter(|path| {
+                path.file_name()
+                    .expect("name")
+                    .to_string_lossy()
+                    .starts_with("meerkat-guard-prefix-controls.")
+                    || path
+                        .file_name()
+                        .expect("name")
+                        .to_string_lossy()
+                        .starts_with("meerkat-guard-permutation-controls.")
+            })
+            .collect::<std::collections::BTreeSet<_>>()
+    };
     let run = |group: &str, fail_control: &str, fail_tlc: bool| {
+        let before = roots();
         std::fs::write(&calls_path, "").expect("reset calls");
         let output = Command::new("make")
             .current_dir(root)
@@ -1501,6 +1637,9 @@ if [ "$FAIL_TLC" = 1 ]; then exit 43; fi
                 "machine-verify-exclusivity",
                 &format!("MACHINE_EXCLUSIVITY_GROUP={group}"),
             ])
+            .env("TMPDIR", root)
+            .env_remove("MEERKAT_GUARD_PREFIX_CONTROLS")
+            .env_remove("MEERKAT_GUARD_PERMUTATION_CONTROLS")
             .env("CALLS", &calls_path)
             .env("FAIL_CONTROL", fail_control)
             .env("FAIL_TLC", if fail_tlc { "1" } else { "0" })
@@ -1512,6 +1651,39 @@ if [ "$FAIL_TLC" = 1 ]; then exit 43; fi
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
+        let after = roots();
+        let retained = after.difference(&before).collect::<Vec<_>>();
+        let expected_status = match fail_control {
+            "--lib guard_prefix_controls::" | "--lib guard_permutation_controls::" => Some(42),
+            "--suite guard-prefix" | "--suite guard-permutation" => Some(44),
+            _ => None,
+        };
+        if let Some(status) = expected_status {
+            assert_eq!(
+                retained.len(),
+                1,
+                "failed exporter/verifier must retain its own root"
+            );
+            assert_eq!(
+                std::fs::read_to_string(retained[0].join("exports/fixture.txt"))
+                    .expect("retained fixture"),
+                "exported fixture bytes\n"
+            );
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                stderr.contains(&format!("failed (status {status})")),
+                "{stderr}"
+            );
+            assert!(
+                stderr.contains(retained[0].to_str().expect("retained path")),
+                "{stderr}"
+            );
+        } else {
+            assert!(
+                retained.is_empty(),
+                "successful controls or pre-allocation failure must leave no new root"
+            );
+        }
         std::fs::read_to_string(&calls_path).expect("calls")
     };
     let workflow = read_workflow(&workflow_yml_path("nightly.yml"));
@@ -1520,6 +1692,11 @@ if [ "$FAIL_TLC" = 1 ]; then exit 43; fi
         .expect("groups");
     let mut semantic_calls = 0;
     let mut structural_enum_calls = 0;
+    let mut guard_permutation_exports = 0;
+    let mut guard_permutation_drivers = 0;
+    let mut guard_prefix_exports = 0;
+    let mut guard_prefix_drivers = 0;
+    let mut guard_prefix_parsers = 0;
     let mut oom_calls = 0;
     let mut claim_calls = 0;
     let mut kickoff_calls = 0;
@@ -1554,6 +1731,43 @@ if [ "$FAIL_TLC" = 1 ]; then exit 43; fi
             .count();
         assert_eq!(structural_enums, usize::from(name == "session_document"));
         structural_enum_calls += structural_enums;
+        let guard_exports = calls.matches("--lib guard_prefix_controls::").count();
+        let guard_drivers = calls
+            .matches("python verify-exclusivity-guard-prefix.py --suite guard-prefix ")
+            .count();
+        let guard_parsers = calls
+            .matches("python test_exclusivity_guard_prefix.py ")
+            .count();
+        let expected = usize::from(name == "workgraph");
+        assert_eq!(
+            (guard_exports, guard_drivers, guard_parsers),
+            (expected, expected, expected)
+        );
+        guard_prefix_exports += guard_exports;
+        guard_prefix_drivers += guard_drivers;
+        guard_prefix_parsers += guard_parsers;
+        let permutation_exports = calls.matches("--lib guard_permutation_controls::").count();
+        let permutation_drivers = calls
+            .matches("python verify-exclusivity-guard-prefix.py --suite guard-permutation ")
+            .count();
+        assert_eq!(
+            (permutation_exports, permutation_drivers),
+            (expected, expected)
+        );
+        guard_permutation_exports += permutation_exports;
+        guard_permutation_drivers += permutation_drivers;
+        if name == "workgraph" {
+            let chain = [
+                "--lib workgraph_claim_witness_tlc_controls",
+                "python test_exclusivity_guard_prefix.py ",
+                "--lib guard_prefix_controls::",
+                "python verify-exclusivity-guard-prefix.py --suite guard-prefix ",
+                "--lib guard_permutation_controls::",
+                "python verify-exclusivity-guard-prefix.py --suite guard-permutation ",
+            ];
+            let offsets = chain.map(|marker| calls.find(marker).expect("control in chain"));
+            assert!(offsets.windows(2).all(|pair| pair[0] < pair[1]));
+        }
         let oom = calls
             .matches("--lib exclusivity_tlc_oom_is_a_visible_failure")
             .count();
@@ -1647,9 +1861,39 @@ if [ "$FAIL_TLC" = 1 ]; then exit 43; fi
     assert_eq!(submit_rejection_calls, 1);
     assert_eq!(finite_approval_calls, 1);
     assert_eq!(structural_enum_calls, 1);
+    assert_eq!(
+        (
+            guard_prefix_exports,
+            guard_prefix_drivers,
+            guard_prefix_parsers
+        ),
+        (1, 1, 1)
+    );
+    assert_eq!(
+        (guard_permutation_exports, guard_permutation_drivers),
+        (1, 1)
+    );
     let all = run("", "", false);
     assert!(all.contains("--all"));
-    assert_eq!(all.matches("nextest run").count(), 16);
+    assert_eq!(all.matches("nextest run").count(), 18);
+    for marker in [
+        "--lib guard_prefix_controls::",
+        "--lib guard_permutation_controls::",
+        "python verify-exclusivity-guard-prefix.py --suite guard-prefix ",
+        "python verify-exclusivity-guard-prefix.py --suite guard-permutation ",
+    ] {
+        assert_eq!(all.matches(marker).count(), 1, "no-group control {marker}");
+    }
+    assert_eq!(
+        all.matches("python verify-exclusivity-guard-prefix.py ")
+            .count(),
+        2
+    );
+    assert_eq!(
+        all.matches("python test_exclusivity_guard_prefix.py ")
+            .count(),
+        1
+    );
     run("meerkat", "meerkat_rotation_witness_tlc_controls", false);
     run("meerkat", "recovery_cancellation_tlc_controls", false);
     run("meerkat", "image_terminal_tlc_controls", false);
@@ -1663,13 +1907,37 @@ if [ "$FAIL_TLC" = 1 ]; then exit 43; fi
     run("mob", "mob_member_removal_tlc_controls", false);
     run("mob", "submit_rejection_tlc_controls", false);
     assert!(!run("mob", "", true).contains("nextest run"));
-    run("workgraph", "workgraph_claim_witness_tlc_controls", false);
+    let failed = run("workgraph", "workgraph_claim_witness_tlc_controls", false);
+    assert!(!failed.contains("test_exclusivity_guard_prefix.py"));
+    assert!(!failed.contains("--lib guard_prefix_controls::"));
+    assert!(!failed.contains("verify-exclusivity-guard-prefix.py"));
+    assert!(!failed.contains("--lib guard_permutation_controls::"));
+    assert!(!failed.contains("--suite guard-permutation"));
+    let failed = run("workgraph", "test_exclusivity_guard_prefix.py", false);
+    assert!(!failed.contains("--lib guard_prefix_controls::"));
+    assert!(!failed.contains("verify-exclusivity-guard-prefix.py"));
+    assert!(!failed.contains("--lib guard_permutation_controls::"));
+    assert!(!failed.contains("--suite guard-permutation"));
+    let failed = run("workgraph", "--lib guard_prefix_controls::", false);
+    assert!(!failed.contains("verify-exclusivity-guard-prefix.py"));
+    assert!(!failed.contains("--lib guard_permutation_controls::"));
+    assert!(!failed.contains("--suite guard-permutation"));
+    let failed = run("workgraph", "--suite guard-prefix", false);
+    assert!(!failed.contains("--lib guard_permutation_controls::"));
+    assert!(!failed.contains("--suite guard-permutation"));
+    let failed = run("workgraph", "--lib guard_permutation_controls::", false);
+    assert!(failed.contains("--suite guard-prefix"));
+    assert!(!failed.contains("--suite guard-permutation"));
+    let failed = run("workgraph", "--suite guard-permutation", false);
+    assert!(failed.contains("--lib guard_permutation_controls::"));
+    assert!(failed.contains("--suite guard-prefix"));
     assert!(!run("workgraph", "", true).contains("nextest run"));
     let failed = run("session_document", "artifacts_semantic_model", false);
     assert!(!failed.contains("structural_enum_domains"));
     assert!(!failed.contains("exclusivity_tlc_oom_is_a_visible_failure"));
     let failed = run("session_document", "structural_enum_domains", false);
     assert!(!failed.contains("exclusivity_tlc_oom_is_a_visible_failure"));
+    assert!(!failed.contains("--lib guard_prefix_controls::"));
     run(
         "session_document",
         "exclusivity_tlc_oom_is_a_visible_failure",

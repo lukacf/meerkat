@@ -72,6 +72,10 @@ _GATEWAY_CASES = {
         "test_customizer_tools_are_still_advertised_after_a_restart",
         "test_the_member_callbacks_of_a_gateway_name_its_launch_mob",
     ),
+    "test_customizer_two_mobs_real_gateway.py": (
+        "test_a_launch_mobs_agent_reaches_its_customizer_tool_with_no_second_mob",
+        "test_one_agent_name_in_two_mobs_reaches_only_its_own_mobs_customizer_tool",
+    ),
     "test_decision_presentations_real_gateway.py": (
         "test_a_presentation_given_as_a_mapping_is_recorded_by_the_gateway",
         "test_a_typed_presentation_built_from_the_rendering_is_recorded_by_the_gateway",

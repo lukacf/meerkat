@@ -141,23 +141,12 @@ impl SurfaceScheduleSessionHost for RpcScheduleTargetAdapter {
         };
         // The owner identity is committed metadata, which a running durable
         // run's provisional tail does not change: it reads the committed
-        // snapshot, and an archived session has none.
+        // snapshot.
         let session = runtime
             .service
             .load_committed_session_tolerating_tail(session_id)
             .await
             .map_err(|error| rpc_to_schedule(super::session_error_to_rpc(error)))?;
-        let session = match session {
-            Some(session) => {
-                let archived = runtime
-                    .service
-                    .session_archived_by_authority(session_id, &session)
-                    .await
-                    .map_err(|error| rpc_to_schedule(super::session_error_to_rpc(error)))?;
-                (!archived).then_some(session)
-            }
-            None => None,
-        };
         Ok(recover_mob_member_identity_from_session_target(
             binding,
             session.as_ref(),

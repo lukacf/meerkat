@@ -165,8 +165,9 @@ fn apply(
     // not sent. There the level is judged on a scratch copy and is not
     // applied, with the reason it had before it could be sent: the route
     // cannot express it. A turn that falls back to such a model therefore
-    // sends the retry without the level; the turns that follow are judged
-    // on the route the target's client observes.
+    // sends the retry itself without the level; the requests that follow on
+    // the target, in the same turn and in later ones, are judged on the
+    // route the target's client observes.
     if route.is_none() && needs_observed_route(provider, level) {
         use ReasoningEffortRefusalReason as Refusal;
         let mut scratch = params.clone();

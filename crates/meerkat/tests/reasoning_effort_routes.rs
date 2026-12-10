@@ -40,6 +40,7 @@ use axum::{
 use meerkat::{
     AgentBuilder, AgentFactory, AgentToolDispatcher, BuildAgentError, DynAgent, ToolDef, ToolError,
 };
+use meerkat_core::error::{LlmProviderErrorKind, LlmProviderErrorRetryability};
 use meerkat_core::event::AgentErrorReason;
 use meerkat_core::lifecycle::run_primitive::{
     AnthropicProviderTag, AnthropicThinkingConfig, ProviderParamsOverride, ProviderTag,
@@ -53,6 +54,7 @@ use meerkat_core::{
     ReasoningEffortDecidedBy, ReasoningEffortRefusal, ReasoningEffortRefusalReason,
     ReasoningEffortResolution, ReasoningFactsSource, ReasoningLevelFacts, ReasoningRoute,
     ReasoningRouteObservation, RetryPolicy, Session, ToolCallView, ToolDispatchOutcome, ToolResult,
+    TurnErrorMetadata, TurnTerminalCauseKind,
 };
 use meerkat_llm_core::{
     LlmClient, LlmError, LlmReplayProjection, LlmRequest, LlmStream, PreparedLlmRequest,
@@ -92,6 +94,9 @@ struct Recorded {
 #[derive(Clone)]
 struct StubState {
     script: Arc<Vec<Reply>>,
+    /// An HTTP status and a JSON body to answer every request with, in
+    /// place of the script.
+    refusal: Option<(StatusCode, &'static str)>,
     recorded: Arc<Mutex<Vec<Recorded>>>,
 }
 
@@ -105,9 +110,20 @@ impl Stub {
     /// Serve `script` in order (the last reply repeats) on every provider
     /// API path, recording each request's path and body.
     async fn spawn(script: &[Reply]) -> Self {
+        Self::serve_with(script, None).await
+    }
+
+    /// Answer every request on a provider API path with `status` and the
+    /// JSON `body`, recording each request's path and body.
+    async fn spawn_refusing(status: StatusCode, body: &'static str) -> Self {
+        Self::serve_with(&[], Some((status, body))).await
+    }
+
+    async fn serve_with(script: &[Reply], refusal: Option<(StatusCode, &'static str)>) -> Self {
         let recorded = Arc::new(Mutex::new(Vec::new()));
         let app = Router::new().fallback(serve).with_state(StubState {
             script: Arc::new(script.to_vec()),
+            refusal,
             recorded: Arc::clone(&recorded),
         });
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind stub");
@@ -159,6 +175,9 @@ async fn serve(State(state): State<StubState>, uri: Uri, body: String) -> Respon
         recorded.push(Recorded { path, body });
         recorded.len() - 1
     };
+    if let Some((status, body)) = state.refusal {
+        return (status, [("content-type", "application/json")], body).into_response();
+    }
     let reply = state
         .script
         .get(index)
@@ -1831,6 +1850,154 @@ async fn gemini_4_hydrogen_refuses_xhigh_on_code_assist_at_the_build() {
         0,
         "a build sends nothing: {:?}",
         stub.recorded()
+    );
+}
+
+/// What a caller sees if Vertex AI does not take the level. The catalog row
+/// of Gemini 4 Hydrogen follows Google Cloud's model page, which names XHIGH
+/// for the model; the list of the field's values in Google Cloud's API
+/// reference does not name it, and no live request has confirmed the level
+/// on that route. If the route answers a request at `xhigh` with an HTTP 400,
+/// the run ends with that answer: the turn's failure is `llm_failure`, not
+/// retryable, with the reason `llm_provider_error` of the kind
+/// `invalid_request` and the provider's body as its message (the facts a
+/// surface answers the turn with, `-32010` on JSON-RPC). The request is sent
+/// once although the retry policy of these rows allows two retries, no retry
+/// is announced and no model fallback is tried. The same route answering 503
+/// is sent three times and ends as `retry_exhausted`, so the single request
+/// is the policy's judgement of the 400. Both bodies are hand-written
+/// stand-ins in the shape of Google's error envelope.
+#[tokio::test]
+async fn a_400_from_vertex_ai_at_xhigh_is_an_invalid_request_and_is_not_retried() {
+    const DOCUMENTED: [EffortLevel; 4] = [
+        EffortLevel::Low,
+        EffortLevel::Medium,
+        EffortLevel::High,
+        EffortLevel::Xhigh,
+    ];
+    const REFUSED: &str = concat!(
+        r#"{"error":{"code":400,"message":"Invalid value at "#,
+        r#"'generation_config.thinking_config.thinking_level'.","#,
+        r#""status":"INVALID_ARGUMENT"}}"#
+    );
+    const UNAVAILABLE: &str = concat!(
+        r#"{"error":{"code":503,"message":"The service is currently unavailable.","#,
+        r#""status":"UNAVAILABLE"}}"#
+    );
+    let count = |events: &[AgentEvent], kind: &str| {
+        event_types(events)
+            .iter()
+            .filter(|name| *name == kind)
+            .count()
+    };
+    // The typed failure of the run that just ended: what a surface publishes
+    // as the failed turn's error.
+    let typed_failure = |agent: &mut DynAgent| -> TurnErrorMetadata {
+        agent
+            .take_standalone_terminal_failure_witness()
+            .unwrap_or_else(|error| panic!("the failed run's typed failure projects: {error}"))
+            .unwrap_or_else(|| panic!("a failed run leaves its typed failure"))
+    };
+
+    let stub = Stub::spawn_refusing(StatusCode::BAD_REQUEST, REFUSED).await;
+    let fixture = hydrogen_fixture(GoogleBackendKind::VertexAi, &DOCUMENTED, &stub.base);
+    let mut agent = build(&fixture, Build::level(EffortLevel::Xhigh))
+        .await
+        .unwrap_or_else(|error| panic!("the agent builds at xhigh: {error}"));
+    let (result, events) = run(&mut agent, "Hello.").await;
+    let error = match result {
+        Err(error) => error,
+        Ok(_) => panic!("the run must end with the provider's 400"),
+    };
+    assert!(
+        matches!(
+            error.primary_error(),
+            AgentError::TerminalFailure {
+                cause_kind: TurnTerminalCauseKind::LlmFailure,
+                ..
+            }
+        ),
+        "the run ends as a provider failure, not as exhausted retries: {error:?}"
+    );
+    assert!(
+        error.to_string().contains(REFUSED),
+        "the error carries the provider's body: {error}"
+    );
+    let failure = typed_failure(&mut agent);
+    assert_eq!(
+        failure.kind,
+        TurnTerminalCauseKind::LlmFailure,
+        "{failure:?}"
+    );
+    assert_eq!(failure.retryable, Some(false), "{failure:?}");
+    assert_eq!(failure.provider.as_deref(), Some("gemini"), "{failure:?}");
+    assert_eq!(
+        failure.reason,
+        Some(AgentErrorReason::LlmProviderError {
+            provider_error_kind: LlmProviderErrorKind::InvalidRequest,
+            provider_error_retryability: LlmProviderErrorRetryability::NonRetryable,
+            provider_error: json!({"message": REFUSED}),
+        }),
+        "the reason is the provider's answer, with its body as the message"
+    );
+
+    let recorded = stub.recorded();
+    assert_eq!(recorded.len(), 1, "the request is sent once: {recorded:?}");
+    assert!(recorded[0].path.contains(HYDROGEN), "{}", recorded[0].path);
+    assert_eq!(
+        recorded[0].body["generationConfig"]["thinkingConfig"],
+        json!({"thinkingLevel": "xhigh"}),
+        "{}",
+        recorded[0].body
+    );
+    assert_eq!(
+        request_reports(&events),
+        [fixture.resolution(EffortLevel::Xhigh)],
+        "the run reports the level of the request it sent"
+    );
+    let types = event_types(&events);
+    assert_eq!(
+        count(&events, "retrying"),
+        0,
+        "no retry is announced: {types:?}"
+    );
+    assert!(
+        !types.iter().any(|name| name.starts_with("model_fallback")),
+        "no model fallback: {types:?}"
+    );
+    assert_eq!(
+        count(&events, "run_failed"),
+        1,
+        "the run reports its failure once: {types:?}"
+    );
+
+    // The control: the retry policy is live on this route.
+    let stub = Stub::spawn_refusing(StatusCode::SERVICE_UNAVAILABLE, UNAVAILABLE).await;
+    let fixture = hydrogen_fixture(GoogleBackendKind::VertexAi, &DOCUMENTED, &stub.base);
+    let mut agent = build(&fixture, Build::level(EffortLevel::Xhigh))
+        .await
+        .unwrap_or_else(|error| panic!("the agent builds at xhigh: {error}"));
+    let (result, events) = run(&mut agent, "Hello.").await;
+    if result.is_ok() {
+        panic!("the run must end with the provider's 503");
+    }
+    let failure = typed_failure(&mut agent);
+    assert_eq!(
+        failure.kind,
+        TurnTerminalCauseKind::RetryExhausted,
+        "{failure:?}"
+    );
+    assert_eq!(failure.retryable, Some(true), "{failure:?}");
+    assert_eq!(
+        stub.recorded().len(),
+        3,
+        "one request and the two retries the policy allows"
+    );
+    assert_eq!(
+        count(&events, "retrying"),
+        2,
+        "both retries are announced: {:?}",
+        event_types(&events)
     );
 }
 

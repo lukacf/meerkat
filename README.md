@@ -133,8 +133,9 @@ Both Gemini defaults require paid Gemini API access; on the free tier select
 `gemini-3.8-flash` or `gemini-4-hydrogen` (available from 0.9.15).
 Neon support, from 0.9.18, includes `low`/`medium`/`high`; Meerkat does not
 send Google's `xhigh` for Neon. Hydrogen takes `xhigh` from 0.9.23, through
-`reasoning_effort`, on the Gemini API and Vertex AI. Argon and Hydrogen remain
-explicitly selectable.
+`reasoning_effort`, on the Gemini API and on Vertex AI (for Vertex AI:
+documented for the model on Google Cloud's model page; not confirmed by a
+live request). Argon and Hydrogen remain explicitly selectable.
 Catalog support does not guarantee access for an API organization or through
 Azure, Copilot or custom backends, so select an available model explicitly
 when needed:

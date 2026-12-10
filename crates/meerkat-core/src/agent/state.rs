@@ -39308,7 +39308,9 @@ mod tests {
         /// candidates carry `session_level` when the session holds a level.
         /// Like a stock fallback client it answers `reasoning_route()` for its
         /// active candidate only, and it records every request with the params
-        /// it is handed.
+        /// it is handed. With `tool_round` set, the backup answers its first
+        /// request with one call of `shell`, so the turn that fell back makes
+        /// one more request on the target.
         struct PreferenceFallbackClient {
             registry: Arc<crate::ModelRegistry>,
             backup_provider: crate::Provider,
@@ -39316,6 +39318,8 @@ mod tests {
             active: std::sync::atomic::AtomicUsize,
             primary_route: crate::ReasoningRouteObservation,
             backup_route: Option<crate::ReasoningRouteObservation>,
+            tool_round: std::sync::atomic::AtomicBool,
+            backup_answers: std::sync::atomic::AtomicUsize,
             served: Mutex<Vec<(&'static str, Option<LeveledParams>)>>,
         }
 
@@ -39415,6 +39419,8 @@ mod tests {
                         &[session_level.unwrap_or(EffortLevel::Low)],
                     ),
                     backup_route,
+                    tool_round: std::sync::atomic::AtomicBool::new(false),
+                    backup_answers: std::sync::atomic::AtomicUsize::new(0),
                     served: Mutex::new(Vec::new()),
                 })
             }
@@ -39500,6 +39506,22 @@ mod tests {
                             serde_json::json!({"message": "busy"}),
                         )),
                         "mock overloaded",
+                    ));
+                }
+                let answered = self
+                    .backup_answers
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if answered == 0 && self.tool_round.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Ok(crate::LlmStreamResult::new(
+                        vec![AssistantBlock::ToolUse {
+                            id: "call-after-fallback".to_string(),
+                            name: "shell".into(),
+                            args: serde_json::value::RawValue::from_string("{}".to_string())
+                                .unwrap(),
+                            meta: None,
+                        }],
+                        StopReason::ToolUse,
+                        normalized_test_usage(self, Usage::default()),
                     ));
                 }
                 Ok(crate::LlmStreamResult::new(
@@ -39733,8 +39755,10 @@ mod tests {
         /// target's client observes: on the Gemini API and on Vertex AI it
         /// applies the level and the target is handed it, on the others it
         /// does not. A turn that prefers `xhigh` and falls back to such a
-        /// model therefore sends the retry without the level, and `xhigh`
-        /// from the next turn.
+        /// model therefore sends the retry itself without the level; the
+        /// requests that follow on the target, in later turns (this row) and
+        /// in the same turn (the row below), are judged on the target's own
+        /// route.
         ///
         /// For the Gemini API and Vertex AI this pins THIS RELEASE'S outcome,
         /// which is known to disagree with the next turn: the attempt sends
@@ -39893,6 +39917,108 @@ mod tests {
                         next_turn.and_then(|params| params.provider_tag.as_ref()),
                         None,
                         "{label}: the next turn is handed nothing that names a level"
+                    );
+                }
+            }
+        }
+
+        /// A request that follows the fallback attempt in the same turn is no
+        /// fallback attempt: it is prepared like every request of a turn, so
+        /// its preference is judged on the route the target's client
+        /// observes. Here the target answers the attempt with a tool call,
+        /// and the turn makes one more request on the target. The attempt
+        /// itself is handed nothing that names a level; the request after
+        /// the tool round is handed `xhigh` on the Gemini API and nothing on
+        /// Code Assist. So the level goes out from the next request on the
+        /// target, which is in the same turn whenever the turn has a tool
+        /// round.
+        #[tokio::test]
+        async fn a_request_after_a_fallback_attempt_in_the_same_turn_follows_the_targets_route() {
+            use crate::lifecycle::run_primitive::{
+                GeminiProviderTag, GeminiResolvedThinkingLevel, ReasoningLoweringOutcome,
+                ReasoningNotAppliedReason,
+            };
+            use crate::model_profile::capabilities::EffortLevel;
+            use crate::provider_matrix::GoogleBackendKind;
+
+            let applied = ReasoningLoweringOutcome::Applied(EffortLevel::Xhigh);
+            let not_applied =
+                ReasoningLoweringOutcome::NotApplied(ReasoningNotAppliedReason::UnsupportedLevel);
+            let request_local = GeminiProviderTag {
+                resolved_thinking_level: Some(GeminiResolvedThinkingLevel::Xhigh),
+                ..Default::default()
+            };
+
+            for (label, kind, takes_it) in [
+                ("the Gemini API", GoogleBackendKind::GoogleGenAi, true),
+                ("Code Assist", GoogleBackendKind::GoogleCodeAssist, false),
+            ] {
+                let client = PreferenceFallbackClient::new(
+                    crate::Provider::Gemini,
+                    GEMINI_LOW_TO_XHIGH,
+                    Some(google_generate_content_route(kind)),
+                    None,
+                );
+                client
+                    .tool_round
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                let run = run_preference_fallback(&client, EffortLevel::Xhigh).await;
+
+                // One turn, three requests: the origin, the fallback attempt,
+                // and the request after the tool round.
+                assert_eq!(
+                    leveled_preference_reports(&run.tapped),
+                    vec![
+                        (true, None, Some("primary".to_string()), Some(not_applied)),
+                        (
+                            false,
+                            Some(1),
+                            Some(PREFERENCE_BACKUP.to_string()),
+                            Some(not_applied)
+                        ),
+                        (
+                            true,
+                            None,
+                            Some(PREFERENCE_BACKUP.to_string()),
+                            Some(if takes_it { applied } else { not_applied })
+                        ),
+                    ],
+                    "{label}: the attempt does not apply the level; the next request of the \
+                     same turn is judged on the route the target's client observes"
+                );
+                assert_eq!(
+                    run.served
+                        .iter()
+                        .map(|(model, _)| *model)
+                        .collect::<Vec<_>>(),
+                    vec![
+                        "primary",
+                        PREFERENCE_BACKUP,
+                        PREFERENCE_BACKUP,
+                        PREFERENCE_BACKUP
+                    ],
+                    "{label}: three requests in the fallback turn, one in the next"
+                );
+                assert_eq!(
+                    run.served[1]
+                        .1
+                        .as_ref()
+                        .and_then(|params| params.provider_tag.as_ref()),
+                    None,
+                    "{label}: the fallback attempt is handed nothing that names a level"
+                );
+                let after_the_tool_round = run.served[2].1.as_ref();
+                if takes_it {
+                    assert_eq!(
+                        served_gemini_tag(after_the_tool_round),
+                        Some(&request_local),
+                        "{label}: the request after the tool round carries the level"
+                    );
+                } else {
+                    assert_eq!(
+                        after_the_tool_round.and_then(|params| params.provider_tag.as_ref()),
+                        None,
+                        "{label}: the request after the tool round names no level"
                     );
                 }
             }

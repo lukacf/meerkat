@@ -239,6 +239,20 @@ pub const CAPABILITIES: &[ModelCapabilities] = &[
     //     page names the platform by its current name, "Gemini platform":
     //     the words "Vertex AI" are not in its text, and it names no API
     //     host.
+    //   - Google Cloud API reference for the request, read 2026-12-10 (the
+    //     page states "Last updated 2026-12-09 UTC"):
+    //     https://docs.cloud.google.com/gemini-enterprise-agent-platform/reference/models/inference
+    //     (the field `thinkingLevel`: "Supported values are MINIMAL (not
+    //      supported on Gemini 4 models), LOW, MEDIUM, and HIGH (support
+    //      varies by model)."; the page does not name XHIGH anywhere; its
+    //      examples name `aiplatform.googleapis.com`.)
+    //     The two Google Cloud pages do not agree: the model page names
+    //     XHIGH for this model, the reference's list of the field's values
+    //     does not. The row follows the model page, the page of this model
+    //     on that platform. No live request has confirmed the level on
+    //     Vertex AI. If Google Cloud does not take it, the request is
+    //     answered with an HTTP 400, which ends the run as a provider error
+    //     of the kind `invalid_request` and is not retried.
     //
     // The row is the Argon row under its own identity, with a fourth
     // thinking level. Two more things differ from Argon and Carbon and are
@@ -252,12 +266,15 @@ pub const CAPABILITIES: &[ModelCapabilities] = &[
     // provider tag's thinking level. `xhigh` is not: a tag that names it
     // does not parse, and the tag's parameter schema does not list it. It is
     // asked for with the provider-neutral reasoning effort, which sends it
-    // as `thinkingLevel: "xhigh"` on the backends Google documents it for:
-    // the Gemini API (the developer pages above) and Vertex AI (the Google
-    // Cloud page above). On the Code Assist backend, for which Google
-    // publishes no thinking levels, and on Copilot, `xhigh` stays refused as
-    // an unsupported level. `minimal`, which the guide does not list for the
-    // model, is refused locally by the rule that reads the row's levels.
+    // as `thinkingLevel: "xhigh"` on the Gemini API (the developer pages
+    // above document it) and on Vertex AI (the Google Cloud model page above
+    // documents it; see the note there on the API reference). On the Code
+    // Assist backend, for which Google publishes no thinking levels, `xhigh`
+    // stays refused as an unsupported level. On Copilot it is never sent:
+    // the account's entry for the model states the levels there, not this
+    // row, and the chat route has no value for it. `minimal`, which the
+    // guide does not list for the model, is refused locally by the rule that
+    // reads the row's levels.
     //
     // Thinking budgets are not documented for this model (thinking_level
     // only), as for Argon.

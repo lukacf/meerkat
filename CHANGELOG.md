@@ -78,23 +78,37 @@ them.
   four thinking levels for `gemini-4-hydrogen`: low, medium, high (its
   default) and xhigh. A session, a turn or a mob profile that sets the
   provider-neutral `reasoning_effort` to `xhigh` on that model is now sent
-  with `thinkingLevel: "xhigh"` on the Gemini API and on Vertex AI, the
-  routes Google documents the level for, and the run reports the level as
-  it reports any other. The level is chosen with `reasoning_effort` only, on
-  every surface that takes that setting (CLI, JSON-RPC, REST, MCP, the
-  Python, TypeScript and Web SDKs, mob profiles); `models/catalog` lists it
-  among the model's `reasoning_effort_levels`. The Gemini `provider_tag` is
-  not a way to choose it: its `thinking_level` keeps the values `minimal`,
-  `low`, `medium` and `high`, a tag that names `xhigh` is still rejected
-  when it is read, and the model's parameter schema lists no `xhigh` for
-  the tag. On the Code Assist backend, for which Google publishes no
-  thinking levels, and on GitHub Copilot, `xhigh` on the model stays
-  refused as `unsupported_level` with `low`, `medium` and `high`, and a
-  model fallback skips such a target. A turn reasoning preference of
-  `xhigh` is applied on the same two routes and recorded as not applied
-  elsewhere; a turn that prefers `xhigh` and falls back to
-  `gemini-4-hydrogen` sends the retry without it, and `xhigh` from the next
-  turn. Nothing changes for a session that names no level (it sends no
+  with `thinkingLevel: "xhigh"` on the Gemini API and on Vertex AI, and the
+  run reports the level as it reports any other. For Vertex AI the level is
+  documented for the model on Google Cloud's model page, while the API
+  reference's list of the field's values does not name it, and it is not
+  confirmed by a live request. If Google Cloud does not take the value, it
+  answers the request with an HTTP 400, which ends the turn as a provider
+  error that is not retried (`llm_failure`, `-32010` on JSON-RPC, with the
+  reason `llm_provider_error`, `provider_error_kind` `invalid_request` and
+  Google's message); choosing `high` avoids it. The level is chosen with
+  `reasoning_effort` only, on every surface that takes that setting (CLI,
+  JSON-RPC, REST, MCP, the Python, TypeScript and Web SDKs, mob profiles);
+  `models/catalog` lists it among the model's `reasoning_effort_levels`.
+  The Gemini `provider_tag` is not a way to choose it: its `thinking_level`
+  keeps the values `minimal`, `low`, `medium` and `high`, a tag that names
+  `xhigh` is still rejected when it is read, and the model's parameter
+  schema lists no `xhigh` for the tag. On the Code Assist backend, for
+  which Google publishes no thinking levels, `xhigh` on the model stays
+  refused as `unsupported_level` with `low`, `medium` and `high`. On GitHub
+  Copilot the level is never sent: the refusal's reason and list come from
+  the account's entry for the model, as for every level on that route
+  (`unsupported_level` with the levels the entry states among `low`,
+  `medium` and `high`; `supported_levels_unknown` or
+  `supported_levels_unavailable` when the entry states none or the
+  account's list is not loaded). A model fallback of a session at `xhigh`
+  skips a `gemini-4-hydrogen` target on either of those two routes. A turn
+  reasoning preference of `xhigh` is applied on the Gemini API and on
+  Vertex AI and recorded as not applied elsewhere. A turn that prefers
+  `xhigh` and falls back to `gemini-4-hydrogen` sends the retry itself
+  without it; the requests that follow on the target, in the same turn and
+  in later ones, are judged on the target's own route.
+  Nothing changes for a session that names no level (it sends no
   thinking config, and the model thinks at its default) or for any other
   Gemini model: `gemini-4-neon`, for which Google also documents `xhigh`,
   keeps `low`, `medium` and `high`. For Rust hosts,
@@ -204,12 +218,12 @@ them.
 
 - Rolling back with `xhigh` on Gemini 4 Hydrogen. A session, a mob profile
   or a member spec that holds `gemini-4-hydrogen` with `reasoning_effort`
-  `xhigh` is a form the releases before this one read and refuse: they
-  answer `unsupported_level` with `supported` `low`, `medium` and `high`
-  when such a session is created or resumed and when such a member is
-  built. Nothing stored changes shape, and nothing needs converting: where
-  a rollback must stay possible, set the level of those sessions and
-  profiles to `high`, or clear it, before rolling back.
+  `xhigh` is a form the releases before this one read and refuse: on
+  Google's own routes they answer `unsupported_level` with `supported`
+  `low`, `medium` and `high` when such a session is created or resumed and
+  when such a member is built. Nothing stored changes shape, and nothing
+  needs converting: where a rollback must stay possible, set the level of
+  those sessions and profiles to `high`, or clear it, before rolling back.
 
 ### Known issues
 

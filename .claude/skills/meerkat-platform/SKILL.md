@@ -422,7 +422,9 @@ surface, not the old live-adapter/docs-refresh snapshot:
   Anthropic `claude-opus-5-5`, and Gemini `gemini-4-neon` (default; paid
   Gemini API tiers only; `gemini-4-hydrogen`, in the catalog from 0.9.15, is
   Google's fast Gemini 4 model and is also on the free tier, and from 0.9.23
-  takes `xhigh` through `reasoning_effort` on the Gemini API and Vertex AI;
+  takes `xhigh` through `reasoning_effort` on the Gemini API and on Vertex AI
+  (for Vertex AI: documented for the model on Google Cloud's model page; not
+  confirmed by a live request);
   `gemini-4-neon` has low/medium/high
   thinking (provider default high; Meerkat does not send xhigh for it);
   `gemini-3.8-flash` is the recommended Flash model,

@@ -16,12 +16,14 @@
 //! - [`member_host_that_serves_work_orders`]: the member host declares that
 //!   it serves them.
 //!
-//! The last section replaces the scripted peer with a real member host: one
-//! row lets a placed member's own model call the tool, so the request is
-//! the one the host's forwarding dispatcher writes, two rows drive the host
-//! alone to hold what a host started without the choice builds and revives,
-//! and one row holds what the controlling host records when such a host
-//! refuses its revival of a member that was given the tools.
+//! The last section replaces the scripted peer with a real member host: two
+//! rows let a placed member's own model call the tool, so the request is
+//! the one the host's forwarding dispatcher writes, one row holds that a
+//! retirement removes the member's stored spec from both hosts, two rows
+//! drive the host alone to hold what a host started without the choice
+//! builds and revives, and one row holds what the controlling host records
+//! when such a host refuses its revival of a member that was given the
+//! tools.
 
 #![cfg(not(target_arch = "wasm32"))]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -1501,6 +1503,113 @@ async fn a_member_without_operator_tools_accepts_an_offer_by_its_own_tool_call()
         spec.overlay.work_orders,
         "the work order tools are the controlling host's choice for the placement"
     );
+}
+
+/// Whether `value` names a member `name` at any depth.
+fn names_member(value: &Value, name: &str) -> bool {
+    match value {
+        Value::Object(members) => members
+            .iter()
+            .any(|(key, inner)| key == name || names_member(inner, name)),
+        Value::Array(items) => items.iter().any(|inner| names_member(inner, name)),
+        _ => false,
+    }
+}
+
+/// What an operator does before a host of either side goes back to an
+/// earlier release. A member that was given the work order tools has a spec
+/// that states them, and each host keeps that spec in the member's stored
+/// spawn record: the controlling host in its placed spawn record, the member
+/// host in the member's row of its binding record. An earlier release reads
+/// neither, because its spec refuses a member it does not know. The
+/// member's retirement removes both: the placed spawn record is deleted and
+/// the member host's binding record no longer names `work_orders`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retirement_removes_the_stored_spec_that_states_the_work_order_tools() {
+    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
+    let fixture = spawn_host_daemon_fixture(
+        HostFixtureOptions::named("orders-retired-host")
+            .with_member_build()
+            .with_member_work_orders(),
+    )
+    .await
+    .expect("the member host starts");
+    let workgraph = host_workgraph();
+    let controlling = create_controlling_mob_with_builder("orders-retired", move |builder| {
+        builder
+            .with_workgraph_service(Some(workgraph))
+            .with_placed_member_work_order_tools([PROFILE])
+    })
+    .await;
+    let report = controlling.bind_fixture(&fixture).await;
+    controlling
+        .spawn_placed(PROFILE, PLACED, &report.host_id)
+        .await
+        .expect("the placed spawn commits on the real host");
+
+    let placed_spawn = controlling
+        .storage_metadata
+        .load_placed_spawn(&controlling.mob_id, PLACED)
+        .await
+        .expect("the placed spawn record reads")
+        .expect("the controlling host's placed spawn record of the member");
+    assert!(
+        placed_spawn.spec.overlay.work_orders,
+        "the controlling host's placed spawn record holds the spec that states the tools"
+    );
+    let stored = serde_json::to_value(&placed_spawn).expect("the placed spawn record encodes");
+    assert!(
+        names_member(&stored, "work_orders"),
+        "the placed spawn record names the member as it is stored: {stored}"
+    );
+    let on_host = fixture
+        .host_binding_record(controlling.mob_id.as_ref())
+        .await;
+    assert!(
+        on_host
+            .materialized
+            .get(PLACED)
+            .expect("the member host's row of the placed member")
+            .spec
+            .overlay
+            .work_orders,
+        "the member host's binding record holds the spec that states the tools"
+    );
+    let stored = serde_json::to_value(&on_host).expect("the binding record encodes");
+    assert!(
+        names_member(&stored, "work_orders"),
+        "the member host's binding record names the member as it is stored: {stored}"
+    );
+
+    controlling
+        .handle
+        .retire(meerkat_mob::AgentIdentity::from(PLACED))
+        .await
+        .expect("the placed member retires");
+
+    assert!(
+        controlling
+            .storage_metadata
+            .load_placed_spawn(&controlling.mob_id, PLACED)
+            .await
+            .expect("the placed spawn record reads")
+            .is_none(),
+        "the retirement deletes the controlling host's placed spawn record"
+    );
+    let on_host = fixture
+        .host_binding_record(controlling.mob_id.as_ref())
+        .await;
+    assert!(
+        !on_host.materialized.contains_key(PLACED),
+        "the retirement removes the member host's row of the member"
+    );
+    let stored = serde_json::to_value(&on_host).expect("the binding record encodes");
+    assert!(
+        !names_member(&stored, "work_orders"),
+        "the member host's binding record names the member nowhere after the retirement: {stored}"
+    );
+
+    fixture.shutdown().await;
 }
 
 /// The spec the controlling host writes for a member of a declared profile:

@@ -2,17 +2,38 @@
 #![allow(clippy::expect_used, clippy::panic)]
 
 use super::*;
-use meerkat_machine_codegen::{
-    render_machine_exclusivity_cfg, render_machine_exclusivity_model, render_machine_semantic_model,
+use meerkat_machine_codegen::{TypedMachineArtifacts, render_typed_machine_artifacts};
+use meerkat_machine_schema::{
+    MachineSchema, TlcValue, TypedMachineSchema, TypedSchemaError, identity::FieldId,
 };
-use meerkat_machine_schema::{TlcValue, identity::FieldId};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 const TYPE: &str = "ModelRoutingHandoffRecord";
 const DOMAIN_ALIAS: &str = "RoutingHandoffRecords == ModelRoutingHandoffRecordValues";
 
+// Keep mutable legacy components for the domain mutation controls, then attach
+// the explicit typed profile and validate record metadata at the render boundary.
 fn schema() -> MachineSchema {
-    meerkat_machine_schema::catalog::dsl::dsl_meerkat_machine()
+    let mut components = meerkat_machine_schema::catalog::dsl::dsl_meerkat_machine();
+    components.tlc_model = meerkat_machine_schema::catalog::dsl::dsl_typed_meerkat_machine()
+        .view()
+        .tlc_model
+        .clone();
+    components
+}
+
+fn with_records(schema: MachineSchema) -> Result<TypedMachineSchema, TypedSchemaError> {
+    TypedMachineSchema::try_new(
+        schema,
+        meerkat_machine_schema::catalog::dsl::dsl_typed_meerkat_machine()
+            .record_metadata()
+            .clone(),
+    )
+}
+
+fn rendered(schema: &MachineSchema) -> TypedMachineArtifacts {
+    let typed = with_records(schema.clone()).expect("validated explicit typed fixture");
+    render_typed_machine_artifacts(&typed).expect("actual typed verification bundle")
 }
 
 fn domain(schema: &mut MachineSchema) -> &mut Vec<TlcValue> {
@@ -59,9 +80,10 @@ fn asserted_handoff(phase: &str, family: &str) -> String {
 }
 
 fn deep_profile(schema: &MachineSchema) -> (String, String, String) {
-    let model = render_machine_semantic_model(schema).expect("actual generated model");
-    let companion = render_machine_exclusivity_model(schema).expect("actual generated companion");
-    let deep_cfg = render_machine_exclusivity_cfg(schema, true).expect("actual Deep cfg");
+    let rendered = rendered(schema);
+    let model = rendered.verification.model;
+    let companion = rendered.verification.exclusivity_model;
+    let deep_cfg = rendered.verification.exclusivity_deep_cfg;
     assert_eq!(deep_cfg.matches("  DeepStateConstraint\n").count(), 1);
     // Reuse the established witness builder's exact anchor, then restore its
     // output to the same effective Deep constraint. Every constant/invariant
@@ -179,8 +201,7 @@ fn assert_completed_failure(capture: &TlcCapture, cause: &str) {
     assert!(capture.output.contains(cause), "{}", capture.output);
 }
 
-fn missing(schema: &MachineSchema, coverage: &TlcCoverageSummary) -> BTreeSet<String> {
-    let wrappers = machine_exclusivity_transition_names(schema).expect("wrapper names");
+fn missing(wrappers: &BTreeMap<String, String>, coverage: &TlcCoverageSummary) -> BTreeSet<String> {
     PHASES
         .iter()
         .flat_map(|phase| {
@@ -228,10 +249,10 @@ fn deep_handoff_domain_tlc_controls() {
         return;
     }
     let original = schema();
-    let wrappers = machine_exclusivity_transition_names(&original).expect("wrappers");
+    let wrappers = rendered(&original).transition_names;
     let positive = succeeds("all-31", &original);
     ensure_coverage(&wrappers, &positive).expect("all 31 actions generate checked successors");
-    assert!(missing(&original, &positive).is_empty());
+    assert!(missing(&wrappers, &positive).is_empty());
 
     let mut automatic = original.clone();
     automatic
@@ -242,7 +263,7 @@ fn deep_handoff_domain_tlc_controls() {
         .named_values
         .retain(|name, _| name.as_str() != TYPE);
     let old = succeeds("original-two-values", &automatic);
-    let missing_old = missing(&original, &old);
+    let missing_old = missing(&wrappers, &old);
     assert_eq!(missing_old.len(), 23, "all eight import rows still fire");
     assert!(ensure_coverage(&wrappers, &old).is_err());
 
@@ -264,7 +285,7 @@ fn deep_handoff_domain_tlc_controls() {
         );
         let result = succeeds(name, &changed);
         assert!(ensure_coverage(&wrappers, &result).is_err());
-        assert!(missing(&original, &result).contains("ClaimModelRoutingHandoffImportedRunning"));
+        assert!(missing(&wrappers, &result).contains("ClaimModelRoutingHandoffImportedRunning"));
     }
     let mut impossible = original.clone();
     let claim = domain(&mut impossible)
@@ -285,12 +306,11 @@ fn deep_handoff_domain_tlc_controls() {
             TlcValue::Some(Box::new(TlcValue::String(value.into()))),
         );
     }
-    impossible
-        .validate()
+    with_records(impossible.clone())
         .expect("structural validation does not imply semantic shape validity");
     let invalid = succeeds("claimed-impossible-outcomes", &impossible);
     assert!(ensure_coverage(&wrappers, &invalid).is_err());
-    assert!(missing(&original, &invalid).contains("ClaimModelRoutingHandoffImportedRunning"));
+    assert!(missing(&wrappers, &invalid).contains("ClaimModelRoutingHandoffImportedRunning"));
 
     for (removed_phase, required) in [
         ("Realized", "RealizeModelRoutingHandoffClaimedRunning"),
@@ -300,7 +320,7 @@ fn deep_handoff_domain_tlc_controls() {
         domain(&mut changed).retain(|value| phase(value) != removed_phase);
         let output = succeeds(&format!("missing-{removed_phase}"), &changed);
         assert!(ensure_coverage(&wrappers, &output).is_err());
-        assert!(missing(&original, &output).contains(required));
+        assert!(missing(&wrappers, &output).contains(required));
     }
 
     // Unlike the live-phase omissions above, removing Archived strands a
@@ -376,7 +396,7 @@ fn deep_handoff_domain_tlc_controls() {
         .expect("invariants still pass")
         .expect("coverage");
     assert!(ensure_coverage(&wrappers, &coverage).is_err());
-    assert!(missing(&original, &coverage).contains("ClaimModelRoutingHandoffImportedRunning"));
+    assert!(missing(&wrappers, &coverage).contains("ClaimModelRoutingHandoffImportedRunning"));
 
     let start = model
         .find("ClaimModelRoutingHandoffImportedIdle(request_id, observed, record) ==")

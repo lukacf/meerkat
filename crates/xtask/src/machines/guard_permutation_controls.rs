@@ -3,8 +3,11 @@
 use crate::private_machine_codegen::{
     MachineGuardPrefixAdmission, MachineVerificationArtifacts,
     render_machine_guard_prefix_admission, render_machine_verification_artifacts,
+    render_typed_machine_guard_prefix_admission, render_typed_machine_verification_artifacts,
 };
-use meerkat_machine_schema::catalog::dsl::{dsl_meerkat_machine, dsl_schedule_lifecycle_machine};
+use meerkat_machine_schema::catalog::dsl::{
+    dsl_schedule_lifecycle_machine, dsl_typed_meerkat_machine,
+};
 use meerkat_machine_schema::identity::{FieldId, InputVariantId, MachineId, TransitionId};
 use meerkat_machine_schema::{
     Expr, FieldDisclosure, FieldInit, FieldSchema, Guard, HelperSchema, InputFieldDomain,
@@ -527,24 +530,26 @@ fn export_canonical_profile(
     ] {
         std::fs::write(directory.join(name), bytes).expect("canonical profile input");
     }
-    let (decision, reason, transitions, recipes, orders) = match admission {
+    let (decision, reason, transitions, recipes, orders, dead) = match admission {
         Some(value) => (
             "optimized",
-            "public admission API returned Some for this exact profile",
+            "private admission API returned Some for this exact profile",
             string_lists(&value.transitions),
             json_map(&value.domain_recipes),
             string_lists(&value.binding_orders),
+            string_lists(&value.dead_bindings),
         ),
         None => (
             "fallback",
-            "public admission API returned None for this exact profile",
+            "private admission API returned None for this exact profile",
+            String::new(),
             String::new(),
             String::new(),
             String::new(),
         ),
     };
     let receipt = format!(
-        "{{\"schema\":1,\"evidence_kind\":\"native API preparation, not a runtime JVM sidecar\",\"profile\":{profile:?},\"admission\":{decision:?},\"reason\":{reason:?},\"admitted_transitions\":{{{transitions}}},\"domain_recipes\":{{{recipes}}},\"binding_orders\":{{{orders}}}}}\n"
+        "{{\"schema\":1,\"evidence_kind\":\"native API preparation, not a runtime JVM sidecar\",\"profile\":{profile:?},\"admission\":{decision:?},\"reason\":{reason:?},\"admitted_transitions\":{{{transitions}}},\"domain_recipes\":{{{recipes}}},\"binding_orders\":{{{orders}}},\"dead_bindings\":{{{dead}}}}}\n"
     );
     std::fs::write(directory.join("native-admission.json"), receipt)
         .expect("canonical native admission receipt");
@@ -552,9 +557,10 @@ fn export_canonical_profile(
 
 #[test]
 fn canonical_hotspot_keeps_every_domain_and_original_argument_position() {
-    let schema = dsl_meerkat_machine();
-    let files = render_files(&schema);
-    let admitted = render_machine_guard_prefix_admission(
+    let schema = dsl_typed_meerkat_machine();
+    let files =
+        render_typed_machine_verification_artifacts(&schema).expect("typed canonical files");
+    let admitted = render_typed_machine_guard_prefix_admission(
         &schema,
         &files.model,
         &files.exclusivity_model,
@@ -562,7 +568,8 @@ fn canonical_hotspot_keeps_every_domain_and_original_argument_position() {
     )
     .expect("Deep admission")
     .expect("canonical domains");
-    let arm = schema
+    let view = schema.view();
+    let arm = view
         .transitions
         .iter()
         .find(|arm| arm.name.as_str() == "RecoverInputLifecycleIdle")
@@ -587,7 +594,7 @@ fn canonical_hotspot_keeps_every_domain_and_original_argument_position() {
     );
     assert!(!files.exclusivity_model.contains("GuardPrefix_"));
     export_canonical_profile(&files, "deep", &files.exclusivity_deep_cfg, Some(&admitted));
-    let ci_admission = render_machine_guard_prefix_admission(
+    let ci_admission = render_typed_machine_guard_prefix_admission(
         &schema,
         &files.model,
         &files.exclusivity_model,

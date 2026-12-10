@@ -430,6 +430,9 @@ ci-lanes-selftest-evidence:
 	@node scripts/ci-gate-consistency-selftest.mjs
 	@echo "$(GREEN)Checking that every lane that runs the SDK suites builds and requires their WorkGraph named audiences rows and their skill resources rows...$(NC)"
 	@node scripts/ci-sdk-workgraph-audience-rows-selftest.mjs
+	@echo "$(GREEN)Checking that every Meta SDK test file that reaches a built gateway is a named case or listed with its reason...$(NC)"
+	@$(PYTHON) meta/scripts/verify-sdk-gateway-rows.py --selftest
+	@$(PYTHON) meta/scripts/verify-sdk-gateway-rows.py
 	@echo "$(GREEN)Self-testing the product-scoped CI evidence the release gates read...$(NC)"
 	@node scripts/ci-product-evidence-selftest.mjs
 	@echo "$(GREEN)Self-testing the reasoning effort execution receipt (generator, schemas, row manifest)...$(NC)"
@@ -742,7 +745,7 @@ machine-verify: xtask-build
 
 # Every group validates the whole nightly partition before its model sweep.
 # Generic semantic/enum/record-shape/OOM controls run once in session_document. Generic
-# guard-prefix and permutation controls run once in workgraph for scheduling;
+# guard-prefix, permutation and dead-binding controls run once in workgraph;
 # they are generic controls. With no group, every companion and control runs once.
 machine-verify-exclusivity: xtask-build
 	./scripts/repo-cargo test \
@@ -807,6 +810,25 @@ machine-verify-exclusivity: xtask-build
 			fi; \
 		fi; \
 		[ "$$guard_permutation_status" -eq 0 ] || exit "$$guard_permutation_status"; \
+	fi
+
+	@if [ -z "$(MACHINE_EXCLUSIVITY_GROUP)" ] || [ "$(MACHINE_EXCLUSIVITY_GROUP)" = workgraph ]; then \
+		dead_binding_root=; \
+		dead_binding_root=$$(mktemp -d "$${TMPDIR:-/tmp}/meerkat-dead-binding-controls.XXXXXX") && \
+		MEERKAT_DEAD_BINDING_CONTROLS="$$dead_binding_root/exports" ./scripts/repo-cargo nextest run --no-tests=fail --test-threads=1 \
+			$$(node scripts/core-workspace-args.mjs --tests -p xtask) --features machine-authority \
+			--lib guard_dead_binding_controls:: && \
+		python3 scripts/verify-exclusivity-guard-prefix.py --suite dead-binding \
+			--exports "$$dead_binding_root/exports" --output "$$dead_binding_root/tlc"; \
+		dead_binding_status=$$?; \
+		if [ -n "$${dead_binding_root:-}" ]; then \
+			if [ "$$dead_binding_status" -eq 0 ]; then \
+				rm -rf -- "$$dead_binding_root" || exit $$?; \
+			else \
+				printf 'Dead-binding controls failed (status %s); inputs and results retained at %s\n' "$$dead_binding_status" "$$dead_binding_root" >&2; \
+			fi; \
+		fi; \
+		[ "$$dead_binding_status" -eq 0 ] || exit "$$dead_binding_status"; \
 	fi
 
 	@if [ -z "$(MACHINE_EXCLUSIVITY_GROUP)" ] || [ "$(MACHINE_EXCLUSIVITY_GROUP)" = mob ]; then \

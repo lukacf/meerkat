@@ -10,9 +10,10 @@ const ACTIONS: [&str; 4] = [
 const REQUIRED: &str = "ClassifyRecoveredOperationRecordToldFromRecordDiscardIdle";
 
 fn classifier_profile(schema: &MachineSchema) -> (String, String, String) {
-    let model = render_machine_semantic_model(schema).expect("actual model");
-    let companion = render_machine_exclusivity_model(schema).expect("actual companion");
-    let mut cfg = render_machine_exclusivity_cfg(schema, true).expect("actual Deep cfg");
+    let rendered = rendered(schema);
+    let model = rendered.verification.model;
+    let companion = rendered.verification.exclusivity_model;
+    let mut cfg = rendered.verification.exclusivity_deep_cfg;
     let start = companion.find("\nExclusivityNext ==").expect("next");
     let end = start + 1 + companion[start + 1..].find("\n\n").expect("next end");
     let mut next = String::from(
@@ -96,9 +97,7 @@ fn deep_operation_source_tlc_controls() {
             panic!("source");
         };
         detached.insert(FieldId::parse(field).expect("field"), TlcValue::None);
-        malformed
-            .validate()
-            .expect("structural shape valid; helper governs presence");
+        with_records(malformed.clone()).expect("structural shape valid; helper governs presence");
         let result = run(&format!("sources-missing-{field}"), &malformed);
         assert_completed_failure(&result, "Invariant DeepOperationSourcesValid is violated");
     }

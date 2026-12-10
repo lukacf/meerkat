@@ -1,6 +1,6 @@
 #![allow(clippy::expect_used)]
 
-use meerkat_machine_kernels::generated::meerkat::{
+use meerkat_machine_kernels::generated::meerkat_typed::{
     SessionLlmCapabilitySurface, SessionLlmIdentity, SessionToolVisibilityDelta,
     SessionToolVisibilityState,
 };

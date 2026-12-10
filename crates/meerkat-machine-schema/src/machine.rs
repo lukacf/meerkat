@@ -289,7 +289,10 @@ impl MachineSchema {
             .map(|domain| &domain.domain)
     }
 
-    fn validate_input_field_domains(&self) -> Result<(), MachineSchemaError> {
+    fn validate_input_field_domains(
+        &self,
+        records: &crate::typed::TypedRecordMetadata,
+    ) -> Result<(), MachineSchemaError> {
         let mut seen = std::collections::BTreeSet::new();
         for declaration in &self.input_field_domains {
             let refuse = |reason| MachineSchemaError::InvalidInputFieldDomain {
@@ -362,7 +365,12 @@ impl MachineSchema {
                         return Err(refuse(InputFieldDomainError::EmptyValues));
                     }
                     if let Some(index) = samples.iter().position(|sample| {
-                        !crate::tlc_model::is_value_of_type(sample, &field.ty, &self.named_types)
+                        !crate::tlc_model::is_value_of_type(
+                            sample,
+                            &field.ty,
+                            &self.named_types,
+                            records,
+                        )
                     }) {
                         return Err(refuse(InputFieldDomainError::SampleTypeMismatch { index }));
                     }
@@ -385,6 +393,13 @@ impl MachineSchema {
 
 impl MachineSchema {
     pub fn validate(&self) -> Result<(), MachineSchemaError> {
+        self.validate_with_record_metadata(&crate::typed::TypedRecordMetadata::new())
+    }
+
+    pub(crate) fn validate_with_record_metadata(
+        &self,
+        records: &crate::typed::TypedRecordMetadata,
+    ) -> Result<(), MachineSchemaError> {
         let phase_names = self.state.phase.variants_by_name()?;
         let input_variants = self.inputs.variants_by_name()?;
         let surface_only_inputs = unique_names(
@@ -698,7 +713,7 @@ impl MachineSchema {
             }
         }
 
-        self.validate_input_field_domains()?;
+        self.validate_input_field_domains(records)?;
 
         let transition_names: IndexSet<&str> = self
             .transitions
@@ -728,13 +743,17 @@ impl MachineSchema {
                     name: binding.name.as_str().to_owned(),
                 });
             }
-            validate_named_type_binding_payload(binding)?;
+            if !records.contains_key(&binding.name) {
+                validate_named_type_binding_payload(binding)?;
+            }
         }
         {
             let mut referenced: IndexSet<String> = IndexSet::new();
             collect_named_type_references_machine(self, &mut referenced);
             for binding in &self.named_types {
-                collect_named_type_references_binding(binding, &mut referenced);
+                if !records.contains_key(&binding.name) {
+                    collect_named_type_references_binding(binding, &mut referenced);
+                }
             }
             for name in &referenced {
                 if !seen_bindings.contains(name.as_str()) {
@@ -745,15 +764,6 @@ impl MachineSchema {
         {
             let mut referenced: IndexSet<String> = IndexSet::new();
             collect_enum_type_references_machine(self, &mut referenced);
-            for binding in &self.named_types {
-                if let RustTypeAtom::TypePathStruct { fields, .. } = &binding.rust {
-                    for field in fields {
-                        if let crate::TypePathStructFieldAtom::Typed(ty) = &field.atom {
-                            collect_enum_type_references_type(ty, &mut referenced);
-                        }
-                    }
-                }
-            }
             for name in &referenced {
                 let Some(binding) = self
                     .named_types
@@ -776,7 +786,7 @@ impl MachineSchema {
         validate_string_enum_named_variants_machine(self)?;
         if let Some(model) = &self.tlc_model {
             model
-                .validate(&self.named_types)
+                .validate(&self.named_types, records)
                 .map_err(|reason| MachineSchemaError::InvalidTlcModel { reason })?;
         }
 
@@ -2018,9 +2028,6 @@ fn collect_named_type_references_binding(binding: &NamedTypeBinding, out: &mut I
                     out.insert(name.as_str().to_owned());
                 }
                 crate::TypePathStructFieldAtom::String => {}
-                crate::TypePathStructFieldAtom::Typed(ty) => {
-                    collect_named_type_references_type(ty, out);
-                }
             }
         }
     }

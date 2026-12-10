@@ -1,23 +1,16 @@
 #![allow(clippy::expect_used, clippy::panic)]
 
-use meerkat_machine_schema::catalog::dsl::{dsl_meerkat_machine, meerkat_machine as native};
+use meerkat_machine_schema::catalog::dsl::{
+    dsl_meerkat_machine, dsl_typed_meerkat_machine, meerkat_machine as native,
+};
 use meerkat_machine_schema::identity::{FieldId, NamedTypeId};
 use meerkat_machine_schema::{
-    NamedTypeBinding, RustTypeAtom, TlcValue, TypePathStructField, TypePathStructFieldAtom, TypeRef,
+    NamedTypeBinding, ResolvedNamedTypeBinding, RustTypeAtom, TlcValue, TypeRef,
+    TypedMachineSchema, TypedRecordBinding, TypedRecordField,
 };
 
 fn named(name: &str) -> TypeRef {
     TypeRef::Named(NamedTypeId::parse(name).expect("name"))
-}
-fn field_type(atom: &TypePathStructFieldAtom) -> TypeRef {
-    match atom {
-        TypePathStructFieldAtom::String => TypeRef::String,
-        TypePathStructFieldAtom::Named(name) => TypeRef::Named(name.clone()),
-        TypePathStructFieldAtom::OptionalNamed(name) => {
-            TypeRef::Option(Box::new(TypeRef::Named(name.clone())))
-        }
-        TypePathStructFieldAtom::Typed(ty) => ty.clone(),
-    }
 }
 
 #[test]
@@ -172,8 +165,8 @@ fn session_llm_fields_match_complete_rust_shapes() {
         ("committed_visible_set_changed", TypeRef::Bool),
         ("revision_bumped", TypeRef::Bool),
     ];
-    let schema = dsl_meerkat_machine();
-    schema.validate().expect("complete schema");
+    let schema = dsl_typed_meerkat_machine();
+    schema.validate().expect("complete typed schema");
     for (name, expected) in [
         ("SessionLlmCapabilitySurface", capability),
         ("SessionLlmIdentity", identity),
@@ -181,38 +174,45 @@ fn session_llm_fields_match_complete_rust_shapes() {
         ("SessionToolVisibilityDelta", delta),
     ] {
         let binding = schema
-            .named_type_binding(&NamedTypeId::parse(name).expect("name"))
-            .expect("binding");
-        let RustTypeAtom::TypePathStruct { path, fields } = &binding.rust else {
-            panic!("record");
-        };
+            .record_metadata()
+            .get(&NamedTypeId::parse(name).expect("name"))
+            .expect("record metadata");
+        let path = &binding.path;
+        let fields = &binding.fields;
         assert_eq!(
             path,
             &format!("crate::catalog::dsl::meerkat_machine::{name}")
         );
         let actual: Vec<_> = fields
             .iter()
-            .map(|field| (field.name.as_str(), field_type(&field.atom)))
+            .map(|field| (field.name.as_str(), field.ty.clone()))
             .collect();
         assert_eq!(actual, expected);
     }
-    assert_eq!(
-        schema
-            .named_type_binding(&NamedTypeId::parse("AuthBindingRef").expect("name"))
-            .expect("binding")
-            .rust,
-        RustTypeAtom::String,
+    assert!(
+        schema.view().named_types.iter().any(|binding| {
+            matches!(binding, ResolvedNamedTypeBinding::Legacy(binding)
+            if binding.name.as_str() == "AuthBindingRef" && binding.rust == RustTypeAtom::String)
+        }),
         "uninspected authentication reference remains opaque"
     );
 }
 
 fn accepts(ty: TypeRef, value: TlcValue) -> bool {
+    let typed = dsl_typed_meerkat_machine();
     let mut schema = dsl_meerkat_machine();
-    schema.named_types.push(NamedTypeBinding::type_path_struct(
-        "FieldProbe",
-        "crate::FieldProbe",
-        vec![TypePathStructField::typed("value", ty)],
-    ));
+    schema.tlc_model = typed.view().tlc_model.clone();
+    let mut records = typed.record_metadata().clone();
+    schema
+        .named_types
+        .push(NamedTypeBinding::string("FieldProbe"));
+    records.insert(
+        NamedTypeId::parse("FieldProbe").expect("name"),
+        TypedRecordBinding::new(
+            "crate::FieldProbe",
+            vec![TypedRecordField::new("value", ty)],
+        ),
+    );
     schema
         .tlc_model
         .as_mut()
@@ -227,7 +227,7 @@ fn accepts(ty: TypeRef, value: TlcValue) -> bool {
                     .collect(),
             )],
         );
-    schema.validate().is_ok()
+    TypedMachineSchema::try_new(schema, records).is_ok()
 }
 
 #[test]
@@ -268,7 +268,7 @@ fn typed_fields_validate_values_and_nested_dependencies() {
 
 #[test]
 fn typed_field_identity_roundtrips_nested_type() {
-    let field = TypePathStructField::typed(
+    let field = TypedRecordField::new(
         "witnesses",
         TypeRef::Map(
             Box::new(named("ToolName")),
@@ -277,7 +277,7 @@ fn typed_field_identity_roundtrips_nested_type() {
     );
     let bytes = serde_json::to_vec(&field).expect("serialize");
     assert_eq!(
-        serde_json::from_slice::<TypePathStructField>(&bytes).expect("deserialize"),
+        serde_json::from_slice::<TypedRecordField>(&bytes).expect("deserialize"),
         field
     );
 }

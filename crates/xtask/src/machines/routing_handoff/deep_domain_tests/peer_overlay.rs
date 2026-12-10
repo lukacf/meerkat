@@ -12,9 +12,10 @@ fn overlay_profile(
     kind: Option<&str>,
     wrong_command: bool,
 ) -> (String, String, String) {
-    let model = render_machine_semantic_model(schema).expect("actual model");
-    let companion = render_machine_exclusivity_model(schema).expect("actual companion");
-    let cfg = render_machine_exclusivity_cfg(schema, true).expect("actual Deep cfg");
+    let rendered = rendered(schema);
+    let model = rendered.verification.model;
+    let companion = rendered.verification.exclusivity_model;
+    let cfg = rendered.verification.exclusivity_deep_cfg;
     let start = companion.find("\nExclusivityNext ==").expect("next");
     let end = start + 1 + companion[start + 1..].find("\n\n").expect("next end");
     let mut next = String::from(
@@ -95,12 +96,10 @@ fn missing(coverage: &TlcCoverageSummary) -> Vec<String> {
 #[test]
 fn deep_peer_overlay_profiles_retain_the_actual_endpoint_and_set_domains() {
     let schema = schema();
+    let expected_cfg = rendered(&schema).verification.exclusivity_deep_cfg;
     for kind in ["Wire", "Unwire"] {
         let (_, witness, cfg) = overlay_profile(&schema, Some(kind), false);
-        assert_eq!(
-            cfg,
-            render_machine_exclusivity_cfg(&schema, true).expect("unchanged actual Deep cfg")
-        );
+        assert_eq!(cfg, expected_cfg);
         assert!(cfg.contains("PeerEndpointValues <- PeerEndpointValuesDeep"));
         assert!(cfg.contains("SetOfPeerEndpointValues <- SetOfPeerEndpointValuesDeep"));
         assert_eq!(witness.matches("PeerOverlayPostcondition_").count(), 6);

@@ -2,7 +2,7 @@
 #![allow(clippy::expect_used, clippy::panic)]
 
 use meerkat_machine_schema::TlcValue;
-use meerkat_machine_schema::catalog::dsl::dsl_meerkat_machine;
+use meerkat_machine_schema::catalog::dsl::dsl_typed_meerkat_machine;
 use meerkat_machine_schema::catalog::dsl::meerkat_machine::{
     MeerkatMachineAuthority, MeerkatMachineInput, MeerkatMachineMutator, MeerkatMachineSignal,
     ModelRoutingHandoffRecord, RoutingDenialReason, SessionId,
@@ -26,9 +26,10 @@ fn json(value: &TlcValue) -> serde_json::Value {
 }
 
 fn domain() -> Vec<ModelRoutingHandoffRecord> {
-    let schema = dsl_meerkat_machine();
+    let schema = dsl_typed_meerkat_machine();
     schema.validate().expect("typed model metadata");
-    let model = schema.tlc_model.expect("explicit handoff model");
+    let view = schema.view();
+    let model = view.tlc_model.as_ref().expect("explicit handoff model");
     assert!(model.ci.named_values.is_empty());
     assert_eq!(model.deep.named_values.len(), 4);
     assert_eq!(model.ci_limits.step_limit, 1);
@@ -156,9 +157,10 @@ fn actual_deep_sources_include_the_required_detached_job_classification() {
     use meerkat_machine_schema::catalog::dsl::meerkat_machine::{
         MeerkatMachineEffect, OperationKind, OperationSource, OperationSourceKind, OperationStatus,
     };
-    let schema = dsl_meerkat_machine();
+    let schema = dsl_typed_meerkat_machine();
     schema.validate().expect("complete explicit profiles");
-    let values = schema.tlc_model.expect("model").deep.named_values;
+    let view = schema.view();
+    let values = &view.tlc_model.as_ref().expect("model").deep.named_values;
     let (_, source_values) = values
         .iter()
         .find(|(name, _)| name.as_str() == "OperationSource")
@@ -209,9 +211,10 @@ fn actual_deep_sources_include_the_required_detached_job_classification() {
 #[test]
 fn explicit_endpoint_sets_preserve_old_samples_and_select_only_declared_endpoints() {
     use meerkat_machine_schema::identity::NamedTypeId;
-    let schema = dsl_meerkat_machine();
+    let schema = dsl_typed_meerkat_machine();
     schema.validate().expect("derived set profile");
-    let values = schema.tlc_model.expect("model").deep.named_values;
+    let view = schema.view();
+    let values = &view.tlc_model.as_ref().expect("model").deep.named_values;
     let endpoints = &values[&NamedTypeId::parse("PeerEndpoint").expect("type")];
     let sets = &values[&NamedTypeId::parse("SetOfPeerEndpoint").expect("set")];
     assert_eq!(endpoints.len(), 3);

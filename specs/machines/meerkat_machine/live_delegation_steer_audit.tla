@@ -30,7 +30,10 @@ AuditInteraction == "interaction_1"
 AuditOperation == "operation_1"
 AuditTurn == "turn_1"
 AuditWorker == "worker_1"
-AuditIdentity == "identity_1"
+\* Use one generated structural identity without widening this audit's domain.
+ASSUME SessionLlmIdentityValuesDeep # {}
+AuditIdentity == CHOOSE identity \in SessionLlmIdentityValuesDeep : TRUE
+AuditIdentityValues == {AuditIdentity}
 AuditContinuations == {"continuation_1", "continuation_2"}
 AuditDigests == {"digest_1"}
 AuditPrefixLength == 8

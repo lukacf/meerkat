@@ -61,19 +61,22 @@ fn samples<'a>(model: &'a str, name: &str, profile: &str) -> Vec<&'a str> {
 
 #[test]
 fn session_llm_generated_records_match_fields_and_rust_aliases() {
-    let schema = dsl_meerkat_machine();
-    let model = render_machine_semantic_model(&schema).expect("model");
-    let rust = meerkat_machine_codegen::render_machine_kernel_module(&schema).expect("Rust kernel");
+    let schema = meerkat_machine_schema::catalog::dsl::dsl_typed_meerkat_machine();
+    let artifacts = meerkat_machine_codegen::render_typed_machine_artifacts(&schema)
+        .expect("typed machine bundle");
+    let model = artifacts.verification.model;
+    let rust = artifacts.kernel;
     for name in RECORDS {
-        let binding = schema
-            .named_types
+        let (_, binding) = schema
+            .record_metadata()
             .iter()
-            .find(|item| item.name.as_str() == name)
-            .expect("binding");
-        let RustTypeAtom::TypePathStruct { fields, .. } = &binding.rust else {
-            panic!("record");
-        };
-        let expected: BTreeSet<_> = fields.iter().map(|field| field.name.as_str()).collect();
+            .find(|(id, _)| id.as_str() == name)
+            .expect("typed record binding");
+        let expected: BTreeSet<_> = binding
+            .fields
+            .iter()
+            .map(|field| field.name.as_str())
+            .collect();
         for (profile, count) in [("Ci", 0), ("Deep", 2)] {
             let rows = samples(&model, name, profile);
             assert_eq!(rows.len(), count, "preserve bounded representative count");
@@ -105,7 +108,12 @@ fn session_llm_generated_records_match_fields_and_rust_aliases() {
 
 #[test]
 fn session_llm_generated_helpers_and_malformed_shape_controls() {
-    let model = render_machine_semantic_model(&dsl_meerkat_machine()).expect("model");
+    let model = meerkat_machine_codegen::render_typed_machine_artifacts(
+        &meerkat_machine_schema::catalog::dsl::dsl_typed_meerkat_machine(),
+    )
+    .expect("typed machine bundle")
+    .verification
+    .model;
     let helper_names = [
         "meerkat_tool_visibility_filter_names",
         "meerkat_session_llm_filter_has_view_image_only",

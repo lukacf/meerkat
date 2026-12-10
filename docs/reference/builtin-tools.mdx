@@ -397,6 +397,14 @@ so the name cannot be loaded in this session: do not retry it. The other
 names of the same load are judged as usual, and the run goes on. On 0.9.22
 such a load was accepted and then failed the run.
 
+`temporarily_unavailable` also answers a name that a tool source brought, or
+took over from another source, after the model request this call answers was
+built. A session backs the deferred names its last model request mounted and
+backs a new one from the next request on, so the same load succeeds in the
+model's next step: load the name again there. The other names of the same
+load are judged as usual, and the run goes on. On 0.9.22 such a load was
+accepted and then failed the run.
+
 A Rust host's own tool source that lists a tool as deferrable
 (`ToolCatalogEntry::session_deferred`) must put the same provenance on the
 tool's definition as on its catalog entry. Where the definition carries none,

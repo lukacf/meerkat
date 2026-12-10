@@ -192,12 +192,13 @@ def fake_downloads(monkeypatch, module, payload, checksum=None, maintenance=None
     maintenance_checksum = maintenance_checksum or hashlib.sha256(maintenance).hexdigest()
     manifest = (checksum + "  " + name + "\n" + maintenance_checksum + "  " + maintenance_name + "\n").encode()
     calls = []
-    def download(url, limit):
+    def receive(url, limit, missing=None):
         calls.append((url, limit))
         if url.endswith("checksums.sha256"):
-            return manifest
-        return maintenance if url.endswith("/" + maintenance_name) else payload
-    monkeypatch.setattr(module, "download", download)
+            yield manifest
+        else:
+            yield maintenance if url.endswith("/" + maintenance_name) else payload
+    monkeypatch.setattr(module, "receive", receive)
     return calls
 
 

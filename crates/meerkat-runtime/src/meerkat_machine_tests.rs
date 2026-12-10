@@ -3542,10 +3542,6 @@ fn peer_endpoint_schema_structural_fields(
             meerkat_machine_schema::TypePathStructFieldAtom::Named(name) => {
                 Ok((field.name.as_str().to_owned(), name.as_str().to_owned()))
             }
-            meerkat_machine_schema::TypePathStructFieldAtom::Typed(ty) => Err(format!(
-                "PeerEndpoint.{} must be a typed named field, got {ty:?}",
-                field.name
-            )),
             meerkat_machine_schema::TypePathStructFieldAtom::String => Err(format!(
                 "PeerEndpoint.{} must be a typed named field, got String",
                 field.name
@@ -14041,7 +14037,7 @@ fn modeled_terminal_recovery_enum(enum_name: &str, variant: &str) -> KernelValue
 
 fn modeled_registered_terminal_recovery_state() -> KernelState {
     let schema = modeled_meerkat_kernel::schema();
-    let kernel = GeneratedMachineKernel::new(schema.clone());
+    let kernel = runtime_typed_kernel(schema.clone());
     let mut state = kernel.initial_state().expect("initial modeled state");
     state.phase =
         meerkat_machine_schema::identity::PhaseId::parse("Idle").expect("modeled idle phase");
@@ -14083,7 +14079,7 @@ fn modeled_terminal_recovery_input(outcome: &str, cause: &str) -> KernelInput {
 
 #[test]
 fn modeled_terminal_recovery_rejects_mismatched_failure_outcome_and_cause() {
-    let kernel = GeneratedMachineKernel::new(modeled_meerkat_kernel::schema());
+    let kernel = runtime_typed_kernel(modeled_meerkat_kernel::schema());
     let error = kernel
         .transition(
             &modeled_registered_terminal_recovery_state(),
@@ -14098,7 +14094,7 @@ fn modeled_terminal_recovery_rejects_mismatched_failure_outcome_and_cause() {
 
 #[test]
 fn modeled_terminal_recovery_accepts_exact_special_failure_pairs() {
-    let kernel = GeneratedMachineKernel::new(modeled_meerkat_kernel::schema());
+    let kernel = runtime_typed_kernel(modeled_meerkat_kernel::schema());
     for (outcome, cause) in [
         ("BudgetExhausted", "BudgetExhausted"),
         ("TimeBudgetExceeded", "TimeBudgetExceeded"),
@@ -45658,6 +45654,98 @@ async fn a_build_on_a_kept_registration_is_not_refused_for_a_loaded_deferred_too
     );
 }
 
+/// The scope reads the machine's own deferred tool authority catalog from a
+/// registration's visibility owner: the names the machine backs a deferred
+/// request for, as the last replacement left them. A tool is in it from the
+/// boundary that mounts it, and a request for a name it does not hold is the
+/// one the machine refuses.
+#[tokio::test]
+async fn the_registration_owner_reads_the_machines_deferred_authority_catalog() {
+    let adapter = Arc::new(MeerkatMachine::ephemeral());
+    let session_id = SessionId::new();
+    let bindings = adapter
+        .prepare_bindings(session_id.clone())
+        .await
+        .expect("bindings should prepare");
+    let owner = bindings.tool_visibility_owner().clone();
+    let deferred_tool = runtime_deferred_tool("deferred_tool", "test");
+    let late_tool = runtime_deferred_tool("late_tool", "test");
+    let witnessed = |tool: &Arc<meerkat_core::ToolDef>| meerkat_core::ToolVisibilityWitness {
+        last_seen_provenance: tool.provenance.clone(),
+    };
+    let scope = meerkat_core::ToolScope::new_with_visibility_owner(
+        vec![Arc::clone(&deferred_tool)].into(),
+        std::collections::HashSet::new(),
+        [meerkat_core::ToolName::from("deferred_tool")]
+            .into_iter()
+            .collect(),
+        owner,
+    )
+    .expect("the build installs its catalogs");
+    let backed = || {
+        scope
+            .deferred_authority_catalog()
+            .expect("the machine's catalog reads")
+            .expect("a machine owner keeps a catalog")
+    };
+    assert_eq!(
+        backed(),
+        std::collections::BTreeMap::from([(
+            meerkat_core::ToolName::from("deferred_tool"),
+            witnessed(&deferred_tool),
+        )]),
+        "the build backs the tool that waits at the build"
+    );
+
+    let refused = scope
+        .add_requested_deferred_authorities(&[deferred_load_authority(
+            "late_tool",
+            witnessed(&late_tool),
+        )])
+        .expect_err("the machine refuses a request for a name it does not back");
+    assert!(
+        refused.to_string().contains("RequestDeferredTools"),
+        "the refusal is the machine's: {refused}"
+    );
+
+    let promoted = scope
+        .promote_staged_visibility()
+        .expect("the boundary promotes the staged loads");
+    scope
+        .apply_staged_projection(
+            vec![Arc::clone(&deferred_tool), Arc::clone(&late_tool)].into(),
+            std::collections::HashSet::new(),
+            [
+                meerkat_core::ToolName::from("deferred_tool"),
+                meerkat_core::ToolName::from("late_tool"),
+            ]
+            .into_iter()
+            .collect(),
+            &promoted,
+        )
+        .expect("the boundary mounts the late tool");
+    assert_eq!(
+        backed(),
+        std::collections::BTreeMap::from([
+            (
+                meerkat_core::ToolName::from("deferred_tool"),
+                witnessed(&deferred_tool),
+            ),
+            (
+                meerkat_core::ToolName::from("late_tool"),
+                witnessed(&late_tool),
+            ),
+        ]),
+        "the boundary that mounts a tool backs it"
+    );
+    scope
+        .add_requested_deferred_authorities(&[deferred_load_authority(
+            "late_tool",
+            witnessed(&late_tool),
+        )])
+        .expect("the machine takes the request after the boundary");
+}
+
 #[tokio::test]
 async fn machine_requested_deferred_names_rejects_name_only_staging() {
     let adapter = Arc::new(MeerkatMachine::ephemeral());
@@ -54903,10 +54991,27 @@ fn runtime_parity_schema() -> &'static MachineSchema {
     SCHEMA.get_or_init(modeled_meerkat_kernel::schema)
 }
 
-/// The test oracle over [`runtime_parity_schema`], built once.
+/// The additive record authority for the Runtime parity oracle. Transition
+/// structure remains the shared DSL; only explicit typed consumers use this.
+fn runtime_parity_typed_schema() -> &'static meerkat_machine_schema::TypedMachineSchema {
+    static SCHEMA: std::sync::OnceLock<meerkat_machine_schema::TypedMachineSchema> =
+        std::sync::OnceLock::new();
+    SCHEMA.get_or_init(meerkat_machine_schema::catalog::dsl::dsl_typed_meerkat_machine)
+}
+
+fn runtime_typed_kernel(schema: MachineSchema) -> GeneratedMachineKernel {
+    let typed = meerkat_machine_schema::TypedMachineSchema::try_new(
+        schema,
+        runtime_parity_typed_schema().record_metadata().clone(),
+    )
+    .expect("Runtime oracle schema retains validated record metadata");
+    GeneratedMachineKernel::new_typed(typed)
+}
+
+/// The explicitly typed test oracle over [`runtime_parity_schema`], built once.
 fn runtime_parity_kernel() -> &'static GeneratedMachineKernel {
     static KERNEL: std::sync::OnceLock<GeneratedMachineKernel> = std::sync::OnceLock::new();
-    KERNEL.get_or_init(|| GeneratedMachineKernel::new(runtime_parity_schema().clone()))
+    KERNEL.get_or_init(|| runtime_typed_kernel(runtime_parity_schema().clone()))
 }
 
 fn runtime_modeled_named_type_is_u64(name: &str) -> bool {
@@ -57116,7 +57221,7 @@ fn assert_modeled_meerkat_transition_matches_runtime_after(
     input: &KernelInput,
     runtime_after: &RuntimeParitySnapshotSummary,
 ) {
-    let outcome = GeneratedMachineKernel::new(modeled_meerkat_kernel::schema())
+    let outcome = runtime_typed_kernel(modeled_meerkat_kernel::schema())
         .transition(&runtime_modeled_kernel_state(schema, before), input)
         .expect("modeled transition should succeed");
     let schema_after =
@@ -57142,7 +57247,7 @@ fn assert_modeled_meerkat_post_admission_signal_matches_runtime(
     input: &KernelInput,
     runtime_signal: crate::driver::ephemeral::PostAdmissionSignal,
 ) {
-    let outcome = GeneratedMachineKernel::new(modeled_meerkat_kernel::schema())
+    let outcome = runtime_typed_kernel(modeled_meerkat_kernel::schema())
         .transition(&runtime_modeled_kernel_state(schema, before), input)
         .expect("modeled transition should succeed");
     let modeled_signal = runtime_modeled_post_admission_signal_from_effects(&outcome.effects);
@@ -57207,7 +57312,7 @@ fn modeled_tool_filter_input_rejects_legacy_json_string_payload() {
             ("witnesses", runtime_modeled_witness_map()),
         ],
     );
-    let kernel = GeneratedMachineKernel::new(schema);
+    let kernel = runtime_typed_kernel(schema);
     let state = kernel.initial_state().expect("initial modeled state");
     let err = kernel
         .transition(&state, &input)
@@ -57409,7 +57514,7 @@ async fn modeled_meerkat_accept_with_completion_attached_steer_matches_runtime()
             ("wake_if_idle", KernelValue::Bool(false)),
         ],
     );
-    let accept_outcome = GeneratedMachineKernel::new(modeled_meerkat_kernel::schema())
+    let accept_outcome = runtime_typed_kernel(modeled_meerkat_kernel::schema())
         .transition(&runtime_modeled_kernel_state(&schema, &before), &input)
         .expect("modeled AcceptWithCompletion should succeed");
     let prepare_input = modeled_kernel_input(
@@ -57422,7 +57527,7 @@ async fn modeled_meerkat_accept_with_completion_attached_steer_matches_runtime()
             ("run_id", runtime_modeled_run_id_value()),
         ],
     );
-    let prepare_outcome = GeneratedMachineKernel::new(modeled_meerkat_kernel::schema())
+    let prepare_outcome = runtime_typed_kernel(modeled_meerkat_kernel::schema())
         .transition(&accept_outcome.next_state, &prepare_input)
         .expect("modeled Prepare should succeed after attached AcceptWithCompletion");
     let schema_after =

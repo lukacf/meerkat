@@ -1,8 +1,25 @@
 //! Generated handoff domain and all 31 phase-specific action successors.
 #![allow(clippy::expect_used, clippy::panic, clippy::format_collect)]
 
-use meerkat_machine_codegen::{render_machine_ci_cfg, render_machine_semantic_model};
-use meerkat_machine_schema::catalog::dsl::dsl_meerkat_machine;
+use meerkat_machine_codegen::render_typed_machine_artifacts;
+use meerkat_machine_schema::catalog::dsl::{dsl_meerkat_machine, dsl_typed_meerkat_machine};
+use meerkat_machine_schema::{MachineSchema, TypedMachineSchema, TypedSchemaError};
+
+// Mutation controls start from explicit legacy components and attach the typed
+// finite profile before constructing a new validated descriptor. No typed raw
+// schema accessor or implicit machine-name projection is used.
+fn components_with_typed_profile() -> MachineSchema {
+    let mut components = dsl_meerkat_machine();
+    components.tlc_model = dsl_typed_meerkat_machine().view().tlc_model.clone();
+    components
+}
+
+fn with_records(components: MachineSchema) -> Result<TypedMachineSchema, TypedSchemaError> {
+    TypedMachineSchema::try_new(
+        components,
+        dsl_typed_meerkat_machine().record_metadata().clone(),
+    )
+}
 
 const DOMAINS: [&str; 4] = [
     "ModelRoutingHandoffRecordValuesDeep",
@@ -32,8 +49,9 @@ fn operator<'a>(model: &'a str, name: &str) -> &'a str {
 }
 
 fn actions() -> Vec<String> {
-    let schema = dsl_meerkat_machine();
+    let schema = dsl_typed_meerkat_machine();
     let result = schema
+        .view()
         .transitions
         .iter()
         .map(|transition| transition.name.to_string())
@@ -45,18 +63,26 @@ fn actions() -> Vec<String> {
 
 #[test]
 fn explicit_domain_repairs_change_only_the_declared_deep_values() {
-    let schema = dsl_meerkat_machine();
-    let mut automatic = schema.clone();
-    automatic.tlc_model = None;
-    for deep in [false, true] {
+    let schema = dsl_typed_meerkat_machine();
+    let legacy = dsl_meerkat_machine();
+    assert!(
+        legacy.tlc_model.is_none(),
+        "the released legacy baseline keeps automatic domains"
+    );
+    let automatic = with_records(legacy).expect("typed records without explicit profile");
+    let current = render_typed_machine_artifacts(&schema).expect("typed canonical bundle");
+    let previous = render_typed_machine_artifacts(&automatic).expect("typed automatic bundle");
+    for (new_cfg, old_cfg) in [
+        (&current.ci_cfg, &previous.ci_cfg),
+        (&current.deep_cfg, &previous.deep_cfg),
+    ] {
         assert_eq!(
-            render_machine_ci_cfg(&schema, deep).expect("new cfg"),
-            render_machine_ci_cfg(&automatic, deep).expect("old cfg"),
+            new_cfg, old_cfg,
             "both configs, their invariant lists and constraints stay exact"
         );
     }
-    let model = render_machine_semantic_model(&schema).expect("new model");
-    let original = render_machine_semantic_model(&automatic).expect("old model");
+    let model = current.verification.model;
+    let original = previous.verification.model;
     assert_eq!(operator(&model, DOMAINS[0]).matches("phase |->").count(), 5);
     assert_eq!(operator(&model, DOMAINS[1]).matches("kind |->").count(), 3);
     assert_eq!(
@@ -93,7 +119,7 @@ fn explicit_domain_repairs_change_only_the_declared_deep_values() {
 fn derived_set_overrides_reject_unknown_unused_and_malformed_values() {
     use meerkat_machine_schema::{NamedTypeBinding, TlcValue, identity::NamedTypeId};
     let key = |name| NamedTypeId::parse(name).expect("type key");
-    let original = dsl_meerkat_machine();
+    let original = components_with_typed_profile();
     let mut unknown = original.clone();
     unknown
         .tlc_model
@@ -106,8 +132,7 @@ fn derived_set_overrides_reject_unknown_unused_and_malformed_values() {
             vec![TlcValue::Set(vec![])],
         );
     assert!(
-        unknown
-            .validate()
+        with_records(unknown)
             .expect_err("unknown element even for empty set")
             .to_string()
             .contains("unknown named type")
@@ -126,11 +151,10 @@ fn derived_set_overrides_reject_unknown_unused_and_malformed_values() {
             key("SetOfUnusedProfileElement"),
             vec![TlcValue::Set(vec![])],
         );
-    unused
-        .validate()
-        .expect("shape is valid independently of emitted domain census");
+    let unused =
+        with_records(unused).expect("shape is valid independently of emitted domain census");
     assert!(
-        render_machine_semantic_model(&unused)
+        render_typed_machine_artifacts(&unused)
             .expect_err("unused derived set must not silently disappear")
             .to_string()
             .contains("no standalone model domain")
@@ -147,7 +171,7 @@ fn derived_set_overrides_reject_unknown_unused_and_malformed_values() {
             .deep
             .named_values
             .insert(key("SetOfPeerEndpoint"), vec![value]);
-        assert!(malformed.validate().is_err());
+        assert!(with_records(malformed).is_err());
     }
     let mut duplicated = original;
     let model = duplicated.tlc_model.as_mut().expect("model");
@@ -157,8 +181,7 @@ fn derived_set_overrides_reject_unknown_unused_and_malformed_values() {
         vec![TlcValue::Set(vec![endpoint.clone(), endpoint])],
     );
     assert!(
-        duplicated
-            .validate()
+        with_records(duplicated)
             .expect_err("set duplicate rejected")
             .to_string()
             .contains("duplicate elements")
@@ -168,13 +191,12 @@ fn derived_set_overrides_reject_unknown_unused_and_malformed_values() {
 #[test]
 fn real_named_bindings_take_precedence_over_derived_set_aliases() {
     use meerkat_machine_schema::{NamedTypeBinding, TlcValue, identity::NamedTypeId};
-    let mut schema = dsl_meerkat_machine();
+    let mut schema = components_with_typed_profile();
     schema
         .named_types
         .push(NamedTypeBinding::string("SetOfPeerEndpoint"));
     assert!(
-        schema
-            .validate()
+        with_records(schema.clone())
             .expect_err("real String binding must reject the set-shaped value")
             .to_string()
             .contains("does not match named type SetOfPeerEndpoint")
@@ -189,8 +211,6 @@ fn real_named_bindings_take_precedence_over_derived_set_aliases() {
             NamedTypeId::parse("SetOfPeerEndpoint").expect("type"),
             vec![TlcValue::String("real-named-value".into())],
         );
-    schema
-        .validate()
-        .expect("real named binding governs value shape");
-    assert!(render_machine_semantic_model(&schema).expect_err("the existing derived Set reference cannot stand in for an unused real named binding").to_string().contains("no standalone model domain"));
+    let schema = with_records(schema).expect("real named binding governs value shape");
+    assert!(render_typed_machine_artifacts(&schema).expect_err("the existing derived Set reference cannot stand in for an unused real named binding").to_string().contains("no standalone model domain"));
 }

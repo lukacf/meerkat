@@ -5168,8 +5168,8 @@ mod tool_name_filter_parity_tests {
     // bridge or replacement predicate stands in for production's comparison.
     #[test]
     fn runtime_parity_tool_name_filter_helpers_match_production_for_nonempty_image_sets() {
-        let kernel = GeneratedMachineKernel::new(
-            meerkat_machine_schema::catalog::dsl::dsl_meerkat_machine(),
+        let kernel = GeneratedMachineKernel::new_typed(
+            meerkat_machine_schema::catalog::dsl::dsl_typed_meerkat_machine(),
         );
         let state = kernel.initial_state().expect("canonical initial state");
         for (variant, name, expected_only, expected_allows) in [

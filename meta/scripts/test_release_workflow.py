@@ -2862,7 +2862,7 @@ class MetaCiGateTests(unittest.TestCase):
                   for name, product in failed.items()),
                 *extra]
         return {"schema_version": 4, "validation_result": "failure", "plan": {"mode": "workspace"},
-                "product_evidence": {"version": 1, "plan_errors": 0, "failed_lanes": ["Main unit tests"], "jobs": jobs}}
+                "product_evidence": {"version": 2, "plan_errors": 0, "failed_lanes": ["Main unit tests"], "jobs": jobs}}
 
     def test_a_run_that_concluded_cancelled_counts_through_its_attestation(self):
         """A row that reaches its time cap is cancelled, and GitHub concludes
@@ -2891,6 +2891,26 @@ class MetaCiGateTests(unittest.TestCase):
         self.assertIn("concluded cancelled", result["warnings"][0])
         self.assertIn("connect[console]", result["warnings"][0])
         self.assertIn("Its gate ran and attested it; the attestation records no cancelled row", result["warnings"][0])
+        # A lane job listed without its rows is no row. GitHub lists it under
+        # its name with the matrix expression still in it when its rows were
+        # never made, and the record names the rows it stood for one by one
+        # as rows that did not run. It ran nothing and reached no time limit,
+        # so the warning does not name it among the rows cancelled.
+        wave = ({"name": "Main unit tests (${{ matrix.name }})", "conclusion": "cancelled", "product": None,
+                 "downstream": False},
+                {"name": "Main unit tests (connect[host])", "conclusion": "not_run", "product": "connect",
+                 "downstream": False})
+        for case, conclusion, ends in (
+                ("no row cancelled", "failure", "the attestation records no cancelled row"),
+                ("a Connect row at its cap", "cancelled",
+                 "cancelled in the attestation, as a row at its time limit is: Main unit tests (connect[console])")):
+            with self.subTest(case=case):
+                result = self.gate([[capped]], attestations=((42, 1, self.scoped(connect, conclusion, extra=wave)),),
+                                   reader=True)
+                self.accepted(result)
+                self.assertEqual(len(result["warnings"]), 1)
+                self.assertTrue(result["warnings"][0].endswith(f". Its gate ran and attested it; {ends}"),
+                                result["warnings"][0])
         for case, failed in (("a Meta row at its cap", {"Main unit tests (meta)": "meta"}),
                              ("a Core row at its cap", {"Clippy (core)": "core"})):
             with self.subTest(case=case):
@@ -2917,10 +2937,13 @@ class MetaCiGateTests(unittest.TestCase):
         # A job Meta depends on that had not concluded when the gate listed
         # the jobs, and a wave that never ran because the row it needs did
         # not succeed: GitHub lists it once, skipped, under its unexpanded
-        # matrix name, which names no row and no product.
+        # matrix name, which names no row, and the record holds each row the
+        # plan gave the wave as one that did not run.
         pending = {"name": "Clippy (core)", "conclusion": "pending", "product": "core", "downstream": False}
-        wave = {"name": "Main unit tests (${{ matrix.name }})", "conclusion": "skipped", "product": None,
-                "downstream": False}
+        wave = ({"name": "Main unit tests (${{ matrix.name }})", "conclusion": "skipped", "product": None,
+                 "downstream": False},
+                {"name": "Main unit tests (core 1/2)", "conclusion": "not_run", "product": "core",
+                 "downstream": False})
         bare = {key: value for key, value in self.scoped(connect).items() if key != "product_evidence"}
         for case, options, reason in (
                 ("the parent's copy refuses", {"attestations": good, "parent_reader": "refusing"}, "this copy refuses"),
@@ -2939,8 +2962,8 @@ class MetaCiGateTests(unittest.TestCase):
                  {"attestations": ((42, 1, self.scoped(connect, extra=(pending,))),)},
                  "meta depends on job Clippy (core) (pending)"),
                 ("a wave skipped behind the row that did not succeed",
-                 {"attestations": ((42, 1, self.scoped(connect, extra=(wave,))),)},
-                 "meta depends on job Main unit tests (${{ matrix.name }}) (skipped)"),
+                 {"attestations": ((42, 1, self.scoped(connect, extra=wave)),)},
+                 "meta depends on job Main unit tests (core 1/2) (not_run)"),
                 ("an attestation of another attempt only", {"attestations": ((42, 2, self.scoped(connect)),)},
                  "the attempt has no exact-tree attestation"),
                 ("no attestation", {}, "the attempt has no exact-tree attestation")):
@@ -3422,7 +3445,7 @@ class MetaCiGateTests(unittest.TestCase):
             ("a record that is a list", [good], shape + "(it is not a JSON object)"),
             # A part missing is the judge's own verdict, as before.
             ("no product evidence", {key: value for key, value in good.items() if key != "product_evidence"},
-             "no product evidence of version 1"))
+             "no product evidence of version 2"))
         for case, record, reason in cases:
             with self.subTest(case=case):
                 result = self.gate([[red], [rerun], [{**self.CI, "run_attempt": 2}]],

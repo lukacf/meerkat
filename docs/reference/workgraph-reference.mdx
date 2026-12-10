@@ -1376,6 +1376,18 @@ schedule on it or retarget one to it`.
 - **A store without hosting claims.** It stops none of `rkat-rpc`,
   `rkat-rest` and `rkat-mcp`: they deliver there; only the host of an `rkat`
   run refuses such a store, and states it.
+- **A deadline with a part below the millisecond.** The timer of a wait is
+  due at its deadline rounded down to the millisecond, and the wait counts
+  as due at its deadline rounded up, so a timer run that reads the clock
+  inside the deadline's own millisecond finds no wait due and completes: the
+  wait stays `waiting` with no wake owed, although it is stored and nothing
+  stalled, until its condition is met, or until a host starts or another
+  wait schedule of the same store runs and times it out. On one host this
+  left 2 of 300 such waits waiting on a release build with in-memory stores
+  and none of 300 over SQLite stores; no other host was measured. Until
+  this is repaired (it applies from 0.9.20), send `deadline_at` at
+  whole-millisecond precision, which is not affected, and read the item
+  when a wait still reads `waiting` after its `deadline_at`.
 - **A timer that runs before its wait is stored.** `workgraph_wait` arms
   the wait's timer and then stores the wait, so a `deadline_at` only
   milliseconds ahead, or a stall of the process between the two steps that

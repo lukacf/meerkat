@@ -155,7 +155,8 @@ and where it ends:
   and the `backend` job must have run in it (see RELEASING.md): dispatch
   again, or rerun all jobs. A limit that remains, and is older than this
   rule: a release does not read which attempt the `agent-team-live` job ran
-  in, so a bound run can rest on that job's earlier attempt.
+  in, so a bound run can rest on that job's earlier attempt. The same holds
+  for the `cli-team-live` job.
 
 To run one shard's files as the workflow does (the first command also writes
 `installer-shard-identity.json` beside the list; both stay in the working

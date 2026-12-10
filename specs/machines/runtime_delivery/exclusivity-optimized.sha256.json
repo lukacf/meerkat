@@ -1,0 +1,88 @@
+{
+  "version": 1,
+  "schema": "RuntimeDeliveryMachine",
+  "ci": {
+    "requested_profile": "ci",
+    "admission_profile": "ci",
+    "disposition": "optimized",
+    "model_sha256": "96b3519786b66268a2d4d776f2bbf04b6d1fd5b6e270688e7dfe5fe0b6eaac53",
+    "config_sha256": "da78b14e1e2053bad4a801bfff42bb62211c961f2f5dee7d30f14ee0a9f3f761",
+    "incoming_companion_sha256": "a8a707e21b0cfa18d27b031f28c56077f31c20f961d34af0b34593f20cdf93cd",
+    "output_companion_sha256": "b8853b25f32f53698701adbdd190e9568ceb1b6eb8ab11108ab597938d12ed97",
+    "admitted_transitions": {
+      "SettlePendingDeliveryRecipient": [
+        "StringValues",
+        "0..2",
+        "StringValues",
+        "StringValues",
+        "DeliveryRecipientOutcomeValues"
+      ],
+      "SettleRefusedDeliveryAtCursor": [
+        "StringValues",
+        "0..2",
+        "DeliveryRefusalReasonValues"
+      ]
+    },
+    "domain_recipes": {
+      "cfg:DeliveryRecipientOutcomeValues": "{\"Applied\", \"Refused\", \"OperationAuthorizationUnavailable\"}",
+      "cfg:DeliveryRefusalReasonValues": "{\"NoAdmissibleWorkBinding\", \"AuthorityDenied\", \"OperationAuthorizationUnavailable\"}",
+      "cfg:StringValues": "{\"alpha\"}"
+    },
+    "binding_orders": {
+      "SettlePendingDeliveryRecipient": [
+        "delivery_id",
+        "delivery_sequence",
+        "recipient_id",
+        "target_binding",
+        "outcome"
+      ],
+      "SettleRefusedDeliveryAtCursor": [
+        "delivery_id",
+        "delivery_sequence",
+        "reason"
+      ]
+    }
+  },
+  "deep": {
+    "requested_profile": "deep",
+    "admission_profile": "deep",
+    "disposition": "optimized",
+    "model_sha256": "96b3519786b66268a2d4d776f2bbf04b6d1fd5b6e270688e7dfe5fe0b6eaac53",
+    "config_sha256": "bc897bcf5a1a041d2451672646fb8ed184479075352350e7560359beed441b21",
+    "incoming_companion_sha256": "a8a707e21b0cfa18d27b031f28c56077f31c20f961d34af0b34593f20cdf93cd",
+    "output_companion_sha256": "b8853b25f32f53698701adbdd190e9568ceb1b6eb8ab11108ab597938d12ed97",
+    "admitted_transitions": {
+      "SettlePendingDeliveryRecipient": [
+        "StringValues",
+        "0..2",
+        "StringValues",
+        "StringValues",
+        "DeliveryRecipientOutcomeValues"
+      ],
+      "SettleRefusedDeliveryAtCursor": [
+        "StringValues",
+        "0..2",
+        "DeliveryRefusalReasonValues"
+      ]
+    },
+    "domain_recipes": {
+      "cfg:DeliveryRecipientOutcomeValues": "{\"Applied\", \"Refused\", \"OperationAuthorizationUnavailable\"}",
+      "cfg:DeliveryRefusalReasonValues": "{\"NoAdmissibleWorkBinding\", \"AuthorityDenied\", \"OperationAuthorizationUnavailable\"}",
+      "cfg:StringValues": "{\"alpha\", \"beta\"}"
+    },
+    "binding_orders": {
+      "SettlePendingDeliveryRecipient": [
+        "delivery_id",
+        "delivery_sequence",
+        "recipient_id",
+        "target_binding",
+        "outcome"
+      ],
+      "SettleRefusedDeliveryAtCursor": [
+        "delivery_id",
+        "delivery_sequence",
+        "reason"
+      ]
+    }
+  }
+}

@@ -1524,12 +1524,13 @@ fn the_store_gate_is_taken_exclusive_only_through_exclusive_gate() {
 // `cross_scope_read`, `cross_scope_read_per_runtime` or `exclusive_gate`,
 // or, for a call over every session, locks each session's scope through
 // `examine_session` or `save_session_whole` (and their `lock_session`). A
-// read of a session's committed state asks `committed_session` first. It
-// gives the helper the name of its own method: a call that waits for one of
-// those scopes, or for the gate, is told that name (`handoff.rs`), and a
-// row's record of the store's calls keeps it. A method that passes another
-// method's name, or none, fails here, and so does a helper that calls
-// another and does not pass its `name` on.
+// read of a session's committed state asks the session's committed view
+// first: `committed_status`, or `body_read` for an answer that needs the
+// session's body. It gives the helper the name of its own method: a call
+// that waits for one of those scopes, or for the gate, is told that name
+// (`handoff.rs`), and a row's record of the store's calls keeps it. A
+// method that passes another method's name, or none, fails here, and so
+// does a helper that calls another and does not pass its `name` on.
 //
 // The step by which a name reaches the record is read as well: `locked`
 // is in the list, so a helper that gives `locked` anything but its `name`
@@ -1736,9 +1737,14 @@ mod source_guard {
     /// through `examine_session` or `save_session_whole`, which pass the
     /// name on to `lock_session`. `locked` is the step by which `call`,
     /// `mutate` and `lock_session` reach the scopes: each passes its name on
-    /// to it.
-    pub(super) const STORE_CALL_HELPERS: [&str; 11] = [
-        "committed_session",
+    /// to it. A read of a session's committed state asks its view first:
+    /// `committed_status` for the session's status, and `body_read` for an
+    /// answer that needs the session's body, which asks `committed_body`
+    /// and goes on through `call` when the view has none.
+    pub(super) const STORE_CALL_HELPERS: [&str; 13] = [
+        "committed_status",
+        "committed_body",
+        "body_read",
         "call",
         "mutate",
         "mob_host_scopes",

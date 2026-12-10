@@ -1,5 +1,7 @@
 //! The committed view itself: where a session has one, where it has none,
-//! what a session without one answers, and what a view costs.
+//! which of its two forms it has (the status alone while the session's body
+//! is on the host, every answer once the body is in memory), what a session
+//! without one answers, and what a view costs.
 //!
 //! The rows of the parent module say what a reader is told; they name no
 //! view. These name it: every path that changes what the adapter's memory
@@ -152,27 +154,38 @@ async fn a_poison_takes_the_committed_view_out() {
     );
 }
 
-// A body that is not in memory has no view, and a body that leaves memory
-// loses it: the view is of what memory holds. After a restart the session's
-// body is on the host: no view, and none from a pinned read, which loads no
-// body. The first read of the document loads the body and publishes the
-// view. An archive lets the body go again, and the view with it.
+// The two forms of a view. After a restart the session's body is on the
+// host and nothing has named the session: no view. The first call that
+// takes its scope publishes a view of its status alone, which memory holds
+// without the body; a status read is such a call, and loads no body. The
+// first read of the document loads the body, and the full view takes the
+// place of the other. An archive lets the body go again, and the view is of
+// the status alone once more.
 #[tokio::test(start_paused = true)]
-async fn a_committed_view_is_published_at_a_body_load_and_taken_out_when_the_body_leaves_memory() {
+async fn a_view_holds_the_status_alone_while_the_body_is_on_the_host_and_every_answer_once_it_is_in_memory()
+ {
     let host = Arc::new(TestHost::new());
     let opened = open(&host).await;
     let (mut session, runtime_id, _base) = committed_session(&opened.1).await;
 
     let (_realm, store) = reopen(&host, opened).await;
     assert!(!store.runtime_loaded_for_test(&runtime_id.0).await);
-    assert!(!store.has_committed_session_for_test(&runtime_id));
+    assert!(
+        !store.has_committed_session_for_test(&runtime_id),
+        "no call has named the session yet"
+    );
     store
         .load_runtime_session_catalog_entry(&runtime_id)
         .await
-        .expect("a pinned read");
+        .expect("a status read");
     assert!(
-        !store.has_committed_session_for_test(&runtime_id),
-        "a pinned read loads no body and publishes no view"
+        !store.runtime_loaded_for_test(&runtime_id.0).await,
+        "a status read loads no body"
+    );
+    assert!(
+        store.has_committed_session_for_test(&runtime_id)
+            && !store.has_committed_body_for_test(&runtime_id),
+        "the status read published a view of the status alone"
     );
     store
         .load_whole_blob_store_authority(&runtime_id)
@@ -180,8 +193,8 @@ async fn a_committed_view_is_published_at_a_body_load_and_taken_out_when_the_bod
         .expect("a read of the document");
     assert!(store.runtime_loaded_for_test(&runtime_id.0).await);
     assert!(
-        store.has_committed_session_for_test(&runtime_id),
-        "the body load published the view"
+        store.has_committed_body_for_test(&runtime_id),
+        "the body load put the full view in its place"
     );
 
     session
@@ -193,16 +206,104 @@ async fn a_committed_view_is_published_at_a_body_load_and_taken_out_when_the_bod
         .expect("the archive");
     assert!(!store.runtime_loaded_for_test(&runtime_id.0).await);
     assert!(
-        !store.has_committed_session_for_test(&runtime_id),
-        "the body left memory and the view with it"
+        store.has_committed_session_for_test(&runtime_id)
+            && !store.has_committed_body_for_test(&runtime_id),
+        "the body left memory, and the view is of the status alone"
     );
 }
 
-// An archive the host held. During the hold the session has its view, which
-// answers the session before the archive; once the archive landed the body
-// has left memory and the view with it.
+// A view of the status alone answers what the status reads answer under
+// the session's lock. The session is at rest. Each status read is asked
+// twice: of the view, and with the view taken out first, which sends the
+// read under the session's lock. The body stays on the host throughout.
 #[tokio::test(start_paused = true)]
-async fn an_archive_the_host_held_leaves_the_session_without_a_committed_view() {
+async fn a_view_of_the_status_alone_answers_what_the_status_reads_answer_under_the_sessions_lock() {
+    for left in [Left::AsSaved, Left::BeforeTheOpsFold] {
+        let at_rest = AtRest::open(left).await;
+        let (store, runtime_id) = (&at_rest.store, &at_rest.runtime_id);
+        store
+            .load_runtime_session_catalog_entry(runtime_id)
+            .await
+            .expect("a status read");
+        assert!(
+            store.has_committed_session_for_test(runtime_id)
+                && !store.has_committed_body_for_test(runtime_id)
+        );
+        store.record_calls_for_test();
+        let of_the_view = reads_of(store, runtime_id, &STATUS_READS).await;
+        assert!(
+            store
+                .recorded_calls_for_test()
+                .iter()
+                .all(|(_, from_the_view)| *from_the_view),
+            "the view answered the status reads"
+        );
+
+        let mut under_the_lock = BTreeMap::new();
+        for name in STATUS_READS {
+            store.drop_committed_session_for_test(runtime_id);
+            store.record_calls_for_test();
+            under_the_lock.extend(reads_of(store, runtime_id, &[name]).await);
+            assert_eq!(
+                store.recorded_calls_for_test(),
+                vec![(name, false)],
+                "the read went under the session's lock"
+            );
+        }
+        assert_eq!(of_the_view, under_the_lock);
+        assert_eq!(
+            differing(&of_the_view, &at_rest.committed),
+            Vec::<&str>::new()
+        );
+        assert!(
+            !store.runtime_loaded_for_test(&runtime_id.0).await,
+            "no status read loaded the body"
+        );
+    }
+}
+
+// The two publishes of a save of a session at rest. While the host holds
+// the read of the body, the session has a view of its status alone; once
+// the body is in memory and the host holds the batch, the full view stands
+// in its place, and it stands again once the batch landed. A document
+// commit and the save of the documents whole alike.
+#[tokio::test(start_paused = true)]
+async fn a_save_of_a_session_at_rest_publishes_its_status_before_the_load_and_the_full_view_before_the_batch()
+ {
+    async fn the_two_publishes<T: std::fmt::Debug>(at_rest: &AtRest, mut held: HeldAtRest<T>) {
+        let (store, runtime_id) = (&at_rest.store, &at_rest.runtime_id);
+        assert!(
+            store.has_committed_session_for_test(runtime_id)
+                && !store.has_committed_body_for_test(runtime_id),
+            "while the body loads the view is of the status alone"
+        );
+        at_rest.until_the_host_holds_the_batch(&mut held).await;
+        assert!(
+            store.has_committed_body_for_test(runtime_id),
+            "the full view stands before the batch is sent"
+        );
+        at_rest.land(held).await;
+        assert!(
+            store.has_committed_body_for_test(runtime_id),
+            "the adopted batch published the full view again"
+        );
+    }
+
+    let mut at_rest = AtRest::open(Left::AsSaved).await;
+    let commit = at_rest.document_commit();
+    let held = at_rest.start(commit).await;
+    the_two_publishes(&at_rest, held).await;
+
+    let at_rest = AtRest::open(Left::Segmented).await;
+    let held = at_rest.start(at_rest.whole_document_save()).await;
+    the_two_publishes(&at_rest, held).await;
+}
+
+// An archive the host held. During the hold the session has its full view,
+// which answers the session before the archive; once the archive landed the
+// body has left memory and the view is of the status alone.
+#[tokio::test(start_paused = true)]
+async fn an_archive_the_host_held_leaves_the_session_with_a_view_of_its_status_alone() {
     let host = Arc::new(TestHost::new());
     let (_realm, store) = open_shared(&host).await;
     let (mut session, runtime_id, _base) = committed_session(&store).await;
@@ -213,15 +314,16 @@ async fn an_archive_the_host_held_leaves_the_session_without_a_committed_view() 
         .expect("the terminal is set");
     let save = start_document_commit(&host, &store, &runtime_id, &session).await;
     assert!(
-        store.has_committed_session_for_test(&runtime_id),
-        "during the hold the session has its view"
+        store.has_committed_body_for_test(&runtime_id),
+        "during the hold the session has its full view"
     );
     release_commits(&host, &gate);
     save.await.unwrap().expect("the archive lands");
     assert!(!store.runtime_loaded_for_test(&runtime_id.0).await);
     assert!(
-        !store.has_committed_session_for_test(&runtime_id),
-        "the body left memory and the view with it"
+        store.has_committed_session_for_test(&runtime_id)
+            && !store.has_committed_body_for_test(&runtime_id),
+        "the body left memory, and the view is of the status alone"
     );
 }
 
@@ -325,10 +427,12 @@ async fn long_committed_session(
 // scope, whose rows on the host hold the authority and not the document.
 // Memory's read of the decoded document answers a conflict there and its
 // read of the bytes answers that there are none; a view could give only one
-// of the two. Such a session gets no view, and every read answers as memory
-// answers it under the scope's lock.
+// of the two. Such a session's view is of its status alone, body in memory
+// or not, and every read of its body answers as memory answers it under the
+// scope's lock: the recorded calls show that none of them was answered by
+// the view.
 #[tokio::test(start_paused = true)]
-async fn a_session_with_a_stored_authority_and_no_document_gets_no_committed_view() {
+async fn a_session_with_a_stored_authority_and_no_document_gets_no_view_of_its_body() {
     let host = Arc::new(TestHost::new());
     let opened = open(&host).await;
     let (_session, runtime_id, _base) = committed_session(&opened.1).await;
@@ -348,8 +452,9 @@ async fn a_session_with_a_stored_authority_and_no_document_gets_no_committed_vie
         "the reads loaded the body"
     );
     assert!(
-        !store.has_committed_session_for_test(&runtime_id),
-        "an authority without its document publishes no view"
+        store.has_committed_session_for_test(&runtime_id)
+            && !store.has_committed_body_for_test(&runtime_id),
+        "an authority without its document publishes no view of the body"
     );
     assert!(
         reads["load_committed_whole_blob_snapshot"]
@@ -358,6 +463,17 @@ async fn a_session_with_a_stored_authority_and_no_document_gets_no_committed_vie
     );
     assert_eq!(reads["load_committed_whole_blob_bytes"], "None");
     assert!(reads["load_whole_blob_store_authority"].starts_with("Some("));
+
+    store.record_calls_for_test();
+    let again = reads_of(&store, &runtime_id, &BODY_READS).await;
+    assert!(
+        store
+            .recorded_calls_for_test()
+            .iter()
+            .all(|(_, from_the_view)| !from_the_view),
+        "a read of the body was answered by the view"
+    );
+    assert_eq!(differing(&again, &reads), Vec::<&str>::new());
 }
 
 // The previous document during a save. While the save of a new document is

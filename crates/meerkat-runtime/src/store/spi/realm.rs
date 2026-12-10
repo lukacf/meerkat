@@ -985,6 +985,10 @@ pub struct SpiRealm {
     /// poison, at a quarantine, and when the adapter drops the scope's body
     /// from memory.
     committed_views: StdMutex<HashMap<ScopeId, Arc<dyn Any + Send + Sync>>>,
+    /// Told whenever a view is published
+    /// ([`Self::committed_view_published`]): a read that waits for a scope
+    /// listens, and looks at the scope's view again.
+    view_published: tokio::sync::Notify,
     /// Which calls wait for a scope's cell or for an adapter's gate, and how
     /// those locks are let go ([`super::handoff`]).
     handoff: HandoffRecord,
@@ -1306,6 +1310,7 @@ impl SpiRealm {
             uncertain: StdMutex::new(HashMap::new()),
             cells: StdMutex::new(HashMap::new()),
             committed_views: StdMutex::new(HashMap::new()),
+            view_published: tokio::sync::Notify::new(),
             handoff: HandoffRecord::default(),
             listed: StdMutex::new(HashMap::new()),
             claimed: StdMutex::new(HashMap::new()),
@@ -2913,8 +2918,9 @@ impl SpiRealm {
     /// The caller holds the scope's lock (`state`), at a moment when the
     /// adapter's memory of the scope is its committed state: a batch was
     /// just adopted, or no call has changed memory since the lock was
-    /// taken. Nothing is published for a scope that refuses its calls or
-    /// whose body is not loaded.
+    /// taken. What the view holds is the adapter's: of a scope whose body
+    /// is still on the host it publishes only what its memory holds without
+    /// the body. Nothing is published for a scope that refuses its calls.
     ///
     /// The realm takes the view out again wherever that state changes or
     /// stops being known (an adopted batch, a poison, a quarantine), and
@@ -2927,10 +2933,19 @@ impl SpiRealm {
         state: &ScopeState,
         view: Arc<dyn Any + Send + Sync>,
     ) {
-        if state.classification != Classification::Usable || state.body != Body::Loaded {
+        if state.classification != Classification::Usable {
             return;
         }
         lock(&self.committed_views).insert(state.id.clone(), view);
+        self.view_published.notify_waiters();
+    }
+
+    /// Told at the next view any scope of the realm gets
+    /// ([`Self::publish_committed_view`]). A read that waits for a scope
+    /// creates this before it looks at the scope's view, so that a view
+    /// published in between still wakes it.
+    pub(crate) fn committed_view_published(&self) -> tokio::sync::futures::Notified<'_> {
+        self.view_published.notified()
     }
 
     /// The view published for the scope `id`

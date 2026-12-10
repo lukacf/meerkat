@@ -1425,6 +1425,31 @@ elif name == "archive-shape-job-calls-a-workflow-outside-the-workflows-directory
         "    secrets: inherit\n"
         "\n  update_homebrew:\n",
     )
+elif name == "archive-shape-publisher-runner-with-a-comment":
+    # Equivalent: a comment after the label is no part of it.
+    replace_once(
+        "      needs.build_binaries_critical_gate.result == 'success'\n"
+        "    runs-on: ubuntu-24.04\n",
+        "      needs.build_binaries_critical_gate.result == 'success'\n"
+        "    runs-on: ubuntu-24.04 # the image whose python3 the read runs\n",
+    )
+elif name == "archive-shape-publisher-runner-quoted":
+    # Equivalent: YAML reads the quoted label as the plain one.
+    replace_once(
+        "      needs.build_binaries_critical_gate.result == 'success'\n"
+        "    runs-on: ubuntu-24.04\n",
+        "      needs.build_binaries_critical_gate.result == 'success'\n"
+        '    runs-on: "ubuntu-24.04"\n',
+    )
+elif name == "archive-shape-publisher-on-a-moving-image":
+    # `ubuntu-latest` is an image GitHub hosts, and another one after each
+    # move: the check holds the one label that is there.
+    replace_once(
+        "      needs.build_binaries_critical_gate.result == 'success'\n"
+        "    runs-on: ubuntu-24.04\n",
+        "      needs.build_binaries_critical_gate.result == 'success'\n"
+        "    runs-on: ubuntu-latest\n",
+    )
 elif name == "archive-shape-read-or-true-hosted":
     # The matrix build job reads the archive and goes on whatever the read
     # said.
@@ -3175,6 +3200,16 @@ expect_fail_named archive-shape-publisher-on-a-label-that-starts-like-an-image "
 mutate archive-shape-job-calls-a-workflow-outside-the-workflows-directory "${TEST_ROOT}/archive-shape-job-calls-a-workflow-outside-the-workflows-directory.yml"
 expect_fail_named archive-shape-job-calls-a-workflow-outside-the-workflows-directory "${TEST_ROOT}/archive-shape-job-calls-a-workflow-outside-the-workflows-directory.yml" \
   "job \`publish_elsewhere\` calls the workflow \`./tools/upload.yml\`; a job of the release workflow calls only a workflow of this repository (\`./.github/workflows/\`)" archive-shape
+# A publisher's runner label is read as YAML reads it: a comment after it and
+# quotes around it leave the same label. The label is the one that is there:
+# `ubuntu-latest` is another image after each move.
+mutate archive-shape-publisher-runner-with-a-comment "${TEST_ROOT}/archive-shape-publisher-runner-with-a-comment.yml"
+expect_pass archive-shape-publisher-runner-with-a-comment "${TEST_ROOT}/archive-shape-publisher-runner-with-a-comment.yml" archive-shape
+mutate archive-shape-publisher-runner-quoted "${TEST_ROOT}/archive-shape-publisher-runner-quoted.yml"
+expect_pass archive-shape-publisher-runner-quoted "${TEST_ROOT}/archive-shape-publisher-runner-quoted.yml" archive-shape
+mutate archive-shape-publisher-on-a-moving-image "${TEST_ROOT}/archive-shape-publisher-on-a-moving-image.yml"
+expect_fail_named archive-shape-publisher-on-a-moving-image "${TEST_ROOT}/archive-shape-publisher-on-a-moving-image.yml" \
+  "job \`publish_critical_release_assets\` runs on \`ubuntu-latest\`; a publisher's read of the archives runs on an Ubuntu image GitHub hosts, under the one label the check holds (\`runs-on: ubuntu-24.04\`)" archive-shape
 mutate_tree archive-shape-windows-action-steps-quoted "${TEST_ROOT}/archive-shape-windows-action-steps-quoted"
 expect_tree_fail_named archive-shape-windows-action-steps-quoted "${TEST_ROOT}/archive-shape-windows-action-steps-quoted" \
   "\`.github/actions/build-windows-cross/action.yml\` has no \`steps:\` list at column 2 for the contract checks to read" archive-shape

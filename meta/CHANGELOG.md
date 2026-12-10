@@ -403,15 +403,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   TypeScript the old behaviour took work that held the thread from an I/O
   callback or what follows one; work in a timer callback did not show it.
 
-### Upgrade notes
-
-- Schedules that create a session: Meerkat's scheduling guide
-  (`docs/guides/scheduling.mdx`, in its part on a schedule that creates a
-  session) prints one read-only statement that lists the stored schedules
-  the create spec rule of this release affects and says what its columns
-  mean; a gateway's schedule store is `schedule.sqlite` in its state
-  directory.
-
 ### Known issues
 
 - A member whose own profile puts a tool of the host's agent customizer
@@ -440,6 +431,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `compaction`) refuses to start, naming the unsupported field: remove the
   key from the policy before the rollback. A 0.9.22 gateway ignores the key
   in the Meerkat host config, and its members are told again.
+
+- Schedules that create a session: Meerkat's scheduling guide
+  (`docs/guides/scheduling.mdx`, in its part on a schedule that creates a
+  session) prints one read-only statement that lists the stored schedules
+  the create spec rule of this release affects and says what its columns
+  mean; a gateway's schedule store is `schedule.sqlite` in its state
+  directory.
 
 ## [0.9.22] - 2026-12-10
 

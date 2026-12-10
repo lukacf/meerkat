@@ -132,6 +132,10 @@ humantime = { workspace = true }
 chrono = { workspace = true }
 futures = { workspace = true }
 async-trait = { workspace = true }
+whichever = { workspace = true }
+# The session traits name types as `meerkat_session::..`, and the wrapper
+# writes those signatures.
+meerkat-session = { workspace = true }
 reqwest = { workspace = true }
 uuid = { workspace = true }
 url = { workspace = true }
@@ -214,7 +218,6 @@ tokio = { workspace = true, features = ["test-util", "macros"] }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 meerkat-comms = { workspace = true }
-meerkat-session = { workspace = true }
 meerkat-llm-core = { workspace = true }
 tokio-tungstenite = "0.28"
 

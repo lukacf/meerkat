@@ -1503,6 +1503,11 @@ pub(crate) fn provisional_tail_stands_unforwarded(
 /// comms/injector access without per-crate bridge traits.
 #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+// `whichever` carries these signatures to the crates whose wrappers forward
+// the trait. It rewrites a `crate::` path to name this crate there, but a
+// `super::` path would name a module of the forwarding crate, so a type in a
+// signature is spelled from `crate::`.
+#[whichever::dispatchable]
 pub trait MobSessionService:
     SessionServiceCommsExt + SessionServiceControlExt + SessionServiceHistoryExt
 {
@@ -1775,7 +1780,7 @@ pub trait MobSessionService:
         &self,
         session_id: &SessionId,
         agent_identity: &str,
-    ) -> Result<super::LiveBridgeExecutionSnapshot, SessionError> {
+    ) -> Result<crate::runtime::LiveBridgeExecutionSnapshot, SessionError> {
         let _ = (session_id, agent_identity);
         Err(SessionError::Unsupported(
             "session service cannot capture an exact live bridge execution snapshot".into(),
@@ -1787,11 +1792,13 @@ pub trait MobSessionService:
     #[cfg(feature = "openai-live")]
     async fn start_live_bridge_member_operation(
         &self,
-        _request: super::LiveBridgeOperationRequest,
-        _cancellation: super::LiveBridgeOperationCancellationSignal,
-    ) -> Result<super::LiveBridgeOperationTerminalFuture, super::LiveBridgeOperationStartError>
-    {
-        Err(super::LiveBridgeOperationStartError::Unavailable)
+        _request: crate::runtime::LiveBridgeOperationRequest,
+        _cancellation: crate::runtime::LiveBridgeOperationCancellationSignal,
+    ) -> Result<
+        crate::runtime::LiveBridgeOperationTerminalFuture,
+        crate::runtime::LiveBridgeOperationStartError,
+    > {
+        Err(crate::runtime::LiveBridgeOperationStartError::Unavailable)
     }
 
     /// Expose this service as the source runtime for source-owned

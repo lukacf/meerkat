@@ -70,13 +70,16 @@ const HARD_INTERRUPT_AUTHORITY_IDENTS: [&str; 10] = [
 const SURFACE_SERVICE_RECEIVERS: [&str; 4] = ["service", "svc", "session_service", "cancel_svc"];
 
 /// Surface files where direct service-interrupt bypasses are banned.
-const SURFACE_INTERRUPT_FILES: [&str; 9] = [
+const SURFACE_INTERRUPT_FILES: [&str; 10] = [
     "crates/meerkat-rest/src/lib.rs",
     "crates/meerkat-mcp-server/src/lib.rs",
     "crates/meerkat-rpc/src/handlers/session.rs",
     "crates/meerkat-rpc/src/handlers/turn.rs",
     "crates/meerkat-rpc/src/realtime_ws.rs",
     "crates/meerkat-cli/src/main.rs",
+    // The CLI's mob-facing session service: its `interrupt` refuses, so a
+    // mob session's interrupt routes through MeerkatMachine.
+    "crates/meerkat-cli/src/mob_cli_session_service.rs",
     "crates/meerkat-openai/src/realtime_attachment.rs",
     "crates/meerkat-mob/src/runtime/local_bridge.rs",
     "crates/meerkat-mob/src/runtime/provisioner.rs",

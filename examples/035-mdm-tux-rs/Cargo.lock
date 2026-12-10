@@ -2463,6 +2463,7 @@ dependencies = [
  "uuid",
  "wasm-bindgen",
  "web-time",
+ "whichever",
 ]
 
 [[package]]
@@ -2704,6 +2705,7 @@ dependencies = [
  "tracing",
  "url",
  "uuid",
+ "whichever",
 ]
 
 [[package]]
@@ -5744,6 +5746,26 @@ dependencies = [
  "env_home",
  "rustix 1.1.6",
  "winsafe",
+]
+
+[[package]]
+name = "whichever"
+version = "0.10.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2fbd136280024fcea640248003e253b7710149dd8b1e225df46e17c12be0b50c"
+dependencies = [
+ "whichever-macros",
+]
+
+[[package]]
+name = "whichever-macros"
+version = "0.10.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cddae289e42c5eedab18f8298925019e0a27f51064e076b664cae75bbf680019"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.9",
 ]
 
 [[package]]

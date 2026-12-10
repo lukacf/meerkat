@@ -4509,6 +4509,7 @@ impl TranscriptEditError {
 /// compaction, and event logging behavior.
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+#[whichever::dispatchable]
 pub trait SessionService: Send + Sync {
     /// Execute a host UI request through this session's native owner. The
     /// process-only ingress receipt is authenticated independently of old runs.
@@ -4869,6 +4870,7 @@ pub trait SessionService: Send + Sync {
 /// access to comms runtime and injector handles.
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+#[whichever::dispatchable]
 pub trait SessionServiceCommsExt: SessionService {
     /// Get the comms runtime for a session, if available.
     async fn comms_runtime(
@@ -4915,6 +4917,7 @@ pub trait SessionServiceCommsExt: SessionService {
 /// session mutation operations shared across external surfaces.
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+#[whichever::dispatchable]
 pub trait SessionServiceControlExt: SessionService {
     /// Append one ordinary durable ordered System message to a session.
     ///
@@ -4970,6 +4973,7 @@ pub trait SessionServiceControlExt: SessionService {
 /// fetch full transcript contents when they explicitly opt in.
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+#[whichever::dispatchable]
 pub trait SessionServiceHistoryExt: SessionService {
     /// Read durable instruction activation records from authoritative session history.
     ///

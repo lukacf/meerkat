@@ -47,6 +47,7 @@ meerkat-machine-schema = { workspace = true }
 
 # Async runtime
 async-trait = { workspace = true }
+whichever = { workspace = true }
 
 # Serialization
 serde = { workspace = true, features = ["derive"] }

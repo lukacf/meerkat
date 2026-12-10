@@ -465,9 +465,9 @@ class WorkflowShapeTests(unittest.TestCase):
         shard recorded."""
         source = text(FORGE_CI)
         self.assertEqual(re.findall(r"(?m)^  ([A-Za-z_][A-Za-z0-9_-]*):$", source.split("\njobs:\n", 1)[1]),
-                         ["frontend", "agent-team-live", "backend-shard", "backend"])
+                         ["frontend", "agent-team-live", "cli-team-live", "backend-shard", "backend"])
         shard, backend = job_block("backend-shard", FORGE_CI), job_block("backend", FORGE_CI)
-        self.assertIn("\n    needs: [backend-shard, agent-team-live]\n", backend)
+        self.assertIn("\n    needs: [backend-shard, agent-team-live, cli-team-live]\n", backend)
         self.assertNotRegex(backend, r"(?m)^    if:")
         legs = [int(leg) for leg in re.search(r"(?m)^        shard: \[([0-9, ]+)\]$", shard).group(1).split(", ")]
         self.assertEqual(legs, list(range(len(legs))))
@@ -593,14 +593,15 @@ class WorkflowShapeTests(unittest.TestCase):
         success. This row fails when the graph stops saying so."""
         source = text(FORGE_CI)
         self.assertEqual(self.job_graph_faults(source), [])
-        self.assertIn("\n    needs: [backend-shard, agent-team-live]\n", job_block("backend", FORGE_CI))
+        self.assertIn("\n    needs: [backend-shard, agent-team-live, cli-team-live]\n", job_block("backend", FORGE_CI))
         self.assertNotIn("continue-on-error", source)
         changes = {
             "backend has a condition of its own": (
-                "\n    needs: [backend-shard, agent-team-live]\n",
-                "\n    needs: [backend-shard, agent-team-live]\n    if: ${{ !cancelled() }}\n"),
+                "\n    needs: [backend-shard, agent-team-live, cli-team-live]\n",
+                "\n    needs: [backend-shard, agent-team-live, cli-team-live]\n    if: ${{ !cancelled() }}\n"),
             "backend does not need backend-shard": (
-                "\n    needs: [backend-shard, agent-team-live]\n", "\n    needs: [agent-team-live]\n"),
+                "\n    needs: [backend-shard, agent-team-live, cli-team-live]\n",
+                "\n    needs: [agent-team-live, cli-team-live]\n"),
             "a shard, or a step of it, may fail without failing the job": (
                 "      - name: Backend regression tests\n",
                 "      - name: Backend regression tests\n        continue-on-error: true\n"),
@@ -2158,7 +2159,8 @@ class EvidenceTests(unittest.TestCase):
         request's gate. A release binds the backend shards, the frontend and
         the backend job of one attempt: every backend shard the workflow
         declares must have planned in the attempt the evidence binds. (The
-        attempt of the agent-team-live job is not read, here or before.)"""
+        attempt of the agent-team-live job is not read, here or before, and
+        neither is the cli-team-live job's.)"""
         one_attempt = "; a release binds the backend shards, the frontend and the backend job of one attempt"
         retried = [(shard, 1) for shard in range(12) if shard != 5] + [(5, 2)]
         with self.assertRaises(forge.ProtocolError) as refusal:

@@ -1096,6 +1096,8 @@ export type {
   FetchLike,
   FetchLikeResponse,
   GatewayTransportFactory,
+  InitProgress,
+  InitProgressHandler,
   PersistentTransportOptions,
   PersistentTransportStdioSlot,
   TransportTermination,

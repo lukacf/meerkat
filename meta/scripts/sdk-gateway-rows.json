@@ -14,22 +14,6 @@
       "class": "no_gateway_row",
       "reason": "Plays the gateway child itself over two pipes; it only removes the variable from its child's environment."
     },
-    "test_agent_events_real_gateway.py": {
-      "class": "not_named_yet",
-      "reason": "Needs only a built gateway."
-    },
-    "test_connector_key_pair_real_gateway.py": {
-      "class": "not_named_yet",
-      "reason": "Needs only a built gateway."
-    },
-    "test_customizer_tools_real_gateway.py": {
-      "class": "not_named_yet",
-      "reason": "Needs only a built gateway."
-    },
-    "test_customizer_two_mobs_real_gateway.py": {
-      "class": "not_named_yet",
-      "reason": "Needs only a built gateway."
-    },
     "test_gateway_lookup.py": {
       "class": "no_gateway_row",
       "reason": "Rows of the lookup that finds a built gateway, over directories they make; they start no gateway."
@@ -38,57 +22,21 @@
       "class": "own_runner",
       "reason": "Needs a question set that is pending before the gateway starts (META_SDK_HELD_QUESTION_STATE). scripts/run-sdk-held-question-rows.sh seeds it, runs the file and fails unless every row ran."
     },
-    "test_host_tool_call_cut_real_gateway.py": {
-      "class": "not_named_yet",
-      "reason": "Needs only a built gateway."
-    },
-    "test_identity_family_real_gateway.py": {
-      "class": "not_named_yet",
-      "reason": "Needs only a built gateway."
-    },
     "test_identity_first_downstream.py": {
       "class": "needs_more",
       "reason": "Every row makes real Anthropic turns: besides the gateway it needs a provider key, which no lane supplies."
     },
     "test_identity_first_downstream_e2e.py": {
       "class": "needs_more",
-      "reason": "Its rows make real Anthropic turns and need a provider key, which no lane supplies. One row, test_lazy_gateway_init_seats_every_identity_without_building_it, needs only the gateway and is not named yet."
-    },
-    "test_init_protocol_real_gateway.py": {
-      "class": "not_named_yet",
-      "reason": "Needs only a built gateway."
+      "reason": "Nine of its ten rows make real Anthropic turns and need a provider key, which no lane supplies. The tenth, test_lazy_gateway_init_seats_every_identity_without_building_it, needs only the gateway and is not named yet."
     },
     "test_kitchen_sink.py": {
       "class": "needs_more",
       "reason": "Its gateway rows (TestTeamIncident) make real Anthropic turns: besides the gateway they need a provider key, which no lane supplies. Its other rows test its own oracles and start no gateway."
     },
-    "test_mob_announcements.py": {
-      "class": "not_named_yet",
-      "reason": "One row, test_announcement_sources_round_trip, starts a built gateway and needs nothing else; the other rows start none."
-    },
     "test_mob_hosts_real_gateway.py": {
       "class": "needs_more",
-      "reason": "Its member-host rows also need an rkat built from the tree (META_MEMBER_HOST_RKAT_BIN). Its other rows need only the gateway and are not named yet."
-    },
-    "test_profile_capabilities_real_gateway.py": {
-      "class": "not_named_yet",
-      "reason": "Needs only a built gateway."
-    },
-    "test_schedule_fire_bootstrap_real_gateway.py": {
-      "class": "not_named_yet",
-      "reason": "Needs only a built gateway."
-    },
-    "test_terminal_usage_real_gateway.py": {
-      "class": "not_named_yet",
-      "reason": "Needs only a built gateway."
-    },
-    "test_wire_cross_mob_real_gateways.py": {
-      "class": "not_named_yet",
-      "reason": "Needs only a built gateway."
-    },
-    "test_workgraph_finish_by_real_gateway.py": {
-      "class": "not_named_yet",
-      "reason": "Needs only a built gateway."
+      "reason": "Twelve of its fifteen rows also need an rkat built from the tree (META_MEMBER_HOST_RKAT_BIN). The other three need only the gateway and are not named yet."
     }
   },
   "typescript": {
@@ -100,45 +48,17 @@
       "class": "own_runner",
       "reason": "Needs a question set that is pending before the gateway starts (META_SDK_HELD_QUESTION_STATE). scripts/run-sdk-held-question-rows.sh seeds it, runs the file and fails unless every row ran."
     },
-    "host-tool-call-cut-real-gateway.test.ts": {
-      "class": "not_named_yet",
-      "reason": "Needs only a built gateway."
-    },
-    "identities-real-gateway.test.ts": {
-      "class": "not_named_yet",
-      "reason": "Needs only a built gateway."
-    },
-    "init-protocol.test.ts": {
-      "class": "not_named_yet",
-      "reason": "One row, \"is handed a real gateway's phases, storage first and serve last\", starts a built gateway and needs nothing else; the other rows start none. It is not named yet."
-    },
-    "mob-announcements.test.ts": {
-      "class": "not_named_yet",
-      "reason": "One row, announcement_sources_round_trip, starts a built gateway and needs nothing else; the other rows start none."
-    },
     "mob-hosts-real-gateway.test.ts": {
       "class": "needs_more",
-      "reason": "Its member-host rows also need an rkat built from the tree (META_MEMBER_HOST_RKAT_BIN). Its other rows need only the gateway and are not named yet."
+      "reason": "Twelve of its fifteen rows also need an rkat built from the tree (META_MEMBER_HOST_RKAT_BIN). The other three need only the gateway and are not named yet."
     },
     "schedule-fire-gated-real-gateway.test.ts": {
       "class": "not_named_yet",
-      "reason": "Needs only a built gateway."
-    },
-    "schedule-fire-real-gateway.test.ts": {
-      "class": "not_named_yet",
-      "reason": "Needs only a built gateway."
+      "reason": "Needs only a built gateway, and its two rows pass as the gateway check runs them. Each row depends on the wall clock: it asserts that its seed host stopped before the next stored occurrence came due, a minute after the seed. The file is named once its rows no longer depend on the clock."
     },
     "schedule-fire-restart-real-gateway.test.ts": {
       "class": "not_named_yet",
-      "reason": "Needs only a built gateway."
-    },
-    "terminal-usage-real-gateway.test.ts": {
-      "class": "not_named_yet",
-      "reason": "Needs only a built gateway."
-    },
-    "workgraph-finish-by-real-gateway.test.ts": {
-      "class": "not_named_yet",
-      "reason": "Needs only a built gateway."
+      "reason": "Needs only a built gateway, and its row passes as the gateway check runs it. The row depends on the wall clock: it asserts that its seed host stopped before the next stored occurrence came due, a minute after the seed. The file is named once its row no longer depends on the clock."
     }
   }
 }

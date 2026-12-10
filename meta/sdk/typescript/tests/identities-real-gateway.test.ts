@@ -27,6 +27,8 @@ import {
 } from "../src/index.js";
 import type { IdentitiesHandle } from "../src/index.js";
 
+import { enterOwnHomes } from "./own-homes.js";
+
 const gatewayBin = process.env.META_RPC_GATEWAY_BIN;
 const skip = !gatewayBin && "META_RPC_GATEWAY_BIN is not set";
 
@@ -142,22 +144,30 @@ async function withGateway(
   policy: Record<string, unknown> | null = HOST_MAY_CHANGE_AGENTS,
 ): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), "meta-identities-"));
-  const mobToml = join(dir, "mob.toml");
-  writeFileSync(mobToml, MOB_TOML);
-  let builder = Meta.builder()
-    .gateway(gatewayBin as string)
-    .mob(mobToml)
-    .persistentState(join(dir, "state"))
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    .rosterProvider(roster as any);
-  if (policy !== null) builder = builder.identityCreation(policy);
-  const runtime = await builder.build();
+  // The gateway takes this process's environment when the runtime is built.
+  // It gets homes under the row's directory, so that it writes nothing under
+  // the caller's home.
+  const leaveOwnHomes = enterOwnHomes(dir);
   try {
-    await run(runtime.identities, (method, params) =>
-      runtime._rpc(method, params as Record<string, unknown>),
-    );
+    const mobToml = join(dir, "mob.toml");
+    writeFileSync(mobToml, MOB_TOML);
+    let builder = Meta.builder()
+      .gateway(gatewayBin as string)
+      .mob(mobToml)
+      .persistentState(join(dir, "state"))
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      .rosterProvider(roster as any);
+    if (policy !== null) builder = builder.identityCreation(policy);
+    const runtime = await builder.build();
+    try {
+      await run(runtime.identities, (method, params) =>
+        runtime._rpc(method, params as Record<string, unknown>),
+      );
+    } finally {
+      await runtime.shutdown();
+    }
   } finally {
-    await runtime.shutdown();
+    leaveOwnHomes();
     rmSync(dir, { recursive: true, force: true });
   }
 }

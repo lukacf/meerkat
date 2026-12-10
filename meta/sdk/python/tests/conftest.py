@@ -56,9 +56,25 @@ def keyless_member_gateway(tmp_path: Path, keyless_gateway_transport):
 
 
 _GATEWAY_CASES = {
+    "test_agent_events_real_gateway.py": (
+        "test_a_subscriber_receives_run_completed_with_nothing_sent_after_the_run",
+        "test_a_subscriber_that_connects_after_the_run_receives_it_whole",
+        "test_a_mob_subscriber_receives_run_completed_with_nothing_sent_after_the_run",
+    ),
     "test_agent_memory_real_gateway.py": (
         "test_python_agent_memory_imports_legacy_markdown_and_forgets",
         "test_python_agent_memory_defaults_to_sqlite_store",
+    ),
+    "test_connector_key_pair_real_gateway.py": (
+        "test_the_gateway_admits_the_helpers_pair_and_refuses_each_half",
+    ),
+    "test_customizer_tools_real_gateway.py": (
+        "test_customizer_tools_are_still_advertised_after_a_restart",
+        "test_the_member_callbacks_of_a_gateway_name_its_launch_mob",
+    ),
+    "test_customizer_two_mobs_real_gateway.py": (
+        "test_a_launch_mobs_agent_reaches_its_customizer_tool_with_no_second_mob",
+        "test_one_agent_name_in_two_mobs_reaches_only_its_own_mobs_customizer_tool",
     ),
     "test_decision_presentations_real_gateway.py": (
         "test_a_presentation_given_as_a_mapping_is_recorded_by_the_gateway",
@@ -66,8 +82,75 @@ _GATEWAY_CASES = {
         "test_a_typed_presentation_that_shows_nothing_is_refused_incomplete_by_the_gateway",
         "test_the_typed_value_rules_are_the_gateways_own_and_no_stricter",
     ),
+    "test_host_tool_call_cut_real_gateway.py": (
+        "test_a_host_tool_cut_at_the_operators_tool_timeout_ends_its_handler_with_a_typed_cut[session_builder]",
+        "test_a_host_tool_cut_at_the_operators_tool_timeout_ends_its_handler_with_a_typed_cut[agent_customizer]",
+        "test_an_answered_host_tool_call_names_its_time_limit_and_is_not_cut[session_builder]",
+        "test_an_answered_host_tool_call_names_its_time_limit_and_is_not_cut[agent_customizer]",
+    ),
+    "test_identity_family_real_gateway.py": (
+        "test_list_names_every_agent_the_same_way",
+        "test_an_agent_without_a_display_name_has_none",
+        "test_get_reads_one_agent_in_full",
+        "test_adopt_releases_a_configured_agent_and_replays",
+        "test_operation_reads_a_change_by_either_name",
+        "test_create_commits_a_dormant_agent",
+        "test_update_changes_an_agent_and_says_when_instructions_apply",
+        "test_archive_and_unarchive_keep_the_agent",
+        "test_remove_retires_the_name_for_good",
+        "test_changes_hold_refuses_every_change_until_released",
+        "test_withdraw_refuses_an_operation_no_decision_is_held_for",
+        "test_a_change_a_person_must_decide_is_held_read_and_withdrawn",
+        "test_a_create_and_an_update_set_who_reaches_an_agent_and_how_it_runs",
+        "test_a_change_that_stops_or_restores_an_agent_says_what_became_of_its_schedules",
+        "test_the_host_settles_the_preparation_of_an_agent_it_created",
+        "test_a_status_says_when_the_roster_lists_an_agent_served_from_its_record",
+        "test_get_list_the_directory_and_a_plan_say_when_the_roster_lists_an_agent",
+        "test_an_agent_that_waits_for_its_host_says_so_and_names_its_create",
+        "test_an_archived_agent_says_so_on_its_status",
+        "test_a_held_change_of_an_agent_is_one_of_its_open_operations",
+        "test_directory_lists_what_a_change_may_name",
+        "test_plan_answers_the_outcome_and_writes_nothing",
+        "test_a_policy_the_gateway_cannot_read_refuses_the_launch",
+        "test_a_launch_without_the_policy_refuses_every_change",
+        "test_a_disabled_policy_refuses_every_change",
+        "test_a_policy_without_a_matching_rule_denies_the_change",
+        "test_params_the_gateway_cannot_read_are_the_familys_refusal",
+    ),
+    "test_init_protocol_real_gateway.py": (
+        "test_reentrant_rpc_from_a_startup_callback_is_refused_at_once",
+        "test_the_gateway_names_its_startup_phases_to_the_init_progress_handler",
+    ),
+    "test_mob_announcements.py": (
+        "test_announcement_sources_round_trip",
+    ),
+    "test_profile_capabilities_real_gateway.py": (
+        "test_real_gateway_reset_reprofile_materializes_shell_tools",
+        "test_real_gateway_schedule_tools_name_a_schedule_granted_member_surface",
+    ),
     "test_question_opens_while_host_is_connected_real_gateway.py": (
         "test_a_question_an_agent_asks_while_the_host_is_connected_is_noticed_read_and_answered",
+    ),
+    "test_run_homes.py": (
+        "test_a_gateway_started_as_most_files_start_it_keeps_its_key_pair_under_the_runs_homes",
+        "test_a_run_started_under_other_homes_leaves_them_empty",
+    ),
+    "test_schedule_fire_bootstrap_real_gateway.py": (
+        "test_stored_schedule_completes_before_public_build_returns",
+    ),
+    "test_session_identity_config_root_real_gateway.py": (
+        "test_the_agents_key_pair_is_kept_under_the_root_the_builder_names",
+    ),
+    "test_terminal_usage_real_gateway.py": (
+        "test_a_run_of_two_model_calls_reports_each_call_and_the_session_total",
+        "test_the_mob_stream_carries_the_same_typed_usage",
+        "test_a_model_that_reports_no_usage_leaves_every_call_without_usage",
+    ),
+    "test_wire_cross_mob_real_gateways.py": (
+        "test_wire_cross_mob_between_two_gateway_processes_delivers_both_ways",
+        "test_wire_cross_mob_between_two_gateways_without_endpoints_is_refused_plainly",
+        "test_a_wire_between_gateways_with_fixed_member_addresses_survives_a_restart",
+        "test_a_wire_between_gateways_with_kernel_picked_ports_is_lost_at_a_restart_and_recovered",
     ),
     "test_work_orders_real_gateway.py": (
         "test_the_host_declares_reads_offers_is_refused_by_code_and_accepts",
@@ -75,6 +158,12 @@ _GATEWAY_CASES = {
         "test_an_order_between_two_mobs_of_one_gateway_and_the_refusals_that_tell_nothing",
         "test_the_same_declaration_applied_again_leaves_the_receiving_half_as_it_was",
         "test_the_offerer_reads_the_result_the_other_side_closed_with",
+    ),
+    "test_workgraph_finish_by_real_gateway.py": (
+        "test_a_finish_by_is_created_read_set_and_cleared_through_a_real_gateway",
+        "test_a_future_finish_by_permits_a_claim_now_and_a_future_not_before_still_holds_readiness",
+        "test_a_passed_finish_by_holds_back_neither_the_create_nor_a_claim",
+        "test_a_finish_by_reads_the_same_after_a_restart_on_the_same_state",
     ),
 }
 
@@ -91,6 +180,17 @@ def pytest_configure(config):
         if not binary.strip() or not Path(binary).is_file() or not os.access(binary, os.X_OK):
             raise pytest.UsageError("--require-gateway-cases needs META_GATEWAY_BIN to name an executable file")
         config.pluginmanager.register(_GatewayCaseReceipt(config.rootpath))
+    # Before a test module is imported: the run gets homes of its own, so
+    # that no gateway of a row writes under the caller's (run_homes).
+    from . import run_homes
+
+    run_homes.enter()
+
+
+def pytest_unconfigure(config):
+    from . import run_homes
+
+    run_homes.leave()
 
 
 def pytest_terminal_summary(terminalreporter):

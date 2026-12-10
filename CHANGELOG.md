@@ -547,6 +547,25 @@ them.
   receipts. Distinct variant markers prevent TLC comparison errors without
   dropping samples; Rust kernels and stored formats are unchanged.
 
+- A model fallback to a GPT-5.6 or GPT-6 model is committed. A fallback
+  whose target was an OpenAI catalog model that gives its requests a
+  prompt-cache key naming the model (the eleven GPT-5.6 and GPT-6 rows) was
+  staged and then skipped with the reason `request_unsupported`, whatever
+  the failing model: the retries ran on the failing model, the target was
+  never asked, and the turn ended with the failing model's failure. Before
+  a fallback is committed its request is rebuilt for the target and judged
+  once more, and there the target's own request defaults were read as
+  requirements of the caller that the target did not keep. A field of the
+  request that equals the target's own default is no requirement of the
+  caller now: the request rebuilt for the target is admitted, and so is a
+  failed request that names a provider parameter with the value the
+  target's own default already carries. A provider-specific parameter the
+  caller set (`provider_params.provider_tag`) that the target does not
+  carry still skips the target, with the same reason. A target without
+  request defaults of its own (a custom model, or a catalog model whose row
+  names no prompt-cache default, such as GPT-5.5) fell back before and
+  still does. Every release since 0.8.49 has this defect.
+
 - A member seated under another member's session is reloaded and retired
   when its own registration needs a durability reload. Such a member (one
   spawned from another member's session, as that member's spawn tools do)

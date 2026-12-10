@@ -30,19 +30,20 @@ pub struct ModelFallbackClient {
 }
 
 /// The provider-tag knobs a caller explicitly asked for: `params`' tag with
-/// build-derived request defaults (`defaults`: prompt-cache policy, native
-/// tool bodies), web search and structured output cleared. Web search is
-/// judged by tool parity and structured output by schema compilation, so
-/// neither is a tag requirement here. `None` when nothing is left.
+/// the build-derived request defaults of each tag in `defaults`
+/// (prompt-cache policy, native tool bodies), web search and structured
+/// output cleared. Web search is judged by tool parity and structured output
+/// by schema compilation, so neither is a tag requirement here. `None` when
+/// nothing is left.
 fn provider_tag_requirements(
     params: &ProviderParamsOverride,
-    defaults: Option<&meerkat_core::lifecycle::run_primitive::ProviderTag>,
+    defaults: &[Option<&meerkat_core::lifecycle::run_primitive::ProviderTag>],
 ) -> Option<meerkat_core::lifecycle::run_primitive::ProviderTag> {
     use meerkat_core::lifecycle::run_primitive::ProviderTag;
     let mut remaining = params.clone();
     remaining.clear_web_search();
     let mut tag = remaining.provider_tag?;
-    if let Some(defaults) = defaults {
+    for defaults in defaults.iter().flatten() {
         tag.clear_matching_defaults(defaults);
     }
     let has_requirements = match &mut tag {
@@ -77,11 +78,18 @@ fn is_tool_choice_refusal(error: &meerkat_core::error::LlmProviderError) -> bool
 /// request.
 ///
 /// `request.provider_params` is the effective per-request value: explicit
-/// params with the source candidate's build-derived request defaults merged
-/// in, and `target` likewise carries the target's own. Those defaults describe
-/// how each provider lowers a request, not what the caller asked for (the
-/// OpenAI prompt-cache key even names the model), so each side's defaults are
-/// cleared before the provider tags are compared.
+/// params with build-derived request defaults merged in, and `target`
+/// likewise carries the target's own. Those defaults describe how each
+/// provider lowers a request, not what the caller asked for (the OpenAI
+/// prompt-cache key even names the model), so they are cleared before the
+/// provider tags are compared.
+///
+/// The request's defaults are the source candidate's on the failed request,
+/// and the target's own on the request the agent loop rebuilds for the
+/// target and has judged once more before the commit. A field of the request
+/// that equals either is therefore no requirement of the caller: the
+/// source's default is not the caller's, and the target's own default is a
+/// value the target carries in any case.
 fn preserves_request_requirements(
     request: &ModelFallbackRequest<'_>,
     source_defaults: Option<&meerkat_core::lifecycle::run_primitive::ProviderTag>,
@@ -114,10 +122,10 @@ fn preserves_request_requirements(
     {
         return false;
     }
-    match provider_tag_requirements(source, source_defaults) {
+    match provider_tag_requirements(source, &[source_defaults, target_defaults]) {
         None => true,
         Some(required) => {
-            provider_tag_requirements(target, target_defaults).as_ref() == Some(&required)
+            provider_tag_requirements(target, &[target_defaults]).as_ref() == Some(&required)
         }
     }
 }

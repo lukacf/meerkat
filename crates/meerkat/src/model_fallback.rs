@@ -88,8 +88,11 @@ fn is_tool_choice_refusal(error: &meerkat_core::error::LlmProviderError) -> bool
 /// and the target's own on the request the agent loop rebuilds for the
 /// target and has judged once more before the commit. A field of the request
 /// that equals either is therefore no requirement of the caller: the
-/// source's default is not the caller's, and the target's own default is a
-/// value the target carries in any case.
+/// source's default is not the caller's, and a default of the target that
+/// the target's request still carries is a value the target sends in any
+/// case. A default the target's own params override is not such a value: a
+/// field of the request that equals it stays a requirement, which the
+/// target does not keep.
 fn preserves_request_requirements(
     request: &ModelFallbackRequest<'_>,
     source_defaults: Option<&meerkat_core::lifecycle::run_primitive::ProviderTag>,
@@ -122,7 +125,19 @@ fn preserves_request_requirements(
     {
         return false;
     }
-    match provider_tag_requirements(source, &[source_defaults, target_defaults]) {
+    // The target's defaults that its request still carries: its defaults
+    // without the ones its own params override (`target` is what it sends,
+    // its params with its defaults merged in).
+    let carried_target_defaults = target_defaults.map(|defaults| {
+        let mut overridden = defaults.clone();
+        if let Some(sent) = target.provider_tag.as_ref() {
+            overridden.clear_matching_defaults(sent);
+        }
+        let mut carried = defaults.clone();
+        carried.clear_matching_defaults(&overridden);
+        carried
+    });
+    match provider_tag_requirements(source, &[source_defaults, carried_target_defaults.as_ref()]) {
         None => true,
         Some(required) => {
             provider_tag_requirements(target, &[target_defaults]).as_ref() == Some(&required)

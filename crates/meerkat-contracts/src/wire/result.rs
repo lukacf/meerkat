@@ -471,6 +471,7 @@ mod tests {
         }
     }
 
+    #[allow(clippy::expect_used)]
     fn skill(name: &str) -> SkillKey {
         SkillKey::builtin(meerkat_core::skills::SkillName::parse(name).expect("a skill name"))
     }

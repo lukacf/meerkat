@@ -963,7 +963,11 @@ pub(crate) async fn create_session_with_params_on_route_and_configured_mcp(
         // failed) is answered as an immediate create answers it, and a
         // success (a session some other path built) answers the placeholder.
         // The create answers for what the build left out as well: the first
-        // turn's own answer, which would carry it, is read by no one.
+        // turn's own answer, which would carry it, is read by no one. A
+        // create that took its events reads the report there and its answer
+        // writes no list; one that did not is written the list, and that
+        // answer settles what the build owes, so that no turn's answer
+        // names the skills a second time when the first turn fails.
         let skill_resolution_failures = tokio::select! {
             biased;
             () = first_build.built() => {
@@ -975,7 +979,11 @@ pub(crate) async fn create_session_with_params_on_route_and_configured_mcp(
                 if let Ok(Err(rpc_err)) = first_turn.try_recv() {
                     log_unanswered_first_turn_failure(&session_id, &rpc_err);
                 }
-                runtime.build_skill_resolution_failures(&session_id).await
+                if session_events {
+                    Vec::new()
+                } else {
+                    runtime.settle_build_skill_resolution_failures(&session_id).await
+                }
             }
             outcome = &mut first_turn => match outcome {
                 // Built by some other path than a promotion.

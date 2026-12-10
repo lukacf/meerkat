@@ -14479,8 +14479,8 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
 
     /// [`Self::build_skill_resolution_failures`] for the request whose
     /// runtime input is `input_id`: the list when the first turn after the
-    /// build that ended with a run result applied that input, and empty for
-    /// every other input (see
+    /// build that ended with a run result applied that input at its start,
+    /// and empty for every other input (see
     /// [`EphemeralSessionService::build_skill_resolution_failures_for_input`]).
     pub async fn build_skill_resolution_failures_for_input(
         &self,
@@ -14490,6 +14490,18 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         self.inner
             .build_skill_resolution_failures_for_input(id, input_id)
             .await
+    }
+
+    /// [`Self::build_skill_resolution_failures`] for an answer written for
+    /// the build itself and not for a turn, which settles what the build
+    /// owes: no turn's answer carries the list after an answer that named a
+    /// skill (see
+    /// [`EphemeralSessionService::settle_build_skill_resolution_failures`]).
+    pub async fn settle_build_skill_resolution_failures(
+        &self,
+        id: &SessionId,
+    ) -> Vec<meerkat_core::SkillResolutionFailure> {
+        self.inner.settle_build_skill_resolution_failures(id).await
     }
 
     /// Bounded durable event replay used by bridge pagination. Projection

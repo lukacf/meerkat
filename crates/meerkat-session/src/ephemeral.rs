@@ -2982,7 +2982,9 @@ impl InstalledToolRestrictions {
 ///   run result. A turn that ends in an error, a pending callback or an
 ///   interrupt has no run result to carry the list, so it does not use the
 ///   list up: a caller that reads answers and no events still learns it
-///   from the next turn that ends with a result.
+///   from the next turn that ends with a result. An answer written for the
+///   build itself, which names a skill before any turn has answered,
+///   settles the list in that turn's place.
 #[derive(Default)]
 struct BuildReport {
     /// The envelopes the first turn's own sink is owed, until it has
@@ -2993,11 +2995,12 @@ struct BuildReport {
     /// A turn has started since the build. From then on nothing published
     /// outside a turn is the build's.
     turn_started: bool,
-    /// The inputs the running turn applied, kept while no turn has ended
-    /// with a run result yet. A direct turn applies none.
+    /// The inputs the running turn applied at its start, kept while no turn
+    /// has ended with a run result yet. A direct turn applies none.
     running_turn_inputs: Option<Vec<InputId>>,
-    /// The inputs the answering turn applied: the first turn after the
-    /// build that ended with a run result.
+    /// The inputs the answering turn applied at its start: the first turn
+    /// after the build that ended with a run result. Empty once an answer
+    /// written for the build itself settled what the build owes.
     answering_turn_inputs: Option<Vec<InputId>>,
     /// A turn started after the answering turn ended.
     later_turn_started: bool,
@@ -3085,7 +3088,7 @@ impl BuildReport {
 
     /// The skills the build left out, for the answer of the request that
     /// entered as `input`: the list when the answering turn applied that
-    /// input.
+    /// input at its start.
     fn skill_resolution_failures_for_input(
         &self,
         input: &InputId,
@@ -3098,6 +3101,20 @@ impl BuildReport {
             return Vec::new();
         }
         self.skill_resolution_failures.clone()
+    }
+
+    /// The skills the build left out, for an answer written for the build
+    /// itself and not for a turn: a create that answers when its session is
+    /// built, while its first turn runs on. An answer that names a skill
+    /// settles what the build owes. It stands where the answering turn's
+    /// answer would, so no turn's answer carries the list after it, whether
+    /// the turn that is running ends with a run result or not.
+    fn answered_for_the_build(&mut self) -> Vec<meerkat_core::SkillResolutionFailure> {
+        let failures = self.skill_resolution_failures();
+        if !failures.is_empty() && self.answering_turn_inputs.is_none() {
+            self.answering_turn_inputs = Some(Vec::new());
+        }
+        failures
     }
 }
 
@@ -9584,11 +9601,12 @@ impl<B: SessionAgentBuilder + 'static> EphemeralSessionService<B> {
     /// [`Self::build_skill_resolution_failures`] for the request whose
     /// runtime input is `input_id`: the list when the answering turn (the
     /// first turn after the build that ended with a run result) applied
-    /// that input, and empty for every other input, whenever it is read
-    /// while the session is live. Each request the answering turn applied
-    /// reads the list, and a request a later turn applied reads none,
-    /// although that later turn may have started before the answering
-    /// turn's answer was written.
+    /// that input at its start, and empty for every other input, whenever
+    /// it is read while the session is live. Each request the answering
+    /// turn applied at its start reads the list, and a request a later turn
+    /// applied reads none, although that later turn may have started before
+    /// the answering turn's answer was written. An input a run takes after
+    /// its start is not counted: its request reads none.
     pub async fn build_skill_resolution_failures_for_input(
         &self,
         id: &SessionId,
@@ -9598,6 +9616,24 @@ impl<B: SessionAgentBuilder + 'static> EphemeralSessionService<B> {
             .with_handle(id, |session| {
                 lock_build_report(&session.build_report)
                     .skill_resolution_failures_for_input(input_id)
+            })
+            .await
+            .unwrap_or_default()
+    }
+
+    /// [`Self::build_skill_resolution_failures`] for an answer written for
+    /// the build itself and not for a turn: a create that answers when its
+    /// session is built, while its first turn runs on. An answer that names
+    /// a skill settles what the build owes: no turn's answer carries the
+    /// list after it, also when the turn that is running ends without a run
+    /// result. Call it only for an answer that writes the list.
+    pub async fn settle_build_skill_resolution_failures(
+        &self,
+        id: &SessionId,
+    ) -> Vec<meerkat_core::SkillResolutionFailure> {
+        self.sessions
+            .with_handle(id, |session| {
+                lock_build_report(&session.build_report).answered_for_the_build()
             })
             .await
             .unwrap_or_default()

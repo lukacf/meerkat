@@ -5494,14 +5494,16 @@ impl SessionRuntime {
     }
 
     /// The skills the build of `session_id` left out, for an answer written
-    /// when the build is done and before the first turn's own answer: the
-    /// `keep_alive` create's. Empty once a later turn has started.
-    pub(crate) async fn build_skill_resolution_failures(
+    /// when the build is done and not for a turn: the `keep_alive` create's.
+    /// An answer that names a skill settles what the build owes, so no
+    /// turn's answer names it again. Call it only for an answer that writes
+    /// the list.
+    pub(crate) async fn settle_build_skill_resolution_failures(
         &self,
         session_id: &SessionId,
     ) -> Vec<meerkat_core::SkillResolutionFailure> {
         self.service
-            .build_skill_resolution_failures(session_id)
+            .settle_build_skill_resolution_failures(session_id)
             .await
     }
 

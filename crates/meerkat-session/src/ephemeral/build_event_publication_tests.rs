@@ -757,6 +757,91 @@ async fn a_turn_that_ends_without_a_result_leaves_the_builds_report_to_the_next_
     );
 }
 
+/// An answer written for the build itself settles what the build owes. A
+/// create that answers when its session is built, while its first turn
+/// runs on, names the skills in that answer. Its first turn then ends in an
+/// error here, and the turn after it ends with a result: that turn's
+/// request reads nothing, where it would have read the list had no answer
+/// named it.
+#[tokio::test]
+async fn an_answer_written_for_the_build_settles_what_the_build_owes() {
+    let service = EphemeralSessionService::new(
+        LeavesSkillsOutBuilder::leaving_out(&["field-notes"]).whose_first_run_fails(),
+        4,
+    );
+    let session_id = service
+        .create_session(create_request(InitialTurnPolicy::Defer, None))
+        .await
+        .expect("create the deferred session")
+        .session_id;
+    let report = vec![left_out(&builtin("field-notes"))];
+
+    assert_eq!(
+        service
+            .settle_build_skill_resolution_failures(&session_id)
+            .await,
+        report,
+        "the answer written for the build names the skill"
+    );
+    assert_eq!(
+        service.build_skill_resolution_failures(&session_id).await,
+        report,
+        "a second answer written before any turn ends still reads it"
+    );
+
+    let (failed, next) = (InputId::new(), InputId::new());
+    let (turn_tx, mut turn_rx) = mpsc::channel(64);
+    let mut failing_turn = runtime_turn_request();
+    failing_turn.event_tx = Some(turn_tx);
+    service
+        .apply_runtime_turn(
+            &session_id,
+            RunId::new(),
+            failing_turn,
+            RunApplyBoundary::RunStart,
+            vec![failed],
+        )
+        .await
+        .expect_err("the first turn ends in an error");
+    assert_eq!(
+        reported(&received(&mut turn_rx)),
+        report,
+        "the first turn's own sink still received the build's report"
+    );
+
+    service
+        .apply_runtime_turn(
+            &session_id,
+            RunId::new(),
+            runtime_turn_request(),
+            RunApplyBoundary::RunStart,
+            vec![next.clone()],
+        )
+        .await
+        .expect("the next turn ends with a result");
+    assert!(
+        service
+            .build_skill_resolution_failures_for_input(&session_id, &next)
+            .await
+            .is_empty(),
+        "the build's debt was settled: the next turn's request reads nothing"
+    );
+    assert!(
+        service
+            .build_skill_resolution_failures(&session_id)
+            .await
+            .is_empty(),
+        "and neither does a read that names no input"
+    );
+    assert!(
+        service
+            .settle_build_skill_resolution_failures(&SessionId::new())
+            .await
+            .is_empty(),
+        "a session that is not live has nothing to settle"
+    );
+}
+
 /// A build that left nothing out publishes nothing before its first turn and
 /// reports nothing, and a session that is not live reports nothing.
 #[tokio::test]

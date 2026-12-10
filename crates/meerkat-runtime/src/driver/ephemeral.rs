@@ -8732,6 +8732,7 @@ mod tests {
         InputAbandonReason, InputLifecycleState, InputStateSeed, InputTerminalOutcome,
     };
     use crate::meerkat_machine::dsl as mm_dsl;
+    use crate::runtime_event::{InputLifecycleEvent, RuntimeEvent};
     use crate::traits::{RuntimeDriver, RuntimeDriverError};
     use crate::{RuntimeState, WakeMode};
     use chrono::Utc;
@@ -12154,5 +12155,121 @@ mod tests {
             panic!("the entry stays ephemeral");
         };
         assert_eq!(driver.current_run_id(), Some(run_id));
+    }
+
+    /// Records `count` events through the driver's recording door and
+    /// returns the inputs they name, oldest first.
+    fn record_events(driver: &mut EphemeralRuntimeDriver, count: usize) -> Vec<InputId> {
+        (0..count)
+            .map(|_| {
+                let input_id = InputId::new();
+                driver.emit_event(RuntimeEvent::InputLifecycle(InputLifecycleEvent::Queued {
+                    input_id: input_id.clone(),
+                }));
+                input_id
+            })
+            .collect()
+    }
+
+    /// Drains the driver and returns the inputs the drained events name, in
+    /// the order the drain returned them.
+    fn drain_named_inputs(driver: &mut EphemeralRuntimeDriver) -> Vec<InputId> {
+        let drained = driver.drain_events();
+        let drained_count = drained.len();
+        let named: Vec<InputId> = drained
+            .into_iter()
+            .filter_map(|envelope| match envelope.event {
+                RuntimeEvent::InputLifecycle(InputLifecycleEvent::Queued { input_id }) => {
+                    Some(input_id)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            named.len(),
+            drained_count,
+            "every drained event is one this test recorded"
+        );
+        named
+    }
+
+    /// Asserts that a drain returned exactly `expected`, in order. A failure
+    /// names the counts or the first entry that differs, not the lists.
+    fn assert_drained_inputs(actual: &[InputId], expected: &[InputId], what: &str) {
+        assert_eq!(actual.len(), expected.len(), "{what}: count");
+        for (index, (actual, expected)) in actual.iter().zip(expected).enumerate() {
+            assert_eq!(actual, expected, "{what}: entry {index}");
+        }
+    }
+
+    /// A rollback snapshot carries no recorded event. One taken after 5,000
+    /// recorded events and restored after a drain puts none of them back:
+    /// what a drain handed out is the caller's, and the record stays empty.
+    #[test]
+    fn a_rollback_snapshot_carries_no_recorded_event() {
+        let mut driver =
+            EphemeralRuntimeDriver::new(LogicalRuntimeId::new("event-record-snapshot"));
+        record_events(&mut driver, 5_000);
+
+        let snapshot = driver.rollback_snapshot();
+        assert!(
+            !driver.drain_events().is_empty(),
+            "the recorded events are drained"
+        );
+        driver.restore_rollback_snapshot(snapshot);
+
+        let restored = driver.drain_events().len();
+        assert_eq!(
+            restored, 0,
+            "the restored snapshot put {restored} events back into the record"
+        );
+    }
+
+    /// A restore drops exactly the events recorded after its snapshot and
+    /// keeps the ones recorded before it, in order. Nested snapshots restore
+    /// in stack order, each to its own point.
+    #[test]
+    fn a_rollback_restore_drops_exactly_the_events_recorded_after_its_snapshot() {
+        let mut driver = EphemeralRuntimeDriver::new(LogicalRuntimeId::new("event-record-restore"));
+        let before_outer = record_events(&mut driver, 10);
+        let outer = driver.rollback_snapshot();
+        let before_inner = record_events(&mut driver, 3);
+        let inner = driver.rollback_snapshot();
+        record_events(&mut driver, 7);
+
+        driver.restore_rollback_snapshot(inner);
+        // Read the record at this point through a copy: a drain of the
+        // driver itself would empty what the outer restore is checked on.
+        let mut at_inner_restore = driver.clone();
+        assert_drained_inputs(
+            &drain_named_inputs(&mut at_inner_restore),
+            &[before_outer.clone(), before_inner].concat(),
+            "the inner restore drops the seven events recorded after it",
+        );
+
+        driver.restore_rollback_snapshot(outer);
+        assert_drained_inputs(
+            &drain_named_inputs(&mut driver),
+            &before_outer,
+            "the outer restore drops every event recorded after it",
+        );
+    }
+
+    /// A restore does not bring back what the bound dropped since its
+    /// snapshot. 200 undrained events and 100 more pass the bound of 256 by
+    /// 44: the restore drops the 100 and leaves the newest 156 of the 200.
+    #[test]
+    fn a_rollback_restore_does_not_bring_back_events_the_bound_dropped() {
+        let mut driver = EphemeralRuntimeDriver::new(LogicalRuntimeId::new("event-record-bound"));
+        let before = record_events(&mut driver, 200);
+        let snapshot = driver.rollback_snapshot();
+        record_events(&mut driver, 100);
+
+        driver.restore_rollback_snapshot(snapshot);
+        assert_drained_inputs(
+            &drain_named_inputs(&mut driver),
+            &before[44..],
+            "the restore keeps the events recorded before it that the bound still holds",
+        );
     }
 }

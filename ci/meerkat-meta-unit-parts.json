@@ -176,6 +176,7 @@
       "console_aggregator::conflict_signal_replay_tests",
       "console_aggregator::delta_compaction::tests",
       "console_aggregator::last_activity_tests",
+      "console_aggregator::member_kickoff_frame_tests",
       "console_aggregator::mob_lookup_tests",
       "console_aggregator::mob_registration_tests",
       "console_aggregator::retention_tests",

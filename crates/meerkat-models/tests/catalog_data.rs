@@ -1667,8 +1667,7 @@ fn gemini_4_carbon_capability_row_matches_the_official_model_page() {
 /// Google's model page, thinking guide and long decode page give Gemini 4
 /// Hydrogen the limits, inputs, caching and client-timeout guidance of
 /// Gemini 4 Argon. Its thinking levels are low, medium, high and xhigh, and
-/// its default is high: the row lists the three Meerkat's Gemini thinking
-/// level can send.
+/// its default is high: the row lists all four.
 #[test]
 fn gemini_4_hydrogen_capability_row_matches_the_official_model_page() {
     let caps = capabilities_for(Provider::Gemini, "gemini-4-hydrogen")
@@ -1691,9 +1690,13 @@ fn gemini_4_hydrogen_capability_row_matches_the_official_model_page() {
     assert_eq!(caps.thinking, ThinkingSupport::GeminiThinkingLevel);
     assert_eq!(
         caps.effort_levels,
-        [EffortLevel::Low, EffortLevel::Medium, EffortLevel::High],
-        "the levels Meerkat sends; Google also documents xhigh, which the \
-         Gemini thinking level cannot express"
+        [
+            EffortLevel::Low,
+            EffortLevel::Medium,
+            EffortLevel::High,
+            EffortLevel::Xhigh
+        ],
+        "the levels Google's thinking guide and model page list for the model"
     );
     assert!(
         !caps.supports_temperature && !caps.supports_top_p && !caps.supports_top_k,
@@ -1726,29 +1729,33 @@ fn gemini_4_hydrogen_capability_row_matches_the_official_model_page() {
     assert_eq!(caps.stream_inactivity_timeout_secs, Some(900));
 
     // Every other field equals the Argon row's: the two rows differ in
-    // identity only.
+    // identity and in the fourth thinking level.
     let argon = capabilities_for(Provider::Gemini, "gemini-4-argon")
         .expect("gemini-4-argon must be in the Gemini catalog");
-    let hydrogen_as_argon = format!("{caps:?}")
+    let hydrogen = format!("{caps:?}");
+    let four_levels = "effort_levels: [Low, Medium, High, Xhigh]";
+    assert!(hydrogen.contains(four_levels), "{hydrogen}");
+    let hydrogen_as_argon = hydrogen
         .replace("gemini-4-hydrogen", "gemini-4-argon")
-        .replace("Gemini 4 Hydrogen", "Gemini 4 Argon");
+        .replace("Gemini 4 Hydrogen", "Gemini 4 Argon")
+        .replace(four_levels, "effort_levels: [Low, Medium, High]");
     assert_eq!(hydrogen_as_argon, format!("{argon:?}"));
 }
 
-/// The provider-neutral `reasoning_effort` on Gemini 4 Hydrogen and Neon, resolved as
+/// The provider-neutral `reasoning_effort` on Gemini 4 Neon, resolved as
 /// every door resolves it (`resolve_reasoning_effort`, on the direct
 /// generateContent route, against the catalog row). Google's thinking guide
 /// lists low, medium, high (the default) and xhigh for the model, and no
 /// minimal. The row states low, medium and high, so:
 /// - `high` is written as the Gemini thinking level;
-/// - `xhigh`, which Meerkat does not send in this release, and `minimal` are
+/// - `xhigh`, which Meerkat does not send for this model, and `minimal` are
 ///   refused as `unsupported_level` with the row's levels and `catalog` as
 ///   their source, and the request's params are left as they were.
 #[test]
 // The closure returns the resolver's own result, whose refusal carries its
 // cause and time; the resolver itself allows the same.
 #[allow(clippy::result_large_err)]
-fn gemini_4_hydrogen_and_neon_reasoning_effort_resolves_low_to_high_and_refuses_xhigh() {
+fn gemini_4_neon_reasoning_effort_resolves_low_to_high_and_refuses_xhigh() {
     use meerkat_core::lifecycle::run_primitive::{
         GeminiThinkingLevel, ProviderParamsOverride, ProviderTag,
     };
@@ -1758,17 +1765,136 @@ fn gemini_4_hydrogen_and_neon_reasoning_effort_resolves_low_to_high_and_refuses_
         supported_reasoning_levels,
     };
 
-    for id in ["gemini-4-hydrogen", "gemini-4-neon"] {
-        let row = capabilities_for(Provider::Gemini, id);
-        assert!(row.is_some(), "{id} must be in the catalog");
-        let route = direct_route_observation(Provider::Gemini);
+    const MODEL: &str = "gemini-4-neon";
+    let row = capabilities_for(Provider::Gemini, MODEL);
+    assert!(row.is_some(), "{MODEL} must be in the catalog");
+    let route = direct_route_observation(Provider::Gemini);
+    let resolve = |level: EffortLevel, params: &mut Option<ProviderParamsOverride>| {
+        resolve_reasoning_effort(
+            ReasoningResolveInput::new(
+                level,
+                Provider::Gemini,
+                MODEL,
+                route.as_ref(),
+                row,
+                ReasoningEffortDecidedBy::Request,
+            ),
+            params,
+            ReasoningResolveMode::Strict,
+        )
+    };
+
+    assert_eq!(
+        supported_reasoning_levels(Provider::Gemini, route.as_ref(), row),
+        ReasoningLevelFacts::Stated {
+            levels: vec![EffortLevel::Low, EffortLevel::Medium, EffortLevel::High],
+            source: ReasoningFactsSource::Catalog,
+        }
+    );
+
+    for level in [EffortLevel::Low, EffortLevel::Medium, EffortLevel::High] {
+        let mut params = None;
+        let resolution = resolve(level, &mut params).expect("a level the row states resolves");
+        assert_eq!(resolution.level, level);
+        assert_eq!(
+            resolution.fields,
+            ["generationConfig.thinkingConfig.thinkingLevel"]
+        );
+        assert_eq!(resolution.facts, ReasoningFactsSource::Catalog);
+        let written = match params.and_then(|params| params.provider_tag) {
+            Some(ProviderTag::Gemini(tag)) => tag.thinking_level,
+            other => panic!("{level:?}: expected the Gemini tag, got {other:?}"),
+        };
+        let expected = match level {
+            EffortLevel::Low => GeminiThinkingLevel::Low,
+            EffortLevel::Medium => GeminiThinkingLevel::Medium,
+            _ => GeminiThinkingLevel::High,
+        };
+        assert_eq!(written, Some(expected), "{level:?}");
+    }
+
+    for level in [
+        EffortLevel::None,
+        EffortLevel::Minimal,
+        EffortLevel::Xhigh,
+        EffortLevel::Max,
+    ] {
+        let mut params = None;
+        let refusal = resolve(level, &mut params).expect_err("a level the row does not state");
+        assert!(params.is_none(), "{level:?}: a refusal writes nothing");
+        assert_eq!(
+            serde_json::to_value(&refusal).expect("a refusal serializes"),
+            serde_json::json!({
+                "requested": level.as_wire_str(),
+                "provider": "gemini",
+                "model": MODEL,
+                "route": { "backend": "google_genai", "api": "generate_content" },
+                "reason": "unsupported_level",
+                "supported": ["low", "medium", "high"],
+                "facts": "catalog",
+            }),
+            "{level:?}"
+        );
+    }
+}
+
+/// The provider-neutral `reasoning_effort` on Gemini 4 Hydrogen, on the
+/// generateContent routes Google documents the model's levels for: the
+/// Gemini API and Google Cloud (Vertex AI). Google's thinking guide lists
+/// low, medium, high (the default) and xhigh for the model, and no minimal,
+/// and the row states those four, so:
+/// - `xhigh` resolves to `generationConfig.thinkingConfig.thinkingLevel`.
+///   The Gemini provider tag has no such thinking level, so neither of its
+///   level fields carries it and nothing the params serialize names it: the
+///   level travels on the request's own copy only;
+/// - low, medium and high are written as the Gemini thinking level, as
+///   before;
+/// - `none`, `minimal` and `max` are refused as `unsupported_level` with the
+///   row's four levels and `catalog` as their source, and the request's
+///   params are left as they were.
+#[test]
+// The closure returns the resolver's own result, whose refusal carries its
+// cause and time; the resolver itself allows the same.
+#[allow(clippy::result_large_err)]
+fn gemini_4_hydrogen_reasoning_effort_resolves_low_to_xhigh_where_google_documents_it() {
+    use meerkat_core::lifecycle::run_primitive::{
+        GeminiResolvedThinkingLevel, GeminiThinkingLevel, ProviderParamsOverride, ProviderTag,
+    };
+    use meerkat_core::provider_matrix::GoogleBackendKind;
+    use meerkat_core::{
+        AccountLevelStatement, ModelApi, ReasoningBackend, ReasoningEffortDecidedBy,
+        ReasoningFactsSource, ReasoningLevelFacts, ReasoningResolveInput, ReasoningResolveMode,
+        ReasoningRouteObservation, direct_route_observation, resolve_reasoning_effort,
+        supported_reasoning_levels,
+    };
+
+    const MODEL: &str = "gemini-4-hydrogen";
+    let row = capabilities_for(Provider::Gemini, MODEL);
+    assert!(row.is_some(), "{MODEL} must be in the catalog");
+    let observation = |backend: GoogleBackendKind| ReasoningRouteObservation {
+        backend: ReasoningBackend::Google(backend),
+        api: ModelApi::GenerateContent,
+        account: AccountLevelStatement::NotApplicable,
+        operator_levels: None,
+    };
+    assert_eq!(
+        direct_route_observation(Provider::Gemini),
+        Some(observation(GoogleBackendKind::GoogleGenAi)),
+        "the provider's direct route is the Gemini API"
+    );
+
+    for (backend, backend_name) in [
+        (GoogleBackendKind::GoogleGenAi, "google_genai"),
+        (GoogleBackendKind::VertexAi, "vertex_ai"),
+    ] {
+        let route = observation(backend);
         let resolve = |level: EffortLevel, params: &mut Option<ProviderParamsOverride>| {
             resolve_reasoning_effort(
                 ReasoningResolveInput::new(
                     level,
                     Provider::Gemini,
-                    id,
-                    route.as_ref(),
+                    MODEL,
+                    Some(&route),
                     row,
                     ReasoningEffortDecidedBy::Request,
                 ),
@@ -1777,12 +1903,56 @@ fn gemini_4_hydrogen_and_neon_reasoning_effort_resolves_low_to_high_and_refuses_
             )
         };
 
+        // The level this row is about, first.
+        let mut params = None;
+        let resolution = resolve(EffortLevel::Xhigh, &mut params).unwrap_or_else(|refusal| {
+            panic!("{backend_name}: xhigh resolves where Google documents it: {refusal:?}")
+        });
+        assert_eq!(resolution.level, EffortLevel::Xhigh, "{backend_name}");
         assert_eq!(
-            supported_reasoning_levels(Provider::Gemini, route.as_ref(), row),
-            ReasoningLevelFacts::Stated {
-                levels: vec![EffortLevel::Low, EffortLevel::Medium, EffortLevel::High],
-                source: ReasoningFactsSource::Catalog,
+            resolution.fields,
+            ["generationConfig.thinkingConfig.thinkingLevel"],
+            "{backend_name}"
+        );
+        assert_eq!(
+            resolution.facts,
+            ReasoningFactsSource::Catalog,
+            "{backend_name}"
+        );
+        let params = params.expect("the resolved copy carries params");
+        match params.provider_tag.as_ref() {
+            Some(ProviderTag::Gemini(tag)) => {
+                assert_eq!(
+                    tag.resolved_thinking_level,
+                    Some(GeminiResolvedThinkingLevel::Xhigh),
+                    "{backend_name}: the request's own copy carries the level"
+                );
+                assert_eq!(
+                    tag.thinking_level, None,
+                    "{backend_name}: the Gemini thinking level has no xhigh"
+                );
+                assert!(tag.thinking.is_none(), "{backend_name}: {tag:?}");
             }
+            other => panic!("{backend_name}: expected the Gemini tag, got {other:?}"),
+        }
+        assert_eq!(
+            serde_json::to_value(&params).expect("params serialize"),
+            serde_json::json!({ "provider_tag": { "provider": "gemini" } }),
+            "{backend_name}: nothing that is stored or sent on a wire names the level"
+        );
+
+        assert_eq!(
+            supported_reasoning_levels(Provider::Gemini, Some(&route), row),
+            ReasoningLevelFacts::Stated {
+                levels: vec![
+                    EffortLevel::Low,
+                    EffortLevel::Medium,
+                    EffortLevel::High,
+                    EffortLevel::Xhigh,
+                ],
+                source: ReasoningFactsSource::Catalog,
+            },
+            "{backend_name}"
         );
 
         for level in [EffortLevel::Low, EffortLevel::Medium, EffortLevel::High] {
@@ -1796,39 +1966,267 @@ fn gemini_4_hydrogen_and_neon_reasoning_effort_resolves_low_to_high_and_refuses_
             assert_eq!(resolution.facts, ReasoningFactsSource::Catalog);
             let written = match params.and_then(|params| params.provider_tag) {
                 Some(ProviderTag::Gemini(tag)) => tag.thinking_level,
-                other => panic!("{level:?}: expected the Gemini tag, got {other:?}"),
+                other => panic!("{backend_name} {level:?}: expected the Gemini tag, got {other:?}"),
             };
             let expected = match level {
                 EffortLevel::Low => GeminiThinkingLevel::Low,
                 EffortLevel::Medium => GeminiThinkingLevel::Medium,
                 _ => GeminiThinkingLevel::High,
             };
-            assert_eq!(written, Some(expected), "{level:?}");
+            assert_eq!(written, Some(expected), "{backend_name} {level:?}");
         }
 
-        for level in [
-            EffortLevel::None,
-            EffortLevel::Minimal,
-            EffortLevel::Xhigh,
-            EffortLevel::Max,
-        ] {
+        for level in [EffortLevel::None, EffortLevel::Minimal, EffortLevel::Max] {
             let mut params = None;
             let refusal = resolve(level, &mut params).expect_err("a level the row does not state");
-            assert!(params.is_none(), "{level:?}: a refusal writes nothing");
+            assert!(
+                params.is_none(),
+                "{backend_name} {level:?}: a refusal writes nothing"
+            );
             assert_eq!(
                 serde_json::to_value(&refusal).expect("a refusal serializes"),
                 serde_json::json!({
                     "requested": level.as_wire_str(),
                     "provider": "gemini",
-                    "model": id,
-                    "route": { "backend": "google_genai", "api": "generate_content" },
+                    "model": MODEL,
+                    "route": { "backend": backend_name, "api": "generate_content" },
                     "reason": "unsupported_level",
-                    "supported": ["low", "medium", "high"],
+                    "supported": ["low", "medium", "high", "xhigh"],
                     "facts": "catalog",
                 }),
-                "{level:?}"
+                "{backend_name} {level:?}"
             );
         }
+    }
+}
+
+/// Where Google does not document the level, Gemini 4 Hydrogen keeps low,
+/// medium and high: on the Code Assist backend, which reads the same catalog
+/// row and has no public statement of the model's thinking levels, and on the
+/// Copilot backend, whose Chat Completions route cannot express the level
+/// even when the account's entry states it. `xhigh` is refused there as
+/// `unsupported_level` and nothing is written; `high` still resolves.
+#[test]
+// The closure returns the resolver's own result, whose refusal carries its
+// cause and time; the resolver itself allows the same.
+#[allow(clippy::result_large_err)]
+fn gemini_4_hydrogen_xhigh_is_refused_where_google_does_not_document_it() {
+    use meerkat_core::lifecycle::run_primitive::{
+        GeminiThinkingLevel, ProviderParamsOverride, ProviderTag,
+    };
+    use meerkat_core::provider_matrix::GoogleBackendKind;
+    use meerkat_core::{
+        AccountLevelStatement, ModelApi, ReasoningBackend, ReasoningEffortDecidedBy,
+        ReasoningFactsSource, ReasoningLevelFacts, ReasoningResolveInput, ReasoningResolveMode,
+        ReasoningRouteObservation, resolve_reasoning_effort, supported_reasoning_levels,
+    };
+
+    const MODEL: &str = "gemini-4-hydrogen";
+    let row = capabilities_for(Provider::Gemini, MODEL);
+    assert!(row.is_some(), "{MODEL} must be in the catalog");
+
+    let code_assist = ReasoningRouteObservation {
+        backend: ReasoningBackend::Google(GoogleBackendKind::GoogleCodeAssist),
+        api: ModelApi::GenerateContent,
+        account: AccountLevelStatement::NotApplicable,
+        operator_levels: None,
+    };
+    let copilot = ReasoningRouteObservation {
+        backend: ReasoningBackend::Google(GoogleBackendKind::Copilot),
+        api: ModelApi::ChatCompletions,
+        account: AccountLevelStatement::Stated(vec![
+            EffortLevel::Low,
+            EffortLevel::Medium,
+            EffortLevel::High,
+            EffortLevel::Xhigh,
+        ]),
+        operator_levels: None,
+    };
+
+    for (route, backend_name, api_name, source, source_name) in [
+        (
+            &code_assist,
+            "google_code_assist",
+            "generate_content",
+            ReasoningFactsSource::Catalog,
+            "catalog",
+        ),
+        (
+            &copilot,
+            "copilot",
+            "chat_completions",
+            ReasoningFactsSource::Account,
+            "account",
+        ),
+    ] {
+        let resolve = |level: EffortLevel, params: &mut Option<ProviderParamsOverride>| {
+            resolve_reasoning_effort(
+                ReasoningResolveInput::new(
+                    level,
+                    Provider::Gemini,
+                    MODEL,
+                    Some(route),
+                    row,
+                    ReasoningEffortDecidedBy::Request,
+                ),
+                params,
+                ReasoningResolveMode::Strict,
+            )
+        };
+
+        assert_eq!(
+            supported_reasoning_levels(Provider::Gemini, Some(route), row),
+            ReasoningLevelFacts::Stated {
+                levels: vec![EffortLevel::Low, EffortLevel::Medium, EffortLevel::High],
+                source,
+            },
+            "{backend_name}"
+        );
+
+        let mut params = None;
+        let refusal = resolve(EffortLevel::Xhigh, &mut params)
+            .expect_err("xhigh is refused where Google does not document it");
+        assert!(params.is_none(), "{backend_name}: a refusal writes nothing");
+        assert_eq!(
+            serde_json::to_value(&refusal).expect("a refusal serializes"),
+            serde_json::json!({
+                "requested": "xhigh",
+                "provider": "gemini",
+                "model": MODEL,
+                "route": { "backend": backend_name, "api": api_name },
+                "reason": "unsupported_level",
+                "supported": ["low", "medium", "high"],
+                "facts": source_name,
+            }),
+            "{backend_name}"
+        );
+
+        let mut params = None;
+        let resolution = resolve(EffortLevel::High, &mut params)
+            .unwrap_or_else(|refusal| panic!("{backend_name}: high resolves: {refusal:?}"));
+        assert_eq!(resolution.level, EffortLevel::High, "{backend_name}");
+        assert_eq!(resolution.facts, source, "{backend_name}");
+        let written = match params.and_then(|params| params.provider_tag) {
+            Some(ProviderTag::Gemini(tag)) => tag.thinking_level,
+            other => panic!("{backend_name}: expected the Gemini tag, got {other:?}"),
+        };
+        assert_eq!(written, Some(GeminiThinkingLevel::High), "{backend_name}");
+    }
+}
+
+/// A turn's reasoning preference of `xhigh` on Gemini 4 Hydrogen follows the
+/// same routes as the strict option. On the Gemini API and on Google Cloud
+/// (Vertex AI) it is taken: it replaces the thinking level the request's copy
+/// carries, as the tag's request-local level, and the copy's other fields
+/// stay. On the Code Assist backend and on the Copilot Chat Completions route
+/// it is not taken, and the copy is left as it was: a preference never fails
+/// a request, so the refusal is only the reason it is not applied.
+#[test]
+// The closure returns the resolver's own result, whose refusal carries its
+// cause and time; the resolver itself allows the same.
+#[allow(clippy::result_large_err)]
+fn gemini_4_hydrogen_takes_a_preference_of_xhigh_only_where_google_documents_it() {
+    use meerkat_core::lifecycle::run_primitive::{
+        GeminiProviderTag, GeminiResolvedThinkingLevel, GeminiThinkingLevel,
+        ProviderParamsOverride, ProviderTag,
+    };
+    use meerkat_core::provider_matrix::GoogleBackendKind;
+    use meerkat_core::{
+        AccountLevelStatement, ModelApi, ReasoningBackend, ReasoningEffortDecidedBy,
+        ReasoningEffortRefusalReason, ReasoningResolveInput, ReasoningResolveMode,
+        ReasoningRouteObservation, resolve_reasoning_effort,
+    };
+
+    const MODEL: &str = "gemini-4-hydrogen";
+    let row = capabilities_for(Provider::Gemini, MODEL);
+    assert!(row.is_some(), "{MODEL} must be in the catalog");
+
+    let generate_content = |backend: GoogleBackendKind| ReasoningRouteObservation {
+        backend: ReasoningBackend::Google(backend),
+        api: ModelApi::GenerateContent,
+        account: AccountLevelStatement::NotApplicable,
+        operator_levels: None,
+    };
+    let copilot = ReasoningRouteObservation {
+        backend: ReasoningBackend::Google(GoogleBackendKind::Copilot),
+        api: ModelApi::ChatCompletions,
+        account: AccountLevelStatement::Stated(vec![
+            EffortLevel::Low,
+            EffortLevel::Medium,
+            EffortLevel::High,
+            EffortLevel::Xhigh,
+        ]),
+        operator_levels: None,
+    };
+    let prefer = |route: &ReasoningRouteObservation,
+                  params: &mut Option<ProviderParamsOverride>| {
+        resolve_reasoning_effort(
+            ReasoningResolveInput::new(
+                EffortLevel::Xhigh,
+                Provider::Gemini,
+                MODEL,
+                Some(route),
+                row,
+                ReasoningEffortDecidedBy::Preference,
+            ),
+            params,
+            ReasoningResolveMode::Preference,
+        )
+    };
+    let baseline = Some(ProviderParamsOverride {
+        provider_tag: Some(ProviderTag::Gemini(GeminiProviderTag {
+            thinking_level: Some(GeminiThinkingLevel::High),
+            top_k: Some(20),
+            ..Default::default()
+        })),
+        ..Default::default()
+    });
+
+    for (backend, backend_name) in [
+        (GoogleBackendKind::GoogleGenAi, "google_genai"),
+        (GoogleBackendKind::VertexAi, "vertex_ai"),
+    ] {
+        let mut params = baseline.clone();
+        let resolution =
+            prefer(&generate_content(backend), &mut params).unwrap_or_else(|refusal| {
+                panic!("{backend_name}: the preference is taken: {refusal:?}")
+            });
+        assert_eq!(resolution.level, EffortLevel::Xhigh, "{backend_name}");
+        assert_eq!(
+            resolution.decided_by,
+            ReasoningEffortDecidedBy::Preference,
+            "{backend_name}"
+        );
+        match params.and_then(|params| params.provider_tag) {
+            Some(ProviderTag::Gemini(tag)) => assert_eq!(
+                tag,
+                GeminiProviderTag {
+                    top_k: Some(20),
+                    resolved_thinking_level: Some(GeminiResolvedThinkingLevel::Xhigh),
+                    ..Default::default()
+                },
+                "{backend_name}: the level replaces the copy's thinking level"
+            ),
+            other => panic!("{backend_name}: expected the Gemini tag, got {other:?}"),
+        }
+    }
+
+    for (route, backend_name) in [
+        (
+            generate_content(GoogleBackendKind::GoogleCodeAssist),
+            "google_code_assist",
+        ),
+        (copilot, "copilot"),
+    ] {
+        let mut params = baseline.clone();
+        let refusal = prefer(&route, &mut params)
+            .expect_err("the preference is not taken where Google does not document the level");
+        assert_eq!(
+            refusal.reason,
+            ReasoningEffortRefusalReason::UnsupportedLevel,
+            "{backend_name}"
+        );
+        assert_eq!(params, baseline, "{backend_name}: the copy is as it was");
     }
 }
 
@@ -2566,9 +2964,11 @@ mod schema {
     /// may advertise `minimal`. Gemini 4 Carbon (GA 2026-11-10) is listed
     /// from the thinking guide, which gives it low, medium and high. Gemini 4
     /// Hydrogen (GA 2026-11-12) is listed from the thinking guide too, which
-    /// gives it low, medium, high and xhigh and no `minimal`; its `xhigh` is
-    /// not a Gemini thinking level Meerkat sends, so its row advertises low,
-    /// medium and high.
+    /// gives it low, medium, high and xhigh and no `minimal`. Its row records
+    /// `xhigh`, the one level of a Gemini row that the Gemini provider tag
+    /// has no value for: the parameter schema of the tag's `thinking_level`
+    /// stays at low, medium and high, and the level is asked for with
+    /// `reasoning_effort`.
     #[test]
     fn gemini_rows_advertise_only_the_thinking_levels_the_model_accepts() {
         const REFUSES_MINIMAL: &[&str] = &[
@@ -2585,15 +2985,26 @@ mod schema {
             .collect();
         assert!(!gemini_rows.is_empty());
         for caps in gemini_rows {
-            assert!(
-                caps.effort_levels.iter().all(|level| matches!(
-                    level,
-                    EffortLevel::Minimal
-                        | EffortLevel::Low
-                        | EffortLevel::Medium
-                        | EffortLevel::High
-                )),
-                "{} may only record Gemini thinking levels",
+            // The levels a row records beyond the tag's own four values.
+            let beyond_the_tag: &[EffortLevel] = if caps.id == "gemini-4-hydrogen" {
+                &[EffortLevel::Xhigh]
+            } else {
+                &[]
+            };
+            assert_eq!(
+                caps.effort_levels
+                    .iter()
+                    .copied()
+                    .filter(|level| !matches!(
+                        level,
+                        EffortLevel::Minimal
+                            | EffortLevel::Low
+                            | EffortLevel::Medium
+                            | EffortLevel::High
+                    ))
+                    .collect::<Vec<_>>(),
+                beyond_the_tag,
+                "{} records Gemini thinking levels, and xhigh only on the Hydrogen row",
                 caps.id
             );
             let expected = if REFUSES_MINIMAL.contains(&caps.id) {

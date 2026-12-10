@@ -355,6 +355,53 @@ describe("Mob console wrappers (phase 7)", () => {
     }
   });
 
+  it("reads a declared member-work-orders capability and leaves an undeclared one out", async () => {
+    // A host states the member only when its operator declared it. A host
+    // that states nothing is read exactly as before: no such member.
+    const undeclared = new Mob(cannedClient().client, "mob-1");
+    const hosts = await undeclared.hosts();
+    assert.equal(Object.hasOwn(hosts[0].capabilities, "member_work_orders"), false);
+    const bound = await undeclared.bindHost({});
+    assert.equal(Object.hasOwn(bound.capabilities, "member_work_orders"), false);
+
+    const client = new MeerkatClient();
+    client.request = async (method) => {
+      const result = structuredClone(CANNED[method]);
+      if (method === "mob/hosts") {
+        result.hosts[0].capabilities.member_work_orders = true;
+      } else if (method === "mob/bind_host") {
+        result.capabilities.member_work_orders = true;
+      } else {
+        throw new Error(`unexpected method ${method}`);
+      }
+      return result;
+    };
+    const declared = new Mob(client, "mob-1");
+    assert.equal((await declared.hosts())[0].capabilities.member_work_orders, true);
+    assert.equal((await declared.bindHost({})).capabilities.member_work_orders, true);
+  });
+
+  it("rejects null and non-boolean member-work-orders capabilities", async () => {
+    for (const method of ["mob/hosts", "mob/bind_host"]) {
+      for (const invalid of [null, "yes"]) {
+        const client = new MeerkatClient();
+        client.request = async (requestedMethod) => {
+          assert.equal(requestedMethod, method);
+          const result = structuredClone(CANNED[method]);
+          const capabilities =
+            method === "mob/hosts" ? result.hosts[0].capabilities : result.capabilities;
+          capabilities.member_work_orders = invalid;
+          return result;
+        };
+        const mob = new Mob(client, "mob-1");
+        const invoke =
+          method === "mob/hosts" ? () => mob.hosts() : () => mob.bindHost({});
+
+        await assert.rejects(invoke, /member_work_orders must be boolean/);
+      }
+    }
+  });
+
   it("rejects malformed present resolvable-provider capabilities", async () => {
     for (const method of ["mob/hosts", "mob/bind_host"]) {
       for (const invalid of [null, "anthropic", [""], [42]]) {

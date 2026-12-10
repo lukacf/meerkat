@@ -398,6 +398,7 @@ impl HostCapabilitiesComposer {
             // Approval forwarding lands with member-originated upcalls
             // (phase 3+).
             approval_forwarding: false,
+            member_work_orders: false,
             resolvable_providers,
             ..BridgeCapabilities::default()
         })

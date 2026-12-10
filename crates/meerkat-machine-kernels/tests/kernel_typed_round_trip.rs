@@ -767,6 +767,10 @@ fn begin_spawn_multi_host_fields() -> Vec<(FieldId, KernelValue)> {
         ),
         (field("entry_custody"), KernelValue::Bool(false)),
         (field("created_custody"), KernelValue::Bool(false)),
+        (
+            field("member_work_orders_required"),
+            KernelValue::Bool(false),
+        ),
     ])
     .collect()
 }

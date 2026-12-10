@@ -244,6 +244,7 @@ fn binding_promotion_witness(
         mcp: true,
         resolvable_providers: BTreeSet::from(["anthropic".to_string()]),
         approval_forwarding: false,
+        member_work_orders: false,
         live_endpoint: None,
     })?;
     machine.apply_signal(MobMachineSignal::RecoverCommittedPlacedSpawn {
@@ -264,6 +265,7 @@ fn binding_promotion_witness(
         external_addressable: expected.spec.profile.external_addressable,
         provision_operation_id: expected.provision_operation_id.to_string(),
         operation_owner_session_id: SessionId(expected.operation_owner_session_id.to_string()),
+        member_work_orders: false,
     })?;
     let transition = MobMachineMutator::apply(
         &mut machine,
@@ -376,6 +378,7 @@ fn attempt_witnesses_of(
         mcp: true,
         resolvable_providers: BTreeSet::from(["anthropic".to_string()]),
         approval_forwarding: false,
+        member_work_orders: false,
         live_endpoint: None,
     })?;
     machine.apply_signal(MobMachineSignal::RecoverOwnerBridgeSession {
@@ -433,6 +436,7 @@ fn attempt_witnesses_of(
             effective_model_override_present,
             entry_custody: false,
             created_custody: false,
+            member_work_orders_required: false,
         },
     )?;
     let pending_write =

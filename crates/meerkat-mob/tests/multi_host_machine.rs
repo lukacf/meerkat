@@ -128,6 +128,7 @@ fn commit_host_bind_input_at_generation(
         mcp: caps.mcp,
         resolvable_providers: BTreeSet::from(["anthropic".to_string()]),
         approval_forwarding: false,
+        member_work_orders: false,
         live_endpoint: caps
             .live
             .then(|| LiveWsEndpointUrl(format!("wss://hosts/{}/live", host.0))),
@@ -157,6 +158,7 @@ fn host_rebound_input_with_tracked_contract(
         mcp: true,
         resolvable_providers: BTreeSet::new(),
         approval_forwarding: false,
+        member_work_orders: false,
         live_endpoint: None,
     }
 }
@@ -183,6 +185,7 @@ fn refresh_host_capabilities_input_with_tracked_contract(
         mcp: true,
         resolvable_providers: BTreeSet::new(),
         approval_forwarding: false,
+        member_work_orders: false,
         live_endpoint: None,
     }
 }
@@ -299,6 +302,7 @@ fn begin_spawn_local(
         effective_model_override_present: false,
         entry_custody: false,
         created_custody: false,
+        member_work_orders_required: false,
     }
 }
 
@@ -340,6 +344,7 @@ fn begin_spawn_remote(
         effective_model_override_present: false,
         entry_custody: false,
         created_custody: false,
+        member_work_orders_required: false,
     }
 }
 
@@ -685,6 +690,7 @@ fn host_rebind_is_strictly_epoch_monotonic_and_redeclares_capabilities() {
         mcp: true,
         resolvable_providers: BTreeSet::new(),
         approval_forwarding: false,
+        member_work_orders: false,
         live_endpoint: live.then(|| LiveWsEndpointUrl("wss://hosts/host-b/live2".to_string())),
     };
 
@@ -1115,6 +1121,7 @@ fn recover_host_binding_signal_restores_all_host_facts() {
         mcp: false,
         resolvable_providers: BTreeSet::from(["anthropic".to_string()]),
         approval_forwarding: true,
+        member_work_orders: false,
         live_endpoint: live.then(|| LiveWsEndpointUrl(format!("wss://hosts/{}/live", host.0))),
     };
 
@@ -1187,6 +1194,7 @@ fn recover_host_binding_signal_restores_all_host_facts() {
             mcp: false,
             resolvable_providers: BTreeSet::new(),
             approval_forwarding: true,
+            member_work_orders: false,
             live_endpoint: None,
         },
     )
@@ -1409,6 +1417,7 @@ fn host_generation_recovery_still_refuses_a_stale_bound_record() {
         mcp: false,
         resolvable_providers: BTreeSet::new(),
         approval_forwarding: true,
+        member_work_orders: false,
         live_endpoint: None,
     });
     assert!(
@@ -1444,6 +1453,7 @@ fn legacy_zero_generation_binding_recovers_revokes_and_reopens_at_one() {
             mcp: false,
             resolvable_providers: BTreeSet::new(),
             approval_forwarding: false,
+            member_work_orders: false,
             live_endpoint: None,
         })
         .expect("legacy zero-generation active binding recovers");

@@ -7397,6 +7397,7 @@ mod deferred_host_facts_refreshes_tests {
                 mcp: false,
                 resolvable_providers: std::collections::BTreeSet::new(),
                 approval_forwarding: false,
+                member_work_orders: false,
             },
             live_endpoint: None,
         }
@@ -19694,6 +19695,7 @@ impl MobActor {
                 effective_model_override_present: false,
                 entry_custody,
                 created_custody,
+                member_work_orders_required: false,
             },
             "spawn_command_admission",
         )
@@ -20453,6 +20455,7 @@ impl MobActor {
             // A policy auto-spawn is a worker: it never acts for an entry.
             entry_custody: false,
             created_custody: false,
+            member_work_orders_required: false,
         };
         mob_dsl::MobMachineMutator::apply(&mut authority, begin_spawn)
             .map_err(|_| self.invalid_transition_to(MobState::Running))?;
@@ -42917,6 +42920,9 @@ impl MobActor {
                 effective_model_override_present: effective_model_override.is_some(),
                 entry_custody,
                 created_custody,
+                // No placed spawn requires member work orders yet: the
+                // profile's declaration is not read here.
+                member_work_orders_required: false,
             },
             "enqueue_spawn_remote_open",
         ) {
@@ -45014,6 +45020,7 @@ impl MobActor {
                 // when its spec carried entry custody.
                 entry_custody: ctx.entry_custody,
                 created_custody: ctx.created_custody,
+                member_work_orders_required: false,
             },
             "start_spawn_activation_begin_spawn_exec",
         );
@@ -61940,6 +61947,7 @@ impl MobActor {
                 .map(|provider| provider.as_str().to_string())
                 .collect(),
             approval_forwarding: capabilities.approval_forwarding,
+            member_work_orders: capabilities.member_work_orders,
             live_endpoint,
         })
     }
@@ -62049,6 +62057,7 @@ impl MobActor {
                 mcp: capabilities.mcp,
                 resolvable_providers: capabilities.resolvable_providers.clone(),
                 approval_forwarding: capabilities.approval_forwarding,
+                member_work_orders: capabilities.member_work_orders,
             },
             live_endpoint: capabilities.live_endpoint.clone(),
         }
@@ -62091,6 +62100,8 @@ impl MobActor {
                 == Some(&record.capabilities.resolvable_providers)
             && state.host_approval_forwarding.get(host_id).copied()
                 == Some(record.capabilities.approval_forwarding)
+            && state.host_member_work_orders.get(host_id).copied()
+                == Some(record.capabilities.member_work_orders)
             && state
                 .host_live_endpoints
                 .get(host_id)
@@ -62258,6 +62269,7 @@ impl MobActor {
             mcp: capabilities.mcp,
             resolvable_providers: capabilities.resolvable_providers.clone(),
             approval_forwarding: capabilities.approval_forwarding,
+            member_work_orders: capabilities.member_work_orders,
             live_endpoint,
         };
         let input_debug = format!("{input:?}");
@@ -62909,6 +62921,7 @@ impl MobActor {
             mcp: capabilities.mcp,
             resolvable_providers: capabilities.resolvable_providers.clone(),
             approval_forwarding: capabilities.approval_forwarding,
+            member_work_orders: capabilities.member_work_orders,
             live_endpoint: live_endpoint.clone(),
         };
         let prepared =
@@ -65000,6 +65013,7 @@ impl MobActor {
             mcp: capabilities.mcp,
             resolvable_providers: capabilities.resolvable_providers.clone(),
             approval_forwarding: capabilities.approval_forwarding,
+            member_work_orders: capabilities.member_work_orders,
             live_endpoint,
         };
         let prepared = self.prepare_dsl_input_transition(input, "rotate_supervisor host rebind")?;
@@ -73949,6 +73963,7 @@ mod runtime_observation_tests {
                 mcp: true,
                 resolvable_providers: BTreeSet::from(["anthropic".to_string()]),
                 approval_forwarding: false,
+                member_work_orders: false,
             },
             live_endpoint: None,
         }
@@ -74186,6 +74201,7 @@ mod runtime_observation_tests {
                 effective_model_override_present: false,
                 entry_custody: false,
                 created_custody: false,
+                member_work_orders_required: false,
             },
         )
         .expect("BeginSpawnExec should open the spawn-exec phase");

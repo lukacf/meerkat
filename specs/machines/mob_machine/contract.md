@@ -262,8 +262,10 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `host_mcp`: `Map<HostId, Bool>`
 - `host_resolvable_providers`: `Map<HostId, Set<String>>`
 - `host_approval_forwarding`: `Map<HostId, Bool>`
+- `host_member_work_orders`: `Map<HostId, Bool>`
 - `host_live_endpoints`: `Map<HostId, LiveWsEndpointUrl>`
 - `member_placement`: `Map<AgentIdentity, HostId>`
+- `placed_members_with_work_orders`: `Set<AgentIdentity>`
 - `pending_placed_spawn_ids`: `Map<AgentIdentity, PlacedSpawnId>`
 - `pending_placed_spawn_generations`: `Map<AgentIdentity, Generation>`
 - `pending_placed_spawn_fence_tokens`: `Map<AgentIdentity, FenceToken>`
@@ -418,7 +420,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `ClassifyFlowStepTerminality`(run_id: RunId, step_id: StepId, status: StepRunStatus)
 - `ClassifyFlowFrameTerminalStatus`(frame_id: FrameId)
 - `ClassifyFlowRunPublicResult`(run_id: RunId, status: FlowRunStatus)
-- `BeginSpawnExec`(agent_identity: AgentIdentity, agent_runtime_id: AgentRuntimeId, fence_token: FenceToken, generation: Generation, profile_material_digest: String, external_addressable: Bool, runtime_mode: SpawnPolicyRuntimeMode, bridge_session_id: Option<SessionId>, replacing: Option<SessionId>, placement: Option<HostId>, workgraph_required: Bool, rust_bundles_present: Bool, per_spawn_external_tools_present: Bool, mob_default_external_tools_present: Bool, default_llm_client_override_present: Bool, host_surface_mcp_allowlist_present: Bool, inherited_tool_filter_present: Bool, shell_env_present: Bool, mcp_stdio_env_present: Bool, mcp_http_headers_present: Bool, memory_required: Bool, mcp_required: Bool, resume_session_id: Option<SessionId>, placed_spawn_id: Option<PlacedSpawnId>, placed_provision_operation_id: Option<String>, placed_operation_owner_session_id: Option<SessionId>, effective_profile_override_present: Bool, effective_model_override_present: Bool, entry_custody: Bool, created_custody: Bool)
+- `BeginSpawnExec`(agent_identity: AgentIdentity, agent_runtime_id: AgentRuntimeId, fence_token: FenceToken, generation: Generation, profile_material_digest: String, external_addressable: Bool, runtime_mode: SpawnPolicyRuntimeMode, bridge_session_id: Option<SessionId>, replacing: Option<SessionId>, placement: Option<HostId>, workgraph_required: Bool, rust_bundles_present: Bool, per_spawn_external_tools_present: Bool, mob_default_external_tools_present: Bool, default_llm_client_override_present: Bool, host_surface_mcp_allowlist_present: Bool, inherited_tool_filter_present: Bool, shell_env_present: Bool, mcp_stdio_env_present: Bool, mcp_http_headers_present: Bool, memory_required: Bool, mcp_required: Bool, resume_session_id: Option<SessionId>, placed_spawn_id: Option<PlacedSpawnId>, placed_provision_operation_id: Option<String>, placed_operation_owner_session_id: Option<SessionId>, effective_profile_override_present: Bool, effective_model_override_present: Bool, entry_custody: Bool, created_custody: Bool, member_work_orders_required: Bool)
 - `CommitSpawnActivation`(agent_identity: AgentIdentity)
 - `AbortSpawnExec`(agent_identity: AgentIdentity)
 - `AuthorizePlacedCarrierCleanup`(obligation: PlacedCarrierCleanupObligation)
@@ -470,9 +472,9 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `ResolvePendingRecipientTrust`(peer_id: PeerId)
 - `RollbackPendingRecipientTrust`(peer_id: PeerId)
 - `BeginHostBind`(host_id: HostId, expected_endpoint: PeerAddress, binding_generation: u64)
-- `CommitHostBind`(host_id: HostId, pubkey: PeerSigningKey, endpoint: PeerAddress, epoch: u64, binding_generation: u64, protocol_min: u64, protocol_max: u64, engine_version: String, durable_sessions: Bool, autonomous_members: Bool, hard_cancel_member: Bool, tracked_input_cancel: Bool, memory_store: Bool, mcp: Bool, resolvable_providers: Set<String>, approval_forwarding: Bool, live_endpoint: Option<LiveWsEndpointUrl>)
-- `HostRebound`(host_id: HostId, epoch: u64, binding_generation: u64, protocol_min: u64, protocol_max: u64, engine_version: String, durable_sessions: Bool, autonomous_members: Bool, hard_cancel_member: Bool, tracked_input_cancel: Bool, memory_store: Bool, mcp: Bool, resolvable_providers: Set<String>, approval_forwarding: Bool, live_endpoint: Option<LiveWsEndpointUrl>)
-- `RefreshHostCapabilities`(host_id: HostId, epoch: u64, binding_generation: u64, protocol_min: u64, protocol_max: u64, engine_version: String, durable_sessions: Bool, autonomous_members: Bool, hard_cancel_member: Bool, tracked_input_cancel: Bool, memory_store: Bool, mcp: Bool, resolvable_providers: Set<String>, approval_forwarding: Bool, live_endpoint: Option<LiveWsEndpointUrl>)
+- `CommitHostBind`(host_id: HostId, pubkey: PeerSigningKey, endpoint: PeerAddress, epoch: u64, binding_generation: u64, protocol_min: u64, protocol_max: u64, engine_version: String, durable_sessions: Bool, autonomous_members: Bool, hard_cancel_member: Bool, tracked_input_cancel: Bool, memory_store: Bool, mcp: Bool, resolvable_providers: Set<String>, approval_forwarding: Bool, live_endpoint: Option<LiveWsEndpointUrl>, member_work_orders: Bool)
+- `HostRebound`(host_id: HostId, epoch: u64, binding_generation: u64, protocol_min: u64, protocol_max: u64, engine_version: String, durable_sessions: Bool, autonomous_members: Bool, hard_cancel_member: Bool, tracked_input_cancel: Bool, memory_store: Bool, mcp: Bool, resolvable_providers: Set<String>, approval_forwarding: Bool, live_endpoint: Option<LiveWsEndpointUrl>, member_work_orders: Bool)
+- `RefreshHostCapabilities`(host_id: HostId, epoch: u64, binding_generation: u64, protocol_min: u64, protocol_max: u64, engine_version: String, durable_sessions: Bool, autonomous_members: Bool, hard_cancel_member: Bool, tracked_input_cancel: Bool, memory_store: Bool, mcp: Bool, resolvable_providers: Set<String>, approval_forwarding: Bool, live_endpoint: Option<LiveWsEndpointUrl>, member_work_orders: Bool)
 - `RevokeHost`(host_id: HostId, binding_generation: u64)
 - `PromoteCommittedPlacedSpawnCarrierBinding`(spawn_id: PlacedSpawnId, agent_identity: AgentIdentity, generation: Generation, fence_token: FenceToken, host_id: HostId, expected_host_binding_generation: u64, host_binding_generation: u64)
 - `RecordMemberMaterializationFailure`(agent_identity: AgentIdentity, kind: String)
@@ -673,7 +675,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `RecoverExternalPeerUnwire`(key: ExternalPeerKey)
 - `RecoverSupervisorAuthority`(peer_id: PeerId, signing_key: PeerSigningKey, epoch: u64, protocol_version: SupervisorProtocolVersion, pending_operation_id: Option<String>, pending_peer_id: Option<PeerId>, pending_signing_key: Option<PeerSigningKey>, pending_epoch: Option<u64>, pending_protocol_version: Option<SupervisorProtocolVersion>, pending_accepted_peer_ids: Set<PeerId>, pending_member_target_names: Map<PeerId, String>, pending_member_target_addresses: Map<PeerId, String>)
 - `RecoverHostBindRequest`(host_id: HostId, expected_endpoint: PeerAddress, binding_generation: u64, replacement: Bool)
-- `RecoverHostBinding`(host_id: HostId, pubkey: PeerSigningKey, endpoint: PeerAddress, epoch: u64, binding_generation: u64, protocol_min: u64, protocol_max: u64, engine_version: String, durable_sessions: Bool, autonomous_members: Bool, hard_cancel_member: Bool, tracked_input_cancel: Bool, memory_store: Bool, mcp: Bool, resolvable_providers: Set<String>, approval_forwarding: Bool, live_endpoint: Option<LiveWsEndpointUrl>)
+- `RecoverHostBinding`(host_id: HostId, pubkey: PeerSigningKey, endpoint: PeerAddress, epoch: u64, binding_generation: u64, protocol_min: u64, protocol_max: u64, engine_version: String, durable_sessions: Bool, autonomous_members: Bool, hard_cancel_member: Bool, tracked_input_cancel: Bool, memory_store: Bool, mcp: Bool, resolvable_providers: Set<String>, approval_forwarding: Bool, live_endpoint: Option<LiveWsEndpointUrl>, member_work_orders: Bool)
 - `RecoverHostBindingGenerationHighwater`(host_id: HostId, binding_generation: u64)
 - `RecoverConfirmedHostBindingRevocation`(host_id: HostId, binding_generation: u64)
 - `RecoverRemoteTurnDispatchSequence`(dispatch_sequence: u64)
@@ -684,7 +686,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `RecoverOwnerBridgeSession`(bridge_session_id: SessionId, destroy_on_owner_archive: Bool, implicit_delegation_mob: Bool)
 - `RecoverMemberRestoreFailure`(agent_identity: AgentIdentity, reason: String)
 - `RecoverPendingPlacedSpawn`(spawn_id: PlacedSpawnId, agent_identity: AgentIdentity, generation: Generation, fence_token: FenceToken, host_id: HostId, host_binding_generation: u64, spec_digest: String, runtime_mode: SpawnPolicyRuntimeMode, provision_operation_id: String, operation_owner_session_id: SessionId)
-- `RecoverCommittedPlacedSpawn`(spawn_id: PlacedSpawnId, agent_identity: AgentIdentity, agent_runtime_id: AgentRuntimeId, generation: Generation, fence_token: FenceToken, host_id: HostId, host_binding_generation: u64, member_session_id: SessionId, member_peer_endpoint: MemberPeerEndpoint, profile_name: String, runtime_mode: SpawnPolicyRuntimeMode, external_addressable: Bool, provision_operation_id: String, operation_owner_session_id: SessionId)
+- `RecoverCommittedPlacedSpawn`(spawn_id: PlacedSpawnId, agent_identity: AgentIdentity, agent_runtime_id: AgentRuntimeId, generation: Generation, fence_token: FenceToken, host_id: HostId, host_binding_generation: u64, member_session_id: SessionId, member_peer_endpoint: MemberPeerEndpoint, profile_name: String, runtime_mode: SpawnPolicyRuntimeMode, external_addressable: Bool, provision_operation_id: String, operation_owner_session_id: SessionId, member_work_orders: Bool)
 - `RecoverPlacedCarrierCleanup`(obligation: PlacedCarrierCleanupObligation)
 - `ClassifyMemberLiveMaterialization`(agent_identity: AgentIdentity, observation: MemberLiveMaterializationObservationKind, reason: String)
 - `ResolveMemberRevivalSucceeded`(agent_identity: AgentIdentity, attempt: u64)
@@ -967,6 +969,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `MemberLiveMaterializationOperationOwnerEnded`(agent_identity: AgentIdentity, observation: MemberLiveMaterializationObservationKind, reason: String)
 - `MemberWakeRefusedOperationOwnerEnded`(agent_identity: AgentIdentity, cause: MemberWakeCause)
 - `ExplicitResumeMemberOperationOwnerEnded`(agent_identity: AgentIdentity)
+- `SpawnMemberWorkOrdersNotDeclared`(agent_identity: AgentIdentity, host_id: HostId)
 
 ## Helpers
 - `mob_machine_placed_carrier_binding_active`(member_placement: Map<AgentIdentity, HostId>, current_binding_generations: Map<AgentIdentity, u64>, host_bind_phase: Map<HostId, HostBindPhase>, host_binding_generations: Map<HostId, u64>, agent_identity: AgentIdentity) -> `Bool`
@@ -1123,6 +1126,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `host_binding_generations_cover_tracked_hosts`
 - `replacement_host_bind_requests_are_exact_and_disjoint`
 - `host_capability_maps_cover_bound_hosts`
+- `placed_members_with_work_orders_are_placed`
 - `remote_committed_members_have_peer_endpoints`
 - `live_member_peer_ids_are_unique`
 - `live_member_peer_ids_are_disjoint_from_hosts`
@@ -4061,7 +4065,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `BeginSpawnExecFresh`
 - From: `Running`
-- On: `BeginSpawnExec`(agent_identity, agent_runtime_id, fence_token, generation, profile_material_digest, external_addressable, runtime_mode, bridge_session_id, replacing, placement, workgraph_required, rust_bundles_present, per_spawn_external_tools_present, mob_default_external_tools_present, default_llm_client_override_present, host_surface_mcp_allowlist_present, inherited_tool_filter_present, shell_env_present, mcp_stdio_env_present, mcp_http_headers_present, memory_required, mcp_required, resume_session_id, placed_spawn_id, placed_provision_operation_id, placed_operation_owner_session_id, effective_profile_override_present, effective_model_override_present, entry_custody, created_custody)
+- On: `BeginSpawnExec`(agent_identity, agent_runtime_id, fence_token, generation, profile_material_digest, external_addressable, runtime_mode, bridge_session_id, replacing, placement, workgraph_required, rust_bundles_present, per_spawn_external_tools_present, mob_default_external_tools_present, default_llm_client_override_present, host_surface_mcp_allowlist_present, inherited_tool_filter_present, shell_env_present, mcp_stdio_env_present, mcp_http_headers_present, memory_required, mcp_required, resume_session_id, placed_spawn_id, placed_provision_operation_id, placed_operation_owner_session_id, effective_profile_override_present, effective_model_override_present, entry_custody, created_custody, member_work_orders_required)
 - Guards:
   - `lifecycle_origin_open`
   - `placement_absent`
@@ -4286,9 +4290,9 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Emits: `SpawnMemberAdmissionResolved`
 - To: `Running`
 
-### `BeginSpawnExecDeniedOwnerBridgeAbsent`
+### `BeginSpawnExecDeniedMissingCapabilityMemberWorkOrders`
 - From: `Running`
-- On: `BeginSpawnExec`(agent_identity, agent_runtime_id, fence_token, generation, profile_material_digest, external_addressable, runtime_mode, bridge_session_id, replacing, placement, workgraph_required, rust_bundles_present, per_spawn_external_tools_present, mob_default_external_tools_present, default_llm_client_override_present, host_surface_mcp_allowlist_present, inherited_tool_filter_present, shell_env_present, mcp_stdio_env_present, mcp_http_headers_present, memory_required, mcp_required, resume_session_id, placed_spawn_id, placed_provision_operation_id, placed_operation_owner_session_id, effective_profile_override_present, effective_model_override_present, entry_custody)
+- On: `BeginSpawnExec`(agent_identity, agent_runtime_id, fence_token, generation, profile_material_digest, external_addressable, runtime_mode, bridge_session_id, replacing, placement, workgraph_required, rust_bundles_present, per_spawn_external_tools_present, mob_default_external_tools_present, default_llm_client_override_present, host_surface_mcp_allowlist_present, inherited_tool_filter_present, shell_env_present, mcp_stdio_env_present, mcp_http_headers_present, memory_required, mcp_required, resume_session_id, placed_spawn_id, placed_provision_operation_id, placed_operation_owner_session_id, effective_profile_override_present, effective_model_override_present, entry_custody, member_work_orders_required)
 - Guards:
   - `placement_present`
   - `portability_clean`
@@ -4296,13 +4300,28 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `autonomous_members_satisfied`
   - `memory_store_satisfied`
   - `mcp_satisfied`
+  - `member_work_orders_missing`
+- Emits: `SpawnMemberWorkOrdersNotDeclared`
+- To: `Running`
+
+### `BeginSpawnExecDeniedOwnerBridgeAbsent`
+- From: `Running`
+- On: `BeginSpawnExec`(agent_identity, agent_runtime_id, fence_token, generation, profile_material_digest, external_addressable, runtime_mode, bridge_session_id, replacing, placement, workgraph_required, rust_bundles_present, per_spawn_external_tools_present, mob_default_external_tools_present, default_llm_client_override_present, host_surface_mcp_allowlist_present, inherited_tool_filter_present, shell_env_present, mcp_stdio_env_present, mcp_http_headers_present, memory_required, mcp_required, resume_session_id, placed_spawn_id, placed_provision_operation_id, placed_operation_owner_session_id, effective_profile_override_present, effective_model_override_present, entry_custody, member_work_orders_required)
+- Guards:
+  - `placement_present`
+  - `portability_clean`
+  - `host_bound`
+  - `autonomous_members_satisfied`
+  - `memory_store_satisfied`
+  - `mcp_satisfied`
+  - `member_work_orders_satisfied`
   - `owner_bridge_absent`
 - Emits: `SpawnMemberAdmissionResolved`
 - To: `Running`
 
 ### `BeginSpawnExecDeniedResumePlacementMismatch`
 - From: `Running`
-- On: `BeginSpawnExec`(agent_identity, agent_runtime_id, fence_token, generation, profile_material_digest, external_addressable, runtime_mode, bridge_session_id, replacing, placement, workgraph_required, rust_bundles_present, per_spawn_external_tools_present, mob_default_external_tools_present, default_llm_client_override_present, host_surface_mcp_allowlist_present, inherited_tool_filter_present, shell_env_present, mcp_stdio_env_present, mcp_http_headers_present, memory_required, mcp_required, resume_session_id, placed_spawn_id, placed_provision_operation_id, placed_operation_owner_session_id, effective_profile_override_present, effective_model_override_present, entry_custody)
+- On: `BeginSpawnExec`(agent_identity, agent_runtime_id, fence_token, generation, profile_material_digest, external_addressable, runtime_mode, bridge_session_id, replacing, placement, workgraph_required, rust_bundles_present, per_spawn_external_tools_present, mob_default_external_tools_present, default_llm_client_override_present, host_surface_mcp_allowlist_present, inherited_tool_filter_present, shell_env_present, mcp_stdio_env_present, mcp_http_headers_present, memory_required, mcp_required, resume_session_id, placed_spawn_id, placed_provision_operation_id, placed_operation_owner_session_id, effective_profile_override_present, effective_model_override_present, entry_custody, member_work_orders_required)
 - Guards:
   - `placement_present`
   - `portability_clean`
@@ -4310,6 +4329,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `autonomous_members_satisfied`
   - `memory_store_satisfied`
   - `mcp_satisfied`
+  - `member_work_orders_satisfied`
   - `owner_bridge_present`
   - `resume_placement_mismatch`
 - Emits: `SpawnMemberAdmissionResolved`
@@ -4317,7 +4337,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `BeginSpawnExecDeniedDigestAbsent`
 - From: `Running`
-- On: `BeginSpawnExec`(agent_identity, agent_runtime_id, fence_token, generation, profile_material_digest, external_addressable, runtime_mode, bridge_session_id, replacing, placement, workgraph_required, rust_bundles_present, per_spawn_external_tools_present, mob_default_external_tools_present, default_llm_client_override_present, host_surface_mcp_allowlist_present, inherited_tool_filter_present, shell_env_present, mcp_stdio_env_present, mcp_http_headers_present, memory_required, mcp_required, resume_session_id, placed_spawn_id, placed_provision_operation_id, placed_operation_owner_session_id, effective_profile_override_present, effective_model_override_present, entry_custody)
+- On: `BeginSpawnExec`(agent_identity, agent_runtime_id, fence_token, generation, profile_material_digest, external_addressable, runtime_mode, bridge_session_id, replacing, placement, workgraph_required, rust_bundles_present, per_spawn_external_tools_present, mob_default_external_tools_present, default_llm_client_override_present, host_surface_mcp_allowlist_present, inherited_tool_filter_present, shell_env_present, mcp_stdio_env_present, mcp_http_headers_present, memory_required, mcp_required, resume_session_id, placed_spawn_id, placed_provision_operation_id, placed_operation_owner_session_id, effective_profile_override_present, effective_model_override_present, entry_custody, member_work_orders_required)
 - Guards:
   - `placement_present`
   - `portability_clean`
@@ -4325,6 +4345,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `autonomous_members_satisfied`
   - `memory_store_satisfied`
   - `mcp_satisfied`
+  - `member_work_orders_satisfied`
   - `owner_bridge_present`
   - `resume_placement_consistent`
   - `resolved_spec_digest_absent`
@@ -4333,7 +4354,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `BeginSpawnExecRemote`
 - From: `Running`
-- On: `BeginSpawnExec`(agent_identity, agent_runtime_id, fence_token, generation, profile_material_digest, external_addressable, runtime_mode, bridge_session_id, replacing, placement, workgraph_required, rust_bundles_present, per_spawn_external_tools_present, mob_default_external_tools_present, default_llm_client_override_present, host_surface_mcp_allowlist_present, inherited_tool_filter_present, shell_env_present, mcp_stdio_env_present, mcp_http_headers_present, memory_required, mcp_required, resume_session_id, placed_spawn_id, placed_provision_operation_id, placed_operation_owner_session_id, effective_profile_override_present, effective_model_override_present, entry_custody, created_custody)
+- On: `BeginSpawnExec`(agent_identity, agent_runtime_id, fence_token, generation, profile_material_digest, external_addressable, runtime_mode, bridge_session_id, replacing, placement, workgraph_required, rust_bundles_present, per_spawn_external_tools_present, mob_default_external_tools_present, default_llm_client_override_present, host_surface_mcp_allowlist_present, inherited_tool_filter_present, shell_env_present, mcp_stdio_env_present, mcp_http_headers_present, memory_required, mcp_required, resume_session_id, placed_spawn_id, placed_provision_operation_id, placed_operation_owner_session_id, effective_profile_override_present, effective_model_override_present, entry_custody, created_custody, member_work_orders_required)
 - Guards:
   - `lifecycle_origin_open`
   - `placement_present`
@@ -4347,6 +4368,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `autonomous_members_satisfied`
   - `memory_store_satisfied`
   - `mcp_satisfied`
+  - `member_work_orders_satisfied`
   - `owner_bridge_present`
   - `operation_owner_is_owner_bridge`
   - `resume_placement_consistent`
@@ -4623,7 +4645,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `RecoverCommittedPlacedSpawnRunning`
 - From: `Running`
-- On: `RecoverCommittedPlacedSpawn`(spawn_id, agent_identity, agent_runtime_id, generation, fence_token, host_id, host_binding_generation, member_session_id, member_peer_endpoint, profile_name, runtime_mode, external_addressable, provision_operation_id, operation_owner_session_id)
+- On: `RecoverCommittedPlacedSpawn`(spawn_id, agent_identity, agent_runtime_id, generation, fence_token, host_id, host_binding_generation, member_session_id, member_peer_endpoint, profile_name, runtime_mode, external_addressable, provision_operation_id, operation_owner_session_id, member_work_orders)
 - Guards:
   - `owner_bridge_present`
   - `operation_owner_is_owner_bridge`
@@ -9758,34 +9780,37 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `CommitHostBind`
 - From: `Running`
-- On: `CommitHostBind`(host_id, pubkey, endpoint, epoch, binding_generation, protocol_min, protocol_max, engine_version, durable_sessions, autonomous_members, hard_cancel_member, tracked_input_cancel, memory_store, mcp, resolvable_providers, approval_forwarding, live_endpoint)
+- On: `CommitHostBind`(host_id, pubkey, endpoint, epoch, binding_generation, protocol_min, protocol_max, engine_version, durable_sessions, autonomous_members, hard_cancel_member, tracked_input_cancel, memory_store, mcp, resolvable_providers, approval_forwarding, live_endpoint, member_work_orders)
 - Guards:
   - `bind_requested`
   - `binding_generation_exact`
   - `replacement_endpoint_exact`
   - `active_capability_contract_preserved`
+  - `member_work_orders_contract_preserved`
 - Emits: `HostRegistered`
 - To: `Running`
 
 ### `HostRebound`
 - From: `Running`
-- On: `HostRebound`(host_id, epoch, binding_generation, protocol_min, protocol_max, engine_version, durable_sessions, autonomous_members, hard_cancel_member, tracked_input_cancel, memory_store, mcp, resolvable_providers, approval_forwarding, live_endpoint)
+- On: `HostRebound`(host_id, epoch, binding_generation, protocol_min, protocol_max, engine_version, durable_sessions, autonomous_members, hard_cancel_member, tracked_input_cancel, memory_store, mcp, resolvable_providers, approval_forwarding, live_endpoint, member_work_orders)
 - Guards:
   - `host_bound`
   - `binding_generation_exact`
   - `epoch_advances`
   - `active_capability_contract_preserved`
+  - `member_work_orders_contract_preserved`
 - Emits: `HostReboundRecorded`
 - To: `Running`
 
 ### `RefreshHostCapabilities`
 - From: `Running`
-- On: `RefreshHostCapabilities`(host_id, epoch, binding_generation, protocol_min, protocol_max, engine_version, durable_sessions, autonomous_members, hard_cancel_member, tracked_input_cancel, memory_store, mcp, resolvable_providers, approval_forwarding, live_endpoint)
+- On: `RefreshHostCapabilities`(host_id, epoch, binding_generation, protocol_min, protocol_max, engine_version, durable_sessions, autonomous_members, hard_cancel_member, tracked_input_cancel, memory_store, mcp, resolvable_providers, approval_forwarding, live_endpoint, member_work_orders)
 - Guards:
   - `host_bound`
   - `host_epoch_exact`
   - `binding_generation_exact`
   - `active_capability_contract_preserved`
+  - `member_work_orders_contract_preserved`
 - Emits: `HostCapabilitiesRefreshed`
 - To: `Running`
 
@@ -9918,7 +9943,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `RecoverHostBindingRunning`
 - From: `Running`
-- On: `RecoverHostBinding`(host_id, pubkey, endpoint, epoch, binding_generation, protocol_min, protocol_max, engine_version, durable_sessions, autonomous_members, hard_cancel_member, tracked_input_cancel, memory_store, mcp, resolvable_providers, approval_forwarding, live_endpoint)
+- On: `RecoverHostBinding`(host_id, pubkey, endpoint, epoch, binding_generation, protocol_min, protocol_max, engine_version, durable_sessions, autonomous_members, hard_cancel_member, tracked_input_cancel, memory_store, mcp, resolvable_providers, approval_forwarding, live_endpoint, member_work_orders)
 - Guards:
   - `host_untracked`
   - `binding_generation_not_regressed`
@@ -9926,7 +9951,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `RecoverHostBindingStopped`
 - From: `Stopped`
-- On: `RecoverHostBinding`(host_id, pubkey, endpoint, epoch, binding_generation, protocol_min, protocol_max, engine_version, durable_sessions, autonomous_members, hard_cancel_member, tracked_input_cancel, memory_store, mcp, resolvable_providers, approval_forwarding, live_endpoint)
+- On: `RecoverHostBinding`(host_id, pubkey, endpoint, epoch, binding_generation, protocol_min, protocol_max, engine_version, durable_sessions, autonomous_members, hard_cancel_member, tracked_input_cancel, memory_store, mcp, resolvable_providers, approval_forwarding, live_endpoint, member_work_orders)
 - Guards:
   - `host_untracked`
   - `binding_generation_not_regressed`
@@ -9934,7 +9959,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `RecoverHostBindingCompleted`
 - From: `Completed`
-- On: `RecoverHostBinding`(host_id, pubkey, endpoint, epoch, binding_generation, protocol_min, protocol_max, engine_version, durable_sessions, autonomous_members, hard_cancel_member, tracked_input_cancel, memory_store, mcp, resolvable_providers, approval_forwarding, live_endpoint)
+- On: `RecoverHostBinding`(host_id, pubkey, endpoint, epoch, binding_generation, protocol_min, protocol_max, engine_version, durable_sessions, autonomous_members, hard_cancel_member, tracked_input_cancel, memory_store, mcp, resolvable_providers, approval_forwarding, live_endpoint, member_work_orders)
 - Guards:
   - `host_untracked`
   - `binding_generation_not_regressed`
@@ -9942,7 +9967,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `RecoverHostBindingDestroyed`
 - From: `Destroyed`
-- On: `RecoverHostBinding`(host_id, pubkey, endpoint, epoch, binding_generation, protocol_min, protocol_max, engine_version, durable_sessions, autonomous_members, hard_cancel_member, tracked_input_cancel, memory_store, mcp, resolvable_providers, approval_forwarding, live_endpoint)
+- On: `RecoverHostBinding`(host_id, pubkey, endpoint, epoch, binding_generation, protocol_min, protocol_max, engine_version, durable_sessions, autonomous_members, hard_cancel_member, tracked_input_cancel, memory_store, mcp, resolvable_providers, approval_forwarding, live_endpoint, member_work_orders)
 - Guards:
   - `host_untracked`
   - `binding_generation_not_regressed`
@@ -22000,6 +22025,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `retire-recover-destroy` — member retires, the retire of an absent identity is answered in every phase, durable incarnation recovery preserves monotone identity history, stops/stopped, resumes, shuts down, and destroys cleanly
 - `explicit-resume-records-held-member-dormant` — In a running or stopped mob, a resume that finds a marked live member without a session records it dormant and emits the owner-ended effect. Repeating the input leaves the state unchanged and emits nothing (meerkat-mob test a_marked_live_member_the_resume_found_without_a_session_is_recorded_dormant_and_stays_held).
 - `member-custody-degraded` — a mob start that cannot restore a seated member's custody for a cause of the member's own records the member degraded (the restore and its cause) in every live phase, a later record replaces the cause, a re-attempt that restores it resolves the record, a record for an unseated identity or in a destroyed mob changes nothing, and an ended seat or a destroy takes the record (crates/meerkat-machine-schema/tests/mob_machine_member_custody_region.rs)
+- `placed-spawn-member-work-orders` — a placed spawn that requires member work orders is refused on a host that did not declare them, after the refusals of the capabilities before it and before the checks that follow it, and admitted on a host that declared them; the admitted spawn records the member, a placed spawn that requires nothing forgets it, and a host cannot drop its declaration while such a member is placed there (meerkat-machine-kernels test target mob_host_member_work_orders)
 - `wiring-and-session-binding` — wire and unwire members, enforce known identity for session bindings, expose pending spawn, member session binding changed, and wiring lifecycle notices
 - `flow-and-run-lifecycle` — run flow, start flow, create run, create frame seed, create loop seed, project frame phase, project loop state, start run, complete flow, finish run, mark completed, kickoff resolve started or failed, kickoff clear, flow terminalized, and force cancel running work
 - `event-subscriptions-and-notices` — subscribe agent, all agent, and mob events; emit member, run, flow, progress, terminal, and wiring notices

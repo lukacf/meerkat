@@ -6811,6 +6811,9 @@ fn recover_current_committed_placed_carrier_signals(
                 operation_owner_session_id: mob_dsl::SessionId(
                     entry.record.operation_owner_session_id.to_string(),
                 ),
+                // The committed carrier does not record yet whether its
+                // spawn required member work orders.
+                member_work_orders: false,
             },
             "recover_committed_placed_carrier",
         )?;
@@ -19556,6 +19559,7 @@ mod tests {
                 mcp: false,
                 resolvable_providers: BTreeSet::new(),
                 approval_forwarding: false,
+                member_work_orders: false,
                 live_endpoint: None,
             })
             .expect("recover exact carrier host");
@@ -20754,6 +20758,7 @@ mod tests {
                 mcp: true,
                 resolvable_providers: BTreeSet::from(["anthropic".to_string()]),
                 approval_forwarding: false,
+                member_work_orders: false,
                 live_endpoint: None,
             })
             .expect("recover bound host for placed replay");
@@ -20791,6 +20796,7 @@ mod tests {
                 external_addressable: true,
                 provision_operation_id: format!("recover-operation-{placed_spawn_id}"),
                 operation_owner_session_id,
+                member_work_orders: false,
             })
             .expect("recover exact committed placed member");
     }
@@ -22106,6 +22112,7 @@ mod tests {
                         mcp: true,
                         resolvable_providers: BTreeSet::from(["anthropic".to_string()]),
                         approval_forwarding: false,
+                        member_work_orders: false,
                         live_endpoint: None,
                     })
                     .expect("recover carrier host");

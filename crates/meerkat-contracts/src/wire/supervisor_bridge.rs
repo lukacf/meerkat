@@ -4034,6 +4034,12 @@ pub struct BridgeCapabilities {
     /// Providers the host can resolve credentials for.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub resolvable_providers: Vec<meerkat_core::Provider>,
+    /// Members placed on the host act on work orders offered to them,
+    /// through the controlling host. Declared by the host's operator and
+    /// off unless stated: a payload without the member reads as not
+    /// declared, and an undeclared one is not written.
+    #[serde(default, skip_serializing_if = "bool_is_false")]
+    pub member_work_orders: bool,
 }
 
 impl Default for BridgeCapabilities {
@@ -4061,6 +4067,7 @@ impl Default for BridgeCapabilities {
             approval_forwarding: false,
             forked_participants: false,
             resolvable_providers: Vec::new(),
+            member_work_orders: false,
         }
     }
 }
@@ -7010,6 +7017,126 @@ mod tests {
         ] {
             assert!(encoded.get(field).is_none(), "V4 field leaked: {field}");
         }
+    }
+
+    /// A member host that declares member work orders says so in its
+    /// capabilities, and the declaration survives a decode and an encode.
+    #[test]
+    fn capabilities_that_declare_member_work_orders_decode_and_keep_the_declaration() {
+        let mut declared =
+            serde_json::to_value(BridgeCapabilities::default()).expect("serialize capabilities");
+        declared["member_work_orders"] = json!(true);
+
+        let capabilities: BridgeCapabilities = serde_json::from_value(declared)
+            .expect("capabilities that declare member work orders must decode");
+        let encoded = serde_json::to_value(&capabilities).expect("serialize capabilities");
+        assert_eq!(encoded["member_work_orders"], json!(true));
+    }
+
+    /// A host that declares nothing sends the payload it always sent: the
+    /// member is absent, an absent member reads as not declared, and a member
+    /// stated false is written back absent.
+    #[test]
+    fn capabilities_without_member_work_orders_read_undeclared_and_are_written_without_it() {
+        let undeclared =
+            serde_json::to_value(BridgeCapabilities::default()).expect("serialize capabilities");
+        assert!(
+            undeclared.get("member_work_orders").is_none(),
+            "a host that declares nothing writes no member_work_orders"
+        );
+        let capabilities: BridgeCapabilities = serde_json::from_value(undeclared.clone())
+            .expect("capabilities without the member must decode");
+        assert_eq!(
+            serde_json::to_value(&capabilities).expect("serialize capabilities"),
+            undeclared
+        );
+    }
+
+    /// What a reader of the last release does with either payload. Its
+    /// capabilities type refused unknown members, so it takes the payload of
+    /// a host that declares nothing and refuses the payload of a host that
+    /// declares member work orders: a host is started with the option only
+    /// under a controller that knows the member.
+    #[test]
+    fn a_reader_that_refuses_unknown_members_takes_only_the_undeclared_payload() {
+        /// The members the last release's capabilities type knew, under its
+        /// rule for the rest.
+        #[derive(Debug, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        #[allow(dead_code)]
+        struct LastReleaseCapabilities {
+            current_protocol_version: serde_json::Value,
+            default_protocol_version: serde_json::Value,
+            supported_protocol_versions: serde_json::Value,
+            deliver_member_input: bool,
+            observe_member: bool,
+            interrupt_member: bool,
+            hard_cancel_member: bool,
+            #[serde(default)]
+            tracked_input_cancel: bool,
+            #[serde(default)]
+            rotation_observe_hold: bool,
+            #[serde(default)]
+            run_start_hold: bool,
+            retire_member: bool,
+            destroy_member: bool,
+            wire_member: bool,
+            unwire_member: bool,
+            #[serde(default)]
+            durable_sessions: bool,
+            #[serde(default)]
+            autonomous_members: bool,
+            #[serde(default)]
+            memory_store: bool,
+            #[serde(default)]
+            mcp: bool,
+            #[serde(default)]
+            engine_version: String,
+            #[serde(default)]
+            approval_forwarding: bool,
+            #[serde(default)]
+            forked_participants: bool,
+            #[serde(default)]
+            resolvable_providers: serde_json::Value,
+        }
+
+        // Every member the last release knew, stated, so that the reader
+        // above is held to the whole payload a host can send.
+        let mut undeclared = serde_json::to_value(BridgeCapabilities {
+            deliver_member_input: true,
+            observe_member: true,
+            interrupt_member: true,
+            hard_cancel_member: true,
+            tracked_input_cancel: true,
+            rotation_observe_hold: true,
+            run_start_hold: true,
+            retire_member: true,
+            destroy_member: true,
+            wire_member: true,
+            unwire_member: true,
+            durable_sessions: true,
+            autonomous_members: true,
+            memory_store: true,
+            mcp: true,
+            engine_version: "engine-test".to_string(),
+            approval_forwarding: true,
+            forked_participants: true,
+            resolvable_providers: vec![meerkat_core::Provider::Anthropic],
+            ..BridgeCapabilities::default()
+        })
+        .expect("serialize capabilities");
+        serde_json::from_value::<LastReleaseCapabilities>(undeclared.clone())
+            .expect("the last release's reader takes the payload of a host that declares nothing");
+
+        undeclared["member_work_orders"] = json!(true);
+        let refusal = serde_json::from_value::<LastReleaseCapabilities>(undeclared)
+            .expect_err("the last release's reader refuses a declared member_work_orders");
+        assert!(
+            refusal
+                .to_string()
+                .contains("unknown field `member_work_orders`"),
+            "{refusal}"
+        );
     }
 
     /// FLAG-1 pin: every host-addressed payload carries an explicit,

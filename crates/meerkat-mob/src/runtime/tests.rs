@@ -14024,6 +14024,7 @@ async fn seed_operator_execution_residency(handle: &MobHandle, member_session_id
             mcp: true,
             resolvable_providers: BTreeSet::new(),
             approval_forwarding: false,
+            member_work_orders: false,
             live_endpoint: None,
         },
     )
@@ -14079,6 +14080,7 @@ async fn seed_operator_execution_residency(handle: &MobHandle, member_session_id
             effective_model_override_present: false,
             entry_custody: false,
             created_custody: false,
+            member_work_orders_required: false,
         },
     )
     .await;
@@ -14158,6 +14160,7 @@ async fn promote_operator_execution_residency_to_g2(handle: &MobHandle) {
             mcp: true,
             resolvable_providers: BTreeSet::new(),
             approval_forwarding: false,
+            member_work_orders: false,
             live_endpoint: None,
         },
     )
@@ -84807,6 +84810,7 @@ async fn test_stale_external_peer_trust_obligation_cannot_readd_trust_when_machi
             effective_model_override_present: false,
             entry_custody: false,
             created_custody: false,
+            member_work_orders_required: false,
         },
     )
     .expect("begin spawn exec for stale local member");
@@ -99945,6 +99949,7 @@ fn mob_runtime_parity_field_value(
         // lands in phase 3) — evaluated at the initial empty values, the
         // kickoff/adaptive machine-only precedent above.
         "mob_hosts"
+        | "placed_members_with_work_orders"
         | "pending_remote_turn_outcomes"
         | "pending_route_installs"
         | "pending_external_route_installs" => {
@@ -99989,6 +99994,7 @@ fn mob_runtime_parity_field_value(
         | "host_mcp"
         | "host_resolvable_providers"
         | "host_approval_forwarding"
+        | "host_member_work_orders"
         | "host_live_endpoints"
         | "member_placement"
         | "member_materialization_failures"
@@ -104268,6 +104274,7 @@ async fn test_ensure_member_retain_converges_before_roster_projection() {
                 effective_model_override_present: false,
                 entry_custody: false,
                 created_custody: false,
+                member_work_orders_required: false,
             },
         )
         .await
@@ -105351,6 +105358,7 @@ fn host_stub_capabilities() -> super::bridge_protocol::BridgeCapabilities {
         mcp: true,
         engine_version: "host-stub-0.1".to_string(),
         approval_forwarding: false,
+        member_work_orders: false,
         resolvable_providers: vec![Provider::Anthropic],
         ..super::bridge_protocol::BridgeCapabilities::default()
     }

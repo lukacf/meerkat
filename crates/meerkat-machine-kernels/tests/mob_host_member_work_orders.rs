@@ -776,3 +776,175 @@ fn a_host_may_drop_its_declaration_when_no_member_admitted_under_it_is_placed_th
         );
     }
 }
+
+/// A host's declaration is held by the members placed on THAT host. With the
+/// member admitted with the requirement placed on a second bound host, the
+/// first host's refresh and rebind without the declaration are taken and
+/// leave the second host's declaration, and the second host's are refused.
+#[test]
+fn a_host_may_drop_its_declaration_while_the_member_admitted_under_it_is_placed_on_another_host() {
+    const OTHER_HOST: &str = "host-c";
+    const OTHER_HOST_ENDPOINT: &str = "tcp://hosts/host-c";
+    let other_host = || named_string("HostId", OTHER_HOST);
+    let other_host_facts = |epoch: u64, declared: bool| -> Members {
+        host_facts(epoch, declared)
+            .into_iter()
+            .map(|(name, value)| {
+                if name == "host_id" {
+                    (name, other_host())
+                } else {
+                    (name, value)
+                }
+            })
+            .collect()
+    };
+    let declared_by_other = |state: &KernelState| -> Option<bool> {
+        let KernelValue::Map(hosts) = state.fields.get(&field(DECLARATIONS))? else {
+            panic!("{DECLARATIONS} must be a map");
+        };
+        let (_, value) = hosts
+            .iter()
+            .find(|(host, _)| text_of(host) == Some(OTHER_HOST))?;
+        match value {
+            KernelValue::Bool(value) => Some(*value),
+            other => panic!("a host's declaration must be a boolean, not {other:?}"),
+        }
+    };
+
+    let mob = Mob::new();
+    // Both hosts are bound and both declared.
+    let requested = mob
+        .input(
+            &mob.bound(true),
+            "BeginHostBind",
+            vec![
+                ("host_id", other_host()),
+                (
+                    "expected_endpoint",
+                    named_string("PeerAddress", OTHER_HOST_ENDPOINT),
+                ),
+                ("binding_generation", KernelValue::U64(1)),
+            ],
+        )
+        .next_state;
+    let mut bind = other_host_facts(1, true);
+    bind.push(("endpoint", named_string("PeerAddress", OTHER_HOST_ENDPOINT)));
+    let both_bound = mob.input(&requested, "CommitHostBind", bind).next_state;
+    assert_eq!(declared(&both_bound), Some(true));
+    assert_eq!(declared_by_other(&both_bound), Some(true));
+
+    // The member is admitted with the requirement on the OTHER host.
+    let spawn: Members = placed_spawn(true)
+        .into_iter()
+        .map(|(name, value)| {
+            if name == "placement" {
+                (name, some(other_host()))
+            } else {
+                (name, value)
+            }
+        })
+        .collect();
+    let placed = mob
+        .input(
+            &mob.ready_to_place(&both_bound, true, true),
+            "BeginSpawnExec",
+            spawn,
+        )
+        .next_state;
+    assert_eq!(placed_on(&placed), Some(OTHER_HOST));
+    assert_eq!(admitted_with_requirement(&placed), Some(true));
+
+    for (input, epoch) in [("RefreshHostCapabilities", 1), ("HostRebound", 2)] {
+        let dropped = mob.input(&placed, input, host_facts(epoch, false));
+        assert_eq!(
+            declared(&dropped.next_state),
+            Some(false),
+            "{input} of the host that holds no such member is taken"
+        );
+        assert_eq!(
+            declared_by_other(&dropped.next_state),
+            Some(true),
+            "{input} of one host leaves the other host's declaration"
+        );
+
+        let refused = mob.try_input(&placed, input, other_host_facts(epoch, false));
+        assert!(
+            matches!(refused, Err(TransitionRefusal::NoMatchingTransition { .. })),
+            "{input} of the host that holds the member must be refused: {refused:?}"
+        );
+    }
+}
+
+/// A replacement bind must keep the declaration. The host is revoked while
+/// the member admitted with the requirement stays placed on it; a bind at
+/// the next generation that no longer declares member work orders is
+/// refused, and the same bind that declares them is taken.
+#[test]
+fn a_replacement_bind_cannot_drop_the_declaration_a_placed_member_was_admitted_under() {
+    let mob = Mob::new();
+    let placed = mob
+        .input(
+            &mob.ready_to_place(&mob.bound(true), true, true),
+            "BeginSpawnExec",
+            placed_spawn(true),
+        )
+        .next_state;
+    let revoked = mob
+        .input(
+            &placed,
+            "RevokeHost",
+            vec![
+                ("host_id", host()),
+                ("binding_generation", KernelValue::U64(1)),
+            ],
+        )
+        .next_state;
+    assert_eq!(
+        placed_on(&revoked),
+        Some(HOST),
+        "a revoke keeps the member's placement"
+    );
+    assert_eq!(admitted_with_requirement(&revoked), Some(true));
+    assert_eq!(
+        declared(&revoked),
+        None,
+        "a revoke removes the host's declaration"
+    );
+
+    let requested = mob
+        .input(
+            &revoked,
+            "BeginHostBind",
+            vec![
+                ("host_id", host()),
+                (
+                    "expected_endpoint",
+                    named_string("PeerAddress", HOST_ENDPOINT),
+                ),
+                ("binding_generation", KernelValue::U64(2)),
+            ],
+        )
+        .next_state;
+    let replacement = |declared: bool| -> Members {
+        let mut bind: Members = host_facts(1, declared)
+            .into_iter()
+            .map(|(name, value)| {
+                if name == "binding_generation" {
+                    (name, KernelValue::U64(2))
+                } else {
+                    (name, value)
+                }
+            })
+            .collect();
+        bind.push(("endpoint", named_string("PeerAddress", HOST_ENDPOINT)));
+        bind
+    };
+
+    let dropped = mob.try_input(&requested, "CommitHostBind", replacement(false));
+    assert!(
+        matches!(dropped, Err(TransitionRefusal::NoMatchingTransition { .. })),
+        "a replacement bind that drops the declaration must be refused: {dropped:?}"
+    );
+    let kept = mob.input(&requested, "CommitHostBind", replacement(true));
+    assert_eq!(declared(&kept.next_state), Some(true));
+}

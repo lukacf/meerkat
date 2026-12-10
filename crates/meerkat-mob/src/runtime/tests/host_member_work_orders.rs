@@ -189,3 +189,184 @@ async fn a_member_host_declares_member_work_orders_only_when_its_operator_turned
         serde_json::Value::Bool(true)
     );
 }
+
+/// The SQLite store replaces and removes a bound host's record by comparing
+/// the stored bytes with the holder's copy. A holder that does not know the
+/// member work orders declaration (a 0.9.22 controller: its record type
+/// passes over a member it does not know) decodes a record that names it and
+/// writes its copy back without it, so that copy neither replaces nor removes
+/// the stored record. The holder of the record as stored does both.
+#[tokio::test]
+async fn a_copy_of_a_host_record_without_the_member_work_orders_declaration_does_not_replace_it() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("mob.db");
+    let store = crate::store::SqliteMobStores::open(&path)
+        .expect("open the store")
+        .runtime_metadata_store();
+    let mob_id = MobId::from("mob-hosts-member-work-orders");
+
+    let mut declared = crate::store::sample_mob_host_authority_record("host-peer-b", 1);
+    declared.capabilities.member_work_orders = true;
+    let declared_authority =
+        crate::store::mob_host_authority_persistence_authority_for_record(&declared)
+            .expect("persistence authority");
+    crate::store::MobRuntimeMetadataStore::put_mob_host_authority(
+        &store,
+        &mob_id,
+        &declared,
+        &declared_authority,
+    )
+    .await
+    .expect("store the declared record");
+
+    // The copy of a reader that does not know the member: the stored record
+    // without it, decoded and written back.
+    let mut without = serde_json::to_value(&declared).expect("record serializes");
+    assert_eq!(
+        without["capabilities"]
+            .as_object_mut()
+            .expect("capabilities object")
+            .remove("member_work_orders"),
+        Some(serde_json::Value::Bool(true)),
+        "the stored record names the declaration"
+    );
+    let older_copy: crate::store::MobHostAuthorityRecord =
+        serde_json::from_value(without.clone()).expect("a record without the member decodes");
+    assert!(!older_copy.capabilities.member_work_orders);
+    assert_eq!(
+        serde_json::to_value(&older_copy).expect("copy serializes"),
+        without,
+        "the copy is written back without the member"
+    );
+
+    let older_next = crate::store::MobHostAuthorityRecord {
+        authority_epoch: 2,
+        ..older_copy.clone()
+    };
+    let older_next_authority =
+        crate::store::mob_host_authority_persistence_authority_for_record(&older_next)
+            .expect("persistence authority");
+    assert!(
+        !crate::store::MobRuntimeMetadataStore::compare_and_put_mob_host_authority(
+            &store,
+            &mob_id,
+            &older_copy,
+            &older_next,
+            &older_next_authority,
+        )
+        .await
+        .expect("compare and put"),
+        "a copy without the member does not replace the stored record"
+    );
+    let older_deletion =
+        crate::store::mob_host_authority_deletion_authority_for_record(&older_copy)
+            .expect("deletion authority");
+    assert!(
+        !crate::store::MobRuntimeMetadataStore::delete_mob_host_authority(
+            &store,
+            &mob_id,
+            &older_copy,
+            &older_deletion,
+        )
+        .await
+        .expect("delete"),
+        "a copy without the member does not remove the stored record"
+    );
+    assert_eq!(
+        crate::store::MobRuntimeMetadataStore::load_mob_host_authority(
+            &store,
+            &mob_id,
+            "host-peer-b",
+        )
+        .await
+        .expect("load"),
+        Some(declared.clone()),
+        "the stored record is unchanged"
+    );
+
+    // Control: the holder of the record as stored replaces it and removes it.
+    let next = crate::store::MobHostAuthorityRecord {
+        authority_epoch: 2,
+        ..declared.clone()
+    };
+    let next_authority = crate::store::mob_host_authority_persistence_authority_for_record(&next)
+        .expect("persistence authority");
+    assert!(
+        crate::store::MobRuntimeMetadataStore::compare_and_put_mob_host_authority(
+            &store,
+            &mob_id,
+            &declared,
+            &next,
+            &next_authority,
+        )
+        .await
+        .expect("compare and put")
+    );
+    let deletion = crate::store::mob_host_authority_deletion_authority_for_record(&next)
+        .expect("deletion authority");
+    assert!(
+        crate::store::MobRuntimeMetadataStore::delete_mob_host_authority(
+            &store, &mob_id, &next, &deletion,
+        )
+        .await
+        .expect("delete")
+    );
+}
+
+/// A status answer that the capability contract refuses is recorded as the
+/// host's failure with a reason of its own: the host answered, so the hosts
+/// list calls it neither a timeout nor an unreachable host. Any other
+/// failure keeps the reason it had.
+#[test]
+fn a_capability_contract_violation_is_the_hosts_recorded_failure_reason() {
+    let observations = crate::runtime::handle::ReachabilityObservations::default();
+    observations.mark_host_success("host-a");
+    observations.mark_host_failure(
+        "host-a",
+        &MobError::HostCapabilityContractViolation {
+            host_id: "host-a".to_string(),
+            missing: vec!["member_work_orders".to_string()],
+        },
+    );
+    let view = observations.host("host-a").expect("the host's observation");
+    assert_eq!(view.freshness_reason, "host_capability_contract_violation");
+    assert!(
+        matches!(
+            view.reachability,
+            meerkat_contracts::wire::WireReachability::Unreachable
+        ),
+        "the answer was not usable: {view:?}"
+    );
+
+    observations.mark_host_failure(
+        "host-a",
+        &MobError::Internal("the host could not be asked".to_string()),
+    );
+    assert_eq!(
+        observations
+            .host("host-a")
+            .expect("the host's observation")
+            .freshness_reason,
+        "host_status_unreachable"
+    );
+
+    // A violation that stops the mob (the tracked input cancel contract's on
+    // a status answer) reaches the recorder wrapped as the lifecycle failure
+    // it became, and keeps the reason it had.
+    observations.mark_host_failure(
+        "host-a",
+        &MobError::SharedLifecycleFailure(std::sync::Arc::new(
+            MobError::HostCapabilityContractViolation {
+                host_id: "host-a".to_string(),
+                missing: vec!["tracked_input_cancel".to_string()],
+            },
+        )),
+    );
+    assert_eq!(
+        observations
+            .host("host-a")
+            .expect("the host's observation")
+            .freshness_reason,
+        "host_status_unreachable"
+    );
+}

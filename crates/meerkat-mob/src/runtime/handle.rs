@@ -2470,6 +2470,11 @@ pub struct HostCapabilityReport {
     pub mcp: bool,
     pub resolvable_providers: BTreeSet<String>,
     pub approval_forwarding: bool,
+    /// The host declared that members placed on it may act on work orders
+    /// offered to them. `false` for a host that declared nothing, and then
+    /// left out of the serialized report.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub member_work_orders: bool,
     /// Advertised ws/wss live base URL; `None` = live-incapable (DL5:
     /// presence IS the capability).
     pub live_endpoint: Option<String>,
@@ -2496,6 +2501,7 @@ impl HostCapabilityReport {
             mcp: self.mcp,
             resolvable_providers: self.resolvable_providers.clone(),
             approval_forwarding: self.approval_forwarding,
+            member_work_orders: self.member_work_orders,
             live_endpoint: self.live_endpoint.clone(),
         }
     }
@@ -18303,6 +18309,11 @@ impl MobHandle {
                                 .get(host_id)
                                 .copied()
                                 .ok_or_else(|| missing_fact("approval_forwarding capability"))?,
+                            member_work_orders: state
+                                .host_member_work_orders
+                                .get(host_id)
+                                .copied()
+                                .ok_or_else(|| missing_fact("member_work_orders capability"))?,
                             // DL5: presence IS the live capability; absence is
                             // the fact, not a missing-fact fault.
                             live_endpoint: state
@@ -26397,6 +26408,7 @@ mod tests {
                 effective_model_override_present: false,
                 entry_custody: false,
                 created_custody: false,
+                member_work_orders_required: false,
             },
         )
         .expect("begin spawn exec should admit");
@@ -26505,6 +26517,7 @@ mod tests {
                     effective_model_override_present: false,
                     entry_custody: false,
                     created_custody: false,
+                    member_work_orders_required: false,
                 },
             )
             .expect("begin spawn exec should admit");
@@ -26904,6 +26917,7 @@ mod tests {
                 effective_model_override_present: false,
                 entry_custody: false,
                 created_custody: false,
+                member_work_orders_required: false,
             },
         )
         .expect("begin spawn exec should admit");

@@ -1153,6 +1153,7 @@ impl MobActor {
             // created entry owed its seat, which stays a created entry.
             entry_custody: candidate.entry_custody,
             created_custody: candidate.created_custody,
+            member_work_orders_required: false,
         };
         let seat = mob_dsl::MobMachineInput::CommitDormantSeat {
             agent_identity: dsl_identity,

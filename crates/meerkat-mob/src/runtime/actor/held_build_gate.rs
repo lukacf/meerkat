@@ -19,8 +19,11 @@
 //! the build's tool policy refused, breaks the member with the refusal its
 //! build would have given, the hold stays, and the release answers
 //! [`MobError::MemberRestoreFailed`]: a gate that names a tool nothing
-//! provides never leaves the tool it was meant for open. A host that never
-//! releases keeps the member held: it starts no run, and nothing is judged.
+//! provides never leaves the tool it was meant for open. A later release of
+//! that member is answered the same failure and judges nothing: the member
+//! stays Broken and held until a lifecycle step builds it again. A host that
+//! never releases keeps the member held: it starts no run, and nothing is
+//! judged.
 //!
 //! What the build left is kept by the member's provisioner in this process,
 //! as the hold is. A restart builds the member again and judges again.
@@ -48,9 +51,9 @@ impl MobActor {
     /// the release may go on: nothing was left, or every name stands.
     /// `Some` is what the release answers instead, with the hold kept: the
     /// member recorded Broken for a refused gate
-    /// ([`MobError::MemberRestoreFailed`]), or the failure to read the
-    /// member's tools, which breaks nothing and is judged again by the next
-    /// release.
+    /// ([`MobError::MemberRestoreFailed`]), that failure again for a member
+    /// the mob already holds Broken, or the failure to read the member's
+    /// tools, which breaks nothing and is judged again by the next release.
     pub(super) async fn judge_held_build_gate_at_release(
         &mut self,
         agent_identity: &AgentIdentity,
@@ -75,6 +78,26 @@ impl MobActor {
             .as_ref()?
             .tool_grant_gate(&session_id)
             .await?;
+        // A member the mob already holds Broken stays so until a lifecycle
+        // step builds it again: an earlier release refused its gate. The
+        // release answers that failure again, keeps the hold and judges
+        // nothing. A release that passed now would let a member the mob
+        // holds Broken start its runs.
+        if let Some(reason) = self
+            .dsl_authority
+            .state()
+            .member_restore_failures
+            .get(&mob_dsl::AgentIdentity::from_domain(agent_identity))
+            .cloned()
+        {
+            return Some(MobError::MemberRestoreFailed {
+                member_id: agent_identity.clone(),
+                session_id: Some(session_id),
+                reason,
+                hold: None,
+                cause_data: None,
+            });
+        }
         let tools = match self.read_held_member_tools(&session_id).await {
             Ok(Some(tools)) => tools,
             Ok(None) => return None,

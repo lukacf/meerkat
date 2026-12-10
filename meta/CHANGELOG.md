@@ -290,7 +290,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   held `tool_grant_required` in the words it had before the stop. A name
   that nothing provides once the tools are published (a misspelt tool name)
   still leaves the member broken, for that name and in the same words, and
-  the member starts no run. While the host's customizer gives no tools (it
+  the member starts no run. Its status (`meta/status_identity`) then says
+  `broken` and names no unpublished customizer tools
+  (`customizer_tools_pending` is null), and a message to it is refused with
+  that reason. While the host's customizer gives no tools (it
   answers the member's build with an error), nothing is published and the
   member stays held, as before: it starts no run, and it is not broken.
   One thing is judged by name only there: a tool the profile's tool policy

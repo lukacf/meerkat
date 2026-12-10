@@ -5602,6 +5602,56 @@ async fn one_identity_s_status_reports_core_s_hold_of_its_member() {
     );
 }
 
+/// A member Core holds Broken waits for no publication. Core keeps the hold
+/// of a member whose own grant gate it refused where its host released the
+/// hold, so the member is Broken and held at once: its status says Broken
+/// and names no unpublished customizer tools beside it, read alone or in a
+/// sweep.
+///
+/// Pin: a status that reported the hold of a Broken member would tell an
+/// operator that its tools are published once the runtime is composed,
+/// after they were published.
+#[tokio::test]
+async fn a_broken_member_s_status_names_no_unpublished_customizer_tools() {
+    let core = Arc::new(SeatCore::default());
+    let runtime = runtime_over(None, &core);
+    let identities = register_held_live(&runtime, &core, 2, 2).await;
+    core.core.mark_broken(
+        &identities[0],
+        crate::identity_first::bridge::CoreBrokenMember::new(
+            "the grant gate of the member was refused where its host released its run starts",
+        ),
+    );
+
+    let broken = runtime
+        .status(&identities[0])
+        .await
+        .expect("the broken identity's status reads");
+    assert_eq!(broken.state, IdentityLifecycleState::Broken);
+    assert!(
+        broken.customizer_tools_pending.is_none(),
+        "a member Core holds Broken waits for no publication: {broken:?}"
+    );
+    let held = runtime
+        .status(&identities[1])
+        .await
+        .expect("the held identity's status reads");
+    assert!(
+        held.customizer_tools_pending.is_some(),
+        "a held member that is not Broken still reads its tools pending: {held:?}"
+    );
+
+    let pending: Vec<AgentIdentity> = runtime
+        .statuses()
+        .await
+        .expect("the statuses read")
+        .into_iter()
+        .filter(|status| status.customizer_tools_pending.is_some())
+        .map(|status| status.identity)
+        .collect();
+    assert_eq!(pending, vec![identities[1].clone()]);
+}
+
 /// The status sweep at scale: 800 identities, 400 of them members Core
 /// holds for unpublished customizer tools, are answered from one read of
 /// Core's held members, by `statuses()` and by `roster_inspect()` alike.

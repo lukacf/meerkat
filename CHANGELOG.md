@@ -548,13 +548,14 @@ them.
   the member starts a run. A name that nothing provides then, or one the
   build's tool policy refused, records the member broken with the gate's
   refusal, keeps the hold, and is what the release answers
-  (`MobError::MemberRestoreFailed`); a name a tool source that is still
-  connecting may provide is not refused, as at a build. A host that never
-  releases keeps the member held: it starts no run, and its gate is not
-  judged. A build under no such hold judges its own gate itself, as before,
-  and so do the families and MCP servers of a held build's gate. The tool
-  policy is judged by name at the release, as a build judges a name it does
-  not mount yet: a name the policy refuses only for its tool's kind of
+  (`MobError::MemberRestoreFailed`), as does every later release of that
+  member until a lifecycle step builds it again; a name a tool source that
+  is still connecting may provide is not refused, as at a build. A host that
+  never releases keeps the member held: it starts no run, and its gate is
+  not judged. A build under no such hold judges its own gate itself, as
+  before, and so do the families and MCP servers of a held build's gate. The
+  tool policy is judged by name at the release, as a build judges a name it
+  does not mount yet: a name the policy refuses only for its tool's kind of
   effect is not refused there, and every call of it is still denied.
   `meerkat::judge_held_member_grant_gate` is the rule the release applies.
 - A member seated under another member's session is reloaded and retired

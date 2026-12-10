@@ -6086,7 +6086,10 @@ impl IdentityRuntime {
         identity: &AgentIdentity,
         draft: &mut AgentBuildDraft,
     ) {
-        self.publish_customizer_tools_recording(identity, draft, None)
+        // A release Core refused because it holds the member Broken is
+        // Core's fact: every view of the identity reads it from Core.
+        let _: Option<BridgeError> = self
+            .publish_customizer_tools_recording(identity, draft, None)
             .await;
     }
 
@@ -6098,18 +6101,23 @@ impl IdentityRuntime {
     /// takes that read; once released, its session takes no read until the
     /// run the release let start has ended, so a read made after the release
     /// could wait for that whole run.
+    ///
+    /// Answers Core's refusal when Core refused the release because it holds
+    /// the member Broken (its own grant gate was refused at this release, or
+    /// at an earlier one): the tools are published, the member stays held,
+    /// and it waits for no publication. `None` otherwise.
     async fn publish_customizer_tools_recording(
         &self,
         identity: &AgentIdentity,
         draft: &mut AgentBuildDraft,
         held_session: Option<&SessionId>,
-    ) {
+    ) -> Option<BridgeError> {
         self.publish_customizer_tools_unreleased(identity, draft)
             .await;
         // A candidate launch releases nothing: its members' runs belong to
         // the authoritative launch.
         if self.is_candidate_launch() {
-            return;
+            return None;
         }
         let held = match self.core_holds_unpublished_tools(identity) {
             Ok(held) => held,
@@ -6134,7 +6142,7 @@ impl IdentityRuntime {
                         artifact_refusal: None,
                     },
                 );
-                return;
+                return None;
             }
         };
         if held && let Some(bridge) = self.bridge.as_ref() {
@@ -6158,21 +6166,25 @@ impl IdentityRuntime {
                 // tool names were left to it. A name that nothing provides
                 // now, or one the member's tool policy refuses, breaks the
                 // member with the refusal its build would have given, and
-                // its run starts stay held. The tools are published: no
-                // customizer failure stands for the identity, and its
-                // status and the start's result name it broken with Core's
-                // reason.
-                Err(BridgeError::ResumeRejected {
-                    kind: ResumeRejectionKind::MemberRestoreFailed,
-                    detail,
-                    ..
-                }) => {
+                // its run starts stay held; a member Core already holds
+                // Broken is answered that failure again. The tools are
+                // published: no customizer failure stands for the identity,
+                // and it waits for no publication. Its status, the start's
+                // result and the answer to its wake or delivery name it
+                // broken with Core's reason.
+                Err(
+                    refused @ BridgeError::ResumeRejected {
+                        kind: ResumeRejectionKind::MemberRestoreFailed,
+                        ..
+                    },
+                ) => {
                     tracing::warn!(
                         %identity,
-                        reason = %detail,
-                        "customizer tools published, and the member's grant gate was refused at \
-                         the release of its run starts: the member is broken and stays held"
+                        reason = %refused,
+                        "customizer tools published, and Core refused to release the member's \
+                         run starts because it holds the member Broken: the member stays held"
                     );
+                    return Some(refused);
                 }
                 Err(error) => {
                     let reason = format!("customizer tools published, but {error}");
@@ -6191,6 +6203,7 @@ impl IdentityRuntime {
                 }
             }
         }
+        None
     }
 
     /// [`Self::publish_customizer_tools`] without the release: for a build
@@ -6334,7 +6347,11 @@ impl IdentityRuntime {
     /// While they cannot be published the wake or delivery is refused, so
     /// nothing is admitted behind the hold: a refused build answers
     /// `ToolArtifactRefused` or `IdentityWakeRetryable` and records the new
-    /// reason. The host's build is bounded by the runtime's shutdown, like
+    /// reason. A release Core refuses because it holds the member Broken
+    /// (its own grant gate was refused where its run starts were released)
+    /// is not retryable: the tools are published, and the wake or delivery
+    /// is refused with Core's reason, as every wake of a member Core holds
+    /// Broken is. The host's build is bounded by the runtime's shutdown, like
     /// the other wake builds. A member whose build preparation was refused is
     /// not built, so Core holds none of its run starts and nothing is
     /// published for it here: its next wake's preparation publishes.
@@ -6421,8 +6438,16 @@ impl IdentityRuntime {
         };
         match customize_result {
             Ok(()) => {
-                self.publish_customizer_tools_recording(identity, &mut draft, session_id)
-                    .await;
+                // Core refused the release because it holds the member
+                // Broken: the member waits for no publication, and its wake
+                // or delivery is answered as Core answers every wake of a
+                // member it holds Broken, final and with Core's reason.
+                if let Some(refused) = self
+                    .publish_customizer_tools_recording(identity, &mut draft, session_id)
+                    .await
+                {
+                    return Err(self.wake_error(identity, session_id, refused));
+                }
                 // A release that failed keeps the identity pending (and the
                 // member held): nothing is admitted behind it.
                 match self.customizer_tools_pending_for(identity) {
@@ -15528,6 +15553,10 @@ impl IdentityRuntime {
         };
         let wake_refusal = facts.wake_refusal(identity);
         let session_repair_required = self.session_repair_hold(wake_refusal.as_ref());
+        // A member Core holds Broken waits for no publication, whatever hold
+        // Core keeps on its run starts: its state says Broken, and only a
+        // customizer failure is named beside it.
+        let waits_for_publication = tools_held && facts.broken.is_none();
         Ok(IdentityStatus {
             identity: identity.clone(),
             state: facts.state(),
@@ -15545,7 +15574,8 @@ impl IdentityRuntime {
             wake_refusal,
             replaced_session: None,
             session_repair_required,
-            customizer_tools_pending: self.customizer_tools_pending_given(identity, tools_held),
+            customizer_tools_pending: self
+                .customizer_tools_pending_given(identity, waits_for_publication),
             roster_listing_superseded: self.roster_listing_superseded(identity).await,
             record: facts.record,
         })

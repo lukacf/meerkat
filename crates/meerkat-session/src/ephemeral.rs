@@ -12857,36 +12857,20 @@ async fn session_task<A: SessionAgent>(
                     .is_some()
                     .then(|| agent.snapshot().message_count);
                 let mut run_started_observed = false;
-                let mut event_stream_open = true;
-
-                // The run begins. If it is the first after the build, publish
-                // what is still queued outside a turn (nothing, where the
-                // build's publication already ran), then give this turn's own
-                // sink what it is owed, once and ahead of the run's events. A
-                // later turn is owed nothing.
-                if lock_build_report(&control.build_report).awaits_first_turn() {
-                    control
-                        .publish_events_queued_outside_a_turn(
-                            &mut agent_event_rx,
-                            &next_seq,
-                            &source,
-                            PublishedOutsideATurn::ForTheBuild,
-                        )
-                        .await;
-                }
-                let owed_to_this_turn =
-                    lock_build_report(&control.build_report).turn_started(inputs_owed_an_answer);
-                for envelope in owed_to_this_turn {
-                    if event_stream_open
-                        && let Some(ref tx) = event_tx
-                        && tx.send(envelope).await.is_err()
-                    {
-                        event_stream_open = false;
-                        tracing::warn!(
-                            "session event stream receiver dropped; continuing without streaming events"
-                        );
-                    }
-                }
+                // The run begins. What the build's report owes this turn is
+                // handed over in a future of its own, boxed (see
+                // `hand_the_builds_report_to_a_starting_turn`): the envelopes
+                // it moves are not part of this task's poll frame, which lies
+                // under every frame of the turn.
+                let mut event_stream_open = hand_the_builds_report_to_a_starting_turn(
+                    &control,
+                    &mut agent_event_rx,
+                    &next_seq,
+                    &source,
+                    event_tx.as_ref(),
+                    inputs_owed_an_answer,
+                )
+                .await;
 
                 // Scope the pinned future so its mutable borrow of `agent` is
                 // released before we call `agent.snapshot()`.
@@ -13300,6 +13284,88 @@ async fn session_task<A: SessionAgent>(
     // unit marker, so an observed exit does not prove the release completed.
     agent.release_owned_resources().await;
     teardown_authorization.complete_task_exit();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+type BuildReportHandOverFuture<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>>;
+#[cfg(target_arch = "wasm32")]
+type BuildReportHandOverFuture<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = bool> + 'a>>;
+
+/// [`hand_the_builds_report_to_a_starting_turn_unboxed`], built and boxed in
+/// its own frame: the session task starts every turn through it.
+///
+/// A turn's whole path is polled beneath the session task's poll frame, and
+/// at opt-level 0 that frame reserves a slot for every value its function
+/// moves (see [`session_task_command`]). The hand-over moves event envelopes
+/// by value, into the session's stream and into the turn's own sink. Only
+/// the first turn after a build has any to move, and it moves them before
+/// its run begins; inline, their slots lay under every frame of every turn.
+/// Here they belong to a frame that exists only while the hand-over runs.
+#[inline(never)]
+fn hand_the_builds_report_to_a_starting_turn<'a>(
+    control: &'a SessionTaskControl,
+    agent_event_rx: &'a mut mpsc::Receiver<AgentEvent>,
+    next_seq: &'a SessionEventLine,
+    source: &'a EventSourceIdentity,
+    event_tx: Option<&'a mpsc::Sender<EventEnvelope<AgentEvent>>>,
+    inputs_owed_an_answer: Option<Vec<InputId>>,
+) -> BuildReportHandOverFuture<'a> {
+    Box::pin(hand_the_builds_report_to_a_starting_turn_unboxed(
+        control,
+        agent_event_rx,
+        next_seq,
+        source,
+        event_tx,
+        inputs_owed_an_answer,
+    ))
+}
+
+/// A turn's run begins: what the build's report owes it. Awaited through
+/// [`hand_the_builds_report_to_a_starting_turn`], its boxed form.
+///
+/// If the turn is the first after the build, what is still queued outside a
+/// turn is published (nothing, where the build's publication already ran),
+/// and the turn's own sink, `event_tx`, is given what it is owed, once and
+/// ahead of the run's events. A later turn is owed nothing.
+/// `inputs_owed_an_answer` are the inputs the turn applies, given while the
+/// build's list of skills is still owed to an answer.
+///
+/// Returns whether the turn's own sink still takes events: `false` once its
+/// receiver is gone, and the turn then runs without streaming to it.
+async fn hand_the_builds_report_to_a_starting_turn_unboxed(
+    control: &SessionTaskControl,
+    agent_event_rx: &mut mpsc::Receiver<AgentEvent>,
+    next_seq: &SessionEventLine,
+    source: &EventSourceIdentity,
+    event_tx: Option<&mpsc::Sender<EventEnvelope<AgentEvent>>>,
+    inputs_owed_an_answer: Option<Vec<InputId>>,
+) -> bool {
+    if lock_build_report(&control.build_report).awaits_first_turn() {
+        control
+            .publish_events_queued_outside_a_turn(
+                agent_event_rx,
+                next_seq,
+                source,
+                PublishedOutsideATurn::ForTheBuild,
+            )
+            .await;
+    }
+    let owed_to_this_turn =
+        lock_build_report(&control.build_report).turn_started(inputs_owed_an_answer);
+    let Some(event_tx) = event_tx else {
+        return true;
+    };
+    for envelope in owed_to_this_turn {
+        if event_tx.send(envelope).await.is_err() {
+            tracing::warn!(
+                "session event stream receiver dropped; continuing without streaming events"
+            );
+            return false;
+        }
+    }
+    true
 }
 
 /// What a command of the session task that is not a turn reads and changes:

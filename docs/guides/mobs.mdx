@@ -542,19 +542,22 @@ sends every permitted tool with every request.
   start builds it. Only recovery paths leave such a registration (a session
   task that ended by a fault, a failed hot-swap rollback, a restore over a
   registration without an owner). From the release after 0.9.22 that build
-  is not refused, and the member keeps the tool it had loaded. Three limits
-  stay after it. A tool a member loaded stays bound to the source it was
-  loaded from for the session's life: a same-name tool of another source
-  that waits behind the catalog is not offered to that member, and a
-  `tool_catalog_load` of it is refused with `held_by_another_source` (on
-  0.9.22 that load failed the member's run). At a cold start such a member
-  is not built at all, as before: a member whose loaded tool is now carried
-  by another source that waits cannot be built at a cold start until the
-  first source carries the name again or that tool is inline, pinned or
-  gone. And a registration kept after its session's task ended by a fault
-  inside a turn that carried an allow list of tools still holds that list:
-  a build whose tools lack one of its names is refused until the process is
-  restarted or a build mounts every tool of the list.
+  is not refused, and the member keeps the tool it had loaded. One limit
+  and three refusals stay after it. A tool a member loaded stays bound to
+  the source it was loaded from for the session's life: a same-name tool of
+  another source that waits behind the catalog is not offered to that
+  member, and a `tool_catalog_load` of it is refused with
+  `held_by_another_source` (on 0.9.22 that load failed the member's run).
+  At a cold start such a member is not built at all, as before: a member
+  whose loaded tool is now carried by another source that waits cannot be
+  built at a cold start until the first source carries the name again or
+  that tool is inline, pinned or gone. A registration kept after its
+  session's task ended by a fault inside a turn that carried an allow list
+  of tools still holds that list: a build whose tools lack one of its names
+  is refused until the process is restarted or a build mounts every tool of
+  the list. And a member whose session holds an applied deny list that
+  names a tool of one source is refused at a build in which another source
+  carries that name, on a kept registration and at a cold start, as before.
 - **Who carries the key.** It is a host's declaration. These carry it:
   - a mob definition written as TOML and handed to a Meta gateway at its
     start;

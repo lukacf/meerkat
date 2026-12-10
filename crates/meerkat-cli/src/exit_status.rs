@@ -200,7 +200,7 @@ pub(crate) fn reasoning_effort_refused_turn(
 /// Read from the typed owner that decides the failure's document, never
 /// from display text. `None` for every other failure.
 pub(crate) fn sign_in_hint(error: &anyhow::Error) -> Option<String> {
-    let owner = error.chain().find(|cause| owner_code(cause).is_some())?;
+    let owner = error.chain().find(|cause| owner_code(*cause).is_some())?;
     let turn = owner.downcast_ref::<FailedTurn>()?;
     match turn.error.reason.as_ref()? {
         meerkat_core::event::AgentErrorReason::AuthReauthRequired { binding_key, .. } => {

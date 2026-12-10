@@ -6363,7 +6363,13 @@ pub async fn spawn_mob_host_actor_with_options(
         advertised_address,
         registry,
         registry_owner,
-        materializer: member_host.map(HostMemberMaterializer::new),
+        // One switch: the host that states member work orders on the wire
+        // is the host whose materializer serves the work order tools. A
+        // host that does not state it refuses to build or revive a member
+        // whose spec gives it the tools.
+        materializer: member_host.map(|member_host| {
+            HostMemberMaterializer::new(member_host).with_member_work_orders(member_work_orders)
+        }),
         forked_participant_service,
         unrevived: BTreeSet::new(),
         forked_participant_debts: BTreeSet::new(),

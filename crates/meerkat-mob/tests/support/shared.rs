@@ -78,11 +78,11 @@ use self::meerkat_mob::runtime::host_actor::{
     ForkedParticipantObligationAuthority, HostBindingDeletionAuthority,
     HostBindingPersistenceAuthority, HostCapabilityFacts, HostDescriptorSink, HostMemberSubstrate,
     MemberRowPersistenceAuthority, MobHostActorConfig, MobHostActorError, MobHostActorHandle,
-    MobHostBindingPersistence, MobHostBindingRecord, MobHostRevocationReceipt,
+    MobHostActorOptions, MobHostBindingPersistence, MobHostBindingRecord, MobHostRevocationReceipt,
     ProviderPresenceProbe, ProviderPresenceProbeError, RuntimeStoreHostBindingPersistence,
     TrackedInputCancelPersistenceAuthority, TurnOutcomeAckPersistenceAuthority,
     TurnOutcomePendingPersistenceAuthority, TurnOutcomePersistenceAuthority,
-    build_host_comms_runtime, spawn_mob_host_actor,
+    build_host_comms_runtime, spawn_mob_host_actor, spawn_mob_host_actor_with_options,
 };
 use self::meerkat_mob::runtime::host_materialize::{
     MaterializeLlmPreflightOutcome, MaterializePreflightProbe,
@@ -465,6 +465,13 @@ pub struct HostFixtureOptions {
     /// native host and peer delivery binder are installed before any member
     /// session registers.
     pub governed_member: Option<Arc<dyn GovernedMemberMachine>>,
+    /// Whether this host declares member work orders
+    /// (`MobHostActorOptions::with_member_work_orders`): it then states the
+    /// capability on the wire and serves the work order tools of the members
+    /// it builds. Off by default, as for a daemon started without the flag.
+    /// A restart keeps it ([`PartitionedHostDaemon::without_member_work_orders`]
+    /// restores a daemon that was started again without it).
+    pub member_work_orders: bool,
 }
 
 /// A governed member composition for [`HostFixtureOptions::governed_member`]:
@@ -522,6 +529,7 @@ impl HostFixtureOptions {
             listen_tcp: None,
             event_ring_capacity: None,
             governed_member: None,
+            member_work_orders: false,
         }
     }
 
@@ -549,6 +557,13 @@ impl HostFixtureOptions {
 
     pub fn with_member_build(mut self) -> Self {
         self.member_substrate = MemberSubstrateOption::PersistentTemp;
+        self
+    }
+
+    /// Declare member work orders on this host (see
+    /// [`Self::member_work_orders`]).
+    pub fn with_member_work_orders(mut self) -> Self {
+        self.member_work_orders = true;
         self
     }
 
@@ -2497,6 +2512,9 @@ pub struct HostDaemonFixture {
     pub forked_participant_substrate: Option<Arc<dyn meerkat_mob::store::ForkedParticipantStore>>,
     forked_participant_realm: Option<meerkat_core::RealmId>,
     forked_participant_sweep_interval: Option<std::time::Duration>,
+    /// Whether this daemon was started with member work orders declared;
+    /// a restart keeps it.
+    member_work_orders: bool,
 }
 
 impl HostDaemonFixture {
@@ -2656,6 +2674,7 @@ impl HostDaemonFixture {
             forked_participant_substrate,
             forked_participant_realm,
             forked_participant_sweep_interval,
+            member_work_orders,
             ..
         } = self;
         let listen_tcp = acceptor.local_addr();
@@ -2675,6 +2694,7 @@ impl HostDaemonFixture {
             forked_participant_substrate,
             forked_participant_realm,
             forked_participant_sweep_interval,
+            member_work_orders,
         }
     }
 
@@ -2716,9 +2736,28 @@ pub struct PartitionedHostDaemon {
     forked_participant_substrate: Option<Arc<dyn meerkat_mob::store::ForkedParticipantStore>>,
     forked_participant_realm: Option<meerkat_core::RealmId>,
     forked_participant_sweep_interval: Option<std::time::Duration>,
+    /// Whether the restored daemon declares member work orders. Taken from
+    /// the daemon that was partitioned: a restart keeps the flags it was
+    /// started with.
+    member_work_orders: bool,
 }
 
 impl PartitionedHostDaemon {
+    /// Restore the daemon as one started again WITHOUT member work orders
+    /// declared: the operator's flag is gone, the durable rows are as they
+    /// were.
+    pub fn without_member_work_orders(mut self) -> Self {
+        self.member_work_orders = false;
+        self
+    }
+
+    /// Restore the daemon as one started again WITH member work orders
+    /// declared, whatever it was started with before.
+    pub fn with_member_work_orders(mut self) -> Self {
+        self.member_work_orders = true;
+        self
+    }
+
     /// Test-only durable-row mutation between daemon incarnations. This is
     /// intentionally raw/CAS-based so recovery tests can model a separately
     /// written but self-consistent row without minting live actor authority.
@@ -2818,6 +2857,7 @@ impl PartitionedHostDaemon {
             forked_participant_substrate: self.forked_participant_substrate,
             forked_participant_realm: self.forked_participant_realm,
             forked_participant_sweep_interval: self.forked_participant_sweep_interval,
+            member_work_orders: self.member_work_orders,
             ..HostFixtureOptions::named(&self.name)
         })
         .await
@@ -3083,29 +3123,34 @@ pub async fn spawn_host_daemon_fixture(
     };
 
     let (descriptor_tx, descriptor_rx) = watch::channel(String::new());
-    let actor = spawn_mob_host_actor(MobHostActorConfig {
-        host_runtime: Arc::clone(&host.runtime),
-        host_dsl: Arc::clone(&host.dsl),
-        host_inbox_sender: host.inbox_sender.clone(),
-        host_keypair: Arc::new(meerkat_comms::Keypair::from_secret(identity_secret)),
-        registry: Arc::clone(&registry),
-        persistence,
-        // The scripted probe serves BOTH the Tier-1 bind-time presence answer
-        // and the Tier-2 materialize preflight (same Arc, trait widened —
-        // the daemon wiring shape, DEC-P3H-8).
-        probe: Arc::clone(&preflight) as Arc<dyn ProviderPresenceProbe>,
-        capability_facts: HostCapabilityFacts {
-            durable_sessions: opts.durable_sessions,
-            memory_store: opts.memory_store,
-            mcp: opts.mcp,
+    let actor = spawn_mob_host_actor_with_options(
+        MobHostActorConfig {
+            host_runtime: Arc::clone(&host.runtime),
+            host_dsl: Arc::clone(&host.dsl),
+            host_inbox_sender: host.inbox_sender.clone(),
+            host_keypair: Arc::new(meerkat_comms::Keypair::from_secret(identity_secret)),
+            registry: Arc::clone(&registry),
+            persistence,
+            // The scripted probe serves BOTH the Tier-1 bind-time presence
+            // answer and the Tier-2 materialize preflight (same Arc, trait
+            // widened: the daemon wiring shape, DEC-P3H-8).
+            probe: Arc::clone(&preflight) as Arc<dyn ProviderPresenceProbe>,
+            capability_facts: HostCapabilityFacts {
+                durable_sessions: opts.durable_sessions,
+                memory_store: opts.memory_store,
+                mcp: opts.mcp,
+            },
+            advertised_address,
+            live_endpoint: opts.live_endpoint,
+            descriptor_watch_tx: descriptor_tx,
+            descriptor_sink: Arc::new(NoopDescriptorSink),
+            member_host,
+            forked_participant_sweep_interval: opts.forked_participant_sweep_interval,
         },
-        advertised_address,
-        live_endpoint: opts.live_endpoint,
-        descriptor_watch_tx: descriptor_tx,
-        descriptor_sink: Arc::new(NoopDescriptorSink),
-        member_host,
-        forked_participant_sweep_interval: opts.forked_participant_sweep_interval,
-    })
+        // The daemon's own flag: off unless the row asked for it, which is
+        // the host `spawn_mob_host_actor` spawns.
+        MobHostActorOptions::default().with_member_work_orders(opts.member_work_orders),
+    )
     .await?;
 
     // Member observation substrate (§7.4 phase 6, DEC-P6E-2 — the
@@ -3157,6 +3202,7 @@ pub async fn spawn_host_daemon_fixture(
         forked_participant_substrate: capability_store,
         forked_participant_realm: capability_realm_id,
         forked_participant_sweep_interval: opts.forked_participant_sweep_interval,
+        member_work_orders: opts.member_work_orders,
     })
 }
 

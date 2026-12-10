@@ -1234,10 +1234,10 @@ impl HostMemberMaterializer {
 
     /// State whether this host serves the work order tools of the members
     /// it builds. A host that does not serve them (the default) refuses to
-    /// build or revive a member whose spec gives it the tools.
-    // Called where the host actor builds its materializer from the host's
-    // options; until that call exists nothing in this crate reaches it.
-    #[allow(dead_code)]
+    /// build or revive a member whose spec gives it the tools. The host
+    /// actor passes the option it states the capability on the wire with
+    /// (`MobHostActorOptions::with_member_work_orders`), so the two cannot
+    /// differ.
     #[must_use]
     pub(crate) fn with_member_work_orders(mut self, serves: bool) -> Self {
         self.member_work_orders = serves;

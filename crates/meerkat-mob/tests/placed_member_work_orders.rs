@@ -15,6 +15,12 @@
 //!   profiles whose placed members get the tools.
 //! - [`member_host_that_serves_work_orders`]: the member host declares that
 //!   it serves them.
+//!
+//! The last section replaces the scripted peer with a real member host: one
+//! row lets a placed member's own model call the tool, so the request is
+//! the one the host's forwarding dispatcher writes, and two rows drive the
+//! host alone to hold what a host started without the choice builds and
+//! revives.
 
 #![cfg(not(target_arch = "wasm32"))]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -27,13 +33,17 @@ use std::time::Duration;
 use meerkat::WorkOrderHostFacts as _;
 use meerkat_core::comms::TrustedPeerDescriptor;
 use meerkat_mob::runtime::bridge_protocol::{
-    BridgeRejectionCause, BridgeReply, MemberOperatorOp, MemberOperatorOutcome,
+    BridgeCommand, BridgeRejectionCause, BridgeReply, MaterializeLaunchMode, MemberOperatorOp,
+    MemberOperatorOutcome, PortableMemberSpec,
 };
 use serde_json::{Value, json};
 use support::{
-    MemberOperatorRequesterResidency, REAL_COMMS_TEST_LOCK, create_controlling_mob_with_builder,
-    member_identity_of, placed_spawn_spec, raw_member_operator_command_at,
-    spawn_peer_comms_endpoint, spawn_scripted_host_peer, spawn_scripted_member_turn_responder,
+    FIXTURE_BRIDGE_TIMEOUT, HostFixtureOptions, MemberOperatorRequesterResidency,
+    REAL_COMMS_TEST_LOCK, create_controlling_mob_with_builder, member_identity_of,
+    placed_spawn_spec, raw_bind_host_command, raw_host_status_command,
+    raw_member_operator_command_at, sample_materialize_payload, sample_portable_member_spec,
+    spawn_host_daemon_fixture, spawn_peer_comms_endpoint, spawn_scripted_host_peer,
+    spawn_scripted_member_turn_responder, wait_until,
 };
 
 const REPLY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -263,49 +273,18 @@ impl Orders {
     }
 
     fn owner_key(&self, member: &str) -> meerkat::WorkOwnerKey {
-        meerkat_mob::lower_agent_identity_owner_key(
-            self.mob_id(),
-            &meerkat_mob::AgentIdentity::from(member),
-        )
-        .expect("a mob member's owner key")
+        owner_key_in(&self.controlling, member)
     }
 
     /// The seat the mob gives `member` now, if it gives one.
     async fn seat_of(&self, member: &str) -> Option<meerkat::WorkMemberSeat> {
-        match self
-            .controlling
-            .handle
-            .work_order_host_facts()
-            .member_seat(&self.owner_key(member))
-            .await
-        {
-            meerkat::WorkMemberSeatFact::Seated(seat) => Some(seat),
-            _ => None,
-        }
+        seat_in(&self.controlling, member).await
     }
 
     /// Spawn a local member and answer the mob's WorkGraph service bound to
-    /// it in its seat, with the mob's own answers: what the mob runtime
-    /// gives a member it builds.
+    /// it in its seat ([`local_member_service_in`]).
     async fn local_member_service(&self, member: &str) -> meerkat::WorkGraphService {
-        let mut spec = meerkat_mob::SpawnMemberSpec::new(PROFILE, member);
-        spec.runtime_mode = Some(meerkat_mob::MobRuntimeMode::TurnDriven);
-        self.controlling
-            .handle
-            .spawn_spec(spec)
-            .await
-            .expect("the local member spawns");
-        let seat = self
-            .seat_of(member)
-            .await
-            .expect("a local member has a seat");
-        let actor = meerkat::WorkActor::mob_member(self.owner_key(member), seat)
-            .expect("the local member's actor");
-        meerkat_mob::mob_scoped_workgraph_service(&self.workgraph, self.mob_id())
-            .expect("the mob's scope")
-            .expect("the mob has a WorkGraph service")
-            .bound_to(actor)
-            .with_order_host_facts(Arc::new(self.controlling.handle.work_order_host_facts()))
+        local_member_service_in(&self.controlling, &self.workgraph, member).await
     }
 
     /// How many request rows the member upcall ledger holds for this mob.
@@ -317,6 +296,58 @@ impl Orders {
             .expect("the ledger lists")
             .len()
     }
+}
+
+/// The owner key of `member` in `controlling`'s mob.
+fn owner_key_in(controlling: &support::ControllingMob, member: &str) -> meerkat::WorkOwnerKey {
+    meerkat_mob::lower_agent_identity_owner_key(
+        &controlling.mob_id,
+        &meerkat_mob::AgentIdentity::from(member),
+    )
+    .expect("a mob member's owner key")
+}
+
+/// The seat `controlling`'s mob gives `member` now, if it gives one.
+async fn seat_in(
+    controlling: &support::ControllingMob,
+    member: &str,
+) -> Option<meerkat::WorkMemberSeat> {
+    match controlling
+        .handle
+        .work_order_host_facts()
+        .member_seat(&owner_key_in(controlling, member))
+        .await
+    {
+        meerkat::WorkMemberSeatFact::Seated(seat) => Some(seat),
+        _ => None,
+    }
+}
+
+/// Spawn a local member and answer the mob's WorkGraph service bound to it
+/// in its seat, with the mob's own answers: what the mob runtime gives a
+/// member it builds.
+async fn local_member_service_in(
+    controlling: &support::ControllingMob,
+    workgraph: &meerkat::WorkGraphService,
+    member: &str,
+) -> meerkat::WorkGraphService {
+    let mut spec = meerkat_mob::SpawnMemberSpec::new(PROFILE, member);
+    spec.runtime_mode = Some(meerkat_mob::MobRuntimeMode::TurnDriven);
+    controlling
+        .handle
+        .spawn_spec(spec)
+        .await
+        .expect("the local member spawns");
+    let seat = seat_in(controlling, member)
+        .await
+        .expect("a local member has a seat");
+    let actor = meerkat::WorkActor::mob_member(owner_key_in(controlling, member), seat)
+        .expect("the local member's actor");
+    meerkat_mob::mob_scoped_workgraph_service(workgraph, &controlling.mob_id)
+        .expect("the mob's scope")
+        .expect("the mob has a WorkGraph service")
+        .bound_to(actor)
+        .with_order_host_facts(Arc::new(controlling.handle.work_order_host_facts()))
 }
 
 fn assign_to(acceptor: &meerkat::WorkOwnerKey, title: &str) -> meerkat::OfferWorkOrderRequest {
@@ -1152,4 +1183,421 @@ async fn without_a_work_graph_a_declared_placed_member_is_refused_at_its_spawn()
     );
 
     scripted.shutdown();
+}
+
+// ===========================================================================
+// Against a real member host
+// ===========================================================================
+
+/// A model client for a placed member whose one tool call is bound late: a
+/// stream taken while no call is set answers plain text, and the first
+/// stream after [`LateBoundToolCall::set`] emits exactly that call. The row
+/// learns the order's id only after the member is seated and offered work,
+/// so the call cannot be written before the member is built.
+struct LateBoundToolCall {
+    call: std::sync::Mutex<Option<(String, Value)>>,
+    made: std::sync::atomic::AtomicUsize,
+}
+
+impl LateBoundToolCall {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            call: std::sync::Mutex::new(None),
+            made: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    /// The call the member's next model stream makes.
+    fn set(&self, name: &str, args: Value) {
+        *self
+            .call
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((name.to_string(), args));
+    }
+
+    /// How many tool calls the member's model made.
+    fn made(&self) -> usize {
+        self.made.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[async_trait::async_trait]
+impl meerkat_client::LlmClient for LateBoundToolCall {
+    fn project_replay_messages(
+        &self,
+        messages: &[meerkat_core::Message],
+    ) -> Result<Vec<meerkat_core::Message>, meerkat_client::LlmError> {
+        Ok(messages.to_vec())
+    }
+
+    fn stream<'a>(
+        &'a self,
+        request: &'a meerkat_client::LlmRequest,
+    ) -> meerkat_client::types::LlmStream<'a> {
+        let usage = meerkat_client::LlmEvent::UsageUpdate {
+            usage: meerkat_core::TurnUsage::host_declared(
+                meerkat_core::Provider::Anthropic,
+                &request.model,
+                meerkat_core::Usage::default(),
+            ),
+        };
+        let call = self
+            .call
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        let events = match call {
+            Some((name, args)) => {
+                self.made.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                vec![
+                    meerkat_client::LlmEvent::ToolCallComplete {
+                        id: format!("late-bound-{}", uuid::Uuid::new_v4().simple()),
+                        name,
+                        args,
+                        meta: None,
+                    },
+                    usage,
+                    meerkat_client::LlmEvent::Done {
+                        outcome: meerkat_client::LlmDoneOutcome::success(
+                            meerkat_core::StopReason::ToolUse,
+                        ),
+                    },
+                ]
+            }
+            None => vec![
+                meerkat_client::LlmEvent::TextDelta {
+                    delta: "ok".to_string(),
+                    meta: None,
+                },
+                usage,
+                meerkat_client::LlmEvent::Done {
+                    outcome: meerkat_client::LlmDoneOutcome::success(
+                        meerkat_core::StopReason::EndTurn,
+                    ),
+                },
+            ],
+        };
+        Box::pin(futures::stream::iter(events.into_iter().map(Ok)))
+    }
+
+    fn provider(&self) -> meerkat_core::Provider {
+        meerkat_core::Provider::Anthropic
+    }
+
+    async fn health_check(&self) -> Result<(), meerkat_client::LlmError> {
+        Ok(())
+    }
+}
+
+/// The whole path with a real member host and nothing written by hand: the
+/// host declares member work orders, the controlling host names the
+/// profile, a colleague offers work to the placed member, and the member's
+/// own model calls `workgraph_order_accept`. The host's forwarding tool
+/// carries the call to the controlling host, which accepts the order as
+/// that member in its seat.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_on_a_real_host_accepts_an_offer_by_its_own_tool_call() {
+    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
+    let model = LateBoundToolCall::new();
+    let fixture = spawn_host_daemon_fixture(HostFixtureOptions {
+        member_llm_client: Some(model.clone()),
+        ..HostFixtureOptions::named("orders-real-host")
+            .with_member_build()
+            .with_member_work_orders()
+    })
+    .await
+    .expect("the member host starts");
+    let workgraph = host_workgraph();
+    let controlling = create_controlling_mob_with_builder(
+        "orders-real",
+        configured(workgraph.clone(), Declared::Both),
+    )
+    .await;
+    let report = controlling.bind_fixture(&fixture).await;
+    controlling
+        .spawn_placed(PROFILE, PLACED, &report.host_id)
+        .await
+        .expect("the placed spawn commits on the real host");
+
+    let lead = local_member_service_in(&controlling, &workgraph, OFFERER).await;
+    let placed_key = owner_key_in(&controlling, PLACED);
+    let seat = seat_in(&controlling, PLACED)
+        .await
+        .expect("a placed member with the work order tools has a seat");
+    let offered = committed(
+        "the colleague's offer to the placed member",
+        lead.offer_order(
+            assign_to(&placed_key, "review the report"),
+            input_key("offer-1"),
+        )
+        .await,
+    );
+
+    model.set(
+        "workgraph_order_accept",
+        json!({
+            "order_id": offered.order_id,
+            "expected_version": offered.order_version,
+            "input_key": "accept-1",
+        }),
+    );
+    controlling
+        .handle
+        .member(&meerkat_mob::AgentIdentity::from(PLACED))
+        .await
+        .expect("the placed member's handle")
+        .send(
+            "answer the offer you were made",
+            meerkat_core::HandlingMode::Queue,
+        )
+        .await
+        .expect("the member's turn is delivered to its host");
+
+    wait_until("the placed member's own accept to commit", || async {
+        read_by(&lead, &offered.order_id).await.state == meerkat::WorkOrderState::Accepted
+    })
+    .await;
+    let order = read_by(&lead, &offered.order_id).await;
+    assert_eq!(
+        order.acceptor,
+        meerkat::WorkOrderParty::mob_member(placed_key, seat).expect("the member's party"),
+        "the acceptor is the placed member in its own seat"
+    );
+    assert_eq!(model.made(), 1, "the member's model made the one call");
+    assert_eq!(
+        controlling
+            .storage_metadata
+            .list_member_operator_requests(&controlling.mob_id)
+            .await
+            .expect("the ledger lists")
+            .len(),
+        0,
+        "a work order request spends no row of the member's operator ledger"
+    );
+
+    fixture.shutdown().await;
+}
+
+/// The spec the controlling host writes for a member of a declared profile:
+/// the sample worker with the work order tools.
+fn spec_with_work_order_tools(mob_id: &str, identity: &str) -> PortableMemberSpec {
+    let mut spec = sample_portable_member_spec(mob_id, identity, PROFILE);
+    spec.overlay.work_orders = true;
+    spec
+}
+
+/// One raw command to the real host as its supervisor, and the host's reply.
+async fn to_host(
+    supervisor: &support::PeerCommsEndpoint,
+    fixture: &support::HostDaemonFixture,
+    command: BridgeCommand,
+) -> BridgeReply {
+    supervisor
+        .send_bridge_command_raw(
+            &fixture.host_peer_descriptor(),
+            &command,
+            FIXTURE_BRIDGE_TIMEOUT,
+        )
+        .await
+        .expect("the member host answers")
+}
+
+/// What the host says of `identity` in its status answer for `mob_id`:
+/// whether it is listed, and whether it is healthy.
+async fn health_on_host(
+    supervisor: &support::PeerCommsEndpoint,
+    fixture: &support::HostDaemonFixture,
+    mob_id: &str,
+    identity: &str,
+) -> Option<bool> {
+    let reply = to_host(
+        supervisor,
+        fixture,
+        raw_host_status_command(supervisor, mob_id, 1),
+    )
+    .await;
+    let BridgeReply::HostStatus(status) = &reply else {
+        panic!("expected the host's status, got {reply:?}");
+    };
+    status
+        .members
+        .iter()
+        .find(|member| member.agent_identity == identity)
+        .map(|member| member.healthy)
+}
+
+/// A member host that was started without member work orders does not state
+/// the capability and refuses to build a member whose spec gives it the
+/// tools: `unsupported`, naming the member, with nothing built. The same
+/// member without the tools is built there as ever.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_real_host_started_without_the_choice_builds_no_member_given_the_tools() {
+    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
+    const MOB: &str = "orders-host-plain";
+    let fixture = spawn_host_daemon_fixture(
+        HostFixtureOptions::named("orders-plain-host").with_member_build(),
+    )
+    .await
+    .expect("the member host starts");
+    let supervisor = spawn_peer_comms_endpoint("orders-plain-supervisor", true, None).await;
+    supervisor.trust(fixture.host_peer_descriptor()).await;
+
+    let bound = to_host(
+        &supervisor,
+        &fixture,
+        raw_bind_host_command(&supervisor, MOB, &fixture.current_descriptor(), 1),
+    )
+    .await;
+    let BridgeReply::BindHost(bound) = &bound else {
+        panic!("expected a bind answer, got {bound:?}");
+    };
+    assert!(
+        !bound.capabilities.member_work_orders,
+        "a host started without the choice does not state the capability"
+    );
+
+    let refused = to_host(
+        &supervisor,
+        &fixture,
+        BridgeCommand::MaterializeMember(sample_materialize_payload(
+            &supervisor,
+            1,
+            spec_with_work_order_tools(MOB, PLACED),
+            1,
+            1,
+            MaterializeLaunchMode::Fresh {},
+        )),
+    )
+    .await;
+    let BridgeReply::Rejected { cause, reason } = &refused else {
+        panic!("expected the build to be refused, got {refused:?}");
+    };
+    assert_eq!(*cause, BridgeRejectionCause::Unsupported, "{reason}");
+    assert!(
+        reason.contains(&format!("'{PLACED}'")),
+        "the refusal names the member: {reason}"
+    );
+    assert_eq!(
+        health_on_host(&supervisor, &fixture, MOB, PLACED).await,
+        None,
+        "nothing was built for the refused member"
+    );
+
+    // Control: the same member without the tools is built on this host.
+    let built = to_host(
+        &supervisor,
+        &fixture,
+        BridgeCommand::MaterializeMember(sample_materialize_payload(
+            &supervisor,
+            1,
+            sample_portable_member_spec(MOB, PLACED, PROFILE),
+            1,
+            1,
+            MaterializeLaunchMode::Fresh {},
+        )),
+    )
+    .await;
+    assert!(
+        matches!(built, BridgeReply::MemberMaterialized(_)),
+        "a member without the tools is built: {built:?}"
+    );
+    assert_eq!(
+        health_on_host(&supervisor, &fixture, MOB, PLACED).await,
+        Some(true)
+    );
+
+    fixture.shutdown().await;
+}
+
+/// A member host that is started again WITHOUT member work orders still
+/// starts and still answers. The member that was given the tools is not
+/// revived (a member is never built without the tools its spawn recorded)
+/// and is reported unhealthy; the host's other member is revived. Started
+/// again with the choice, the host revives both.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_started_again_without_the_choice_revives_its_other_members() {
+    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
+    const MOB: &str = "orders-host-restart";
+    const PLAIN: &str = "b3";
+    let fixture = spawn_host_daemon_fixture(
+        HostFixtureOptions::named("orders-restart-host")
+            .with_member_build()
+            .with_member_work_orders(),
+    )
+    .await
+    .expect("the member host starts");
+    let supervisor = spawn_peer_comms_endpoint("orders-restart-supervisor", true, None).await;
+    supervisor.trust(fixture.host_peer_descriptor()).await;
+
+    let bound = to_host(
+        &supervisor,
+        &fixture,
+        raw_bind_host_command(&supervisor, MOB, &fixture.current_descriptor(), 1),
+    )
+    .await;
+    let BridgeReply::BindHost(bound) = &bound else {
+        panic!("expected a bind answer, got {bound:?}");
+    };
+    assert!(
+        bound.capabilities.member_work_orders,
+        "a host started with the choice states the capability"
+    );
+    for (identity, spec) in [
+        (PLACED, spec_with_work_order_tools(MOB, PLACED)),
+        (PLAIN, sample_portable_member_spec(MOB, PLAIN, PROFILE)),
+    ] {
+        let built = to_host(
+            &supervisor,
+            &fixture,
+            BridgeCommand::MaterializeMember(sample_materialize_payload(
+                &supervisor,
+                1,
+                spec,
+                1,
+                1,
+                MaterializeLaunchMode::Fresh {},
+            )),
+        )
+        .await;
+        assert!(
+            matches!(built, BridgeReply::MemberMaterialized(_)),
+            "{identity} is built on a host that serves the tools: {built:?}"
+        );
+    }
+
+    let fixture = fixture
+        .partition()
+        .await
+        .without_member_work_orders()
+        .restore()
+        .await;
+    assert_eq!(
+        health_on_host(&supervisor, &fixture, MOB, PLACED).await,
+        Some(false),
+        "the member given the tools is listed and not revived"
+    );
+    assert_eq!(
+        health_on_host(&supervisor, &fixture, MOB, PLAIN).await,
+        Some(true),
+        "the host's other member is revived"
+    );
+
+    // Started again with the choice, the host revives both.
+    let fixture = fixture
+        .partition()
+        .await
+        .with_member_work_orders()
+        .restore()
+        .await;
+    assert_eq!(
+        health_on_host(&supervisor, &fixture, MOB, PLACED).await,
+        Some(true),
+        "with the choice back, the member given the tools is revived"
+    );
+    assert_eq!(
+        health_on_host(&supervisor, &fixture, MOB, PLAIN).await,
+        Some(true)
+    );
+
+    fixture.shutdown().await;
 }

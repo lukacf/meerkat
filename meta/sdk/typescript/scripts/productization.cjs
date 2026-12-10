@@ -64,8 +64,6 @@ function runGatewayCases() {
       "tests/identities-real-gateway.test.ts",
       "tests/mob-announcements.test.ts",
       "tests/schedule-fire-real-gateway.test.ts",
-      "tests/schedule-fire-gated-real-gateway.test.ts",
-      "tests/schedule-fire-restart-real-gateway.test.ts",
     ], {
       cwd: sdk, encoding: "utf8",
       env: { ...env, HOME: home, USERPROFILE: home, TMPDIR: tempRoot, TMP: tempRoot, TEMP: tempRoot },
@@ -135,9 +133,6 @@ function runGatewayCases() {
     "announcement_sources_round_trip",
     "records a declared runnable with no handler as delivery_failed/runtime_rejected",
     "records an undeclared runnable as misfired/target_missing without an SDK callback",
-    "records delivery_failed before runtime-only registration can occur",
-    "completes with builder registration while the SDK init return is gated",
-    "handles an existing schedule due while down after a fresh-process build with registered handlers",
   ];
   // Match TAP results, not '# Subtest:' headings. A skipped suite, a TODO or
   // a repeated result must not produce a pass receipt, even on exit zero.

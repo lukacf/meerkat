@@ -11,7 +11,7 @@ not reach.
 from __future__ import annotations
 
 import copy
-from typing import Any, get_args, get_type_hints
+from typing import Any, get_args, get_origin, get_type_hints
 
 import pytest
 
@@ -70,11 +70,21 @@ def _typed_dict_members(union: Any) -> list[Any]:
     return [member for member in get_args(union) if hasattr(member, "__required_keys__")]
 
 
+def _required_keys(typed_dict: Any) -> set[str]:
+    # The generated module postpones its annotations and declares
+    # total=False, so __required_keys__ is empty; read Required[...] from the
+    # resolved hints instead.
+    hints = get_type_hints(typed_dict, include_extras=True)
+    return {name for name, hint in hints.items() if get_origin(hint) is generated.Required}
+
+
 def _assert_conforms(value: dict[str, Any], typed_dict: Any) -> None:
     keys = set(value)
     allowed = set(typed_dict.__annotations__)
     assert keys <= allowed, f"{typed_dict.__name__}: fields outside the wire type {keys - allowed}"
-    missing = set(typed_dict.__required_keys__) - keys
+    required = _required_keys(typed_dict)
+    assert required, f"{typed_dict.__name__}: no required field read from the generated type"
+    missing = required - keys
     assert not missing, f"{typed_dict.__name__}: required fields missing {missing}"
 
 

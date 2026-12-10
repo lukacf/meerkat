@@ -436,6 +436,8 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "src/artifacts.rs",
+        "src/artifacts_tests.rs",
     ] + [
         "//crates/meerkat-machine-kernels:src/generated/meerkat.rs",
         "//crates/meerkat-machine-kernels:src/generated/mob.rs",

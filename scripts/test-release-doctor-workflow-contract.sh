@@ -1874,4 +1874,18 @@ if ! memory_limited_log="$("$PYTHON" "${REPO_ROOT}/scripts/test_run_memory_limit
     "${memory_limited_log}"
 fi
 
+# 9. Meta's gateway build legs read the build's memory beside the build step.
+#    On the macOS legs scripts/sample-build-memory has nothing to read, so
+#    scripts/sample-build-memory-macos reads there (vm_stat, sysctl, ps, df).
+#    Its contract test runs here for the reason given under 7: a reading
+#    states what the machine says, the last reading counts swapped-out pages
+#    from where the sampler began, the summary names the extremes, a machine
+#    without those tools reads as zeros and fails nothing, and the sampler
+#    ends at once when it is stopped. No macOS and no network: stand-ins for
+#    the four tools on the PATH.
+if ! macos_sampler_log="$("$PYTHON" "${REPO_ROOT}/scripts/test_sample_build_memory_macos.py" 2>&1)"; then
+  fail "scripts/sample-build-memory-macos does not keep the contract scripts/test_sample_build_memory_macos.py requires" \
+    "${macos_sampler_log}"
+fi
+
 echo "release doctor workflow contract holds"

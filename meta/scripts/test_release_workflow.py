@@ -10,6 +10,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
@@ -3657,6 +3658,237 @@ class MetaCiGateTests(unittest.TestCase):
                                      f"the judge of {name} is not the {judge or 'missing'} copy")
                     if changed is not None:
                         self.assertLessEqual(changed, set(listed or []), f"the changes of {name}: {listed}")
+
+
+READINGS_START = "Start the build memory readings"
+READINGS_REPORT = "Report the build memory readings"
+# A stand-in for either sampler. `run` prints a reading at once and then one
+# every tenth of a second until it is killed, as the samplers do every minute.
+SAMPLER_STAND_IN = """#!/usr/bin/env bash
+name="$(basename "$0")"
+case "$1" in
+  run)
+    while true; do
+      echo "memory reading by ${name} for $2 every $4 s"
+      sleep 0.1
+    done
+    ;;
+  once) echo "last reading by ${name} for $2" ;;
+  summary) echo "### $2: summary by ${name}" ;;
+esac
+"""
+
+
+def process_runs(pid):
+    """Whether a process is running: one that was killed and not yet
+    collected by its parent still has a number, and is not running."""
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z"
+    except (OSError, IndexError):
+        return False
+
+
+def command_of(pid):
+    try:
+        return Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ").decode().strip()
+    except OSError:
+        return ""
+
+
+def end_leg_processes(root):
+    """End whatever a leg's steps left running: every process whose working
+    directory is the leg's own. The directory's name is made for one row, so
+    no other process stands there, and none is ended by a number that an
+    earlier process once had."""
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            directory = os.readlink(entry / "cwd")
+        except OSError:
+            continue
+        if directory.removesuffix(" (deleted)") == str(root):
+            try:
+                os.kill(int(entry.name), signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+
+@contextmanager
+def readings_leg(samplers=("sample-build-memory", "sample-build-memory-macos")):
+    """A build leg's directory: the checkout's samplers as stand-ins, the
+    runner's temp directory and its step summary. Whatever a step left
+    running there is ended with the fixture."""
+    with fixture_directory() as root:
+        (root / "scripts").mkdir()
+        (root / "temp").mkdir()
+        (root / "summary.md").write_text("")
+        for name in samplers:
+            (root / "scripts" / name).write_text(SAMPLER_STAND_IN)
+        try:
+            yield root
+        finally:
+            end_leg_processes(root)
+
+
+def run_readings_step(step, root, runner_os, target="x86_64-unknown-linux-gnu"):
+    """Run one of the two readings steps of a build leg, verbatim. The
+    step's streams are pipes that close with it, so a step that left
+    something holding them does not return: the row then ends what the step
+    started and fails."""
+    script = step_script(step, "build_binaries", META_RELEASE_WORKFLOW)
+    process = subprocess.Popen(
+        ["bash", "-c", script], cwd=root, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        env={**os.environ, "RUNNER_OS": runner_os, "RUNNER_TEMP": str(root / "temp"),
+             "GITHUB_STEP_SUMMARY": str(root / "summary.md"), "TARGET": target},
+    )
+    try:
+        stdout, stderr = process.communicate(timeout=30)
+    except subprocess.TimeoutExpired:
+        end_leg_processes(root)
+        process.communicate()
+        raise AssertionError(f"the step `{step}` did not return: something it started holds its streams") from None
+    return subprocess.CompletedProcess(process.args, process.returncode, stdout, stderr)
+
+
+def started_sampler(root):
+    return int((root / "temp" / "gateway-memory.pid").read_text())
+
+
+def wait_until(condition, seconds=10):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if condition():
+            return True
+        time.sleep(0.05)
+    return condition()
+
+
+class MetaBuildMemoryReadingsTests(unittest.TestCase):
+    """The gateway build legs read the build's memory beside the build step:
+    one step starts a sampler and returns, the build step is as it was, and
+    the step after it stops the sampler and prints what it read. Neither can
+    fail a leg, and the Windows leg is not read."""
+
+    LEGS = (("Linux", "sample-build-memory", "x86_64-unknown-linux-gnu"),
+            ("macOS", "sample-build-memory-macos", "aarch64-apple-darwin"))
+
+    def test_the_readings_stand_around_the_build_step_and_cannot_fail_a_leg(self):
+        block = job_block("build_binaries", META_RELEASE_WORKFLOW)
+        # Nothing stands between the build and either step: a step between
+        # the build and the report could fail, and the readings of a failed
+        # build would then follow that failure or never be printed.
+        names = re.findall(r"^      - name: (.+)$", block, re.M)
+        at = names.index("Build gateway binaries")
+        self.assertEqual(names[at - 1:at + 2], [READINGS_START, "Build gateway binaries", READINGS_REPORT])
+        build = step_block("Build gateway binaries", "build_binaries", META_RELEASE_WORKFLOW)
+        # Neither step can fail the leg, and neither can hold it past its
+        # own limit: a step that the runner ends at its limit has failed.
+        for step, condition, minutes in ((READINGS_START, "runner.os != 'Windows'", "2"),
+                                         (READINGS_REPORT, "always() && runner.os != 'Windows'", "5")):
+            with self.subTest(step=step):
+                text = step_block(step, "build_binaries", META_RELEASE_WORKFLOW)
+                self.assertEqual(scalar(text, "if", "        "), condition)
+                self.assertEqual(scalar(text, "continue-on-error", "        "), "true")
+                self.assertEqual(scalar(text, "timeout-minutes", "        "), minutes)
+                self.assertEqual(scalar(text, "TARGET", "          "), "${{ matrix.target }}")
+                # GitHub substitutes nothing into either script.
+                self.assertNotIn("${{", step_script(step, "build_binaries", META_RELEASE_WORKFLOW))
+        # The build step neither knows of the readings nor may fail softly.
+        for text in ("sample-build-memory", "gateway-memory", "continue-on-error"):
+            self.assertNotIn(text, build)
+        # No other step of the workflow touches the readings.
+        workflow = META_RELEASE_WORKFLOW.read_text()
+        both = (step_block(READINGS_START, "build_binaries", META_RELEASE_WORKFLOW)
+                + step_block(READINGS_REPORT, "build_binaries", META_RELEASE_WORKFLOW))
+        self.assertEqual(workflow.count("gateway-memory"), both.count("gateway-memory"))
+
+    def test_the_start_step_leaves_the_legs_own_sampler_running_and_returns(self):
+        for runner_os, sampler, target in self.LEGS:
+            with self.subTest(runner_os=runner_os), readings_leg() as root:
+                result = run_readings_step(READINGS_START, root, runner_os, target)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(f"scripts/{sampler} reads the memory every 60 seconds", result.stdout)
+                pid = started_sampler(root)
+                # The number is the sampler's own once the shell that was
+                # given it has become nohup and then the sampler.
+                command = f"bash scripts/{sampler} run Gateway build {target} {root}/temp/gateway-memory.samples 60"
+                wait_until(lambda: command_of(pid) == command)
+                self.assertEqual(command_of(pid), command)
+                self.assertTrue(process_runs(pid))
+                reading = f"memory reading by {sampler} for Gateway build {target} every 60 s\n"
+                log = root / "temp" / "gateway-memory.log"
+                self.assertTrue(wait_until(lambda: log.exists() and log.read_text().count(reading) >= 2))
+
+    def test_the_report_step_stops_the_sampler_and_prints_and_summarises_its_readings(self):
+        for runner_os, sampler, target in self.LEGS:
+            with self.subTest(runner_os=runner_os), readings_leg() as root:
+                run_readings_step(READINGS_START, root, runner_os, target)
+                pid = started_sampler(root)
+                log = root / "temp" / "gateway-memory.log"
+                self.assertTrue(wait_until(lambda: log.exists() and "memory reading by" in log.read_text()))
+                result = run_readings_step(READINGS_REPORT, root, runner_os, target)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertTrue(wait_until(lambda: not process_runs(pid)), "the sampler still runs")
+                lines = result.stdout.splitlines()
+                self.assertEqual(lines[0], f"memory reading by {sampler} for Gateway build {target} every 60 s")
+                # The reading for the moment the build ended comes last.
+                self.assertEqual(lines[-1], f"last reading by {sampler} for Gateway build {target}")
+                self.assertEqual((root / "summary.md").read_text(),
+                                 f"### Gateway build {target}: summary by {sampler}\n")
+                # Nothing was read after the sampler was stopped.
+                self.assertEqual(log.read_text(), result.stdout)
+
+    def test_the_report_step_stops_nothing_but_the_sampler(self):
+        """The sampler's number is an hour old when the build ends: the
+        process that holds it then may be any other. It is ended only when
+        its command line is the one the start step ran: not a process that
+        names the sampler among its arguments, and not a sampler started
+        for another target."""
+        with readings_leg() as root:
+            samples = root / "temp" / "gateway-memory.samples"
+            others = {
+                "another process": ["sleep", "30"],
+                # (Two commands, so that bash stays and does not become sleep.)
+                "a process that names the sampler": ["bash", "-c", "sleep 30; true", "scripts/sample-build-memory",
+                                                     "run"],
+                "another target's sampler": ["bash", "scripts/sample-build-memory", "run",
+                                             "Gateway build aarch64-unknown-linux-gnu", str(samples), "60"],
+            }
+            for label, command in others.items():
+                with self.subTest(holder=label):
+                    other = subprocess.Popen(command, cwd=root, stdout=subprocess.DEVNULL)
+                    try:
+                        self.assertTrue(wait_until(lambda: command_of(other.pid) == " ".join(command)))
+                        (root / "temp" / "gateway-memory.pid").write_text(f"{other.pid}\n")
+                        result = run_readings_step(READINGS_REPORT, root, "Linux")
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertIsNone(other.poll(), f"the report step ended {label}")
+                    finally:
+                        other.kill()
+                        other.wait(timeout=10)
+
+    def test_the_report_step_fails_nothing_when_no_sampler_was_started(self):
+        for pid_text in (None, "", "not a number\n", "1 2\n"):
+            with self.subTest(pid=pid_text), readings_leg() as root:
+                if pid_text is not None:
+                    (root / "temp" / "gateway-memory.pid").write_text(pid_text)
+                result = run_readings_step(READINGS_REPORT, root, "Linux")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, "last reading by sample-build-memory for Gateway build "
+                                                "x86_64-unknown-linux-gnu\n")
+
+    def test_a_checkout_without_the_sampler_reads_nothing_and_fails_nothing(self):
+        """A leg builds the release commit's checkout: a commit from before
+        the macOS sampler has no such script."""
+        with readings_leg(samplers=("sample-build-memory",)) as root:
+            started = run_readings_step(READINGS_START, root, "macOS", "aarch64-apple-darwin")
+            self.assertEqual(started.returncode, 0, started.stderr)
+            self.assertTrue(wait_until(lambda: not process_runs(started_sampler(root))))
+            reported = run_readings_step(READINGS_REPORT, root, "macOS", "aarch64-apple-darwin")
+            self.assertEqual(reported.returncode, 0, reported.stderr)
+            self.assertIn("scripts/sample-build-memory-macos", reported.stdout)
+            self.assertEqual((root / "summary.md").read_text(), "")
 
 
 def run_floor_wait(crates, index, *, version="0.8.31", appear_after=None, needs=None):

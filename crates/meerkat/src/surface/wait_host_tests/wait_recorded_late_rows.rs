@@ -417,6 +417,7 @@ async fn a_wait_whose_caller_is_dropped_while_it_is_recorded_is_timed_out_by_the
         gave_up.is_err(),
         "the caller gave up while its wait was being recorded"
     );
+    let dropped_at = Utc::now();
     assert_eq!(
         fx.waiting_waits().await,
         0,
@@ -428,6 +429,7 @@ async fn a_wait_whose_caller_is_dropped_while_it_is_recorded_is_timed_out_by_the
     );
     lock.execute_batch("COMMIT")
         .expect("release the file's write lock");
+    let released_at = Utc::now();
     drop(lock);
 
     // The recording commit completes without its caller.
@@ -448,10 +450,12 @@ async fn a_wait_whose_caller_is_dropped_while_it_is_recorded_is_timed_out_by_the
     let wait_id = tokio::time::timeout(std::time::Duration::from_secs(20), recorded)
         .await
         .expect("the wait is recorded once the lock is released");
+    let seen_recorded_at = Utc::now();
 
     // Its open is gone and its timer has run: nothing judges it.
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     let stored = fx.stored(&wait_id).await;
+    let read_at = Utc::now();
     assert_eq!(
         stored.status,
         WorkWaitStatus::Waiting,
@@ -462,6 +466,25 @@ async fn a_wait_whose_caller_is_dropped_while_it_is_recorded_is_timed_out_by_the
         WorkWaitWakeState::NotOwed
     );
     assert!(fx.sessions.attempts().is_empty(), "nobody is woken");
+    // What the row saw, in milliseconds after the wait's deadline (shown with
+    // `--no-capture`).
+    let after_deadline = |at: DateTime<Utc>| (at - deadline).num_milliseconds();
+    eprintln!(
+        "dropped caller: deadline {deadline}; the caller was dropped {} ms after it with no wait \
+         recorded; the file's write lock was released {} ms after it; the wait was seen recorded \
+         {} ms after it",
+        after_deadline(dropped_at),
+        after_deadline(released_at),
+        after_deadline(seen_recorded_at),
+    );
+    eprintln!(
+        "dropped caller: {} ms after its deadline the wait is {:?}, its waiter's wake {:?}, \
+         wakes attempted {}",
+        after_deadline(read_at),
+        stored.status,
+        stored.wake_state(WorkWaitWakeRecipientKind::Waiter),
+        fx.sessions.attempts().len(),
+    );
     host.shutdown().await;
 
     // A host that starts observes the due waits.
@@ -472,7 +495,16 @@ async fn a_wait_whose_caller_is_dropped_while_it_is_recorded_is_timed_out_by_the
             && wait.wake_state(WorkWaitWakeRecipientKind::Waiter) == WorkWaitWakeState::Delivered
     })
     .await;
+    let ended = fx.stored(&wait_id).await;
     let delivered = fx.sessions.delivered();
+    eprintln!(
+        "dropped caller: a host started; {} ms after its deadline the wait is {:?}, its waiter's \
+         wake {:?}, wakes delivered {}",
+        after_deadline(Utc::now()),
+        ended.status,
+        ended.wake_state(WorkWaitWakeRecipientKind::Waiter),
+        delivered.len(),
+    );
     assert_eq!(delivered.len(), 1, "{delivered:?}");
     assert_eq!(delivered[0].session_id, waiter);
     later_host.shutdown().await;

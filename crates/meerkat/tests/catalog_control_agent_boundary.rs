@@ -827,6 +827,9 @@ type ScriptedCalls = Vec<(&'static str, &'static str, serde_json::Value)>;
 struct ScriptedCallsClient {
     steps: Mutex<std::collections::VecDeque<ScriptedCalls>>,
     seen_tools: Mutex<Vec<Vec<String>>>,
+    /// What happens while the model writes its next answer: after the request
+    /// for it was built, before the tool calls of the answer run.
+    while_answering: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl ScriptedCallsClient {
@@ -834,11 +837,17 @@ impl ScriptedCallsClient {
         Self {
             steps: Mutex::new(std::collections::VecDeque::new()),
             seen_tools: Mutex::new(Vec::new()),
+            while_answering: Mutex::new(None),
         }
     }
 
     fn push(&self, calls: ScriptedCalls) {
         self.steps.lock().unwrap().push_back(calls);
+    }
+
+    /// Run `change` once, while the next answer is written.
+    fn while_the_next_answer_is_written(&self, change: impl FnOnce() + Send + 'static) {
+        *self.while_answering.lock().unwrap() = Some(Box::new(change));
     }
 
     /// The tool names of every request since the last take.
@@ -863,6 +872,10 @@ impl AgentLlmClient for ScriptedCallsClient {
                 .map(|tool| tool.name.to_string())
                 .collect::<Vec<_>>(),
         );
+        let change = self.while_answering.lock().unwrap().take();
+        if let Some(change) = change {
+            change();
+        }
         let calls = self.steps.lock().unwrap().pop_front().unwrap_or_default();
         if calls.is_empty() {
             return Ok(LlmStreamResult::new(
@@ -1421,7 +1434,18 @@ async fn agent_over_a_swappable_source(
     session: Option<Session>,
     on_registration: Option<meerkat_core::RuntimeBuildMode>,
 ) -> Result<meerkat::DynAgent, String> {
-    let session_dispatcher: Arc<dyn AgentToolDispatcher> = source.clone();
+    agent_over_a_session_dispatcher(source.clone(), client, session, on_registration).await
+}
+
+/// An agent over `session_dispatcher` and the catalog control tools, with a
+/// scripted model, built from `session` when one is given and on a runtime
+/// registration when `on_registration` holds its bindings.
+async fn agent_over_a_session_dispatcher(
+    session_dispatcher: Arc<dyn AgentToolDispatcher>,
+    client: &Arc<ScriptedCallsClient>,
+    session: Option<Session>,
+    on_registration: Option<meerkat_core::RuntimeBuildMode>,
+) -> Result<meerkat::DynAgent, String> {
     let visibility_provider = Arc::new(CatalogControlVisibilityProvider::new());
     let control_dispatcher: Arc<dyn AgentToolDispatcher> = Arc::new(CatalogControlDispatcher::new(
         Arc::clone(&session_dispatcher),
@@ -1534,6 +1558,164 @@ async fn the_shadowed_name_is_refused_and_the_run_goes_on(
         seen.last()
             .is_some_and(|request| request.iter().any(|name| name == BESIDE_TOOL)),
         "the other name of the load is sent: {seen:?}"
+    );
+}
+
+const LATE_TOOL: &str = "returns_lookup";
+
+/// A session dispatcher with an exact catalog that a source extends while
+/// the session lives. `orders_lookup` and `stock_count` wait behind the
+/// catalog from the start; `returns_lookup` waits there once `arrived` is
+/// set.
+struct GrowingSourceDispatcher {
+    arrived: std::sync::atomic::AtomicBool,
+}
+
+impl GrowingSourceDispatcher {
+    fn tools_now(&self) -> Vec<Arc<ToolDef>> {
+        let mut tools = vec![
+            tool_of_source(SHADOWED_TOOL, "first"),
+            tool_of_source(BESIDE_TOOL, "first"),
+        ];
+        if self.arrived.load(std::sync::atomic::Ordering::SeqCst) {
+            tools.push(tool_of_source(LATE_TOOL, "first"));
+        }
+        tools
+    }
+}
+
+#[async_trait]
+impl AgentToolDispatcher for GrowingSourceDispatcher {
+    fn tools(&self) -> Arc<[Arc<ToolDef>]> {
+        self.tools_now().into()
+    }
+
+    fn tool_catalog_capabilities(&self) -> ToolCatalogCapabilities {
+        ToolCatalogCapabilities {
+            exact_catalog: true,
+            may_require_catalog_control_plane: false,
+        }
+    }
+
+    fn tool_catalog(&self) -> Arc<[ToolCatalogEntry]> {
+        self.tools_now()
+            .into_iter()
+            .map(|tool| {
+                let provenance = tool.provenance.clone().expect("a sourced tool");
+                ToolCatalogEntry::session_deferred(tool, true, provenance)
+            })
+            .collect::<Vec<_>>()
+            .into()
+    }
+
+    async fn dispatch(
+        &self,
+        call: meerkat_core::ToolCallView<'_>,
+    ) -> Result<meerkat_core::ToolDispatchOutcome, meerkat_core::ToolError> {
+        Ok(ToolResult::new(
+            call.id.to_string(),
+            serde_json::json!({ "ran": call.name }).to_string(),
+            false,
+        )
+        .into())
+    }
+}
+
+/// A tool a source brings while a turn runs. The load reads the dispatcher's
+/// catalog as it stands at the call, and the generated authority backs the
+/// names the last model-call boundary mounted, so a name that arrived since
+/// is in the first and not in the second. The load of that name is put off
+/// with `temporarily_unavailable` and does not fail the run, and the other
+/// name of the same load is accepted. The load in the model's next answer
+/// comes after the boundary that mounts the tool: it is accepted, the tool is
+/// sent, and its call runs.
+#[tokio::test]
+async fn a_load_of_a_name_a_source_brought_since_the_boundary_is_put_off_and_the_run_goes_on() {
+    let source = Arc::new(GrowingSourceDispatcher {
+        arrived: std::sync::atomic::AtomicBool::new(false),
+    });
+    let client = Arc::new(ScriptedCallsClient::new());
+    let mut agent = agent_over_a_session_dispatcher(source.clone(), &client, None, None)
+        .await
+        .expect("the session builds");
+
+    let arriving = Arc::clone(&source);
+    client.while_the_next_answer_is_written(move || {
+        arriving
+            .arrived
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    });
+    client.push(vec![(
+        "load-early",
+        LOAD_TOOL_NAME,
+        serde_json::json!({ "names": [LATE_TOOL, BESIDE_TOOL] }),
+    )]);
+    client.push(vec![(
+        "load-again",
+        LOAD_TOOL_NAME,
+        serde_json::json!({ "names": [LATE_TOOL] }),
+    )]);
+    client.push(vec![("call-it", LATE_TOOL, serde_json::json!({}))]);
+    let result = agent
+        .run("load it and call it".to_string().into())
+        .await
+        .expect("the run goes on after the load that came before the boundary");
+    assert_eq!(result.text, "done");
+
+    let (early_failed, early_text) = tool_result_of(agent.session(), "load-early");
+    assert!(
+        !early_failed,
+        "the load answers as a load does: {early_text}"
+    );
+    let early: serde_json::Value =
+        serde_json::from_str(&early_text).expect("the load answers JSON");
+    assert_eq!(
+        early["accepted_names"],
+        serde_json::json!([BESIDE_TOOL]),
+        "{early_text}"
+    );
+    assert_eq!(
+        early["resolutions"],
+        serde_json::json!([
+            {
+                "name": LATE_TOOL,
+                "accepted": false,
+                "rejected_reason": "temporarily_unavailable"
+            },
+            { "name": BESIDE_TOOL, "accepted": true }
+        ]),
+        "the name that is not backed yet is put off and the other name is judged: {early_text}"
+    );
+
+    let (again_failed, again_text) = tool_result_of(agent.session(), "load-again");
+    assert!(
+        !again_failed,
+        "the second load answers as a load does: {again_text}"
+    );
+    let again: serde_json::Value =
+        serde_json::from_str(&again_text).expect("the load answers JSON");
+    assert_eq!(
+        again["accepted_names"],
+        serde_json::json!([LATE_TOOL]),
+        "after the boundary that mounts the tool the load is accepted: {again_text}"
+    );
+
+    let (call_failed, call_text) = tool_result_of(agent.session(), "call-it");
+    assert!(!call_failed, "the loaded tool runs: {call_text}");
+
+    let seen = client.take_seen();
+    assert_eq!(seen.len(), 4, "the run makes four requests: {seen:?}");
+    assert!(
+        seen[..2].iter().flatten().all(|name| name != LATE_TOOL),
+        "no request before the accepted load carries the tool: {seen:?}"
+    );
+    assert!(
+        seen[1].iter().any(|name| name == BESIDE_TOOL),
+        "the other name of the first load is sent: {seen:?}"
+    );
+    assert!(
+        seen[2].iter().any(|name| name == LATE_TOOL),
+        "the request after the accepted load carries the tool: {seen:?}"
     );
 }
 

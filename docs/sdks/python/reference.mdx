@@ -915,10 +915,14 @@ await client.present_decision(
 ```
 
 The typed value's parts are `WireCanonicalPart` values and its `link` is a
-`WirePresentationLink`; its `audience` is a mapping in both forms. A mapping
-is sent as it is. The typed value is sent as the same request, with `link`
-and `max_part_bytes` left out when they are `None`. The client checks
-neither form: the server answers for both.
+`WirePresentationLink`; its `audience` is a mapping in both forms. Name the
+members of a `WireCanonicalPart`: the generated type declares them in
+alphabetical order (`count`, `index`, `part_digest`), so values given by
+position would swap the count and the index. Give `parts_shown` as a list:
+the parts of a tuple are not converted, and the request then cannot be
+encoded. A mapping is sent as it is. The typed value is sent as the same
+request, with `link` and `max_part_bytes` left out when they are `None`. The
+client checks neither form: the server answers for both.
 
 ## Mob profile and events surfaces
 

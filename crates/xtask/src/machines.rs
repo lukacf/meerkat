@@ -38,6 +38,8 @@ use syn::spanned::Spanned;
 use syn::visit::Visit;
 
 #[cfg(test)]
+mod guard_dead_binding_controls;
+#[cfg(test)]
 mod guard_permutation_controls;
 mod guard_prefix_artifacts;
 #[cfg(test)]

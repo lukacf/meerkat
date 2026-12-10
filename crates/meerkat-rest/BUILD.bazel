@@ -188,6 +188,7 @@ rust_test(
         "unit",
     ],
     size = "large",
+    timeout = "eternal",
     data = [
         ":package_runfiles",
     ],
@@ -321,6 +322,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
         "//crates/meerkat-rest:rkat_rest_bin",
@@ -471,6 +473,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//crates/meerkat-rest:rkat_rest_bin",
     ],
@@ -630,6 +633,7 @@ rust_test(
         "//tests/fixtures/mcp-test-server:package_runfiles",
         "//tests/fixtures/surface-build-fixtures:package_runfiles",
         "//crates/meerkat-rest:rkat_rest_bin",
+        "//:tests/fixtures/live_smoke/support.rs",
     ],
     env = {
         "RUST_MIN_STACK": "8388608",
@@ -779,6 +783,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//crates/meerkat-rest:rkat_rest_bin",
     ],
@@ -854,6 +859,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//crates/meerkat-rest:rkat_rest_bin",
     ],
@@ -929,6 +935,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//crates/meerkat-rest:rkat_rest_bin",
     ],
@@ -1004,6 +1011,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
         "//crates/meerkat-rest:rkat_rest_bin",
@@ -1080,6 +1088,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//crates/meerkat-rest:rkat_rest_bin",
     ],

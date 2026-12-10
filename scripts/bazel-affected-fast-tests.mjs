@@ -65,7 +65,22 @@ function changedFiles() {
 
 const metadata = readMetadata();
 
-const packages = workspacePackages(metadata);
+// Only the members the Bazel graph builds. A member that builds with Cargo
+// alone carries a BUILD file that exports its manifest and declares no Rust
+// rule, so a label derived from its Cargo targets names nothing: the
+// workspace build and clippy lanes, which take their labels from here, failed
+// to load 29 such labels. A change inside such a member therefore selects no
+// label of its own. This reads the BUILD files and nothing else, so that what
+// this script reaches stays what a Bazel build reads.
+function declaresRustRule(pkg) {
+  const buildFile = resolve(root, packageDir(pkg), "BUILD.bazel");
+  return (
+    existsSync(buildFile) &&
+    /^rust_(?:library|binary|test|proc_macro)\(/m.test(readFileSync(buildFile, "utf8"))
+  );
+}
+
+const packages = workspacePackages(metadata).filter(declaresRustRule);
 const byId = new Map(packages.map((pkg) => [pkg.id, pkg]));
 const byName = new Map(packages.map((pkg) => [pkg.name, pkg]));
 const dirs = packageDirs(packages);

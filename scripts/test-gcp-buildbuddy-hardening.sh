@@ -673,7 +673,7 @@ checks = {
     "refuses a differing installed config": "config-mismatch" in STARTUP,
     "signs a per-boot certificate for the tunnel and internal IP": "subjectAltName=DNS:localhost,IP:127.0.0.1,IP:${internal_ip}" in STARTUP,
     "destroys the CA key": 'rm -f "${tls}/ca.key"' in STARTUP,
-    "checks readiness over TLS with the CA": '--cacert "${tls}/ca.crt" "https://127.0.0.1:${HTTPS_PORT}/readyz"' in STARTUP,
+    "checks readiness over TLS with the CA, for the server type it runs": '--cacert "${tls}/ca.crt" "https://127.0.0.1:${HTTPS_PORT}/readyz?server-type=buildbuddy-server"' in STARTUP,
     "reports the config hash and CA": "report config-sha256" in STARTUP and "report tls-ca" in STARTUP,
     "generates a per-boot JWT key": "BB_AUTH_JWT_KEY=" in STARTUP and "/dev/urandom" in STARTUP,
 }
@@ -1044,6 +1044,22 @@ if proc.returncode != 0 or problems:
 else:
     ok("executor pool ensure grants Secret Manager access per secret, drops the project-wide grant, and derives the template")
 
+# The executor registers its CPU capacity in cores. Under SYS_MILLICPU the
+# executor multiplies the value by 1000 itself, so a millicore count there
+# registered 1000 times the machine and no CPU estimate ever held a task back.
+# Run the startup script's own capacity lines on a machine of 64 CPUs.
+capacity = [line for line in script.splitlines() if line.startswith('cpus="$(')]
+passed = re.findall(r'-e "(SYS_[A-Z_]*CPU[A-Z_]*)=([^"]*)"', script)
+if len(capacity) != 1 or passed != [("SYS_CPU", "${cpus}")]:
+    fail(f"the executor must pass its core count as SYS_CPU and no other CPU capacity: {capacity} {passed}")
+else:
+    cores = subprocess.run(["bash", "-c", f"set -euo pipefail\nnproc() {{ echo 64; }}\n{capacity[0]}\nprintf '%s' \"${{cpus}}\"\n"],
+                           capture_output=True, text=True)
+    if cores.returncode != 0 or cores.stdout != "64":
+        fail(f"the executor's CPU capacity on 64 CPUs is {cores.stdout!r}, not 64 cores: {cores.stderr[-200:]}")
+    else:
+        ok("the executor registers its CPU capacity in cores under SYS_CPU")
+
 def template_body(script_text, account=EXECUTOR_SA, network="default", tags=None,
                   image="projects/debian-cloud/global/images/family/debian-12", extra_metadata=None):
     items = [{"key": "startup-script", "value": script_text}] + (extra_metadata or [])
@@ -1282,6 +1298,16 @@ if [[ "${#missing_wiring[@]}" -gt 0 ]]; then
   fail "buildbuddy.yml wiring lacks: ${missing_wiring[*]}"
 else
   pass "buildbuddy.yml verifies the installed config, tunnels submitters, passes the CA and stops the control plane after use"
+fi
+
+# Submitters reach the control plane through an IAP tunnel, which drops a
+# burst of new connections: the self-hosted config keeps Bazel's connections
+# few (its default is 100).
+tunnel_connections="$(sed -n 's/^build:buildbuddy-linux-gcp-ci-rbe --remote_max_connections=\([0-9][0-9]*\)$/\1/p' "${REPO_ROOT}/.bazelrc")"
+if [[ "${tunnel_connections}" =~ ^[0-9]+$ ]] && ((tunnel_connections >= 1 && tunnel_connections <= 16)); then
+  pass "the self-hosted config limits Bazel to ${tunnel_connections} connections through the tunnel"
+else
+  fail "the self-hosted config sets no small --remote_max_connections (got '${tunnel_connections}'): a lane that uploads the whole checkout does not survive the IAP tunnel (UNAVAILABLE, exit 34)"
 fi
 
 if [[ "${failures}" -gt 0 ]]; then

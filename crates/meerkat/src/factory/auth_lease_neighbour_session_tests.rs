@@ -1807,6 +1807,168 @@ async fn a_turn_that_starts_on_a_refused_fallback_target_is_held_before_any_requ
     );
 }
 
+/// A turn that was held on the session's fallback target: the kind and the
+/// reason a held fallback target always had.
+#[track_caller]
+fn assert_held_on_the_fallback_target(case: &str, turn: &Turn) {
+    let error = failed_turn_error(turn);
+    assert_eq!(
+        (&error["kind"], &error["reason"]),
+        (
+            &serde_json::json!("fatal_failure"),
+            &serde_json::json!({
+                "reason_type": "model_fallback_resume_held",
+                "provider": "anthropic",
+                "model": BACKUP_MODEL,
+                "reason": "auth_unavailable",
+            }),
+        ),
+        "{case}: the turn is held on the fallback target: {error}"
+    );
+}
+
+/// Control. The hold of a fallback target is not only for a required new
+/// sign-in: a turn that starts while a refresh of the target's credential is
+/// pending (due, or under way) is held the same way and reaches no request.
+/// Once the refresh has completed, the session's next turn is answered, and
+/// nothing else has to be done. (The lease is moved by hand: a static key
+/// does not reach these states by itself.)
+#[tokio::test]
+async fn a_fallback_target_whose_refresh_is_pending_is_held_until_the_refresh_completes() {
+    let stage = Stage::new("held_pending_refresh").await;
+    let host = stage.host();
+    host.sign_in(FIRST_SIGN_IN).await;
+    let session = host
+        .create_session(true)
+        .await
+        .expect("the session starts on the sign-in with its fallback");
+    let (fell_back, events) = host.rate_limited_turn(&session, "the session").await;
+    assert_eq!(
+        fell_back,
+        answered(BACKUP_ANSWER),
+        "control: the rate-limited turn is answered by the fallback; \
+         its model fallback events: {events:?}"
+    );
+    let target = LeaseKey::from_credential_identity(&host.backup_credential);
+    let lease = host.owner.as_handle();
+    let sent_before = stage.servers.wire.backup_calls();
+
+    lease
+        .mark_expiring(&target)
+        .expect("the target's refresh is due");
+    let due = host.turn(&session, "a turn while the refresh is due").await;
+    eprintln!("LN-RECORD: the turn while the target's refresh is due returned: {due:?}");
+    assert_held_on_the_fallback_target("its refresh is due", &due);
+
+    lease
+        .begin_refresh(&target)
+        .expect("the target's refresh begins");
+    let under_way = host
+        .turn(&session, "a turn while the refresh is under way")
+        .await;
+    eprintln!(
+        "LN-RECORD: the turn while the target's refresh is under way returned: {under_way:?}"
+    );
+    assert_held_on_the_fallback_target("its refresh is under way", &under_way);
+    assert_eq!(
+        stage.servers.wire.backup_calls(),
+        sent_before,
+        "neither held turn reached a request"
+    );
+
+    let now = chrono::Utc::now().timestamp().max(0) as u64;
+    lease
+        .complete_refresh(&target, now + 3600, now)
+        .expect("the target's refresh completes");
+    host.record_backup_lease("after the refresh completed");
+    assert_eq!(
+        host.turn(&session, "a turn after the refresh completed")
+            .await,
+        answered(BACKUP_ANSWER),
+        "the hold ends once the credential is usable again"
+    );
+}
+
+/// Control. An explicit model change also ends the hold: the session leaves
+/// the fallback target for the route the change names and answers there.
+#[tokio::test]
+async fn an_explicit_model_change_ends_the_hold_of_a_fallback_target() {
+    let stage = Stage::new("held_then_changed").await;
+    let host = stage.host();
+    host.sign_in(FIRST_SIGN_IN).await;
+    let session = host
+        .create_session(true)
+        .await
+        .expect("the session starts on the sign-in with its fallback");
+    let (fell_back, events) = host.rate_limited_turn(&session, "the session").await;
+    assert_eq!(
+        fell_back,
+        answered(BACKUP_ANSWER),
+        "control: the rate-limited turn is answered by the fallback; \
+         its model fallback events: {events:?}"
+    );
+    host.owner
+        .mark_reauth_required(&LeaseKey::from_credential_identity(&host.backup_credential))
+        .expect("the target's lease is marked");
+    let held = host.turn(&session, "a turn on the refused target").await;
+    assert_held_on_the_fallback_target("a new sign-in is required", &held);
+
+    host.switch(&session, BACKUP_MODEL, Provider::Anthropic, SECOND_BINDING)
+        .await
+        .expect("the session's model is set explicitly");
+    let turn = host
+        .turn(&session, "a turn after the explicit change")
+        .await;
+    eprintln!("LN-RECORD: the turn after the explicit model change returned: {turn:?}");
+    assert_eq!(
+        turn,
+        answered(BACKUP_ANSWER),
+        "the session answers on the route it was set to"
+    );
+    assert_eq!(
+        host.live_route(&session).await,
+        (
+            BACKUP_MODEL.to_string(),
+            Some(binding(&host.realm, SECOND_BINDING))
+        ),
+        "control: the session left the held target"
+    );
+}
+
+/// Control. The hold is the fallback target's alone: a session whose own
+/// binding is that credential is served while a refresh of it is pending.
+/// (The lease is moved by hand, as above.)
+#[tokio::test]
+async fn a_session_on_its_own_binding_is_served_while_a_refresh_of_its_credential_is_pending() {
+    let stage = Stage::new("own_pending_refresh").await;
+    let host = stage.host();
+    let session = host
+        .create_session_on(Route::Backup, false)
+        .await
+        .expect("the session starts on the API-key binding");
+    assert_eq!(
+        host.turn(&session, "a first turn").await,
+        answered(BACKUP_ANSWER),
+        "control: the session answers on the API-key binding"
+    );
+    let own = LeaseKey::from_credential_identity(&host.backup_credential);
+    let lease = host.owner.as_handle();
+
+    lease.mark_expiring(&own).expect("the refresh is due");
+    assert_eq!(
+        host.turn(&session, "a turn while the refresh is due").await,
+        answered(BACKUP_ANSWER),
+        "a session on its own binding is served while the refresh is due"
+    );
+    lease.begin_refresh(&own).expect("the refresh begins");
+    assert_eq!(
+        host.turn(&session, "a turn while the refresh is under way")
+            .await,
+        answered(BACKUP_ANSWER),
+        "a session on its own binding is served while the refresh is under way"
+    );
+}
+
 /// Control. A new sign-in on the binding heals the session that was
 /// refused: its next turn is answered with the new sign-in, and nothing of
 /// the refusal stays with the session.

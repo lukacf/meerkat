@@ -83,7 +83,10 @@ them.
   alone: it holds no provider text, no auth profile and no account. A
   credential the provider refuses while that record still holds it as
   usable (a rejected API key, for one) keeps `llm_auth_error`, and so does a
-  session whose host keeps no such record. The run's failed event is
+  session whose host keeps no such record. A session that runs on a model
+  fallback target answers the reason for the target's binding; a turn that
+  starts on such a target while its credential is not usable is held with
+  `model_fallback_resume_held`, as before. The run's failed event is
   unchanged. New readers: `sign_in_required(error)` in the Python SDK and
   `signInRequired(error)` in the TypeScript and Web SDKs.
 
@@ -97,7 +100,9 @@ them.
   (network timeout, connection reset, rate limited or server error), which
   the agent loop retries. A refused renewal still requires a new sign-in
   and keeps no token serving, and a session build during the outage still
-  fails as `source_unavailable`.
+  fails as `source_unavailable`. This is for a session whose own binding is
+  the sign-in: a session that runs on it as a model fallback target is
+  still held before a request while the renewal is pending.
 
 - Finite-routing persistence tests replay captured fixtures without waiting
   for a host lease to expire, preserving the existing recovery checks.

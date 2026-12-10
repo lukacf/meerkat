@@ -305,7 +305,12 @@ same retryable error. A session build during such an outage fails as
 the turn as before and keeps no token serving: a refusal requires a new
 sign-in (see [Refresh coordination](#refresh-coordination) for what counts
 as one), and an answer Meerkat cannot use, a redirect, or a destination the
-host's egress profile refuses leaves the sign-in due for its renewal.
+host's egress profile refuses leaves the sign-in due for its renewal. All of
+this is for a session whose own binding is the sign-in. A session that runs
+on it as a model fallback target is held before a request while the renewal
+is pending (reason `model_fallback_resume_held`, see
+[the providers page](/concepts/providers#a-copilot-account-that-needs-a-new-sign-in)),
+until the sign-in has been renewed or a person has signed in again.
 
 <Warning>
 GitHub does not currently publish a stable third-party Copilot inference

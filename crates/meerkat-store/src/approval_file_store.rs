@@ -1103,8 +1103,9 @@ mod tests {
             sync: Arc::new(FilesystemSync),
             opened: std::sync::Mutex::new(None),
         };
+        // A store with a record: what a put publishes.
         assert!(matches!(
-            rename_blocked.write_all(&BTreeMap::new()),
+            rename_blocked.write_all(&BTreeMap::from([(record.approval_id.clone(), record)])),
             Err(ApprovalStoreError::CommitUnknown(_))
         ));
     }
@@ -1322,6 +1323,598 @@ mod tests {
             recovered.get(&record.approval_id).expect("durable row"),
             Some(record)
         );
+    }
+
+    /// The directories whose entries the path to `directory` traverses: the
+    /// filesystem root and every directory between it and `directory`,
+    /// `directory` itself left out. `directory` holds no symlink.
+    fn ancestors_of(directory: &Path) -> Vec<PathBuf> {
+        directory.ancestors().skip(1).map(PathBuf::from).collect()
+    }
+
+    /// The empty store an open publishes where it finds no store file, laid
+    /// down as an earlier process left it: settled, no marker beside it.
+    fn settled_empty_store(path: &Path) -> Vec<u8> {
+        std::fs::create_dir_all(path.parent().expect("the store's directory"))
+            .expect("the store's directory");
+        let bytes =
+            serde_json::to_vec_pretty(&ApprovalStoreFile::default()).expect("serialize approvals");
+        std::fs::write(path, &bytes).expect("an empty store");
+        bytes
+    }
+
+    /// The path of the marker a commit leaves beside the store at `path`.
+    fn marker_beside(path: &Path) -> PathBuf {
+        let mut marker = path.to_path_buf().into_os_string();
+        marker.push(".unsynced");
+        PathBuf::from(marker)
+    }
+
+    /// A store file that holds no record, with no marker of an unfinished
+    /// commit beside it, owes no barrier: opening it issues no sync, however
+    /// often, and leaves its bytes as they are. Its reads answer no row. A
+    /// store file of no length holds no record either.
+    #[test]
+    fn an_open_of_a_settled_store_without_a_record_issues_no_barrier() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = temp.path().join("realm").join("approvals.json");
+        let sync = Arc::new(CountedSync::default());
+        let absent = ApprovalService::new()
+            .request(request())
+            .expect("request approval")
+            .approval_id;
+
+        for bytes in [settled_empty_store(&path), Vec::new()] {
+            std::fs::write(&path, &bytes).expect("a store without a record");
+            for open in ["the first open", "the second open"] {
+                let store = FileApprovalStore::open_with_sync(path.clone(), sync.clone())
+                    .expect("open a settled store without a record");
+                assert!(store.load_all().expect("history read at open").is_empty());
+                assert!(store.load_all().expect("locked read").is_empty());
+                assert_eq!(store.get(&absent).expect("locked read of one row"), None);
+                assert!(
+                    sync.calls.lock().expect("calls").is_empty(),
+                    "{open}: no barrier for a settled store without a record: {:?}",
+                    sync.calls.lock().expect("calls")
+                );
+                assert_eq!(
+                    std::fs::read(&path).expect("store bytes"),
+                    bytes,
+                    "{open} leaves the store as it found it"
+                );
+            }
+        }
+    }
+
+    /// An instance whose open owed no walk makes it before its first commit:
+    /// every directory from the filesystem root down to the one that holds
+    /// the store's directory is synced before the commit's own two barriers.
+    /// A later record pays those two only.
+    #[test]
+    fn the_first_record_after_an_open_without_a_walk_makes_the_whole_path_durable() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let real_root = std::fs::canonicalize(temp.path()).expect("real temp root");
+        let directory = real_root.join("realm");
+        let path = directory.join("approvals.json");
+        settled_empty_store(&path);
+        let sync = Arc::new(CountedSync::default());
+        let store =
+            FileApprovalStore::open_with_sync(path, sync.clone()).expect("open approval store");
+        assert!(
+            sync.calls.lock().expect("calls").is_empty(),
+            "the open issued no barrier: {:?}",
+            sync.calls.lock().expect("calls")
+        );
+
+        let service = ApprovalService::new();
+        let first = service.request(request()).expect("request approval");
+        store.put_if_current(None, &first).expect("first record");
+        let calls = std::mem::take(&mut *sync.calls.lock().expect("calls"));
+        assert!(
+            calls.ends_with(&["file", "dir"])
+                && calls[..calls.len() - 2].iter().all(|call| *call == "dir"),
+            "the walk's directory barriers, then the commit's file and directory: {calls:?}"
+        );
+        let mut synced = std::mem::take(&mut *sync.dir_paths.lock().expect("directory paths"));
+        assert_eq!(
+            synced.pop().as_deref(),
+            Some(directory.as_path()),
+            "the commit's own directory barrier comes last"
+        );
+        for ancestor in ancestors_of(&directory) {
+            assert!(
+                synced.contains(&ancestor),
+                "the walk synced {}: {synced:?}",
+                ancestor.display()
+            );
+        }
+        assert_eq!(
+            synced.len(),
+            ancestors_of(&directory).len(),
+            "one barrier per directory: {synced:?}"
+        );
+
+        let second = service.request(request()).expect("request approval");
+        store.put_if_current(None, &second).expect("second record");
+        assert_eq!(
+            std::mem::take(&mut *sync.calls.lock().expect("calls")),
+            vec!["file", "dir"],
+            "a later record pays its own two barriers only"
+        );
+        let rows = store.load_all().expect("rows");
+        assert!(rows.len() == 2 && rows.contains(&first) && rows.contains(&second));
+    }
+
+    /// A walk that meets a failing barrier refuses the first record with
+    /// nothing written, and the next attempt makes the walk again: a
+    /// directory that is visible is not proof that its entry is durable.
+    #[test]
+    fn a_failed_ancestor_barrier_refuses_the_first_record_until_it_succeeds() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let real_root = std::fs::canonicalize(temp.path()).expect("real temp root");
+        let directory = real_root.join("realm");
+        let path = directory.join("approvals.json");
+        let empty = settled_empty_store(&path);
+        let sync = Arc::new(CountedSync::default());
+        // Only the barrier that publishes `realm` in its parent fails.
+        *sync.fail_dir_path.lock().expect("failing directory") = Some(real_root.clone());
+        let store = FileApprovalStore::open_with_sync(path.clone(), sync.clone())
+            .expect("an open that owes no barrier meets no failing one");
+        let record = ApprovalService::new()
+            .request(request())
+            .expect("request approval");
+
+        for attempt in ["the first attempt", "the retry"] {
+            let refused = store.put_if_current(None, &record);
+            assert!(
+                matches!(refused, Err(ApprovalStoreError::NotCommitted(_))),
+                "{attempt}: no record past a failed barrier of the walk: {refused:?}"
+            );
+            assert!(
+                std::mem::take(&mut *sync.dir_paths.lock().expect("directory paths"))
+                    .contains(&real_root),
+                "{attempt} made the failing barrier"
+            );
+            assert!(
+                !std::mem::take(&mut *sync.calls.lock().expect("calls")).contains(&"file"),
+                "{attempt}: no commit was begun"
+            );
+            assert_eq!(
+                std::fs::read(&path).expect("store bytes"),
+                empty,
+                "{attempt}: nothing was written"
+            );
+            assert!(!marker_beside(&path).exists(), "{attempt}: no marker");
+        }
+
+        *sync.fail_dir_path.lock().expect("failing directory") = None;
+        store
+            .put_if_current(None, &record)
+            .expect("the walk succeeds, the record commits");
+        assert!(
+            sync.dir_paths
+                .lock()
+                .expect("directory paths")
+                .contains(&real_root),
+            "the walk was made again"
+        );
+        assert_eq!(
+            store.get(&record.approval_id).expect("durable row"),
+            Some(record)
+        );
+    }
+
+    /// A store that holds a record is opened as before: every open repeats
+    /// the walk and both barriers before the history is accepted, and an
+    /// open whose walk meets a failing barrier is refused, whatever earlier
+    /// opens proved.
+    #[test]
+    fn a_store_that_holds_a_record_repeats_the_walk_at_every_open() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let real_root = std::fs::canonicalize(temp.path()).expect("real temp root");
+        let directory = real_root.join("realm");
+        let path = directory.join("approvals.json");
+        let record = ApprovalService::new()
+            .request(request())
+            .expect("request approval");
+        FileApprovalStore::open(&path)
+            .expect("first instance")
+            .put_if_current(None, &record)
+            .expect("committed row");
+
+        for open in ["the first reopen", "the second reopen"] {
+            let sync = Arc::new(CountedSync::default());
+            let store = FileApprovalStore::open_with_sync(path.clone(), sync.clone())
+                .expect("reopen a store that holds a record");
+            let calls = std::mem::take(&mut *sync.calls.lock().expect("calls"));
+            assert!(
+                calls.ends_with(&["file", "dir"])
+                    && calls[..calls.len() - 2].iter().all(|call| *call == "dir"),
+                "{open}: the walk, then the store file and its directory: {calls:?}"
+            );
+            let synced = std::mem::take(&mut *sync.dir_paths.lock().expect("directory paths"));
+            for ancestor in ancestors_of(&directory) {
+                assert!(
+                    synced.contains(&ancestor),
+                    "{open} synced {}: {synced:?}",
+                    ancestor.display()
+                );
+            }
+            assert_eq!(
+                store.load_all().expect("accepted history"),
+                vec![record.clone()]
+            );
+            // The walk of the open stands for this instance's commits.
+            let mut decided = record.clone();
+            decided.status = meerkat_core::ApprovalStatus::Denied;
+            store
+                .put_if_current(Some(&record), &decided)
+                .expect("commit after the open");
+            assert_eq!(
+                std::mem::take(&mut *sync.calls.lock().expect("calls")),
+                vec!["file", "dir"],
+                "{open}: a commit after it pays its own two barriers only"
+            );
+            store
+                .put_if_current(Some(&decided), &record)
+                .expect("restore the row for the next open");
+        }
+
+        let failing = Arc::new(CountedSync::default());
+        *failing.fail_dir_path.lock().expect("failing directory") = Some(real_root.clone());
+        for attempt in ["the first attempt", "the retry"] {
+            assert!(
+                matches!(
+                    FileApprovalStore::open_with_sync(path.clone(), failing.clone()),
+                    Err(ApprovalStoreError::NotCommitted(_))
+                ),
+                "{attempt}: a record is not accepted past a failed barrier of the walk"
+            );
+            assert!(
+                std::mem::take(&mut *failing.dir_paths.lock().expect("directory paths"))
+                    .contains(&real_root),
+                "{attempt} made the failing barrier"
+            );
+        }
+        *failing.fail_dir_path.lock().expect("failing directory") = None;
+        let recovered = FileApprovalStore::open_with_sync(path, failing)
+            .expect("all required barriers now succeed");
+        assert_eq!(recovered.load_all().expect("durable row"), vec![record]);
+    }
+
+    /// A marker beside a store file that holds no record is an unfinished
+    /// commit, not a settled store: the open walks and runs both barriers
+    /// before it accepts the history, and the marker goes.
+    #[test]
+    fn a_marker_beside_a_store_without_a_record_keeps_the_barriers() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let real_root = std::fs::canonicalize(temp.path()).expect("real temp root");
+        let directory = real_root.join("realm");
+        let path = directory.join("approvals.json");
+        let empty = settled_empty_store(&path);
+        let marker = marker_beside(&path);
+        std::fs::write(&marker, b"").expect("the marker of an unfinished commit");
+
+        let sync = Arc::new(CountedSync::default());
+        let store = FileApprovalStore::open_with_sync(path.clone(), sync.clone())
+            .expect("open beside the marker");
+        let calls = std::mem::take(&mut *sync.calls.lock().expect("calls"));
+        assert!(
+            calls.ends_with(&["file", "dir"])
+                && calls[..calls.len() - 2].iter().all(|call| *call == "dir"),
+            "the walk, then the store file and its directory: {calls:?}"
+        );
+        let synced = std::mem::take(&mut *sync.dir_paths.lock().expect("directory paths"));
+        for ancestor in ancestors_of(&directory) {
+            assert!(
+                synced.contains(&ancestor),
+                "the open synced {}: {synced:?}",
+                ancestor.display()
+            );
+        }
+        assert!(!marker.exists(), "the barriers settled the marker");
+        assert!(store.load_all().expect("accepted history").is_empty());
+        assert_eq!(std::fs::read(&path).expect("store bytes"), empty);
+    }
+
+    /// Directory barriers that tell whether two of them were ever in flight
+    /// at once: the first one made waits, for a bounded time, for a second.
+    #[derive(Debug, Default)]
+    struct OverlapSync {
+        /// The barriers in flight, and whether two ever were at once.
+        in_flight: std::sync::Mutex<(usize, bool)>,
+        second: std::sync::Condvar,
+        waited: std::sync::atomic::AtomicBool,
+        directories: std::sync::atomic::AtomicUsize,
+    }
+
+    impl OverlapSync {
+        fn overlapped(&self) -> bool {
+            self.in_flight.lock().expect("barriers in flight").1
+        }
+    }
+
+    impl DurableSync for OverlapSync {
+        fn sync_file(&self, _file: &File) -> std::io::Result<()> {
+            Ok(())
+        }
+
+        fn sync_dir(&self, _dir: &Path) -> std::io::Result<()> {
+            use std::sync::atomic::Ordering;
+            self.directories.fetch_add(1, Ordering::SeqCst);
+            let mut in_flight = self.in_flight.lock().expect("barriers in flight");
+            in_flight.0 += 1;
+            if in_flight.0 > 1 {
+                in_flight.1 = true;
+                self.second.notify_all();
+            } else if !self.waited.swap(true, Ordering::SeqCst) {
+                let (waiting, _timed_out) = self
+                    .second
+                    .wait_timeout_while(in_flight, std::time::Duration::from_secs(2), |seen| {
+                        !seen.1
+                    })
+                    .expect("barriers in flight");
+                in_flight = waiting;
+            }
+            in_flight.0 -= 1;
+            Ok(())
+        }
+    }
+
+    /// The walk issues its directory barriers together: it does not wait
+    /// for one before it issues the next, and what follows it goes on only
+    /// when every one of them has succeeded.
+    #[test]
+    fn the_walk_issues_its_directory_barriers_together() {
+        use std::sync::atomic::Ordering;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = temp
+            .path()
+            .join("one")
+            .join("two")
+            .join("three")
+            .join("approvals.json");
+        let record = ApprovalService::new()
+            .request(request())
+            .expect("request approval");
+        FileApprovalStore::open(&path)
+            .expect("first instance")
+            .put_if_current(None, &record)
+            .expect("committed row");
+
+        let sync = Arc::new(OverlapSync::default());
+        let store = FileApprovalStore::open_with_sync(path, sync.clone())
+            .expect("open a store that holds a record");
+        assert!(
+            sync.directories.load(Ordering::SeqCst) > 4,
+            "the walk covers every level of the path"
+        );
+        assert!(
+            sync.overlapped(),
+            "two directory barriers of the walk were in flight at once"
+        );
+        assert_eq!(store.load_all().expect("accepted history"), vec![record]);
+    }
+
+    /// Tells, for each directory barrier, whether the store's lock was free
+    /// when it was made: the walk's barriers apart from the one a commit
+    /// (or the open) makes for the store's own directory.
+    #[derive(Debug)]
+    struct LockProbeSync {
+        lock_path: PathBuf,
+        directory: PathBuf,
+        walk: std::sync::Mutex<Vec<bool>>,
+        own: std::sync::Mutex<Vec<bool>>,
+    }
+
+    impl LockProbeSync {
+        fn beside(path: &Path) -> Arc<Self> {
+            let mut lock = path.to_path_buf().into_os_string();
+            lock.push(".lock");
+            Arc::new(Self {
+                lock_path: PathBuf::from(lock),
+                directory: path.parent().expect("the store's directory").to_path_buf(),
+                walk: std::sync::Mutex::new(Vec::new()),
+                own: std::sync::Mutex::new(Vec::new()),
+            })
+        }
+
+        /// Whether no owner holds the store's exclusive lock. A shared probe,
+        /// so that the walk's barriers, made together, do not meet each other.
+        fn lock_is_free(&self) -> std::io::Result<bool> {
+            let probe = match OpenOptions::new().read(true).open(&self.lock_path) {
+                Ok(probe) => probe,
+                // No sidecar yet: nobody can hold it.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+                Err(error) => return Err(error),
+            };
+            match probe.try_lock_shared() {
+                Ok(()) => Ok(true),
+                Err(TryLockError::WouldBlock) => Ok(false),
+                Err(TryLockError::Error(error)) => Err(error),
+            }
+        }
+
+        fn take(&self) -> (Vec<bool>, Vec<bool>) {
+            (
+                std::mem::take(&mut *self.walk.lock().expect("walk barriers")),
+                std::mem::take(&mut *self.own.lock().expect("own barriers")),
+            )
+        }
+    }
+
+    impl DurableSync for LockProbeSync {
+        fn sync_file(&self, _file: &File) -> std::io::Result<()> {
+            Ok(())
+        }
+
+        fn sync_dir(&self, dir: &Path) -> std::io::Result<()> {
+            let free = self.lock_is_free()?;
+            let seen = if dir == self.directory {
+                &self.own
+            } else {
+                &self.walk
+            };
+            seen.lock().expect("barriers").push(free);
+            Ok(())
+        }
+    }
+
+    /// The walk is made while the store's lock is free, at an open and
+    /// before a first commit alike, so no other owner of the store meets a
+    /// held lock for as long as the walk takes. The barrier for the store's
+    /// own directory is made under the lock, which the probe sees as held.
+    #[test]
+    fn the_walk_is_made_without_the_store_lock() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let real_root = std::fs::canonicalize(temp.path()).expect("real temp root");
+        let path = real_root.join("realm").join("approvals.json");
+        let record = ApprovalService::new()
+            .request(request())
+            .expect("request approval");
+
+        // An open that finds no store file: the walk, then the empty store.
+        let sync = LockProbeSync::beside(&path);
+        let created = FileApprovalStore::open_with_sync(path.clone(), sync.clone())
+            .expect("create the store");
+        let (walk, own) = sync.take();
+        assert!(
+            !walk.is_empty() && walk.iter().all(|free| *free),
+            "the creating open walked with the lock free: {walk:?}"
+        );
+        assert_eq!(
+            own,
+            vec![false],
+            "the empty store's directory barrier is made under the lock"
+        );
+        drop(created);
+
+        // The first record of an instance whose open owed no walk.
+        let sync = LockProbeSync::beside(&path);
+        let store = FileApprovalStore::open_with_sync(path.clone(), sync.clone())
+            .expect("open the settled store");
+        sync.take();
+        store.put_if_current(None, &record).expect("first record");
+        let (walk, own) = sync.take();
+        assert!(
+            !walk.is_empty() && walk.iter().all(|free| *free),
+            "the first record's walk is made before the commit lock is taken: {walk:?}"
+        );
+        assert_eq!(
+            own,
+            vec![false],
+            "the commit's directory barrier is made under the lock"
+        );
+        drop(store);
+
+        // An open of a store that holds a record.
+        let sync = LockProbeSync::beside(&path);
+        let reopened = FileApprovalStore::open_with_sync(path, sync.clone())
+            .expect("reopen a store that holds a record");
+        let (walk, own) = sync.take();
+        assert!(
+            !walk.is_empty() && walk.iter().all(|free| *free),
+            "the reopening walk is made with the lock free: {walk:?}"
+        );
+        assert_eq!(
+            own,
+            vec![false],
+            "the history's directory barrier is made under the lock"
+        );
+        assert_eq!(reopened.load_all().expect("accepted history"), vec![record]);
+    }
+
+    /// What an open without a barrier rests on: no writer removes a record
+    /// or replaces a store that holds one with an empty one. The store file
+    /// is published from two places: the open, where no store file exists,
+    /// and the put, which has read every record under the lock and adds or
+    /// replaces one. The put's writer refuses a store with no record, every
+    /// record a store held before a commit is in the store after it, and an
+    /// open leaves a store that holds a record as it found it.
+    #[test]
+    fn no_writer_removes_a_record_or_empties_a_store() {
+        // The store file's writers, in the source outside the tests.
+        let source = include_str!("approval_file_store.rs");
+        let production = source
+            .split("#[cfg(test)]")
+            .next()
+            .expect("the source before its tests");
+        let calls = |call: &str| production.matches(call).count();
+        assert_eq!(
+            (calls("self.publish("), calls("store.publish(")),
+            (2, 0),
+            "the store file is published by its two guarded writers only"
+        );
+        assert_eq!(
+            (
+                calls("store.create_empty_store("),
+                calls("self.create_empty_store(")
+            ),
+            (1, 0),
+            "an empty store is published from one place, the open"
+        );
+        assert_eq!(
+            (calls("self.write_all("), calls("store.write_all(")),
+            (1, 0),
+            "records are published from one place, the put"
+        );
+        for other_writer in [
+            "remove_file(&self.path)",
+            "remove_file(&store.path)",
+            "File::create(&self.path)",
+            "fs::write(&self.path",
+            "set_len(",
+        ] {
+            assert!(
+                !production.contains(other_writer),
+                "nothing but the writers touches the store file: {other_writer}"
+            );
+        }
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = temp.path().join("approvals.json");
+        let store = FileApprovalStore::open(&path).expect("open approval store");
+        let service = ApprovalService::new();
+        let first = service.request(request()).expect("request approval");
+        let second = service.request(request()).expect("request approval");
+        store.put_if_current(None, &first).expect("first record");
+        store.put_if_current(None, &second).expect("second record");
+        let mut decided = first.clone();
+        decided.status = meerkat_core::ApprovalStatus::Denied;
+        store
+            .put_if_current(Some(&first), &decided)
+            .expect("replace the first record");
+        let stored = store.load_all().expect("rows");
+        assert!(
+            stored.len() == 2 && stored.contains(&decided) && stored.contains(&second),
+            "an insert and a replacement keep every other record: {stored:?}"
+        );
+
+        // The put's writer refuses to publish a store with no record.
+        let bytes = std::fs::read(&path).expect("store bytes");
+        assert!(matches!(
+            store.write_all(&BTreeMap::new()),
+            Err(ApprovalStoreError::NotCommitted(_))
+        ));
+        assert_eq!(
+            std::fs::read(&path).expect("store bytes"),
+            bytes,
+            "the refused write left the store as it was"
+        );
+        assert!(!marker_beside(&path).exists());
+
+        // An open rewrites nothing of a store that holds a record, also
+        // when it finds the marker of an unfinished commit beside it.
+        drop(store);
+        drop(FileApprovalStore::open(&path).expect("reopen"));
+        assert_eq!(std::fs::read(&path).expect("store bytes"), bytes);
+        std::fs::write(marker_beside(&path), b"").expect("the marker of an unfinished commit");
+        let settled = FileApprovalStore::open(&path).expect("reopen beside the marker");
+        assert_eq!(std::fs::read(&path).expect("store bytes"), bytes);
+        assert!(!marker_beside(&path).exists());
+        let stored = settled.load_all().expect("rows");
+        assert!(stored.len() == 2 && stored.contains(&decided) && stored.contains(&second));
     }
 
     /// Visible replacement bytes do not resolve a failed durability barrier.

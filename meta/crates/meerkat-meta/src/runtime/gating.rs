@@ -295,6 +295,25 @@ fn validate_gating_snapshot(snapshot: &GatingStateSnapshot) -> Result<(), Gating
     Ok(())
 }
 
+/// The `fallback_reason` of the safe draft a frozen owner answers an
+/// evaluation with ([`MetaRuntimeHandle::freeze_gating`]): the launch does
+/// not speak for its composition. It is the name the RPC surfaces refuse a
+/// candidate's changes under.
+const GATING_FROZEN_FALLBACK_REASON: &str = "candidate_launch";
+
+impl GatingStateSnapshot {
+    /// How many of this state's pending approvals are past their deadline
+    /// now, by the clock a gating owner judges a deadline with: the ones an
+    /// owner restored from it resolves as timed out at its restore.
+    pub(crate) fn pending_past_deadline(&self) -> usize {
+        let now_ms = gating_time_ms();
+        self.pending
+            .iter()
+            .filter(|entry| now_ms >= entry.deadline_at_ms)
+            .count()
+    }
+}
+
 impl MetaRuntimeHandle {
     /// Export canonical gating state after applying owner timeout transitions.
     pub fn gating_state_snapshot(&mut self) -> GatingStateSnapshot {
@@ -313,9 +332,29 @@ impl MetaRuntimeHandle {
         }
     }
 
+    /// Freeze this owner, for a launch that does not speak for its
+    /// composition: from here on it holds the gating state it is restored
+    /// from and changes none of it.
+    ///
+    /// It applies no deadline: an approval past its deadline stays pending
+    /// in its reads, as the stored state holds it, and no notice of a
+    /// timeout goes out. It gives no evaluation: one asked of it answers a
+    /// safe draft whose fallback reason is `candidate_launch`, and is
+    /// recorded nowhere. And it gives up its epoch, so it mints no gate
+    /// identity: a decision or a withdrawal is refused
+    /// ([`GatingIdUnavailable::EpochUnavailable`]) and leaves the request
+    /// pending. The launch that speaks for the composition resolves what a
+    /// frozen owner left.
+    pub(crate) fn freeze_gating(&mut self) {
+        self.gating_frozen = true;
+        self.gating_epoch = None;
+    }
+
     /// Restore trusted host persistence before any gating action is evaluated.
     /// Validation is atomic, and expired entries resolve through the existing
-    /// owner timeout path instead of becoming silently approved or renewed.
+    /// owner timeout path instead of becoming silently approved or renewed
+    /// (the owner of a launch that does not speak for its composition is
+    /// frozen and leaves them pending).
     /// Restored IDs stay as they are; this owner keeps minting under its own
     /// epoch and never continues the snapshot's sequence.
     pub fn restore_gating_state(
@@ -342,7 +381,15 @@ impl MetaRuntimeHandle {
             .collect();
         self.gating_audit = snapshot.audit;
         self.refresh_gating_timeouts();
-        self.flush_gating_notices();
+        // A launch restores before any observer of resolutions exists. The
+        // notices of the timeouts just applied are held for the first
+        // observer, not delivered to nobody.
+        if self.gating_resolution_observers.is_empty() {
+            self.gating_notices_held
+                .append(&mut self.gating_notice_queue);
+        } else {
+            self.flush_gating_notices();
+        }
         Ok(())
     }
 
@@ -411,8 +458,12 @@ impl MetaRuntimeHandle {
 
     /// Apply expiry as of `now_ms`. A decision uses the same instant for its
     /// expiry check and its own timestamps, so an escalation successor can
-    /// never be created after the deadline it inherits.
+    /// never be created after the deadline it inherits. A frozen owner
+    /// applies none ([`Self::freeze_gating`]).
     fn refresh_gating_timeouts_at(&mut self, now_ms: u64) {
+        if self.gating_frozen {
+            return;
+        }
         let expired = self
             .gating_pending
             .iter()
@@ -566,6 +617,19 @@ impl MetaRuntimeHandle {
         let action = request.action.trim().to_string();
         let actor_id = request.actor_id.trim().to_string();
         let risk_tier = request.risk_tier.clone();
+        if self.gating_frozen {
+            // A frozen owner records no evaluation, so it gives none, and
+            // says why: the launch does not speak for its composition.
+            return GatingEvaluateResult {
+                action_id: String::new(),
+                action,
+                actor_id,
+                risk_tier,
+                outcome: GatingOutcome::SafeDraft,
+                pending_id: None,
+                fallback_reason: Some(GATING_FROZEN_FALLBACK_REASON.to_string()),
+            };
+        }
         let result = self
             .evaluate_gating_action_minting(request, origin)
             .unwrap_or_else(|unavailable| GatingEvaluateResult {
@@ -1033,6 +1097,91 @@ impl MetaRuntimeHandle {
             .collect()
     }
 
+    /// How this owner stands on the request `pending_id`: pending, ended
+    /// (with the notice its end delivered, rebuilt from the audit row of
+    /// that end), or not known. A request ends once: its end is the first
+    /// row of an end the audit holds for it, and a later row that tells
+    /// another end of it changes nothing. For an approval the standing
+    /// also says what the audit shows of who made it, against the approver
+    /// the row of the request's creation names. A plain read: it applies no
+    /// deadline and delivers no notice, so a request past its deadline that
+    /// no call has ended yet reads as held, with its deadline passed, and
+    /// its end is told to the observers registered when a later call
+    /// applies it.
+    pub(crate) fn gating_request_standing(&self, pending_id: &str) -> GatingRequestStanding {
+        if let Some(held) = self.gating_pending.get(pending_id) {
+            return GatingRequestStanding::Held {
+                deadline_passed: gating_time_ms() >= held.deadline_at_ms,
+            };
+        }
+        // The rows of the request, in the order they were recorded.
+        let rows_of_the_request = || {
+            self.gating_audit
+                .iter()
+                .filter(|entry| entry.pending_id.as_deref() == Some(pending_id))
+        };
+        // The first row of an end is the request's end, by the order of the
+        // rows and not by their times: the row of a decision is stamped by
+        // a later read of the clock than the one its deadline was judged
+        // by, so a true approval can carry a time just past the deadline.
+        let end = rows_of_the_request().find_map(|entry| {
+            // The cause each end names in the notice it delivers.
+            let (approved, cause) = match entry.event_type.as_str() {
+                "approval_decided" => (true, "approval_decided"),
+                "rejection_decided" => (false, "rejection_decided"),
+                "escalation_decided" => (false, "escalation_decided"),
+                "timeout_fallback" => (false, "timeout_fallback"),
+                "request_withdrawn" => (false, "withdrawn"),
+                _ => return None,
+            };
+            Some((entry, approved, cause))
+        });
+        let Some((end, approved, cause)) = end else {
+            return GatingRequestStanding::NotKnown;
+        };
+        let approval = approved.then(|| {
+            let Some(created) =
+                rows_of_the_request().find(|entry| entry.event_type == "pending_created")
+            else {
+                return GatingRecordedApproval::RequestNotOnRecord;
+            };
+            let named = created
+                .detail
+                .get("requested_approver")
+                .and_then(Value::as_str);
+            // The owner records the approver of each decision. A row that
+            // names none, or an empty or blank one (an earlier release's
+            // host door took a decision under an empty approver id), is
+            // not read as anybody's approval.
+            match end
+                .detail
+                .get("approver_id")
+                .and_then(Value::as_str)
+                .filter(|approved_as| !approved_as.trim().is_empty())
+            {
+                None => GatingRecordedApproval::ApproverNotOnRecord,
+                Some(approved_as) if named.is_none_or(|named| named == approved_as) => {
+                    GatingRecordedApproval::AsRequested
+                }
+                Some(_) => GatingRecordedApproval::NotAsRequested,
+            }
+        });
+        GatingRequestStanding::Ended {
+            notice: GatingResolutionNotice {
+                pending_id: pending_id.to_string(),
+                action_id: end.action_id.clone(),
+                approved,
+                next_pending_id: end
+                    .detail
+                    .get("next_pending_id")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string),
+                cause: cause.to_string(),
+            },
+            approval,
+        }
+    }
+
     /// Configure where escalated gates go. Without a route for an entry,
     /// escalation is refused and the entry stays pending.
     pub fn set_gating_escalation_routes(&mut self, routes: GatingEscalationRoutes) {
@@ -1041,7 +1190,8 @@ impl MetaRuntimeHandle {
 
     /// Decide as `request.approver_id`. For trusted embedding hosts and the
     /// host's stdio RPC gateway, where the caller vouches for that id; the
-    /// decision records device trust.
+    /// decision records device trust. An empty or blank approver id names
+    /// nobody and is refused ([`GatingDecideError::EmptyPrincipal`]).
     pub fn decide_gating_action(
         &mut self,
         request: GatingDecideRequest,
@@ -1077,6 +1227,20 @@ impl MetaRuntimeHandle {
     /// and the mutation. Resolution notices are returned undelivered:
     /// deliver them after releasing the fence and the owner. Without the
     /// console's attestation the decision records device trust.
+    ///
+    /// What the caller owes the batch, and what its order is. The observers
+    /// are told when a batch is delivered, in the order the batches are
+    /// delivered, not in the order the decisions were taken. So deliver
+    /// each batch as soon as the fence and the owner are released, and
+    /// before the same caller takes another decision. Two callers that
+    /// decide one right after the other can still deliver the wrong way
+    /// round (an approval before the escalation that led to its gate), and
+    /// nothing here orders them. Where the runtime that holds this owner
+    /// keeps its gating state across restarts, the order does not rest on
+    /// the caller: the ends are handed over inside this call, in the order
+    /// they were decided, to be told once the state that records them is
+    /// written, and the batch returned is empty. Delivering it is still
+    /// right, and tells nobody.
     pub fn decide_gating_action_authorized<E>(
         &mut self,
         request: GatingDecideRequest,
@@ -1137,11 +1301,56 @@ impl MetaRuntimeHandle {
         self.take_gating_notices().deliver();
     }
 
+    /// Hand the ends of this owner's operations to `ends` from now on,
+    /// where the runtime has a writer of its gating state
+    /// ([`crate::gating_persistence::EndsToldOnceStored`]). Set once, by
+    /// the runtime that holds this owner.
+    pub(crate) fn tell_gating_ends_once_stored(
+        &mut self,
+        ends: std::sync::Arc<crate::gating_persistence::EndsToldOnceStored>,
+    ) {
+        self.gating_ends_told_once_stored = Some(ends);
+    }
+
+    /// The ends of the operation that finishes, with the observers they
+    /// are told to. Every door of this owner comes here while the owner is
+    /// held, whether it tells the ends itself right away
+    /// ([`Self::flush_gating_notices`]) or gives them to its caller to tell
+    /// later (the Console's door).
+    ///
+    /// Where the runtime keeps this owner's state across restarts, the
+    /// ends are handed over here, in the order they were decided, to be
+    /// told once the state that records them is written, and the batch
+    /// that goes back to the door holds none.
     fn take_gating_notices(&mut self) -> GatingNoticeBatch {
-        GatingNoticeBatch {
-            notices: std::mem::take(&mut self.gating_notice_queue),
-            observers: self.gating_resolution_observers.observers(),
+        let observers = self.gating_resolution_observers.observers();
+        // The notices a restore held go out with the first batch an
+        // observer can receive, ahead of the notices made since.
+        let mut notices = if observers.is_empty() {
+            Vec::new()
+        } else {
+            std::mem::take(&mut self.gating_notices_held)
+        };
+        notices.append(&mut self.gating_notice_queue);
+        if let Some(ends) = self.gating_ends_told_once_stored.as_ref()
+            && ends.take_in_order(&notices, &observers)
+        {
+            return GatingNoticeBatch {
+                notices: Vec::new(),
+                observers,
+            };
         }
+        GatingNoticeBatch { notices, observers }
+    }
+
+    /// The notices this owner has for its observers now, the ones a restore
+    /// held for the first observer among them. For the caller that just
+    /// registered an observer under the owner's lock: it delivers the batch
+    /// once it has released the lock. Where the runtime keeps this owner's
+    /// state across restarts the batch holds none: the notices are handed
+    /// over to be told once that state is written, as every end is.
+    pub(crate) fn gating_notices_due(&mut self) -> GatingNoticeBatch {
+        self.take_gating_notices()
     }
 
     fn decide_gating_action_as(
@@ -1159,6 +1368,12 @@ impl MetaRuntimeHandle {
         self.gating_ids_available(GATING_IDS_PER_DECISION)
             .map_err(GatingDecideError::IdsUnavailable)?;
         if decider.is_some_and(|decider| decider.principal.trim().is_empty()) {
+            return Err(GatingDecideError::EmptyPrincipal);
+        }
+        // A host decision is made as the approver id the host passes. An
+        // empty or blank one names nobody: nothing could say whose decision
+        // it was, so it is refused as a decision without a principal is.
+        if decider.is_none() && request.approver_id.trim().is_empty() {
             return Err(GatingDecideError::EmptyPrincipal);
         }
         let decision = request.decision.clone();
@@ -1866,6 +2081,429 @@ mod gating_identity_tests {
             .recv_timeout(Duration::from_secs(30))
             .expect("a fenced decision must not deadlock on observer delivery");
         assert_eq!(causes, vec!["timeout_fallback", "approval_decided"]);
+    }
+
+    /// A request with a window longer than the default one waits for its own
+    /// deadline: it is still pending once the default window has passed and
+    /// one millisecond before its deadline, and at the deadline it ends as a
+    /// timeout, which approves nothing. The owner's clock is passed in, so
+    /// no time is waited for.
+    #[test]
+    fn a_request_with_a_long_window_is_pending_until_its_deadline() {
+        const WINDOW_MS: u64 = 30 * 60 * 1_000;
+
+        #[derive(Default)]
+        struct Notices(std::sync::Mutex<Vec<GatingResolutionNotice>>);
+        impl Notices {
+            fn delivered(&self) -> Vec<GatingResolutionNotice> {
+                self.0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone()
+            }
+        }
+        impl GatingResolutionObserver for Notices {
+            fn on_gating_resolution(&self, notice: &GatingResolutionNotice) {
+                self.0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(notice.clone());
+            }
+        }
+
+        let mut owner = owner();
+        let notices = Arc::new(Notices::default());
+        owner.register_gating_resolution_observer(notices.clone());
+        let mut request = r3();
+        request.approval_timeout_ms = Some(WINDOW_MS);
+        let pending_id = owner
+            .evaluate_gating_action(request)
+            .pending_id
+            .expect("pends");
+        let entry = owner
+            .gating_pending
+            .get(&pending_id)
+            .cloned()
+            .expect("the owner holds the request");
+        assert_eq!(entry.deadline_at_ms - entry.created_at_ms, WINDOW_MS);
+
+        for now_ms in [
+            entry.created_at_ms + GATING_APPROVAL_TIMEOUT_DEFAULT_MS + 1_000,
+            entry.deadline_at_ms - 1,
+        ] {
+            owner.refresh_gating_timeouts_at(now_ms);
+            owner.flush_gating_notices();
+            assert!(
+                owner.gating_pending.contains_key(&pending_id),
+                "the request is pending {} ms after it was made",
+                now_ms - entry.created_at_ms
+            );
+        }
+        assert!(
+            notices.delivered().is_empty(),
+            "nothing is settled before the deadline: {:?}",
+            notices.delivered()
+        );
+
+        owner.refresh_gating_timeouts_at(entry.deadline_at_ms);
+        owner.flush_gating_notices();
+        assert!(!owner.gating_pending.contains_key(&pending_id));
+        assert_eq!(
+            notices.delivered(),
+            vec![GatingResolutionNotice {
+                pending_id: pending_id.clone(),
+                action_id: entry.action_id,
+                approved: false,
+                next_pending_id: None,
+                cause: "timeout_fallback".to_string(),
+            }]
+        );
+        // An approval that arrives after the deadline finds no request.
+        assert_eq!(
+            owner.decide_gating_action(GatingDecideRequest {
+                pending_id: pending_id.clone(),
+                approver_id: "operator".to_string(),
+                decision: GatingDecision::Approve,
+                reason: None,
+            }),
+            Err(GatingDecideError::UnknownPendingId(pending_id))
+        );
+    }
+
+    /// The owner's word on a pending id is what a listener that came late
+    /// missed. While a request waits it is held; once it ended, the
+    /// standing holds the notice its end delivered, for each kind of end
+    /// (an approval, a rejection, an escalation with its successor, a
+    /// timeout and a withdrawal); an id the owner never held is not known.
+    /// The read applies no deadline and delivers nothing.
+    #[test]
+    fn the_standing_of_an_ended_request_is_the_notice_its_end_delivered() {
+        #[derive(Default)]
+        struct Notices(std::sync::Mutex<Vec<GatingResolutionNotice>>);
+        impl Notices {
+            fn delivered(&self) -> Vec<GatingResolutionNotice> {
+                self.0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone()
+            }
+        }
+        impl GatingResolutionObserver for Notices {
+            fn on_gating_resolution(&self, notice: &GatingResolutionNotice) {
+                self.0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(notice.clone());
+            }
+        }
+        fn pend(owner: &mut MetaRuntimeHandle) -> String {
+            owner
+                .evaluate_gating_action(r3())
+                .pending_id
+                .expect("pends")
+        }
+        fn decide(pending_id: &str, decision: GatingDecision) -> GatingDecideRequest {
+            GatingDecideRequest {
+                pending_id: pending_id.to_string(),
+                approver_id: "operator".to_string(),
+                decision,
+                reason: None,
+            }
+        }
+
+        let mut owner = owner();
+        let notices = Arc::new(Notices::default());
+        owner.register_gating_resolution_observer(notices.clone());
+        owner.set_gating_escalation_routes(GatingEscalationRoutes {
+            default: Some("second-approver".to_string()),
+            ..GatingEscalationRoutes::default()
+        });
+        assert_eq!(
+            owner.gating_request_standing("gate-pending-v2-none-000001"),
+            GatingRequestStanding::NotKnown
+        );
+
+        let approved = pend(&mut owner);
+        let rejected = pend(&mut owner);
+        let escalated = pend(&mut owner);
+        let timed_out = pend(&mut owner);
+        let withdrawn = pend(&mut owner);
+        for pending_id in [&approved, &rejected, &escalated, &timed_out, &withdrawn] {
+            assert_eq!(
+                owner.gating_request_standing(pending_id),
+                GatingRequestStanding::Held {
+                    deadline_passed: false
+                }
+            );
+        }
+
+        owner
+            .decide_gating_action(decide(&approved, GatingDecision::Approve))
+            .expect("approves");
+        owner
+            .decide_gating_action(decide(&rejected, GatingDecision::Reject))
+            .expect("rejects");
+        let successor = owner
+            .decide_gating_action(decide(&escalated, GatingDecision::Escalate))
+            .expect("escalates")
+            .next_pending_id
+            .expect("an escalation names its successor");
+        owner
+            .withdraw_gating_action(GatingWithdrawRequest {
+                pending_id: withdrawn.clone(),
+                reason: None,
+            })
+            .expect("withdraws");
+        assert_eq!(
+            owner.gating_request_standing(&successor),
+            GatingRequestStanding::Held {
+                deadline_passed: false
+            }
+        );
+        // A request past its deadline that no call has ended yet reads as
+        // held, with its deadline passed: the read applies no deadline.
+        let entry = owner
+            .gating_pending
+            .get_mut(&timed_out)
+            .expect("the owner holds the request");
+        entry.deadline_at_ms = entry.created_at_ms;
+        assert_eq!(
+            owner.gating_request_standing(&timed_out),
+            GatingRequestStanding::Held {
+                deadline_passed: true
+            }
+        );
+        // The next call that asks the owner applies the deadline.
+        assert_eq!(
+            owner
+                .list_gating_pending()
+                .into_iter()
+                .map(|entry| entry.pending_id)
+                .collect::<Vec<_>>(),
+            vec![successor.clone()]
+        );
+
+        let delivered = notices.delivered();
+        assert_eq!(
+            delivered
+                .iter()
+                .map(|notice| notice.cause.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "approval_decided",
+                "rejection_decided",
+                "escalation_decided",
+                "withdrawn",
+                "timeout_fallback",
+            ]
+        );
+        for (pending_id, notice) in [&approved, &rejected, &escalated, &withdrawn, &timed_out]
+            .into_iter()
+            .zip(&delivered)
+        {
+            assert_eq!(&notice.pending_id, pending_id);
+            assert_eq!(
+                owner.gating_request_standing(pending_id),
+                GatingRequestStanding::Ended {
+                    notice: notice.clone(),
+                    // The request named no approver, so whoever approved it
+                    // was eligible; no other end is an approval.
+                    approval: notice
+                        .approved
+                        .then_some(GatingRecordedApproval::AsRequested),
+                },
+                "{}",
+                notice.cause
+            );
+        }
+        assert_eq!(
+            delivered[2].next_pending_id.as_deref(),
+            Some(successor.as_str())
+        );
+        assert_eq!(
+            notices.delivered(),
+            delivered,
+            "the read delivers no notice"
+        );
+
+        // What the audit shows of who approved, against the approver the
+        // row of the request's creation names. The owner refuses a decision
+        // made as another approver, so the rows are changed by hand here.
+        let approval_on_record =
+            |owner: &MetaRuntimeHandle| match owner.gating_request_standing(&approved) {
+                GatingRequestStanding::Ended { approval, .. } => approval,
+                other => panic!("the approved request ended: {other:?}"),
+            };
+        let created = owner
+            .gating_audit
+            .iter()
+            .position(|entry| {
+                entry.event_type == "pending_created"
+                    && entry.pending_id.as_deref() == Some(approved.as_str())
+            })
+            .expect("the audit holds the row of the request's creation");
+        owner.gating_audit[created].detail["requested_approver"] = serde_json::json!("operator");
+        assert_eq!(
+            approval_on_record(&owner),
+            Some(GatingRecordedApproval::AsRequested),
+            "approved as the approver the request named"
+        );
+        owner.gating_audit[created].detail["requested_approver"] =
+            serde_json::json!("second-approver");
+        assert_eq!(
+            approval_on_record(&owner),
+            Some(GatingRecordedApproval::NotAsRequested)
+        );
+        // A row of an approval that does not say who made it is nobody's
+        // approval, whether the request named an approver or none.
+        let decided = owner
+            .gating_audit
+            .iter()
+            .position(|entry| {
+                entry.event_type == "approval_decided"
+                    && entry.pending_id.as_deref() == Some(approved.as_str())
+            })
+            .expect("the audit holds the row of the approval");
+        let approver = owner.gating_audit[decided]
+            .detail
+            .as_object_mut()
+            .expect("the row of an approval carries its detail")
+            .remove("approver_id");
+        assert_eq!(approver, Some(serde_json::json!("operator")));
+        assert_eq!(
+            approval_on_record(&owner),
+            Some(GatingRecordedApproval::ApproverNotOnRecord),
+            "of a request that named an approver"
+        );
+        owner.gating_audit[created].detail["requested_approver"] = Value::Null;
+        assert_eq!(
+            approval_on_record(&owner),
+            Some(GatingRecordedApproval::ApproverNotOnRecord),
+            "of a request that named none"
+        );
+        // An empty or blank approver id names nobody either. The host
+        // door of an earlier release took one; no door takes one now.
+        for blank in ["", "  "] {
+            owner.gating_audit[decided].detail["approver_id"] = serde_json::json!(blank);
+            assert_eq!(
+                approval_on_record(&owner),
+                Some(GatingRecordedApproval::ApproverNotOnRecord),
+                "an approver id of {blank:?}"
+            );
+        }
+        owner.gating_audit.remove(created);
+        assert_eq!(
+            approval_on_record(&owner),
+            Some(GatingRecordedApproval::RequestNotOnRecord)
+        );
+    }
+
+    /// A request ends once, and its first end is its end. The owner
+    /// refuses a decision or a withdrawal of a request that has ended, so
+    /// its audit holds one end of each request; an audit that holds a
+    /// second (written by hand here) is read by the first. An approval the
+    /// audit holds after a timeout of the same request is no approval of
+    /// it: the standing is the timeout.
+    #[test]
+    fn the_standing_of_a_request_is_its_first_end() {
+        let mut owner = owner();
+        let pending_id = owner
+            .evaluate_gating_action(r3())
+            .pending_id
+            .expect("pends");
+        owner
+            .decide_gating_action(GatingDecideRequest {
+                pending_id: pending_id.clone(),
+                approver_id: "operator".to_string(),
+                decision: GatingDecision::Approve,
+                reason: None,
+            })
+            .expect("approves");
+        let approved = owner
+            .gating_audit
+            .iter()
+            .position(|entry| {
+                entry.event_type == "approval_decided"
+                    && entry.pending_id.as_deref() == Some(pending_id.as_str())
+            })
+            .expect("the audit holds the approval");
+        let mut timed_out = owner.gating_audit[approved].clone();
+        timed_out.audit_id = owner.mint_gating_id("audit").expect("an audit id");
+        timed_out.event_type = "timeout_fallback".to_string();
+        timed_out.outcome = GatingOutcome::SafeDraft;
+        timed_out.detail = serde_json::json!({
+            "fallback": "safe_draft",
+            "reason": "approval_timeout",
+            "origin": null,
+        });
+        let action_id = timed_out.action_id.clone();
+        owner.gating_audit.insert(approved, timed_out);
+
+        let standing = owner.gating_request_standing(&pending_id);
+        assert_eq!(
+            standing,
+            GatingRequestStanding::Ended {
+                notice: GatingResolutionNotice {
+                    pending_id,
+                    action_id,
+                    approved: false,
+                    next_pending_id: None,
+                    cause: "timeout_fallback".to_string(),
+                },
+                approval: None,
+            },
+            "the timeout, which the audit holds first, is the request's end"
+        );
+    }
+
+    /// A decision names who makes it. The host door refuses a decision
+    /// under an empty or blank approver id, as the stdio door does: nothing
+    /// could say whose decision it was. The refusal leaves the request
+    /// pending and the audit as it was, and the same decision under an
+    /// approver id is taken.
+    #[test]
+    fn the_host_door_refuses_a_decision_under_an_empty_approver_id() {
+        let mut owner = owner();
+        let pending_id = owner
+            .evaluate_gating_action(r3())
+            .pending_id
+            .expect("pends");
+        let rows_before = owner.gating_audit.len();
+        for (approver_id, decision) in [
+            ("", GatingDecision::Approve),
+            ("  ", GatingDecision::Approve),
+            ("", GatingDecision::Reject),
+        ] {
+            assert_eq!(
+                owner.decide_gating_action(GatingDecideRequest {
+                    pending_id: pending_id.clone(),
+                    approver_id: approver_id.to_string(),
+                    decision,
+                    reason: None,
+                }),
+                Err(GatingDecideError::EmptyPrincipal),
+                "an approver id of {approver_id:?}"
+            );
+            assert!(
+                owner.gating_pending.contains_key(&pending_id),
+                "the request stays pending"
+            );
+            assert_eq!(
+                owner.gating_audit.len(),
+                rows_before,
+                "a refusal records nothing"
+            );
+        }
+        let decided = owner
+            .decide_gating_action(GatingDecideRequest {
+                pending_id: pending_id.clone(),
+                approver_id: "operator".to_string(),
+                decision: GatingDecision::Approve,
+                reason: None,
+            })
+            .expect("a decision under an approver id is taken");
+        assert_eq!(decided.approver_id, "operator");
+        assert!(!owner.gating_pending.contains_key(&pending_id));
     }
 
     #[test]
@@ -2785,6 +3423,131 @@ mod withdraw_tests {
             serde_json::to_value(&earlier).expect("written back"),
             serde_json::json!({ "identity": "alice" }),
             "written back as the default mob's alice"
+        );
+    }
+
+    /// The state an owner left with one request pending, its deadline
+    /// passed since.
+    fn state_with_a_request_past_its_deadline() -> (GatingStateSnapshot, String) {
+        let mut first = owner();
+        let pending_id = pend(&mut first);
+        let mut state = first.gating_state_snapshot();
+        for entry in &mut state.pending {
+            entry.deadline_at_ms = entry.created_at_ms;
+        }
+        (state, pending_id)
+    }
+
+    /// A frozen owner holds the state it is restored from and changes none
+    /// of it. A request past its deadline stays pending in its reads, with
+    /// no timeout row. An evaluation answers a safe draft and is recorded
+    /// nowhere. A decision and a withdrawal are refused and leave the
+    /// request pending. No observer is told anything.
+    #[test]
+    fn a_frozen_owner_holds_the_restored_state_and_changes_none_of_it() {
+        let (state, pending_id) = state_with_a_request_past_its_deadline();
+        let mut frozen = owner();
+        let notices = Arc::new(Notices::default());
+        frozen.register_gating_resolution_observer(notices.clone());
+        frozen.freeze_gating();
+        frozen
+            .restore_gating_state(state.clone())
+            .expect("a frozen owner restores");
+        let shown = |frozen: &mut MetaRuntimeHandle| {
+            (
+                frozen.list_gating_pending(),
+                frozen.gating_audit_after(None).entries,
+                frozen.gating_audit_entries(512),
+            )
+        };
+        let as_restored = (
+            state.pending.clone(),
+            state.audit.clone(),
+            state.audit.clone(),
+        );
+        assert_eq!(shown(&mut frozen), as_restored);
+
+        let evaluated = frozen.evaluate_gating_action(r3());
+        assert_eq!(
+            (
+                evaluated.outcome,
+                evaluated.pending_id,
+                evaluated.action_id.as_str(),
+                evaluated.fallback_reason.as_deref()
+            ),
+            (GatingOutcome::SafeDraft, None, "", Some("candidate_launch"))
+        );
+        assert_eq!(
+            frozen.decide_gating_action(decide(&pending_id, GatingDecision::Approve)),
+            Err(GatingDecideError::IdsUnavailable(
+                GatingIdUnavailable::EpochUnavailable
+            ))
+        );
+        assert_eq!(
+            frozen.withdraw_gating_action(withdraw(&pending_id, None)),
+            Err(GatingWithdrawError::IdsUnavailable(
+                GatingIdUnavailable::EpochUnavailable
+            ))
+        );
+
+        assert_eq!(shown(&mut frozen), as_restored);
+        let exported = frozen.gating_state_snapshot();
+        assert_eq!(
+            (exported.pending, exported.audit, exported.next_sequence),
+            (state.pending, state.audit, 0),
+            "a frozen owner's export holds what it was restored from, and no id of its own"
+        );
+        assert!(
+            notices.0.lock().unwrap().is_empty(),
+            "a frozen owner tells no observer anything"
+        );
+    }
+
+    /// Control: an owner that is not frozen resolves the same state at its
+    /// restore, as before. The request is no longer pending, the audit holds
+    /// its one timeout, and the observer registered by then is told.
+    #[test]
+    fn an_owner_that_is_not_frozen_resolves_a_restored_request_past_its_deadline() {
+        let (state, pending_id) = state_with_a_request_past_its_deadline();
+        let mut live = owner();
+        let notices = Arc::new(Notices::default());
+        live.register_gating_resolution_observer(notices.clone());
+        live.restore_gating_state(state).expect("restores");
+        assert!(live.list_gating_pending().is_empty());
+        let timeouts = live
+            .gating_audit_after(None)
+            .entries
+            .into_iter()
+            .filter(|entry| {
+                entry.event_type == "timeout_fallback"
+                    && entry.pending_id.as_deref() == Some(pending_id.as_str())
+            })
+            .count();
+        assert_eq!(timeouts, 1);
+        assert_eq!(
+            notices.0.lock().unwrap().clone(),
+            vec![(pending_id, false, "timeout_fallback".to_string())]
+        );
+    }
+
+    /// The timeout an owner applies as it restores is told to the observer
+    /// that registers after the restore. A launch restores its gating state
+    /// before any observer exists, so the notice of a request that timed
+    /// out while no launch ran is held for the first observer, which is
+    /// told with the owner's next notices.
+    #[test]
+    fn a_timeout_applied_at_restore_is_told_to_the_observer_that_registers_after_it() {
+        let (state, pending_id) = state_with_a_request_past_its_deadline();
+        let mut live = owner();
+        live.restore_gating_state(state).expect("restores");
+        assert!(live.list_gating_pending().is_empty());
+        let notices = Arc::new(Notices::default());
+        live.register_gating_resolution_observer(notices.clone());
+        // The owner's next operation carries the notice it held.
+        let _ = live.list_gating_pending();
+        assert_eq!(
+            notices.0.lock().unwrap().clone(),
+            vec![(pending_id, false, "timeout_fallback".to_string())]
         );
     }
 }

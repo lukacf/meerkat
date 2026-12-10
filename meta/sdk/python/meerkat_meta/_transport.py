@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import CancelledError as FutureCancelledError
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from dataclasses import dataclass
+import inspect
 import json
 import logging
 import math
@@ -17,6 +19,7 @@ from uuid import uuid4
 import weakref
 
 from .errors import GatewayChildEndedError, TransportError, TransportReaderFailedError
+from .host_tool_call import _CURRENT_HOST_TOOL_CALL, HostToolCall, HostToolCallCut
 
 _log = logging.getLogger("meerkat_meta")
 _CURRENT_TRANSPORT = object()
@@ -26,6 +29,13 @@ _CURRENT_TRANSPORT = object()
 # completion margin before cancellation; the stock Rust gateway owns the
 # final 130-second wire deadline.
 _PROVIDER_CALLBACK_COMPLETION_SECONDS = 125.0
+
+# A host tool call (`callback/call_tool`) has a limit of its own, which the
+# gateway owns: it stops waiting there and says so with this notification,
+# naming the call's id, the reason and the bound. The wait above is then the
+# backstop under a gateway that sends none.
+_HOST_TOOL_CALL_METHOD = "callback/call_tool"
+_HOST_TOOL_CALL_CUT_METHOD = "callback/call_tool/cut"
 
 # The shutdown wait when no valid horizon was advertised. The stock gateway
 # advertises its own stdio_shutdown_horizon_ms (432_000 ms in 0.9.5) in its
@@ -59,6 +69,57 @@ _INIT_PROGRESS_METHOD = "meta/init_progress"
 _INIT_SETTLED_METHOD = "meta/init_settled"
 
 
+@dataclass(frozen=True)
+class InitProgress:
+    """One startup phase the gateway entered while ``meta/init`` runs.
+
+    ``init_id`` names the init the phase belongs to and ``phase`` is the
+    gateway's own name for it, both exactly as ``meta/init_progress`` carried
+    them. The gateway names ``storage``, ``owner_publication``, ``prepare``,
+    ``roster``, ``register_owners``, ``activate``, ``restore``, ``schedules``,
+    ``serve`` and ``cleanup`` today; a later gateway may name more, so treat a
+    name you do not know as one more phase.
+    """
+
+    init_id: str
+    phase: str
+
+
+def checked_init_progress_handler(
+    handler: Callable[[InitProgress], None] | None,
+) -> Callable[[InitProgress], None] | None:
+    """Return ``handler`` if it can observe init progress, else refuse it.
+
+    ``None`` means no observer. A coroutine function is refused, and so is an
+    object whose own ``__call__`` is one: the handler is called and its
+    return value ignored, so nothing would await it. A plain function that
+    returns a coroutine cannot be told apart here; the call that hands it a
+    phase says so (``InitWatch.observe_progress``).
+    """
+    if handler is None:
+        return None
+    if not callable(handler):
+        raise TypeError(
+            f"on_init_progress takes a function or None, got {type(handler).__name__}"
+        )
+    if inspect.iscoroutinefunction(handler) or inspect.iscoroutinefunction(
+        getattr(type(handler), "__call__", None)
+    ):
+        raise TypeError(
+            "on_init_progress takes a plain function: nothing awaits a coroutine function"
+        )
+    return handler
+
+
+@dataclass
+class _InFlightHostToolCall:
+    """One host tool call whose handler is at work: the call the handler
+    was given, and the future of the handler's result."""
+
+    call: HostToolCall
+    future: Any
+
+
 class InitWatch:
     """Correlates one accepted-then-settled ``meta/init``.
 
@@ -71,10 +132,57 @@ class InitWatch:
 
     def __init__(self, init_id: str, loop: asyncio.AbstractEventLoop):
         self.init_id = init_id
-        #: The last ``meta/init_progress`` phase seen, for diagnostics.
+        #: The last ``meta/init_progress`` phase seen, for diagnostics. With
+        #: an observer it is the last phase handed to it.
         self.last_phase: str | None = None
         self._loop = loop
         self._settlement: asyncio.Future[dict[str, Any]] = loop.create_future()
+        # The host's observer of progress, and whether this watch still hands
+        # phases to it: it stops when the watch is retired. Typed by what it
+        # may hand back, which is looked at (a coroutine nobody would await).
+        self._progress_handler: Callable[[InitProgress], object] | None = None
+        self._observing = True
+
+    def observe_progress(self, handler: Callable[[InitProgress], None] | None) -> None:
+        """Hand each later ``meta/init_progress`` phase to ``handler``.
+
+        The handler is called on the watch's loop, in the gateway's order,
+        and only until the watch is closed. It observes: its return value is
+        ignored, and an exception it raises is logged and dropped. A
+        coroutine it returns unstarted would never run: it is closed, and a
+        warning says so. With a handler, ``last_phase`` is recorded in the
+        same loop step that hands the phase over, so an error raised on that
+        loop names exactly the last phase the handler was given.
+        """
+        self._progress_handler = checked_init_progress_handler(handler)
+
+    def _notify_progress(self, progress: InitProgress) -> None:
+        handler = self._progress_handler
+        if handler is None or not self._observing:
+            return
+        self.last_phase = progress.phase
+        try:
+            returned = handler(progress)
+        except Exception:
+            _log.warning(
+                "init progress handler failed for phase %r; the init continues",
+                progress.phase,
+                exc_info=True,
+            )
+            return
+        if (
+            inspect.iscoroutine(returned)
+            and inspect.getcoroutinestate(returned) == inspect.CORO_CREATED
+        ):
+            # Nothing awaits what the handler returns. Closed here, the
+            # coroutine is not reported by Python as never awaited once it is
+            # collected: this warning names the phase instead.
+            returned.close()
+            _log.warning(
+                "init progress handler returned a coroutine for phase %r; nothing "
+                "awaits it, so it was closed without running; the init continues",
+                progress.phase,
+            )
 
     def _resolve(self, settle: Callable[[asyncio.Future[dict[str, Any]]], None]) -> None:
         def apply() -> None:
@@ -91,7 +199,22 @@ class InitWatch:
         if method == _INIT_PROGRESS_METHOD:
             phase = params.get("phase")
             if isinstance(phase, str):
-                self.last_phase = phase
+                if self._progress_handler is None:
+                    self.last_phase = phase
+                    return
+                # Queued on the host loop like the settlement, so the handler
+                # sees every phase, in order, before the wait for the
+                # settlement ends. The phase is recorded there, with the
+                # hand-over, and not here on the reader thread: an error
+                # composed on the loop between the two would otherwise name a
+                # phase the handler never got.
+                try:
+                    self._loop.call_soon_threadsafe(
+                        self._notify_progress, InitProgress(self.init_id, phase)
+                    )
+                except RuntimeError:
+                    # The host loop is closed; nobody observes any more.
+                    self.last_phase = phase
         elif method == _INIT_SETTLED_METHOD:
             self._resolve(lambda future: future.set_result(params))
 
@@ -101,8 +224,10 @@ class InitWatch:
     async def settlement(self, deadline: float | None = None) -> dict[str, Any]:
         """Wait for ``meta/init_settled``. ``deadline`` is the caller's own
         cap in seconds (``None``: wait until the gateway settles, exits, or
-        the reader fails); exceeding it raises ``asyncio.TimeoutError``.
-        Neither the deadline nor a cancelled caller ends the settlement."""
+        the reader fails); exceeding it raises ``asyncio.TimeoutError``,
+        unless the settlement is here by the time this loop notices the
+        deadline. Neither the deadline nor a cancelled caller ends the
+        settlement."""
         # asyncio.wait only watches the future. A cancelled shield detaches
         # from it instead, which left a later failure unretrieved (or, on
         # Python 3.14, reported as an exception in a shielded future) before
@@ -111,7 +236,16 @@ class InitWatch:
         if deadline is None:
             await waiting
         else:
-            await asyncio.wait_for(waiting, deadline)
+            try:
+                await asyncio.wait_for(waiting, deadline)
+            except asyncio.TimeoutError:
+                # The deadline is noticed on this loop. A loop that was busy
+                # while it passed (an init progress handler at work, say)
+                # notices it late, and the reader may have delivered the
+                # settlement meanwhile: an init that has settled is settled,
+                # not of unknown outcome.
+                if not self._settlement.done() or self._settlement.cancelled():
+                    raise
         return self._settlement.result()
 
     def _retire(self) -> None:
@@ -134,10 +268,14 @@ class InitWatch:
         except RuntimeError:
             # The loop is closed: no delivery runs any more, and asyncio never
             # reports a pending future. Read a failure already delivered.
+            self._observing = False
             if self._settlement.done() and not self._settlement.cancelled():
                 self._settlement.exception()
 
     def _drain(self) -> None:
+        # A phase still queued behind this point is not handed over: the
+        # caller has stopped waiting.
+        self._observing = False
         settlement = self._settlement
         if not settlement.done():
             settlement.cancel()
@@ -389,6 +527,11 @@ class PersistentTransport:
         self._supports_shutdown_handshake = False
         self._shutdown_horizon_seconds = _GATEWAY_SHUTDOWN_GRACE_SECONDS
         self._advertised_shutdown_horizon_ms: int | None = None
+        # The host tool call time limit the current gateway advertised.
+        self._advertised_host_tool_call_time_limit_ms: int | None = None
+        # The host tool calls whose handlers are at work, by callback id
+        # (protected by _pending_lock): a cut names one of them.
+        self._host_tool_calls: dict[str, _InFlightHostToolCall] = {}
         # What stops observed for the current child (``last_termination``).
         # The escalation and the shutdown answer belong to that child: a later
         # stop of the same child keeps them and never asks it twice.
@@ -623,6 +766,7 @@ class PersistentTransport:
             self._supports_shutdown_handshake = False
             self._shutdown_horizon_seconds = _GATEWAY_SHUTDOWN_GRACE_SECONDS
             self._advertised_shutdown_horizon_ms = None
+            self._advertised_host_tool_call_time_limit_ms = None
             # So do the stop record and progress: a new child starts without.
             self._last_termination = None
             self._attempted_escalation = "none"
@@ -861,6 +1005,11 @@ class PersistentTransport:
             if process is not self._process:
                 return
             handler, loop = self._callback_handler, self._loop
+        if msg.get("method") == _HOST_TOOL_CALL_CUT_METHOD and msg.get("id") is None:
+            # The gateway stopped waiting for one host tool call. This is
+            # the transport's to act on, whatever handler is registered.
+            self._cut_host_tool_call(msg.get("params"))
+            return
         if handler is None:
             method = msg.get("method")
             _log.warning(
@@ -930,20 +1079,91 @@ class PersistentTransport:
             )
         method = msg.get("method", "")
         params = msg.get("params", {})
+        callback_id = msg.get("id")
+        # A host tool call: its handler may ask for the call, and a cut by
+        # the gateway names it by this request's id.
+        call = (
+            HostToolCall._from_call_params(params)
+            if method == _HOST_TOOL_CALL_METHOD and callback_id is not None
+            else None
+        )
 
         async def invoke_current_handler():
             # Scheduling on the captured loop can outlive the child.
             # Check again before any host handler body starts.
             if process is not self._process:
                 return None
+            if call is not None:
+                _CURRENT_HOST_TOOL_CALL.set(call)
             return await handler(method, params)
 
         invocation = invoke_current_handler()
         try:
-            return asyncio.run_coroutine_threadsafe(invocation, loop)
+            scheduled = asyncio.run_coroutine_threadsafe(invocation, loop)
         except Exception as exc:  # noqa: BLE001 - answered as the callback's error
             invocation.close()
             return exc
+        if call is not None:
+            with self._pending_lock:
+                self._in_flight_host_tool_calls()[str(callback_id)] = _InFlightHostToolCall(
+                    call, scheduled
+                )
+        return scheduled
+
+    def _in_flight_host_tool_calls(self) -> dict[str, _InFlightHostToolCall]:
+        """The host tool calls whose handlers are at work, by callback id.
+        Read and written under ``_pending_lock``."""
+        table = getattr(self, "_host_tool_calls", None)
+        if table is None:
+            table = self._host_tool_calls = {}
+        return table
+
+    def _cut_host_tool_call(self, params: Any) -> None:
+        """The gateway stopped waiting for one host tool call: set the
+        call's cut, then cancel its handler. The agent has already been told
+        that the call timed out, so nothing is answered. A cut that names no
+        call in flight (it answered meanwhile) changes nothing."""
+        cut = HostToolCallCut.from_wire(params)
+        callback_id = params.get("callback_id") if isinstance(params, dict) else None
+        if cut is None or not isinstance(callback_id, str):
+            _log.warning("transport: ignoring a malformed %s", _HOST_TOOL_CALL_CUT_METHOD)
+            return
+        with self._pending_lock:
+            in_flight = self._in_flight_host_tool_calls().get(callback_id)
+            if in_flight is not None:
+                in_flight.call._set_cut(cut)
+        if in_flight is None:
+            _log.debug(
+                "transport: a cut names host tool call %s, which is not in flight",
+                callback_id,
+            )
+            return
+        in_flight.future.cancel()
+
+    def _end_host_tool_call(
+        self,
+        callback_id: Any,
+        scheduled: Any,
+        cut: HostToolCallCut | None = None,
+    ) -> HostToolCallCut | None:
+        """The wait for the result ``scheduled`` of one callback is over:
+        forget the host tool call it was, if it was one. With ``cut``,
+        record it first as the call's cut unless the call already has one.
+        Returns the call's cut.
+
+        Callback ids start again with every gateway process, so the entry
+        is this wait's own only while it still holds ``scheduled``."""
+        if callback_id is None:
+            return None
+        with self._pending_lock:
+            table = self._in_flight_host_tool_calls()
+            in_flight = table.get(str(callback_id))
+            if in_flight is None or in_flight.future is not scheduled:
+                return None
+            del table[str(callback_id)]
+            if cut is not None:
+                in_flight.call._set_cut(cut)
+            return in_flight.call.cut
 
     def _dispatch_callback(
         self, msg: dict, *, process=_CURRENT_TRANSPORT,
@@ -957,6 +1177,9 @@ class PersistentTransport:
         if loop is _CURRENT_TRANSPORT:
             loop = self._loop
         if process is not self._process:
+            # The child this callback came from is gone: its handler never
+            # starts, so the call it would have served is not in flight.
+            self._end_host_tool_call(msg.get("id"), scheduled)
             return
         if scheduled is _CURRENT_TRANSPORT:
             scheduled = self._hand_on_callback(
@@ -983,11 +1206,36 @@ class PersistentTransport:
                 # to provider execution. If the dedicated host deadline is
                 # exhausted, cancel the event-loop coroutine before Rust's
                 # 130-second wire deadline so a timed-out provider cannot
-                # continue toward a late authority commit unnoticed.
+                # continue toward a late authority commit unnoticed. A host
+                # tool call learns that this wait was the bound that ended
+                # it: its cut is set before its handler is cancelled.
+                self._end_host_tool_call(
+                    callback_id,
+                    scheduled,
+                    HostToolCallCut(
+                        reason=HostToolCallCut.HOST_COMPLETION_DEADLINE,
+                        limit_ms=int(_PROVIDER_CALLBACK_COMPLETION_SECONDS * 1000),
+                    ),
+                )
                 future.cancel()
                 raise TimeoutError(
                     "provider callback exceeded its 125s host completion deadline"
                 ) from exc
+            except FutureCancelledError:
+                cut = self._end_host_tool_call(callback_id, scheduled)
+                if cut is None:
+                    raise
+                # The gateway cut this host tool call and no longer waits
+                # for it: its handler was cancelled with the cut set, and
+                # an answer would reach nobody.
+                _log.warning(
+                    "host tool call cut by the gateway: tool=%s reason=%s limit_ms=%s; "
+                    "its handler was cancelled and no answer is sent",
+                    (msg.get("params") or {}).get("tool"),
+                    cut.reason,
+                    cut.limit_ms,
+                )
+                return
             # Notifications (no id) are fire-and-forget — no response sent
             if callback_id is None:
                 return
@@ -1032,6 +1280,9 @@ class PersistentTransport:
                 self._write_line(error_response, callback_response=True, process=process)
             except Exception:
                 _log.error("failed to send callback error response for id=%s", callback_id)
+        finally:
+            # Whatever ended the wait, the call is no longer in flight.
+            self._end_host_tool_call(callback_id, scheduled)
 
     def _write_line(
         self, obj: dict, *, callback_response: bool = False,
@@ -1101,11 +1352,25 @@ class PersistentTransport:
                 ):
                     shutdown_horizon = horizon_ms / 1000.0
                     advertised_horizon_ms = horizon_ms
+            # What the gateway says it waits for the answer to one host
+            # tool call; a gateway that does not say leaves it unknown.
+            host_tool_call_time_limit_ms = (
+                result.get("host_tool_call_time_limit_ms") if isinstance(result, dict) else None
+            )
+            if (
+                isinstance(host_tool_call_time_limit_ms, bool)
+                or not isinstance(host_tool_call_time_limit_ms, int)
+                or host_tool_call_time_limit_ms <= 0
+            ):
+                host_tool_call_time_limit_ms = None
             with self._pending_lock:
                 if process is self._process:
                     self._supports_shutdown_handshake = supports_shutdown_handshake
                     self._shutdown_horizon_seconds = shutdown_horizon
                     self._advertised_shutdown_horizon_ms = advertised_horizon_ms
+                    self._advertised_host_tool_call_time_limit_ms = (
+                        host_tool_call_time_limit_ms
+                    )
         return response
 
     def _send_sync_running(
@@ -1522,6 +1787,18 @@ class PersistentTransport:
         an earlier one's value.
         """
         return getattr(self, "_advertised_shutdown_horizon_ms", None)
+
+    @property
+    def advertised_host_tool_call_time_limit_ms(self) -> int | None:
+        """The host tool call time limit the current gateway advertised.
+
+        Milliseconds, from the ``host_tool_call_time_limit_ms`` of the
+        ``meta/init`` answer: how long the gateway waits for the answer to
+        one ``callback/call_tool`` before it cuts the call. ``None`` before
+        that ``meta/init`` and for a gateway that advertises none. A new
+        process never inherits an earlier one's value.
+        """
+        return getattr(self, "_advertised_host_tool_call_time_limit_ms", None)
 
     @property
     def child_ended(self) -> GatewayChildEndedError | None:

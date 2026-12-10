@@ -838,9 +838,13 @@ elif name == "reusable-tag-repository-restore":
     replace_once(
         "      # This job mints OIDC tokens: no lane restores a Bazel repository\n"
         "      # cache entry another run saved.\n"
-        '      repository_cache: "false"\n',
+        "      repository_cache: ${{ 'false' }}\n",
         "",
     )
+elif name == "reusable-tag-repository-restore-expression":
+    # The same call with an expression whose value is 'restore': the check
+    # reads the value of the expression, not the presence of one.
+    replace_once("      repository_cache: ${{ 'false' }}\n", "      repository_cache: ${{ 'restore' }}\n")
 elif name == "reusable-tag-unreadable":
     # A reusable workflow the check cannot read, called on a tag.
     replace_once(
@@ -1448,6 +1452,9 @@ expect_fail_named cache-buildbuddy-repository-restore "${TEST_ROOT}/cache-buildb
 mutate reusable-tag-repository-restore "${TEST_ROOT}/reusable-tag-repository-restore.yml"
 expect_fail_named reusable-tag-repository-restore "${TEST_ROOT}/reusable-tag-repository-restore.yml" \
   "job \`release_validate_buildbuddy_full\` (through buildbuddy.yml job \`prebuild-submit\` in \`.github/actions/run-buildbuddy-ci-lane-batch\` > \`.github/actions/setup-buildbuddy-ci\`) restores \`buildbuddy-bazel-repository-*-*\` on a tag push; a release job restores no cache" release-caches
+mutate reusable-tag-repository-restore-expression "${TEST_ROOT}/reusable-tag-repository-restore-expression.yml"
+expect_fail_named reusable-tag-repository-restore-expression "${TEST_ROOT}/reusable-tag-repository-restore-expression.yml" \
+  "job \`release_validate_buildbuddy_full\` (through buildbuddy.yml job \`prebuild-submit\` in \`.github/actions/run-buildbuddy-ci-lane-batch\` > \`.github/actions/setup-buildbuddy-ci\`) restores \`buildbuddy-bazel-repository-*-*\` on a tag push; a release job restores no cache" release-caches
 mutate reusable-tag-unreadable "${TEST_ROOT}/reusable-tag-unreadable.yml"
 expect_fail_named reusable-tag-unreadable "${TEST_ROOT}/reusable-tag-unreadable.yml" \
   "job \`release_validate_buildbuddy_full\` calls a reusable workflow on a tag that this check cannot read" release-caches
@@ -1865,6 +1872,20 @@ fi
 if ! memory_limited_log="$("$PYTHON" "${REPO_ROOT}/scripts/test_run_memory_limited.py" 2>&1)"; then
   fail "scripts/run-memory-limited does not keep the contract scripts/test_run_memory_limited.py requires" \
     "${memory_limited_log}"
+fi
+
+# 9. Meta's gateway build legs read the build's memory beside the build step.
+#    On the macOS legs scripts/sample-build-memory has nothing to read, so
+#    scripts/sample-build-memory-macos reads there (vm_stat, sysctl, ps, df).
+#    Its contract test runs here for the reason given under 7: a reading
+#    states what the machine says, the last reading counts swapped-out pages
+#    from where the sampler began, the summary names the extremes, a machine
+#    without those tools reads as zeros and fails nothing, and the sampler
+#    ends at once when it is stopped. No macOS and no network: stand-ins for
+#    the four tools on the PATH.
+if ! macos_sampler_log="$("$PYTHON" "${REPO_ROOT}/scripts/test_sample_build_memory_macos.py" 2>&1)"; then
+  fail "scripts/sample-build-memory-macos does not keep the contract scripts/test_sample_build_memory_macos.py requires" \
+    "${macos_sampler_log}"
 fi
 
 echo "release doctor workflow contract holds"

@@ -649,6 +649,8 @@ The positional argument is always a file path; inline payloads use `--json` (or 
 
 `rkat config patch` takes a JSON merge patch of the config, which is a JSON object. A patch that is not one (it would replace the whole config) and a patch that names a top-level key the config does not hold are refused, and nothing is written. A `null` for such a key is still applied: it removes a stale key from the document. One limit stands: `rkat config patch` reads its JSON into a value in which the last of a repeated member is kept, so a patch that names a member twice is not refused here, and the last one is applied.
 
+Both writes are refused, and nothing is written, while the config they would store holds a skill resource declaration (`skills.resources`) that is wrong without a look at the file system, whether or not the write states it: the check reads the whole config the write would store. The refusal prints the declaration's configuration key and a reason code; take the declaration out, with a write or by hand, and writes go through again (see [Declaring resources in configuration](/guides/skills#declaring-resources-in-configuration)).
+
 `rkat config get` shows `<redacted>` in place of each stored secret value, in every format; the realm's document file holds the values. A document written back with `<redacted>` in a place keeps the value stored there (see [Secret values in config answers](/concepts/configuration#secret-values-in-config-answers)).
 
 Examples:
@@ -1058,6 +1060,11 @@ Multi-host notes:
   `rkat mob host --descriptor-out`; the 0600 descriptor carries a single-use
   bootstrap token, and the bind report (host id, authority epoch, capability
   record) prints as JSON.
+- `rkat mob revoke-host` works on a running and on a stopped mob. A completed
+  mob refuses it (`invalid state transition: Completed -> Running`) before
+  anything is recorded or sent. Free a completed mob's host by destroying the
+  mob, which revokes its bound hosts itself, or reset the mob and revoke the
+  host then.
 - `grant`, `revoke-grant`, and `grants` manage the closed control-scope set:
   `list`, `read_history`, `subscribe_events`, `send_command`, `cancel`,
   `retire`, `wire_topology`, `live`, `admin_host`, and `admin_grants`.

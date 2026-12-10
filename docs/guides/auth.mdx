@@ -506,10 +506,10 @@ the account reads the source).
 and the same token works once GitHub answers again. Like
 `credential_store_unavailable` and `credential_access_pending`, it is a kind
 that clears on its own (`AuthErrorKind::clears_on_its_own`): a mob member
-whose session its first wake creates stays dormant through it, its waking
-caller gets the retryable `resume_gate_unavailable`, and a later delivery
-wakes it again. A provider authentication failure of any other kind breaks
-such a member.
+whose session a wake creates, or rebuilds from its stored session, stays
+dormant through it, its waking caller gets the retryable
+`resume_gate_unavailable`, and a later delivery wakes it again. A provider
+authentication failure of any other kind breaks such a member.
 
 Which token value was refused or logged out is remembered only in the
 process's memory, by the account's AuthMachine lease. A restart, or any other
@@ -1151,12 +1151,24 @@ build.runtime_build_mode = RuntimeBuildMode::SessionOwned(bindings);
 let agent = factory.build_agent(build, &config).await?;
 ```
 
-For a keyring-preferred desktop, enable Meerkat's `native-keyring` feature and
-replace `default_auto()` with `default_keyring_auto()`. That profile preserves
-an existing CLI file credential as the per-key authority, but a brand-new key
-is written to the OS keyring. Use the same keyring-aware backend in every
-process that must see desktop-first credentials; the stock CLI intentionally
-uses the file profile to avoid surprise OS keychain prompts.
+Every stock surface uses the file profile, on every platform, so that no run
+meets a surprise OS keychain prompt: the OS keychain is an opt-in for hosts
+that build it in. For a keyring-preferred desktop, enable Meerkat's
+`native-keyring` feature and replace `default_auto()` with
+`default_keyring_auto()`. Where the keychain answers, that profile keeps an
+existing CLI file credential as the per-key authority, and a brand-new key is
+written to the OS keyring. Use the same keyring-aware backend in every process
+that must see desktop-first credentials.
+
+On Linux the keyring-aware store keeps its entries in the kernel keyring,
+which it reaches through the session keyring of its process. A process that
+cannot use its session keyring gets the store's error from every load, save
+and clear (`keyring credential store failed: ...`), for a credential the file
+store holds too: the keychain is asked first, and one that cannot be reached
+is not read as an absent one. That is the case where the session keyring was
+revoked, as it can be for a long-running background process on a headless
+host. After such a failure `status` reports the credential as `unavailable`.
+Keep such a host on the file profile.
 
 Every token-store load, save and clear states its access: `Status`,
 `Unattended` (provider setup, request preparation, refresh) or `Interactive`
@@ -1177,7 +1189,9 @@ Every token-store load, save and clear states its access: `Status`,
 - A denial (`credential_access_denied`) is not retried until an interactive
   login, save or clear succeeds. A denial, a refused interaction or a locked,
   read-only or otherwise inaccessible keychain never falls back to the file
-  store; only a platform report that there is no credential store does.
+  store. Only a platform report that there is no credential store does, and
+  only Windows makes one (a logon session with no credential store): on macOS
+  and Linux no keychain answer selects the file store.
 - Auth errors carry the same four kinds as their `reason`:
   `credential_access_denied`, `credential_interaction_required`,
   `credential_access_pending` and `credential_store_unavailable`.

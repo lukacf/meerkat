@@ -9,13 +9,16 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Iterable, Mapping, Sequence
 
 from .agent_builder import _check_schedule_fire_registration
-from ._transport import PersistentTransport
+from ._transport import InitProgress, PersistentTransport, checked_init_progress_handler
 from .errors import GatewayStartupCleanupError, GatewayTransportConflictError, RpcError
 from .identity_first_models import IdentityBootstrapMode, RoleMigrationDeclaration
 from .live import ExperimentalLiveGatewayConfig, OpenAiLiveGatewayConfig
 from .models import AuthBindingRef, NativeRealm, ToolArtifactRef
 
 _log = logging.getLogger("meerkat_meta")
+
+# The shortest console log retention a gateway takes: one hour.
+CONSOLE_LOG_MIN_RETENTION_MS = 60 * 60 * 1_000
 
 if TYPE_CHECKING:
     # Named by the annotation of `MetaBuilder.build`, which imports it when
@@ -36,6 +39,7 @@ class MetaBuilderConfig:
     runtime_store: Any | None = None
     console_read_only: bool | None = None
     console_list_nested_mobs: bool | None = None
+    console_log_retention_ms: int | None = None
     console_fetch_timeout_ms: int | None = None
     console_require_app_auth: bool | None = None
     console_config_path: str | None = None
@@ -102,6 +106,10 @@ class MetaBuilderConfig:
     experimental_live_config: ExperimentalLiveGatewayConfig | None = None
     openai_live_config: OpenAiLiveGatewayConfig | None = None
     console_voice_config: OpenAiLiveGatewayConfig | None = None
+    # Observer of the gateway's startup phases (``on_init_progress()``): a
+    # plain function given one InitProgress per meta/init_progress line.
+    # None observes nothing. Last, so that it moves no earlier field's place.
+    init_progress_handler: Callable[[InitProgress], None] | None = None
 
 
 class MetaBuilder:
@@ -689,6 +697,15 @@ class MetaBuilder:
         agent is listed, not a boundary between tenants, and it takes effect
         at an agent's next new session. The gateway refuses the start when a
         listed name is no profile of the launch mob.
+
+        ``distiller`` and ``steward`` each take a ``guidance`` text: what
+        belongs in agent memory in this deployment and what belongs in
+        another system the deployment has (an order system, a wiki, a ticket
+        tracker). It is the last section of the stage's prompt. It holds at
+        most 4096 bytes of UTF-8; the gateway refuses a longer one whole at
+        init, and an empty one or one that is no string. A stage without
+        the key sends the prompt it always sent. A run under guidance names
+        it by a ``sha256:`` version of the text.
         """
         if kwargs:
             if config is not True:
@@ -824,6 +841,7 @@ class MetaBuilder:
                     set(distiller)
                     - {
                         "enabled",
+                        "guidance",
                         "runs_per_hour",
                         "runsPerHour",
                         "min_interactions",
@@ -842,10 +860,14 @@ class MetaBuilder:
                 distiller_wire: dict[str, Any] = {}
                 if "enabled" in distiller:
                     distiller_wire["enabled"] = distiller["enabled"]
-                if "max_output_tokens" in distiller:
-                    distiller_wire["max_output_tokens"] = distiller["max_output_tokens"]
-                elif "maxOutputTokens" in distiller:
-                    distiller_wire["max_output_tokens"] = distiller["maxOutputTokens"]
+                # What belongs in agent memory in this deployment and what
+                # belongs elsewhere, as the last section of the stage's
+                # prompt. Forwarded as given: the gateway validates it.
+                if "guidance" in distiller:
+                    distiller_wire["guidance"] = distiller["guidance"]
+                ceiling = _stage_max_output_tokens(distiller, "distiller")
+                if ceiling is not _ABSENT:
+                    distiller_wire["max_output_tokens"] = ceiling
                 if "runs_per_hour" in distiller:
                     distiller_wire["runs_per_hour"] = distiller["runs_per_hour"]
                 elif "runsPerHour" in distiller:
@@ -867,6 +889,7 @@ class MetaBuilder:
                     - {
                         "enabled",
                         "cadence",
+                        "guidance",
                         "model",
                         "per_mob",
                         "perMob",
@@ -878,6 +901,8 @@ class MetaBuilder:
                         "maxOutputTokens",
                         "write_scopes",
                         "writeScopes",
+                        "promotion_gate",
+                        "promotionGate",
                     }
                 )
                 if unknown:
@@ -890,6 +915,10 @@ class MetaBuilder:
                     steward_wire["enabled"] = steward["enabled"]
                 if "cadence" in steward:
                     steward_wire["cadence"] = steward["cadence"]
+                # As the distiller's: the last section of the two prompts
+                # of a dream that decide what memory keeps.
+                if "guidance" in steward:
+                    steward_wire["guidance"] = steward["guidance"]
                 if "model" in steward:
                     steward_wire["model"] = steward["model"]
                 if "per_mob" in steward:
@@ -904,10 +933,9 @@ class MetaBuilder:
                 # reasoning-model steward committing zero ops with no
                 # reachable knob. A field the SDK will not forward is
                 # unreachable no matter what Rust does.
-                if "max_output_tokens" in steward:
-                    steward_wire["max_output_tokens"] = steward["max_output_tokens"]
-                elif "maxOutputTokens" in steward:
-                    steward_wire["max_output_tokens"] = steward["maxOutputTokens"]
+                ceiling = _stage_max_output_tokens(steward, "steward")
+                if ceiling is not _ABSENT:
+                    steward_wire["max_output_tokens"] = ceiling
                 if "min_signals" in steward:
                     steward_wire["min_signals"] = steward["min_signals"]
                 elif "minSignals" in steward:
@@ -919,6 +947,18 @@ class MetaBuilder:
                     steward_wire["write_scopes"] = steward["write_scopes"]
                 elif "writeScopes" in steward:
                     steward_wire["write_scopes"] = steward["writeScopes"]
+                # Who decides the steward's promotion gates and how long one
+                # stays open: the gate's `requested_approver` and
+                # `approval_timeout_ms`. The gateway validates both; a
+                # gateway older than the key refuses it.
+                if "promotion_gate" in steward:
+                    steward_wire["promotion_gate"] = _promotion_gate_wire(
+                        steward["promotion_gate"]
+                    )
+                elif "promotionGate" in steward:
+                    steward_wire["promotion_gate"] = _promotion_gate_wire(
+                        steward["promotionGate"]
+                    )
                 wire["steward"] = steward_wire
             else:
                 wire["steward"] = steward
@@ -951,10 +991,9 @@ class MetaBuilder:
                 hygienist_wire: dict[str, Any] = {}
                 if "enabled" in hygienist:
                     hygienist_wire["enabled"] = hygienist["enabled"]
-                if "max_output_tokens" in hygienist:
-                    hygienist_wire["max_output_tokens"] = hygienist["max_output_tokens"]
-                elif "maxOutputTokens" in hygienist:
-                    hygienist_wire["max_output_tokens"] = hygienist["maxOutputTokens"]
+                ceiling = _stage_max_output_tokens(hygienist, "hygienist")
+                if ceiling is not _ABSENT:
+                    hygienist_wire["max_output_tokens"] = ceiling
                 if "runs_per_day" in hygienist:
                     hygienist_wire["runs_per_day"] = hygienist["runs_per_day"]
                 elif "runsPerDay" in hygienist:
@@ -993,6 +1032,32 @@ class MetaBuilder:
         ``consoleListNestedMobs``.
         """
         self._config.console_list_nested_mobs = bool(listed)
+        return self
+
+    def console_log(self, *, retention_ms: int) -> MetaBuilder:
+        """Declare how long the console log keeps the frames retention removes.
+
+        Emitted as ``runtime_options.console_log = {"retention_ms": N}``, a
+        whole number of milliseconds, at least 3600000 (one hour). The
+        gateway then removes, at its start and every hour, the console log's
+        frames older than that from the old end of the log, and keeps the
+        frames a person looks back for however old they are: send records,
+        private replies, agent lifecycle records, app locators and the
+        record of each removal. Without this call nothing is sent and the
+        console log keeps every frame. A gateway older than the option
+        refuses the launch as an unsupported runtime option. Mirrors the
+        TypeScript builder's ``consoleLog``.
+        """
+        if isinstance(retention_ms, bool) or not isinstance(retention_ms, int):
+            raise ValueError(
+                "console_log retention_ms must be a whole number of milliseconds"
+            )
+        if retention_ms < CONSOLE_LOG_MIN_RETENTION_MS:
+            raise ValueError(
+                "console_log retention_ms must be at least "
+                f"{CONSOLE_LOG_MIN_RETENTION_MS} (one hour)"
+            )
+        self._config.console_log_retention_ms = retention_ms
         return self
 
     def console_auth_required(self, required: bool) -> MetaBuilder:
@@ -1191,7 +1256,10 @@ class MetaBuilder:
         exiting, or the reader failing. Set a deadline only when the host has
         its own startup budget: running out raises
         ``InitOutcomeUnknownError``, because the gateway may already have
-        changed native state, and the gateway is asked to shut down.
+        changed native state, and the gateway is asked to shut down. The
+        deadline is noticed on the event loop that runs ``connect()``: if
+        that loop is busy when it passes, an init that has settled by the
+        time the loop is free again is reported as it settled.
         """
         if seconds is not None and (
             isinstance(seconds, bool)
@@ -1201,6 +1269,48 @@ class MetaBuilder:
         ):
             raise ValueError("init_deadline must be a positive finite number of seconds or None")
         self._config.init_deadline = None if seconds is None else float(seconds)
+        return self
+
+    def on_init_progress(
+        self, handler: Callable[[InitProgress], None] | None
+    ) -> MetaBuilder:
+        """Observe the gateway's startup phases while ``connect()`` waits.
+
+        A gateway that accepted ``meta/init`` names each startup phase as it
+        enters it (``storage`` ... ``restore`` ... ``serve``, and ``cleanup``
+        before a failed settlement). ``handler`` is called once per phase
+        with an :class:`InitProgress` (``init_id`` and ``phase``, as the
+        gateway sent them), in the gateway's order, on the event loop that
+        runs ``connect()``. Every call happens before ``connect()`` returns
+        or raises, and none after it::
+
+            def started(progress: InitProgress) -> None:
+                print(f"gateway: {progress.phase}")
+
+            rt = await Meta.builder().mob("mob.toml").on_init_progress(started).build()
+
+        If the wait ends with ``InitOutcomeUnknownError``, the error's
+        ``last_phase`` is the last phase the handler was given.
+
+        The handler only observes. Its return value is ignored; an exception
+        it raises is logged as a warning and dropped, and the init goes on.
+        It must be a plain function: a coroutine function, or an object whose
+        ``__call__`` is one, is refused, since nothing would await it, and a
+        coroutine that a plain function returns is closed without running,
+        with a warning. ``None`` removes it. An older gateway that answers
+        ``meta/init`` with one final response sends no phases, so the handler
+        is never called.
+
+        Keep it short. The gateway asks for no answer to a progress line, so
+        it never waits for the handler itself. A handler that blocks does
+        hold up the event loop it runs on, which also runs the provider
+        callbacks the gateway makes during startup (one that arrives
+        meanwhile starts only when the handler returns, while the gateway's
+        bound on it keeps running) and notices ``init_deadline`` (a deadline
+        that passes meanwhile is noticed when the handler returns, and an
+        init that has settled by then is reported as it settled).
+        """
+        self._config.init_progress_handler = checked_init_progress_handler(handler)
         return self
 
     def modules(self, module_specs: list[dict[str, Any]]) -> MetaBuilder:
@@ -1590,6 +1700,60 @@ def _entry_present(path: Path) -> bool:
     except OSError:
         return True
     return True
+
+
+_ABSENT: Any = object()
+
+
+def _stage_max_output_tokens(stage: Mapping[str, Any], name: str) -> Any:
+    """The output-token ceiling of one agent memory stage, under either spelling.
+
+    A stage's options take ``max_output_tokens`` and ``maxOutputTokens``.
+    Both spellings with different values are refused: neither is the
+    caller's word more than the other. ``_ABSENT`` when neither is given.
+    """
+    snake = stage.get("max_output_tokens", _ABSENT)
+    camel = stage.get("maxOutputTokens", _ABSENT)
+    if snake is not _ABSENT and camel is not _ABSENT and snake != camel:
+        raise ValueError(
+            f"agent_memory {name} got max_output_tokens and maxOutputTokens "
+            "with different values; give one of them"
+        )
+    return snake if snake is not _ABSENT else camel
+
+
+def _promotion_gate_wire(gate: Any) -> Any:
+    """The gateway's form of the steward's ``promotion_gate`` option.
+
+    A mapping is sent with the gateway's key names; a key it does not know is
+    refused here. Any other value is sent as given: the gateway refuses it.
+    """
+    if not isinstance(gate, Mapping):
+        return gate
+    unknown = sorted(
+        set(gate)
+        - {
+            "requested_approver",
+            "requestedApprover",
+            "approval_timeout_ms",
+            "approvalTimeoutMs",
+        }
+    )
+    if unknown:
+        raise ValueError(
+            "agent_memory steward promotion_gate got unsupported option(s): "
+            + ", ".join(unknown)
+        )
+    wire: dict[str, Any] = {}
+    if "requested_approver" in gate:
+        wire["requested_approver"] = gate["requested_approver"]
+    elif "requestedApprover" in gate:
+        wire["requested_approver"] = gate["requestedApprover"]
+    if "approval_timeout_ms" in gate:
+        wire["approval_timeout_ms"] = gate["approval_timeout_ms"]
+    elif "approvalTimeoutMs" in gate:
+        wire["approval_timeout_ms"] = gate["approvalTimeoutMs"]
+    return wire
 
 
 class Meta:

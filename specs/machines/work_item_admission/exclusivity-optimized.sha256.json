@@ -1,0 +1,94 @@
+{
+  "version": 1,
+  "schema": "WorkItemAdmissionMachine",
+  "ci": {
+    "requested_profile": "ci",
+    "admission_profile": "ci",
+    "disposition": "optimized",
+    "model_sha256": "efa0995026314af17e4230e459d036db6cfe1f8b5d2d409c6234a2f5044f0a99",
+    "config_sha256": "7b55a0dab3ac6d8a088f9519efde14af6e11fd4631286fbf3ddb77f9ce72255c",
+    "incoming_companion_sha256": "c92cd4bf3027ff1b8d2beb9d50e47ee85c5b2a1ea5b2a656d173c43efe1178f7",
+    "output_companion_sha256": "5084521a003cfc5450b4707acf6e2b9a616a190fb8a7ea1e26d997c34785739b",
+    "admitted_transitions": {
+      "ClassifyAdmissionReplayKeyMismatchAbsent": [
+        "WorkAdmissionKeyRefValues",
+        "WorkAdmissionDigestRefValues"
+      ],
+      "ClassifyAdmissionReplayKeyMismatchAdmitted": [
+        "WorkAdmissionKeyRefValues",
+        "WorkAdmissionDigestRefValues"
+      ],
+      "ClassifyAdmissionReplayKeyMismatchUnkeyed": [
+        "WorkAdmissionKeyRefValues",
+        "WorkAdmissionDigestRefValues"
+      ]
+    },
+    "domain_recipes": {
+      "cfg:WorkAdmissionDigestRefValues": "{\"workadmissiondigestref_1\"}",
+      "cfg:WorkAdmissionKeyRefValues": "{\"workadmissionkeyref_1\"}",
+      "model:None": "[tag |-> \"none\", value |-> \"none\"]",
+      "model:OptionWorkAdmissionDigestRefValues": "{None} \\cup {Some(x) : x \\in WorkAdmissionDigestRefValues}",
+      "model:OptionWorkAdmissionKeyRefValues": "{None} \\cup {Some(x) : x \\in WorkAdmissionKeyRefValues}",
+      "model:Some(v)": "[tag |-> \"some\", value |-> v]"
+    },
+    "binding_orders": {
+      "ClassifyAdmissionReplayKeyMismatchAbsent": [
+        "requested_admission_key",
+        "requested_request_digest"
+      ],
+      "ClassifyAdmissionReplayKeyMismatchAdmitted": [
+        "requested_admission_key",
+        "requested_request_digest"
+      ],
+      "ClassifyAdmissionReplayKeyMismatchUnkeyed": [
+        "requested_admission_key",
+        "requested_request_digest"
+      ]
+    }
+  },
+  "deep": {
+    "requested_profile": "deep",
+    "admission_profile": "deep",
+    "disposition": "optimized",
+    "model_sha256": "efa0995026314af17e4230e459d036db6cfe1f8b5d2d409c6234a2f5044f0a99",
+    "config_sha256": "d7c6f155df3e8d96fec00dfd89392e69e006c38cf5120e3548edf780aaecb5a0",
+    "incoming_companion_sha256": "c92cd4bf3027ff1b8d2beb9d50e47ee85c5b2a1ea5b2a656d173c43efe1178f7",
+    "output_companion_sha256": "5084521a003cfc5450b4707acf6e2b9a616a190fb8a7ea1e26d997c34785739b",
+    "admitted_transitions": {
+      "ClassifyAdmissionReplayKeyMismatchAbsent": [
+        "WorkAdmissionKeyRefValues",
+        "WorkAdmissionDigestRefValues"
+      ],
+      "ClassifyAdmissionReplayKeyMismatchAdmitted": [
+        "WorkAdmissionKeyRefValues",
+        "WorkAdmissionDigestRefValues"
+      ],
+      "ClassifyAdmissionReplayKeyMismatchUnkeyed": [
+        "WorkAdmissionKeyRefValues",
+        "WorkAdmissionDigestRefValues"
+      ]
+    },
+    "domain_recipes": {
+      "cfg:WorkAdmissionDigestRefValues": "{\"workadmissiondigestref_1\", \"workadmissiondigestref_2\"}",
+      "cfg:WorkAdmissionKeyRefValues": "{\"workadmissionkeyref_1\", \"workadmissionkeyref_2\"}",
+      "model:None": "[tag |-> \"none\", value |-> \"none\"]",
+      "model:OptionWorkAdmissionDigestRefValues": "{None} \\cup {Some(x) : x \\in WorkAdmissionDigestRefValues}",
+      "model:OptionWorkAdmissionKeyRefValues": "{None} \\cup {Some(x) : x \\in WorkAdmissionKeyRefValues}",
+      "model:Some(v)": "[tag |-> \"some\", value |-> v]"
+    },
+    "binding_orders": {
+      "ClassifyAdmissionReplayKeyMismatchAbsent": [
+        "requested_admission_key",
+        "requested_request_digest"
+      ],
+      "ClassifyAdmissionReplayKeyMismatchAdmitted": [
+        "requested_admission_key",
+        "requested_request_digest"
+      ],
+      "ClassifyAdmissionReplayKeyMismatchUnkeyed": [
+        "requested_admission_key",
+        "requested_request_digest"
+      ]
+    }
+  }
+}

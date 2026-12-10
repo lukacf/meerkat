@@ -421,6 +421,14 @@ mod whole_blob_read_error_tests {
 /// counted attempts, never wall clock (issue #1104).
 const OBSERVATION_LOAD_ATTEMPTS: usize = 8;
 
+/// How many passes one resume preparation makes, the first included, while
+/// the session's durable authority moves under the body a pass reads:
+/// counted passes, never wall clock. A store-only write of the session
+/// commits once and is read by the next pass; a session written during
+/// every one of these is answered as changed authority
+/// ([`PreparedCommittedBoundaryResume::AuthorityChangedDuringMaterialization`]).
+const RESUME_PREPARATION_PASSES: usize = 4;
+
 /// Bound on the wait for a session's turn-finalization boundary before a
 /// tail settle that does not hold it: a strict read running a settle an
 /// observation deferred (`settle_deferred_ended_tail_for_strict_read`), and a
@@ -735,6 +743,11 @@ type EventProjectionFaultRegistry = Arc<Mutex<HashMap<SessionId, Arc<SessionErro
 /// gate, no later append for the same session can cross it.
 type EventProjectionGateRegistry = Arc<Mutex<HashMap<SessionId, Arc<Mutex<()>>>>>;
 
+/// How many events a service's projections left out of the durable log
+/// because the event store declined their rows. One count for the service:
+/// it has no entry per session to remove.
+type EventProjectionSkipCounter = Arc<std::sync::atomic::AtomicU64>;
+
 /// Lifecycle of one phase in a live session's durable event projection.
 ///
 /// Generation cutover waits for every registered phase (create-time and
@@ -829,6 +842,7 @@ struct CreateTimeEventProjection {
 struct CreateTimeEventProjectionLifecycle {
     projection_faults: EventProjectionFaultRegistry,
     projection_gates: EventProjectionGateRegistry,
+    projection_skips: EventProjectionSkipCounter,
     drain_registration: Option<(
         EventProjectionDrainRegistry,
         watch::Receiver<EventProjectionDrainState>,
@@ -982,6 +996,21 @@ async fn record_event_projection_fault(
     record_event_projection_fault_under_gate(faults, event_store, session_id, error).await;
 }
 
+/// Append one event of a session's stream to its durable log and project it,
+/// or leave it out: `Ok(None)` when the event store declines the row because
+/// its own readers could not read it back. An event left out latches no
+/// fault and records no halt; it is counted and reported in one warning that
+/// carries nothing of the row, and the stream goes on.
+///
+/// A declined copy of an interaction terminal is not left out. The store's
+/// exact append, which the terminal's publisher calls, declines no row, so a
+/// terminal that was published is then a stored row no reader reads back.
+/// The projection halts over such a log as it does for any failed append,
+/// with the store's typed answer as the fault it latches and records.
+///
+/// The store is asked only after an append has failed, so an event that is
+/// recorded costs what it cost before, plus the one scan of its row that the
+/// store's append makes.
 async fn append_and_project_event(
     event_store: &Arc<dyn EventStore>,
     projector: &Arc<SessionProjector>,
@@ -989,7 +1018,8 @@ async fn append_and_project_event(
     envelope: &meerkat_core::event::EventEnvelope<meerkat_core::event::AgentEvent>,
     projection_faults: &EventProjectionFaultRegistry,
     projection_gates: &EventProjectionGateRegistry,
-) -> Result<u64, SessionError> {
+    projection_skips: &EventProjectionSkipCounter,
+) -> Result<Option<u64>, SessionError> {
     let seq = {
         let gate = event_projection_gate(projection_gates, session_id).await;
         let _guard = gate.lock().await;
@@ -1002,6 +1032,48 @@ async fn append_and_project_event(
         {
             Ok(seq) => seq,
             Err(error) => {
+                // The store is asked for its typed answer; the append's error
+                // text decides nothing.
+                let error = match event_store.unreadable_row(session_id, envelope) {
+                    None => error,
+                    Some(unreadable)
+                        if crate::event_store::interaction_related_envelope_id(envelope)
+                            .is_none() =>
+                    {
+                        // A row the store declines is no hole in the log:
+                        // nothing of it was written, and the next event
+                        // takes its sequence.
+                        let skipped = projection_skips
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                            .saturating_add(1);
+                        tracing::warn!(
+                            session_id = %session_id,
+                            event_type = meerkat_core::event::agent_event_type(&envelope.payload),
+                            stream_seq = envelope.seq,
+                            reason = %unreadable,
+                            skipped_events = skipped,
+                            "the event store declined a row its readers could not read back; \
+                             the event is left out of the durable log and the projection goes on"
+                        );
+                        return Ok(None);
+                    }
+                    Some(unreadable) => {
+                        tracing::error!(
+                            session_id = %session_id,
+                            event_type = meerkat_core::event::agent_event_type(&envelope.payload),
+                            stream_seq = envelope.seq,
+                            reason = %unreadable,
+                            "the event store declined the projection's copy of an interaction \
+                             terminal whose row its readers could not read back; the projection \
+                             halts, and a terminal that its publisher wrote is in the durable \
+                             log as that publication wrote it"
+                        );
+                        // The fault and the halt marker carry the store's
+                        // typed answer, which holds nothing of the row,
+                        // whatever text the failed append returned.
+                        crate::event_store::EventStoreError::Serialization(unreadable.to_string())
+                    }
+                };
                 // The append failure and its absorbing latch are one critical
                 // section. No competing projector can append after the hole
                 // but before terminal publication.
@@ -1029,7 +1101,7 @@ async fn append_and_project_event(
         );
     }
 
-    Ok(seq)
+    Ok(Some(seq))
 }
 
 async fn project_session_event_stream(
@@ -1039,6 +1111,7 @@ async fn project_session_event_stream(
     mut stream: crate::ephemeral::LosslessEventProjectionStream,
     projection_faults: EventProjectionFaultRegistry,
     projection_gates: EventProjectionGateRegistry,
+    projection_skips: EventProjectionSkipCounter,
 ) {
     if let Some(cause) = event_projection_admission_fault(
         &projection_faults,
@@ -1096,6 +1169,7 @@ async fn project_session_event_stream(
             envelope.envelope(),
             &projection_faults,
             &projection_gates,
+            &projection_skips,
         )
         .await
         {
@@ -1136,6 +1210,7 @@ async fn flush_projected_events(
     pending: &mut Vec<meerkat_core::event::EventEnvelope<meerkat_core::event::AgentEvent>>,
     projection_faults: &EventProjectionFaultRegistry,
     projection_gates: &EventProjectionGateRegistry,
+    projection_skips: &EventProjectionSkipCounter,
 ) -> Result<(), SessionError> {
     for envelope in pending.drain(..) {
         append_and_project_event(
@@ -1145,6 +1220,7 @@ async fn flush_projected_events(
             &envelope,
             projection_faults,
             projection_gates,
+            projection_skips,
         )
         .await?;
     }
@@ -1166,6 +1242,7 @@ async fn project_create_time_events(
     let CreateTimeEventProjectionLifecycle {
         projection_faults,
         projection_gates,
+        projection_skips,
         drain_registration,
     } = lifecycle;
     let mut session_id = session_rx.borrow().clone();
@@ -1237,6 +1314,7 @@ async fn project_create_time_events(
                         &mut pending,
                         &projection_faults,
                         &projection_gates,
+                        &projection_skips,
                     )
                     .await
                     {
@@ -1299,6 +1377,7 @@ async fn project_create_time_events(
                         &mut pending,
                         &projection_faults,
                         &projection_gates,
+                        &projection_skips,
                     )
                     .await
                     {
@@ -1335,6 +1414,7 @@ async fn project_create_time_events(
             &mut pending,
             &projection_faults,
             &projection_gates,
+            &projection_skips,
         )
         .await
         {
@@ -2109,6 +2189,10 @@ pub enum PreparedCommittedBoundaryResume {
         observation: meerkat_runtime::store::RuntimeSessionResumeObservation,
         reason: String,
     },
+    /// The session's durable authority moved under the body of every pass
+    /// the preparation made (it observes and loads again a bounded number
+    /// of times): no body is served. Transient: nothing is kept, and a later
+    /// preparation reads the session as it then stands.
     AuthorityChangedDuringMaterialization {
         observation: meerkat_runtime::store::RuntimeSessionResumeObservation,
     },
@@ -4157,6 +4241,10 @@ pub struct PersistentSessionService<B: SessionAgentBuilder> {
     event_projection_faults: EventProjectionFaultRegistry,
     /// Same-session atomic fence across admission, append, and terminal latch.
     event_projection_gates: EventProjectionGateRegistry,
+    /// Events the projections of this service left out of the durable log
+    /// because the event store declined their rows. See
+    /// [`PersistentSessionService::event_projection_skipped_events`].
+    event_projection_skips: EventProjectionSkipCounter,
     /// Drain witnesses survive live-session teardown so a generation cutover
     /// can await consumption of every event queued before producer closure.
     event_projection_drains: EventProjectionDrainRegistry,
@@ -4210,6 +4298,7 @@ enum ForkSourceExecution {
     Canonical {
         metadata: meerkat_core::SessionMetadata,
         build_state: meerkat_core::SessionBuildState,
+        inherited_visibility: Option<meerkat_core::InheritedToolVisibilityAuthority>,
     },
     /// The source has no canonical session metadata, and the child commits
     /// neither.
@@ -4221,12 +4310,43 @@ impl ForkSourceExecution {
     /// written. A source with metadata but no build state cannot give a
     /// child that runs a turn, so the fork is refused here.
     fn read(source: &Session, source_session_id: &SessionId) -> Result<Self, SessionError> {
+        // Match a runtime-backed resume: an absent canonical visibility
+        // record supplies no retained ceiling, but malformed records and
+        // legacy inherited metadata cannot become an unrestricted child.
+        if source
+            .metadata()
+            .contains_key(meerkat_core::tool_scope::INHERITED_TOOL_FILTER_METADATA_KEY)
+        {
+            return Err(SessionError::Unsupported(format!(
+                "cannot fork session {source_session_id} with legacy inherited tool visibility"
+            )));
+        }
+        let inherited_visibility = match source.try_tool_visibility_state().map_err(|error| {
+            SessionError::Unsupported(format!(
+                "cannot read inherited tool visibility while forking session {source_session_id}: {error}"
+            ))
+        })? {
+            None => None,
+            Some(_) => match meerkat_core::InheritedVisibilityEvidence::from_committed_session(source)
+                .map_err(|error| SessionError::Unsupported(format!(
+                    "cannot carry inherited tool visibility while forking session {source_session_id}: {error}"
+                )))?
+            {
+                meerkat_core::InheritedVisibilityEvidence::Unrestricted => None,
+                meerkat_core::InheritedVisibilityEvidence::Ceiling(authority) => Some(authority),
+            },
+        };
         let metadata = source.try_session_metadata().map_err(|error| {
             SessionError::Agent(AgentError::InternalError(format!(
                 "failed to decode source session metadata while forking session {source_session_id}: {error}"
             )))
         })?;
         let Some(metadata) = metadata else {
+            if inherited_visibility.is_some() {
+                return Err(SessionError::Unsupported(format!(
+                    "cannot fork session {source_session_id}: inherited tool visibility has no execution identity"
+                )));
+            }
             return Ok(Self::Absent);
         };
         let build_state = source.try_build_state().map_err(|error| {
@@ -4242,6 +4362,7 @@ impl ForkSourceExecution {
         Ok(Self::Canonical {
             metadata,
             build_state: build_state.fork_child_projection(),
+            inherited_visibility,
         })
     }
 
@@ -10012,6 +10133,55 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         })
     }
 
+    /// Authorize the retained ceiling through a standalone generated visibility
+    /// owner bound to the child session ID, using the same restore input as
+    /// AgentBuilder. The child's runtime owner validates and restores the record
+    /// when the child is built.
+    fn apply_fork_inherited_visibility(
+        child: &mut Session,
+        identity: &meerkat_core::SessionLlmIdentity,
+        inherited: &meerkat_core::InheritedToolVisibilityAuthority,
+    ) -> Result<(), SessionError> {
+        let child_id = child.id().clone();
+        let refusal = |error: String| {
+            SessionError::Unsupported(format!(
+                "cannot authorize inherited tool visibility for fork child {child_id}: {error}"
+            ))
+        };
+        let owner = meerkat_runtime::standalone_tool_visibility_owner(
+            child.id(),
+            identity,
+            None,
+            &meerkat_core::ToolFilter::All,
+        )
+        .map_err(refusal)?;
+        let scope = meerkat_core::ToolScope::new_with_visibility_owner(
+            Arc::from([]),
+            Default::default(),
+            Default::default(),
+            owner,
+        )
+        .map_err(|error| refusal(error.to_string()))?;
+        scope
+            .set_visibility_state(meerkat_core::SessionToolVisibilityState {
+                inherited_base_filter: inherited.filter().clone(),
+                filter_witnesses: inherited.witnesses().clone(),
+                ..Default::default()
+            })
+            .map_err(|error| refusal(error.to_string()))?;
+        let authorized = scope
+            .authorized_visibility_state()
+            .map_err(|error| refusal(error.to_string()))?;
+        child
+            .set_tool_visibility_state(authorized)
+            .map_err(|error| {
+                SessionError::Unsupported(format!(
+                    "cannot persist inherited tool visibility for fork child {}: {error}",
+                    child.id()
+                ))
+            })
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn persist_transcript_fork(
         &self,
@@ -10068,8 +10238,21 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         if let ForkSourceExecution::Canonical {
             mut metadata,
             build_state,
+            inherited_visibility,
         } = source_execution
         {
+            // Session::fork strips authority. The child's own generated
+            // owner restores only the guarded source's inherited ceiling,
+            // so the existing fork commit cannot expose an unbound child
+            // before its first build. Discovery, grants and live filters
+            // remain properties of the source's execution.
+            if let Some(inherited_visibility) = inherited_visibility {
+                Self::apply_fork_inherited_visibility(
+                    &mut forked,
+                    &metadata.llm_identity(),
+                    &inherited_visibility,
+                )?;
+            }
             let effective_policy = match requested_tool_access_policy {
                 Some(meerkat_core::ops::ToolAccessPolicy::Inherit) | None => {
                     metadata.tooling.tool_access_policy.clone()
@@ -12899,6 +13082,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
             live_uncommitted_terminal_sessions: std::sync::Mutex::new(HashSet::new()),
             event_projection_faults: Arc::new(Mutex::new(HashMap::new())),
             event_projection_gates: Arc::new(Mutex::new(HashMap::new())),
+            event_projection_skips: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             event_projection_drains: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(test)]
             read_window_hook: std::sync::Mutex::new(None),
@@ -13098,6 +13282,18 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
 
     pub fn has_event_projection(&self) -> bool {
         self.event_store.is_some() && self.projector.is_some()
+    }
+
+    /// How many events this service's projections have left out of the
+    /// durable event log since the service was built, because the event
+    /// store declined their rows ([`EventStore::unreadable_row`]). Each one
+    /// also logged a warning that names its session, its event type and its
+    /// stream sequence, and each, once the same process stores a later
+    /// event of that session, is a gap in the `stream_seq` of that
+    /// session's stored rows. The count starts at zero in every process.
+    pub fn event_projection_skipped_events(&self) -> u64 {
+        self.event_projection_skips
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn ensure_active_capacity_available(&self) -> Result<(), SessionError> {
@@ -14473,6 +14669,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
             Some((Arc::clone(&self.event_projection_drains), drain_rx.clone()));
         let projection_faults = Arc::clone(&self.event_projection_faults);
         let projection_gates = Arc::clone(&self.event_projection_gates);
+        let projection_skips = Arc::clone(&self.event_projection_skips);
         tokio::spawn(async move {
             project_create_time_events(
                 event_store,
@@ -14483,6 +14680,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
                 CreateTimeEventProjectionLifecycle {
                     projection_faults,
                     projection_gates,
+                    projection_skips,
                     drain_registration,
                 },
             )
@@ -14536,6 +14734,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
 
         let projection_faults = Arc::clone(&self.event_projection_faults);
         let projection_gates = Arc::clone(&self.event_projection_gates);
+        let projection_skips = Arc::clone(&self.event_projection_skips);
         tokio::spawn(async move {
             project_session_event_stream(
                 event_store,
@@ -14544,6 +14743,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
                 stream,
                 Arc::clone(&projection_faults),
                 projection_gates,
+                projection_skips,
             )
             .await;
             let state = projection_faults
@@ -24231,7 +24431,14 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
     /// session-owner pipeline.
     ///
     /// The body is accepted only between equal backend-atomic resume
-    /// observations. A successful materialization returns a non-cloneable
+    /// observations. A body read between two different ones (a store-only
+    /// write of the session committed meanwhile) is never served: the
+    /// preparation observes and loads again, a bounded number of times, and
+    /// answers
+    /// [`PreparedCommittedBoundaryResume::AuthorityChangedDuringMaterialization`]
+    /// for a session written during every pass. That answer keeps nothing:
+    /// the next preparation starts clean. A successful materialization
+    /// returns a non-cloneable
     /// capability that the same service/store owner must later consume during
     /// actor creation; callers never reduce that proof to a boolean.
     ///
@@ -24301,6 +24508,46 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
     }
 
     async fn prepare_committed_boundary_resume_hosted(
+        &self,
+        id: &SessionId,
+    ) -> Result<PreparedCommittedBoundaryResume, SessionError> {
+        // A store-only write of the session (the record of an operator
+        // instruction in a dormant session, for one) can commit while a pass
+        // reads: the observations around the pass's body then differ, and
+        // that body is never served. Such a write commits once, so the
+        // preparation observes and loads again, from its recovery on. A
+        // session written during every pass is answered as changed
+        // authority; nothing of the passes is kept, so the next preparation
+        // starts clean.
+        let mut passes = 0;
+        loop {
+            passes += 1;
+            // A pass's future holds the state of the whole resume body.
+            // Built boxed in its own frame, it stays out of this poll frame.
+            let prepared = meerkat_runtime::stack_relief::box_in_own_frame(|| {
+                self.prepare_committed_boundary_resume_pass(id)
+            })
+            .await?;
+            match prepared {
+                PreparedCommittedBoundaryResume::AuthorityChangedDuringMaterialization {
+                    ..
+                } if passes < RESUME_PREPARATION_PASSES => {
+                    tracing::debug!(
+                        session_id = %id,
+                        passes,
+                        "the session's durable authority moved while its resume body was read; \
+                         the preparation observes and loads again"
+                    );
+                }
+                prepared => return Ok(prepared),
+            }
+        }
+    }
+
+    /// One pass of [`Self::prepare_committed_boundary_resume_hosted`]:
+    /// durable-tail recovery, then a body bracketed by equal observations,
+    /// or the answer that the authority changed between them.
+    async fn prepare_committed_boundary_resume_pass(
         &self,
         id: &SessionId,
     ) -> Result<PreparedCommittedBoundaryResume, SessionError> {
@@ -26622,6 +26869,7 @@ mod tests {
             &started(),
             &projection_faults,
             &projection_gates,
+            &fresh_skip_counter(),
         )
         .await
         .expect_err("durable append failure must surface a typed terminal error");
@@ -26643,6 +26891,7 @@ mod tests {
             &started(),
             &projection_faults,
             &projection_gates,
+            &fresh_skip_counter(),
         )
         .await;
         assert!(
@@ -26692,6 +26941,7 @@ mod tests {
             CreateTimeEventProjectionLifecycle {
                 projection_faults: Arc::clone(&service.event_projection_faults),
                 projection_gates: Arc::clone(&service.event_projection_gates),
+                projection_skips: Arc::clone(&service.event_projection_skips),
                 drain_registration: None,
             },
         ));
@@ -26891,6 +27141,7 @@ mod tests {
             stream,
             Arc::clone(&faults),
             gates,
+            fresh_skip_counter(),
         )
         .await;
 
@@ -26914,6 +27165,561 @@ mod tests {
             SessionError::Store(source)
                 if source.downcast_ref::<SessionEventProjectionLagged>().is_some()
         ));
+        Ok(())
+    }
+
+    /// A count of skipped events for a projection driven outside a service.
+    fn fresh_skip_counter() -> EventProjectionSkipCounter {
+        Arc::new(std::sync::atomic::AtomicU64::new(0))
+    }
+
+    /// Drain `events` as the session's event stream, stamped 1, 2, 3 and so
+    /// on, through the projection a live session runs.
+    async fn project_events_of_a_session(
+        event_store: &Arc<dyn EventStore>,
+        projector: &Arc<SessionProjector>,
+        session_id: &SessionId,
+        events: Vec<AgentEvent>,
+        faults: &EventProjectionFaultRegistry,
+        gates: &EventProjectionGateRegistry,
+        skips: &EventProjectionSkipCounter,
+    ) {
+        let envelopes = events
+            .into_iter()
+            .zip(1_u64..)
+            .map(|(event, stream_seq)| {
+                meerkat_core::event::EventEnvelope::new_session(
+                    session_id.clone(),
+                    stream_seq,
+                    None,
+                    event,
+                )
+            })
+            .collect();
+        project_envelopes_of_a_session(
+            event_store,
+            projector,
+            session_id,
+            envelopes,
+            faults,
+            gates,
+            skips,
+        )
+        .await;
+    }
+
+    /// Drain `envelopes` as the session's event stream through the
+    /// projection a live session runs.
+    async fn project_envelopes_of_a_session(
+        event_store: &Arc<dyn EventStore>,
+        projector: &Arc<SessionProjector>,
+        session_id: &SessionId,
+        envelopes: Vec<meerkat_core::event::EventEnvelope<AgentEvent>>,
+        faults: &EventProjectionFaultRegistry,
+        gates: &EventProjectionGateRegistry,
+        skips: &EventProjectionSkipCounter,
+    ) {
+        let queued: Vec<QueuedLosslessEvent> =
+            envelopes.into_iter().map(queued_lossless_event).collect();
+        let stream: crate::ephemeral::LosslessEventProjectionStream =
+            Box::pin(futures::stream::iter(queued));
+        project_session_event_stream(
+            Arc::clone(event_store),
+            Arc::clone(projector),
+            session_id.clone(),
+            stream,
+            Arc::clone(faults),
+            Arc::clone(gates),
+            Arc::clone(skips),
+        )
+        .await;
+    }
+
+    /// One event of a session's stream is a row the event store's readers
+    /// could not read back. The projection leaves that event out and goes
+    /// on: the later events are recorded, every reader reads the log, no
+    /// halt is recorded, the derived view holds the recorded rows, and
+    /// another session through the same store is untouched.
+    #[tokio::test]
+    async fn the_projection_leaves_out_an_event_no_reader_reads_back_and_goes_on()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let dir = tempfile::tempdir()?;
+        let session_id = SessionId::new();
+        let other_session = SessionId::new();
+        let concrete_store = Arc::new(crate::event_store::FileEventStore::new(
+            dir.path().join("events"),
+        ));
+        let event_store: Arc<dyn EventStore> = concrete_store.clone();
+        let projector = Arc::new(SessionProjector::new(dir.path().join(".rkat")));
+        let faults: EventProjectionFaultRegistry = Arc::new(Mutex::new(HashMap::new()));
+        let gates: EventProjectionGateRegistry = Arc::new(Mutex::new(HashMap::new()));
+        let skips = fresh_skip_counter();
+
+        // A session refuses such arguments where they enter, so the row
+        // builds the event itself, by the argument type's own constructor.
+        // Written, the object's second key is the first, where the JSON
+        // layer reads it as a value of its own.
+        let arguments = serde_json::value::RawValue::from_string(
+            r#"{"path":"notes.txt","$serde_json::private::RawValue":4815162342}"#.to_string(),
+        )?;
+        let no_reader_reads_back = AgentEvent::ToolCallRequested {
+            id: "call-1".to_string(),
+            name: "read_file".to_string(),
+            args: meerkat_core::event::ToolCallArguments::from_raw_json(&arguments)?,
+        };
+        let text = |content: &str| AgentEvent::TextComplete {
+            content: content.to_string(),
+            assistant_message_id: None,
+        };
+
+        project_events_of_a_session(
+            &event_store,
+            &projector,
+            &session_id,
+            vec![
+                text("first"),
+                no_reader_reads_back,
+                text("third"),
+                text("fourth"),
+            ],
+            &faults,
+            &gates,
+            &skips,
+        )
+        .await;
+        project_events_of_a_session(
+            &event_store,
+            &projector,
+            &other_session,
+            vec![text("first"), text("second")],
+            &faults,
+            &gates,
+            &skips,
+        )
+        .await;
+
+        assert_eq!(
+            skips.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "the one event left out is counted, and nothing else is"
+        );
+        assert!(
+            concrete_store.projection_halt(&session_id).await?.is_none(),
+            "an event left out is no halt"
+        );
+        assert!(
+            faults.lock().await.is_empty(),
+            "an event left out latches no fault"
+        );
+
+        let recorded = concrete_store
+            .read_from(&session_id, 1)
+            .await
+            .expect("every row the projection recorded reads back");
+        assert_eq!(
+            recorded
+                .iter()
+                .map(|row| (row.seq, row.stream_seq))
+                .collect::<Vec<_>>(),
+            vec![(1, 1), (2, 3), (3, 4)],
+            "the log is contiguous, and its stream sequences show the one event left out"
+        );
+        assert_eq!(
+            concrete_store
+                .read_raw_from(&session_id, 1)
+                .await?
+                .map(|rows| rows.len()),
+            Some(3)
+        );
+        let started_on_this_log =
+            crate::event_store::FileEventStore::new(dir.path().join("events"));
+        assert_eq!(
+            started_on_this_log.read_from(&session_id, 1).await?.len(),
+            3,
+            "a store that starts on this log reads it whole"
+        );
+        let derived = tokio::fs::read_to_string(
+            dir.path()
+                .join(".rkat")
+                .join("sessions")
+                .join(session_id.to_string())
+                .join("events.jsonl"),
+        )
+        .await?;
+        assert_eq!(
+            derived.lines().count(),
+            3,
+            "the derived view holds every recorded row"
+        );
+
+        assert_eq!(
+            concrete_store.read_from(&other_session, 1).await?.len(),
+            2,
+            "another session through the same store is untouched"
+        );
+        Ok(())
+    }
+
+    /// A tool call, built by the argument type's own constructor, whose row
+    /// no reader of the file event store reads back.
+    fn tool_call_no_reader_reads_back() -> AgentEvent {
+        let arguments = serde_json::value::RawValue::from_string(
+            r#"{"path":"notes.txt","$serde_json::private::RawValue":4815162342}"#.to_string(),
+        )
+        .expect("the text is JSON");
+        AgentEvent::ToolCallRequested {
+            id: "call-1".to_string(),
+            name: "read_file".to_string(),
+            args: meerkat_core::event::ToolCallArguments::from_raw_json(&arguments)
+                .expect("the argument type takes any JSON object"),
+        }
+    }
+
+    fn text_complete(content: &str) -> AgentEvent {
+        AgentEvent::TextComplete {
+            content: content.to_string(),
+            assistant_message_id: None,
+        }
+    }
+
+    /// The `(seq, stream_seq)` of every row of a session's log.
+    async fn recorded_sequences(
+        event_store: &dyn EventStore,
+        session_id: &SessionId,
+    ) -> Result<Vec<(u64, u64)>, EventStoreError> {
+        Ok(event_store
+            .read_from(session_id, 1)
+            .await?
+            .iter()
+            .map(|row| (row.seq, row.stream_seq))
+            .collect())
+    }
+
+    /// A store that hands its calls to the file store hands this one on too.
+    /// It answers for a row as the file store does, and the projection
+    /// through it leaves the event out and goes on.
+    #[tokio::test]
+    async fn a_wrapper_of_the_file_store_answers_for_the_row_as_the_file_store_does()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let dir = tempfile::tempdir()?;
+        let session_id = SessionId::new();
+        let wrapper = Arc::new(ObservingEventStore::new(dir.path().join("events")));
+        let event_store: Arc<dyn EventStore> = wrapper.clone();
+        let projector = Arc::new(SessionProjector::new(dir.path().join(".rkat")));
+        let faults: EventProjectionFaultRegistry = Arc::new(Mutex::new(HashMap::new()));
+        let gates: EventProjectionGateRegistry = Arc::new(Mutex::new(HashMap::new()));
+        let skips = fresh_skip_counter();
+
+        let envelope = meerkat_core::event::EventEnvelope::new_session(
+            session_id.clone(),
+            2,
+            None,
+            tool_call_no_reader_reads_back(),
+        );
+        let answer = event_store.unreadable_row(&session_id, &envelope);
+        assert!(answer.is_some(), "the wrapper declines the row");
+        assert_eq!(
+            answer,
+            wrapper.inner.unreadable_row(&session_id, &envelope),
+            "the wrapper's answer is the file store's"
+        );
+
+        project_events_of_a_session(
+            &event_store,
+            &projector,
+            &session_id,
+            vec![
+                text_complete("first"),
+                tool_call_no_reader_reads_back(),
+                text_complete("third"),
+            ],
+            &faults,
+            &gates,
+            &skips,
+        )
+        .await;
+
+        assert_eq!(skips.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert!(
+            faults.lock().await.is_empty(),
+            "an event left out latches no fault"
+        );
+        assert!(wrapper.inner.projection_halt(&session_id).await?.is_none());
+        assert_eq!(
+            recorded_sequences(event_store.as_ref(), &session_id).await?,
+            vec![(1, 1), (2, 3)]
+        );
+        Ok(())
+    }
+
+    /// A store that declines nothing is appended to as before. A store whose
+    /// reads decode no stored bytes records the same event, and where its
+    /// append fails the projection halts as it did.
+    #[tokio::test]
+    async fn a_store_that_declines_nothing_is_appended_to_as_before()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let dir = tempfile::tempdir()?;
+        let session_id = SessionId::new();
+        let recording = Arc::new(RecordingEventStore::default());
+        let event_store: Arc<dyn EventStore> = recording.clone();
+        let projector = Arc::new(SessionProjector::new(dir.path().join(".rkat")));
+        let faults: EventProjectionFaultRegistry = Arc::new(Mutex::new(HashMap::new()));
+        let gates: EventProjectionGateRegistry = Arc::new(Mutex::new(HashMap::new()));
+        let skips = fresh_skip_counter();
+
+        project_events_of_a_session(
+            &event_store,
+            &projector,
+            &session_id,
+            vec![
+                text_complete("first"),
+                tool_call_no_reader_reads_back(),
+                text_complete("third"),
+            ],
+            &faults,
+            &gates,
+            &skips,
+        )
+        .await;
+
+        assert_eq!(
+            recorded_sequences(event_store.as_ref(), &session_id).await?,
+            vec![(1, 1), (2, 2), (3, 3)],
+            "the store records every event"
+        );
+        assert_eq!(skips.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert!(faults.lock().await.is_empty());
+
+        recording.fail_appends();
+        project_events_of_a_session(
+            &event_store,
+            &projector,
+            &session_id,
+            vec![tool_call_no_reader_reads_back()],
+            &faults,
+            &gates,
+            &skips,
+        )
+        .await;
+
+        assert_eq!(
+            skips.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "a failed append of a store that declines nothing is no event left out"
+        );
+        assert!(
+            faults.lock().await.contains_key(&session_id),
+            "the failed append halts the projection as it did"
+        );
+        assert!(event_store.projection_halt(&session_id).await?.is_some());
+        Ok(())
+    }
+
+    /// The service counts the events its projections leave out, on the
+    /// stream of a live session and on the create-time stream alike.
+    #[tokio::test]
+    async fn the_service_counts_the_events_its_projections_leave_out()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let dir = tempfile::tempdir()?;
+        let event_store: Arc<dyn EventStore> = Arc::new(crate::event_store::FileEventStore::new(
+            dir.path().join("events"),
+        ));
+        let projector = Arc::new(SessionProjector::new(dir.path().join(".rkat")));
+        let service = PersistentSessionService::new(
+            DummyBuilder,
+            4,
+            Arc::new(MemoryStore::new()),
+            Arc::new(InMemoryRuntimeStore::new()),
+            memory_blob_store(),
+        )
+        .with_event_projection(event_store.clone(), Arc::clone(&projector));
+        assert_eq!(service.event_projection_skipped_events(), 0);
+
+        let live_session = SessionId::new();
+        project_events_of_a_session(
+            &event_store,
+            &projector,
+            &live_session,
+            vec![
+                text_complete("first"),
+                tool_call_no_reader_reads_back(),
+                text_complete("third"),
+            ],
+            &service.event_projection_faults,
+            &service.event_projection_gates,
+            &service.event_projection_skips,
+        )
+        .await;
+        assert_eq!(service.event_projection_skipped_events(), 1);
+
+        // The create-time conduit, wired as
+        // `install_create_time_event_projection` wires it.
+        let created_session = SessionId::new();
+        let (projection_tx, projection_rx) = mpsc::channel(4);
+        let (_session_tx, session_rx) = watch::channel(Some(created_session.clone()));
+        let task = tokio::spawn(project_create_time_events(
+            event_store.clone(),
+            Arc::clone(&projector),
+            projection_rx,
+            session_rx,
+            None,
+            CreateTimeEventProjectionLifecycle {
+                projection_faults: Arc::clone(&service.event_projection_faults),
+                projection_gates: Arc::clone(&service.event_projection_gates),
+                projection_skips: Arc::clone(&service.event_projection_skips),
+                drain_registration: None,
+            },
+        ));
+        for (stream_seq, event) in [
+            (1, text_complete("first")),
+            (2, tool_call_no_reader_reads_back()),
+            (3, text_complete("third")),
+        ] {
+            projection_tx
+                .send(meerkat_core::event::EventEnvelope::new_session(
+                    created_session.clone(),
+                    stream_seq,
+                    None,
+                    event,
+                ))
+                .await?;
+        }
+        drop(projection_tx);
+        task.await?;
+
+        assert_eq!(service.event_projection_skipped_events(), 2);
+        assert!(service.event_projection_faults.lock().await.is_empty());
+        for session_id in [&live_session, &created_session] {
+            assert_eq!(
+                recorded_sequences(event_store.as_ref(), session_id).await?,
+                vec![(1, 1), (2, 3)],
+                "each log holds its recorded rows and shows the one event left out"
+            );
+            assert!(event_store.projection_halt(session_id).await?.is_none());
+        }
+        Ok(())
+    }
+
+    /// The terminal route is closed at the door and not here. A terminal
+    /// whose value makes a row no reader reads back is refused where that
+    /// value enters. The store's exact append, which a terminal's publisher
+    /// calls, declines no row: the publisher has no way to go on without
+    /// its terminal.
+    ///
+    /// This row states what follows from a terminal that passed its door.
+    /// The publication writes it, and its row is one no reader reads back.
+    /// The store declines the projection's copy of it with its own refusal.
+    /// The projection does not leave that copy out and go on over such a
+    /// log: it halts with its fence, and the fault it latches and the halt
+    /// it records carry the store's answer and nothing of the row.
+    #[tokio::test]
+    async fn the_terminal_route_is_closed_at_the_door_and_not_here()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let dir = tempfile::tempdir()?;
+        let session_id = SessionId::new();
+        let concrete_store = Arc::new(crate::event_store::FileEventStore::new(
+            dir.path().join("events"),
+        ));
+        let event_store: Arc<dyn EventStore> = concrete_store.clone();
+        let projector = Arc::new(SessionProjector::new(dir.path().join(".rkat")));
+        let faults: EventProjectionFaultRegistry = Arc::new(Mutex::new(HashMap::new()));
+        let gates: EventProjectionGateRegistry = Arc::new(Mutex::new(HashMap::new()));
+        let skips = fresh_skip_counter();
+
+        // A structured output whose object holds the reserved key: written,
+        // the key is the first of its object.
+        let mut output = serde_json::Map::new();
+        output.insert("path".to_string(), serde_json::json!("notes.txt"));
+        output.insert(
+            "$serde_json::private::RawValue".to_string(),
+            serde_json::json!(4_815_162_342_u64),
+        );
+        let interaction_id = meerkat_core::InteractionId::new();
+        let terminal = meerkat_core::event::EventEnvelope::new_with_source(
+            meerkat_core::event::EventSourceIdentity::interaction(interaction_id),
+            0,
+            None,
+            AgentEvent::InteractionComplete {
+                interaction_id,
+                result: "done".to_string(),
+                structured_output: Some(serde_json::Value::Object(output)),
+            },
+        );
+
+        // The publication, by the call a runtime's terminal publication
+        // makes, and the copy of the stored row that it then broadcasts.
+        let published = event_store
+            .append_interaction_terminals_exact_batch(&session_id, 0, &[(interaction_id, terminal)])
+            .await?;
+        let [ExactInteractionAppend::Inserted(stored)] = published.as_slice() else {
+            panic!("the publication writes the terminal as before");
+        };
+        assert_eq!((stored.seq, stored.stream_seq), (1, 1));
+        let broadcast_copy = stored.to_envelope();
+        let answer = event_store
+            .unreadable_row(&session_id, &broadcast_copy)
+            .expect("the store declines the copy a stream hands it");
+
+        project_envelopes_of_a_session(
+            &event_store,
+            &projector,
+            &session_id,
+            vec![
+                broadcast_copy,
+                meerkat_core::event::EventEnvelope::new_session(
+                    session_id.clone(),
+                    2,
+                    None,
+                    text_complete("after"),
+                ),
+            ],
+            &faults,
+            &gates,
+            &skips,
+        )
+        .await;
+
+        assert_eq!(
+            skips.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "a declined copy of a terminal is not left out and not counted"
+        );
+        let nothing_of_the_row = |text: &str| {
+            !text.contains("4815162342")
+                && !text.contains("notes.txt")
+                && !text.contains("$serde_json::private::")
+        };
+        let fault = faults
+            .lock()
+            .await
+            .get(&session_id)
+            .map(ToString::to_string)
+            .expect("the projection latches its fault");
+        assert!(
+            fault.contains(&answer.to_string()) && nothing_of_the_row(&fault),
+            "the fault carries the store's answer and nothing of the row: {fault}"
+        );
+        let halt = concrete_store
+            .projection_halt(&session_id)
+            .await?
+            .expect("the projection records its halt");
+        assert!(
+            halt.reason.contains(&answer.to_string()) && nothing_of_the_row(&halt.reason),
+            "the halt carries the store's answer and nothing of the row: {}",
+            halt.reason
+        );
+        assert_eq!(
+            concrete_store.last_seq(&session_id).await?,
+            1,
+            "the halted projection appends nothing after the terminal"
+        );
+        assert!(
+            matches!(
+                concrete_store.read_from(&session_id, 1).await,
+                Err(EventStoreError::Serialization(_))
+            ),
+            "the limit: the published terminal is a row no reader reads back"
+        );
         Ok(())
     }
 
@@ -27051,6 +27857,7 @@ mod tests {
             later_stream,
             stream_faults,
             stream_gates,
+            fresh_skip_counter(),
         )
         .await;
         assert_eq!(
@@ -27072,6 +27879,7 @@ mod tests {
             CreateTimeEventProjectionLifecycle {
                 projection_faults: create_faults,
                 projection_gates: create_gates,
+                projection_skips: fresh_skip_counter(),
                 drain_registration: None,
             },
         ));
@@ -27204,6 +28012,7 @@ mod tests {
                 ),
                 &append_faults,
                 &append_gates,
+                &fresh_skip_counter(),
             )
             .await
         });
@@ -27837,6 +28646,14 @@ mod tests {
             self.inner.append_envelopes(session_id, envelopes).await
         }
 
+        fn unreadable_row(
+            &self,
+            session_id: &SessionId,
+            envelope: &meerkat_core::event::EventEnvelope<AgentEvent>,
+        ) -> Option<crate::event_store::UnreadableEventRow> {
+            self.inner.unreadable_row(session_id, envelope)
+        }
+
         async fn append_transcript_rewrite_receipt_exact(
             &self,
             session_id: &SessionId,
@@ -27923,6 +28740,14 @@ mod tests {
             envelopes: &[meerkat_core::event::EventEnvelope<AgentEvent>],
         ) -> Result<u64, EventStoreError> {
             self.inner.append_envelopes(session_id, envelopes).await
+        }
+
+        fn unreadable_row(
+            &self,
+            session_id: &SessionId,
+            envelope: &meerkat_core::event::EventEnvelope<AgentEvent>,
+        ) -> Option<crate::event_store::UnreadableEventRow> {
+            self.inner.unreadable_row(session_id, envelope)
         }
 
         async fn append_transcript_rewrite_receipt_exact(
@@ -49905,6 +50730,14 @@ mod tests {
             self.inner.append_envelopes(session_id, envelopes).await
         }
 
+        fn unreadable_row(
+            &self,
+            session_id: &SessionId,
+            envelope: &meerkat_core::event::EventEnvelope<AgentEvent>,
+        ) -> Option<crate::event_store::UnreadableEventRow> {
+            self.inner.unreadable_row(session_id, envelope)
+        }
+
         async fn append_transcript_rewrite_receipt_exact(
             &self,
             session_id: &SessionId,
@@ -55391,6 +56224,135 @@ mod tests {
         }
     }
 
+    /// A callback's result is a tool result entering the session, and the
+    /// service's staging is where it enters. One the session cannot keep
+    /// (structured data nested deeper than a value is kept, or host data
+    /// that uses a key the JSON layer reserves for itself) is staged as the
+    /// tool error that answers its call: the session document the runtime
+    /// authority holds never holds the result, it is written and reads
+    /// back, and a restarted service loads the same document.
+    #[tokio::test]
+    async fn a_callback_result_the_session_cannot_keep_is_staged_as_a_tool_error_by_the_service() {
+        let nested_past_the_bound = {
+            let mut value = serde_json::json!("private-notes");
+            for _ in 0..meerkat_core::MAX_JSON_NESTING {
+                value = serde_json::Value::Array(vec![value]);
+            }
+            serde_json::json!({ "rows": value })
+        };
+        let structured = ToolResult::with_blocks(
+            "tool-call-1".to_string(),
+            vec![
+                meerkat_core::types::ContentBlock::structured(&nested_past_the_bound)
+                    .expect("the data is written as raw JSON"),
+            ],
+            false,
+        );
+        let mut with_host_data =
+            ToolResult::new("tool-call-1".to_string(), "answered".to_string(), false);
+        with_host_data.host_metadata.insert(
+            "example.protocol".to_string(),
+            serde_json::json!({ "$serde_json::private::RawValue": 1, "zz": "private-notes" }),
+        );
+
+        for (case, handed) in [
+            ("structured data nested past the bound", structured),
+            ("host data with a reserved key", with_host_data),
+        ] {
+            let store: Arc<dyn SessionStore> = Arc::new(MemoryStore::new());
+            let runtime_store = Arc::new(InMemoryRuntimeStore::new());
+            let service = PersistentSessionService::new(
+                DummyBuilder,
+                4,
+                Arc::clone(&store),
+                runtime_store.clone(),
+                memory_blob_store(),
+            );
+            let created = service
+                .create_session(create_request(
+                    "hello",
+                    meerkat_core::service::InitialTurnPolicy::Defer,
+                ))
+                .await
+                .expect("create_session should succeed");
+            service
+                .discard_live_session(&created.session_id)
+                .await
+                .expect("test should be able to discard the live session");
+
+            let staged = service
+                .stage_tool_results(
+                    &created.session_id,
+                    StageToolResultsRequest {
+                        results: vec![handed],
+                    },
+                )
+                .await
+                .unwrap_or_else(|error| panic!("{case}: the result is staged: {error}"));
+            assert_eq!(staged.accepted_result_count, 1, "{case}");
+            assert_eq!(
+                staged.disposition,
+                StageToolResultsDisposition::Staged,
+                "{case}"
+            );
+
+            let authoritative = service
+                .load_authoritative_session(&created.session_id)
+                .await
+                .expect("authoritative load should succeed")
+                .expect("authoritative session should exist");
+            let deferred = authoritative
+                .deferred_turn_state()
+                .expect("runtime authority should carry deferred-turn state");
+            assert_eq!(deferred.pending_tool_results().len(), 1, "{case}");
+            let result = &deferred.pending_tool_results()[0].results[0];
+            assert!(
+                result.is_error,
+                "{case}: the staged result is the tool error: {result:?}"
+            );
+            assert!(
+                result
+                    .content
+                    .iter()
+                    .all(|block| block.structured_data().is_none())
+                    && result.host_metadata.is_empty(),
+                "{case}: nothing of the result is staged"
+            );
+            let written = serde_json::to_string(&authoritative)
+                .unwrap_or_else(|error| panic!("{case}: the session document is written: {error}"));
+            // The tool error names the namespace, as every refusal of such a
+            // key does; nothing of the result itself is held: neither the
+            // key's own name nor the data.
+            assert!(
+                !written.contains("RawValue")
+                    && !written.contains("private-notes")
+                    && !written.contains("[[["),
+                "{case}: the session document holds nothing of the result"
+            );
+            assert!(written.contains("was not kept"), "{case}");
+            let _: Session = serde_json::from_str(&written)
+                .unwrap_or_else(|error| panic!("{case}: the session document reads back: {error}"));
+
+            let restarted = PersistentSessionService::new(
+                DummyBuilder,
+                4,
+                Arc::clone(&store),
+                runtime_store,
+                memory_blob_store(),
+            );
+            let after_restart = restarted
+                .load_authoritative_session(&created.session_id)
+                .await
+                .expect("authoritative load should succeed after a restart")
+                .expect("authoritative session should exist after a restart");
+            assert_eq!(
+                serde_json::to_string(&after_restart).expect("the session document is written"),
+                written,
+                "{case}: a restarted service loads the same document"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn test_store_only_control_mutations_fail_closed_without_runtime_divergence() {
         let store: Arc<dyn SessionStore> = Arc::new(MemoryStore::new());
@@ -60847,13 +61809,37 @@ mod tests {
     /// first N `load_session_boundary_authority` reads, so the follow-up
     /// `materialize_head` raises `TranscriptRevisionConflict` exactly as a
     /// reader racing a head-canonical writer sees it; every later read reaches
-    /// the real store. Everything else delegates.
+    /// the real store. It can also commit a test's write before chosen
+    /// resume observations, as a writer does that lands between two reads of
+    /// a resume. Everything else delegates.
     struct StaleAuthorityRuntimeStore {
         inner: meerkat_runtime::SqliteRuntimeStore,
         stale: std::sync::Mutex<Option<meerkat_runtime::store::RuntimeSessionAuthority>>,
         stale_reads_remaining: AtomicUsize,
         stale_reads_served: AtomicUsize,
+        resume_observation_writes: std::sync::Mutex<Option<ResumeObservationWrites>>,
     }
+
+    /// A write a test commits before one of the store's resume observations:
+    /// run to completion before that observation is served.
+    type ResumeObservationWrite = Arc<
+        dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync,
+    >;
+
+    /// The writes [`StaleAuthorityRuntimeStore`] commits before resume
+    /// observations.
+    struct ResumeObservationWrites {
+        /// Resume observations served since the writes were armed; the
+        /// write's own reads are not counted.
+        observations: usize,
+        /// Whether a write commits before the observation of this number
+        /// (the first one served after arming is 1).
+        selects: fn(usize) -> bool,
+        write: ResumeObservationWrite,
+        /// A write is being committed.
+        writing: bool,
+    }
+
     impl StaleAuthorityRuntimeStore {
         fn new(inner: meerkat_runtime::SqliteRuntimeStore) -> Self {
             Self {
@@ -60861,7 +61847,35 @@ mod tests {
                 stale: std::sync::Mutex::new(None),
                 stale_reads_remaining: AtomicUsize::new(0),
                 stale_reads_served: AtomicUsize::new(0),
+                resume_observation_writes: std::sync::Mutex::new(None),
             }
+        }
+        /// Before each later resume observation whose number `selects` (the
+        /// first one served from now on is 1), run `write` to completion.
+        fn write_before_resume_observations(
+            &self,
+            selects: fn(usize) -> bool,
+            write: ResumeObservationWrite,
+        ) {
+            *self
+                .resume_observation_writes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Some(ResumeObservationWrites {
+                    observations: 0,
+                    selects,
+                    write,
+                    writing: false,
+                });
+        }
+        /// Serve resume observations without writing again: how many were
+        /// served while the writes were armed.
+        fn stop_writing_before_resume_observations(&self) -> usize {
+            self.resume_observation_writes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+                .map_or(0, |writes| writes.observations)
         }
         fn serve_stale_authority(
             &self,
@@ -60904,6 +61918,44 @@ mod tests {
                 return Ok(Some(stale));
             }
             self.inner.load_session_boundary_authority(runtime_id).await
+        }
+        async fn load_session_resume_observation(
+            &self,
+            runtime_id: &LogicalRuntimeId,
+        ) -> Result<
+            meerkat_runtime::store::RuntimeSessionResumeObservation,
+            meerkat_runtime::store::RuntimeStoreError,
+        > {
+            let write = {
+                let mut armed = self
+                    .resume_observation_writes
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                match armed.as_mut() {
+                    Some(writes) if !writes.writing => {
+                        writes.observations += 1;
+                        if (writes.selects)(writes.observations) {
+                            writes.writing = true;
+                            Some(Arc::clone(&writes.write))
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                }
+            };
+            if let Some(write) = write {
+                write().await;
+                if let Some(writes) = self
+                    .resume_observation_writes
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .as_mut()
+                {
+                    writes.writing = false;
+                }
+            }
+            self.inner.load_session_resume_observation(runtime_id).await
         }
         fn session_authority_ops(&self) -> &dyn meerkat_runtime::store::RuntimeSessionAuthorityOps {
             self.inner.session_authority_ops()
@@ -63137,6 +64189,170 @@ mod tests {
             assert_eq!(target.target_generation(), 1);
             assert!(read.effective.is_empty(), "recording applies nothing");
             assert!(!service.has_live_session(&id).await.unwrap());
+        }
+
+        /// A dormant session over a co-located HeadCanonical SQLite store
+        /// pair, behind the store double that can commit a write before
+        /// chosen resume observations.
+        async fn dormant_head_canonical_session() -> (
+            Arc<StaleAuthorityRuntimeStore>,
+            Arc<PersistentSessionService<DummyBuilder>>,
+            SessionId,
+            tempfile::TempDir,
+        ) {
+            let (runtime_store, service, id, _superseded, storage_dir) =
+                stale_authority_observation_fixture().await;
+            service
+                .discard_live_session(&id)
+                .await
+                .expect("discard the live actor before a cold resume");
+            (runtime_store, Arc::new(service), id, storage_dir)
+        }
+
+        /// The write the rows below commit before resume observations: the
+        /// mob's record of the session's next snapshot generation, store-only.
+        /// `generation` holds the last generation recorded.
+        fn next_record_write(
+            service: &Arc<PersistentSessionService<DummyBuilder>>,
+            id: &SessionId,
+            generation: &Arc<AtomicUsize>,
+        ) -> ResumeObservationWrite {
+            let service = Arc::clone(service);
+            let id = id.clone();
+            let generation = Arc::clone(generation);
+            Arc::new(move || {
+                let service = Arc::clone(&service);
+                let id = id.clone();
+                let next = generation.fetch_add(1, Ordering::SeqCst) + 1;
+                Box::pin(async move {
+                    let receipt = service
+                        .record_mob_instruction_target(&id, record(next as u64))
+                        .await
+                        .expect("a dormant session records the target store-only");
+                    assert_eq!(receipt.disposition, InstructionRecordDisposition::Recorded);
+                })
+            })
+        }
+
+        /// The generation the body a resume preparation answered holds.
+        fn prepared_target_generation(session: &Session) -> Option<u64> {
+            session
+                .instruction_target_state()
+                .expect("the target reads typed")
+                .map(|state| state.target_generation())
+        }
+
+        /// Operator-instruction records that commit while a resume
+        /// preparation reads the session, one after its first observation
+        /// and one while it loads the body, move the session's durable
+        /// authority under it both times. The preparation observes and loads
+        /// again: it answers a body that holds the last record, under the
+        /// observation the store answers afterwards.
+        #[tokio::test]
+        async fn a_resume_preparation_reads_again_over_records_committed_during_it() {
+            let (runtime_store, service, id, _storage_dir) = dormant_head_canonical_session().await;
+            let generation = Arc::new(AtomicUsize::new(0));
+            runtime_store.write_before_resume_observations(
+                |observation| observation == 2 || observation == 4,
+                next_record_write(&service, &id, &generation),
+            );
+
+            let prepared = service
+                .prepare_committed_boundary_resume(&id)
+                .await
+                .expect("the preparation answers");
+            let observations = runtime_store.stop_writing_before_resume_observations();
+
+            assert_eq!(
+                generation.load(Ordering::SeqCst),
+                2,
+                "both records committed during the preparation"
+            );
+            let (session, observation) = match prepared {
+                PreparedCommittedBoundaryResume::Materializable {
+                    session,
+                    observation,
+                    ..
+                } => (session, observation),
+                other => panic!(
+                    "a session written twice during its resume preparation is materializable \
+                     once it rests (after {observations} observations): {other:?}"
+                ),
+            };
+            assert_eq!(
+                prepared_target_generation(&session),
+                Some(2),
+                "the body holds the last record"
+            );
+            let current = runtime_store
+                .load_session_resume_observation(&LogicalRuntimeId::for_session(&id))
+                .await
+                .expect("observe the resume authority");
+            assert_eq!(
+                observation, current,
+                "the body is answered under the authority the store holds now"
+            );
+        }
+
+        /// A session that is written before every observation of its resume
+        /// preparation never lets it bracket a body. The preparation observes
+        /// and loads again a bounded number of times, then answers that the
+        /// authority changed; with the session at rest, the next preparation
+        /// starts clean and answers the body with the last record.
+        #[tokio::test]
+        async fn a_resume_preparation_over_a_session_that_never_rests_gives_up_and_the_next_starts_clean()
+         {
+            let (runtime_store, service, id, _storage_dir) = dormant_head_canonical_session().await;
+            let generation = Arc::new(AtomicUsize::new(0));
+            runtime_store.write_before_resume_observations(
+                |observation| observation > 1,
+                next_record_write(&service, &id, &generation),
+            );
+
+            let prepared = service
+                .prepare_committed_boundary_resume(&id)
+                .await
+                .expect("the preparation answers");
+            let observations = runtime_store.stop_writing_before_resume_observations();
+            assert!(
+                matches!(
+                    prepared,
+                    PreparedCommittedBoundaryResume::AuthorityChangedDuringMaterialization { .. }
+                ),
+                "a session that never rests is answered as changed authority: {prepared:?}"
+            );
+            // One pass of the preparation makes four observations.
+            assert_eq!(
+                observations,
+                RESUME_PREPARATION_PASSES * 4,
+                "the preparation observed and loaded again its bounded number of times"
+            );
+
+            let written = generation.load(Ordering::SeqCst) as u64;
+            let PreparedCommittedBoundaryResume::Materializable {
+                session,
+                observation,
+                ..
+            } = service
+                .prepare_committed_boundary_resume(&id)
+                .await
+                .expect("the next preparation answers")
+            else {
+                panic!("the next preparation, with the session at rest, is materializable");
+            };
+            assert_eq!(
+                prepared_target_generation(&session),
+                Some(written),
+                "the body holds the last record"
+            );
+            let current = runtime_store
+                .load_session_resume_observation(&LogicalRuntimeId::for_session(&id))
+                .await
+                .expect("observe the resume authority");
+            assert_eq!(
+                observation, current,
+                "the body is answered under the authority the store holds now"
+            );
         }
 
         /// Whether `error` is the refusal of a session commit by the failing

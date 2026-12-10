@@ -15299,6 +15299,553 @@ mod tests {
         }
     }
 
+    // -----------------------------------------------------------------------
+    // Skill resources declared in realm configuration (`[skills.resources]`)
+    // -----------------------------------------------------------------------
+
+    /// The source id of the skill resource fixture's repository.
+    const SKILL_RESOURCE_SOURCE: &str = "dc256086-0d2f-4f61-a307-320d4148107f";
+    const SKILL_RESOURCE_GUIDE: &str = "# Guide\n\nthe skill's own reference\n";
+    const SKILL_RESOURCE_CONVENTIONS: &str = "# Conventions\n\nread by two skills\n";
+
+    /// A plugin directory: the skills `alpha` and `beta` in
+    /// `<plugin>/skills/<skill>/`, each with one reference of its own, and
+    /// one document beside them.
+    struct SkillResourcePlugin {
+        _temp: tempfile::TempDir,
+        root: std::path::PathBuf,
+    }
+
+    impl SkillResourcePlugin {
+        fn new() -> Self {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap().join("plugin");
+            for skill in ["alpha", "beta"] {
+                let dir = root.join("skills").join(skill);
+                std::fs::create_dir_all(dir.join("references")).unwrap();
+                std::fs::write(
+                    dir.join("SKILL.md"),
+                    format!("---\nname: {skill}\ndescription: {skill}\n---\nBody of {skill}.\n"),
+                )
+                .unwrap();
+                std::fs::write(
+                    dir.join("references").join("guide.md"),
+                    SKILL_RESOURCE_GUIDE,
+                )
+                .unwrap();
+            }
+            std::fs::create_dir_all(root.join("docs")).unwrap();
+            std::fs::write(
+                root.join("docs").join("conventions.md"),
+                SKILL_RESOURCE_CONVENTIONS,
+            )
+            .unwrap();
+            Self { _temp: temp, root }
+        }
+
+        fn key(skill: &str) -> serde_json::Value {
+            serde_json::json!({ "source_uuid": SKILL_RESOURCE_SOURCE, "skill_name": skill })
+        }
+
+        /// The plugin's skills as a configured filesystem repository.
+        fn repository(&self) -> serde_json::Value {
+            serde_json::json!({
+                "name": "team",
+                "source_uuid": SKILL_RESOURCE_SOURCE,
+                "type": "filesystem",
+                "path": self.root.join("skills"),
+            })
+        }
+
+        /// `alpha` named for its own resources, and the plugin's document
+        /// declared for `alpha` and `beta`.
+        fn resources(&self) -> serde_json::Value {
+            serde_json::json!({
+                "skills": [Self::key("alpha")],
+                "shared_documents": [{
+                    "plugin_root": self.root,
+                    "document": "docs/conventions.md",
+                    "skills": [Self::key("alpha"), Self::key("beta")],
+                }],
+            })
+        }
+
+        /// A patch that configures the repository and declares `resources`.
+        fn patch(&self, resources: serde_json::Value) -> serde_json::Value {
+            serde_json::json!({
+                "skills": { "repositories": [self.repository()], "resources": resources },
+            })
+        }
+    }
+
+    /// A model that calls the tool its prompt names: a last user message
+    /// holding `CALL <tool> <json arguments>` is answered with that tool
+    /// call, every other request with the text "ok". It records the tool
+    /// names each request offers and every tool result it is sent.
+    #[derive(Default)]
+    struct SkillResourceScriptLlmClient {
+        offered: std::sync::Mutex<Vec<Vec<String>>>,
+        results: std::sync::Mutex<Vec<(bool, String)>>,
+    }
+
+    impl SkillResourceScriptLlmClient {
+        /// The tool names of the newest request, sorted.
+        fn last_offered(&self) -> Vec<String> {
+            let mut offered = self
+                .offered
+                .lock()
+                .unwrap()
+                .last()
+                .cloned()
+                .expect("a request reached the model");
+            offered.sort();
+            offered
+        }
+
+        /// The newest tool result the model was sent: whether it is an
+        /// error, and its text.
+        fn last_result(&self) -> (bool, String) {
+            self.results
+                .lock()
+                .unwrap()
+                .last()
+                .cloned()
+                .expect("the model was sent a tool result")
+        }
+
+        /// The newest tool result as the JSON answer of a call that
+        /// succeeded.
+        fn last_answer(&self) -> serde_json::Value {
+            let (is_error, text) = self.last_result();
+            assert!(!is_error, "the call must succeed: {text}");
+            serde_json::from_str(&text)
+                .unwrap_or_else(|error| panic!("JSON answer ({error}): {text}"))
+        }
+    }
+
+    #[async_trait]
+    impl LlmClient for SkillResourceScriptLlmClient {
+        fn project_replay_messages(
+            &self,
+            messages: &[meerkat_core::Message],
+        ) -> Result<Vec<meerkat_core::Message>, meerkat_client::LlmError> {
+            Ok(messages.to_vec())
+        }
+
+        fn stream<'a>(
+            &'a self,
+            request: &'a meerkat_client::LlmRequest,
+        ) -> Pin<
+            Box<dyn futures::Stream<Item = Result<meerkat_client::LlmEvent, LlmError>> + Send + 'a>,
+        > {
+            self.offered.lock().unwrap().push(
+                request
+                    .tools
+                    .iter()
+                    .map(|tool| tool.name.to_string())
+                    .collect(),
+            );
+            let asked = match request.messages.last() {
+                Some(meerkat_core::Message::User(user)) => {
+                    let text = user.text_content();
+                    text.find("CALL ").and_then(|at| {
+                        let (name, arguments) = text[at + "CALL ".len()..].split_once(' ')?;
+                        let arguments = serde_json::Deserializer::from_str(arguments)
+                            .into_iter::<serde_json::Value>()
+                            .next()?
+                            .ok()?;
+                        Some((name.to_string(), arguments))
+                    })
+                }
+                Some(meerkat_core::Message::ToolResults { results, .. }) => {
+                    self.results.lock().unwrap().extend(
+                        results
+                            .iter()
+                            .map(|result| (result.is_error, result.text_content())),
+                    );
+                    None
+                }
+                _ => None,
+            };
+            let usage = Ok(meerkat_client::LlmEvent::UsageUpdate {
+                usage: meerkat_core::TurnUsage::host_declared(
+                    meerkat_core::Provider::Anthropic,
+                    &request.model,
+                    meerkat_core::Usage::default(),
+                ),
+            });
+            let events = match asked {
+                Some((name, args)) => vec![
+                    Ok(meerkat_client::LlmEvent::ToolCallComplete {
+                        id: format!("call_{name}"),
+                        name,
+                        args,
+                        meta: None,
+                    }),
+                    usage,
+                    Ok(meerkat_client::LlmEvent::Done {
+                        outcome: meerkat_client::LlmDoneOutcome::success(StopReason::ToolUse),
+                    }),
+                ],
+                None => vec![
+                    Ok(meerkat_client::LlmEvent::TextDelta {
+                        delta: "ok".to_string(),
+                        meta: None,
+                    }),
+                    usage,
+                    Ok(meerkat_client::LlmEvent::Done {
+                        outcome: meerkat_client::LlmDoneOutcome::success(StopReason::EndTurn),
+                    }),
+                ],
+            };
+            Box::pin(stream::iter(events))
+        }
+
+        fn provider(&self) -> meerkat_core::Provider {
+            meerkat_core::Provider::Anthropic
+        }
+
+        async fn health_check(&self) -> Result<(), LlmError> {
+            Ok(())
+        }
+    }
+
+    /// A router whose session builds read the config store, as the
+    /// `rkat-rpc` binary composes its runtime, with `llm_client` as the
+    /// model.
+    async fn test_router_reading_the_config_store(
+        llm_client: Arc<dyn LlmClient>,
+    ) -> (
+        MethodRouter,
+        mpsc::Receiver<RpcNotification>,
+        tempfile::TempDir,
+    ) {
+        let temp = tempfile::tempdir().unwrap();
+        // The builtin tools on, as the `rkat-rpc` binary builds its
+        // factory: a session has them unless it is created with
+        // `enable_builtins: false`.
+        let factory = AgentFactory::new(temp.path().join("sessions")).builtins(true);
+        let config = anthropic_test_config();
+        let store: Arc<dyn meerkat::SessionStore> = Arc::new(meerkat::MemoryStore::new());
+        let config_store: Arc<dyn ConfigStore> = Arc::new(MemoryConfigStore::new(
+            config.clone(),
+            meerkat_models::canonical(),
+        ));
+        let runtime = SessionRuntime::new_with_config_store(
+            factory,
+            config,
+            Arc::clone(&config_store),
+            10,
+            runtime_backed_persistence(store),
+            NotificationSink::noop(),
+        )
+        .expect("compose the RPC session runtime");
+        runtime.set_default_llm_client(Some(llm_client));
+        runtime.set_config_runtime(Arc::new(ConfigRuntime::new(
+            Arc::clone(&config_store),
+            temp.path().join("config_state.json"),
+        )));
+        let runtime = Arc::new(runtime);
+        let (notif_tx, notif_rx) = mpsc::channel(100);
+        let router = MethodRouter::new(runtime, config_store, NotificationSink::new(notif_tx))
+            .expect("construct runtime authority");
+        (router, notif_rx, temp)
+    }
+
+    /// `method` answered without an error.
+    async fn skill_resource_call(
+        router: &MethodRouter,
+        method: &str,
+        params: serde_json::Value,
+    ) -> serde_json::Value {
+        let response = router
+            .dispatch(make_request(method, params))
+            .await
+            .unwrap_or_else(|| panic!("{method} answers"));
+        assert!(response.error.is_none(), "{method} failed: {response:?}");
+        result_value(&response)
+    }
+
+    fn skill_list_prompt(skill: &str) -> String {
+        format!(
+            "CALL skill_list_resources {}",
+            SkillResourcePlugin::key(skill)
+        )
+    }
+
+    fn skill_read_prompt(skill: &str, path: &str) -> String {
+        format!(
+            "CALL skill_read_resource {}",
+            serde_json::json!({
+                "source_uuid": SKILL_RESOURCE_SOURCE,
+                "skill_name": skill,
+                "path": path,
+            })
+        )
+    }
+
+    /// `config/patch` declares skill resources, and a session created after
+    /// it has the two skill resource tools and reads what is declared under
+    /// each named key. A session built before the write keeps the tools it
+    /// was built with. The server builds its sessions with the builtin
+    /// tools on; a session created with `enable_builtins: false` has
+    /// neither tool, declared or not.
+    #[tokio::test]
+    async fn config_patch_declares_skill_resources_for_the_sessions_built_after_it() {
+        let plugin = SkillResourcePlugin::new();
+        let llm = Arc::new(SkillResourceScriptLlmClient::default());
+        let (router, _notif_rx, _temp) = test_router_reading_the_config_store(llm.clone()).await;
+        let resource_tools = ["skill_list_resources", "skill_read_resource"];
+        let offers = |offered: &[String]| {
+            resource_tools
+                .iter()
+                .filter(|tool| offered.iter().any(|name| name == *tool))
+                .count()
+        };
+        // A session with no option of its own: the server's default.
+        let create = |prompt: String| serde_json::json!({ "prompt": prompt });
+
+        // Before any declaration: no session has either tool.
+        let earlier = skill_resource_call(
+            &router,
+            "session/create",
+            create(skill_list_prompt("alpha")),
+        )
+        .await["session_id"]
+            .as_str()
+            .expect("session id")
+            .to_string();
+        let undeclared = llm.last_offered();
+        assert!(
+            undeclared.iter().any(|tool| tool == "datetime"),
+            "the session has the builtin tools: {undeclared:?}"
+        );
+        assert_eq!(offers(&undeclared), 0, "{undeclared:?}");
+        assert!(llm.last_result().0, "an undeclared resource is not listed");
+
+        let written =
+            skill_resource_call(&router, "config/patch", plugin.patch(plugin.resources())).await;
+        assert_eq!(
+            written["config"]["skills"]["resources"],
+            plugin.resources(),
+            "the write answers the section as it is stored"
+        );
+
+        // A session built after the write: both tools, and nothing else new.
+        let session = skill_resource_call(
+            &router,
+            "session/create",
+            create(skill_list_prompt("alpha")),
+        )
+        .await["session_id"]
+            .as_str()
+            .expect("session id")
+            .to_string();
+        let mut expected = undeclared.clone();
+        expected.extend(resource_tools.map(String::from));
+        expected.sort();
+        assert_eq!(llm.last_offered(), expected);
+        let listing = llm.last_answer();
+        assert_eq!(
+            listing["artifacts"]
+                .as_array()
+                .expect("artifacts")
+                .iter()
+                .map(|artifact| artifact["path"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["references/guide.md", "shared/docs/conventions.md"]
+        );
+        for (skill, path, content) in [
+            ("alpha", "references/guide.md", SKILL_RESOURCE_GUIDE),
+            (
+                "alpha",
+                "shared/docs/conventions.md",
+                SKILL_RESOURCE_CONVENTIONS,
+            ),
+            (
+                "beta",
+                "shared/docs/conventions.md",
+                SKILL_RESOURCE_CONVENTIONS,
+            ),
+        ] {
+            skill_resource_call(
+                &router,
+                "turn/start",
+                serde_json::json!({
+                    "session_id": session,
+                    "prompt": skill_read_prompt(skill, path),
+                }),
+            )
+            .await;
+            assert_eq!(
+                llm.last_answer()["artifact"]["content"],
+                content,
+                "{skill} reads {path}"
+            );
+        }
+        // What the declaration does not name stays refused.
+        skill_resource_call(
+            &router,
+            "turn/start",
+            serde_json::json!({
+                "session_id": session,
+                "prompt": skill_read_prompt("beta", "references/guide.md"),
+            }),
+        )
+        .await;
+        let (is_error, text) = llm.last_result();
+        assert!(
+            is_error && !text.contains("the skill's own reference"),
+            "{text}"
+        );
+
+        // The session built before the write keeps the tools it was built
+        // with: nothing of a declaration is added to a built session.
+        skill_resource_call(
+            &router,
+            "turn/start",
+            serde_json::json!({
+                "session_id": earlier,
+                "prompt": skill_list_prompt("alpha"),
+            }),
+        )
+        .await;
+        assert_eq!(llm.last_offered(), undeclared);
+        assert!(llm.last_result().0);
+
+        // A session created without the builtin tools has neither tool,
+        // though the realm declares.
+        skill_resource_call(
+            &router,
+            "session/create",
+            serde_json::json!({
+                "prompt": skill_list_prompt("alpha"),
+                "enable_builtins": false,
+            }),
+        )
+        .await;
+        let bare = llm.last_offered();
+        assert!(
+            !bare.iter().any(|tool| tool == "datetime"),
+            "the session has no builtin tools: {bare:?}"
+        );
+        assert_eq!(offers(&bare), 0, "{bare:?}");
+    }
+
+    /// A declaration that is wrong without a look at the file system is
+    /// refused at the write as invalid params whose typed data names the
+    /// configuration key and a reason code, through `config/patch` and
+    /// `config/set`; the realm document keeps its bytes and the
+    /// configuration its generation.
+    #[tokio::test]
+    async fn config_writes_refuse_a_wrong_skill_resource_declaration_by_its_key() {
+        let plugin = SkillResourcePlugin::new();
+        let temp = tempfile::tempdir().unwrap();
+        let (document, store) = stated_config_document(&temp).await;
+        let (router, _notif_rx) = test_router_with_config_store(store).await;
+        let before = skill_resource_call(&router, "config/get", serde_json::json!({})).await;
+        let bytes_before = tokio::fs::read_to_string(&document).await.unwrap();
+        let shared = |plugin_root: serde_json::Value, document: &str, skills: &[&str]| {
+            serde_json::json!({
+                "plugin_root": plugin_root,
+                "document": document,
+                "skills": skills.iter().map(|skill| SkillResourcePlugin::key(skill)).collect::<Vec<_>>(),
+            })
+        };
+        let root = serde_json::json!(plugin.root);
+        let cases = [
+            (
+                "a plugin root that is not absolute",
+                serde_json::json!({
+                    "shared_documents": [
+                        shared(root.clone(), "docs/conventions.md", &["alpha"]),
+                        shared(serde_json::json!("plugin"), "docs/glossary.md", &["alpha"]),
+                    ],
+                }),
+                "skills.resources.shared_documents[1]",
+                "plugin_root_not_absolute",
+            ),
+            (
+                "a document path that leaves the plugin root",
+                serde_json::json!({
+                    "shared_documents": [shared(root.clone(), "../conventions.md", &["alpha"])],
+                }),
+                "skills.resources.shared_documents[0]",
+                "document_path_refused",
+            ),
+            (
+                "a shared document that names no skill",
+                serde_json::json!({
+                    "shared_documents": [shared(root.clone(), "docs/conventions.md", &[])],
+                }),
+                "skills.resources.shared_documents[0]",
+                "no_skill",
+            ),
+            (
+                "one listed name for two files of a skill",
+                serde_json::json!({
+                    "shared_documents": [
+                        shared(root.clone(), "docs/conventions.md", &["alpha"]),
+                        shared(
+                            serde_json::json!(plugin.root.join("skills")),
+                            "docs/conventions.md",
+                            &["alpha"],
+                        ),
+                    ],
+                }),
+                "skills.resources.shared_documents[1]",
+                "listing_name_taken",
+            ),
+        ];
+        for (case, resources, key, reason) in cases {
+            let patch = plugin.patch(resources);
+            let mut replaced = before["config"].clone();
+            replaced["skills"] = patch["skills"].clone();
+            for (method, params) in [
+                ("config/patch", patch.clone()),
+                ("config/set", serde_json::json!({ "config": replaced })),
+            ] {
+                let response = router
+                    .dispatch(make_request(method, params))
+                    .await
+                    .expect("a config write answers");
+                assert_eq!(
+                    error_code(&response),
+                    error::INVALID_PARAMS,
+                    "{case} through {method}: {response:?}"
+                );
+                assert_eq!(
+                    response.error.as_ref().and_then(|error| error.data.clone()),
+                    Some(serde_json::json!({
+                        "type": "skill_resource_declaration_refused",
+                        "key": key,
+                        "reason": reason,
+                    })),
+                    "{case} through {method}: the typed data names the key and the reason"
+                );
+                let message = error_message(&response);
+                assert!(
+                    message.contains(key),
+                    "{case} through {method}: the text names the key: {message}"
+                );
+                assert_eq!(
+                    tokio::fs::read_to_string(&document).await.unwrap(),
+                    bytes_before,
+                    "{case} through {method}: the realm document keeps its bytes"
+                );
+            }
+        }
+        let after = skill_resource_call(&router, "config/get", serde_json::json!({})).await;
+        assert_eq!(
+            after, before,
+            "a refused write stores nothing and moves no generation"
+        );
+        assert!(
+            after["config"]["skills"].get("resources").is_none(),
+            "a config that declares nothing answers no resources member"
+        );
+    }
+
     #[cfg(feature = "mob")]
     #[tokio::test]
     async fn mob_compatibility_routes_are_not_found() {
@@ -18232,14 +18779,50 @@ mod tests {
                 )
                 .unwrap();
                 let capture = Capture::default();
-                let writer = capture.clone();
-                let subscriber = tracing_subscriber::fmt()
-                    .with_max_level(tracing::Level::TRACE)
-                    .with_ansi(false)
-                    .without_time()
-                    .with_writer(move || writer.clone())
-                    .finish();
-                let guard = tracing::subscriber::set_default(subscriber);
+                let subscriber = |writer: Capture| {
+                    tracing_subscriber::fmt()
+                        .with_max_level(tracing::Level::TRACE)
+                        .with_ansi(false)
+                        .without_time()
+                        .with_writer(move || writer.clone())
+                        .finish()
+                };
+                // Keep interest in the capture when another thread with no
+                // subscriber first registers one of these callsites.
+                let _anchor = tracing::Dispatch::new(subscriber(Capture::default()));
+                let guard = tracing::subscriber::set_default(subscriber(capture.clone()));
+
+                // While this capture is installed, another row can reach the
+                // handler's callsite first on a thread with no subscriber.
+                // A missing mob needs no actor on this row's parked runtime.
+                let uncaptured_state = Arc::clone(&state);
+                let uncaptured_runtime = Arc::clone(&router.runtime);
+                std::thread::spawn(move || {
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .unwrap();
+                    let params = serde_json::value::RawValue::from_string(
+                        serde_json::json!({
+                            "member_ref": meerkat_contracts::WireMemberRef::encode(
+                                "uncaptured-missing-mob", "uncaptured-member",
+                            ),
+                            "job_id": "uncaptured-missing-job",
+                        })
+                        .to_string(),
+                    )
+                    .unwrap();
+                    let response = runtime.block_on(handlers::jobs::handle_member_job(
+                        Some(RpcId::Num(1)),
+                        Some(&params),
+                        &uncaptured_state,
+                        &uncaptured_runtime,
+                    ));
+                    assert!(response.error.is_some(), "the uncaptured call misses");
+                })
+                .join()
+                .expect("the uncaptured call finishes");
+
                 let response = handlers::jobs::handle_member_job(
                     Some(RpcId::Num(1)),
                     Some(&params),
@@ -18250,6 +18833,10 @@ mod tests {
                 drop(guard);
                 assert!(response.error.is_some(), "staging: the call misses");
                 let text = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+                assert!(
+                    text.contains("mob/member_job: not answered"),
+                    "the handler's line is captured after another thread reaches it first: {text}"
+                );
                 text.lines().map(str::to_string).collect::<Vec<String>>()
             }
         };

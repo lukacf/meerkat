@@ -71,6 +71,10 @@ const HANDLER_FILES: &[(&str, &str)] = &[
         include_str!("memory_scope_methods.rs"),
     ),
     ("rpc/mob_addressing.rs", include_str!("mob_addressing.rs")),
+    (
+        "rpc/mob_host_methods.rs",
+        include_str!("mob_host_methods.rs"),
+    ),
     ("rpc/mob_hosting.rs", include_str!("mob_hosting.rs")),
     ("rpc/mob_methods.rs", include_str!("mob_methods.rs")),
     (
@@ -78,6 +82,10 @@ const HANDLER_FILES: &[(&str, &str)] = &[
         include_str!("operator_methods.rs"),
     ),
     ("rpc/params.rs", include_str!("params.rs")),
+    (
+        "rpc/pending_promotion_methods.rs",
+        include_str!("pending_promotion_methods.rs"),
+    ),
     ("rpc/purge_methods.rs", include_str!("purge_methods.rs")),
     (
         "rpc/question_set_methods.rs",
@@ -112,6 +120,7 @@ const HANDLER_FILES: &[(&str, &str)] = &[
         "rpc/topology_methods.rs",
         include_str!("topology_methods.rs"),
     ),
+    ("rpc/verdict_methods.rs", include_str!("verdict_methods.rs")),
     (
         "rpc/work_order_exchange_methods.rs",
         include_str!("work_order_exchange_methods.rs"),
@@ -909,6 +918,7 @@ pub(super) const HOST_SCOPED_STDIO_METHODS: &[&str] = &[
 const STDIO_FAMILY_GUARDS: &[&str] = &[
     "MOBPACK_AUTHORING_METHODS.contains(&method)",
     "mob_methods::is_member_declaration_method(method)",
+    "mob_host_methods::is_mob_host_method(method)",
     "tool_grant_methods::is_tool_grant_method(method)",
     "identity_methods::is_identity_family_method(method)",
     "realm_mcp_methods::is_realm_mcp_method(method)",
@@ -2469,14 +2479,16 @@ fn literal_bindings(lines: &[&str], open: usize) -> std::collections::BTreeMap<S
 /// gives the launch mob's entry the three services a request needs beside
 /// the mob's identity context: nothing, when it gives them once, before it
 /// builds the context it hands the stdio dispatch, and by the bindings that
-/// context carries.
+/// context carries. The launch is the file's production code: a test
+/// module of the file that builds a dispatch context for a runtime it boots
+/// itself is not read.
 fn launch_request_services_findings(source: &str) -> Vec<String> {
     const SERVICES: [&str; 3] = [
         "agent_memory_provider",
         "compaction_floors",
         "transcript_edit_service",
     ];
-    let code = code_only(source);
+    let code = without_test_modules(&code_only(source));
     let lines: Vec<&str> = code.lines().collect();
     let opening = |text: &str| -> Vec<usize> {
         (0..lines.len())

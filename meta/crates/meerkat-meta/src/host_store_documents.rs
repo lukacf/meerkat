@@ -314,24 +314,29 @@ impl MetaDocuments {
     }
 
     /// The document `key`, `None` when the realm holds none.
+    ///
+    /// The scope is held as a write holds it and never armed: however the
+    /// read ends, it is let go through the realm, which lets a scope with a
+    /// call queued for it go where that call can run.
     pub(crate) async fn read(&self, key: &str) -> Result<Option<Arc<Vec<u8>>>, MetaDocumentError> {
         let id = ScopeId::new(META_DOCUMENT_FAMILY, key);
-        let mut guards = self.realm.lock_scopes(std::slice::from_ref(&id)).await;
-        let Some(mut state) = guards.pop() else {
+        let guards = self.realm.lock_scopes(std::slice::from_ref(&id)).await;
+        let mut scopes = ArmedScopes::new(Arc::clone(&self.realm), guards);
+        let Some(state) = scopes.guards_mut().first_mut() else {
             return Err(MetaDocumentError::Store {
                 key: key.to_string(),
                 error: SpiError::Misuse("a locked document scope is missing".to_string()),
             });
         };
         self.realm
-            .check_scope(&state)
+            .check_scope(state)
             .map_err(Self::store_error(key))?;
         if !state.exists() {
             return Ok(None);
         }
         let mut pinned = self
             .realm
-            .pinned_values(&mut state)
+            .pinned_values(state)
             .await
             .map_err(Self::store_error(key))?;
         Ok(pinned.remove(DOCUMENT_ENTRY))

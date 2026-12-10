@@ -1,0 +1,592 @@
+{
+  "version": 1,
+  "schema": "ForkedParticipantLifecycleMachine",
+  "ci": {
+    "requested_profile": "ci",
+    "admission_profile": "ci",
+    "disposition": "optimized",
+    "model_sha256": "ebc29f41846888a8b66b8cc3d564c551d0b3b0d733e3427814b4149c76e553bf",
+    "config_sha256": "740b4bb0e8e8b5c5376e5153b8a176fa18cc90a8e8c25b7ec0261fec1e9b0f40",
+    "incoming_companion_sha256": "b59876c4a62ed9388fc1ec22e5da943a7e08891eda8d9d5a6fb03d9a55b6c476",
+    "output_companion_sha256": "54a9c044a62d7d1d018e18d518d9bd5cd99ee077dd69c017d6c638b49ce98ba5",
+    "admitted_transitions": {
+      "ActivateActivationFailedMalformed": [
+        "StringValues",
+        "StringValues"
+      ],
+      "ActivateActivationFailedMismatch": [
+        "StringValues",
+        "StringValues"
+      ],
+      "ActivateActivationFailedRecovery": [
+        "StringValues",
+        "StringValues"
+      ],
+      "ActivateReserved": [
+        "StringValues",
+        "StringValues"
+      ],
+      "ActivateReservedMalformed": [
+        "StringValues",
+        "StringValues"
+      ],
+      "ActivateReservedMismatch": [
+        "StringValues",
+        "StringValues"
+      ],
+      "AttachActiveAlreadyReleased": [
+        "StringValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "AttachActiveBudgetSpent": [
+        "StringValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "AttachActiveExpired": [
+        "StringValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "AttachActiveGrant": [
+        "StringValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "AttachActiveMalformed": [
+        "StringValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "AttachAttachedAlreadyReleased": [
+        "StringValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "AttachAttachedBusy": [
+        "StringValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "AttachAttachedReplay": [
+        "StringValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "AttachAuthenticationInvalidActivationFailed": [
+        "StringValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "AttachAuthenticationInvalidActive": [
+        "StringValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "AttachAuthenticationInvalidAttached": [
+        "StringValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "AttachAuthenticationInvalidEmpty": [
+        "StringValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "AttachAuthenticationInvalidExhausted": [
+        "StringValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "AttachAuthenticationInvalidExpired": [
+        "StringValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "AttachAuthenticationInvalidExpiryPendingAttached": [
+        "StringValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "AttachAuthenticationInvalidReserved": [
+        "StringValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "AttachAuthenticationInvalidRevocationPendingAttached": [
+        "StringValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "AttachAuthenticationInvalidRevoked": [
+        "StringValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "AttachExhaustedCapabilityExhausted": [
+        "StringValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "AttachExpiredCapabilityExpired": [
+        "StringValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "AttachExpiredCapabilityExpiryPendingAttached": [
+        "StringValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "AttachNotActiveActivationFailed": [
+        "StringValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "AttachNotActiveEmpty": [
+        "StringValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "AttachNotActiveReserved": [
+        "StringValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "AttachRevokedCapabilityRevocationPendingAttached": [
+        "StringValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "AttachRevokedCapabilityRevoked": [
+        "StringValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ]
+    },
+    "domain_recipes": {
+      "cfg:StringValues": "{\"alpha\"}"
+    },
+    "binding_orders": {
+      "ActivateActivationFailedMalformed": [
+        "request_fingerprint",
+        "fork_activation_id"
+      ],
+      "ActivateActivationFailedMismatch": [
+        "request_fingerprint",
+        "fork_activation_id"
+      ],
+      "ActivateActivationFailedRecovery": [
+        "request_fingerprint",
+        "fork_activation_id"
+      ],
+      "ActivateReserved": [
+        "request_fingerprint",
+        "fork_activation_id"
+      ],
+      "ActivateReservedMalformed": [
+        "request_fingerprint",
+        "fork_activation_id"
+      ],
+      "ActivateReservedMismatch": [
+        "request_fingerprint",
+        "fork_activation_id"
+      ],
+      "AttachActiveAlreadyReleased": [
+        "attachment_id"
+      ],
+      "AttachActiveBudgetSpent": [
+        "attachment_id"
+      ],
+      "AttachActiveExpired": [
+        "attachment_id"
+      ],
+      "AttachActiveGrant": [
+        "attachment_id"
+      ],
+      "AttachActiveMalformed": [
+        "attachment_id",
+        "expired"
+      ],
+      "AttachAttachedAlreadyReleased": [
+        "attachment_id",
+        "expired"
+      ],
+      "AttachAttachedBusy": [
+        "attachment_id",
+        "expired"
+      ],
+      "AttachAttachedReplay": [
+        "attachment_id",
+        "expired"
+      ],
+      "AttachAuthenticationInvalidActivationFailed": [
+        "attachment_id",
+        "expired"
+      ],
+      "AttachAuthenticationInvalidActive": [
+        "attachment_id",
+        "expired"
+      ],
+      "AttachAuthenticationInvalidAttached": [
+        "attachment_id",
+        "expired"
+      ],
+      "AttachAuthenticationInvalidEmpty": [
+        "attachment_id",
+        "expired"
+      ],
+      "AttachAuthenticationInvalidExhausted": [
+        "attachment_id",
+        "expired"
+      ],
+      "AttachAuthenticationInvalidExpired": [
+        "attachment_id",
+        "expired"
+      ],
+      "AttachAuthenticationInvalidExpiryPendingAttached": [
+        "attachment_id",
+        "expired"
+      ],
+      "AttachAuthenticationInvalidReserved": [
+        "attachment_id",
+        "expired"
+      ],
+      "AttachAuthenticationInvalidRevocationPendingAttached": [
+        "attachment_id",
+        "expired"
+      ],
+      "AttachAuthenticationInvalidRevoked": [
+        "attachment_id",
+        "expired"
+      ],
+      "AttachExhaustedCapabilityExhausted": [
+        "attachment_id",
+        "expired"
+      ],
+      "AttachExpiredCapabilityExpired": [
+        "attachment_id",
+        "expired"
+      ],
+      "AttachExpiredCapabilityExpiryPendingAttached": [
+        "attachment_id",
+        "expired"
+      ],
+      "AttachNotActiveActivationFailed": [
+        "attachment_id",
+        "expired"
+      ],
+      "AttachNotActiveEmpty": [
+        "attachment_id",
+        "expired"
+      ],
+      "AttachNotActiveReserved": [
+        "attachment_id",
+        "expired"
+      ],
+      "AttachRevokedCapabilityRevocationPendingAttached": [
+        "attachment_id",
+        "expired"
+      ],
+      "AttachRevokedCapabilityRevoked": [
+        "attachment_id",
+        "expired"
+      ]
+    }
+  },
+  "deep": {
+    "requested_profile": "deep",
+    "admission_profile": "deep",
+    "disposition": "optimized",
+    "model_sha256": "ebc29f41846888a8b66b8cc3d564c551d0b3b0d733e3427814b4149c76e553bf",
+    "config_sha256": "f79b2ba1bb7538c445b16eed191c622377e42ec97ce89628697766b66b2b3851",
+    "incoming_companion_sha256": "b59876c4a62ed9388fc1ec22e5da943a7e08891eda8d9d5a6fb03d9a55b6c476",
+    "output_companion_sha256": "54a9c044a62d7d1d018e18d518d9bd5cd99ee077dd69c017d6c638b49ce98ba5",
+    "admitted_transitions": {
+      "ActivateActivationFailedMalformed": [
+        "StringValues",
+        "StringValues"
+      ],
+      "ActivateActivationFailedMismatch": [
+        "StringValues",
+        "StringValues"
+      ],
+      "ActivateActivationFailedRecovery": [
+        "StringValues",
+        "StringValues"
+      ],
+      "ActivateReserved": [
+        "StringValues",
+        "StringValues"
+      ],
+      "ActivateReservedMalformed": [
+        "StringValues",
+        "StringValues"
+      ],
+      "ActivateReservedMismatch": [
+        "StringValues",
+        "StringValues"
+      ],
+      "AttachActiveAlreadyReleased": [
+        "StringValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "AttachActiveBudgetSpent": [
+        "StringValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "AttachActiveExpired": [
+        "StringValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "AttachActiveGrant": [
+        "StringValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "AttachActiveMalformed": [
+        "StringValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "AttachAttachedAlreadyReleased": [
+        "StringValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "AttachAttachedBusy": [
+        "StringValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "AttachAttachedReplay": [
+        "StringValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "AttachAuthenticationInvalidActivationFailed": [
+        "StringValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "AttachAuthenticationInvalidActive": [
+        "StringValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "AttachAuthenticationInvalidAttached": [
+        "StringValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "AttachAuthenticationInvalidEmpty": [
+        "StringValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "AttachAuthenticationInvalidExhausted": [
+        "StringValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "AttachAuthenticationInvalidExpired": [
+        "StringValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "AttachAuthenticationInvalidExpiryPendingAttached": [
+        "StringValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "AttachAuthenticationInvalidReserved": [
+        "StringValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "AttachAuthenticationInvalidRevocationPendingAttached": [
+        "StringValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "AttachAuthenticationInvalidRevoked": [
+        "StringValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "AttachExhaustedCapabilityExhausted": [
+        "StringValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "AttachExpiredCapabilityExpired": [
+        "StringValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "AttachExpiredCapabilityExpiryPendingAttached": [
+        "StringValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "AttachNotActiveActivationFailed": [
+        "StringValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "AttachNotActiveEmpty": [
+        "StringValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "AttachNotActiveReserved": [
+        "StringValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "AttachRevokedCapabilityRevocationPendingAttached": [
+        "StringValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "AttachRevokedCapabilityRevoked": [
+        "StringValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ]
+    },
+    "domain_recipes": {
+      "cfg:StringValues": "{\"alpha\", \"beta\", \"\"}"
+    },
+    "binding_orders": {
+      "ActivateActivationFailedMalformed": [
+        "request_fingerprint",
+        "fork_activation_id"
+      ],
+      "ActivateActivationFailedMismatch": [
+        "request_fingerprint",
+        "fork_activation_id"
+      ],
+      "ActivateActivationFailedRecovery": [
+        "request_fingerprint",
+        "fork_activation_id"
+      ],
+      "ActivateReserved": [
+        "request_fingerprint",
+        "fork_activation_id"
+      ],
+      "ActivateReservedMalformed": [
+        "request_fingerprint",
+        "fork_activation_id"
+      ],
+      "ActivateReservedMismatch": [
+        "request_fingerprint",
+        "fork_activation_id"
+      ],
+      "AttachActiveAlreadyReleased": [
+        "attachment_id"
+      ],
+      "AttachActiveBudgetSpent": [
+        "attachment_id"
+      ],
+      "AttachActiveExpired": [
+        "attachment_id"
+      ],
+      "AttachActiveGrant": [
+        "attachment_id"
+      ],
+      "AttachActiveMalformed": [
+        "attachment_id",
+        "expired"
+      ],
+      "AttachAttachedAlreadyReleased": [
+        "attachment_id",
+        "expired"
+      ],
+      "AttachAttachedBusy": [
+        "attachment_id",
+        "expired"
+      ],
+      "AttachAttachedReplay": [
+        "attachment_id",
+        "expired"
+      ],
+      "AttachAuthenticationInvalidActivationFailed": [
+        "attachment_id",
+        "expired"
+      ],
+      "AttachAuthenticationInvalidActive": [
+        "attachment_id",
+        "expired"
+      ],
+      "AttachAuthenticationInvalidAttached": [
+        "attachment_id",
+        "expired"
+      ],
+      "AttachAuthenticationInvalidEmpty": [
+        "attachment_id",
+        "expired"
+      ],
+      "AttachAuthenticationInvalidExhausted": [
+        "attachment_id",
+        "expired"
+      ],
+      "AttachAuthenticationInvalidExpired": [
+        "attachment_id",
+        "expired"
+      ],
+      "AttachAuthenticationInvalidExpiryPendingAttached": [
+        "attachment_id",
+        "expired"
+      ],
+      "AttachAuthenticationInvalidReserved": [
+        "attachment_id",
+        "expired"
+      ],
+      "AttachAuthenticationInvalidRevocationPendingAttached": [
+        "attachment_id",
+        "expired"
+      ],
+      "AttachAuthenticationInvalidRevoked": [
+        "attachment_id",
+        "expired"
+      ],
+      "AttachExhaustedCapabilityExhausted": [
+        "attachment_id",
+        "expired"
+      ],
+      "AttachExpiredCapabilityExpired": [
+        "attachment_id",
+        "expired"
+      ],
+      "AttachExpiredCapabilityExpiryPendingAttached": [
+        "attachment_id",
+        "expired"
+      ],
+      "AttachNotActiveActivationFailed": [
+        "attachment_id",
+        "expired"
+      ],
+      "AttachNotActiveEmpty": [
+        "attachment_id",
+        "expired"
+      ],
+      "AttachNotActiveReserved": [
+        "attachment_id",
+        "expired"
+      ],
+      "AttachRevokedCapabilityRevocationPendingAttached": [
+        "attachment_id",
+        "expired"
+      ],
+      "AttachRevokedCapabilityRevoked": [
+        "attachment_id",
+        "expired"
+      ]
+    }
+  }
+}

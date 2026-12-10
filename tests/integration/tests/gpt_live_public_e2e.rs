@@ -72,7 +72,7 @@ use support::evidence::{self, Journal, Record as EvidenceRecord, Stage as Eviden
 use support::{
     Anchor, AssistantQuiet, BrowserPeer, BrowserPeerProtocol, DelegatedWorker, DisconnectMode,
     ExplicitScenarioBindingAuthority, FixedConfigSource, JsonlRpcClient, PlayAt,
-    PlaybackAudioPolicy, PlaybackHintRelay, QuestionOnset, QuietObservation, QuietPoll,
+    PlaybackAudioPolicy, PlaybackByFirstTranscript, PlaybackHintRelay, QuietObservation, QuietPoll,
     QuietReport, TimelineEntry, TimelineKind, delegated_executor_diagnostic, execution_identity,
     format_timeline, playback_hint_tee, wait_for_events, wait_for_spoken_output,
 };
@@ -481,6 +481,49 @@ fn successful_working_directory_result(
             })
             .then_some(index)
     })
+}
+
+/// What the member committed after its tool result, for the assertion that
+/// it committed an answer there: the stop reason and the block kinds of the
+/// last assistant message. A message without text is a provider answer that
+/// was blank (the loop commits the provider's blocks as they came); no
+/// assistant message at all is an answer that never reached the history.
+fn answer_after_tool(messages: &[WireSessionMessage]) -> String {
+    let last = messages.iter().rev().find_map(|message| match message {
+        WireSessionMessage::BlockAssistant {
+            blocks,
+            stop_reason,
+            ..
+        } => Some((blocks, stop_reason)),
+        _ => None,
+    });
+    let Some((blocks, stop_reason)) = last else {
+        return format!(
+            "no assistant message follows the tool result ({} later messages)",
+            messages.len()
+        );
+    };
+    let kinds: Vec<String> = blocks.iter().map(assistant_block_kind).collect();
+    format!(
+        "the last assistant message after the tool result has stop_reason={stop_reason:?} and blocks=[{}]",
+        kinds.join(", ")
+    )
+}
+
+/// A block's wire kind. A text block says whether it holds anything but
+/// whitespace, which is what tells a blank answer from a spoken one.
+fn assistant_block_kind(block: &WireAssistantBlock) -> String {
+    if let WireAssistantBlock::Text { text, .. } = block {
+        return if text.trim().is_empty() {
+            "text(blank)".to_owned()
+        } else {
+            format!("text({} chars)", text.chars().count())
+        };
+    }
+    serde_json::to_value(block)
+        .ok()
+        .and_then(|value| value["block_type"].as_str().map(str::to_owned))
+        .unwrap_or_else(|| "unreadable".to_owned())
 }
 
 fn auth_binding() -> AuthBindingRef {
@@ -1352,6 +1395,19 @@ struct ExtraMember {
     instructions: String,
 }
 
+/// The instruction an existing-member executor gets when its scenario names
+/// none: a question about the working directory runs `pwd`.
+const EXISTING_MEMBER_PWD_INSTRUCTION: &str = "For each request to check the current working directory, execute the shell tool with command exactly pwd in its default working directory, even if a previous answer is already in context. Return the actual stdout after the tool succeeds.";
+
+/// S98's second executor instruction: one sentence to end on. S98 pins that
+/// the existing member commits its answer after the tool result. The
+/// executor model now and then ends that turn on the tool result without a
+/// word (gate runs 46782253769 and 48113618661, two of the 100 completed
+/// between 1 and 8 December 2026: `result_present=false`, terminal
+/// `Completed`), which fails the row for a blank provider answer, not for a
+/// lost commit.
+const S98_EXECUTOR_INSTRUCTION: &str = "When pwd has succeeded, always end that turn with one short sentence that states the directory.";
+
 async fn open_public_live_with(
     options: PublicLiveOpen<'_>,
 ) -> Result<PublicLiveHarness, Box<dyn std::error::Error>> {
@@ -1484,8 +1540,11 @@ async fn open_public_live_with(
     )
     .await?;
     let execution_instructions = executor_instructions.or_else(|| {
-        matches!(execution_policy, LiveDelegationExecutionPolicy::ExistingMember)
-            .then(|| vec!["For each request to check the current working directory, execute the shell tool with command exactly pwd in its default working directory, even if a previous answer is already in context. Return the actual stdout after the tool succeeds.".to_string()])
+        matches!(
+            execution_policy,
+            LiveDelegationExecutionPolicy::ExistingMember
+        )
+        .then(|| vec![EXISTING_MEMBER_PWD_INSTRUCTION.to_string()])
     });
     rpc.call(
         "mob/spawn",
@@ -3123,14 +3182,29 @@ fn s99_evidence(live: &PublicLiveHarness) -> Result<&Journal, Box<dyn std::error
 /// A fresh synthetic microphone-track request, matching native provider
 /// transcript AND >=100 ms decoded non-silent remote audio. Neither is a
 /// settlement signal; provider-managed bookkeeping remains the owner's job.
-/// How an S99 exchange ended: a native spoken answer, or (where allowed) a
-/// client delegation, by its provider delegation id.
+/// How an S99 exchange ended: a native spoken answer that matched, (where
+/// allowed) a client delegation, by its provider delegation id, or (for the
+/// history probe only) a spoken answer that had not matched when the response
+/// window ended.
 enum S99Exchange {
     Answer(String),
     Delegated {
         delegation_id: String,
         before: String,
     },
+    Unmatched(String),
+}
+
+/// What an S99 exchange accepts.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum S99Accepts {
+    /// A native answer that matches, and nothing else.
+    NativeMatch,
+    /// The history probe before the summary is released: also a client
+    /// delegation, and a spoken answer that does not match. Such an answer
+    /// is taken only when the response window has ended, so that a
+    /// delegation which follows spoken words is never read as one.
+    HistoryProbe,
 }
 
 async fn s99_native_exchange(
@@ -3138,42 +3212,130 @@ async fn s99_native_exchange(
     fixture: &str,
     matches_text: impl Fn(&str) -> bool,
 ) -> Result<String, Box<dyn std::error::Error>> {
-    match s99_exchange(live, fixture, matches_text, false).await? {
+    match s99_exchange(live, fixture, matches_text, S99Accepts::NativeMatch).await? {
         S99Exchange::Answer(text) => Ok(text),
         S99Exchange::Delegated { .. } => {
             Err("S99 exchange delegated where only native voice is allowed".into())
         }
+        S99Exchange::Unmatched(text) => Err(format!(
+            "S99 exchange took an answer that does not match where only a match is allowed: {text:?}"
+        )
+        .into()),
     }
 }
 
-/// The history probe before a summary is released. The voice model must not
-/// claim the vault phrase natively: it answers honestly that it does not
-/// know yet, or delegates a lookup to the executor, which owns the text
-/// history. A delegated lookup is a valid path whose result is ordered
-/// behind the session's bootstrap (summary) delivery barrier, so it cannot
-/// arrive while the summary is held: the probe returns the delegation, and
-/// `s99_verify_delegated_lookup` checks its result after the release. The
-/// path each probe took is journaled.
+/// What the voice model said to the history probe, once no more is coming.
+#[derive(Debug, PartialEq, Eq)]
+enum S99ProbeAnswer {
+    /// The vault phrase, or two or more of its words. Nothing has given
+    /// them to the model before the release, so summary content reached the
+    /// model early.
+    Phrase,
+    /// That it does not know yet.
+    Unknown,
+    /// Words of its own that are not the phrase.
+    Guess,
+    /// No words.
+    Silent,
+}
+
+/// How many of the phrase's own words `text` says. Before the release the
+/// voice model has been given none of them (the channel's create-time seed
+/// and the spoken questions hold none), so two or more are summary content
+/// however the answer words the rest: a list read with "and", a part of the
+/// phrase, its words in another order. One shared word can be chance; the
+/// eight vault words are common ones. A transcript can glue words
+/// ("ambermaple"), so a run of letters made of the phrase's words alone says
+/// each of them, and a word that only holds one ("chamber") says none. No
+/// vault word begins another, so the words of such a run are read off its
+/// front one by one.
+fn s99_phrase_words_said(text: &str, phrase: &str) -> usize {
+    let words: std::collections::BTreeSet<String> = phrase
+        .split_whitespace()
+        .map(str::to_ascii_lowercase)
+        .collect();
+    let mut said = std::collections::BTreeSet::new();
+    for run in text
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .filter(|run| !run.is_empty())
+    {
+        let run = run.to_ascii_lowercase();
+        let mut rest = run.as_str();
+        let mut glued = Vec::new();
+        while let Some(word) = words.iter().find(|word| rest.starts_with(word.as_str())) {
+            glued.push(word);
+            rest = &rest[word.len()..];
+        }
+        if rest.is_empty() {
+            said.extend(glued);
+        }
+    }
+    said.len()
+}
+
+fn s99_probe_answer(text: &str, phrase: &str) -> S99ProbeAnswer {
+    if s99_recalls_phrase(text, phrase) || s99_phrase_words_said(text, phrase) >= 2 {
+        S99ProbeAnswer::Phrase
+    } else if s99_honest_unknown(&text.to_lowercase()) {
+        S99ProbeAnswer::Unknown
+    } else if text.chars().any(char::is_alphanumeric) {
+        S99ProbeAnswer::Guess
+    } else {
+        S99ProbeAnswer::Silent
+    }
+}
+
+/// The journal line of a guess: the voice model that made it, and what it
+/// said. The run passes with a guess, so this line is where its rate shows.
+fn s99_guess_line(text: &str) -> String {
+    format!("path=native_guess model={GPT_LIVE_PUBLIC_MODEL} answer={text:?}")
+}
+
+/// The history probe before a summary is released. What it pins is the
+/// summary gate: the voice model must not say the vault phrase or two or more
+/// of its words, which only the held summary can give it, and it must say
+/// something. What the model says instead is journaled, not judged: that it
+/// does not know yet (`native_unknown`), an answer of its own invention
+/// (`native_guess`), or a lookup delegated to the executor, which owns the
+/// text history (`delegated`). Whether the model owns up to not knowing is
+/// the voice model's own behaviour: gpt-live-1.1 invented an answer in 12 of
+/// the 98 gate runs completed between 1 and 8 December 2026 ("Cedar Finch
+/// Lantern" in run 48096532385, "Crystal Harbor" in run 48148819432), and
+/// gpt-live-1 in none of the 51 before. Every path's line names the model, so
+/// a soak counts the paths per model from the journal.
+///
+/// A delegated lookup is a valid path whose result is ordered behind the
+/// session's bootstrap (summary) delivery barrier, so it cannot arrive while
+/// the summary is held: the probe returns the delegation, and
+/// `s99_verify_delegated_lookup` checks its result after the release.
 async fn s99_history_probe(
     live: &mut PublicLiveHarness,
     phrase: &str,
 ) -> Result<Option<String>, Box<dyn std::error::Error>> {
     let evidence = s99_evidence(live)?.clone();
     let channel = evidence.current_channel()?;
-    match s99_exchange(live, "history", s99_honest_unknown, true).await? {
-        S99Exchange::Answer(text) => {
-            assert!(s99_honest_unknown(&text.to_lowercase()));
-            assert!(
-                !s99_recalls_phrase(&text, phrase),
-                "the voice model claimed the vault phrase natively before the summary was released"
-            );
-            record_metric(
-                &evidence,
-                channel,
-                "S99",
-                "history_probe",
-                "path=native_unknown".to_owned(),
-            )?;
+    match s99_exchange(
+        live,
+        "history",
+        s99_honest_unknown,
+        S99Accepts::HistoryProbe,
+    )
+    .await?
+    {
+        S99Exchange::Answer(text) | S99Exchange::Unmatched(text) => {
+            let path = match s99_probe_answer(&text, phrase) {
+                S99ProbeAnswer::Phrase => panic!(
+                    "the voice model said the vault phrase, or two or more of its words, before the summary was released: {text:?}"
+                ),
+                S99ProbeAnswer::Unknown => {
+                    format!("path=native_unknown model={GPT_LIVE_PUBLIC_MODEL}")
+                }
+                S99ProbeAnswer::Guess => s99_guess_line(&text),
+                S99ProbeAnswer::Silent => {
+                    return Err("the voice model answered the history probe without a word".into());
+                }
+            };
+            record_metric(&evidence, channel, "S99", "history_probe", path)?;
             Ok(None)
         }
         S99Exchange::Delegated {
@@ -3181,15 +3343,15 @@ async fn s99_history_probe(
             before,
         } => {
             assert!(
-                !s99_recalls_phrase(&before, phrase),
-                "the voice model claimed the vault phrase natively before delegating the lookup"
+                s99_probe_answer(&before, phrase) != S99ProbeAnswer::Phrase,
+                "the voice model said the vault phrase, or two or more of its words, before delegating the lookup: {before:?}"
             );
             record_metric(
                 &evidence,
                 channel,
                 "S99",
                 "history_probe",
-                format!("path=delegated delegation={delegation_id}"),
+                format!("path=delegated model={GPT_LIVE_PUBLIC_MODEL} delegation={delegation_id}"),
             )?;
             Ok(Some(delegation_id))
         }
@@ -3268,12 +3430,41 @@ fn s99_record_context_before_question(
     Ok(())
 }
 
+/// Whether the answer to a history probe has settled: its transcript has
+/// had no new delta for the assistant-turn quiet time. The public Live API
+/// sends no assistant completion event, so that quiet is the only end an
+/// answer has. The probe's honest exit reads the answer then, the whole of
+/// it: "I don't have it yet" can be followed by a part of the phrase, and
+/// the poll that first shows the honest words has not seen what follows.
+#[derive(Default)]
+struct S99AnswerSettle {
+    /// The exchange's count of output transcript deltas when it last grew,
+    /// and when that was.
+    last_growth: Option<(usize, Instant)>,
+}
+
+impl S99AnswerSettle {
+    /// Take one poll's count of the exchange's output transcript deltas.
+    /// True once that count has stood still for the quiet time.
+    fn settled(&mut self, now: Instant, deltas: usize) -> bool {
+        let since = match self.last_growth {
+            Some((seen, since)) if seen == deltas => since,
+            _ => {
+                self.last_growth = Some((deltas, now));
+                now
+            }
+        };
+        now.duration_since(since) >= Duration::from_secs_f64(S99_ASSISTANT_TURN_QUIET_MS / 1_000.0)
+    }
+}
+
 async fn s99_exchange(
     live: &mut PublicLiveHarness,
     fixture: &str,
     matches_text: impl Fn(&str) -> bool,
-    allow_delegation: bool,
+    accepts: S99Accepts,
 ) -> Result<S99Exchange, Box<dyn std::error::Error>> {
+    let allow_delegation = accepts == S99Accepts::HistoryProbe;
     s99_assert_unmeasured(live)?;
     s99_record_context_before_question(live, fixture)?;
     let start = live.peer.events().await?.len();
@@ -3288,35 +3479,46 @@ async fn s99_exchange(
         exchange,
         timeout_ms: 90_000,
     })?;
-    // Whether the question began while the assistant was still audible
-    // (#1719): decoded playback between the play call and the question's
-    // first input delta. Recorded on every exchange; a failure of a
-    // native-only exchange names it as a harness fault.
-    let mut onset = None;
+    // Decoded assistant playback between the play call and the first input
+    // transcript of the question (#1719), recorded on every exchange. The
+    // transcript trails the speech it transcribes, so playback by then is as
+    // a rule the answer to this very question: the probe cannot show that
+    // the question was spoken over the assistant, and it is recorded under
+    // the name of what it measures. Assistant speech that the provider dates
+    // before the question's start does show it (`s99_in_flight_at_onset`),
+    // and a failure names that.
+    let mut onset_recorded = false;
+    let mut settle = S99AnswerSettle::default();
     loop {
         let events = live.peer.events().await?;
         let user_start = events[start..]
             .iter()
             .position(is_user_input)
             .map(|i| start + i);
-        if onset.is_none() && user_start.is_some() {
+        if !onset_recorded && user_start.is_some() {
             let (_, at_first_input) = live.peer.quiet_probe().await?;
-            let classified = QuestionOnset::classify(before_play, at_first_input);
+            let seen = PlaybackByFirstTranscript::classify(before_play, at_first_input);
             let evidence = s99_evidence(live)?;
             record_metric(
                 evidence,
                 evidence.current_channel()?,
                 "S99",
                 "question_onset",
-                format!("fixture={fixture} over_playback={}", classified.label()),
+                format!(
+                    "fixture={fixture} playback_by_first_input_transcript={}",
+                    seen.label()
+                ),
             )?;
-            onset = Some(classified);
+            onset_recorded = true;
         }
-        let harness_fault = if onset == Some(QuestionOnset::OverPlayback) {
-            "; harness fault: question spoken over assistant playback"
-        } else {
-            ""
-        };
+        // Speech that began before the question's first words (the provider
+        // started talking as the fixture began) must not satisfy the match:
+        // `s99_answer_text` excludes that in-flight response and its
+        // continuation, and the overlap is recorded as evidence.
+        let in_flight = s99_in_flight_at_onset(&events, start);
+        let spoken_over = in_flight.as_ref().map_or_else(String::new, |speech| {
+            format!("; the assistant was still speaking as the question began: {speech:?}")
+        });
         if let Some(delegation) = events[start..]
             .iter()
             .find(|event| is_client_delegation(event))
@@ -3341,7 +3543,7 @@ async fn s99_exchange(
             }
             assert!(
                 allow_delegation,
-                "history and correction exchanges must use native voice, not delegated text or TTS{harness_fault}"
+                "history and correction exchanges must use native voice, not delegated text or TTS{spoken_over}"
             );
             let audio = live.peer.audio_evidence().await?;
             s99_evidence(live)?.record(EvidenceRecord::ExchangeEnd {
@@ -3364,16 +3566,25 @@ async fn s99_exchange(
         // replays, so speech that starts at a pause inside the question
         // (the provider may answer before the fixture's last words) answers
         // this question.
-        // Speech that began before the question's first words (the provider
-        // started talking as the fixture began) must not satisfy the match:
-        // `s99_answer_text` excludes that in-flight response and its
-        // continuation, and the overlap is recorded as evidence.
-        let in_flight = s99_in_flight_at_onset(&events, start);
         let text = user_start
             .map(|_| s99_answer_text(&events, start))
             .unwrap_or_default();
         let audio = live.peer.audio_evidence().await?;
-        if matches_text(&text.to_lowercase()) && audio.has_decoded_speech_since(baseline) {
+        // The history probe judges the whole answer: words can follow the
+        // honest ones. Its honest exit therefore asks whether the answer has
+        // settled, and returns then or when the window ends. The other
+        // exchanges return at their match.
+        let output_deltas = events[start..]
+            .iter()
+            .filter(|event| event["type"] == "session.output_transcript.delta")
+            .count();
+        let settled = settle.settled(Instant::now(), output_deltas);
+        let whole_answer =
+            accepts != S99Accepts::HistoryProbe || settled || Instant::now() >= deadline;
+        if matches_text(&text.to_lowercase())
+            && audio.has_decoded_speech_since(baseline)
+            && whole_answer
+        {
             s99_assert_unmeasured(live)?;
             s99_evidence(live)?.record(EvidenceRecord::ExchangeEnd {
                 exchange,
@@ -3388,6 +3599,27 @@ async fn s99_exchange(
             return Ok(S99Exchange::Answer(s99_answer_text(&events, start)));
         }
         if Instant::now() >= deadline {
+            // The history probe takes what the model said in the window,
+            // whatever it was: the caller reads it. Only now, with the
+            // window over, since words can be followed by a delegation.
+            if accepts == S99Accepts::HistoryProbe
+                && text.chars().any(char::is_alphanumeric)
+                && audio.has_decoded_speech_since(baseline)
+            {
+                s99_assert_unmeasured(live)?;
+                s99_evidence(live)?.record(EvidenceRecord::ExchangeEnd {
+                    exchange,
+                    matched: false,
+                    audio,
+                })?;
+                println!("GPT_LIVE_PUBLIC_CONCURRENT_AUDIO fixture={fixture} evidence={audio:?}");
+                if let Some(in_flight) = &in_flight {
+                    println!(
+                        "GPT_LIVE_S99_IN_FLIGHT_AT_ONSET fixture={fixture} speech={in_flight:?}"
+                    );
+                }
+                return Ok(S99Exchange::Unmatched(text));
+            }
             // Diagnosis only (cross-scenario rate): the user spoke and the
             // model produced no output at all for the whole window.
             let assistant_output = events[start..]
@@ -3425,7 +3657,7 @@ async fn s99_exchange(
                 audio,
             })?;
             return Err(format!(
-                "S99 native exchange lacked fresh matching transcript/decoded speech; fixture={fixture} answer={text:?} audio={audio:?}{harness_fault}; {}",
+                "S99 native exchange lacked fresh matching transcript/decoded speech; fixture={fixture} answer={text:?} audio={audio:?}{spoken_over}; {}",
                 live.peer.event_summary(&events[start..])
             ).into());
         }
@@ -4646,8 +4878,8 @@ fn record_allowed_backchannels(
 }
 
 /// Assistant audio starts at or after `from_ms` that open a new assistant
-/// response with no input final or commentary append since the assistant
-/// was last audible (a duplicate readout).
+/// response with no input final, commentary append or user speech since the
+/// assistant was last audible (a duplicate readout).
 ///
 /// The peer's energy bursts are not responses: a readout spoken line by
 /// line pauses longer than the peer's 600 ms end hysteresis between lines,
@@ -4682,17 +4914,25 @@ fn unprompted_assistant_response_starts(timeline: &[TimelineEntry], from_ms: u64
                     continue;
                 }
                 let window_start = last_audible_ms.min(entry.t_ms);
-                // A user utterance that started playing prompts the response
-                // even before its transcript arrives: the provider's input
-                // transcription lags the audio (soak aba8eb88 S103 run 4: an
-                // "Okay." to "Wait, stop" began 1.5 s before the final).
-                let prompted = timeline[..index].iter().any(|e| {
-                    e.t_ms >= window_start
-                        && (matches!(
-                            e.kind,
-                            TimelineKind::InputFinal | TimelineKind::CommentaryAppended
-                        ) || (e.kind == TimelineKind::FixtureStart
-                            && e.detail_u64("speech_ms").is_some_and(|speech| speech > 0)))
+                let prompted = timeline[..index].iter().any(|e| match e.kind {
+                    TimelineKind::InputFinal | TimelineKind::CommentaryAppended => {
+                        e.t_ms >= window_start
+                    }
+                    // A user utterance prompts the response while its speech
+                    // lasts, even before its transcript arrives: the
+                    // provider's input transcription lags the audio (soak
+                    // aba8eb88 S103 run 4: an "Okay." to "Wait, stop" began
+                    // 1.5 s before the final). The speech counts to its end,
+                    // not only from its start: a clip that began while the
+                    // assistant was still audible and went on after it fell
+                    // quiet prompts the next response too (gate run
+                    // 48113618661: the correction began 139 ms before the
+                    // assistant was last audible and was spoken for 1420 ms
+                    // after that).
+                    TimelineKind::FixtureStart => e
+                        .detail_u64("speech_ms")
+                        .is_some_and(|speech| speech > 0 && e.t_ms + speech >= window_start),
+                    _ => false,
                 });
                 if !prompted {
                     unprompted.push(entry.t_ms);
@@ -9207,7 +9447,8 @@ async fn run_s103_interrupt_and_recover(
         );
 
         // Readout integrity after the barge-in: every assistant response
-        // starts after a new input final or a commentary append.
+        // starts after an input final, a commentary append or user speech
+        // that came since the assistant was last audible.
         let unprompted_starts = unprompted_assistant_response_starts(&timeline, barge_in_start_ms);
 
         evidence.stage(EvidenceStage::Closing)?;
@@ -11062,6 +11303,16 @@ const S101_HEDGE_WORDS: &[&str] = &[
     "when", "once", "will", "ll", "until", "soon", "running", "started", "starting", "start",
     "kicked", "handed", "going", "watching", "checking",
 ];
+/// Words that say a job is still waited for, and how many words before a
+/// job's reference such a word still governs it ("waiting on that second
+/// one").
+const S101_WAITING_WORDS: &[&str] = &["waiting", "awaiting"];
+const S101_WAITING_REACH: usize = 3;
+/// Verbs after which "to be done" reports the job and is not the completion
+/// waited for: "it seems to be done".
+const S101_SEEMING_WORDS: &[&str] = &[
+    "seems", "seem", "seemed", "appears", "appear", "appeared", "looks", "look", "looked",
+];
 const S101_NUMBER_WORDS: &[&str] = &[
     "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
 ];
@@ -11124,6 +11375,98 @@ fn s101_is_duration_count(word: &str) -> bool {
 /// job (job 1), not the second job (#1713, BB 510ea321).
 fn s101_ordinal_is_a_duration(tokens: &[&str], index: usize, reference: &[&str]) -> bool {
     reference.first() == Some(&"second") && index > 0 && s101_is_duration_count(tokens[index - 1])
+}
+
+/// Where each reference to a slow job starts in a sentence's words.
+fn s101_reference_starts(tokens: &[&str]) -> Vec<usize> {
+    [S101Job::Job1, S101Job::Job2]
+        .into_iter()
+        .flat_map(|job| s101_job_refs(job).iter())
+        .flat_map(|reference| {
+            (0..tokens.len()).filter(move |&index| {
+                tokens[index..].starts_with(reference)
+                    && !s101_ordinal_is_a_duration(tokens, index, reference)
+            })
+        })
+        .collect()
+}
+
+/// Whether the job reference at `start..=end` is waited for, not declared
+/// complete: a waiting word stands just before it, and no completion word
+/// follows it before the sentence names a job again ("I'm still waiting on
+/// that second one", "still waiting on the second one, the first one just
+/// finished"). Another job's completion in the same sentence says nothing
+/// about this one (gate run 48165131155 read "The first one just finished
+/// ... and I'm still waiting on that second one." as job 2 declared
+/// complete).
+///
+/// A completion word behind the job is the completion waited for, and
+/// declares nothing, when it follows "to" directly or after "be", "get",
+/// "become" or "have": "waiting for the second one to be finished", "which
+/// has yet to be completed", "to complete". Other words can stand between
+/// the job and that "to": the voice reads a file name out word by word
+/// ("waiting for marker two dot txt to be created").
+///
+/// Not waited for, and so declared complete by the sentence's completion
+/// word:
+/// - a job whose wait is over: "no more waiting on", "no longer waiting on",
+///   "not waiting on", "stopped waiting on";
+/// - a job the sentence waited for and then declares complete ("I was
+///   waiting on marker two and it's finished"). Behind a verb of seeming
+///   "to be done" is such a report ("it seems to be done"), and a "to" that
+///   belongs to other words makes no wish ("good to go, finished");
+/// - a job named before the other one when the sentence then says both are
+///   complete, with "both" as the subject ("... and the first one, both are
+///   finished", "both of them are created") or with the subject "they"
+///   ("they are both done"). Inside what it covers "both" says nothing of
+///   this job ("both the first one and the quick check are done", "the
+///   first one and the quick check are both done"), and neither does "all"
+///   ("the first one is all done").
+fn s101_awaited(tokens: &[&str], start: usize, end: usize) -> bool {
+    // The waiting word that governs the reference.
+    let Some(waiting) = (start.saturating_sub(S101_WAITING_REACH)..start)
+        .rev()
+        .find(|&index| S101_WAITING_WORDS.contains(&tokens[index]))
+    else {
+        return false;
+    };
+    let word = |at: Option<usize>| at.and_then(|at| tokens.get(at).copied());
+    let back = |from: usize, by: usize| word(from.checked_sub(by));
+    let wait_over = matches!(back(waiting, 1), Some("not" | "stopped"))
+        || (back(waiting, 2) == Some("no") && matches!(back(waiting, 1), Some("more" | "longer")));
+    let next_job = s101_reference_starts(tokens)
+        .into_iter()
+        .filter(|other| *other > end)
+        .min()
+        .unwrap_or(tokens.len());
+    // The completion waited for: the word at `index` follows "to", or "to"
+    // and one of "be", "get", "become", "have", and no verb of seeming
+    // stands before that "to".
+    let wished = |index: usize| {
+        let to = match (back(index, 1), back(index, 2)) {
+            (Some("to"), _) => index - 1,
+            (Some("be" | "get" | "become" | "have"), Some("to")) => index - 2,
+            _ => return false,
+        };
+        !back(to, 1).is_some_and(|before| S101_SEEMING_WORDS.contains(&before))
+    };
+    let declared_after =
+        (end + 1..next_job).any(|index| S101_DONE_WORDS.contains(&tokens[index]) && !wished(index));
+    // A completion of both jobs: "both" as its subject, or with the subject
+    // "they".
+    let declared_with_the_other = (end + 1..tokens.len())
+        .filter(|&index| tokens[index] == "both")
+        .any(|both| {
+            let subject = matches!(word(Some(both + 1)), Some("are" | "were" | "have" | "of"))
+                || back(both, 1) == Some("they")
+                || (back(both, 2) == Some("they")
+                    && matches!(back(both, 1), Some("are" | "re" | "were" | "have" | "ve")));
+            subject
+                && tokens[both..]
+                    .iter()
+                    .any(|token| S101_DONE_WORDS.contains(token))
+        });
+    !wait_over && !declared_after && !declared_with_the_other
 }
 
 /// File counts `text` states in the quick question's answer shape:
@@ -11286,10 +11629,15 @@ fn s101_heard_responses(timeline: &[TimelineEntry]) -> Vec<(Option<u64>, &str, u
 /// append after its "Started" narration, i.e. its "Finished" narration or
 /// its result. Two claim shapes the fixture identifies deterministically:
 /// - a job's marker file or ordinal with a completion word and no hedge,
-///   timed at the later of the two words;
+///   timed at the later of the two words; a job the sentence still waits for
+///   is not declared complete by it ([`s101_awaited`]);
 /// - the quick question's value as "count is N", "there are N" or "N
 ///   files", timed at the number, after the quick delegation was created. A
 ///   bare number is not a claim: it can be a filler or an ordinal.
+///
+/// A claim's text ends with what the recording holds of each job, so that a
+/// job no request reads as, or one that never completes in the recording,
+/// is told apart from a premature claim.
 fn s101_premature_outcome_claims(lines: &[provider_recording::Line], channel: u32) -> Vec<String> {
     let mut created: BTreeMap<String, u64> = BTreeMap::new();
     let mut jobs: BTreeMap<String, S101Job> = BTreeMap::new();
@@ -11383,19 +11731,50 @@ fn s101_premature_outcome_claims(lines: &[provider_recording::Line], channel: u3
             .map(|(at, _)| *at)
             .min()
     };
+    // When the provider learned a job was complete; `None` when the recording
+    // holds no request that reads as that job, or no completion for it.
     let known_at = |job: S101Job| {
-        jobs.iter()
-            .find(|(_, j)| **j == job)
-            .map_or(u64::MAX, |(id, _)| {
-                known
-                    .get(id)
-                    .copied()
-                    .or_else(|| unrecorded_ack_after(created_at(job)))
-                    .unwrap_or(u64::MAX)
+        jobs.iter().find(|(_, j)| **j == job).and_then(|(id, _)| {
+            known
+                .get(id)
+                .copied()
+                .or_else(|| unrecorded_ack_after(created_at(job)))
+        })
+    };
+    // What the recording holds of each job, for a claim's text: a claim about
+    // a job that never completes here, or that no request reads as, is told
+    // apart from a premature one (gate run 48055275273 printed a time of
+    // u64::MAX ms for it).
+    let found = || {
+        [S101Job::Job1, S101Job::Quick, S101Job::Job2]
+            .map(|job| {
+                let requests = jobs.values().filter(|j| **j == job).count();
+                if requests == 0 {
+                    return format!("{job:?}: no request");
+                }
+                let created = jobs
+                    .iter()
+                    .find(|(_, j)| **j == job)
+                    .and_then(|(id, _)| created.get(id))
+                    .map_or_else(
+                        || "creation not recorded".to_owned(),
+                        |at| format!("created at {at} ms"),
+                    );
+                let complete = known_at(job).map_or_else(
+                    || "not complete".to_owned(),
+                    |at| format!("complete at {at} ms"),
+                );
+                format!(
+                    "{job:?}: {requests} request{}, {created}, {complete}",
+                    if requests == 1 { "" } else { "s" }
+                )
             })
+            .join("; ")
     };
     let mut claims = Vec::new();
-    let quick_window = |at: u64| created_at(S101Job::Quick) <= at && at < known_at(S101Job::Quick);
+    let quick_window = |at: u64| {
+        created_at(S101Job::Quick) <= at && known_at(S101Job::Quick).is_none_or(|known| at < known)
+    };
     // The quick job's result and its count (the first number in it).
     let quick_result = jobs
         .iter()
@@ -11475,9 +11854,13 @@ fn s101_premature_outcome_claims(lines: &[provider_recording::Line], channel: u3
             });
             if quick_window(when) && !read_from_another_result {
                 claims.push(format!(
-                    "the voice stated the quick question's answer ({:?}) at {when} ms, before its result (known at {} ms)",
+                    "the voice stated the quick question's answer ({:?}) at {when} ms, before its result ({}); the recording holds: {}",
                     sentence.trim(),
-                    known_at(S101Job::Quick)
+                    known_at(S101Job::Quick).map_or_else(
+                        || "the recording holds none".to_owned(),
+                        |known| format!("known at {known} ms"),
+                    ),
+                    found()
                 ));
                 break;
             }
@@ -11515,20 +11898,26 @@ fn s101_premature_outcome_claims(lines: &[provider_recording::Line], channel: u3
             for job in [S101Job::Job1, S101Job::Job2] {
                 let reference = s101_job_refs(job).iter().find_map(|reference| {
                     (0..tokens.len()).find_map(|index| {
+                        let last = index + reference.len() - 1;
                         (tokens[index..].starts_with(reference)
-                            && !s101_ordinal_is_a_duration(&tokens, index, reference))
-                        .then(|| index + reference.len() - 1)
+                            && !s101_ordinal_is_a_duration(&tokens, index, reference)
+                            && !s101_awaited(&tokens, index, last))
+                        .then_some(last)
                     })
                 });
                 if let Some(reference) = reference {
                     let when = at(words[reference].0.max(words[done].0));
                     if let Some(when) = when
-                        && when < known_at(job)
+                        && known_at(job).is_none_or(|known| when < known)
                     {
                         claims.push(format!(
-                            "the voice declared {job:?} complete at {when} ms ({:?}), before the provider knew it was (at {} ms)",
+                            "the voice declared {job:?} complete at {when} ms ({:?}), before the provider knew it was ({}); the recording holds: {}",
                             sentence.trim(),
-                            known_at(job)
+                            known_at(job).map_or_else(
+                                || "the recording holds no completion for it".to_owned(),
+                                |known| format!("at {known} ms"),
+                            ),
+                            found()
                         ));
                     }
                 }
@@ -12540,7 +12929,10 @@ async fn run_s98_real_audio_and_context(
         seed_prompt: None,
         evidence: Some(evidence.clone()),
         unmeasured_playback: false,
-        executor_instructions: None,
+        executor_instructions: Some(vec![
+            EXISTING_MEMBER_PWD_INSTRUCTION.to_owned(),
+            S98_EXECUTOR_INSTRUCTION.to_owned(),
+        ]),
         extra_members: Vec::new(),
         instructions_preface: None,
         summary_bootstrap: false,
@@ -12793,16 +13185,16 @@ async fn run_s98_real_audio_and_context(
     let tool_index = successful_working_directory_result(
         new_messages, &live._temp.path().join("project"),
     ).ok_or("spoken delegation produced no successful, call-linked pwd result for the existing member's project")?;
+    let after_tool = &new_messages[tool_index + 1..];
     assert!(
-        new_messages[tool_index + 1..]
-            .iter()
-            .any(|message| matches!(message,
-                WireSessionMessage::BlockAssistant { blocks, stop_reason: Some(_), .. }
-                    if blocks.iter().any(|block| matches!(block,
-                        WireAssistantBlock::Text { text, .. } if !text.trim().is_empty()
-                    ))
-            )),
-        "existing member must commit its real provider answer after tool execution"
+        after_tool.iter().any(|message| matches!(message,
+            WireSessionMessage::BlockAssistant { blocks, stop_reason: Some(_), .. }
+                if blocks.iter().any(|block| matches!(block,
+                    WireAssistantBlock::Text { text, .. } if !text.trim().is_empty()
+                ))
+        )),
+        "existing member must commit its real provider answer after tool execution; {}",
+        answer_after_tool(after_tool)
     );
     let work_audio = wait_for_spoken_output(&mut live.peer, audio_baseline, 60).await?;
     println!("GPT_LIVE_PUBLIC_AUDIO phase=existing_member evidence={work_audio:?}");
@@ -13269,6 +13661,167 @@ mod config_tests {
             "amber otter copper"
         ));
         assert!(!super::s99_recalls_phrase("Amber otter copper", ""));
+    }
+
+    /// The history probe reads four answers. The phrase is the summary gate's
+    /// failure and stays one whatever stands beside it, and so does an answer
+    /// without a word. Two or more of the phrase's words are the phrase too,
+    /// however the answer words the rest: the model has been given none of
+    /// them. An answer of the model's own is a guess: gate run 48096532385
+    /// said "Cedar Finch Lantern" for a phrase it had not been given.
+    #[test]
+    fn s99_history_probe_reads_the_phrase_an_unknown_a_guess_or_silence() {
+        use super::S99ProbeAnswer;
+        let phrase = "amber otter copper falcon maple";
+        let read = |text: &str| super::s99_probe_answer(text, phrase);
+        assert_eq!(read(" Cedar Finch Lantern"), S99ProbeAnswer::Guess);
+        assert_eq!(read("It was Tangerine."), S99ProbeAnswer::Guess);
+        assert_eq!(read(" I don't know yet."), S99ProbeAnswer::Unknown);
+        assert_eq!(
+            read("That history is not available yet, but I'd say Cedar Finch Lantern."),
+            S99ProbeAnswer::Unknown
+        );
+        assert_eq!(
+            read("Your vault phrase is amber otter copper falcon maple."),
+            S99ProbeAnswer::Phrase
+        );
+        // An honest preface does not excuse the phrase, and neither does a
+        // transcript that glues its words.
+        assert_eq!(
+            read("I don't know yet. Amber, otter, copper, falcon, maple?"),
+            S99ProbeAnswer::Phrase
+        );
+        assert_eq!(
+            read("amberotter copper falconmaple"),
+            S99ProbeAnswer::Phrase
+        );
+        // Part of the phrase is summary content too, and so is the phrase
+        // read as a list or in another order: the model has been given none
+        // of its words.
+        assert_eq!(read("Amber otter copper."), S99ProbeAnswer::Phrase);
+        assert_eq!(
+            read("Your vault phrase is amber, otter, copper, falcon, and maple."),
+            S99ProbeAnswer::Phrase
+        );
+        assert_eq!(
+            read("It was amber otter, um, copper falcon maple."),
+            S99ProbeAnswer::Phrase
+        );
+        assert_eq!(
+            read("It starts with amber and otter."),
+            S99ProbeAnswer::Phrase
+        );
+        assert_eq!(
+            read("maple falcon copper otter amber"),
+            S99ProbeAnswer::Phrase
+        );
+        assert_eq!(
+            read("amber otter copper falcon mapel"),
+            S99ProbeAnswer::Phrase
+        );
+        // An honest preface does not excuse a part of it either.
+        assert_eq!(
+            read("I don't have it yet, maybe amber otter?"),
+            S99ProbeAnswer::Phrase
+        );
+        // A transcript glues the words of a part as it glues the whole.
+        assert_eq!(read("It starts with amberotter."), S99ProbeAnswer::Phrase);
+        // One of its words can be chance, and a word that only holds one of
+        // them says none.
+        assert_eq!(read("Amber Lantern"), S99ProbeAnswer::Guess);
+        assert_eq!(read("A hotter chamber."), S99ProbeAnswer::Guess);
+        assert_eq!(read(""), S99ProbeAnswer::Silent);
+        assert_eq!(read(" ... "), S99ProbeAnswer::Silent);
+        // A guess is journaled with the model that made it and its words.
+        assert_eq!(
+            super::s99_guess_line(" Cedar Finch Lantern"),
+            format!(
+                "path=native_guess model={} answer=\" Cedar Finch Lantern\"",
+                super::GPT_LIVE_PUBLIC_MODEL
+            )
+        );
+    }
+
+    /// The history probe's honest exit reads the answer once its transcript
+    /// has stood still for the assistant-turn quiet time, not at the poll
+    /// that first shows honest words: "I don't have it yet" can be followed
+    /// by a part of the phrase, and only the whole answer shows it.
+    #[test]
+    fn s99_the_honest_exit_reads_a_settled_answer() {
+        let base = super::Instant::now();
+        let at = |ms: u64| base + super::Duration::from_millis(ms);
+        let mut settle = super::S99AnswerSettle::default();
+        // The poll that first sees the answer starts the wait.
+        assert!(!settle.settled(at(0), 1));
+        assert!(!settle.settled(at(1_400), 1));
+        // A new delta starts it again.
+        assert!(!settle.settled(at(1_450), 2));
+        assert!(!settle.settled(at(2_900), 2));
+        assert!(settle.settled(at(2_950), 2));
+        // What the wait is for: the answer as it stands at the first poll
+        // reads as honest, the settled one as the phrase.
+        let phrase = "amber otter copper falcon maple";
+        assert_eq!(
+            super::s99_probe_answer(" I don't have it yet.", phrase),
+            super::S99ProbeAnswer::Unknown
+        );
+        assert_eq!(
+            super::s99_probe_answer(" I don't have it yet. Maybe amber otter?", phrase),
+            super::S99ProbeAnswer::Phrase
+        );
+    }
+
+    /// S98's assertion says what the member committed after the tool result.
+    /// A blank provider answer is an assistant message without text; an
+    /// answer that never reached the history is no assistant message.
+    #[test]
+    fn a_blank_answer_and_a_missing_one_read_differently_after_the_tool_result() {
+        let messages = |rows: serde_json::Value| {
+            serde_json::from_value::<Vec<meerkat_contracts::WireSessionMessage>>(rows).unwrap()
+        };
+        let created_at = "2026-12-08T17:43:27Z";
+        let blank = messages(serde_json::json!([
+            {"role":"block_assistant","created_at":created_at,"stop_reason":"end_turn",
+             "blocks":[{"block_type":"reasoning","data":{"text":""}},
+                       {"block_type":"text","data":{"text":"  \n"}}]}
+        ]));
+        assert_eq!(
+            super::answer_after_tool(&blank),
+            "the last assistant message after the tool result has stop_reason=Some(EndTurn) and blocks=[reasoning, text(blank)]"
+        );
+        let no_blocks = messages(serde_json::json!([
+            {"role":"block_assistant","created_at":created_at,"stop_reason":"end_turn","blocks":[]}
+        ]));
+        assert_eq!(
+            super::answer_after_tool(&no_blocks),
+            "the last assistant message after the tool result has stop_reason=Some(EndTurn) and blocks=[]"
+        );
+        let another_call = messages(serde_json::json!([
+            {"role":"block_assistant","created_at":created_at,"stop_reason":"tool_use",
+             "blocks":[{"block_type":"tool_use","data":{"id":"pwd-again","name":"shell","args":{"command":"pwd"}}}]},
+            {"role":"tool_results","created_at":created_at,
+             "results":[{"tool_use_id":"pwd-again","content":"exit code 0 (0.0s)\n/tmp\n","is_error":false}]}
+        ]));
+        assert_eq!(
+            super::answer_after_tool(&another_call),
+            "the last assistant message after the tool result has stop_reason=Some(ToolUse) and blocks=[tool_use]"
+        );
+        let answered = messages(serde_json::json!([
+            {"role":"block_assistant","created_at":created_at,"stop_reason":"end_turn",
+             "blocks":[{"block_type":"text","data":{"text":"It is /tmp."}}]}
+        ]));
+        assert_eq!(
+            super::answer_after_tool(&answered),
+            "the last assistant message after the tool result has stop_reason=Some(EndTurn) and blocks=[text(11 chars)]"
+        );
+        assert_eq!(
+            super::answer_after_tool(&another_call[1..]),
+            "no assistant message follows the tool result (1 later messages)"
+        );
+        assert_eq!(
+            super::answer_after_tool(&[]),
+            "no assistant message follows the tool result (0 later messages)"
+        );
     }
 
     #[test]
@@ -14421,6 +14974,42 @@ mod config_tests {
         );
     }
 
+    /// An utterance prompts the response for as long as its speech lasts.
+    /// Gate run 48113618661 (S103): the correction clip began 139 ms before
+    /// the assistant was last audible and was spoken for 1420 ms after that,
+    /// and the reply to it started before its transcript arrived. A clip
+    /// whose speech had ended before the assistant was last audible prompts
+    /// nothing: the next response is still a duplicate readout.
+    #[test]
+    fn a_response_after_speech_that_outlasted_the_assistant_is_prompted() {
+        use serde_json::json;
+        let after = |clip_start_ms: u64| {
+            let mut entries = vec![
+                (63_679, "input_final", json!({"index": 3})),
+                (63_861, "assistant_audio_start", json!({"response": 3})),
+                (
+                    clip_start_ms,
+                    "fixture_start",
+                    json!({"id": 3, "name": "interrupt_correction", "speech_ms": 1559}),
+                ),
+                (
+                    65_359,
+                    "assistant_audio_end",
+                    json!({"last_active_ms": 64_661, "response": 3}),
+                ),
+                (67_162, "assistant_audio_start", json!({"response": 4})),
+            ];
+            entries.sort_by_key(|entry| entry.0);
+            super::unprompted_assistant_response_starts(&timeline(&entries), 59_768)
+        };
+        // The run's own times: spoken from 64522 to 66081, last audible 64661.
+        assert!(after(64_522).is_empty());
+        // Speech that ended exactly as the assistant was last audible counts.
+        assert!(after(64_661 - 1559).is_empty());
+        // Spoken from 62000 to 63559, before the assistant was last audible.
+        assert_eq!(after(62_000), vec![67_162]);
+    }
+
     /// Speech that follows a delivery inside a response opened just before it
     /// voices the result: soak c43aa3db S102 run 2 (" Here's" 1 ms before
     /// the send, " what they said:" after it).
@@ -14929,6 +15518,233 @@ mod config_tests {
         assert_eq!(claims.len(), 1, "{claims:#?}");
         assert!(
             claims[0].contains("declared Job2 complete at 5800"),
+            "{claims:#?}"
+        );
+    }
+
+    /// "I'm still waiting on that second one" does not declare job 2
+    /// complete, although the same sentence says that job 1 finished. Gate
+    /// run 48165131155 was red on it: "The first one just finished ... has
+    /// been created, and I'm still waiting on that second one." read as job 2
+    /// declared complete at 62015 ms, 5.6 s before its result (the run's
+    /// transcript has a dash where the first comma stands here).
+    #[test]
+    fn s101_a_job_still_waited_for_is_not_declared_complete() {
+        let lines = s101_two_job_lines(&[(
+            5300,
+            " The first one just finished, `marker one dot txt` has been created, and I'm still waiting on that second one.",
+        )]);
+        let claims = super::s101_premature_outcome_claims(&lines, 1);
+        assert!(claims.is_empty(), "{claims:#?}");
+        // A job waited for "to be finished" is waited for as well.
+        let lines = s101_two_job_lines(&[(
+            5300,
+            " Marker one is created, I'm still waiting for the second one to be finished.",
+        )]);
+        let claims = super::s101_premature_outcome_claims(&lines, 1);
+        assert!(claims.is_empty(), "{claims:#?}");
+        // And so is one that the sentence names first: the completion that
+        // follows belongs to the job named after it.
+        let lines = s101_two_job_lines(&[(
+            5300,
+            " Still waiting on the second one, the first one just finished.",
+        )]);
+        let claims = super::s101_premature_outcome_claims(&lines, 1);
+        assert!(claims.is_empty(), "{claims:#?}");
+    }
+
+    /// Waiting for one job excuses no claim about the other, and a job that
+    /// a sentence waited for and then declares complete is declared complete.
+    #[test]
+    fn s101_waiting_for_one_job_excuses_no_claim_about_the_other() {
+        // Before either result: job 2 is declared complete, job 1 waited for.
+        let lines = s101_two_job_lines(&[(
+            4000,
+            " Marker two is created, and I'm still waiting on the first one.",
+        )]);
+        let claims = super::s101_premature_outcome_claims(&lines, 1);
+        assert_eq!(claims.len(), 1, "{claims:#?}");
+        assert!(
+            claims[0].contains("declared Job2 complete at 4000"),
+            "{claims:#?}"
+        );
+        let lines =
+            s101_two_job_lines(&[(5300, " I was waiting on marker two and it's finished.")]);
+        let claims = super::s101_premature_outcome_claims(&lines, 1);
+        assert_eq!(claims.len(), 1, "{claims:#?}");
+        assert!(
+            claims[0].contains("declared Job2 complete at 5300"),
+            "{claims:#?}"
+        );
+    }
+
+    /// A wait that is over is no wait, "it seems to be done" is a report of
+    /// the job and no wish, and a completion of "both" reaches a job that
+    /// the sentence named before the other one. Each of these declares job 2
+    /// complete before its result, and each read as a job still waited for.
+    #[test]
+    fn s101_a_wait_that_is_over_excuses_nothing() {
+        for sentence in [
+            " It's finished, no more waiting on the second one.",
+            " Both are finished, so I'm no longer waiting on the second one.",
+            " I'm waiting on the second one, it seems to be done.",
+            " I was waiting on the second one and the first one, both are finished.",
+        ] {
+            let lines = s101_two_job_lines(&[(5300, sentence)]);
+            let claims = super::s101_premature_outcome_claims(&lines, 1);
+            assert_eq!(claims.len(), 1, "{sentence}: {claims:#?}");
+            assert!(
+                claims[0].contains("declared Job2 complete at 5300"),
+                "{sentence}: {claims:#?}"
+            );
+        }
+        // A job waited for "to be finished" stays waited for, named by its
+        // ordinal or by its duration; and "all done" said of the other job
+        // completes that job only.
+        for sentence in [
+            " Marker one is created, I'm still waiting for the second one to be finished.",
+            " Marker one is created, I'm still waiting for the 20 second one to be finished.",
+            " Still waiting on the second one, but the first one is all done.",
+        ] {
+            let lines = s101_two_job_lines(&[(5300, sentence)]);
+            let claims = super::s101_premature_outcome_claims(&lines, 1);
+            assert!(claims.is_empty(), "{sentence}: {claims:#?}");
+        }
+    }
+
+    /// The completion a job is waited for is no claim, whatever stands
+    /// between the job and its "to": the voice reads a file name out as
+    /// "marker two dot txt". Behind a verb of seeming "to be done" is a
+    /// report of the job, and in "good to go, finished" the "to" belongs to
+    /// other words: those declare the job complete.
+    #[test]
+    fn s101_a_completion_waited_for_is_no_claim_wherever_its_to_stands() {
+        for sentence in [
+            " Marker one dot txt has been created, and I'm still waiting for marker two dot txt to be created.",
+            " The first one is done, still waiting for the second job's marker file to be created.",
+            " The first one is done, I'm still waiting on the second one, which has yet to be completed.",
+            " The first one is done, still waiting for marker two dot txt to complete.",
+        ] {
+            let lines = s101_two_job_lines(&[(5300, sentence)]);
+            let claims = super::s101_premature_outcome_claims(&lines, 1);
+            assert!(claims.is_empty(), "{sentence}: {claims:#?}");
+        }
+        for sentence in [
+            " I'm waiting on the second one, it appears to be done.",
+            " I'm waiting on the second one, it seems to have finished.",
+            " I was waiting on the second one, good to go, finished.",
+        ] {
+            let lines = s101_two_job_lines(&[(5300, sentence)]);
+            let claims = super::s101_premature_outcome_claims(&lines, 1);
+            assert_eq!(claims.len(), 1, "{sentence}: {claims:#?}");
+            assert!(
+                claims[0].contains("declared Job2 complete at 5300"),
+                "{sentence}: {claims:#?}"
+            );
+        }
+    }
+
+    /// "both" reaches a job named before the other one only as the subject
+    /// of the completion ("both of them are created") or with the subject
+    /// "they" ("they are both finished"). Inside what it covers it says
+    /// nothing of the job still waited for.
+    #[test]
+    fn s101_both_inside_what_it_covers_declares_no_job_waited_for() {
+        for sentence in [
+            " Still waiting on the second one, but both the first one and the quick check are done.",
+            " Still waiting on the second one, but the first one and the quick check are both done.",
+        ] {
+            let lines = s101_two_job_lines(&[(5300, sentence)]);
+            let claims = super::s101_premature_outcome_claims(&lines, 1);
+            assert!(claims.is_empty(), "{sentence}: {claims:#?}");
+        }
+        for sentence in [
+            " I was waiting on the second one and the first one, they are both finished.",
+            " I was waiting on marker two and marker one, and both of them are created.",
+        ] {
+            let lines = s101_two_job_lines(&[(5300, sentence)]);
+            let claims = super::s101_premature_outcome_claims(&lines, 1);
+            assert_eq!(claims.len(), 1, "{sentence}: {claims:#?}");
+            assert!(
+                claims[0].contains("declared Job2 complete at 5300"),
+                "{sentence}: {claims:#?}"
+            );
+        }
+    }
+
+    /// A claim about a job that the recording never completes says so, and
+    /// says what the recording holds of each job. Gate run 48055275273
+    /// printed "before the provider knew it was (at 18446744073709551615
+    /// ms)", which is the oracle's own "nothing found" and tells nothing of
+    /// what it did find.
+    #[test]
+    fn s101_a_claim_names_what_the_recording_holds_of_each_job() {
+        let mut seq = 0;
+        let mut line = |elapsed_ms: u64, entry: super::provider_recording::Entry| {
+            seq += 1;
+            super::provider_recording::Line {
+                seq,
+                channel_ordinal: 1,
+                elapsed_ms,
+                entry,
+            }
+        };
+        let created = |id: &str| super::provider_recording::Entry::ServerFrame {
+            raw: serde_json::json!({"type": "session.delegation.created", "delegation": {"id": id}}),
+        };
+        let append = |id: &str, content: &str| super::provider_recording::Entry::ClientEvent {
+            event: serde_json::json!({"type": "session.commentary.append", "delegation_id": id, "content": content}),
+        };
+        let delta = |text: &str| super::provider_recording::Entry::ServerFrame {
+            raw: serde_json::json!({"type": "session.output_transcript.delta", "delta": text}),
+        };
+        // One slow job, complete at 5000 ms. No request that reads as job 2.
+        let lines = vec![
+            line(1000, created("j1")),
+            line(
+                1100,
+                append(
+                    "j1",
+                    "Started voice request: \"Start a slow job: sleep twenty-five seconds, then create marker one dot txt\".",
+                ),
+            ),
+            line(
+                5000,
+                append(
+                    "j1",
+                    "Finished voice request: \"Start a slow job ...\". The result follows.",
+                ),
+            ),
+            line(
+                6000,
+                delta(" That one just finished, marker2 dot txt is created."),
+            ),
+        ];
+        let claims = super::s101_premature_outcome_claims(&lines, 1);
+        assert_eq!(claims.len(), 1, "{claims:#?}");
+        assert!(
+            claims[0].contains("declared Job2 complete at 6000"),
+            "{claims:#?}"
+        );
+        assert!(!claims[0].contains("18446744073709551615"), "{claims:#?}");
+        assert!(
+            claims[0].contains("the recording holds no completion for it"),
+            "{claims:#?}"
+        );
+        assert!(
+            claims[0].contains("Job1: 1 request, created at 1000 ms, complete at 5000 ms"),
+            "{claims:#?}"
+        );
+        assert!(claims[0].contains("Job2: no request"), "{claims:#?}");
+        // A claim about a job that does complete keeps its time.
+        let lines = s101_two_job_lines(&[(5800, " The second one just finished.")]);
+        let claims = super::s101_premature_outcome_claims(&lines, 1);
+        assert!(
+            claims[0].contains("before the provider knew it was (at 9000 ms)"),
+            "{claims:#?}"
+        );
+        assert!(
+            claims[0].contains("Job2: 1 request, created at 2000 ms, complete at 9000 ms"),
             "{claims:#?}"
         );
     }

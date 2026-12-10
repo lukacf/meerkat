@@ -78,6 +78,8 @@ async def package(tmp_path, monkeypatch, *, application_source=APPLICATION):
     builder = next(node for node in run.body if isinstance(node, ast.ClassDef) and node.name == "SessionBuilder")
     namespace = {"application": application, "spec": application.deployment,
                  "HOST_TOOL_POLICY": host.HOST_TOOL_POLICY,
+                 # The builder reports each agent it builds as a startup step.
+                 "report_startup_step": host.report_startup_step,
                  "by_profile": {row["profile"]: row for row in application.deployment["agents"]},
                  "configured_tools": {row["profile"]: host.local_tools(connector, row)
                                       + application.tools[row["profile"]]

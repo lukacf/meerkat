@@ -920,8 +920,8 @@ def verify_run(run_id, attempt, sha, *, ci=False, collecting=False, legacy_tag=N
         # gate: the same reader and rule, re-checked wherever the bound run is.
         # So does a run that concluded cancelled: a row that reaches its time
         # cap is cancelled, and GitHub then concludes the run cancelled
-        # although its gate ran and attested every job. A run cancelled before
-        # its gate has no attestation and is refused for that.
+        # although its gate ran and attested every job. An attempt cancelled
+        # before its gate has no attestation and is refused for that.
         require_meta_scoped(value, sha)
     else:
         require(value["status"] == "completed" and value["conclusion"] == "success",
@@ -993,13 +993,17 @@ def require_meta_scoped(value, sha):
     # Why a run that concluded cancelled is taken, as meta-release.yml's gate
     # says it: its gate ran and attested it, and which rows the record names
     # as cancelled. Why a row was cancelled is not recorded; a row at its
-    # time limit is.
+    # time limit is. A matrix job listed without its rows is no row: GitHub
+    # lists it under its name with the matrix expression still in it. It ran
+    # nothing and reached no limit, and the record names the rows it stood
+    # for one by one as rows that did not run.
     taken = ""
     if value["conclusion"] == "cancelled":
         evidence = record.get("product_evidence")
         jobs = evidence.get("jobs") if isinstance(evidence, dict) else None
         rows = [str(job.get("name")) for job in (jobs if isinstance(jobs, list) else [])
-                if isinstance(job, dict) and job.get("conclusion") == "cancelled"]
+                if isinstance(job, dict) and job.get("conclusion") == "cancelled"
+                and "${{" not in str(job.get("name"))]
         taken = ". Its gate ran and attested it; " + (
             f"cancelled in the attestation, as a row at its time limit is: {', '.join(rows)}" if rows
             else "the attestation records no cancelled row")

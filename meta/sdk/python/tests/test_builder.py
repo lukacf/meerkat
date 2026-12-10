@@ -380,6 +380,36 @@ class TestBuilderChain:
 
         assert "console_list_nested_mobs" not in params["runtime_options"]
 
+    def test_console_log_retention_sets_runtime_option(self):
+        thirty_days_ms = 30 * 24 * 60 * 60 * 1_000
+        b = Meta.builder().console_log(retention_ms=thirty_days_ms)
+        params = MetaRuntime(b._config)._build_init_params()
+
+        assert params["runtime_options"]["console_log"] == {
+            "retention_ms": thirty_days_ms
+        }
+
+    def test_console_log_takes_one_hour_the_shortest_retention(self):
+        b = Meta.builder().console_log(retention_ms=3_600_000)
+        params = MetaRuntime(b._config)._build_init_params()
+
+        assert params["runtime_options"]["console_log"] == {"retention_ms": 3_600_000}
+
+    def test_console_log_defaults_to_omitted(self):
+        params = MetaRuntime(Meta.builder()._config)._build_init_params()
+
+        assert "console_log" not in params["runtime_options"]
+
+    @pytest.mark.parametrize("retention_ms", [0, 1, 3_599_999, -3_600_000])
+    def test_console_log_refuses_a_retention_below_one_hour(self, retention_ms):
+        with pytest.raises(ValueError, match="at least 3600000"):
+            Meta.builder().console_log(retention_ms=retention_ms)
+
+    @pytest.mark.parametrize("retention_ms", ["30d", 3_600_000.5, None, True])
+    def test_console_log_refuses_a_retention_that_is_no_integer(self, retention_ms):
+        with pytest.raises(ValueError, match="whole number of milliseconds"):
+            Meta.builder().console_log(retention_ms=retention_ms)
+
     def test_console_auth_defaults_to_omitted(self):
         params = MetaRuntime(Meta.builder()._config)._build_init_params()
 
@@ -808,6 +838,54 @@ class TestBuilderChain:
         params = MetaRuntime(b._config)._build_init_params()
         assert params["runtime_options"]["agent_memory"] == {"distiller": True}
 
+    # The three memory stages and what `enabled` each may carry here: the
+    # hygienist takes only its disabled form.
+    MEMORY_STAGES = [("distiller", True), ("steward", True), ("hygienist", False)]
+
+    @pytest.mark.parametrize("stage, enabled", MEMORY_STAGES)
+    @pytest.mark.parametrize("key", ["max_output_tokens", "maxOutputTokens"])
+    def test_agent_memory_stage_output_token_ceiling_takes_either_spelling(
+        self, stage, enabled, key
+    ):
+        b = Meta.builder().agent_memory(**{stage: {"enabled": enabled, key: 8192}})
+        params = MetaRuntime(b._config)._build_init_params()
+        assert params["runtime_options"]["agent_memory"] == {
+            stage: {"enabled": enabled, "max_output_tokens": 8192},
+        }
+
+    @pytest.mark.parametrize("stage, enabled", MEMORY_STAGES)
+    def test_agent_memory_stage_refuses_two_spellings_of_the_ceiling_that_differ(
+        self, stage, enabled
+    ):
+        with pytest.raises(
+            ValueError,
+            match=f"agent_memory {stage} got max_output_tokens and maxOutputTokens "
+            "with different values",
+        ):
+            Meta.builder().agent_memory(
+                **{
+                    stage: {
+                        "enabled": enabled,
+                        "max_output_tokens": 8192,
+                        "maxOutputTokens": 4096,
+                    }
+                }
+            )
+        # The same value under both spellings is one word, and is forwarded.
+        b = Meta.builder().agent_memory(
+            **{
+                stage: {
+                    "enabled": enabled,
+                    "max_output_tokens": 8192,
+                    "maxOutputTokens": 8192,
+                }
+            }
+        )
+        params = MetaRuntime(b._config)._build_init_params()
+        assert params["runtime_options"]["agent_memory"] == {
+            stage: {"enabled": enabled, "max_output_tokens": 8192},
+        }
+
     def test_agent_memory_steward_serializes_to_gateway_wire_keys(self):
         b = Meta.builder().agent_memory(
             steward={
@@ -858,6 +936,67 @@ class TestBuilderChain:
         assert params["runtime_options"]["agent_memory"] == {
             "steward": {"enabled": True},
         }
+
+    def test_agent_memory_stage_guidance_passes_through_as_given(self):
+        guidance = "Delivery dates belong in the order system, not in memory."
+        for stage in ("distiller", "steward"):
+            b = Meta.builder().agent_memory(**{stage: {"guidance": guidance}})
+            params = MetaRuntime(b._config)._build_init_params()
+            assert params["runtime_options"]["agent_memory"] == {
+                stage: {"guidance": guidance},
+            }
+
+            # A stage block without the key sends none.
+            b = Meta.builder().agent_memory(**{stage: {"enabled": True}})
+            params = MetaRuntime(b._config)._build_init_params()
+            assert params["runtime_options"]["agent_memory"] == {
+                stage: {"enabled": True},
+            }
+
+    def test_agent_memory_steward_passes_the_promotion_gate_through(self):
+        wire = {"requested_approver": "archivist", "approval_timeout_ms": 1_800_000}
+        for steward in (
+            {"promotion_gate": dict(wire)},
+            {
+                "promotionGate": {
+                    "requestedApprover": "archivist",
+                    "approvalTimeoutMs": 1_800_000,
+                }
+            },
+        ):
+            b = Meta.builder().agent_memory(steward=steward)
+            params = MetaRuntime(b._config)._build_init_params()
+            assert params["runtime_options"]["agent_memory"] == {
+                "steward": {"promotion_gate": wire},
+            }
+
+        # Either key may come alone, and an empty gate is sent as it is.
+        for gate in ({"requested_approver": "archivist"}, {"approval_timeout_ms": 5_000}, {}):
+            b = Meta.builder().agent_memory(steward={"promotion_gate": gate})
+            params = MetaRuntime(b._config)._build_init_params()
+            assert params["runtime_options"]["agent_memory"] == {
+                "steward": {"promotion_gate": gate},
+            }
+
+        # A steward that names no gate sends none.
+        b = Meta.builder().agent_memory(steward={"enabled": True})
+        params = MetaRuntime(b._config)._build_init_params()
+        assert "promotion_gate" not in params["runtime_options"]["agent_memory"]["steward"]
+
+        # A key the gateway does not know is refused before anything is sent.
+        with pytest.raises(ValueError, match="promotion_gate got unsupported option"):
+            Meta.builder().agent_memory(
+                steward={"promotion_gate": {"approval_recipient": "archivist"}}
+            )
+
+        # A gate that is no mapping is sent as given: the gateway refuses it
+        # at init, as it refuses every value of the option it cannot honour.
+        for gate in (None, ["archivist"], "archivist", 30):
+            b = Meta.builder().agent_memory(steward={"promotion_gate": gate})
+            params = MetaRuntime(b._config)._build_init_params()
+            assert params["runtime_options"]["agent_memory"] == {
+                "steward": {"promotion_gate": gate},
+            }
 
     def test_agent_memory_operator_scope_serializes_to_gateway_wire_key(self):
         b = Meta.builder().agent_memory(store="sqlite", operator_scope="provisional")

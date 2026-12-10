@@ -61,7 +61,7 @@ rust_library(
     srcs = glob(["src/**/*.rs"]),
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.21",
+        "CARGO_PKG_VERSION": "0.9.22",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-skills",
     },
     proc_macro_deps = all_crate_deps(
@@ -96,7 +96,7 @@ rust_library(
         "//crates/meerkat:__pkg__",
     ],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.21",
+        "CARGO_PKG_VERSION": "0.9.22",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-skills",
     },
     proc_macro_deps = all_crate_deps(
@@ -135,7 +135,7 @@ rust_test(
     srcs = glob(["src/**/*.rs"]),
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.21",
+        "CARGO_PKG_VERSION": "0.9.22",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-skills",
     },
     tags = [
@@ -195,7 +195,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.21",
+        "CARGO_PKG_VERSION": "0.9.22",
         "CARGO_BIN_NAME": "filesystem_source",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-skills",
     },
@@ -254,7 +254,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.21",
+        "CARGO_PKG_VERSION": "0.9.22",
         "CARGO_BIN_NAME": "git_https_token",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-skills",
     },
@@ -315,8 +315,69 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.21",
+        "CARGO_PKG_VERSION": "0.9.22",
         "CARGO_BIN_NAME": "resolver_precedence",
+        "CARGO_MANIFEST_DIR": "./crates/meerkat-skills",
+    },
+    tags = [
+        "fast",
+    ],
+    size = "medium",
+    timeout = "long",
+    data = [
+        ":package_runfiles",
+    ],
+    env = {
+        "RUST_MIN_STACK": "8388608",
+        "RUST_TEST_THREADS": "1",
+    },
+    proc_macro_deps = all_crate_deps(
+        package_name = "crates/meerkat-skills",
+        proc_macro = True,
+        proc_macro_dev = True,
+    ),
+    deps = [
+        "//crates/meerkat-capabilities:meerkat_capabilities",
+        "//crates/meerkat-core:meerkat_core",
+        "//crates/meerkat-skills:meerkat_skills",
+    ] + all_crate_deps(
+        package_name = "crates/meerkat-skills",
+        normal = True,
+        normal_dev = True,
+    ),
+)
+
+rust_test(
+    name = "resolver_resources_test",
+    aliases = aliases(
+        package_name = "crates/meerkat-skills",
+        normal = True,
+        normal_dev = True,
+        proc_macro = True,
+        proc_macro_dev = True,
+    ),
+    crate_name = "resolver_resources",
+    crate_root = "tests/resolver_resources.rs",
+    crate_features = [
+        "capability",
+        "skills-http",
+    ],
+    edition = "2024",
+    rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
+    compile_data = [
+        "Cargo.toml",
+        "src/resolve.rs",
+        "src/source/git.rs",
+        "src/source/http.rs",
+        "src/source/protocol.rs",
+    ],
+    srcs = [
+        "tests/resolver_resources.rs",
+    ],
+    visibility = ["//visibility:public"],
+    rustc_env = {
+        "CARGO_PKG_VERSION": "0.9.22",
+        "CARGO_BIN_NAME": "resolver_resources",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-skills",
     },
     tags = [
@@ -376,7 +437,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.21",
+        "CARGO_PKG_VERSION": "0.9.22",
         "CARGO_BIN_NAME": "transport_sources",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-skills",
     },
@@ -414,6 +475,7 @@ test_suite(
         ":git_https_token_test",
         ":meerkat_skills_unit_test",
         ":resolver_precedence_test",
+        ":resolver_resources_test",
         ":transport_sources_test",
     ],
 )

@@ -352,12 +352,15 @@ impl WorkGraphService {
         let (realm_id, namespace) =
             self.scope(request.realm_id.clone(), request.namespace.clone())?;
         let (item, event) = WorkGraphMachine::create_item(request, realm_id, namespace, now)?;
-        let item = self
-            .store
-            .insert_item_with_targets(item, event, targets.clone())
-            .await?;
-        self.notify_item(&item);
-        Ok(WorkItemView::new(item, targets))
+        self.unit(|service| async move {
+            let item = service
+                .store
+                .insert_item_with_targets(item, event, targets.clone())
+                .await?;
+            service.notify_item(&item);
+            Ok(WorkItemView::new(item, targets))
+        })
+        .await
     }
 
     /// [`Self::create_idempotent`] with the targets the new item starts with.
@@ -416,15 +419,22 @@ impl WorkGraphService {
             Some((&admission_key, request_digest.as_str())),
         )?;
         let fenced = fence.is_some();
+        // The insert and the notice of an item it made are one unit. What is
+        // read of an item the key had admitted before stays this caller's.
         let inserted = self
-            .store
-            .insert_item_admitted_with_targets(item, event, admission, fence, targets)
+            .unit(|service| async move {
+                let inserted = service
+                    .store
+                    .insert_item_admitted_with_targets(item, event, admission, fence, targets)
+                    .await?;
+                if let WorkItemAdmissionInsert::Inserted(item) = &inserted {
+                    service.notify_item(item);
+                }
+                Ok::<_, WorkGraphError>(inserted)
+            })
             .await?;
         match inserted {
-            WorkItemAdmissionInsert::Inserted(item) => {
-                self.notify_item(&item);
-                Ok(WorkAdmissionOutcome::Created(item))
-            }
+            WorkItemAdmissionInsert::Inserted(item) => Ok(WorkAdmissionOutcome::Created(item)),
             WorkItemAdmissionInsert::Existing {
                 item: existing,
                 admission: existing_admission,
@@ -552,51 +562,62 @@ impl WorkGraphService {
             now,
             json!({ "attention": attention }),
         );
-        let (item, attention) = if recreated {
-            // A re-creation is unresolved whoever makes it: no creator is
-            // stated for it.
-            self.store
-                .insert_goal_with_targets_recreated(
-                    item,
-                    item_event,
-                    attention,
-                    attention_event,
-                    targets.clone(),
-                )
-                .await?
+        // Who makes the binding is read before the write. A re-creation is
+        // unresolved whoever makes it: no creator is stated for it.
+        let creator = if recreated {
+            None
         } else {
-            match self.binding_creator(&attention.target, None).await {
-                Some(creator) => {
-                    self.store
-                        .insert_goal_with_targets_created_by(
-                            item,
-                            item_event,
-                            attention,
-                            attention_event,
-                            targets.clone(),
-                            creator,
-                        )
-                        .await?
-                }
-                None => {
-                    self.store
-                        .insert_goal_with_targets(
-                            item,
-                            item_event,
-                            attention,
-                            attention_event,
-                            targets.clone(),
-                        )
-                        .await?
-                }
-            }
+            self.binding_creator(&attention.target, None).await
         };
-        self.notify_item(&item);
-        self.notify_binding(&attention);
-        Ok(WorkGoalView::new(
-            WorkItemView::new(item, targets),
-            attention,
-        ))
+        self.unit(move |service| async move {
+            let (item, attention) = if recreated {
+                service
+                    .store
+                    .insert_goal_with_targets_recreated(
+                        item,
+                        item_event,
+                        attention,
+                        attention_event,
+                        targets.clone(),
+                    )
+                    .await?
+            } else {
+                match creator {
+                    Some(creator) => {
+                        service
+                            .store
+                            .insert_goal_with_targets_created_by(
+                                item,
+                                item_event,
+                                attention,
+                                attention_event,
+                                targets.clone(),
+                                creator,
+                            )
+                            .await?
+                    }
+                    None => {
+                        service
+                            .store
+                            .insert_goal_with_targets(
+                                item,
+                                item_event,
+                                attention,
+                                attention_event,
+                                targets.clone(),
+                            )
+                            .await?
+                    }
+                }
+            };
+            service.notify_item(&item);
+            service.notify_binding(&attention);
+            Ok(WorkGoalView::new(
+                WorkItemView::new(item, targets),
+                attention,
+            ))
+        })
+        .await
     }
 
     /// [`Self::update`] that also applies `targets` to the item's targets.
@@ -659,30 +680,40 @@ impl WorkGraphService {
             .item_write_mark(&item.realm_id, &item.namespace, &item.id, now)
             .await;
         let (item, event) = WorkGraphMachine::update_item(item, request, now)?;
-        let (item, targets) = match written_by {
-            Some(written_by) => {
-                let (realm_id, namespace) = (item.realm_id.clone(), item.namespace.clone());
-                let written = self
-                    .store
-                    .update_item_with_targets_cas_written_by(
-                        item,
-                        expected_previous_revision,
-                        event,
-                        targets,
-                        written_by,
-                    )
-                    .await;
-                self.answer_of_a_marked_write(&realm_id, &namespace, written)
-                    .await?
-            }
-            None => {
-                self.store
-                    .update_item_with_targets_cas(item, expected_previous_revision, event, targets)
-                    .await?
-            }
-        };
-        self.notify_item(&item);
-        Ok(WorkItemView::new(item, targets))
+        self.unit(move |service| async move {
+            let (item, targets) = match written_by {
+                Some(written_by) => {
+                    let (realm_id, namespace) = (item.realm_id.clone(), item.namespace.clone());
+                    let written = service
+                        .store
+                        .update_item_with_targets_cas_written_by(
+                            item,
+                            expected_previous_revision,
+                            event,
+                            targets,
+                            written_by,
+                        )
+                        .await;
+                    service
+                        .answer_of_a_marked_write(&realm_id, &namespace, written)
+                        .await?
+                }
+                None => {
+                    service
+                        .store
+                        .update_item_with_targets_cas(
+                            item,
+                            expected_previous_revision,
+                            event,
+                            targets,
+                        )
+                        .await?
+                }
+            };
+            service.notify_item(&item);
+            Ok(WorkItemView::new(item, targets))
+        })
+        .await
     }
 }
 

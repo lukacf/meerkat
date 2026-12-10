@@ -368,6 +368,68 @@ pub struct AuthoredWriteReceipt {
     pub status: crate::memory::records::RecordStatus,
 }
 
+/// What became of a call that sets, moves or clears a record's review-by
+/// time ([`AgentMemoryProvider::set_review_by`]).
+///
+/// A review-by time is the time after which a record is due for a second
+/// look. A record whose time has passed is still recalled, listed and
+/// injected; it is placed after the records whose time has not passed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ReviewByOutcome {
+    /// The record `record_id` holds `review_by_ms` now; `None` is no time.
+    Set {
+        record_id: MemoryId,
+        review_by_ms: Option<u64>,
+    },
+    /// Nothing was set, moved or cleared: the store's write gate holds what
+    /// this author writes for review, and a time has no held form. `reason`
+    /// is the gate's own reason. The answer says nothing of the record the
+    /// call named, whether or not there is one.
+    Held { reason: String },
+    /// Nothing was set, moved or cleared: the times of this realm are kept
+    /// in storage of a later version than this build knows, as a release
+    /// after this one leaves it. This build reads no time from such storage
+    /// and writes none to it. The answer says nothing of the record the
+    /// call named, whether or not there is one.
+    LaterStorage {
+        /// The version the realm's storage is at.
+        stored_version: i64,
+        /// The version this build reads and writes.
+        known_version: i64,
+    },
+}
+
+/// What a storage of review-by times of a later version means here, in one
+/// sentence: the words of the log line an open writes, of the storage
+/// doctor's finding and of the refusal of a write.
+pub(crate) fn review_by_later_storage_sentence(stored_version: i64, known_version: i64) -> String {
+    format!(
+        "the review-by times of this realm are kept in storage of version {stored_version}, \
+         later than version {known_version} this build knows: no time is read, so records are \
+         ordered as if none held a time, and no time is set, moved or cleared until a build \
+         that knows version {stored_version} runs here"
+    )
+}
+
+/// The review-by time one record holds
+/// ([`AgentMemoryProvider::review_by_of`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RecordReviewBy {
+    /// The record's id, which no edit changes.
+    pub record_id: MemoryId,
+    /// The record's active revision: the id a recall and a manifest name
+    /// the record by.
+    pub revision_id: MemoryId,
+    /// The time, in milliseconds since the Unix epoch.
+    pub review_by_ms: u64,
+    /// When the time was last set or moved.
+    pub set_at_ms: u64,
+    /// Who set or moved it last.
+    pub set_by: crate::memory::records::MemoryAuthor,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentMemoryRecallRequest {
     pub identity: AgentIdentity,
@@ -780,6 +842,89 @@ pub trait AgentMemoryProvider: Send + Sync {
         false
     }
 
+    // ---- open usage-audit verdicts and the keeper's answer ----
+    //
+    // A steward's usage audit queues a verdict on a record that was put
+    // into turns while no reply depended on it
+    // ([`crate::memory::verdicts`]). A record's keeper reads the open ones
+    // of a scope and answers them. Default-unsupported, like the surfaces
+    // above.
+
+    /// One page of the active records of `scope` that an open dead-weight
+    /// verdict of the usage audit stands against, each whole with its usage
+    /// and its open verdicts: the record that has waited longest first,
+    /// starting after `after`, at most `limit` records. The read marks no
+    /// recall on a record it shows.
+    async fn open_verdicts(
+        &self,
+        _scope: &MemoryScope,
+        _after: Option<crate::memory::verdicts::OpenVerdictCursor>,
+        _limit: usize,
+    ) -> Result<crate::memory::verdicts::OpenVerdictsPage, AgentMemoryError> {
+        Err(AgentMemoryError::Unsupported(
+            "provider keeps no usage-audit verdicts".to_string(),
+        ))
+    }
+
+    /// The keeper's answer that the record `memory_id` names in `scope` is
+    /// kept: every open dead-weight verdict on its active revision is
+    /// settled with `reason` and `resolved_by`. `None` when `memory_id`
+    /// names no record of `scope` that has an active revision (an id no
+    /// record has, a record of another scope, a forgotten one); a record no
+    /// open verdict stands against answers a receipt that settled none.
+    async fn keep_record(
+        &self,
+        _scope: &MemoryScope,
+        _memory_id: &str,
+        _reason: &str,
+        _resolved_by: crate::memory::records::MemoryAuthor,
+    ) -> Result<Option<crate::memory::verdicts::VerdictKeepReceipt>, AgentMemoryError> {
+        Err(AgentMemoryError::Unsupported(
+            "provider keeps no usage-audit verdicts".to_string(),
+        ))
+    }
+
+    fn supports_verdict_review(&self) -> bool {
+        false
+    }
+
+    // ---- review-by times ----
+    //
+    // Provided, like the surfaces above: a provider that keeps no times
+    // stays a valid implementation. It refuses a call that sets one and
+    // answers that no record holds one, so its recalls and manifests keep
+    // the order they have.
+
+    /// Set, move or clear (`None`) the review-by time of the record
+    /// `memory_id` names in `scope`, on behalf of `author`. Any revision's
+    /// id names its record.
+    ///
+    /// A provider that applies a write gate to what a model writes answers
+    /// [`ReviewByOutcome::Held`] where that gate would hold a record
+    /// `author` wrote now, and changes nothing. A call that names no record
+    /// of `scope` is refused in one form, whether another scope holds the
+    /// id or none does.
+    async fn set_review_by(
+        &self,
+        _scope: &MemoryScope,
+        _memory_id: &str,
+        _review_by_ms: Option<u64>,
+        _author: crate::memory::records::MemoryAuthor,
+    ) -> Result<ReviewByOutcome, AgentMemoryError> {
+        Err(AgentMemoryError::Unsupported(
+            "provider does not keep review-by times".to_string(),
+        ))
+    }
+
+    /// The review-by time of each record of `scope` that holds one and has
+    /// an active revision. The default answers that none does.
+    async fn review_by_of(
+        &self,
+        _scope: &MemoryScope,
+    ) -> Result<Vec<RecordReviewBy>, AgentMemoryError> {
+        Ok(Vec::new())
+    }
+
     // ------------------------------------------------------------------
     // Judgment-plane capability accessors (M4 de-weld). These replace the
     // old `as_sqlite_store()` downcast: wiring probes for the ABSTRACT
@@ -843,6 +988,10 @@ pub struct AgentMemoryCustomizer {
     /// Which agents are listed their own memory only
     /// ([`Self::with_own_memory_only`]); none without it.
     own_memory_only: Option<crate::memory::own_memory_only::OwnMemoryOnly>,
+    /// Whether the `memory` tool of the agents it builds has the two
+    /// actions over the usage audit's verdicts
+    /// ([`Self::with_verdict_review`]).
+    verdict_review: bool,
 }
 
 /// Ambient per-turn memory injection plus inbound defanging. Thin caller
@@ -1314,6 +1463,7 @@ impl AgentMemoryCustomizer {
             coordinator: RecallCoordinator::new(provider, config),
             profile_memory_policy: BTreeMap::new(),
             own_memory_only: None,
+            verdict_review: false,
         }
     }
 
@@ -1327,7 +1477,22 @@ impl AgentMemoryCustomizer {
             coordinator: RecallCoordinator::new(provider, config),
             profile_memory_policy: BTreeMap::new(),
             own_memory_only: None,
+            verdict_review: false,
         }
+    }
+
+    /// Give the `memory` tool of the agents this customizer builds the two
+    /// actions over the usage audit's verdicts: `verdicts`, which lists the
+    /// agent's own records an open dead-weight verdict stands against, and
+    /// `keep`, which answers one. The gateway's compositions say so where
+    /// the steward of the agents' realm is enabled: only a steward queues a
+    /// verdict. Without it (the default), and over a provider that keeps no
+    /// verdicts, the tool is the one a build without the two actions has:
+    /// the same name, description and input schema.
+    #[must_use]
+    pub(crate) fn with_verdict_review(mut self, offered: bool) -> Self {
+        self.verdict_review = offered;
+        self
     }
 
     /// The agents that are listed their own memory only: the memory index
@@ -1606,7 +1771,8 @@ impl AgentCustomizer for AgentMemoryCustomizer {
                     .runtime_services
                     .mob_handle()
                     .map(|handle| handle.mob_id().as_str().to_string()),
-            );
+            )
+            .offering_verdict_review(self.verdict_review);
             let inner_tools = draft.local_external_tools.dispatcher();
             draft.local_external_tools = super::types::LocalExternalToolOverlay::new(Arc::new(
                 RecorderToolDispatcher::new(inner_tools, recorder),
@@ -1745,7 +1911,63 @@ impl OperatorFactRefusal {
 /// other failure (an error result that names it).
 enum MemoryToolFailure {
     Refused(OperatorFactRefusal),
+    /// The call asked only for a review-by time to be set, moved or
+    /// cleared, and the store's write gate holds what this member writes
+    /// for review: nothing was changed. Carries the gate's reason. A typed
+    /// tool error, as [`OperatorFactRefusal`] is.
+    ReviewByHeld(String),
+    /// The call asked only for a review-by time to be set, moved or
+    /// cleared, and the realm's storage of the times is of a later version
+    /// than this build knows: nothing was changed. A typed tool error.
+    ReviewByStorageLater {
+        stored_version: i64,
+        known_version: i64,
+    },
     Failed(String),
+}
+
+/// The typed `kind` of the tool error for [`MemoryToolFailure::ReviewByHeld`].
+const REVIEW_BY_HELD_KIND: &str = "review_by_held";
+
+/// The typed `kind` of the tool error for
+/// [`MemoryToolFailure::ReviewByStorageLater`].
+const REVIEW_BY_STORAGE_LATER_KIND: &str = "review_by_storage_later";
+
+/// The typed tool error for a review-by time that the realm's storage, of
+/// a later version than this build knows, does not take. It names the two
+/// versions and nothing of the record the call named.
+fn review_by_storage_later_tool_error(
+    stored_version: i64,
+    known_version: i64,
+) -> meerkat_core::ToolError {
+    meerkat_core::ToolError::execution_failed_with_data(
+        format!(
+            "No review-by time was set, moved or cleared: {}. Nothing was changed.",
+            review_by_later_storage_sentence(stored_version, known_version)
+        ),
+        serde_json::json!({
+            "kind": REVIEW_BY_STORAGE_LATER_KIND,
+            "retryable": false,
+            "stored_version": stored_version,
+            "known_version": known_version,
+        }),
+    )
+}
+
+/// The typed tool error for a review-by time the write gate holds. The
+/// message names the gate's reason and nothing of the record the call
+/// named.
+fn review_by_held_tool_error(reason: &str) -> meerkat_core::ToolError {
+    meerkat_core::ToolError::execution_failed_with_data(
+        format!(
+            "No review-by time was set, moved or cleared: this session's memory writes are held \
+             for review ({reason}), and a review-by time has no held form. Nothing was changed."
+        ),
+        serde_json::json!({
+            "kind": REVIEW_BY_HELD_KIND,
+            "retryable": false,
+        }),
+    )
 }
 
 impl From<String> for MemoryToolFailure {
@@ -1826,6 +2048,10 @@ fn memory_tool_input_schema() -> serde_json::Value {
                 "type": "string",
                 "description": "What you checked and how (required with epistemic=verified_claim)."
             },
+            "review_by": {
+                "type": "string",
+                "description": "When the record is due for a second look (remember/update): an RFC 3339 date such as 2027-03-01 (the end of that day, UTC) or date-time such as 2027-03-01T09:00:00Z. A record past its time is still recalled, after the records that are not past theirs. In update it may be the only field, and \"none\" clears it."
+            },
             "memory_id": {
                 "type": "string",
                 "description": "The record's id (update/forget; in recall, to read that one record whole). A record keeps its id across updates."
@@ -1864,6 +2090,99 @@ fn memory_tool_def() -> meerkat_core::ToolDef {
     }
 }
 
+/// What the description of a `memory` tool gains with the two actions over
+/// the usage audit's verdicts: it follows the description every `memory`
+/// tool has.
+const VERDICT_REVIEW_DESCRIPTION: &str = " `verdicts` lists, in pages, the records of yours that \
+     the memory steward's usage audit judged dead weight (put into your turns while no reply \
+     depended on them), each whole with its usage figures; pass its `next_cursor` back as \
+     `cursor` to read on. Answer each one: `update` it, `forget` it, or `keep` it with a \
+     `reason`. Each of the three settles the verdict.";
+
+/// What the description of `review_by` gains in a `memory` tool with the
+/// two actions over the usage audit's verdicts. The tool's description
+/// says that an `update` settles a verdict; one that names only a time
+/// rewrites nothing and settles none.
+const REVIEW_BY_SETTLES_NO_VERDICT: &str = " An update that names only `review_by` does not \
+     rewrite the record, so it settles no verdict on it.";
+
+/// The input schema of a `memory` tool with the two actions over the usage
+/// audit's verdicts: [`memory_tool_input_schema`] with their two names
+/// among the actions, their two arguments, and the three arguments they
+/// share with or bear on other actions described for them too. Everything
+/// else is that schema's.
+fn memory_tool_input_schema_with_verdict_review() -> serde_json::Value {
+    let mut schema = memory_tool_input_schema();
+    let Some(properties) = schema
+        .get_mut("properties")
+        .and_then(serde_json::Value::as_object_mut)
+    else {
+        return schema;
+    };
+    if let Some(actions) = properties
+        .get_mut("action")
+        .and_then(|action| action.get_mut("enum"))
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        actions.push("verdicts".into());
+        actions.push("keep".into());
+    }
+    for (argument, description) in [
+        (
+            "memory_id",
+            "The record's id (update/forget/keep; in recall, to read that one record whole). A \
+             record keeps its id across updates.",
+        ),
+        (
+            "max_entries",
+            "Recall result cap; in verdicts, the page size.",
+        ),
+    ] {
+        if let Some(described) = properties
+            .get_mut(argument)
+            .and_then(|argument| argument.get_mut("description"))
+        {
+            *described = description.into();
+        }
+    }
+    // An update that names only a review-by time writes no new version of
+    // the record, so it is no answer to a verdict: a tool that has the
+    // verdicts says so where it describes the time.
+    if let Some(serde_json::Value::String(described)) = properties
+        .get_mut("review_by")
+        .and_then(|argument| argument.get_mut("description"))
+    {
+        described.push_str(REVIEW_BY_SETTLES_NO_VERDICT);
+    }
+    properties.insert(
+        "cursor".to_string(),
+        serde_json::json!({
+            "type": "string",
+            "description": "Where the last `verdicts` page ended: its `next_cursor`, as it was \
+                            given. Omit to read from the start."
+        }),
+    );
+    properties.insert(
+        "reason".to_string(),
+        serde_json::json!({
+            "type": "string",
+            "description": "Why the record is kept (required for keep)."
+        }),
+    );
+    schema
+}
+
+/// The `memory` tool with the two actions over the usage audit's verdicts
+/// (`verdicts`, `keep`): [`memory_tool_def`] with the sentence that says
+/// what they do and the schema that takes them. Its name and its provenance
+/// are that tool's, so a session's record of the tool names both.
+fn memory_tool_def_with_verdict_review() -> meerkat_core::ToolDef {
+    let mut def = memory_tool_def();
+    def.description.push_str(VERDICT_REVIEW_DESCRIPTION);
+    def.input_schema = memory_tool_input_schema_with_verdict_review();
+    def
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MemoryToolArgs {
@@ -1883,11 +2202,82 @@ struct MemoryToolArgs {
     #[serde(default)]
     verification_evidence: Option<String>,
     #[serde(default)]
+    review_by: Option<String>,
+    #[serde(default)]
     memory_id: Option<String>,
     #[serde(default)]
     query_text: Option<String>,
     #[serde(default)]
     max_entries: Option<usize>,
+}
+
+/// What a `verdicts` or a `keep` call names beside the arguments every
+/// `memory` call can name.
+#[derive(Default)]
+struct VerdictReviewArgs {
+    cursor: Option<String>,
+    reason: Option<String>,
+}
+
+/// The arguments of a call of a `memory` tool that has the two actions over
+/// the usage audit's verdicts: [`MemoryToolArgs`] and theirs. A tool
+/// without the two actions takes [`MemoryToolArgs`] alone, and refuses
+/// theirs as it refuses any name it does not know.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MemoryToolArgsWithVerdictReview {
+    action: String,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    tags: Option<Vec<String>>,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    epistemic: Option<String>,
+    #[serde(default)]
+    verification_evidence: Option<String>,
+    #[serde(default)]
+    review_by: Option<String>,
+    #[serde(default)]
+    memory_id: Option<String>,
+    #[serde(default)]
+    query_text: Option<String>,
+    #[serde(default)]
+    max_entries: Option<usize>,
+    #[serde(default)]
+    cursor: Option<String>,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+impl MemoryToolArgsWithVerdictReview {
+    fn split(self) -> (MemoryToolArgs, VerdictReviewArgs) {
+        (
+            MemoryToolArgs {
+                action: self.action,
+                title: self.title,
+                body: self.body,
+                description: self.description,
+                tags: self.tags,
+                kind: self.kind,
+                epistemic: self.epistemic,
+                verification_evidence: self.verification_evidence,
+                review_by: self.review_by,
+                memory_id: self.memory_id,
+                query_text: self.query_text,
+                max_entries: self.max_entries,
+            },
+            VerdictReviewArgs {
+                cursor: self.cursor,
+                reason: self.reason,
+            },
+        )
+    }
 }
 
 /// Per-build Recorder state (§8.2). One instance per materialized member;
@@ -1901,6 +2291,10 @@ pub(crate) struct MemoryRecorder {
     mob: Option<String>,
     /// Where the member's own records are kept.
     keeping: RecorderKeeping,
+    /// Whether the tool has the two actions over the usage audit's verdicts
+    /// on the member's own records (`verdicts`, `keep`): its composition
+    /// offers them and the provider keeps such verdicts.
+    verdict_review: bool,
 }
 
 /// Where a recorder keeps its member's own records. The author of every
@@ -1959,6 +2353,57 @@ impl MemoryRecorder {
             identity,
             mob,
             keeping: RecorderKeeping::Fixed(MemberMemoryKept::UnderItsName),
+            verdict_review: false,
+        }
+    }
+
+    /// This recorder, with the two actions over the usage audit's verdicts
+    /// on the member's own records (`verdicts` and `keep`) when `offered`
+    /// and the provider keeps such verdicts. A composition offers them
+    /// where the memory steward is enabled, which alone queues a verdict;
+    /// a recorder that is not offered them serves the `memory` tool as it
+    /// is without them ([`memory_tool_def`]), and so does a rebinding
+    /// recorder ([`RecorderToolDispatcher::rebinding`]).
+    pub(crate) fn offering_verdict_review(mut self, offered: bool) -> Self {
+        self.verdict_review = offered && self.provider.supports_verdict_review();
+        self
+    }
+
+    /// The `memory` tool this recorder serves.
+    fn tool_def(&self) -> meerkat_core::ToolDef {
+        if self.verdict_review {
+            memory_tool_def_with_verdict_review()
+        } else {
+            memory_tool_def()
+        }
+    }
+
+    /// The arguments of a `memory` call: the ones every `memory` tool
+    /// takes, and the two a tool with the actions over verdicts takes
+    /// beside them. A tool without those actions reads the call as it
+    /// always did, and refuses their arguments as names it does not know.
+    fn call_args(
+        &self,
+        call: meerkat_core::types::ToolCallView<'_>,
+    ) -> Result<(MemoryToolArgs, VerdictReviewArgs), serde_json::Error> {
+        if self.verdict_review {
+            call.parse_args::<MemoryToolArgsWithVerdictReview>()
+                .map(MemoryToolArgsWithVerdictReview::split)
+        } else {
+            call.parse_args::<MemoryToolArgs>()
+                .map(|args| (args, VerdictReviewArgs::default()))
+        }
+    }
+
+    /// What a call is told whose action this recorder's tool does not have.
+    fn unknown_action(&self, action: &str) -> String {
+        if self.verdict_review {
+            format!(
+                "unknown action '{action}' (expected remember, update, forget, recall, \
+                 propose_to_mob, verdicts, or keep)"
+            )
+        } else {
+            unknown_memory_action(action)
         }
     }
 
@@ -2027,7 +2472,12 @@ impl MemoryRecorder {
                 self.mob_scope().ok_or_else(propose_outside_mob)?,
                 meerkat_core::MemoryOperation::Propose,
             ),
-            other => return Err(unknown_memory_action(other)),
+            // The open verdicts on the member's own records are read from
+            // the scope those records are kept in, and a keep answers one
+            // there.
+            "verdicts" if self.verdict_review => (own_scope, meerkat_core::MemoryOperation::Read),
+            "keep" if self.verdict_review => (own_scope, meerkat_core::MemoryOperation::Write),
+            other => return Err(self.unknown_action(other)),
         };
         Ok(meerkat_core::ToolOperationTarget::MemoryOperation {
             scope: scope.operation_scope_ref(),
@@ -2132,6 +2582,119 @@ impl MemoryRecorder {
         }
     }
 
+    /// The second step of a `remember` or an `update` that names a
+    /// review-by time: set, move or clear the time of the record `receipt`
+    /// names, and say in `message` what became of it. The record write is
+    /// done by then and stays done; a time that could not be stored is
+    /// never passed over in silence, so the answer says that the record is
+    /// stored and its time is not, and why.
+    ///
+    /// A record that landed held for review takes no time: the write gate
+    /// holds what this member writes, and a time has no held form.
+    async fn apply_review_by(
+        &self,
+        scope: &MemoryScope,
+        receipt: &AuthoredWriteReceipt,
+        asked: ReviewByAsk,
+        message: &mut String,
+    ) {
+        let review_by_ms = match asked {
+            ReviewByAsk::Keep => return,
+            ReviewByAsk::Clear => None,
+            ReviewByAsk::Set(at_ms) => Some(at_ms),
+        };
+        if matches!(
+            receipt.status,
+            crate::memory::records::RecordStatus::Quarantined { .. }
+        ) {
+            message.push_str(
+                " Its review-by time was NOT changed: a write that is held for review sets, \
+                 moves and clears no review-by time.",
+            );
+            return;
+        }
+        let outcome = self
+            .provider
+            .set_review_by(scope, &receipt.memory_id, review_by_ms, self.author())
+            .await;
+        match outcome {
+            Ok(ReviewByOutcome::Set {
+                review_by_ms: Some(at_ms),
+                ..
+            }) => {
+                message.push_str(&format!(
+                    " It is due for review by {}.",
+                    review_by_text(at_ms)
+                ));
+            }
+            Ok(ReviewByOutcome::Set {
+                review_by_ms: None, ..
+            }) => message.push_str(" It has no review-by time now."),
+            Ok(ReviewByOutcome::Held { reason }) => {
+                message.push_str(&format!(
+                    " Its review-by time was NOT changed: this session's memory writes are held \
+                     for review ({reason})."
+                ));
+            }
+            Ok(ReviewByOutcome::LaterStorage {
+                stored_version,
+                known_version,
+            }) => {
+                message.push_str(&format!(
+                    " Its review-by time was NOT changed: {}.",
+                    review_by_later_storage_sentence(stored_version, known_version)
+                ));
+            }
+            Err(err) => {
+                message.push_str(&format!(" Its review-by time was NOT stored: {err}."));
+            }
+        }
+    }
+
+    /// An `update` that names a review-by time and no field: the time of
+    /// the record `memory_id` names is set, moved or cleared, and no
+    /// revision is written. Where the write gate holds what this member
+    /// writes, nothing changes and the refusal is typed
+    /// ([`MemoryToolFailure::ReviewByHeld`]).
+    async fn set_review_by_alone(
+        &self,
+        scope: &MemoryScope,
+        memory_id: &str,
+        asked: ReviewByAsk,
+    ) -> Result<String, MemoryToolFailure> {
+        let review_by_ms = match asked {
+            ReviewByAsk::Keep | ReviewByAsk::Clear => None,
+            ReviewByAsk::Set(at_ms) => Some(at_ms),
+        };
+        let outcome = self
+            .provider
+            .set_review_by(scope, memory_id, review_by_ms, self.author())
+            .await
+            .map_err(|err| err.to_string())?;
+        match outcome {
+            ReviewByOutcome::Set {
+                record_id,
+                review_by_ms: Some(at_ms),
+            } => Ok(format!(
+                "Memory {record_id} is due for review by {}. A record past its review-by time \
+                 is still recalled, after the records that are not past theirs.",
+                review_by_text(at_ms)
+            )),
+            ReviewByOutcome::Set {
+                record_id,
+                review_by_ms: None,
+            } => Ok(format!("Memory {record_id} has no review-by time now.")),
+            ReviewByOutcome::Held { reason } => Err(MemoryToolFailure::ReviewByHeld(reason)),
+            ReviewByOutcome::LaterStorage {
+                stored_version,
+                known_version,
+            } => Err(MemoryToolFailure::ReviewByStorageLater {
+                stored_version,
+                known_version,
+            }),
+        }
+    }
+
     /// `receipt` under the id of the record its revision belongs to (a
     /// remembered fact the store already holds answers with that record). A
     /// provider that keeps no revisions, or cannot say, leaves the id: a
@@ -2172,9 +2735,16 @@ impl MemoryRecorder {
     /// One record as the `recall` action renders it: the whole record under
     /// its record id.
     fn render_whole_record(whole: &crate::memory::records::WholeMemoryRecord) -> serde_json::Value {
-        let record = &whole.record;
+        Self::render_record_under(&whole.record_id, &whole.record)
+    }
+
+    /// The revision `record` of a record, rendered whole under `record_id`.
+    fn render_record_under(
+        record_id: &str,
+        record: &crate::memory::records::MemoryRecord,
+    ) -> serde_json::Value {
         let mut rendered = serde_json::json!({
-            "memory_id": whole.record_id,
+            "memory_id": record_id,
             "kind": record.kind.as_str(),
             "title": record.title,
             "description": record.description,
@@ -2189,6 +2759,80 @@ impl MemoryRecorder {
             fields.insert(
                 "verification_evidence".to_string(),
                 serde_json::Value::String(claim.checked.clone()),
+            );
+        }
+        rendered
+    }
+
+    /// One record under an open verdict as the `verdicts` action renders
+    /// it: the whole record under its record id, as `recall` renders it,
+    /// with when it was first written, how it was used, and what the usage
+    /// audit judged, when and how often. The audit's own words about the
+    /// record are left out: a model wrote them over transcripts that can
+    /// hold untrusted content, and a verdict records nothing that says its
+    /// words are free of it.
+    fn render_record_under_verdict(
+        under: &crate::memory::verdicts::RecordUnderVerdict,
+    ) -> serde_json::Value {
+        let mut rendered = Self::render_record_under(&under.record_id, &under.record);
+        let usage = &under.record.usage;
+        let judged_at = under.verdicts.iter().map(|verdict| verdict.created_at_ms);
+        if let Some(fields) = rendered.as_object_mut() {
+            fields.insert(
+                "created_at_ms".to_string(),
+                under.first_written_at_ms.into(),
+            );
+            fields.insert(
+                "usage".to_string(),
+                serde_json::json!({
+                    "injected_count": usage.injected_count,
+                    "turn_injections": under.turn_injections,
+                    "last_injected_at_ms": usage.last_injected_at_ms,
+                    "explicit_recall_count": usage.explicit_recall_count,
+                    "last_recalled_at_ms": usage.last_recalled_at_ms,
+                    "judged_useful_count": usage.judged_useful_count,
+                }),
+            );
+            fields.insert(
+                "verdict".to_string(),
+                serde_json::json!({
+                    "verdict": crate::memory::verdicts::DEAD_WEIGHT_VERDICT,
+                    "times_judged": under.verdicts.len(),
+                    "first_judged_at_ms": judged_at.clone().min(),
+                    "last_judged_at_ms": judged_at.max(),
+                }),
+            );
+        }
+        rendered
+    }
+
+    /// The review-by times of the records of `scope`, by record id. A
+    /// provider that keeps none answers none.
+    async fn review_by_times(
+        &self,
+        scope: &MemoryScope,
+    ) -> Result<std::collections::HashMap<MemoryId, u64>, String> {
+        Ok(self
+            .provider
+            .review_by_of(scope)
+            .await
+            .map_err(|err| err.to_string())?
+            .into_iter()
+            .map(|time| (time.record_id, time.review_by_ms))
+            .collect())
+    }
+
+    /// `rendered`, a record as a recall shows it, with its review-by time
+    /// where it holds one. A record that holds none is shown as it always
+    /// was.
+    fn with_review_by(
+        mut rendered: serde_json::Value,
+        review_by_ms: Option<&u64>,
+    ) -> serde_json::Value {
+        if let (Some(fields), Some(at_ms)) = (rendered.as_object_mut(), review_by_ms) {
+            fields.insert(
+                "review_by".to_string(),
+                serde_json::Value::String(review_by_text(*at_ms)),
             );
         }
         rendered
@@ -2247,16 +2891,44 @@ impl MemoryRecorder {
     async fn handle(
         &self,
         args: MemoryToolArgs,
+        review: VerdictReviewArgs,
         operator_requester: Option<&meerkat_core::PrincipalRef>,
     ) -> Result<String, MemoryToolFailure> {
         // Every action reads or writes the scope the member's own records
         // are kept in, or answers why it reaches none.
         let own_scope = self.own_scope()?;
+        // A review-by time is set, moved and cleared by `remember` and
+        // `update` alone. Every other action refuses a call that names one
+        // before it does anything: the actions this tool has, with or
+        // without the two over the usage audit's verdicts, and any it
+        // gains. A time is never taken and dropped.
+        if args.review_by.is_some() && !matches!(args.action.as_str(), "remember" | "update") {
+            return Err(format!(
+                "`review_by` is set with action \"remember\" or \"update\"; action \"{}\" takes \
+                 none, and nothing was done",
+                args.action
+            )
+            .into());
+        }
         match args.action.as_str() {
             "remember" => {
+                // The time is read first: a call whose `review_by` cannot be
+                // read stores nothing.
+                let review_by = review_by_ask(&args)?;
                 let record = self.new_record(&args, "remember")?;
                 if self.files_person_fact(&args) {
+                    if review_by != ReviewByAsk::Keep {
+                        return Err(REVIEW_BY_NOT_ON_A_PERSONS_FACT.to_string().into());
+                    }
                     return self.file_person_fact(record, operator_requester).await;
+                }
+                if review_by == ReviewByAsk::Clear {
+                    return Err(
+                        "`review_by` \"none\" clears a record's review-by time, and a new record \
+                         has none: nothing was stored"
+                            .to_string()
+                            .into(),
+                    );
                 }
                 let receipt = self
                     .provider
@@ -2264,12 +2936,16 @@ impl MemoryRecorder {
                     .await
                     .map_err(|err| err.to_string())?;
                 let receipt = self.under_its_record_id(&own_scope, receipt).await;
-                Ok(self.describe_receipt("Stored", &receipt))
+                let mut message = self.describe_receipt("Stored", &receipt);
+                self.apply_review_by(&own_scope, &receipt, review_by, &mut message)
+                    .await;
+                Ok(message)
             }
             "update" => {
                 if self.files_person_fact(&args) {
                     return Err(OperatorFactRefusal::Update.into());
                 }
+                let review_by = review_by_ask(&args)?;
                 let prior = args
                     .memory_id
                     .as_deref()
@@ -2281,11 +2957,17 @@ impl MemoryRecorder {
                     // the others stay, and the record keeps its id.
                     let edit = self.record_edit(&args)?;
                     if edit.is_empty() {
-                        return Err("an update names at least one field to change: `title`, \
-                                    `body`, `description`, `tags`, `kind`, or an `epistemic` \
-                                    other than \"observed\""
-                            .to_string()
-                            .into());
+                        // A call that names a review-by time and no field
+                        // changes that time alone: no revision is written.
+                        return match review_by {
+                            ReviewByAsk::Keep => Err("an update names at least one field to \
+                                                      change: `title`, `body`, `description`, \
+                                                      `tags`, `kind`, `review_by`, or an \
+                                                      `epistemic` other than \"observed\""
+                                .to_string()
+                                .into()),
+                            asked => self.set_review_by_alone(&own_scope, prior, asked).await,
+                        };
                     }
                     let receipt = self
                         .provider
@@ -2299,6 +2981,8 @@ impl MemoryRecorder {
                     ) {
                         message.push_str(" The record keeps its content until review.");
                     }
+                    self.apply_review_by(&own_scope, &receipt, review_by, &mut message)
+                        .await;
                     return Ok(message);
                 }
                 let record = self.new_record(&args, "update")?;
@@ -2314,6 +2998,8 @@ impl MemoryRecorder {
                 ) {
                     message.push_str(" The prior record remains active until review.");
                 }
+                self.apply_review_by(&own_scope, &receipt, review_by, &mut message)
+                    .await;
                 Ok(message)
             }
             "forget" => {
@@ -2363,8 +3049,12 @@ impl MemoryRecorder {
                         .ok_or_else(|| format!("memory {memory_id} was not found in your scope"))?;
                     self.mark_explicit_recall(std::slice::from_ref(&whole.record.id))
                         .await;
-                    return serde_json::to_string_pretty(&[Self::render_whole_record(&whole)])
-                        .map_err(|err| MemoryToolFailure::Failed(err.to_string()));
+                    let times = self.review_by_times(&own_scope).await?;
+                    return serde_json::to_string_pretty(&[Self::with_review_by(
+                        Self::render_whole_record(&whole),
+                        times.get(&whole.record_id),
+                    )])
+                    .map_err(|err| MemoryToolFailure::Failed(err.to_string()));
                 }
                 let max_entries = args
                     .max_entries
@@ -2405,8 +3095,16 @@ impl MemoryRecorder {
                         .map(|whole| whole.record.id.clone())
                         .collect();
                     self.mark_explicit_recall(&revisions).await;
-                    let rendered: Vec<serde_json::Value> =
-                        records.iter().map(Self::render_whole_record).collect();
+                    let times = self.review_by_times(&own_scope).await?;
+                    let rendered: Vec<serde_json::Value> = records
+                        .iter()
+                        .map(|whole| {
+                            Self::with_review_by(
+                                Self::render_whole_record(whole),
+                                times.get(&whole.record_id),
+                            )
+                        })
+                        .collect();
                     return serde_json::to_string_pretty(&rendered)
                         .map_err(|err| MemoryToolFailure::Failed(err.to_string()));
                 }
@@ -2464,9 +3162,182 @@ impl MemoryRecorder {
                      and commit it before it becomes shared memory."
                 ))
             }
-            other => Err(unknown_memory_action(other).into()),
+            "verdicts" if self.verdict_review => {
+                // The records of the member's own scope that an open verdict
+                // of the usage audit stands against, a page at a time. The
+                // read is no recall: it marks no usage on what it shows.
+                let after = match review
+                    .cursor
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|cursor| !cursor.is_empty())
+                {
+                    None => None,
+                    Some(cursor) => Some(
+                        crate::memory::verdicts::OpenVerdictCursor::decode(cursor).ok_or_else(
+                            || {
+                                "`cursor` is not one a `verdicts` page answered: pass a page's \
+                                 `next_cursor` as it was given, or omit it to read from the start"
+                                    .to_string()
+                            },
+                        )?,
+                    ),
+                };
+                let read_on = after.is_some();
+                let limit = args
+                    .max_entries
+                    .unwrap_or(self.config.max_entries)
+                    .clamp(1, crate::memory::verdicts::MAX_OPEN_VERDICTS_PAGE);
+                let page = self
+                    .provider
+                    .open_verdicts(&own_scope, after, limit)
+                    .await
+                    .map_err(|err| err.to_string())?;
+                if page.records.is_empty() {
+                    return Ok(if read_on {
+                        "No further record of yours is under an open verdict.".to_string()
+                    } else {
+                        "No record of yours is under an open verdict.".to_string()
+                    });
+                }
+                let records: Vec<serde_json::Value> = page
+                    .records
+                    .iter()
+                    .map(Self::render_record_under_verdict)
+                    .collect();
+                let rendered = serde_json::json!({
+                    "records": records,
+                    "next_cursor": page
+                        .next
+                        .as_ref()
+                        .map(crate::memory::verdicts::OpenVerdictCursor::encode),
+                });
+                serde_json::to_string_pretty(&rendered)
+                    .map_err(|err| MemoryToolFailure::Failed(err.to_string()))
+            }
+            "keep" if self.verdict_review => {
+                let memory_id = args
+                    .memory_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .ok_or_else(|| "`memory_id` is required for action \"keep\"".to_string())?;
+                let reason = review
+                    .reason
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|reason| !reason.is_empty())
+                    .ok_or_else(|| {
+                        "`reason` is required for action \"keep\": say why the record is kept"
+                            .to_string()
+                    })?;
+                // The id names the record, whichever revision's id the call
+                // holds; the answer is recorded as this member's.
+                let receipt = self
+                    .provider
+                    .keep_record(&own_scope, memory_id, reason, self.author())
+                    .await
+                    .map_err(|err| err.to_string())?
+                    .ok_or_else(|| format!("memory {memory_id} was not found in your scope"))?;
+                // A keep is this member's own judgment of its record, so it
+                // follows the rule of what the member writes: while that is
+                // held for review, the keep is not applied. The member is
+                // told so and why, as it is told of a write that was held.
+                if let Some(not_applied) = &receipt.not_applied {
+                    return Ok(match not_applied {
+                        crate::memory::verdicts::KeepNotApplied::WritesHeld { reason: held } => {
+                            format!(
+                                "Keep of memory {} NOT APPLIED: what you write to memory is \
+                                 held for review ({held}), and a keep is your own judgment of \
+                                 your record. No verdict was settled; it stays open for a \
+                                 person to review. Calling `keep` again changes nothing while \
+                                 your writes are held.",
+                                receipt.record_id
+                            )
+                        }
+                    });
+                }
+                if receipt.settled == 0 {
+                    Ok(format!(
+                        "Memory {} has no open verdict: nothing was settled.",
+                        receipt.record_id
+                    ))
+                } else {
+                    Ok(format!(
+                        "Kept memory {}: its open verdict is settled with your reason.",
+                        receipt.record_id
+                    ))
+                }
+            }
+            other => Err(self.unknown_action(other).into()),
         }
     }
+}
+
+/// What a `memory` call's `review_by` asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReviewByAsk {
+    /// The call names no `review_by`: the record's time stays as it is.
+    Keep,
+    /// `"none"`: the record's time is cleared.
+    Clear,
+    /// The time to set or to move to, in milliseconds since the Unix epoch.
+    Set(u64),
+}
+
+/// The word of `review_by` that clears a record's review-by time.
+const REVIEW_BY_NONE: &str = "none";
+
+/// The refusal of a `remember` that files a person's own fact and names a
+/// review-by time: such a fact is a proposal to that person's operator
+/// memory, and a proposal carries no time.
+const REVIEW_BY_NOT_ON_A_PERSONS_FACT: &str = "An \"operator_said\" fact is filed as a proposal to the operator memory of the person who \
+     said it, and a proposal carries no review-by time: nothing was stored. File it without \
+     `review_by`.";
+
+/// What a call's `review_by` asks for: nothing where the call names none, a
+/// clear for `"none"`, and otherwise the time it names.
+///
+/// The time is an RFC 3339 date-time, or an RFC 3339 full date, which
+/// stands for the last millisecond of that day in UTC: a record that is to
+/// be looked at again by a day is due once that day is over, wherever its
+/// reader is.
+fn review_by_ask(args: &MemoryToolArgs) -> Result<ReviewByAsk, String> {
+    let Some(text) = args.review_by.as_deref() else {
+        return Ok(ReviewByAsk::Keep);
+    };
+    let text = text.trim();
+    if text.eq_ignore_ascii_case(REVIEW_BY_NONE) {
+        return Ok(ReviewByAsk::Clear);
+    }
+    let unreadable = || {
+        format!(
+            "`review_by` is an RFC 3339 date (2027-03-01), an RFC 3339 date-time \
+             (2027-03-01T09:00:00Z) or \"none\"; '{text}' is none of them, and nothing was done"
+        )
+    };
+    let at_ms = match chrono::DateTime::parse_from_rfc3339(text) {
+        Ok(at) => at.timestamp_millis(),
+        Err(_) => chrono::NaiveDate::parse_from_str(text, "%Y-%m-%d")
+            .ok()
+            .and_then(|day| day.and_hms_milli_opt(23, 59, 59, 999))
+            .map(|end_of_day| end_of_day.and_utc().timestamp_millis())
+            .ok_or_else(unreadable)?,
+    };
+    u64::try_from(at_ms)
+        .map(ReviewByAsk::Set)
+        .map_err(|_| "`review_by` names a time before 1970, and nothing was done".to_string())
+}
+
+/// `at_ms` as an RFC 3339 date-time in UTC: how a time is shown to a model.
+fn review_by_text(at_ms: u64) -> String {
+    i64::try_from(at_ms)
+        .ok()
+        .and_then(chrono::DateTime::<chrono::Utc>::from_timestamp_millis)
+        .map_or_else(
+            || format!("{at_ms} ms since 1970"),
+            |at| at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        )
 }
 
 /// What a call's `epistemic` adds to its record: the tag that records how
@@ -2676,10 +3547,14 @@ impl RecorderToolDispatcher {
         &self,
         call: meerkat_core::types::ToolCallView<'_>,
     ) -> Result<meerkat_core::ToolOperationTarget, String> {
-        let args: MemoryToolArgs = call.parse_args().map_err(|err| err.to_string())?;
-        self.recorder_now()
-            .ok_or_else(|| format!("no `{MEMORY_TOOL_NAME}` tool is offered"))?
-            .operation_target(&args.action)
+        let Some(recorder) = self.recorder_now() else {
+            // No recorder reads the call: its arguments are the ones every
+            // `memory` tool takes, and the tool is not offered.
+            let _: MemoryToolArgs = call.parse_args().map_err(|err| err.to_string())?;
+            return Err(format!("no `{MEMORY_TOOL_NAME}` tool is offered"));
+        };
+        let (args, _) = recorder.call_args(call).map_err(|err| err.to_string())?;
+        recorder.operation_target(&args.action)
     }
 
     /// Whether this recorder resolved `plan` for exactly the `memory` call's
@@ -2721,7 +3596,9 @@ impl RecorderToolDispatcher {
                 tools.push(tool.clone());
             }
         }
-        let memory_tool = Arc::new(memory_tool_def());
+        // The tool this recorder serves: with the two actions over the usage
+        // audit's verdicts where the recorder is offered them.
+        let memory_tool = Arc::new(recorder.tool_def());
         tools.push(Arc::clone(&memory_tool));
         Self::composed(
             inner,
@@ -3061,12 +3938,12 @@ impl meerkat_core::agent::AgentToolDispatcher for RecorderToolDispatcher {
                 name: call.name.to_string(),
             });
         };
-        let args: MemoryToolArgs =
-            call.parse_args()
-                .map_err(|err| meerkat_core::error::ToolError::InvalidArguments {
-                    name: MEMORY_TOOL_NAME.to_string(),
-                    reason: err.to_string(),
-                })?;
+        let (args, review) = recorder.call_args(call).map_err(|err| {
+            meerkat_core::error::ToolError::InvalidArguments {
+                name: MEMORY_TOOL_NAME.to_string(),
+                reason: err.to_string(),
+            }
+        })?;
         // Governed work reaches memory only when its prepared authorization
         // names exactly this call's memory operation, so a wrapper that
         // forwards this dispatch but resolved its own plan never writes.
@@ -3084,11 +3961,26 @@ impl meerkat_core::agent::AgentToolDispatcher for RecorderToolDispatcher {
         } else {
             context.direct_requester()
         };
-        let (text, is_error) = match recorder.handle(args, operator_requester).await {
+        let (text, is_error) = match recorder.handle(args, review, operator_requester).await {
             Ok(text) => (text, false),
             Err(MemoryToolFailure::Failed(text)) => (text, true),
             // A person's own fact this run cannot file: a typed tool error.
             Err(MemoryToolFailure::Refused(refusal)) => return Err(refusal.to_tool_error()),
+            // A review-by time the write gate holds: a typed tool error.
+            Err(MemoryToolFailure::ReviewByHeld(reason)) => {
+                return Err(review_by_held_tool_error(&reason));
+            }
+            // A review-by time the realm's later storage does not take: a
+            // typed tool error.
+            Err(MemoryToolFailure::ReviewByStorageLater {
+                stored_version,
+                known_version,
+            }) => {
+                return Err(review_by_storage_later_tool_error(
+                    stored_version,
+                    known_version,
+                ));
+            }
         };
         Ok(meerkat_core::ToolResult {
             host_metadata: Default::default(),
@@ -3132,9 +4024,17 @@ pub(crate) fn normalize_config(mut config: AgentMemoryConfig) -> AgentMemoryConf
 /// the recency ordering, applied identically by the markdown store and the
 /// bundled SQLite store so `meta/agent_memory/recall` behaves the same
 /// regardless of backend.
+///
+/// `past_due` says which records hold a review-by time that has passed.
+/// Those records are placed after the others, and each of the two groups
+/// keeps the order it would have had; the bound is applied after that, so
+/// where a recall has no room for every record the ones past their time
+/// are the first it leaves out. A caller for which no record is past its
+/// time gets the order the selection always gave.
 pub(crate) fn select_recall_records(
     mut records: Vec<AgentMemoryRecord>,
     request: &AgentMemoryRecallRequest,
+    past_due: impl Fn(&AgentMemoryRecord) -> bool,
 ) -> Vec<AgentMemoryRecord> {
     if request.selection == AgentMemorySelection::Contextual {
         let terms = recall_query_terms(request);
@@ -3149,16 +4049,18 @@ pub(crate) fn select_recall_records(
             })
             .collect::<Vec<_>>();
         scored.sort_by(|(a_score, a), (b_score, b)| {
-            b_score
-                .cmp(a_score)
+            past_due(a)
+                .cmp(&past_due(b))
+                .then_with(|| b_score.cmp(a_score))
                 .then_with(|| b.updated_at_ms.cmp(&a.updated_at_ms))
                 .then_with(|| b.created_at_ms.cmp(&a.created_at_ms))
         });
         records = scored.into_iter().map(|(_, record)| record).collect();
     } else {
         records.sort_by(|a, b| {
-            b.updated_at_ms
-                .cmp(&a.updated_at_ms)
+            past_due(a)
+                .cmp(&past_due(b))
+                .then_with(|| b.updated_at_ms.cmp(&a.updated_at_ms))
                 .then_with(|| b.created_at_ms.cmp(&a.created_at_ms))
         });
     }
@@ -3726,6 +4628,10 @@ fn stable_suffix(title: &str, body: &str) -> String {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
+mod verdict_tool_tests;
+
+#[cfg(test)]
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 mod tests {
     use super::*;
@@ -3737,6 +4643,8 @@ mod tests {
     use async_trait::async_trait;
     use meerkat_mob::ProfileName;
     use std::error::Error;
+
+    mod review_by_rows;
 
     /// Ask 1: `inject_for_turn` now returns the recall as a SEPARATE
     /// `Vec<ContentInput>` (typed injected-context bodies), not fused with the
@@ -3827,6 +4735,7 @@ mod tests {
                 selection: AgentMemorySelection::Contextual,
                 max_entries: 8,
             },
+            |_| false,
         );
         assert_eq!(matches.len(), 1);
         assert_eq!(matches[0].title, "Passport location");
@@ -3841,6 +4750,7 @@ mod tests {
                 selection: AgentMemorySelection::Contextual,
                 max_entries: 8,
             },
+            |_| false,
         );
         assert!(stopword_only.is_empty());
         Ok(())
@@ -4957,7 +5867,7 @@ mod tests {
         ) -> Result<(bool, usize), Box<dyn Error>> {
             let request = recall_request(query)?;
             let score = record_relevance_score(&record, &recall_query_terms(&request));
-            let selected = select_recall_records(vec![record], &request);
+            let selected = select_recall_records(vec![record], &request, |_| false);
             Ok((selected.len() == 1, score))
         }
 
@@ -5612,7 +6522,12 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
+    /// The clock is paused: it reaches the recall's bound before the slow
+    /// provider's answer however late the row's thread runs. On the real
+    /// clock a thread not run until the provider has answered would take
+    /// the answer (the bound polls the recall first) and see a memory
+    /// injected.
+    #[tokio::test(start_paused = true)]
     async fn runtime_injector_skips_recall_timeouts_by_default() -> Result<(), Box<dyn Error>> {
         let injector = AgentMemoryRuntimeInjector::new(
             Arc::new(SlowProvider),

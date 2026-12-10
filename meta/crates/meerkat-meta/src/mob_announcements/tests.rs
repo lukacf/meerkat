@@ -11985,6 +11985,51 @@ fn a_version_two_store_unlike_the_frozen_one_is_refused() {
     );
 }
 
+/// A candidate launch makes no mob announcement store. Over a state
+/// directory that holds none it is given a store in memory, which answers
+/// as an empty store and leaves the directory as it was. The launch that
+/// speaks for its composition makes the database there, and a candidate
+/// then opens that database as every launch does.
+#[tokio::test]
+async fn a_candidate_launch_makes_no_announcement_store_where_the_directory_holds_none() {
+    use super::storage::{StateDirectoryStore, open_state_directory_store};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mob_announcements.sqlite3");
+    let names_in_the_directory = || -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    };
+
+    let (candidate, kept) = open_state_directory_store(path.clone(), false).unwrap();
+    assert_eq!(kept, StateDirectoryStore::InMemoryOfACandidate);
+    assert!(candidate.known_mobs().await.unwrap().is_empty());
+    assert!(candidate.lineage().await.unwrap().is_empty());
+    assert!(candidate.backlogs(16).await.unwrap().is_empty());
+    drop(candidate);
+    assert_eq!(
+        names_in_the_directory(),
+        Vec::<String>::new(),
+        "a candidate launch made nothing in the directory"
+    );
+
+    // The control: the launch that speaks for its composition makes the
+    // database.
+    let (speaking, kept) = open_state_directory_store(path.clone(), true).unwrap();
+    assert_eq!(kept, StateDirectoryStore::Database);
+    drop(speaking);
+    assert!(path.exists(), "the launch that speaks made the database");
+
+    // A candidate opens a database that is there.
+    let (candidate, kept) = open_state_directory_store(path, false).unwrap();
+    assert_eq!(kept, StateDirectoryStore::Database);
+    assert!(candidate.known_mobs().await.unwrap().is_empty());
+}
+
 // ---------------------------------------------------------------------------
 // Announcement sources through the store and the service.
 // ---------------------------------------------------------------------------
@@ -12905,6 +12950,7 @@ async fn cursor_tokens_principals_and_failure_details_never_reach_logs_lists_sta
         .with_max_level(tracing::Level::TRACE)
         .with_writer(move || writer.clone())
         .finish();
+    let _anchor = crate::test_diagnostics::capture_anchor();
     let _logging = tracing::subscriber::set_default(subscriber);
 
     const SUBJECT: &str = "subject-secret-7f3a";
@@ -12990,7 +13036,11 @@ async fn cursor_tokens_principals_and_failure_details_never_reach_logs_lists_sta
         .map(|(delivery, _, _)| delivery.clone())
         .collect();
     assert_eq!(delivered.len(), 1, "the item was delivered");
+    // An empty capture must not satisfy the secret-absence assertions.
+    const CAPTURE_PROBE: &str = "source secret-absence capture probe";
+    tracing::trace!("{CAPTURE_PROBE}");
     let logged = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    assert_eq!(logged.matches(CAPTURE_PROBE).count(), 1, "{logged}");
     let seen = [
         ("the list", listed.to_string()),
         ("a refusal message", refused.message.clone()),

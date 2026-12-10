@@ -146,10 +146,95 @@ fn owner_tests_are_registered_only_for_remaining_canonical_surfaces() {
     let mob = owner_test_specs_for_machine("mob_machine");
     assert_eq!(mob.len(), 1);
     assert!(mob.iter().all(|spec| spec.package == "meerkat-mob"));
-    // meerkat-mob's test features: its lib test stops on the test-feature
-    // canary without them, and meerkat-integration-tests declares none.
-    assert!(mob.iter().all(|spec| spec.features == ["test-support"]));
-    assert!(meerkat.iter().all(|spec| spec.features.is_empty()));
+}
+
+/// The test features of the package whose manifest is at `manifest` (a path
+/// from the repository root), as scripts/ci-products.mjs testFeaturesOf
+/// defines them: the features its
+/// `[package.metadata.meerkat.standalone-tests]` lists, then
+/// `workspace-tests` when the package declares that feature.
+fn manifest_test_features(package: &str, manifest: &str) -> Vec<String> {
+    let path = repo_root().expect("repo root").join(manifest);
+    let text = fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+    let manifest: toml::Value =
+        toml::from_str(&text).unwrap_or_else(|error| panic!("parse {}: {error}", path.display()));
+    assert_eq!(
+        manifest
+            .get("package")
+            .and_then(|table| table.get("name"))
+            .and_then(toml::Value::as_str),
+        Some(package),
+        "{} is not the manifest of {package}",
+        path.display()
+    );
+    let mut features: Vec<String> = manifest
+        .get("package")
+        .and_then(|table| table.get("metadata"))
+        .and_then(|metadata| metadata.get("meerkat"))
+        .and_then(|meerkat| meerkat.get("standalone-tests"))
+        .and_then(|tests| tests.get("features"))
+        .and_then(toml::Value::as_array)
+        .map(|listed| {
+            listed
+                .iter()
+                .map(|feature| {
+                    feature
+                        .as_str()
+                        .unwrap_or_else(|| panic!("{}: a feature is no string", path.display()))
+                        .to_string()
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if manifest
+        .get("features")
+        .and_then(|declared| declared.get("workspace-tests"))
+        .is_some()
+    {
+        features.push("workspace-tests".to_string());
+    }
+    features
+}
+
+/// The Cargo-backed steps of `machine-verify` name a package's test features
+/// by hand. A library test of such a package stops on its test-feature canary
+/// unless the command passes every one of them, so a feature added to a
+/// package's list has to reach the step that builds that package's tests.
+/// This row holds the hand-written lists to the manifests.
+#[test]
+fn cargo_backed_steps_pass_each_packages_test_features() {
+    const MANIFESTS: &[(&str, &str)] = &[
+        ("meerkat-integration-tests", "tests/integration/Cargo.toml"),
+        ("meerkat-mob", "crates/meerkat-mob/Cargo.toml"),
+    ];
+    for slug in ["meerkat_machine", "mob_machine"] {
+        for spec in owner_test_specs_for_machine(slug) {
+            let manifest = MANIFESTS
+                .iter()
+                .find_map(|(package, manifest)| (*package == spec.package).then_some(*manifest))
+                .unwrap_or_else(|| panic!("no manifest is listed here for {}", spec.package));
+            assert_eq!(
+                spec.features,
+                manifest_test_features(spec.package, manifest),
+                "the owner test {}::{}/{} must pass the test features of {}",
+                spec.package,
+                spec.target,
+                spec.filter,
+                spec.package
+            );
+        }
+    }
+    // The generated kernel tests are a step of machines.rs alone.
+    #[cfg(feature = "machine-authority")]
+    assert_eq!(
+        KERNEL_TEST_FEATURES,
+        manifest_test_features(
+            "meerkat-machine-kernels",
+            "crates/meerkat-machine-kernels/Cargo.toml"
+        ),
+        "the generated kernel tests must pass the test features of meerkat-machine-kernels"
+    );
 }
 
 /// A repository root whose `scripts/repo-cargo` is a stand-in that prints
@@ -500,6 +585,33 @@ fn machine_workflow_red_ok_detects_missing_and_stale_generated_artifacts() {
         composition_model.exists(),
         "composition model should be generated"
     );
+
+    #[cfg(feature = "machine-authority")]
+    {
+        // A changed optimized companion must require deliberate regeneration of
+        // its committed digest, even though the original model/companion are intact.
+        let optimized_manifest = dir
+            .path()
+            .join("specs/machines/runtime_delivery")
+            .join(guard_prefix_artifacts::MANIFEST_NAME);
+        let saved_manifest = fs::read(&optimized_manifest).expect("generated optimized manifest");
+        let mut changed_manifest: serde_json::Value =
+            serde_json::from_slice(&saved_manifest).expect("manifest JSON");
+        changed_manifest["deep"]["output_companion_sha256"] = "corrupt".into();
+        fs::write(
+            &optimized_manifest,
+            serde_json::to_vec_pretty(&changed_manifest).expect("JSON"),
+        )
+        .expect("corrupt only optimized expectation");
+        let changed = collect_drift_mismatches(dir.path(), &selection).expect("optimized drift");
+        assert!(
+            changed.iter().any(|mismatch| {
+                mismatch.contains(optimized_manifest.to_str().expect("manifest path"))
+            }),
+            "optimized-only corruption must fail the real drift gate: {changed:#?}"
+        );
+        fs::write(&optimized_manifest, saved_manifest).expect("restore manifest");
+    }
 
     fs::write(&machine_model, "---- MODULE stale ----\n").expect("write stale model");
     let stale = collect_drift_mismatches(dir.path(), &selection).expect("stale drift");
@@ -1920,24 +2032,23 @@ fn exclusivity_census_rejects_missing_duplicate_unknown_and_stale_evidence() {
 #[test]
 fn exclusivity_empty_domain_ratchet_refuses_increases_on_every_machine() {
     for schema in canonical_machine_schemas() {
-        let ceiling = match schema.machine.as_str() {
-            "MeerkatMachine" => 143,
-            "MobMachine" => 63,
-            _ => 0,
-        };
-        let permitted = ExclusivityDomainCensus {
-            total: ceiling + 1,
-            empty: ceiling,
-        };
-        assert!(check_exclusivity_domain_ratchet(&schema, VerifyProfile::Ci, &permitted).is_ok());
-        let increased = ExclusivityDomainCensus {
-            total: ceiling + 1,
-            empty: ceiling + 1,
-        };
-        assert!(check_exclusivity_domain_ratchet(&schema, VerifyProfile::Ci, &increased).is_err());
-        assert!(
-            check_exclusivity_domain_ratchet(&schema, VerifyProfile::Deep, &increased).is_err()
-        );
+        for profile in [VerifyProfile::Ci, VerifyProfile::Deep] {
+            let ceiling = match (profile, schema.machine.as_str()) {
+                (VerifyProfile::Ci, "MeerkatMachine") => 81,
+                (VerifyProfile::Ci, "MobMachine") => 59,
+                _ => 0,
+            };
+            let permitted = ExclusivityDomainCensus {
+                total: ceiling + 1,
+                empty: ceiling,
+            };
+            assert!(check_exclusivity_domain_ratchet(&schema, profile, &permitted).is_ok());
+            let increased = ExclusivityDomainCensus {
+                total: ceiling + 1,
+                empty: ceiling + 1,
+            };
+            assert!(check_exclusivity_domain_ratchet(&schema, profile, &increased).is_err());
+        }
     }
 }
 
@@ -2010,7 +2121,7 @@ fn exclusivity_action_census_distinguishes_neither_one_and_both_firing() {
             both: 0
         }
     );
-    assert!(check_exclusivity_action_ratchet(&schema, &neither).is_err());
+    assert!(check_exclusivity_action_ratchet(&schema, VerifyProfile::Ci, &neither).is_err());
     coverage.counts_by_operator.insert(
         pairs[0].first.clone(),
         TlcCoverageCounts {
@@ -2039,7 +2150,7 @@ fn exclusivity_action_census_distinguishes_neither_one_and_both_firing() {
             both: 0
         }
     );
-    assert!(check_exclusivity_action_ratchet(&schema, &one).is_ok());
+    assert!(check_exclusivity_action_ratchet(&schema, VerifyProfile::Ci, &one).is_ok());
     coverage.counts_by_operator.insert(
         pairs[0].second.clone(),
         TlcCoverageCounts {
@@ -2103,7 +2214,7 @@ fn workgraph_claim_profile_preserves_original_model_and_refuses_missing_anchors(
         neither: 1,
         both: 0,
     };
-    assert!(check_exclusivity_action_ratchet(&schema, &census).is_err());
+    assert!(check_exclusivity_action_ratchet(&schema, VerifyProfile::Ci, &census).is_err());
 }
 
 /// The nightly Make target enables real TLC. Both negative controls complete
@@ -2312,9 +2423,11 @@ fn work_declared_release_tlc_controls() {
     eprintln!("declared-rows missing standing condition: NoAmbiguousTransition violated");
 }
 
-/// A completed TLC search with either payload sample removed must fail the
-/// domain ratchet. Kickoff uses identity alone, so only that mutation must also
-/// fail the named-action gate and action ratchet.
+/// Removing the identity sample must fail the domain and named-action gates.
+/// After the retirement helper proofs, removing the runtime-id sample leaves
+/// the unresolved census unchanged: kickoff uses identity alone. Both mutations
+/// still complete real TLC searches. This isolates the ordinary CI profile; the
+/// complete Mob sweep applies its tighter aggregate ratchet after supplements.
 #[cfg(feature = "machine-authority")]
 #[test]
 fn mob_kickoff_exclusivity_tlc_controls() {
@@ -2369,36 +2482,32 @@ fn mob_kickoff_exclusivity_tlc_controls() {
         credit_machine_exclusivity_coverage(&schema, &mut coverage).expect("checked coverage");
         let census = exclusivity_action_census(&schema, &baseline, &coverage);
         eprintln!("Mob sample control missing={missing:?}: {domains:?}; {census:?}");
-        if missing.is_none() {
-            actions.expect("both kickoff actions generate successors");
-            assert_eq!(domains.empty, 63);
-            assert_eq!(census.neither, 76);
-            assert_eq!(census.both, 1);
-            check_exclusivity_domain_ratchet(&schema, VerifyProfile::Ci, &domains)
-                .expect("domain gate");
-            check_exclusivity_action_ratchet(&schema, &census).expect("action gate");
-        } else {
+        assert_eq!(domains.total, 60);
+        if missing == Some("AgentIdentityValues") {
             assert!(
                 check_exclusivity_domain_ratchet(&schema, VerifyProfile::Ci, &domains).is_err(),
                 "missing {missing:?}: {domains:?}"
             );
-            if missing == Some("AgentIdentityValues") {
-                let error = actions.expect_err("green TLC alone is insufficient");
-                assert!(
-                    format!("{error:#}")
-                        .contains("Mob kickoff did not generate a checked successor")
-                );
-                assert!(
-                    check_exclusivity_action_ratchet(&schema, &census).is_err(),
-                    "missing identity: {census:?}"
-                );
-            } else {
-                actions.expect("kickoff uses identity, not runtime identity");
-                assert_eq!(census.neither, 76);
-                assert_eq!(census.both, 1);
-                check_exclusivity_action_ratchet(&schema, &census)
-                    .expect("identity still reaches kickoff");
-            }
+            let error = actions.expect_err("green TLC alone is insufficient");
+            assert!(
+                format!("{error:#}").contains("Mob kickoff did not generate a checked successor")
+            );
+            assert_eq!(domains.empty, 60);
+            assert_eq!(census.both, 0);
+            assert_eq!(
+                census.neither, 60,
+                "missing identity loses the kickoff pair"
+            );
+        } else {
+            actions.expect("both kickoff actions generate successors");
+            assert_eq!(domains.empty, 59);
+            assert_eq!(census.both, 1);
+            check_exclusivity_domain_ratchet(&schema, VerifyProfile::Ci, &domains)
+                .expect("domain gate");
+            assert_eq!(
+                census.neither, 59,
+                "ordinary CI profile, without supplements"
+            );
         }
     }
 }
@@ -2569,11 +2678,12 @@ fn meerkat_rotation_witness_tlc_controls() {
         .expect("counters");
     credit_machine_exclusivity_coverage(&schema, &mut coverage).expect("checked coverage");
     let census = exclusivity_action_census(&schema, &baseline, &coverage);
-    assert_eq!(census.both, 78);
-    assert_eq!(
-        census.neither, 103,
-        "canonical sweep supplies two additional pairs"
-    );
+    // Pin this witness's coverage, not the unrelated baseline pairs that
+    // shrink as other guards are proved exclusive. Report those below.
+    // Twelve of the rotation's own pairs left the baseline (and this count)
+    // when the submission's Unavailable arm stopped overlapping the two
+    // terminal Existing arms.
+    assert_eq!(census.both, 60);
     eprintln!("Meerkat rotation positive: {census:?}");
 
     let (witness, witness_config) =
@@ -2677,4 +2787,137 @@ fn meerkat_rotation_witness_tlc_controls() {
     eprintln!(
         "Meerkat rotation excluded ambiguous sibling: NoAmbiguousTransition violated as required"
     );
+}
+
+#[cfg(feature = "machine-authority")]
+#[test]
+fn exclusivity_action_ratchet_checks_each_machine_boundary() {
+    for schema in canonical_machine_schemas() {
+        for profile in [VerifyProfile::Ci, VerifyProfile::Deep] {
+            let ceiling = match (profile, schema.machine.as_str()) {
+                (VerifyProfile::Ci, "MeerkatMachine") => 6,
+                (VerifyProfile::Deep, "MeerkatMachine") => 12,
+                (_, "MobMachine") => 2,
+                _ => 0,
+            };
+            let at_limit = ExclusivityActionCensus {
+                total: ceiling,
+                both: 0,
+                neither: ceiling,
+            };
+            assert!(check_exclusivity_action_ratchet(&schema, profile, &at_limit).is_ok());
+            let above = ExclusivityActionCensus {
+                total: ceiling + 1,
+                both: 0,
+                neither: ceiling + 1,
+            };
+            assert!(check_exclusivity_action_ratchet(&schema, profile, &above).is_err());
+        }
+    }
+}
+
+#[cfg(feature = "machine-authority")]
+#[test]
+fn exclusivity_ci_ratchets_reject_lost_successors_and_new_empty_domains() {
+    let schema = meerkat_machine_schema::catalog::dsl::dsl_meerkat_machine();
+    let baseline = read_exclusivity_baseline(&repo_root().expect("repository root"))
+        .expect("current structural baseline");
+    let pairs = baseline
+        .iter()
+        .filter(|pair| pair.machine == schema.machine.as_str())
+        .collect::<Vec<_>>();
+    let uncovered_trigger = "input:AdmitModelRoutingAssistantTurn";
+    // Synthetic census controls mirror the measured Ci pair pattern. They
+    // exercise rejection of lost evidence, not TLC reachability themselves.
+    let mut coverage = TlcCoverageSummary::default();
+    for pair in &pairs {
+        if pair.trigger != uncovered_trigger {
+            for name in [&pair.first, &pair.second] {
+                coverage.counts_by_operator.insert(
+                    name.clone(),
+                    TlcCoverageCounts {
+                        truth_hits: 0,
+                        evaluations: 1,
+                    },
+                );
+            }
+        }
+    }
+    let measured_pattern = exclusivity_action_census(&schema, &baseline, &coverage);
+    assert_eq!(
+        measured_pattern,
+        ExclusivityActionCensus {
+            total: 87,
+            both: 81,
+            neither: 6,
+        }
+    );
+    assert!(
+        check_exclusivity_action_ratchet(&schema, VerifyProfile::Ci, &measured_pattern).is_ok()
+    );
+    for name in [
+        "AuthorizeLiveContextAppendDeferredByCloseAttached",
+        "AuthorizeLiveContextAppendDeliveredReplayAttached",
+    ] {
+        let counts = coverage
+            .counts_by_operator
+            .get_mut(name)
+            .expect("covered checked action");
+        counts.evaluations = 0;
+        counts.truth_hits = 1_000;
+    }
+    let lost_successors = exclusivity_action_census(&schema, &baseline, &coverage);
+    assert_eq!(lost_successors.neither, 7);
+    assert!(
+        check_exclusivity_action_ratchet(&schema, VerifyProfile::Ci, &lost_successors).is_err()
+    );
+    assert!(
+        check_exclusivity_action_ratchet(&schema, VerifyProfile::Deep, &lost_successors).is_ok()
+    );
+
+    let empty_triggers = pairs
+        .iter()
+        .filter(|pair| pair.trigger != uncovered_trigger)
+        .map(|pair| pair.trigger.as_str())
+        .collect::<BTreeSet<_>>();
+    let output = schema
+        .transitions
+        .iter()
+        .map(exclusivity_trigger)
+        .collect::<BTreeSet<_>>()
+        .iter()
+        .fold(String::new(), |mut output, trigger| {
+            let status = if empty_triggers.contains(trigger.as_str()) {
+                "empty"
+            } else {
+                "eligible"
+            };
+            writeln!(output, "MEERKAT_EXCLUSIVITY_DOMAIN {trigger} {status}")
+                .expect("write to string");
+            output
+        });
+    let domains = exclusivity_domain_census(&schema, &baseline, &output)
+        .expect("complete synthetic domain evidence");
+    assert_eq!(
+        domains,
+        ExclusivityDomainCensus {
+            total: 87,
+            empty: 81
+        }
+    );
+    assert!(check_exclusivity_domain_ratchet(&schema, VerifyProfile::Ci, &domains).is_ok());
+    let lost_domain = output.replace(
+        "input:AdmitModelRoutingAssistantTurn eligible",
+        "input:AdmitModelRoutingAssistantTurn empty",
+    );
+    let domains = exclusivity_domain_census(&schema, &baseline, &lost_domain)
+        .expect("empty domain still reports");
+    assert_eq!(
+        domains,
+        ExclusivityDomainCensus {
+            total: 87,
+            empty: 87
+        }
+    );
+    assert!(check_exclusivity_domain_ratchet(&schema, VerifyProfile::Ci, &domains).is_err());
 }

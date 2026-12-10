@@ -63,10 +63,17 @@ const ADDRESSED_METHODS: &[(&str, bool, bool, UnknownMob)] = &[
         true,
         UnknownMob::Foreign,
     ),
+    ("meta/agent_memory/keep", true, false, UnknownMob::Foreign),
     (
         "meta/agent_memory/manifest",
         true,
         true,
+        UnknownMob::Foreign,
+    ),
+    (
+        "meta/agent_memory/pending_promotions",
+        true,
+        false,
         UnknownMob::Foreign,
     ),
     ("meta/agent_memory/purge", true, true, UnknownMob::Foreign),
@@ -78,6 +85,12 @@ const ADDRESSED_METHODS: &[(&str, bool, bool, UnknownMob)] = &[
         UnknownMob::Foreign,
     ),
     ("meta/agent_memory/update", true, true, UnknownMob::Foreign),
+    (
+        "meta/agent_memory/verdicts",
+        true,
+        false,
+        UnknownMob::Foreign,
+    ),
     (
         "meta/attach_existing_session",
         true,
@@ -230,6 +243,12 @@ const ADDRESSED_METHODS: &[(&str, bool, bool, UnknownMob)] = &[
         "meta/identity/guidance_status",
         true,
         false,
+        UnknownMob::Foreign,
+    ),
+    (
+        "meta/identity/launch_preview",
+        true,
+        true,
         UnknownMob::Foreign,
     ),
     ("meta/identity/list", true, true, UnknownMob::Foreign),
@@ -537,6 +556,9 @@ const ADDRESSED_METHODS: &[(&str, bool, bool, UnknownMob)] = &[
     ),
     ("meta/mob_events/query", true, true, UnknownMob::Foreign),
     ("meta/mob_events/subscribe", true, true, UnknownMob::Foreign),
+    ("meta/mob_hosts/bind", true, false, UnknownMob::Foreign),
+    ("meta/mob_hosts/list", true, false, UnknownMob::Foreign),
+    ("meta/mob_hosts/revoke", true, false, UnknownMob::Foreign),
     ("meta/mob_labels/delete", true, true, UnknownMob::Foreign),
     ("meta/mob_labels/get", true, true, UnknownMob::Foreign),
     ("meta/mob_labels/set", true, true, UnknownMob::Foreign),
@@ -1656,7 +1678,7 @@ fn console_dispatch() -> &'static str {
 /// The family registries a dispatcher serves through: each with the tests
 /// of the family a dispatcher's text calls when it serves it. A dispatcher
 /// that calls one of them serves every name of the registry.
-fn family_registries() -> [(&'static [&'static str], &'static [&'static str]); 15] {
+fn family_registries() -> [(&'static [&'static str], &'static [&'static str]); 16] {
     [
         (
             crate::rpc::identity_methods::IDENTITY_FAMILY_METHODS,
@@ -1665,6 +1687,12 @@ fn family_registries() -> [(&'static [&'static str], &'static [&'static str]); 1
         (
             crate::rpc::mob_hosting::MOB_HOSTING_METHODS,
             &["is_mob_hosting_method(", "host_serves_mob_hosting("],
+        ),
+        // A mob's member hosts: the stdio dispatch alone serves them,
+        // through the test of the family.
+        (
+            crate::rpc::mob_host_methods::MOB_HOST_METHODS,
+            &["is_mob_host_method("],
         ),
         (
             crate::rpc::tool_grant_methods::TOOL_GRANT_METHODS,
@@ -1938,6 +1966,7 @@ const CONSOLE_METHODS_THAT_SERVE_ONE_MOB: &[&str] = &[
     "meta/identity/create",
     "meta/identity/directory",
     "meta/identity/get",
+    "meta/identity/launch_preview",
     "meta/identity/list",
     "meta/identity/operation",
     "meta/identity/plan",
@@ -2779,11 +2808,14 @@ const GATING_METHODS_OF_THE_HOST: &[&str] = &[
 const AGENT_MEMORY_METHODS: &[&str] = &[
     "meta/agent_memory/forget",
     "meta/agent_memory/forget_in_scope",
+    "meta/agent_memory/keep",
     "meta/agent_memory/manifest",
+    "meta/agent_memory/pending_promotions",
     "meta/agent_memory/purge",
     "meta/agent_memory/recall",
     "meta/agent_memory/remember",
     "meta/agent_memory/update",
+    "meta/agent_memory/verdicts",
 ];
 const RUNTIME_OPERATIONS_OF_A_RESOLVED_MOB: &[&str] = &["meta/rediscover"];
 
@@ -3053,11 +3085,14 @@ pub(super) const STDIO_METHODS_NEVER_REFUSED_FOR_AN_IDENTITY_CONTEXT: &[&str] = 
 pub(super) const STDIO_METHODS_WORKING_WITH_AN_IDENTITY_CONTEXT: &[&str] = &[
     "meta/agent_memory/forget",
     "meta/agent_memory/forget_in_scope",
+    "meta/agent_memory/keep",
     "meta/agent_memory/manifest",
+    "meta/agent_memory/pending_promotions",
     "meta/agent_memory/purge",
     "meta/agent_memory/recall",
     "meta/agent_memory/remember",
     "meta/agent_memory/update",
+    "meta/agent_memory/verdicts",
     "meta/attach_existing_session",
     "meta/bound_member_transcript",
     "meta/compact_member",
@@ -3070,6 +3105,7 @@ pub(super) const STDIO_METHODS_WORKING_WITH_AN_IDENTITY_CONTEXT: &[&str] = &[
     "meta/fork_helper",
     "meta/get_member",
     "meta/identity/guidance_status",
+    "meta/identity/launch_preview",
     "meta/identity/resolved_tools",
     "meta/identity/routing_status",
     "meta/identity/warm",
@@ -6346,6 +6382,345 @@ async fn a_purge_without_a_realm_is_for_the_memory_realm_of_the_mob_it_names() {
     }
     memories.shutdown().await;
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// `meta/agent_memory/verdicts` and `meta/agent_memory/keep` without a
+/// `realm` are for the memory realm of the mob they name. Each mob's `desk`
+/// holds one memory under an open usage-audit verdict. A read that names
+/// the second mob lists that mob's record and a read that names no mob the
+/// launch mob's. A keep that names the second mob with the id of the launch
+/// mob's record keeps nothing; with its own it settles the second mob's
+/// verdict and leaves the launch mob's open.
+#[tokio::test]
+async fn the_verdict_calls_without_a_realm_are_for_the_memory_realm_of_the_mob_they_name() {
+    use crate::memory::capabilities::StewardStore as _;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let memories = TwoMemories::new(dir.path()).await;
+    // The same store, opened beside the host's: the steward's side of it.
+    let store = crate::memory::SqliteAgentMemoryStore::open(dir.path().join("agent-memory"))
+        .expect("agent memory store");
+    for (realm, revision) in [
+        ("default", &memories.of_the_launch),
+        (
+            memories.realm_of_the_second.as_str(),
+            &memories.of_the_second,
+        ),
+    ] {
+        store
+            .save_dream_audit_verdicts(
+                realm,
+                "dream-1",
+                vec![(
+                    revision.clone(),
+                    "dead_weight".to_string(),
+                    "no reply depended on it".to_string(),
+                )],
+            )
+            .await
+            .expect("the verdict is queued");
+    }
+    let listed = |answer: &Option<Value>| -> Vec<String> {
+        answer
+            .as_ref()
+            .and_then(|answer| answer["result"]["records"].as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|record| record["record_id"].as_str().map(str::to_string))
+            .collect()
+    };
+    let mut wrong = Vec::new();
+
+    let of_the_second = memories
+        .ask(
+            "meta/agent_memory/verdicts",
+            json!({"mob_id": memories.second_mob, "identity": "desk"}),
+        )
+        .await;
+    if listed(&of_the_second) != [memories.of_the_second.clone()] {
+        wrong.push(format!(
+            "a read for the second mob does not list that mob's record alone: {of_the_second:?}"
+        ));
+    }
+    let of_the_launch = memories
+        .ask("meta/agent_memory/verdicts", json!({"identity": "desk"}))
+        .await;
+    if listed(&of_the_launch) != [memories.of_the_launch.clone()] {
+        wrong.push(format!(
+            "a read that names no mob does not list the launch mob's record alone: \
+             {of_the_launch:?}"
+        ));
+    }
+
+    let reaching_across = memories
+        .ask(
+            "meta/agent_memory/keep",
+            json!({
+                "mob_id": memories.second_mob,
+                "identity": "desk",
+                "record_id": memories.of_the_launch,
+                "reason": "the notes are still read",
+            }),
+        )
+        .await;
+    if reaching_across
+        .as_ref()
+        .is_none_or(|answer| answer["result"]["kept"] != json!(false))
+    {
+        wrong.push(format!(
+            "a keep for the second mob kept the launch mob's record: {reaching_across:?}"
+        ));
+    }
+    let kept = memories
+        .ask(
+            "meta/agent_memory/keep",
+            json!({
+                "mob_id": memories.second_mob,
+                "identity": "desk",
+                "record_id": memories.of_the_second,
+                "reason": "the notes are still read",
+                "resolver": "member",
+            }),
+        )
+        .await;
+    if kept
+        .as_ref()
+        .is_none_or(|answer| answer["result"]["settled"] != json!(1))
+    {
+        wrong.push(format!("the second mob's own record is not kept: {kept:?}"));
+    }
+    let left_of_the_second = memories
+        .ask(
+            "meta/agent_memory/verdicts",
+            json!({"mob_id": memories.second_mob, "identity": "desk"}),
+        )
+        .await;
+    if !listed(&left_of_the_second).is_empty() {
+        wrong.push(format!(
+            "the second mob's verdict stays open after its keep: {left_of_the_second:?}"
+        ));
+    }
+    let left_of_the_launch = memories
+        .ask("meta/agent_memory/verdicts", json!({"identity": "desk"}))
+        .await;
+    if listed(&left_of_the_launch) != [memories.of_the_launch.clone()] {
+        wrong.push(format!(
+            "the launch mob's verdict does not stay open: {left_of_the_launch:?}"
+        ));
+    }
+    memories.shutdown().await;
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// `meta/capabilities` lists the two verdict calls for a launch whose
+/// identity context holds a memory provider that keeps usage-audit
+/// verdicts, and neither for a launch whose context holds none. The
+/// Console's RPC serves neither: it answers each as a method it does not
+/// have.
+#[tokio::test]
+async fn the_verdict_calls_are_listed_where_the_provider_keeps_verdicts_and_the_console_serves_neither()
+ {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (host, plane) = runtime_with_an_identity_plane("host").await;
+    let provider: Arc<dyn crate::identity_first::AgentMemoryProvider> = Arc::new(
+        crate::memory::SqliteAgentMemoryStore::open(dir.path().join("agent-memory"))
+            .expect("agent memory store"),
+    );
+    let without_a_provider = launch_context(&host, &plane);
+    let mut with_a_provider = launch_context(&host, &plane);
+    with_a_provider.agent_memory_provider = Some(provider);
+    let calls = ["meta/agent_memory/verdicts", "meta/agent_memory/keep"];
+    let listed = |answer: &Option<Value>| -> Option<Vec<&'static str>> {
+        let methods = answer.as_ref()?["result"]["methods"].as_array()?;
+        Some(
+            calls
+                .iter()
+                .copied()
+                .filter(|call| methods.iter().any(|method| method == call))
+                .collect(),
+        )
+    };
+    let mut wrong = Vec::new();
+
+    let answer = stdio_of_a_launch(
+        &host,
+        Some(&with_a_provider),
+        "meta/capabilities",
+        json!({}),
+    )
+    .await;
+    if listed(&answer) != Some(calls.to_vec()) {
+        wrong.push(format!(
+            "with a provider that keeps verdicts the two calls are not both listed: {:?}",
+            listed(&answer)
+        ));
+    }
+    let answer = stdio_of_a_launch(
+        &host,
+        Some(&without_a_provider),
+        "meta/capabilities",
+        json!({}),
+    )
+    .await;
+    if listed(&answer) != Some(Vec::new()) {
+        wrong.push(format!(
+            "without a memory provider a verdict call is listed: {:?}",
+            listed(&answer)
+        ));
+    }
+
+    let app = open_app(&host);
+    for call in calls {
+        let answer = console(&app, call, json!({"identity": "desk"})).await;
+        if answer
+            .as_ref()
+            .is_none_or(|answer| answer["error"]["code"] != json!(-32601))
+        {
+            wrong.push(format!(
+                "the console RPC does not answer {call} as a method it does not have: {answer:?}"
+            ));
+        }
+    }
+    drop(app);
+    host.shutdown().await;
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The Console's list of usage-audit verdicts answers the kept ones beside
+/// the open ones: for a record that is still active, who kept it, when and
+/// for what reason, with what the audit said. A kept verdict of a record
+/// that was rewritten since, and the verdict of a forgotten record, are in
+/// neither list.
+#[tokio::test]
+async fn the_consoles_list_of_audit_verdicts_answers_the_kept_ones_beside_the_open_ones() {
+    use crate::identity_first::AgentMemoryProvider as _;
+    use crate::memory::capabilities::StewardStore as _;
+    use crate::memory::records::{MemoryAuthor, MemoryRecordEdit, MemoryScope};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = crate::memory::SqliteAgentMemoryStore::open(dir.path().join("agent-memory"))
+        .expect("agent memory store");
+    let desk = crate::identity_first::AgentIdentity::parse("desk").expect("identity");
+    let scope = MemoryScope::Identity {
+        realm: "default".to_string(),
+        identity: "desk".to_string(),
+    };
+    let mut written = Vec::new();
+    for what in ["open", "kept", "rewritten", "forgotten"] {
+        written.push(
+            store
+                .remember(
+                    "default",
+                    &desk,
+                    crate::identity_first::NewAgentMemory {
+                        title: format!("The {what} note"),
+                        body: format!("The {what} note says where the keys hang."),
+                        tags: Vec::new(),
+                    },
+                )
+                .await
+                .expect("a record of the desk")
+                .memory_id,
+        );
+    }
+    let [open, kept, rewritten, forgotten] = written.as_slice() else {
+        panic!("four records were written: {written:?}");
+    };
+    store
+        .save_dream_audit_verdicts(
+            "default",
+            "dream-1",
+            written
+                .iter()
+                .map(|revision| {
+                    (
+                        revision.clone(),
+                        "dead_weight".to_string(),
+                        "no reply depended on it".to_string(),
+                    )
+                })
+                .collect(),
+        )
+        .await
+        .expect("the run's verdicts");
+    let keeper = MemoryAuthor::Agent {
+        identity: "desk".to_string(),
+    };
+    for revision in [kept, rewritten] {
+        store
+            .keep_record(
+                &scope,
+                revision,
+                "the keys still hang there",
+                keeper.clone(),
+            )
+            .await
+            .expect("the keep")
+            .expect("the record is the desk's");
+    }
+    store
+        .edit_authored(
+            &scope,
+            rewritten,
+            MemoryRecordEdit {
+                body: Some("The keys hang by the back door now.".to_string()),
+                ..MemoryRecordEdit::default()
+            },
+            keeper,
+        )
+        .await
+        .expect("the rewrite");
+    assert!(
+        store
+            .forget("default", &desk, forgotten)
+            .await
+            .expect("the forget")
+            .deleted
+    );
+
+    let host = runtime().await;
+    host.set_memory_panel_store(Arc::new(store.clone()));
+    let app = open_app(&host);
+    let answer = console(&app, "meta/memory/panel/audit_verdicts", json!({}))
+        .await
+        .expect("the console answers");
+    let listed = |list: &str| -> Vec<String> {
+        answer["result"][list]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|row| row["record_id"].as_str().map(str::to_string))
+            .collect()
+    };
+    assert_eq!(listed("verdicts"), vec![open.clone()], "{answer}");
+    assert_eq!(listed("kept"), vec![kept.clone()], "{answer}");
+    let row = &answer["result"]["kept"][0];
+    assert_eq!(row["realm"], json!("default"), "{answer}");
+    assert_eq!(row["run_id"], json!("dream-1"), "{answer}");
+    assert_eq!(row["verdict"], json!("dead_weight"), "{answer}");
+    assert_eq!(
+        row["rationale"],
+        json!("no reply depended on it"),
+        "{answer}"
+    );
+    assert_eq!(
+        row["kept_by"],
+        json!({ "author": "agent", "identity": "desk" }),
+        "{answer}"
+    );
+    assert_eq!(
+        row["reason"],
+        json!("the keys still hang there"),
+        "{answer}"
+    );
+    assert!(
+        row["kept_at_ms"]
+            .as_u64()
+            .is_some_and(|at| at >= row["created_at_ms"].as_u64().unwrap_or(u64::MAX)),
+        "{answer}"
+    );
+    drop(app);
+    host.shutdown().await;
 }
 
 /// `meta/agent_memory/update` without a `realm` is for the memory realm of

@@ -262,8 +262,8 @@ pub enum SessionQuiescenceUnavailable {
     /// passed: no drain task serves that runtime's inbox for this entry, so
     /// the drain's in-flight marker says nothing about that inbox.
     DrainRuntimeMismatch,
-    /// The operations registry's lock is write-held (a terminal transition
-    /// may be persisting under it): the read does not wait for it.
+    /// The operations registry's lock is write-held (a writer is applying
+    /// or committing a transition under it): the read does not wait for it.
     OperationsRegistryBusy,
     /// The runtime's map holds no entry for the session, and a close replay
     /// custody of the session is outstanding in this process: the replay an

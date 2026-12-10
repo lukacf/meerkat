@@ -4,7 +4,7 @@ description: "Combine a Meerkat mob with Meta modules into a single managed runt
 icon: "layer-group"
 ---
 
-*Mirrored from Meerkat Meta main at [b4deac11b6cb](https://github.com/lukacf/meerkat/commit/b4deac11b6cb9a7c851b42464e40d9e86f8b8c67) on 2026-12-08; Meta version 0.9.21 at that commit.*
+*Mirrored from Meerkat Meta main at [2626efda51ba](https://github.com/lukacf/meerkat/commit/2626efda51ba7188621d8d6440d51aaedc1bf970) on 2026-12-10; Meta version 0.9.22 at that commit.*
 
 The unified runtime is the production entry point for Meta. It bootstraps a Meerkat mob and Meta's module subsystems together, merges their event streams, and manages the combined lifecycle through a single handle.
 
@@ -419,6 +419,23 @@ writes about twice its size, and a long tool-heavy run writes bytes that grow
 with the square of its rounds. Bound the document size with the builder's
 `compaction()` policy.
 
+Your store can declare segmented session documents instead
+(`HostStore::session_document_layout` answering
+`SessionDocumentLayout::Segmented`; see "Session Documents" in Core's host
+store reference). A round commit then writes what the round changed, in one
+batch, however long the session is. A release without that layout cannot
+read a session saved this way, and no turn saves an archived session, or the
+session of a retired or destroyed member, again. So before you go back to
+such a release: withdraw the declaration, restart, and call
+`provider.save_session_documents_whole()` (also on the provider's
+`HostStoreRealm`). It saves every document the realm still holds as segments
+whole and names the sessions it saved and the ones it could not save; go
+back once its answer's `is_clear()` is true. Make the call when the process
+can be restarted: a session whose batch did not land refuses until the
+restart, and `provider.readiness()` names its scope.
+`provider.sessions_holding_segments()` lists the sessions that still hold
+segments, without writing anything.
+
 **Limits on a host store realm.** The storage census (`meta/status`,
 `meta/capabilities`) lists the process-bound and per-host slots:
 
@@ -832,7 +849,7 @@ Key routes in the reference app include:
 
 | Route | Method | Description |
 |-------|--------|-------------|
-| `/healthz` | GET | Runtime health summary: `ok`, or in JSON a `status` that reads `degraded` while Core holds restored members broken (`broken_member_count` counts them and names none: `meta/status` names each) or while the lifecycle projection is off or stalled (`lifecycle_projection` says which and why, and names the events a stopped predecessor still owes while they drain) |
+| `/healthz` | GET | Runtime health summary: `ok`, or in JSON a `status` that reads `degraded` while Core holds restored members broken (`broken_member_count` counts them and names none: `meta/status` names each), while the mob holds agents whose stored record this build cannot read (`unreadable_identity_count` counts them and names none: `meta/status` names each) or while the lifecycle projection is off or stalled (`lifecycle_projection` says which and why, and names the events a stopped predecessor still owes while they drain). The JSON summary also carries `missing_trust_count`, the number of entries the gateway's start reported of the trust it is missing: it names none (the gateway's init answer names each) and does not change `status` |
 | `/console` | GET | Admin console HTML |
 | `/console/assets/console-app.js` | GET | React bundle |
 | `/console/assets/console-app.css` | GET | Stylesheet |

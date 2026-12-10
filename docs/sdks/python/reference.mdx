@@ -8,7 +8,7 @@ icon: "book"
 
 ```python
 from meerkat import CONTRACT_VERSION
-print(CONTRACT_VERSION)  # "0.9.21"
+print(CONTRACT_VERSION)  # "0.9.22"
 ```
 
 ## Primary handles
@@ -133,6 +133,95 @@ from meerkat import ConfigEnvelope
 - `resolved_paths: dict[str, str] | None`
 
 `ConfigWriteResult` carries the same fields plus `live_propagation: WireLiveConfigPropagationReport | None`, the typed per-channel hot-swap / refresh / close outcome (`swapped`, `skipped`, `swap_failed`, `refreshed`, `closed`, `refresh_failed`, `close_failed`).
+
+### Skill resources
+
+`skills.resources` in a realm's configuration states which filesystem skills
+serve resources through `skill_list_resources` and `skill_read_resource`.
+The SDK has no method of its own for it: the declaration is a plain mapping
+written with `patch_config` or `set_config` and read with `get_config`.
+
+```python
+{
+    "skills": {
+        "resources": {
+            "skills": [key],
+            "shared_documents": [
+                {
+                    "plugin_root": "/opt/plugins/team",
+                    "document": "docs/conventions.md",
+                    "skills": [key, other_key],
+                }
+            ],
+        }
+    }
+}
+```
+
+- `skills`: the skills whose own `references/*.md` files are served, each
+  listed as `references/<name>.md`.
+- `shared_documents`: each entry approves one Markdown document of a plugin
+  for the skills it names. `plugin_root` is an absolute path; `document` is a
+  path of plain names inside it whose file name ends in `.md`; `skills` names
+  at least one skill. Each named skill lists the document under its own key
+  as `shared/<document>` and reads it by that path.
+- A key is `{"source_uuid": str, "skill_name": str}`: what the two tools take
+  as arguments and what `list_skills()` returns as `SkillEntry.key`.
+  `list_skills()` returns the key as a dataclass, so the mapping holds
+  `dataclasses.asdict(entry.key)` or a literal mapping. The config methods
+  write the mapping as JSON and convert nothing: a `SkillKey` object left in
+  it raises `TypeError` and no request is sent.
+- `patch_config` applies a merge patch, which replaces a list whole: send
+  every entry of `skills` and of `shared_documents` that is to hold
+  afterwards. `{"skills": {"resources": None}}` removes the declaration.
+
+A declaration is in force for the next session the server builds: nothing is
+restarted. A write reaches the sessions built after it, in both directions: a
+session built before the declaration is not offered the tools by it, and a
+session built with the declaration keeps them after it is taken back, until
+that session is built again. The two tools are builtin tools. `rkat-rpc`
+offers a session the builtin tools unless it is created with
+`enable_builtins=False`; such a session is offered neither tool.
+`list_skills()` answers from the skill sources the process started with: the
+keys of a repository added in this process are listed from the next process
+on. A declaration can be written without listing, since a key is the
+repository's source id and the skill's name.
+
+A declaration that cannot be served as written is refused when it is
+written. `patch_config` and `set_config` raise `MeerkatError` with code
+`"-32602"`, nothing is stored and the generation does not move. The error's
+`details` name the refused entry and the reason:
+
+```python
+from meerkat import MeerkatError
+
+try:
+    await client.patch_config({"skills": {"resources": declaration}})
+except MeerkatError as error:
+    refusal = error.details
+    if not (
+        isinstance(refusal, dict)
+        and refusal.get("type") == "skill_resource_declaration_refused"
+    ):
+        raise
+    # {"type": "skill_resource_declaration_refused",
+    #  "key": "skills.resources.shared_documents[0]",
+    #  "reason": "plugin_root_not_absolute"}
+    print(refusal["key"], refusal["reason"])
+```
+
+| `reason` | The refused entry |
+|----------|-------------------|
+| `no_skill` | names no skill |
+| `plugin_root_not_absolute` | has a `plugin_root` that is not an absolute path |
+| `document_path_refused` | has a `document` that is not a relative path of plain names ending in `.md` |
+| `listing_name_taken` | would give one skill one listing name for two files: the same `document` under another `plugin_root` |
+| `too_many_shared_documents` | would give one skill more than 64 shared documents |
+
+Branch on `reason`, never on the message; the list of reasons can grow. A
+write the server cannot read as a declaration (a member the section does not
+hold, a key that is no key) is refused with the same code and the server's
+sentence, and carries no `details`.
 
 ## Models and schedules
 
@@ -792,6 +881,48 @@ summary whose `link` served the held rendering, to the party that decides
 now. No SDK method decides a durable decision: a host's trusted
 adapter decides one with the human's authenticated event. See
 [durable decisions](/api/rpc#durable-decisions).
+
+The presentation is a mapping in the request's shape, or the generated
+`DecisionPresentationRequest`:
+
+```python
+import time
+
+from meerkat.generated.types import DecisionPresentationRequest, WireCanonicalPart
+
+# ... show the person the whole text of rendering["rendering"] ...
+shown_at_ms = int(time.time() * 1000)  # once the post has succeeded
+
+await client.present_decision(
+    decision_id,
+    DecisionPresentationRequest(
+        audience={"kind": "approver", "approver_id": "team:owners"},
+        subject_digest=rendering["subject_digest"],
+        max_part_bytes=rendering.get("max_part_bytes"),
+        parts_shown=[
+            WireCanonicalPart(
+                index=part["index"],
+                count=part["count"],
+                part_digest=part["part_digest"],
+            )
+            for part in rendering["parts"]
+        ],
+        channel_ref="chat:owners",
+        message_ref="message-1",
+        at_ms=shown_at_ms,
+    ),
+)
+```
+
+The typed value's parts are `WireCanonicalPart` values and its `link` is a
+`WirePresentationLink`; its `audience` is a mapping in both forms. Name the
+members of a `WireCanonicalPart`: the generated type declares them in
+alphabetical order (`count`, `index`, `part_digest`), so values given by
+position would swap the count and the index. Give `parts_shown` as a list:
+the parts of a tuple are not converted, and the request then cannot be
+encoded. A mapping is sent as it is. The typed value is sent as the same
+request, with `link` and `max_part_bytes` left out when they are `None`. The
+client checks neither form: the server answers for both.
 
 ## Mob profile and events surfaces
 

@@ -13,13 +13,18 @@
 //! this branch's to answer: the arm goes on as for an id that is not
 //! pending, so the caller cannot tell such a set from an id that names
 //! nothing. For a set the caller may see, the caller must be a verified
-//! person ([`ConsoleApprovalDecider`], `approver_unauthenticated`); the
+//! person ([`ConsoleApprovalDecider`], `approver_unauthenticated`). A set
+//! that is no longer open is then answered with the decision's own refusal
+//! (`not_open`), before any field of the request is read: it takes no
+//! decision, so it takes no correction either. For an open set the
 //! decision is `approve` with answers, or `reject`/`deny`
 //! ([`console_gating_decision`]). A request the set would not take is
-//! refused before anything is recorded for it: the decision's own refusals
-//! (`not_open`, `subject_changed`) typed, in the form the decision methods
-//! give them, and answers that are not valid for the set as invalid
-//! params. The person's decision is then handed to
+//! refused before anything is recorded for it: a request at fault in one
+//! field as invalid params that name the field, typed
+//! ([`crate::ask_user::decide_field`]: the set is as it was held and takes
+//! the corrected request), and the decision's own refusal of another
+//! digest than the set's (`subject_changed`) typed, in the form the
+//! decision methods give it. The person's decision is then handed to
 //! the decision owner ([`crate::ask_user::answer_question_set`]) as one
 //! attested human decision: person authenticated, in the login it was made
 //! in, on the ingress `console`. The checks an approval's decide makes
@@ -42,6 +47,9 @@ use meerkat_runtime::decision::{DecisionClock, SystemDecisionClock};
 
 use super::*;
 use crate::access::AccessDecisionFence;
+use crate::ask_user::decide_field::{
+    DecideField, DecideFieldInvalid, DecideFieldReason, absent_or_malformed,
+};
 use crate::ask_user::{
     CONSOLE_CHANNEL, HeldQuestionSet, QuestionSetChoice, QuestionSetDecide, QuestionSetEvent,
     QuestionSetRefusal, answer_question_set, held_question_set, open_question_sets,
@@ -59,6 +67,47 @@ pub(super) fn internal_error(response_id: Value, message: String) -> Value {
             data: None,
         }),
     )
+}
+
+/// The answer to a decide of an open decision that is at fault in one
+/// field: invalid params with the field's sentence, and the field as typed
+/// data.
+pub(super) fn field_invalid(response_id: Value, invalid: &DecideFieldInvalid) -> Value {
+    response_value(
+        response_id,
+        None,
+        Some(invalid.rpc_error(invalid.sentence())),
+    )
+}
+
+/// The decision a decide request names: its `decision`, read as every
+/// Console decide reads it ([`console_gating_decision`]).
+///
+/// # Errors
+/// The field, for a request that names no decision, a value that is no
+/// string (the sentence says so: it is not read as a missing one), or a
+/// word that is none.
+pub(super) fn requested_decision(params: &Value) -> Result<GatingDecision, DecideFieldInvalid> {
+    let Some(raw_decision) = params.get("decision").and_then(Value::as_str) else {
+        let reason = absent_or_malformed(params, "decision");
+        let sentence = if reason == DecideFieldReason::Malformed {
+            "decision must be a string"
+        } else {
+            "decision required"
+        };
+        return Err(DecideFieldInvalid::new(
+            DecideField::Decision,
+            reason,
+            sentence,
+        ));
+    };
+    console_gating_decision(raw_decision).map_err(|sentence| {
+        DecideFieldInvalid::new(
+            DecideField::Decision,
+            DecideFieldReason::NotAccepted,
+            sentence,
+        )
+    })
 }
 
 /// `meta/gating/questions`: the open question sets of the runtime's members
@@ -178,23 +227,29 @@ pub(super) async fn decide(
     else {
         return Some(approver_unauthenticated_rpc_error(response_id));
     };
-    let Some(raw_decision) = params.get("decision").and_then(Value::as_str) else {
-        return Some(invalid_params(response_id, "decision required"));
-    };
-    let choice = match console_gating_decision(raw_decision) {
+    // A set that is no longer open takes no decision, so no correction
+    // either: the decision's own refusal, before any field is read.
+    if let Some(refusal) = set.not_open() {
+        return Some(refused_answer(&response_id, set.decision_id(), refusal));
+    }
+    let choice = match requested_decision(params) {
         Ok(GatingDecision::Approve) => QuestionSetChoice::Answer,
         Ok(GatingDecision::Reject) => QuestionSetChoice::Dismiss,
         Ok(GatingDecision::Escalate) => {
-            return Some(invalid_params(
+            return Some(field_invalid(
                 response_id,
-                "a question set cannot be escalated",
+                &DecideFieldInvalid::new(
+                    DecideField::Decision,
+                    DecideFieldReason::NotAccepted,
+                    "a question set cannot be escalated",
+                ),
             ));
         }
-        Err(message) => return Some(invalid_params(response_id, message)),
+        Err(invalid) => return Some(field_invalid(response_id, &invalid)),
     };
     let (verdict, presented_digest) = match question_set_request(choice, params) {
         Ok(request) => request,
-        Err(message) => return Some(invalid_params(response_id, message)),
+        Err(invalid) => return Some(field_invalid(response_id, &invalid)),
     };
     // A request the set would not take is refused before anything is
     // recorded for it.
@@ -294,9 +349,10 @@ pub(super) async fn decide(
 }
 
 /// The answer to a decide of `set` that was not taken. The decision's own
-/// refusals are typed, in the form the decision methods give them; a person
-/// who was not eligible when the decision committed gets the refusal of the
-/// check that failed (`fenced`), as an approval's decide answers it.
+/// refusals are typed, in the form the decision methods give them; a
+/// request at fault in one field names it; a person who was not eligible
+/// when the decision committed gets the refusal of the check that failed
+/// (`fenced`), as an approval's decide answers it, and is named no field.
 fn refusal_answer(
     response_id: Value,
     set: &HeldQuestionSet,
@@ -304,12 +360,15 @@ fn refusal_answer(
     fenced: Option<ConsoleDecideRefusal>,
 ) -> Value {
     match (refusal, fenced) {
-        (QuestionSetRefusal::NotEligible, Some(fenced)) => fenced.into_rpc_error(response_id),
+        (QuestionSetRefusal::NotEligible | QuestionSetRefusal::Field(_), Some(fenced)) => {
+            fenced.into_rpc_error(response_id)
+        }
         (QuestionSetRefusal::NotEligible, None) => refused_answer(
             &response_id,
             set.decision_id(),
             meerkat_runtime::decision::DecisionRefusal::NotEligible,
         ),
+        (QuestionSetRefusal::Field(invalid), None) => field_invalid(response_id, &invalid),
         (QuestionSetRefusal::Refused(refusal), _) => {
             refused_answer(&response_id, set.decision_id(), refusal)
         }

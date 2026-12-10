@@ -37,14 +37,34 @@ pub use crate::authority_language::collect_authority_language_mismatches;
 use syn::spanned::Spanned;
 use syn::visit::Visit;
 
+#[cfg(test)]
+mod guard_permutation_controls;
+mod guard_prefix_artifacts;
+#[cfg(test)]
+mod guard_prefix_controls;
+
 mod detached_delivery;
 mod exclusivity_groups;
+#[cfg(test)]
+mod finite_switch;
+mod image_admission;
 mod image_terminal;
 mod live_context_deferral;
+mod live_token;
+#[cfg(test)]
+mod mob_binding_helpers;
+#[cfg(test)]
+mod mob_generation_recovery;
 mod mob_member_removal;
+mod mob_placed_completion_custody;
+mod mob_placed_kickoff_custody;
+mod mob_remote_turn_custody;
 mod recovery_cancellation;
+#[cfg(test)]
+mod rotation_receipt_boundary;
 mod routing_handoff;
 mod run_start_release;
+mod submit_rejection;
 
 #[derive(Debug, Clone, Args)]
 pub struct SelectionArgs {
@@ -351,6 +371,10 @@ pub fn machine_codegen_at_root(root: &Path, selection: &Selection) -> Result<()>
         )?;
         let dir = machine_dir(root, &machine.slug);
         write_generated(&dir.join("exclusivity.tla"), &artifacts.exclusivity_model)?;
+        write_generated(
+            &dir.join(guard_prefix_artifacts::MANIFEST_NAME),
+            &guard_prefix_artifacts::render_manifest(&machine.schema)?,
+        )?;
         for (config, name) in [
             (&artifacts.exclusivity_ci_cfg, "exclusivity-ci.cfg"),
             (&artifacts.exclusivity_deep_cfg, "exclusivity-deep.cfg"),
@@ -571,21 +595,45 @@ fn run_tlc_lane(
     let results = run_lane_jobs(&jobs, concurrency, |job| match *job {
         LaneJob::Machine(index) => {
             let machine = &selection.machines[index];
-            let mut capture = run_tlc_capture(
-                &machine_dir(root, &machine.slug),
-                &machine.slug,
-                machine_profile_config(profile, exclusivity),
-                profile,
-                job_budget,
-                machine_requires_transition_coverage(&machine.schema, profile)
-                    || (exclusivity
-                        && (has_unresolved_exclusivity_pairs(&machine.schema, &baseline)
-                            || (matches!(profile, VerifyProfile::Ci)
-                                && matches!(
-                                    machine.schema.machine.as_str(),
-                                    "MobMachine" | "WorkDeclaredRowsLifecycleMachine"
-                                )))),
-            );
+            let original_dir = machine_dir(root, &machine.slug);
+            // Only the canonical main invocation may use an admitted schedule.
+            // Supplemental profiles below continue to read the original files.
+            let prepared = exclusivity
+                .then(|| prepare_guard_prefix_inputs(&original_dir, &machine.schema, profile));
+            let prepared = match prepared {
+                Some(Ok(directory)) => directory,
+                Some(Err(error)) => {
+                    eprintln!(
+                        "guard-prefix admission: {} uses original inputs: {error:#}",
+                        machine.slug
+                    );
+                    None
+                }
+                None => None,
+            };
+            let mut capture = guard_prefix_artifacts::dispatch_verified(prepared.as_ref(), || {
+                run_tlc_capture(
+                    prepared
+                        .as_ref()
+                        .map_or(original_dir.as_path(), |directory| directory.path()),
+                    &machine.slug,
+                    machine_profile_config(profile, exclusivity),
+                    profile,
+                    job_budget,
+                    machine_requires_transition_coverage(&machine.schema, profile)
+                        || (exclusivity
+                            && (has_unresolved_exclusivity_pairs(&machine.schema, &baseline)
+                                || (matches!(profile, VerifyProfile::Ci)
+                                    && matches!(
+                                        machine.schema.machine.as_str(),
+                                        "MobMachine" | "WorkDeclaredRowsLifecycleMachine"
+                                    )))),
+                )
+            })
+            .unwrap_or_else(|error| TlcCapture {
+                output: format!("guard-prefix verification refused TLC dispatch: {error:#}\n"),
+                result: Err(error),
+            });
             if exclusivity
                 && matches!(profile, VerifyProfile::Ci)
                 && machine.schema.machine.as_str() == "WorkGraphLifecycleMachine"
@@ -684,6 +732,56 @@ fn run_tlc_lane(
                 }
                 capture.result = capture.result.and_then(|mut coverage| {
                     let witness_coverage = witness.result?.context("image-terminal coverage")?;
+                    merge_tlc_coverage(
+                        coverage.get_or_insert_with(TlcCoverageSummary::default),
+                        Some(&witness_coverage),
+                    );
+                    Ok(coverage)
+                });
+            }
+            if exclusivity
+                && matches!(profile, VerifyProfile::Ci)
+                && machine.schema.machine.as_str() == "MeerkatMachine"
+                && capture.result.is_ok()
+            {
+                let witness = image_admission::run(
+                    &machine_dir(root, &machine.slug),
+                    &machine.schema,
+                    job_budget,
+                );
+                // The original payload-domain census remains unchanged.
+                for line in witness.output.lines() {
+                    capture.output.push_str("[Image admission witness] ");
+                    capture.output.push_str(line);
+                    capture.output.push('\n');
+                }
+                capture.result = capture.result.and_then(|mut coverage| {
+                    let witness_coverage = witness.result?.context("image-admission coverage")?;
+                    merge_tlc_coverage(
+                        coverage.get_or_insert_with(TlcCoverageSummary::default),
+                        Some(&witness_coverage),
+                    );
+                    Ok(coverage)
+                });
+            }
+            if exclusivity
+                && matches!(profile, VerifyProfile::Ci)
+                && machine.schema.machine.as_str() == "MeerkatMachine"
+                && capture.result.is_ok()
+            {
+                let witness = live_token::run(
+                    &machine_dir(root, &machine.slug),
+                    &machine.schema,
+                    job_budget,
+                );
+                // The original payload-domain census remains unchanged.
+                for line in witness.output.lines() {
+                    capture.output.push_str("[Live token witness] ");
+                    capture.output.push_str(line);
+                    capture.output.push('\n');
+                }
+                capture.result = capture.result.and_then(|mut coverage| {
+                    let witness_coverage = witness.result?.context("live-token coverage")?;
                     merge_tlc_coverage(
                         coverage.get_or_insert_with(TlcCoverageSummary::default),
                         Some(&witness_coverage),
@@ -818,6 +916,116 @@ fn run_tlc_lane(
                     Ok(coverage)
                 });
             }
+            if exclusivity
+                && matches!(profile, VerifyProfile::Ci)
+                && machine.schema.machine.as_str() == "MobMachine"
+                && capture.result.is_ok()
+            {
+                let witness = submit_rejection::run(
+                    &machine_dir(root, &machine.slug),
+                    &machine.schema,
+                    job_budget,
+                );
+                // Keep explicit-input reachability separate from the canonical
+                // domain census; merge only successful checked-action evidence.
+                for line in witness.output.lines() {
+                    capture.output.push_str("[Submit rejection witness] ");
+                    capture.output.push_str(line);
+                    capture.output.push('\n');
+                }
+                capture.result = capture.result.and_then(|mut coverage| {
+                    let witness_coverage = witness.result?.context("submit-rejection coverage")?;
+                    merge_tlc_coverage(
+                        coverage.get_or_insert_with(TlcCoverageSummary::default),
+                        Some(&witness_coverage),
+                    );
+                    Ok(coverage)
+                });
+            }
+            if exclusivity
+                && matches!(profile, VerifyProfile::Ci)
+                && machine.schema.machine.as_str() == "MobMachine"
+                && capture.result.is_ok()
+            {
+                let witness = mob_remote_turn_custody::run(
+                    &machine_dir(root, &machine.slug),
+                    &machine.schema,
+                    job_budget,
+                );
+                // Keep explicit-input reachability separate from the canonical
+                // domain census; merge only successful checked-action evidence.
+                for line in witness.output.lines() {
+                    capture.output.push_str("[Remote-turn custody witness] ");
+                    capture.output.push_str(line);
+                    capture.output.push('\n');
+                }
+                capture.result = capture.result.and_then(|mut coverage| {
+                    let witness_coverage =
+                        witness.result?.context("remote-turn custody coverage")?;
+                    merge_tlc_coverage(
+                        coverage.get_or_insert_with(TlcCoverageSummary::default),
+                        Some(&witness_coverage),
+                    );
+                    Ok(coverage)
+                });
+            }
+            if exclusivity
+                && matches!(profile, VerifyProfile::Ci)
+                && machine.schema.machine.as_str() == "MobMachine"
+                && capture.result.is_ok()
+            {
+                let witness = mob_placed_completion_custody::run(
+                    &machine_dir(root, &machine.slug),
+                    &machine.schema,
+                    job_budget,
+                );
+                // Keep explicit-input reachability separate from the canonical
+                // domain census; merge only successful checked-action evidence.
+                for line in witness.output.lines() {
+                    capture
+                        .output
+                        .push_str("[Placed-completion custody witness] ");
+                    capture.output.push_str(line);
+                    capture.output.push('\n');
+                }
+                capture.result = capture.result.and_then(|mut coverage| {
+                    let witness_coverage = witness
+                        .result?
+                        .context("placed-completion custody coverage")?;
+                    merge_tlc_coverage(
+                        coverage.get_or_insert_with(TlcCoverageSummary::default),
+                        Some(&witness_coverage),
+                    );
+                    Ok(coverage)
+                });
+            }
+            if exclusivity
+                && matches!(profile, VerifyProfile::Ci)
+                && machine.schema.machine.as_str() == "MobMachine"
+                && capture.result.is_ok()
+            {
+                let witness = mob_placed_kickoff_custody::run(
+                    &machine_dir(root, &machine.slug),
+                    &machine.schema,
+                    job_budget,
+                );
+                // Keep explicit-input reachability separate from the canonical
+                // domain census; merge only successful checked-action evidence.
+                for line in witness.output.lines() {
+                    capture.output.push_str("[Placed-kickoff custody witness] ");
+                    capture.output.push_str(line);
+                    capture.output.push('\n');
+                }
+                capture.result = capture.result.and_then(|mut coverage| {
+                    let witness_coverage =
+                        witness.result?.context("placed-kickoff custody coverage")?;
+                    merge_tlc_coverage(
+                        coverage.get_or_insert_with(TlcCoverageSummary::default),
+                        Some(&witness_coverage),
+                    );
+                    Ok(coverage)
+                });
+            }
             capture.result = capture.result.and_then(|mut coverage| {
                 if exclusivity
                     && matches!(profile, VerifyProfile::Ci)
@@ -846,6 +1054,7 @@ fn run_tlc_lane(
                 }
                 Ok(coverage)
             });
+            guard_prefix_artifacts::finish(prepared, &mut capture);
             LaneJobResult {
                 output: capture.output,
                 coverage: capture.result,
@@ -917,7 +1126,9 @@ fn run_tlc_lane(
                         census.both,
                         census.neither
                     );
-                    if let Err(err) = check_exclusivity_action_ratchet(&machine.schema, &census) {
+                    if let Err(err) =
+                        check_exclusivity_action_ratchet(&machine.schema, profile, &census)
+                    {
                         failures.push(format!("machine {}: {err:#}", machine.schema.machine));
                     }
                 }
@@ -1260,6 +1471,8 @@ fn run_workgraph_claim_witness(
 
 // These named successor requirements are independent of the static baseline.
 // Every phase is entered through original actions from the original Init.
+// The witness binds no runtime, so the arms that take it to Retired and to
+// Destroyed are the unbound ones.
 fn meerkat_rotation_witness_actions() -> BTreeSet<String> {
     let mut actions = [
         "Initialize",
@@ -1268,7 +1481,7 @@ fn meerkat_rotation_witness_actions() -> BTreeSet<String> {
         "PrepareIdle",
         "RuntimeExecutorExitedFromIdle",
         "RetireRequestedFromIdleUnbound",
-        "Destroy",
+        "DestroyUnbound",
     ]
     .into_iter()
     .map(str::to_owned)
@@ -1661,6 +1874,11 @@ pub fn collect_drift_mismatches(root: &Path, selection: &Selection) -> Result<Ve
             &mut mismatches,
         )?;
         let dir = machine_dir(root, &machine.slug);
+        compare_generated(
+            &dir.join(guard_prefix_artifacts::MANIFEST_NAME),
+            &guard_prefix_artifacts::render_manifest(&machine.schema)?,
+            &mut mismatches,
+        )?;
         compare_generated(
             &dir.join("exclusivity.tla"),
             &artifacts.exclusivity_model,
@@ -4813,6 +5031,15 @@ struct TlcCapture {
     result: Result<Option<TlcCoverageSummary>>,
 }
 
+/// Keep preparation failures separate from dispatch-time integrity failures.
+fn prepare_guard_prefix_inputs<'a>(
+    original_dir: &Path,
+    schema: &'a MachineSchema,
+    profile: VerifyProfile,
+) -> Result<Option<guard_prefix_artifacts::PreparedInputs<'a>>> {
+    guard_prefix_artifacts::prepare(original_dir, schema, profile)
+}
+
 fn run_tlc_capture(
     dir: &Path,
     slug: &str,
@@ -5553,8 +5780,8 @@ fn check_exclusivity_domain_ratchet(
     // Mob includes pairs whose record domains alias empty *ValuesCi
     // operators, as evaluated by TLC (not just literal {} in the config).
     let ceiling = match (profile, schema.machine.as_str()) {
-        (VerifyProfile::Ci, "MeerkatMachine") => 143,
-        (VerifyProfile::Ci, "MobMachine") => 63,
+        (VerifyProfile::Ci, "MeerkatMachine") => 81,
+        (VerifyProfile::Ci, "MobMachine") => 59,
         _ => 0,
     };
     if census.empty > ceiling {
@@ -5617,13 +5844,16 @@ fn exclusivity_action_census(
 
 fn check_exclusivity_action_ratchet(
     schema: &MachineSchema,
+    profile: VerifyProfile,
     census: &ExclusivityActionCensus,
 ) -> Result<()> {
-    // Initial measured CI allowance. Lower this after improving coverage.
-    // Deep runs use the same ceiling: they must not lose checked pairs.
-    let ceiling = match schema.machine.as_str() {
-        "MeerkatMachine" => 62,
-        "MobMachine" => 76,
+    // Ci includes checked witnesses that Deep does not run. Tighten only the
+    // measured profile; larger Deep payload domains do not imply that its
+    // aggregate checked-action coverage includes those Ci witnesses.
+    let ceiling = match (profile, schema.machine.as_str()) {
+        (VerifyProfile::Ci, "MeerkatMachine") => 6,
+        (VerifyProfile::Deep, "MeerkatMachine") => 12,
+        (_, "MobMachine") => 2,
         _ => 0,
     };
     if census.neither > ceiling {
@@ -5931,11 +6161,20 @@ pub fn parse_tlc_coverage_line(line: &str) -> Option<(String, TlcCoverageCounts)
     ))
 }
 
+/// The test features of `meerkat-machine-kernels` (the list of its
+/// `[package.metadata.meerkat.standalone-tests]`). No dev-dependency turns
+/// them on, and the crate's library tests stop on its test-feature canary
+/// without them. `cargo_backed_steps_pass_each_packages_test_features` holds
+/// this list to the manifest.
+const KERNEL_TEST_FEATURES: &[&str] = &["test-oracle", "transition-exclusivity-checks"];
+
 fn run_generated_kernel_tests(root: &Path) -> Result<()> {
     let mut cmd = repo_cargo_command(root);
     cmd.arg("test")
         .arg("-p")
         .arg("meerkat-machine-kernels")
+        .arg("--features")
+        .arg(KERNEL_TEST_FEATURES.join(","))
         .arg("--lib")
         .arg("--")
         .arg("--test-threads=1")
@@ -5994,7 +6233,7 @@ fn owner_test_specs_for_machine(slug: &str) -> &'static [OwnerTestSpec] {
     ];
     const MOB: &[OwnerTestSpec] = &[OwnerTestSpec {
         package: "meerkat-mob",
-        features: &["test-support"],
+        features: &["transition-exclusivity-checks", "test-support"],
         target: "lib",
         filter: "runtime::tests::test_cancel_fallback_uses_direct_pending_to_terminal_cas_attempts",
     }];
@@ -8280,3 +8519,81 @@ pub fn to_snake_case(value: &str) -> String {
 #[cfg(test)]
 #[path = "machines_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod guard_prefix_preparation_tests {
+    use super::*;
+
+    #[test]
+    fn guard_prefix_preparation_binds_all_inputs_and_preserves_changed_companion() {
+        let schema = meerkat_machine_schema::catalog::dsl::dsl_meerkat_machine();
+        let canonical = render_machine_verification_artifacts(&schema).expect("canonical inputs");
+        let original = tempfile::tempdir().expect("original directory");
+        for (name, value) in [
+            ("model.tla", canonical.model.as_str()),
+            ("exclusivity.tla", canonical.exclusivity_model.as_str()),
+            (
+                "exclusivity-deep.cfg",
+                canonical.exclusivity_deep_cfg.as_str(),
+            ),
+        ] {
+            fs::write(original.path().join(name), value).expect("original file");
+        }
+        fs::write(
+            original.path().join(guard_prefix_artifacts::MANIFEST_NAME),
+            guard_prefix_artifacts::render_manifest(&schema).expect("manifest"),
+        )
+        .expect("write manifest");
+        let prepared = prepare_guard_prefix_inputs(original.path(), &schema, VerifyProfile::Deep)
+            .expect("prepare")
+            .expect("admitted");
+        prepared.verify_before_dispatch().expect("verified bytes");
+        let receipt: serde_json::Value = serde_json::from_slice(
+            &fs::read(prepared.path().join("guard-prefix-admission.json")).expect("receipt"),
+        )
+        .expect("JSON");
+        assert_eq!(receipt["admission"], "optimized");
+        assert_eq!(
+            fs::read_to_string(prepared.path().join("model.tla")).expect("model"),
+            canonical.model
+        );
+        assert_eq!(
+            fs::read_to_string(prepared.path().join("exclusivity-deep.cfg")).expect("config"),
+            canonical.exclusivity_deep_cfg
+        );
+        assert_eq!(
+            fs::read_to_string(prepared.path().join("original-exclusivity.tla")).expect("incoming"),
+            canonical.exclusivity_model
+        );
+        assert_ne!(
+            fs::read_to_string(prepared.path().join("exclusivity.tla")).expect("output"),
+            canonical.exclusivity_model
+        );
+        assert_eq!(
+            fs::read_to_string(original.path().join("exclusivity.tla"))
+                .expect("original untouched"),
+            canonical.exclusivity_model
+        );
+        let mutated = canonical
+            .exclusivity_model
+            .replace("EXTENDS model", "EXTENDS model, LocalControl");
+        fs::write(original.path().join("exclusivity.tla"), &mutated).expect("mutation");
+        fs::write(
+            original.path().join("LocalControl.tla"),
+            "---- MODULE LocalControl ----\nLocalControlValue == TRUE\n====\n",
+        )
+        .expect("custom local import");
+        let fallback = prepare_guard_prefix_inputs(original.path(), &schema, VerifyProfile::Deep)
+            .expect("fallback preparation");
+        assert!(
+            fallback.is_none(),
+            "refusal must keep the original directory and local imports"
+        );
+        assert_eq!(
+            fs::read_to_string(original.path().join("exclusivity.tla")).expect("custom companion"),
+            mutated
+        );
+        assert!(original.path().join("LocalControl.tla").is_file());
+    }
+}

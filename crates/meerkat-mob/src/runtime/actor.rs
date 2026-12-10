@@ -6384,6 +6384,66 @@ async fn pause_before_startup_binding_restore_if_armed(mob_id: &MobId) {
     }
 }
 
+/// The points of one member's Running startup binding restore at which a
+/// test can pause it.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum StartupMemberRestorePausePoint {
+    /// After the start's take-over check found nothing to take over, before
+    /// the start registers the member's session.
+    AfterTakeoverCheck,
+    /// After the start registered the member's session, before it restores
+    /// the member's composition delivery.
+    BeforeCompositionRestore,
+}
+
+/// One armed pause of a member's startup restore: the restore reports
+/// reaching it, then waits for its release.
+#[cfg(test)]
+type StartupMemberRestorePause = (oneshot::Sender<()>, oneshot::Receiver<()>);
+
+#[cfg(test)]
+static PAUSE_STARTUP_MEMBER_RESTORE_FOR_TEST: std::sync::Mutex<
+    BTreeMap<(MobId, AgentIdentity, StartupMemberRestorePausePoint), StartupMemberRestorePause>,
+> = std::sync::Mutex::new(BTreeMap::new());
+
+/// Test seam: the next actor start of `mob_id` pauses `member`'s Running
+/// startup binding restore at `point`. The receiver resolves once the
+/// restore reached the pause; sending on, or dropping, the sender releases
+/// it.
+#[cfg(test)]
+pub(super) fn pause_startup_member_restore_for_test(
+    mob_id: &MobId,
+    member: &AgentIdentity,
+    point: StartupMemberRestorePausePoint,
+) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel();
+    if let Ok(mut armed) = PAUSE_STARTUP_MEMBER_RESTORE_FOR_TEST.lock() {
+        armed.insert(
+            (mob_id.clone(), member.clone(), point),
+            (entered_tx, release_rx),
+        );
+    }
+    (entered_rx, release_tx)
+}
+
+#[cfg(test)]
+async fn pause_startup_member_restore_if_armed(
+    mob_id: &MobId,
+    member: &AgentIdentity,
+    point: StartupMemberRestorePausePoint,
+) {
+    let pause = PAUSE_STARTUP_MEMBER_RESTORE_FOR_TEST
+        .lock()
+        .ok()
+        .and_then(|mut armed| armed.remove(&(mob_id.clone(), member.clone(), point)));
+    if let Some((entered, release)) = pause {
+        let _ = entered.send(());
+        let _ = release.await;
+    }
+}
+
 /// One armed hold of a lift's operation binding of one member: the binding
 /// reports reaching it, then waits for its release.
 #[cfg(test)]
@@ -37484,6 +37544,13 @@ impl MobActor {
             {
                 return Ok(RestoredOperationBinding::Deferred(recovery));
             }
+            #[cfg(test)]
+            pause_startup_member_restore_if_armed(
+                &io.mob_id,
+                &entry.agent_identity,
+                StartupMemberRestorePausePoint::AfterTakeoverCheck,
+            )
+            .await;
         }
         let adapter = Arc::clone(&io.adapter);
         let owner_session_id = generated_owner_session_id.clone();
@@ -37517,6 +37584,15 @@ impl MobActor {
                 "restore operation owner binding lacked MeerkatMachine authority for member '{}'",
                 entry.agent_identity
             )));
+        }
+        #[cfg(test)]
+        if seam == RestoredOperationBindingSeam::ActorStartup && local_member_owner {
+            pause_startup_member_restore_if_armed(
+                &io.mob_id,
+                &entry.agent_identity,
+                StartupMemberRestorePausePoint::BeforeCompositionRestore,
+            )
+            .await;
         }
         if local_member_owner
             && Self::restore_composition_delivery(&io, &entry, &bindings).await?

@@ -184,11 +184,20 @@ fields when a host must address a source UUID directly.
 
 A `--skill` name that no builtin skill has does not stop the run. The session
 starts without that skill, the run goes on and exits 0, and from 0.9.23 the
-command says which skill it left out: one `Warning: preloaded skill ... was
-left out` line on stderr for each (with `--stream`, the stream's own `skill
-failed` line), and with `--output json` the member `skill_resolution_failures`
-in the printed answer and no line. `rkat resume` reports a skill its rebuilt
-session leaves out in the same way. See
+command says on stderr which skill it left out, with one of two lines for
+each skill:
+
+- A run that streams (`--stream`, or the text output on a terminal, which
+  streams by default) shows the stream's own line, after a warning sign:
+  `skill failed: <source-uuid>/<name>: <reason>`.
+- A run that does not stream (`--no-stream`, or a stdout that is not a
+  terminal) prints, after the run:
+  `Warning: preloaded skill <source-uuid>/<name> was left out, the run went on without it: <reason>`.
+
+With `--output json` the printed answer carries the member
+`skill_resolution_failures`, with or without `--stream`, and the second line
+is not printed. `rkat resume` reports a skill its rebuilt session leaves out
+in the same way. See
 [A preloaded skill that does not resolve](/guides/skills#a-preloaded-skill-that-does-not-resolve).
 
 ### Tool presets

@@ -199,10 +199,14 @@ rkat skill inspect <SKILL_NAME> --source-uuid <SOURCE_UUID> [--json]
   without events names the skills in `skill_resolution_failures`, beside the
   run result: RPC `session/create` and `turn/start` with
   `"session_events": false`, REST create and continue, MCP `meerkat_run` and
-  `meerkat_resume` without `stream`, `rkat run --output json`. It is written
-  only when a skill was left out, on the answers of the first turn after the
-  build that ends with a run result. `rkat run` prints one warning line on
-  stderr for each skill. SDKs: Python `RunResult.skill_resolution_failures`,
+  `meerkat_resume` unless the call streamed its events, `rkat run --output
+  json` (with or without `--stream`). It is written only when a skill was
+  left out, on the answers of the first turn after the build that ends with
+  a run result; a JSON-RPC `keep_alive` create names it in its own answer
+  and no later answer names it again. `rkat run` says it on stderr, one line
+  for each skill: the stream's `skill failed` line when it streams, a
+  `Warning: preloaded skill ... was left out` line when it does not. SDKs:
+  Python `RunResult.skill_resolution_failures`,
   TypeScript `RunResult.skillResolutionFailures` (streaming or not; absent
   when nothing was reported). In a mob the report is the member's event
   only; a member placed on a member host starts the same way since 0.9.23

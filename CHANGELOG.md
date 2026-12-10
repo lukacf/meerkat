@@ -148,17 +148,22 @@ them.
     beside the run result: JSON-RPC `session/create` and `turn/start` for a
     request that sent `"session_events": false`, REST `POST /sessions` and
     `POST /sessions/{id}/messages`, MCP `meerkat_run` and `meerkat_resume`
-    without `stream`, and `rkat run` and `rkat resume` with `--output json`.
+    unless the call asked for `stream` on a transport that can deliver
+    notifications, and `rkat run` and `rkat resume` with `--output json`,
+    with or without `--stream`.
     It is written only when a skill was left out, and only on the answers of
     one turn, the first turn after the build that ends with a run result, so
     every other answer is byte for byte what it was. Every request that turn
-    applied reads it, and no request of a later turn does; a turn that ends
-    in an error has no run result to carry the list and does not use it up.
-    A JSON-RPC `keep_alive` create reads it in the answer it writes when the
-    build is done.
-  - `rkat run` and `rkat resume` print one warning line on stderr for each
-    skill in the text and HTML outputs (with `--stream`, the stream's own
-    line) and still exit 0.
+    applied at its start reads it, and no request of a later turn does; a
+    turn that ends in an error has no run result to carry the list and does
+    not use it up. A JSON-RPC `keep_alive` create reads it in the answer it
+    writes when the build is done, and that answer stands in the turn's
+    place: no later answer names the skills again.
+  - `rkat run` and `rkat resume` say it on stderr in the text and HTML
+    outputs, one line for each skill, and still exit 0: a run that streams
+    shows the stream's own `skill failed` line, and a run that does not
+    prints `Warning: preloaded skill <key> was left out, the run went on
+    without it: <reason>`.
   - Python `RunResult.skill_resolution_failures` and TypeScript
     `RunResult.skillResolutionFailures` hold the list whichever way the call
     was made: from the answer on a call that does not stream, from the events
@@ -170,14 +175,14 @@ them.
     tool answer or `mob/turn_start` answer names it.
   - Rust: `meerkat_core::SkillResolutionFailure`,
     `meerkat_contracts::{WireRunAnswer, WireSkillResolutionFailure}`, and
-    `build_skill_resolution_failures` and
-    `build_skill_resolution_failures_for_input` on `EphemeralSessionService`
+    `build_skill_resolution_failures`,
+    `build_skill_resolution_failures_for_input` and
+    `settle_build_skill_resolution_failures` on `EphemeralSessionService`
     and `PersistentSessionService`. The list is never part of `RunResult`
     and is stored nowhere. `rpc-methods.json` names `WireRunAnswer` as the
-    result of `session/create` and `turn/start`, and the REST OpenAPI
-    document names it as the answer of the two session routes; with nothing
-    left out its JSON is `WireRunResult`'s. The build's warning log line now
-    names the skills it left out.
+    result of `session/create` and `turn/start`; with nothing left out its
+    JSON is `WireRunResult`'s. See Changed for the REST OpenAPI document and
+    for the build's warning log line.
 
 - RPC and Mob recovery controls verify that invalid host-constructed
   finite-routing state is refused and valid recovery remains accepted.
@@ -233,6 +238,18 @@ them.
   once; the JSON-RPC `session/event` notifications of a first turn carried
   it before and carry it once. A build sends no other event before it ends,
   so no other event moves.
+  - The REST OpenAPI document (`rest-openapi.json`) no longer has a
+    `WireRunResult` component: `POST /sessions` and
+    `POST /sessions/{id}/messages` name `WireRunAnswer`, which has the same
+    members and the new list, and no route names the old one. The wire is
+    unchanged; a client generated from the document gets its model renamed.
+  - The warning a build logs when it leaves preloaded skills out has a new
+    text, `preloaded skills do not resolve on the current surface and were
+    left out; emitted a typed SkillResolutionFailed for each`, with the
+    skills' keys in the field `dropped_skills` beside `dropped_skill_count`.
+    The text it had, `persisted active skills are unavailable on the current
+    surface; emitted typed SkillResolutionFailed recovery signal`, is gone:
+    a log match on it stops matching.
 
 - Finite-routing persistence tests replay captured fixtures without waiting
   for a host lease to expire, preserving the existing recovery checks.

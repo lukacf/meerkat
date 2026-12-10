@@ -1813,10 +1813,13 @@ Since 0.9.23, a `turn/start` or `session/create` that sent
 would have told it: `skill_resolution_failures`, the preloaded skills the
 session's build left out. The answering turn is the first turn after the
 build that ends with a run result: every answer whose request that turn
-applied carries the list, read by the request's runtime input id, and no
-later turn's answer does. A turn that ends in an error has no run result to
-carry the list and does not use it up. A `keep_alive` create, which answers
-when its session is built, reads the list for that answer without an id.
+applied at its start carries the list, read by the request's runtime input
+id, and no later turn's answer does. A turn that ends in an error has no run
+result to carry the list and does not use it up. A `keep_alive` create,
+which answers when its session is built, reads the list for that answer
+without an id, and that answer stands in the answering turn's place: once it
+has named the skills no turn's answer names them again, also when the
+create's own first turn fails.
 `mob/turn_start` answers the run result only: a member's build reports on the
 member's event stream.
 

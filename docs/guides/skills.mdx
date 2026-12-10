@@ -903,24 +903,26 @@ answers of one turn. An answer without it is the run result as it was before
 0.9.23.
 
 Which answers carry it: the answering turn is the first turn after the build
-that ends with a run result. Every answer whose request that turn applied
-carries the list, and no later turn's answer does. A turn that ends in an
-error, a pending callback or an interrupt has no run result to carry the list
-and does not use it up: the next turn that ends with a result carries it.
+that ends with a run result. Every answer whose request that turn applied at
+its start carries the list, and no later turn's answer does. A turn that ends
+in an error, a pending callback or an interrupt has no run result to carry the
+list and does not use it up: the next turn that ends with a result carries it.
 The list is read by runtime input id where the surface has one, so two
 requests applied by one turn both read it and the answer does not depend on
 when it is written: JSON-RPC, REST and the CLI read it so. Two answers read
-it without an id, as the list until a later turn starts: MCP's `meerkat_run`
-and `meerkat_resume`, which run their turn directly, and the JSON-RPC
-`keep_alive` create, which answers when its session is built. The events are
-given once, to the first turn that starts.
+it without an id: MCP's `meerkat_run` and `meerkat_resume`, which run their
+turn directly and read the list until a later turn starts, and the JSON-RPC
+`keep_alive` create, which answers when its session is built. That create's
+answer stands in the answering turn's place: once it has named the skills, no
+turn's answer names them again, also when the create's own first turn fails.
+The events are given once, to the first turn that starts.
 
 | Surface | Where a caller reads it |
 |---------|-------------------------|
 | JSON-RPC `session/create`, `turn/start` | The `session/event` notifications of the first turn. A request that sent `"session_events": false` reads `skill_resolution_failures` in its answer instead. |
 | REST `POST /sessions`, `POST /sessions/{id}/messages` | `skill_resolution_failures` in the answer. |
-| MCP `meerkat_run`, `meerkat_resume` | The event notifications of a call with `stream: true`. Any other call reads `skill_resolution_failures` in the tool answer. |
-| `rkat run`, `rkat resume` | One warning line on stderr for each skill; with `--stream` it is the stream's own line. With `--output json` the answer carries `skill_resolution_failures` and no line is printed. |
+| MCP `meerkat_run`, `meerkat_resume` | The event notifications of a call that asked for `stream` on a transport that can deliver them. Any other call reads `skill_resolution_failures` in the tool answer. |
+| `rkat run`, `rkat resume` | One line on stderr for each skill: the stream's own line for a run that streams, a warning line after a run that does not (see [the CLI reference](/cli/commands)). With `--output json` the answer carries `skill_resolution_failures`, with or without `--stream`, and the warning line is not printed. |
 | Python and TypeScript SDK | `RunResult.skill_resolution_failures` and `RunResult.skillResolutionFailures`, whichever way the call was made. |
 | Mob members | The member's event stream only. No spawn answer, tool answer or `mob/turn_start` answer names it. A member placed on a member host is built the same way since 0.9.23: its launch does not fail on a skill that host cannot resolve, and the event is in the member's event log on that host from the launch on, where the mob's supervisor reads the member's events. |
 

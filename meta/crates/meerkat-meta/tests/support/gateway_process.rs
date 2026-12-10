@@ -340,6 +340,10 @@ pub enum HostToolsDoor {
     /// The host's agent customizer
     /// (`callback/agent_customizer/customize_build`).
     AgentCustomizer,
+    /// A host's agent customizer that answers every build of a member with
+    /// an error: it never gives its tools, so the gateway never publishes
+    /// them to a member.
+    RefusingAgentCustomizer,
 }
 
 /// The tools a launch's host gives each of its members, and what it answers
@@ -502,7 +506,9 @@ impl Gateway {
         });
         match door {
             Some(HostToolsDoor::SessionBuilder) => params["has_session_builder"] = json!(true),
-            Some(HostToolsDoor::AgentCustomizer) => params["has_agent_customizer"] = json!(true),
+            Some(HostToolsDoor::AgentCustomizer | HostToolsDoor::RefusingAgentCustomizer) => {
+                params["has_agent_customizer"] = json!(true);
+            }
             None => {}
         }
         let response = gateway.request("meta/init", params, INIT_TIMEOUT);
@@ -643,8 +649,23 @@ impl Gateway {
             match method {
                 "callback/build_agent" => match host_tools.door {
                     HostToolsDoor::SessionBuilder => json!({ "tools": host_tools.tools }),
-                    HostToolsDoor::AgentCustomizer => json!({}),
+                    HostToolsDoor::AgentCustomizer | HostToolsDoor::RefusingAgentCustomizer => {
+                        json!({})
+                    }
                 },
+                "callback/agent_customizer/customize_build"
+                    if host_tools.door == HostToolsDoor::RefusingAgentCustomizer =>
+                {
+                    self.send(&json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": {
+                            "code": -32000,
+                            "message": "the host's customizer gives no tools yet",
+                        },
+                    }));
+                    return;
+                }
                 "callback/agent_customizer/customize_build" => {
                     let mut draft = message["params"]["draft"].clone();
                     if host_tools.door == HostToolsDoor::AgentCustomizer {

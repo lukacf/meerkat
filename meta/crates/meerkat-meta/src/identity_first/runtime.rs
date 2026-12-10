@@ -6148,23 +6148,47 @@ impl IdentityRuntime {
                     .await;
             }
             let member_id = crate::member_comms_id::mob_member_id(identity.as_str());
-            if let Err(error) = bridge
+            match bridge
                 .release_member_run_starts_for_published_tools(&member_id)
                 .await
             {
-                let reason = format!("customizer tools published, but {error}");
-                tracing::error!(
-                    %identity,
-                    %reason,
-                    "the member stays held: it starts no run until the hold is released"
-                );
-                self.record_customizer_failure(
-                    identity,
-                    CustomizerToolsPending {
-                        reason,
-                        artifact_refusal: None,
-                    },
-                );
+                Ok(()) => {}
+                // Core judges the member's own grant gate at this release:
+                // the build it held came before these tools, so the gate's
+                // tool names were left to it. A name that nothing provides
+                // now, or one the member's tool policy refuses, breaks the
+                // member with the refusal its build would have given, and
+                // its run starts stay held. The tools are published: no
+                // customizer failure stands for the identity, and its
+                // status and the start's result name it broken with Core's
+                // reason.
+                Err(BridgeError::ResumeRejected {
+                    kind: ResumeRejectionKind::MemberRestoreFailed,
+                    detail,
+                    ..
+                }) => {
+                    tracing::warn!(
+                        %identity,
+                        reason = %detail,
+                        "customizer tools published, and the member's grant gate was refused at \
+                         the release of its run starts: the member is broken and stays held"
+                    );
+                }
+                Err(error) => {
+                    let reason = format!("customizer tools published, but {error}");
+                    tracing::error!(
+                        %identity,
+                        %reason,
+                        "the member stays held: it starts no run until the hold is released"
+                    );
+                    self.record_customizer_failure(
+                        identity,
+                        CustomizerToolsPending {
+                            reason,
+                            artifact_refusal: None,
+                        },
+                    );
+                }
             }
         }
     }

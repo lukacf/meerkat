@@ -278,6 +278,17 @@ impl Row {
         tools: &str,
         runtime_options: Option<Value>,
     ) -> Gateway {
+        self.launch_through(label, tools, runtime_options, self.door)
+    }
+
+    /// The same with a host that gives its tool through `door`.
+    fn launch_through(
+        &self,
+        label: &'static str,
+        tools: &str,
+        runtime_options: Option<Value>,
+        door: HostToolsDoor,
+    ) -> Gateway {
         Gateway::boot(Launch {
             label,
             state: self.state.path(),
@@ -288,7 +299,7 @@ impl Row {
             auth_config: None,
             candidate: false,
             runtime_options,
-            host_tools: Some(a_host_giving_the_tool(self.door)),
+            host_tools: Some(a_host_giving_the_tool(door)),
         })
     }
 
@@ -502,6 +513,68 @@ fn a_member_with_a_gated_session_builder_tool_killed_in_a_run_is_whole_at_the_ne
         HostToolsDoor::SessionBuilder,
         Ending::Killed,
     );
+}
+
+/// A host that never publishes. A member whose gate names the host's tool
+/// is in a run when its gateway is killed, and at the next start the host's
+/// customizer answers every build with an error: the gateway publishes no
+/// tool to the member and never releases its run starts. The member is held,
+/// not broken: the start names no member broken, the gate is not judged, and
+/// the run the kill interrupted does not resume, so the model is asked
+/// nothing more for it.
+#[test]
+fn a_member_whose_host_never_publishes_its_gated_tool_is_held_and_not_broken() {
+    const TURN: &str = "TURN-AT-THE-KILL";
+    let row = Row::new(HostToolsDoor::AgentCustomizer);
+
+    let mut first = row.launch("first", GATE);
+    row.a_run_in_flight(&mut first, TURN);
+    end(first, Ending::Killed);
+    let asked_before = requests_ending_on(&row.log, TURN).len();
+
+    let mut second =
+        row.launch_through("second", GATE, None, HostToolsDoor::RefusingAgentCustomizer);
+    eprintln!(
+        "ROW host never publishes, start after a kill: the start names broken {:?}; it asked its \
+         host: {:?}",
+        left_broken(&second),
+        second.callbacks()
+    );
+    assert_no_member_is_left_broken(&second);
+    let state = second.call("meta/status_identity", json!({ "identity": MEMBER }))["state"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert_ne!(state, "broken", "the member's state after the start");
+    assert!(
+        second
+            .callbacks()
+            .iter()
+            .any(|method| method == "callback/agent_customizer/customize_build"),
+        "the start asked the host's customizer for the member's tools, and was refused: {:?}",
+        second.callbacks()
+    );
+
+    // Held: nothing was published, so the member's run starts are not
+    // released and the run the kill interrupted does not resume.
+    let log = Arc::clone(&row.log);
+    let resumed = second.eventually(std::time::Duration::from_secs(5), || {
+        requests_ending_on(&log, TURN).len() > asked_before
+    });
+    eprintln!(
+        "ROW host never publishes, start after a kill: the member's state is {state}; the model \
+         was asked for the turn {} time(s) before the kill and {} after",
+        asked_before,
+        requests_ending_on(&row.log, TURN).len()
+    );
+    assert!(
+        !resumed,
+        "a member its host has published no tools to starts no run: its model is not asked for \
+         the interrupted turn again\n{}\n{}",
+        asked_so_far(&row.log),
+        second.stderr_tail()
+    );
+    second.shutdown_and_reap();
 }
 
 /// A gate that names a tool the customizer does not give refuses the member

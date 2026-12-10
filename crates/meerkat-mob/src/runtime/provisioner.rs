@@ -1939,6 +1939,24 @@ pub trait MobProvisioner: Send + Sync {
     ) -> Result<(), MobError> {
         Ok(())
     }
+    /// What the member's build under its host's `ToolsNotPublished` hold
+    /// left to the release of that hold
+    /// ([`super::member_grant_gate::HeldBuildGate`]): the tool names of its
+    /// own grant gate, which the release judges. `None` for a member whose
+    /// build left nothing: one built under no such hold, one whose own gate
+    /// names no tool, and one whose runtime this process does not host. The
+    /// default holds none.
+    #[cfg(feature = "runtime-adapter")]
+    fn held_build_gate(
+        &self,
+        _member_ref: &MemberRef,
+    ) -> Option<super::member_grant_gate::HeldBuildGate> {
+        None
+    }
+    /// Forget what [`Self::held_build_gate`] answers for the member: its
+    /// release judged it and released the hold. The default forgets nothing.
+    #[cfg(feature = "runtime-adapter")]
+    fn forget_held_build_gate(&self, _member_ref: &MemberRef) {}
     async fn hard_cancel_member(
         &self,
         member_ref: &MemberRef,
@@ -2626,6 +2644,17 @@ pub struct SessionBackend {
     // provisions, shared by its clones: each member build carries a receiver
     // for its session (see `provision_member_until_created`).
     member_session_authorities: Arc<super::member_session_authority::MemberSessionAuthorities>,
+    // What each member build this backend made under its host's
+    // `ToolsNotPublished` hold left to the release of that hold, by the
+    // build's session and shared by the backend's clones (see
+    // `HeldBuildGate`). Process-local, as the hold is: a restart builds the
+    // member again.
+    #[cfg(feature = "runtime-adapter")]
+    held_build_gates: Arc<
+        std::sync::Mutex<
+            std::collections::HashMap<SessionId, super::member_grant_gate::HeldBuildGate>,
+        >,
+    >,
     // The shared work guard of the mob actor this backend provisions for
     // (see `work_guard`), shared by its clones: every owner task this
     // backend detaches on that actor's side holds a guard from it. A backend
@@ -6778,6 +6807,8 @@ impl SessionBackend {
             member_surface_gate_routes: Default::default(),
             durable_resume: None,
             member_session_authorities: Arc::default(),
+            #[cfg(feature = "runtime-adapter")]
+            held_build_gates: Arc::default(),
             work_guards: super::work_guard::WorkGuardCounter::new(),
             work_order_host_facts: Arc::default(),
             member_work_order_tools: Arc::default(),
@@ -15202,6 +15233,43 @@ impl SessionBackend {
                 .receiver(session_id, build.external_tools.take());
             build.external_tools = Some(Arc::new(receiver));
         }
+        // A build its host holds for tools it has not published yet comes
+        // before those tools: the tool names of its own grant gate are left
+        // to the release of that hold (`HeldBuildGate`), which judges them
+        // once the host says the tools are published. The hold is read
+        // where it stands staged for the session's registration, so every
+        // build under it is covered: a wake's, a start's restore, an
+        // explicit resume's rebuild and a spawn's. A build under no such
+        // hold judges its own gate itself, and forgets what an earlier
+        // build of the session left.
+        if let Some(build) = req.create_session.build.as_mut()
+            && let Some(session_id) = build
+                .resume_session
+                .as_ref()
+                .map(|session| session.id().clone())
+        {
+            let held = backend.runtime_adapter.as_ref().is_some_and(|adapter| {
+                adapter.registration_run_start_hold_staged(
+                    &session_id,
+                    meerkat_runtime::RunStartHoldReason::ToolsNotPublished,
+                )
+            });
+            let left = held
+                .then(|| super::member_grant_gate::HeldBuildGate::leave_to_the_release(build))
+                .flatten();
+            let mut gates = backend
+                .held_build_gates
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match left {
+                Some(left) => {
+                    gates.insert(session_id, left);
+                }
+                None => {
+                    gates.remove(&session_id);
+                }
+            }
+        }
         let session_origin = req.session_origin;
         let mut requested_materialization = match session_origin {
             ProvisionSessionOrigin::Fresh => {
@@ -17240,6 +17308,29 @@ impl MobProvisioner for SessionBackend {
             adapter.unstage_registration_run_start_hold(&session_id, reason);
         }
         Ok(())
+    }
+
+    #[cfg(feature = "runtime-adapter")]
+    fn held_build_gate(
+        &self,
+        member_ref: &MemberRef,
+    ) -> Option<super::member_grant_gate::HeldBuildGate> {
+        let session_id = member_ref.bridge_session_id()?;
+        self.held_build_gates
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(session_id)
+            .cloned()
+    }
+
+    #[cfg(feature = "runtime-adapter")]
+    fn forget_held_build_gate(&self, member_ref: &MemberRef) {
+        if let Some(session_id) = member_ref.bridge_session_id() {
+            self.held_build_gates
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(session_id);
+        }
     }
 
     async fn hard_cancel_member(
@@ -21386,6 +21477,21 @@ impl MobProvisioner for MultiBackendProvisioner {
                     .await
             }
         }
+    }
+
+    // A remote member is built on its host, which holds no build of it for
+    // this mob's host: only the session backend answers.
+    #[cfg(feature = "runtime-adapter")]
+    fn held_build_gate(
+        &self,
+        member_ref: &MemberRef,
+    ) -> Option<super::member_grant_gate::HeldBuildGate> {
+        self.session.held_build_gate(member_ref)
+    }
+
+    #[cfg(feature = "runtime-adapter")]
+    fn forget_held_build_gate(&self, member_ref: &MemberRef) {
+        self.session.forget_held_build_gate(member_ref);
     }
 
     async fn hard_cancel_member(

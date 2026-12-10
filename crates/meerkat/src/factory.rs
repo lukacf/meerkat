@@ -2268,6 +2268,90 @@ pub fn wire_member_tool_grant_gate(
     }
 }
 
+/// Judge, where a host releases the run starts it held a mob member's build
+/// for, the tool names of the member's own grant gate that the build could
+/// not judge (`names`).
+///
+/// A member build its host holds until it has published the member's tools
+/// (the `ToolsNotPublished` run-start hold) comes before those tools: its
+/// own gate cannot tell a name the host is about to publish from a name that
+/// nothing will ever provide, and a build that refused for either left a
+/// member broken whose gate was right. The mob runtime therefore hands each
+/// tool name of such a build's own gate to the build as an entry the gate
+/// installs where the build mounts the tool
+/// ([`AgentBuildConfig::grant_gated_tools_where_mounted`]), which never
+/// refuses the build and gates the tool from the moment it appears, and asks
+/// here at the release, when the host says the tools are published and
+/// before the member starts a run:
+///
+/// - a name the member's live session offers nowhere (`catalog`, its tool
+///   catalog as it stands) is refused as a build refuses it:
+///   [`GrantGateBuildError::ToolNotMounted`] for a built-in tool's name,
+///   [`GrantGateBuildError::UnknownTool`] for any other. As at a build, no
+///   name is refused for that while a tool source may still provide one:
+///   a source still connecting (`catalog`, or `sources_may_follow`, which
+///   the caller answers from what the catalog does not report), and an MCP
+///   server the gate gates that may be attached later (`running`, or
+///   `sources_may_follow`). A session whose service reports no catalog
+///   (`None`) has no name refused for that either;
+/// - a name the held build's tool policy refused, which that build
+///   installed as not mounted (`running`), is refused as
+///   [`GrantGateBuildError::PolicyRefused`], whether or not the session
+///   offers it.
+///
+/// A missing name is answered before a refused one, and the first in name
+/// order, as a build answers them. The policy is judged by name, as a build
+/// judges a name it does not mount yet: a name the policy refuses only for
+/// its tool's kind of effect is not refused here, and the policy still
+/// denies every call of it.
+///
+/// # Errors
+/// The refusal, as the member's build would have given it.
+pub fn judge_held_member_grant_gate(
+    names: &BTreeSet<meerkat_core::types::ToolName>,
+    sources_may_follow: bool,
+    running: &meerkat_core::tool_grant::RunningToolGrantGate,
+    catalog: Option<&meerkat_core::ToolCatalogView>,
+) -> Result<(), GrantGateBuildError> {
+    let missing = catalog.filter(|catalog| {
+        !(sources_may_follow
+            || !catalog.pending_sources.is_empty()
+            || running.gate.gates_unconfigured_servers)
+    });
+    if let Some(catalog) = missing {
+        let offered: std::collections::HashSet<&str> = catalog
+            .entries
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect();
+        let vocabulary: std::collections::HashSet<&str> = builtin_tool_vocabulary()
+            .into_iter()
+            .flat_map(|(_, names)| names)
+            .collect();
+        // A name the held build's policy refused is the policy's to answer
+        // below, whether or not the session offers it.
+        if let Some(name) = names.iter().find(|name| {
+            !offered.contains(name.as_str()) && !running.gate.not_mounted_names.contains(*name)
+        }) {
+            let tool = name.to_string();
+            return Err(if vocabulary.contains(name.as_str()) {
+                GrantGateBuildError::ToolNotMounted { tool }
+            } else {
+                GrantGateBuildError::UnknownTool { tool }
+            });
+        }
+    }
+    match names
+        .iter()
+        .find(|name| running.gate.not_mounted_names.contains(*name))
+    {
+        Some(name) => Err(GrantGateBuildError::PolicyRefused {
+            tool: name.to_string(),
+        }),
+        None => Ok(()),
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::panic)]
 mod member_grant_answer_tests {
@@ -2277,6 +2361,187 @@ mod member_grant_answer_tests {
         GrantGatedTools, InstalledToolGrantGate, RunningToolGrantGate, ToolGrantTarget,
     };
     use meerkat_core::types::ToolName;
+
+    /// The gate a held member build runs: `gated` are the names it gates,
+    /// `not_mounted` the names it ignored.
+    fn held_running(gated: &[&str], not_mounted: &[&str]) -> RunningToolGrantGate {
+        let names = |names: &[&str]| names.iter().copied().map(ToolName::from).collect();
+        RunningToolGrantGate {
+            gate: InstalledToolGrantGate {
+                gated: names(gated),
+                gated_servers: BTreeSet::new(),
+                gates_unconfigured_servers: false,
+                ungated_servers: BTreeSet::new(),
+                not_mounted_names: names(not_mounted),
+            },
+            open: BTreeSet::new(),
+            attached_servers: BTreeSet::new(),
+        }
+    }
+
+    /// A live session's tool catalog that offers `offered`, with `pending`
+    /// sources still connecting.
+    fn held_catalog(offered: &[&str], pending: &[&str]) -> meerkat_core::ToolCatalogView {
+        meerkat_core::ToolCatalogView {
+            mode: meerkat_core::ToolCatalogMode::Inline,
+            exact_catalog: true,
+            pending_sources: pending.iter().map(ToString::to_string).collect(),
+            staged_changes_pending: false,
+            entries: offered
+                .iter()
+                .map(|name| meerkat_core::ToolCatalogViewEntry {
+                    name: ToolName::from(*name),
+                    plane: meerkat_core::ToolPlaneClass::Session,
+                    deferred_eligibility: meerkat_core::ToolCatalogDeferredEligibility::InlineOnly,
+                    callability: meerkat_core::ToolCallability::Callable,
+                    visibility: meerkat_core::ToolCatalogVisibility::Hidden,
+                })
+                .collect(),
+        }
+    }
+
+    fn held_names(names: &[&str]) -> BTreeSet<ToolName> {
+        names.iter().copied().map(ToolName::from).collect()
+    }
+
+    /// The release of a held member build judges the tool names its own
+    /// gate left to it as a build judges them. A name the member's live
+    /// session offers stands. A name nothing offers is refused: as unknown
+    /// when no tool source provides it, as not mounted when it is a built-in
+    /// tool's, and the first such name in name order is answered.
+    #[test]
+    fn a_release_refuses_a_held_gate_name_that_nothing_provides() {
+        let running = held_running(&["notes_lookup", "notes_lookups", "shell"], &[]);
+        let catalog = held_catalog(&["notes_lookup", "read_file"], &[]);
+        assert_eq!(
+            judge_held_member_grant_gate(
+                &held_names(&["notes_lookup"]),
+                false,
+                &running,
+                Some(&catalog)
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            judge_held_member_grant_gate(
+                &held_names(&["notes_lookup", "notes_lookups"]),
+                false,
+                &running,
+                Some(&catalog)
+            ),
+            Err(GrantGateBuildError::UnknownTool {
+                tool: "notes_lookups".to_string()
+            })
+        );
+        assert_eq!(
+            judge_held_member_grant_gate(&held_names(&["shell"]), false, &running, Some(&catalog)),
+            Err(GrantGateBuildError::ToolNotMounted {
+                tool: "shell".to_string()
+            })
+        );
+        assert_eq!(
+            judge_held_member_grant_gate(
+                &held_names(&["zz_missing", "aa_missing"]),
+                false,
+                &running,
+                Some(&catalog)
+            ),
+            Err(GrantGateBuildError::UnknownTool {
+                tool: "aa_missing".to_string()
+            }),
+            "the first missing name in name order is answered"
+        );
+    }
+
+    /// As at a build, no held gate name is refused for being offered nowhere
+    /// while a tool source may still provide one: a source the caller knows
+    /// may follow, a source the catalog reports still connecting, the gate's
+    /// unconfigured-servers mode, and a session whose service reports no
+    /// catalog.
+    #[test]
+    fn a_release_refuses_no_missing_name_while_a_tool_source_may_follow() {
+        let names = held_names(&["notes_lookups"]);
+        let running = held_running(&["notes_lookups"], &[]);
+        let catalog = held_catalog(&["read_file"], &[]);
+        assert!(
+            judge_held_member_grant_gate(&names, false, &running, Some(&catalog)).is_err(),
+            "the control: with no source to follow the name is refused"
+        );
+        assert_eq!(
+            judge_held_member_grant_gate(&names, true, &running, Some(&catalog)),
+            Ok(()),
+            "a source the caller knows may follow"
+        );
+        assert_eq!(
+            judge_held_member_grant_gate(
+                &names,
+                false,
+                &running,
+                Some(&held_catalog(&["read_file"], &["tickets"]))
+            ),
+            Ok(()),
+            "a source the catalog reports still connecting"
+        );
+        let mut mode = held_running(&["notes_lookups"], &[]);
+        mode.gate.gates_unconfigured_servers = true;
+        assert_eq!(
+            judge_held_member_grant_gate(&names, false, &mode, Some(&catalog)),
+            Ok(()),
+            "the gate's unconfigured-servers mode"
+        );
+        assert_eq!(
+            judge_held_member_grant_gate(&names, false, &running, None),
+            Ok(()),
+            "a session whose service reports no catalog"
+        );
+    }
+
+    /// A held gate name the held build's tool policy refused, which that
+    /// build installed as not mounted, is refused at the release as the
+    /// policy's refusal, whether or not a tool source may follow and whether
+    /// or not the session offers the name. A missing name is answered before
+    /// a refused one.
+    #[test]
+    fn a_release_refuses_a_held_gate_name_the_tool_policy_refused() {
+        let running = held_running(&["notes_lookup"], &["notes_delete"]);
+        let catalog = held_catalog(&["notes_lookup", "notes_delete"], &[]);
+        let refused = Err(GrantGateBuildError::PolicyRefused {
+            tool: "notes_delete".to_string(),
+        });
+        let names = held_names(&["notes_delete", "notes_lookup"]);
+        assert_eq!(
+            judge_held_member_grant_gate(&names, false, &running, Some(&catalog)),
+            refused
+        );
+        assert_eq!(
+            judge_held_member_grant_gate(&names, true, &running, None),
+            refused,
+            "the policy's refusal does not wait for a tool source"
+        );
+        assert_eq!(
+            judge_held_member_grant_gate(
+                &held_names(&["notes_delete"]),
+                false,
+                &running,
+                Some(&held_catalog(&["notes_lookup"], &[]))
+            ),
+            refused,
+            "a refused name the session does not offer is the policy's refusal, not a missing \
+             name"
+        );
+        assert_eq!(
+            judge_held_member_grant_gate(
+                &held_names(&["notes_delete", "notes_lookups"]),
+                false,
+                &running,
+                Some(&catalog)
+            ),
+            Err(GrantGateBuildError::UnknownTool {
+                tool: "notes_lookups".to_string()
+            }),
+            "a missing name is answered before a refused one"
+        );
+    }
 
     /// An identity grant applies now when the member's running build gates
     /// its target, except a gated MCP server the member's build configures

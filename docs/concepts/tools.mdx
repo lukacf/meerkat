@@ -280,6 +280,14 @@ and confinement all still apply to every call it opens.
   from the moment it appears, a role family is gated where the member mounts
   it, and a role family the member does not mount (its switch off, or a spawn
   disabled it) or a role name the build's tool policy refuses is ignored. A
+  member build that its host holds until it has published the member's tools
+  (the host's build preparer answers `HoldUntilReleased`) comes before those
+  tools, so it does not judge the tool names of the member's own gate: each
+  is gated from the moment it appears, and the release of the hold
+  (`MobHandle::release_member_run_starts`) judges them as a build does, before
+  the member starts a run. A name that nothing provides then, or one the
+  build's tool policy refused, leaves the member broken with the gate's
+  refusal and held, and the release answers that refusal. A
   live member keeps the gate its build installed until its next build. A
   member whose own gate or role gate names anything cannot be placed on
   another host.

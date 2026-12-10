@@ -60,6 +60,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   and the transcript. A reason the Console does not know still shows the row
   and the skill.
 
+### Known issues
+
+- Since 0.9.15 by the code, and run on 0.9.21 and on 0.9.22 (its published
+  gateway included): the start that follows a kill of the gateway process
+  leaves a member broken when the member's own profile puts an identity
+  tool behind a grant and the member was in a run when the process was
+  killed. Such a profile names, as a tool of its `tools.grant_gated`, one
+  of `identity_create`, `identity_update`, `identity_archive`,
+  `identity_unarchive`, `identity_remove`, `identity_list`, `identity_get`
+  and `identity_directory`. A model turn is enough for the run: no tool
+  call need be in flight. The start names the member in `broken_members`
+  (the result of `meta/init`, and `meta/status`), `meta/status_identity`
+  gives its state as `broken`, and the start's warning that it left members
+  broken counts and names it, without the reason. The member's `error`
+  reads `failed to restore durable session '<id>': session error: agent
+  error: scoped tool grant gate refused: 'identity_archive' is
+  grant-gated, ...`, with a gated identity tool as the name. While that
+  process runs, `meta/send` to the member is refused with the same text. To
+  bring the member back, stop the gateway normally (`meta/shutdown`) and
+  start it again. That start lists no broken member and resumes the run the
+  member was in, with nothing sent to the member. Start it within fifteen
+  minutes of the stop, the time a normal stop keeps a turn for: a later
+  start was not run for this case. Do not reload the member before the
+  stop: `meta/reload_member` is refused with the same text and ends the
+  run, and the start after the stop then builds the member at its next
+  message and resumes nothing. Do not retire, respawn or reset the member
+  either. A member without a grant gate is not affected, and neither is a
+  start that follows a normal stop. The 0.9.22 notes do not name this. The
+  repair is planned.
+
 ## [0.9.22] - 2026-12-10
 
 ### Breaking
@@ -2897,10 +2927,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     it, and without it none of them starts.
   - The first start after the upgrade finds no records, since an earlier
     release's stdio gateway wrote none. It stops nothing, and a command
-    that was in flight when the earlier release was killed is run again at
-    that start, as before. From then on a start after a kill stops what the
-    killed gateway's members left running, with SIGKILL and no earlier
-    signal: nothing may rely on such a process outliving its gateway.
+    that was in flight when the earlier release was killed is run again
+    when its member's run is resumed, as before. That is this start for a
+    member this start builds. For a member this start leaves broken (a
+    known issue found after this release: a member that puts an identity
+    tool behind a grant and was in a run at the kill), it is the start that
+    builds the member, after a normal stop. From then on a start after a
+    kill stops what the killed gateway's members left running, with SIGKILL
+    and no earlier signal: nothing may rely on such a process outliving its
+    gateway.
   - A member's agent is not built while one of that member's records cannot
     be settled. An image or a platform can cause three of the cases: a
     kernel or a seccomp profile without `pidfd_open` (Linux before 5.3), a

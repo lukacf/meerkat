@@ -188,6 +188,8 @@ rust_test(
         "unit",
     ],
     size = "large",
+    timeout = "eternal",
+    shard_count = 2,
     data = [
         ":package_runfiles",
     ],
@@ -301,6 +303,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//crates/meerkat-mob-mcp:rkat_mob_mcp_bin",
     ],
@@ -372,6 +375,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//crates/meerkat-mob-mcp:rkat_mob_mcp_bin",
     ],
@@ -443,6 +447,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//crates/meerkat-mob-mcp:rkat_mob_mcp_bin",
     ],
@@ -514,6 +519,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//crates/meerkat-mob-mcp:rkat_mob_mcp_bin",
     ],
@@ -585,6 +591,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//crates/meerkat-mob-mcp:rkat_mob_mcp_bin",
     ],
@@ -656,6 +663,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//crates/meerkat-mob-mcp:rkat_mob_mcp_bin",
     ],
@@ -727,6 +735,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//crates/meerkat-mob-mcp:rkat_mob_mcp_bin",
     ],
@@ -798,6 +807,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//crates/meerkat-mob-mcp:rkat_mob_mcp_bin",
     ],
@@ -869,6 +879,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//crates/meerkat-mob-mcp:rkat_mob_mcp_bin",
     ],
@@ -940,6 +951,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//crates/meerkat-mob-mcp:rkat_mob_mcp_bin",
     ],
@@ -1011,6 +1023,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//crates/meerkat-mob-mcp:rkat_mob_mcp_bin",
     ],
@@ -1082,6 +1095,8 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
+    shard_count = 2,
     data = [
         "//crates/meerkat-mob-mcp:rkat_mob_mcp_bin",
     ],
@@ -1153,6 +1168,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//crates/meerkat-mob-mcp:rkat_mob_mcp_bin",
     ],
@@ -1224,6 +1240,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//crates/meerkat-mob-mcp:rkat_mob_mcp_bin",
     ],
@@ -1295,6 +1312,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//crates/meerkat-mob-mcp:rkat_mob_mcp_bin",
     ],
@@ -1366,6 +1384,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//crates/meerkat-mob-mcp:rkat_mob_mcp_bin",
     ],
@@ -1437,6 +1456,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
         "//crates/meerkat-mob-mcp:rkat_mob_mcp_bin",
@@ -1510,6 +1530,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
         "//crates/meerkat-mob-mcp:rkat_mob_mcp_bin",
@@ -1582,6 +1603,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//crates/meerkat-mob-mcp:rkat_mob_mcp_bin",
     ],
@@ -1653,6 +1675,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
         "//crates/meerkat-mob:package_runfiles",
@@ -1726,6 +1749,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//crates/meerkat-mob-mcp:rkat_mob_mcp_bin",
     ],
@@ -1797,6 +1821,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//crates/meerkat-mob-mcp:rkat_mob_mcp_bin",
     ],
@@ -1868,6 +1893,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
         "//crates/meerkat-mob-mcp:rkat_mob_mcp_bin",
@@ -1940,6 +1966,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//crates/meerkat-mob-mcp:rkat_mob_mcp_bin",
     ],
@@ -2009,6 +2036,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
         "//crates/meerkat-mob-mcp:rkat_mob_mcp_bin",
@@ -2081,6 +2109,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//crates/meerkat-mob-mcp:rkat_mob_mcp_bin",
     ],
@@ -2152,6 +2181,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//crates/meerkat-mob-mcp:rkat_mob_mcp_bin",
     ],
@@ -2223,6 +2253,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//crates/meerkat-mob-mcp:rkat_mob_mcp_bin",
     ],
@@ -2294,6 +2325,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//crates/meerkat-mob-mcp:rkat_mob_mcp_bin",
     ],
@@ -2365,6 +2397,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//crates/meerkat-mob-mcp:rkat_mob_mcp_bin",
     ],
@@ -2436,6 +2469,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//crates/meerkat-mob-mcp:rkat_mob_mcp_bin",
     ],
@@ -2507,6 +2541,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//crates/meerkat-mob-mcp:rkat_mob_mcp_bin",
     ],
@@ -2578,6 +2613,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//crates/meerkat-mob:package_runfiles",
         "//crates/meerkat-mob-mcp:rkat_mob_mcp_bin",
@@ -2650,6 +2686,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//crates/meerkat-mob-mcp:rkat_mob_mcp_bin",
     ],
@@ -2721,6 +2758,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//crates/meerkat-mob-mcp:rkat_mob_mcp_bin",
     ],

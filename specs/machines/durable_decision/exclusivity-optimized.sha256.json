@@ -1,0 +1,4035 @@
+{
+  "version": 1,
+  "schema": "DurableDecisionMachine",
+  "ci": {
+    "requested_profile": "ci",
+    "admission_profile": "ci",
+    "disposition": "optimized",
+    "model_sha256": "8e95c73aa919e743b5367f4dd0688600c584a4b052c623fcabd6d99eb3ef0849",
+    "config_sha256": "ad0794e4557b0f9af76a5670fae249d2578f6f58ac356aa6d56efc8d6d7e02f3",
+    "incoming_companion_sha256": "25527e8af268a506c7689a7108935479292c429268c566c3c8790761636e3393",
+    "output_companion_sha256": "62c988dbe4c0ad431dce7073ff3a2c1b9048d950beefb85f4f24dd96ea9a8b0c",
+    "admitted_transitions": {
+      "AuthorizeExecution": [
+        "StringValues",
+        "DecisionDigestValues",
+        "BOOLEAN",
+        "0..2"
+      ],
+      "AuthorizeExecutionAtDeadline": [
+        "StringValues",
+        "DecisionDigestValues",
+        "BOOLEAN",
+        "0..2"
+      ],
+      "AuthorizeExecutionRefusedApproverRevoked": [
+        "StringValues",
+        "DecisionDigestValues",
+        "BOOLEAN",
+        "0..2"
+      ],
+      "AuthorizeExecutionRefusedBinding": [
+        "StringValues",
+        "DecisionDigestValues",
+        "BOOLEAN",
+        "0..2"
+      ],
+      "AuthorizeExecutionRefusedNotApprovedExecuted": [
+        "StringValues",
+        "DecisionDigestValues",
+        "BOOLEAN",
+        "0..2"
+      ],
+      "AuthorizeExecutionRefusedNotApprovedExecutionRefused": [
+        "StringValues",
+        "DecisionDigestValues",
+        "BOOLEAN",
+        "0..2"
+      ],
+      "AuthorizeExecutionRefusedNotApprovedExpired": [
+        "StringValues",
+        "DecisionDigestValues",
+        "BOOLEAN",
+        "0..2"
+      ],
+      "AuthorizeExecutionRefusedNotApprovedOpen": [
+        "StringValues",
+        "DecisionDigestValues",
+        "BOOLEAN",
+        "0..2"
+      ],
+      "AuthorizeExecutionRefusedNotApprovedRejected": [
+        "StringValues",
+        "DecisionDigestValues",
+        "BOOLEAN",
+        "0..2"
+      ],
+      "AuthorizeExecutionRefusedNotApprovedWithdrawn": [
+        "StringValues",
+        "DecisionDigestValues",
+        "BOOLEAN",
+        "0..2"
+      ],
+      "AuthorizeExecutionRefusedRevokedSettlementOwed": [
+        "StringValues",
+        "DecisionDigestValues",
+        "BOOLEAN",
+        "0..2"
+      ],
+      "AuthorizeExecutionRefusedSettlementOwed": [
+        "StringValues",
+        "DecisionDigestValues",
+        "BOOLEAN",
+        "0..2"
+      ],
+      "CloseRefusedNotApprovedExecuted": [
+        "0..2"
+      ],
+      "CloseRefusedNotApprovedExecutionRefused": [
+        "0..2"
+      ],
+      "CloseRefusedNotApprovedExpired": [
+        "0..2"
+      ],
+      "CloseRefusedNotApprovedOpen": [
+        "0..2"
+      ],
+      "CloseRefusedNotApprovedRejected": [
+        "0..2"
+      ],
+      "CloseRefusedNotApprovedWithdrawn": [
+        "0..2"
+      ],
+      "ExpireSettledExecuted": [
+        "0..2"
+      ],
+      "ExpireSettledExecutionRefused": [
+        "0..2"
+      ],
+      "ExpireSettledExpired": [
+        "0..2"
+      ],
+      "ExpireSettledRejected": [
+        "0..2"
+      ],
+      "ExpireSettledWithdrawn": [
+        "0..2"
+      ],
+      "HoldConflictApproved": [
+        "StringValues",
+        "0..2",
+        "0..2",
+        "DecisionDigestValues",
+        "StringValues",
+        "DecisionDigestValues",
+        "DecisionPartyValues",
+        "DecisionPartyValues",
+        "OptionDecisionPartyValues",
+        "BOOLEAN"
+      ],
+      "HoldConflictExecuted": [
+        "StringValues",
+        "0..2",
+        "0..2",
+        "DecisionDigestValues",
+        "StringValues",
+        "DecisionDigestValues",
+        "DecisionPartyValues",
+        "DecisionPartyValues",
+        "OptionDecisionPartyValues",
+        "BOOLEAN"
+      ],
+      "HoldConflictExecutionRefused": [
+        "StringValues",
+        "0..2",
+        "0..2",
+        "DecisionDigestValues",
+        "StringValues",
+        "DecisionDigestValues",
+        "DecisionPartyValues",
+        "DecisionPartyValues",
+        "OptionDecisionPartyValues",
+        "BOOLEAN"
+      ],
+      "HoldConflictExpired": [
+        "StringValues",
+        "0..2",
+        "0..2",
+        "DecisionDigestValues",
+        "StringValues",
+        "DecisionDigestValues",
+        "DecisionPartyValues",
+        "DecisionPartyValues",
+        "OptionDecisionPartyValues",
+        "BOOLEAN"
+      ],
+      "HoldConflictOpen": [
+        "StringValues",
+        "0..2",
+        "0..2",
+        "DecisionDigestValues",
+        "StringValues",
+        "DecisionDigestValues",
+        "DecisionPartyValues",
+        "DecisionPartyValues",
+        "OptionDecisionPartyValues",
+        "BOOLEAN"
+      ],
+      "HoldConflictRejected": [
+        "StringValues",
+        "0..2",
+        "0..2",
+        "DecisionDigestValues",
+        "StringValues",
+        "DecisionDigestValues",
+        "DecisionPartyValues",
+        "DecisionPartyValues",
+        "OptionDecisionPartyValues",
+        "BOOLEAN"
+      ],
+      "HoldConflictWithdrawn": [
+        "StringValues",
+        "0..2",
+        "0..2",
+        "DecisionDigestValues",
+        "StringValues",
+        "DecisionDigestValues",
+        "DecisionPartyValues",
+        "DecisionPartyValues",
+        "OptionDecisionPartyValues",
+        "BOOLEAN"
+      ],
+      "HoldHuman": [
+        "StringValues",
+        "0..2",
+        "0..2",
+        "DecisionDigestValues",
+        "StringValues",
+        "DecisionDigestValues",
+        "DecisionPartyValues",
+        "DecisionPartyValues",
+        "OptionDecisionPartyValues",
+        "BOOLEAN"
+      ],
+      "HoldRefusedSelfReview": [
+        "StringValues",
+        "0..2",
+        "0..2",
+        "DecisionDigestValues",
+        "StringValues",
+        "DecisionDigestValues",
+        "DecisionPartyValues",
+        "DecisionPartyValues",
+        "OptionDecisionPartyValues",
+        "BOOLEAN"
+      ],
+      "HoldRefusedWindow": [
+        "StringValues",
+        "0..2",
+        "0..2",
+        "DecisionDigestValues",
+        "StringValues",
+        "DecisionDigestValues",
+        "DecisionPartyValues",
+        "DecisionPartyValues",
+        "OptionDecisionPartyValues",
+        "BOOLEAN"
+      ],
+      "HoldReplayedApproved": [
+        "StringValues",
+        "0..2",
+        "0..2",
+        "DecisionDigestValues",
+        "StringValues",
+        "DecisionDigestValues",
+        "DecisionPartyValues",
+        "DecisionPartyValues",
+        "OptionDecisionPartyValues",
+        "BOOLEAN"
+      ],
+      "HoldReplayedExecuted": [
+        "StringValues",
+        "0..2",
+        "0..2",
+        "DecisionDigestValues",
+        "StringValues",
+        "DecisionDigestValues",
+        "DecisionPartyValues",
+        "DecisionPartyValues",
+        "OptionDecisionPartyValues",
+        "BOOLEAN"
+      ],
+      "HoldReplayedExecutionRefused": [
+        "StringValues",
+        "0..2",
+        "0..2",
+        "DecisionDigestValues",
+        "StringValues",
+        "DecisionDigestValues",
+        "DecisionPartyValues",
+        "DecisionPartyValues",
+        "OptionDecisionPartyValues",
+        "BOOLEAN"
+      ],
+      "HoldReplayedExpired": [
+        "StringValues",
+        "0..2",
+        "0..2",
+        "DecisionDigestValues",
+        "StringValues",
+        "DecisionDigestValues",
+        "DecisionPartyValues",
+        "DecisionPartyValues",
+        "OptionDecisionPartyValues",
+        "BOOLEAN"
+      ],
+      "HoldReplayedOpen": [
+        "StringValues",
+        "0..2",
+        "0..2",
+        "DecisionDigestValues",
+        "StringValues",
+        "DecisionDigestValues",
+        "DecisionPartyValues",
+        "DecisionPartyValues",
+        "OptionDecisionPartyValues",
+        "BOOLEAN"
+      ],
+      "HoldReplayedRejected": [
+        "StringValues",
+        "0..2",
+        "0..2",
+        "DecisionDigestValues",
+        "StringValues",
+        "DecisionDigestValues",
+        "DecisionPartyValues",
+        "DecisionPartyValues",
+        "OptionDecisionPartyValues",
+        "BOOLEAN"
+      ],
+      "HoldReplayedWithdrawn": [
+        "StringValues",
+        "0..2",
+        "0..2",
+        "DecisionDigestValues",
+        "StringValues",
+        "DecisionDigestValues",
+        "DecisionPartyValues",
+        "DecisionPartyValues",
+        "OptionDecisionPartyValues",
+        "BOOLEAN"
+      ],
+      "HoldReview": [
+        "StringValues",
+        "0..2",
+        "0..2",
+        "DecisionDigestValues",
+        "StringValues",
+        "DecisionDigestValues",
+        "DecisionPartyValues",
+        "DecisionPartyValues",
+        "OptionDecisionPartyValues",
+        "BOOLEAN"
+      ],
+      "PresentAtDeadline": [
+        "DecisionPartyValues",
+        "DecisionDigestValues",
+        "BOOLEAN",
+        "OptionDecisionDigestValues",
+        "0..2",
+        "0..2"
+      ],
+      "PresentRefusedIncomplete": [
+        "DecisionPartyValues",
+        "DecisionDigestValues",
+        "BOOLEAN",
+        "OptionDecisionDigestValues",
+        "0..2",
+        "0..2"
+      ],
+      "PresentRefusedNotOpenApproved": [
+        "DecisionPartyValues",
+        "DecisionDigestValues",
+        "BOOLEAN",
+        "OptionDecisionDigestValues",
+        "0..2",
+        "0..2"
+      ],
+      "PresentRefusedNotOpenExecuted": [
+        "DecisionPartyValues",
+        "DecisionDigestValues",
+        "BOOLEAN",
+        "OptionDecisionDigestValues",
+        "0..2",
+        "0..2"
+      ],
+      "PresentRefusedNotOpenExecutionRefused": [
+        "DecisionPartyValues",
+        "DecisionDigestValues",
+        "BOOLEAN",
+        "OptionDecisionDigestValues",
+        "0..2",
+        "0..2"
+      ],
+      "PresentRefusedNotOpenExpired": [
+        "DecisionPartyValues",
+        "DecisionDigestValues",
+        "BOOLEAN",
+        "OptionDecisionDigestValues",
+        "0..2",
+        "0..2"
+      ],
+      "PresentRefusedNotOpenRejected": [
+        "DecisionPartyValues",
+        "DecisionDigestValues",
+        "BOOLEAN",
+        "OptionDecisionDigestValues",
+        "0..2",
+        "0..2"
+      ],
+      "PresentRefusedNotOpenWithdrawn": [
+        "DecisionPartyValues",
+        "DecisionDigestValues",
+        "BOOLEAN",
+        "OptionDecisionDigestValues",
+        "0..2",
+        "0..2"
+      ],
+      "PresentRefusedSubjectChanged": [
+        "DecisionPartyValues",
+        "DecisionDigestValues",
+        "BOOLEAN",
+        "OptionDecisionDigestValues",
+        "0..2",
+        "0..2"
+      ],
+      "PresentRefusedUntimed": [
+        "DecisionPartyValues",
+        "DecisionDigestValues",
+        "BOOLEAN",
+        "OptionDecisionDigestValues",
+        "0..2",
+        "0..2"
+      ],
+      "PresentRefusedWrongApproverAudience": [
+        "DecisionPartyValues",
+        "DecisionDigestValues",
+        "BOOLEAN",
+        "OptionDecisionDigestValues",
+        "0..2",
+        "0..2"
+      ],
+      "PresentRefusedWrongReviewerAudience": [
+        "DecisionPartyValues",
+        "DecisionDigestValues",
+        "BOOLEAN",
+        "OptionDecisionDigestValues",
+        "0..2",
+        "0..2"
+      ],
+      "PresentToApprover": [
+        "DecisionPartyValues",
+        "DecisionDigestValues",
+        "BOOLEAN",
+        "OptionDecisionDigestValues",
+        "0..2",
+        "0..2"
+      ],
+      "PresentToReviewer": [
+        "DecisionPartyValues",
+        "DecisionDigestValues",
+        "BOOLEAN",
+        "OptionDecisionDigestValues",
+        "0..2",
+        "0..2"
+      ],
+      "RecordExecuted": [
+        "StringValues",
+        "DecisionDigestValues",
+        "0..2"
+      ],
+      "RecordExecutedRefusedBinding": [
+        "StringValues",
+        "DecisionDigestValues",
+        "0..2"
+      ],
+      "RecordExecutedRefusedNotApprovedExecutionRefused": [
+        "StringValues",
+        "DecisionDigestValues",
+        "0..2"
+      ],
+      "RecordExecutedRefusedNotApprovedExpired": [
+        "StringValues",
+        "DecisionDigestValues",
+        "0..2"
+      ],
+      "RecordExecutedRefusedNotApprovedOpen": [
+        "StringValues",
+        "DecisionDigestValues",
+        "0..2"
+      ],
+      "RecordExecutedRefusedNotApprovedRejected": [
+        "StringValues",
+        "DecisionDigestValues",
+        "0..2"
+      ],
+      "RecordExecutedRefusedNotApprovedWithdrawn": [
+        "StringValues",
+        "DecisionDigestValues",
+        "0..2"
+      ],
+      "RecordExecutedRefusedNotAuthorized": [
+        "StringValues",
+        "DecisionDigestValues",
+        "0..2"
+      ],
+      "RecordExecutedReplayRefusedBinding": [
+        "StringValues",
+        "DecisionDigestValues",
+        "0..2"
+      ],
+      "RecordExecutedReplayed": [
+        "StringValues",
+        "DecisionDigestValues",
+        "0..2"
+      ],
+      "ReleaseExecution": [
+        "0..2"
+      ],
+      "ReleaseExecutionAtDeadline": [
+        "0..2"
+      ],
+      "ReleaseExecutionRefusedNotApprovedExecuted": [
+        "0..2"
+      ],
+      "ReleaseExecutionRefusedNotApprovedExecutionRefused": [
+        "0..2"
+      ],
+      "ReleaseExecutionRefusedNotApprovedExpired": [
+        "0..2"
+      ],
+      "ReleaseExecutionRefusedNotApprovedOpen": [
+        "0..2"
+      ],
+      "ReleaseExecutionRefusedNotApprovedRejected": [
+        "0..2"
+      ],
+      "ReleaseExecutionRefusedNotApprovedWithdrawn": [
+        "0..2"
+      ],
+      "ReleaseExecutionRefusedNotAuthorized": [
+        "0..2"
+      ],
+      "ReviewAllowed": [
+        "DurableDecisionReviewVerdictValues",
+        "DecisionPartyValues",
+        "DecisionDigestValues",
+        "OptionStringValues",
+        "0..2"
+      ],
+      "ReviewAtDeadline": [
+        "DurableDecisionReviewVerdictValues",
+        "DecisionPartyValues",
+        "DecisionDigestValues",
+        "OptionStringValues",
+        "0..2"
+      ],
+      "ReviewDenied": [
+        "DurableDecisionReviewVerdictValues",
+        "DecisionPartyValues",
+        "DecisionDigestValues",
+        "OptionStringValues",
+        "0..2"
+      ],
+      "ReviewEscalated": [
+        "DurableDecisionReviewVerdictValues",
+        "DecisionPartyValues",
+        "DecisionDigestValues",
+        "OptionStringValues",
+        "0..2"
+      ],
+      "ReviewRefusedEvidenceRequired": [
+        "DurableDecisionReviewVerdictValues",
+        "DecisionPartyValues",
+        "DecisionDigestValues",
+        "OptionStringValues",
+        "0..2"
+      ],
+      "ReviewRefusedHumanStage": [
+        "DurableDecisionReviewVerdictValues",
+        "DecisionPartyValues",
+        "DecisionDigestValues",
+        "OptionStringValues",
+        "0..2"
+      ],
+      "ReviewRefusedNotOpenApproved": [
+        "DurableDecisionReviewVerdictValues",
+        "DecisionPartyValues",
+        "DecisionDigestValues",
+        "OptionStringValues",
+        "0..2"
+      ],
+      "ReviewRefusedNotOpenExecuted": [
+        "DurableDecisionReviewVerdictValues",
+        "DecisionPartyValues",
+        "DecisionDigestValues",
+        "OptionStringValues",
+        "0..2"
+      ],
+      "ReviewRefusedNotOpenExecutionRefused": [
+        "DurableDecisionReviewVerdictValues",
+        "DecisionPartyValues",
+        "DecisionDigestValues",
+        "OptionStringValues",
+        "0..2"
+      ],
+      "ReviewRefusedNotOpenExpired": [
+        "DurableDecisionReviewVerdictValues",
+        "DecisionPartyValues",
+        "DecisionDigestValues",
+        "OptionStringValues",
+        "0..2"
+      ],
+      "ReviewRefusedNotOpenRejected": [
+        "DurableDecisionReviewVerdictValues",
+        "DecisionPartyValues",
+        "DecisionDigestValues",
+        "OptionStringValues",
+        "0..2"
+      ],
+      "ReviewRefusedNotOpenWithdrawn": [
+        "DurableDecisionReviewVerdictValues",
+        "DecisionPartyValues",
+        "DecisionDigestValues",
+        "OptionStringValues",
+        "0..2"
+      ],
+      "ReviewRefusedPresentationIncomplete": [
+        "DurableDecisionReviewVerdictValues",
+        "DecisionPartyValues",
+        "DecisionDigestValues",
+        "OptionStringValues",
+        "0..2"
+      ],
+      "ReviewRefusedSubjectChanged": [
+        "DurableDecisionReviewVerdictValues",
+        "DecisionPartyValues",
+        "DecisionDigestValues",
+        "OptionStringValues",
+        "0..2"
+      ],
+      "ReviewRefusedWrongReviewer": [
+        "DurableDecisionReviewVerdictValues",
+        "DecisionPartyValues",
+        "DecisionDigestValues",
+        "OptionStringValues",
+        "0..2"
+      ],
+      "SettleNoticeRefusedNotEndedApproved": [
+        "BOOLEAN"
+      ],
+      "SettleNoticeRefusedNotEndedOpen": [
+        "BOOLEAN"
+      ],
+      "SettleReply": [
+        "DecisionDigestValues"
+      ],
+      "SettleReplyRefusedNotExecutedApproved": [
+        "DecisionDigestValues"
+      ],
+      "SettleReplyRefusedNotExecutedExecutionRefused": [
+        "DecisionDigestValues"
+      ],
+      "SettleReplyRefusedNotExecutedExpired": [
+        "DecisionDigestValues"
+      ],
+      "SettleReplyRefusedNotExecutedOpen": [
+        "DecisionDigestValues"
+      ],
+      "SettleReplyRefusedNotExecutedRejected": [
+        "DecisionDigestValues"
+      ],
+      "SettleReplyRefusedNotExecutedWithdrawn": [
+        "DecisionDigestValues"
+      ],
+      "WithdrawAtDeadline": [
+        "DecisionPartyValues",
+        "BOOLEAN",
+        "0..2"
+      ],
+      "WithdrawByHost": [
+        "DecisionPartyValues",
+        "BOOLEAN",
+        "0..2"
+      ],
+      "WithdrawByRequester": [
+        "DecisionPartyValues",
+        "BOOLEAN",
+        "0..2"
+      ],
+      "WithdrawRefusedNotOpenApproved": [
+        "DecisionPartyValues",
+        "BOOLEAN",
+        "0..2"
+      ],
+      "WithdrawRefusedNotOpenExecuted": [
+        "DecisionPartyValues",
+        "BOOLEAN",
+        "0..2"
+      ],
+      "WithdrawRefusedNotOpenExecutionRefused": [
+        "DecisionPartyValues",
+        "BOOLEAN",
+        "0..2"
+      ],
+      "WithdrawRefusedNotOpenExpired": [
+        "DecisionPartyValues",
+        "BOOLEAN",
+        "0..2"
+      ],
+      "WithdrawRefusedNotOpenRejected": [
+        "DecisionPartyValues",
+        "BOOLEAN",
+        "0..2"
+      ],
+      "WithdrawRefusedNotOpenWithdrawn": [
+        "DecisionPartyValues",
+        "BOOLEAN",
+        "0..2"
+      ],
+      "WithdrawRefusedNotRequester": [
+        "DecisionPartyValues",
+        "BOOLEAN",
+        "0..2"
+      ]
+    },
+    "domain_recipes": {
+      "cfg:DecisionDigestValues": "DecisionDigestValuesCi",
+      "cfg:DecisionPartyValues": "DecisionPartyValuesCi",
+      "cfg:DurableDecisionReviewVerdictValues": "{\"Allow\", \"Deny\", \"Escalate\"}",
+      "cfg:NatValues": "{1}",
+      "cfg:StringValues": "{\"alpha\"}",
+      "model:DecisionDigestValuesCi": "{\"alpha\", \"beta\"}",
+      "model:DecisionPartyValuesCi": "{\"alpha\", \"beta\"}",
+      "model:None": "[tag |-> \"none\", value |-> \"none\"]",
+      "model:OptionDecisionDigestValues": "{None} \\cup {Some(x) : x \\in DecisionDigestValues}",
+      "model:OptionDecisionPartyValues": "{None} \\cup {Some(x) : x \\in DecisionPartyValues}",
+      "model:OptionStringValues": "{None} \\cup {Some(x) : x \\in StringValues}",
+      "model:OptionU64Values": "{None} \\cup {Some(x) : x \\in NatValues}",
+      "model:Some(v)": "[tag |-> \"some\", value |-> v]"
+    },
+    "binding_orders": {
+      "AuthorizeExecution": [
+        "operation_id",
+        "request_digest",
+        "now_ms"
+      ],
+      "AuthorizeExecutionAtDeadline": [
+        "operation_id",
+        "request_digest",
+        "now_ms",
+        "approver_current"
+      ],
+      "AuthorizeExecutionRefusedApproverRevoked": [
+        "operation_id",
+        "request_digest",
+        "now_ms"
+      ],
+      "AuthorizeExecutionRefusedBinding": [
+        "operation_id",
+        "request_digest",
+        "approver_current",
+        "now_ms"
+      ],
+      "AuthorizeExecutionRefusedNotApprovedExecuted": [
+        "operation_id",
+        "request_digest",
+        "approver_current",
+        "now_ms"
+      ],
+      "AuthorizeExecutionRefusedNotApprovedExecutionRefused": [
+        "operation_id",
+        "request_digest",
+        "approver_current",
+        "now_ms"
+      ],
+      "AuthorizeExecutionRefusedNotApprovedExpired": [
+        "operation_id",
+        "request_digest",
+        "approver_current",
+        "now_ms"
+      ],
+      "AuthorizeExecutionRefusedNotApprovedOpen": [
+        "operation_id",
+        "request_digest",
+        "approver_current",
+        "now_ms"
+      ],
+      "AuthorizeExecutionRefusedNotApprovedRejected": [
+        "operation_id",
+        "request_digest",
+        "approver_current",
+        "now_ms"
+      ],
+      "AuthorizeExecutionRefusedNotApprovedWithdrawn": [
+        "operation_id",
+        "request_digest",
+        "approver_current",
+        "now_ms"
+      ],
+      "AuthorizeExecutionRefusedRevokedSettlementOwed": [
+        "operation_id",
+        "request_digest",
+        "now_ms"
+      ],
+      "AuthorizeExecutionRefusedSettlementOwed": [
+        "operation_id",
+        "request_digest",
+        "now_ms",
+        "approver_current"
+      ],
+      "CloseRefusedNotApprovedExecuted": [
+        "now_ms"
+      ],
+      "CloseRefusedNotApprovedExecutionRefused": [
+        "now_ms"
+      ],
+      "CloseRefusedNotApprovedExpired": [
+        "now_ms"
+      ],
+      "CloseRefusedNotApprovedOpen": [
+        "now_ms"
+      ],
+      "CloseRefusedNotApprovedRejected": [
+        "now_ms"
+      ],
+      "CloseRefusedNotApprovedWithdrawn": [
+        "now_ms"
+      ],
+      "ExpireSettledExecuted": [
+        "now_ms"
+      ],
+      "ExpireSettledExecutionRefused": [
+        "now_ms"
+      ],
+      "ExpireSettledExpired": [
+        "now_ms"
+      ],
+      "ExpireSettledRejected": [
+        "now_ms"
+      ],
+      "ExpireSettledWithdrawn": [
+        "now_ms"
+      ],
+      "HoldConflictApproved": [
+        "decision_id",
+        "deadline_at_ms",
+        "subject_digest",
+        "operation_id",
+        "request_digest",
+        "requester",
+        "approver_id",
+        "reviewer",
+        "notice_routable",
+        "now_ms"
+      ],
+      "HoldConflictExecuted": [
+        "decision_id",
+        "deadline_at_ms",
+        "subject_digest",
+        "operation_id",
+        "request_digest",
+        "requester",
+        "approver_id",
+        "reviewer",
+        "notice_routable",
+        "now_ms"
+      ],
+      "HoldConflictExecutionRefused": [
+        "decision_id",
+        "deadline_at_ms",
+        "subject_digest",
+        "operation_id",
+        "request_digest",
+        "requester",
+        "approver_id",
+        "reviewer",
+        "notice_routable",
+        "now_ms"
+      ],
+      "HoldConflictExpired": [
+        "decision_id",
+        "deadline_at_ms",
+        "subject_digest",
+        "operation_id",
+        "request_digest",
+        "requester",
+        "approver_id",
+        "reviewer",
+        "notice_routable",
+        "now_ms"
+      ],
+      "HoldConflictOpen": [
+        "decision_id",
+        "deadline_at_ms",
+        "subject_digest",
+        "operation_id",
+        "request_digest",
+        "requester",
+        "approver_id",
+        "reviewer",
+        "notice_routable",
+        "now_ms"
+      ],
+      "HoldConflictRejected": [
+        "decision_id",
+        "deadline_at_ms",
+        "subject_digest",
+        "operation_id",
+        "request_digest",
+        "requester",
+        "approver_id",
+        "reviewer",
+        "notice_routable",
+        "now_ms"
+      ],
+      "HoldConflictWithdrawn": [
+        "decision_id",
+        "deadline_at_ms",
+        "subject_digest",
+        "operation_id",
+        "request_digest",
+        "requester",
+        "approver_id",
+        "reviewer",
+        "notice_routable",
+        "now_ms"
+      ],
+      "HoldHuman": [
+        "decision_id",
+        "operation_id",
+        "now_ms",
+        "deadline_at_ms",
+        "reviewer",
+        "subject_digest",
+        "request_digest",
+        "requester",
+        "approver_id",
+        "notice_routable"
+      ],
+      "HoldRefusedSelfReview": [
+        "now_ms",
+        "deadline_at_ms",
+        "requester",
+        "reviewer",
+        "decision_id",
+        "subject_digest",
+        "operation_id",
+        "request_digest",
+        "approver_id",
+        "notice_routable"
+      ],
+      "HoldRefusedWindow": [
+        "now_ms",
+        "deadline_at_ms",
+        "decision_id",
+        "subject_digest",
+        "operation_id",
+        "request_digest",
+        "requester",
+        "approver_id",
+        "reviewer",
+        "notice_routable"
+      ],
+      "HoldReplayedApproved": [
+        "decision_id",
+        "deadline_at_ms",
+        "subject_digest",
+        "operation_id",
+        "request_digest",
+        "requester",
+        "approver_id",
+        "reviewer",
+        "notice_routable",
+        "now_ms"
+      ],
+      "HoldReplayedExecuted": [
+        "decision_id",
+        "deadline_at_ms",
+        "subject_digest",
+        "operation_id",
+        "request_digest",
+        "requester",
+        "approver_id",
+        "reviewer",
+        "notice_routable",
+        "now_ms"
+      ],
+      "HoldReplayedExecutionRefused": [
+        "decision_id",
+        "deadline_at_ms",
+        "subject_digest",
+        "operation_id",
+        "request_digest",
+        "requester",
+        "approver_id",
+        "reviewer",
+        "notice_routable",
+        "now_ms"
+      ],
+      "HoldReplayedExpired": [
+        "decision_id",
+        "deadline_at_ms",
+        "subject_digest",
+        "operation_id",
+        "request_digest",
+        "requester",
+        "approver_id",
+        "reviewer",
+        "notice_routable",
+        "now_ms"
+      ],
+      "HoldReplayedOpen": [
+        "decision_id",
+        "deadline_at_ms",
+        "subject_digest",
+        "operation_id",
+        "request_digest",
+        "requester",
+        "approver_id",
+        "reviewer",
+        "notice_routable",
+        "now_ms"
+      ],
+      "HoldReplayedRejected": [
+        "decision_id",
+        "deadline_at_ms",
+        "subject_digest",
+        "operation_id",
+        "request_digest",
+        "requester",
+        "approver_id",
+        "reviewer",
+        "notice_routable",
+        "now_ms"
+      ],
+      "HoldReplayedWithdrawn": [
+        "decision_id",
+        "deadline_at_ms",
+        "subject_digest",
+        "operation_id",
+        "request_digest",
+        "requester",
+        "approver_id",
+        "reviewer",
+        "notice_routable",
+        "now_ms"
+      ],
+      "HoldReview": [
+        "decision_id",
+        "operation_id",
+        "now_ms",
+        "deadline_at_ms",
+        "reviewer",
+        "requester",
+        "subject_digest",
+        "request_digest",
+        "approver_id",
+        "notice_routable"
+      ],
+      "PresentAtDeadline": [
+        "now_ms",
+        "audience",
+        "digest",
+        "complete",
+        "link_served_digest",
+        "presented_at_ms"
+      ],
+      "PresentRefusedIncomplete": [
+        "now_ms",
+        "digest",
+        "audience",
+        "complete",
+        "link_served_digest",
+        "presented_at_ms"
+      ],
+      "PresentRefusedNotOpenApproved": [
+        "audience",
+        "digest",
+        "complete",
+        "link_served_digest",
+        "presented_at_ms",
+        "now_ms"
+      ],
+      "PresentRefusedNotOpenExecuted": [
+        "audience",
+        "digest",
+        "complete",
+        "link_served_digest",
+        "presented_at_ms",
+        "now_ms"
+      ],
+      "PresentRefusedNotOpenExecutionRefused": [
+        "audience",
+        "digest",
+        "complete",
+        "link_served_digest",
+        "presented_at_ms",
+        "now_ms"
+      ],
+      "PresentRefusedNotOpenExpired": [
+        "audience",
+        "digest",
+        "complete",
+        "link_served_digest",
+        "presented_at_ms",
+        "now_ms"
+      ],
+      "PresentRefusedNotOpenRejected": [
+        "audience",
+        "digest",
+        "complete",
+        "link_served_digest",
+        "presented_at_ms",
+        "now_ms"
+      ],
+      "PresentRefusedNotOpenWithdrawn": [
+        "audience",
+        "digest",
+        "complete",
+        "link_served_digest",
+        "presented_at_ms",
+        "now_ms"
+      ],
+      "PresentRefusedSubjectChanged": [
+        "now_ms",
+        "digest",
+        "audience",
+        "complete",
+        "link_served_digest",
+        "presented_at_ms"
+      ],
+      "PresentRefusedUntimed": [
+        "now_ms",
+        "digest",
+        "audience",
+        "complete",
+        "link_served_digest",
+        "presented_at_ms"
+      ],
+      "PresentRefusedWrongApproverAudience": [
+        "now_ms",
+        "digest",
+        "audience",
+        "complete",
+        "link_served_digest",
+        "presented_at_ms"
+      ],
+      "PresentRefusedWrongReviewerAudience": [
+        "now_ms",
+        "digest",
+        "audience",
+        "complete",
+        "link_served_digest",
+        "presented_at_ms"
+      ],
+      "PresentToApprover": [
+        "now_ms",
+        "digest",
+        "audience",
+        "complete",
+        "link_served_digest",
+        "presented_at_ms"
+      ],
+      "PresentToReviewer": [
+        "now_ms",
+        "digest",
+        "audience",
+        "complete",
+        "link_served_digest",
+        "presented_at_ms"
+      ],
+      "RecordExecuted": [
+        "operation_id",
+        "request_digest",
+        "now_ms"
+      ],
+      "RecordExecutedRefusedBinding": [
+        "operation_id",
+        "request_digest",
+        "now_ms"
+      ],
+      "RecordExecutedRefusedNotApprovedExecutionRefused": [
+        "operation_id",
+        "request_digest",
+        "now_ms"
+      ],
+      "RecordExecutedRefusedNotApprovedExpired": [
+        "operation_id",
+        "request_digest",
+        "now_ms"
+      ],
+      "RecordExecutedRefusedNotApprovedOpen": [
+        "operation_id",
+        "request_digest",
+        "now_ms"
+      ],
+      "RecordExecutedRefusedNotApprovedRejected": [
+        "operation_id",
+        "request_digest",
+        "now_ms"
+      ],
+      "RecordExecutedRefusedNotApprovedWithdrawn": [
+        "operation_id",
+        "request_digest",
+        "now_ms"
+      ],
+      "RecordExecutedRefusedNotAuthorized": [
+        "operation_id",
+        "request_digest",
+        "now_ms"
+      ],
+      "RecordExecutedReplayRefusedBinding": [
+        "operation_id",
+        "request_digest",
+        "now_ms"
+      ],
+      "RecordExecutedReplayed": [
+        "operation_id",
+        "request_digest",
+        "now_ms"
+      ],
+      "ReleaseExecution": [
+        "now_ms"
+      ],
+      "ReleaseExecutionAtDeadline": [
+        "now_ms"
+      ],
+      "ReleaseExecutionRefusedNotApprovedExecuted": [
+        "now_ms"
+      ],
+      "ReleaseExecutionRefusedNotApprovedExecutionRefused": [
+        "now_ms"
+      ],
+      "ReleaseExecutionRefusedNotApprovedExpired": [
+        "now_ms"
+      ],
+      "ReleaseExecutionRefusedNotApprovedOpen": [
+        "now_ms"
+      ],
+      "ReleaseExecutionRefusedNotApprovedRejected": [
+        "now_ms"
+      ],
+      "ReleaseExecutionRefusedNotApprovedWithdrawn": [
+        "now_ms"
+      ],
+      "ReleaseExecutionRefusedNotAuthorized": [
+        "now_ms"
+      ],
+      "ReviewAllowed": [
+        "now_ms",
+        "reviewer",
+        "evidence_digest",
+        "digest",
+        "verdict"
+      ],
+      "ReviewAtDeadline": [
+        "now_ms",
+        "verdict",
+        "reviewer",
+        "digest",
+        "evidence_digest"
+      ],
+      "ReviewDenied": [
+        "now_ms",
+        "reviewer",
+        "evidence_digest",
+        "digest",
+        "verdict"
+      ],
+      "ReviewEscalated": [
+        "now_ms",
+        "reviewer",
+        "evidence_digest",
+        "digest",
+        "verdict"
+      ],
+      "ReviewRefusedEvidenceRequired": [
+        "now_ms",
+        "reviewer",
+        "evidence_digest",
+        "verdict",
+        "digest"
+      ],
+      "ReviewRefusedHumanStage": [
+        "now_ms",
+        "verdict",
+        "reviewer",
+        "digest",
+        "evidence_digest"
+      ],
+      "ReviewRefusedNotOpenApproved": [
+        "verdict",
+        "reviewer",
+        "digest",
+        "evidence_digest",
+        "now_ms"
+      ],
+      "ReviewRefusedNotOpenExecuted": [
+        "verdict",
+        "reviewer",
+        "digest",
+        "evidence_digest",
+        "now_ms"
+      ],
+      "ReviewRefusedNotOpenExecutionRefused": [
+        "verdict",
+        "reviewer",
+        "digest",
+        "evidence_digest",
+        "now_ms"
+      ],
+      "ReviewRefusedNotOpenExpired": [
+        "verdict",
+        "reviewer",
+        "digest",
+        "evidence_digest",
+        "now_ms"
+      ],
+      "ReviewRefusedNotOpenRejected": [
+        "verdict",
+        "reviewer",
+        "digest",
+        "evidence_digest",
+        "now_ms"
+      ],
+      "ReviewRefusedNotOpenWithdrawn": [
+        "verdict",
+        "reviewer",
+        "digest",
+        "evidence_digest",
+        "now_ms"
+      ],
+      "ReviewRefusedPresentationIncomplete": [
+        "now_ms",
+        "reviewer",
+        "evidence_digest",
+        "digest",
+        "verdict"
+      ],
+      "ReviewRefusedSubjectChanged": [
+        "now_ms",
+        "reviewer",
+        "evidence_digest",
+        "digest",
+        "verdict"
+      ],
+      "ReviewRefusedWrongReviewer": [
+        "now_ms",
+        "reviewer",
+        "verdict",
+        "digest",
+        "evidence_digest"
+      ],
+      "SettleNoticeRefusedNotEndedApproved": [
+        "delivered"
+      ],
+      "SettleNoticeRefusedNotEndedOpen": [
+        "delivered"
+      ],
+      "SettleReply": [
+        "digest"
+      ],
+      "SettleReplyRefusedNotExecutedApproved": [
+        "digest"
+      ],
+      "SettleReplyRefusedNotExecutedExecutionRefused": [
+        "digest"
+      ],
+      "SettleReplyRefusedNotExecutedExpired": [
+        "digest"
+      ],
+      "SettleReplyRefusedNotExecutedOpen": [
+        "digest"
+      ],
+      "SettleReplyRefusedNotExecutedRejected": [
+        "digest"
+      ],
+      "SettleReplyRefusedNotExecutedWithdrawn": [
+        "digest"
+      ],
+      "WithdrawAtDeadline": [
+        "now_ms",
+        "withdrawer",
+        "by_host"
+      ],
+      "WithdrawByHost": [
+        "now_ms",
+        "withdrawer"
+      ],
+      "WithdrawByRequester": [
+        "now_ms",
+        "withdrawer"
+      ],
+      "WithdrawRefusedNotOpenApproved": [
+        "withdrawer",
+        "by_host",
+        "now_ms"
+      ],
+      "WithdrawRefusedNotOpenExecuted": [
+        "withdrawer",
+        "by_host",
+        "now_ms"
+      ],
+      "WithdrawRefusedNotOpenExecutionRefused": [
+        "withdrawer",
+        "by_host",
+        "now_ms"
+      ],
+      "WithdrawRefusedNotOpenExpired": [
+        "withdrawer",
+        "by_host",
+        "now_ms"
+      ],
+      "WithdrawRefusedNotOpenRejected": [
+        "withdrawer",
+        "by_host",
+        "now_ms"
+      ],
+      "WithdrawRefusedNotOpenWithdrawn": [
+        "withdrawer",
+        "by_host",
+        "now_ms"
+      ],
+      "WithdrawRefusedNotRequester": [
+        "now_ms",
+        "withdrawer"
+      ]
+    },
+    "dead_bindings": {
+      "AuthorizeExecutionRefusedNotApprovedExecuted": [
+        "approver_current",
+        "now_ms",
+        "operation_id",
+        "request_digest"
+      ],
+      "AuthorizeExecutionRefusedNotApprovedExecutionRefused": [
+        "approver_current",
+        "now_ms",
+        "operation_id",
+        "request_digest"
+      ],
+      "AuthorizeExecutionRefusedNotApprovedExpired": [
+        "approver_current",
+        "now_ms",
+        "operation_id",
+        "request_digest"
+      ],
+      "AuthorizeExecutionRefusedNotApprovedOpen": [
+        "approver_current",
+        "now_ms",
+        "operation_id",
+        "request_digest"
+      ],
+      "AuthorizeExecutionRefusedNotApprovedRejected": [
+        "approver_current",
+        "now_ms",
+        "operation_id",
+        "request_digest"
+      ],
+      "AuthorizeExecutionRefusedNotApprovedWithdrawn": [
+        "approver_current",
+        "now_ms",
+        "operation_id",
+        "request_digest"
+      ],
+      "CloseRefusedNotApprovedExecuted": [
+        "now_ms"
+      ],
+      "CloseRefusedNotApprovedExecutionRefused": [
+        "now_ms"
+      ],
+      "CloseRefusedNotApprovedExpired": [
+        "now_ms"
+      ],
+      "CloseRefusedNotApprovedOpen": [
+        "now_ms"
+      ],
+      "CloseRefusedNotApprovedRejected": [
+        "now_ms"
+      ],
+      "CloseRefusedNotApprovedWithdrawn": [
+        "now_ms"
+      ],
+      "ExpireSettledExecuted": [
+        "now_ms"
+      ],
+      "ExpireSettledExecutionRefused": [
+        "now_ms"
+      ],
+      "ExpireSettledExpired": [
+        "now_ms"
+      ],
+      "ExpireSettledRejected": [
+        "now_ms"
+      ],
+      "ExpireSettledWithdrawn": [
+        "now_ms"
+      ],
+      "HoldConflictApproved": [
+        "now_ms"
+      ],
+      "HoldConflictExecuted": [
+        "now_ms"
+      ],
+      "HoldConflictExecutionRefused": [
+        "now_ms"
+      ],
+      "HoldConflictExpired": [
+        "now_ms"
+      ],
+      "HoldConflictOpen": [
+        "now_ms"
+      ],
+      "HoldConflictRejected": [
+        "now_ms"
+      ],
+      "HoldConflictWithdrawn": [
+        "now_ms"
+      ],
+      "HoldRefusedSelfReview": [
+        "approver_id",
+        "notice_routable",
+        "request_digest",
+        "subject_digest"
+      ],
+      "HoldRefusedWindow": [
+        "approver_id",
+        "notice_routable",
+        "request_digest",
+        "subject_digest"
+      ],
+      "HoldReplayedApproved": [
+        "now_ms"
+      ],
+      "HoldReplayedExecuted": [
+        "now_ms"
+      ],
+      "HoldReplayedExecutionRefused": [
+        "now_ms"
+      ],
+      "HoldReplayedExpired": [
+        "now_ms"
+      ],
+      "HoldReplayedOpen": [
+        "now_ms"
+      ],
+      "HoldReplayedRejected": [
+        "now_ms"
+      ],
+      "HoldReplayedWithdrawn": [
+        "now_ms"
+      ],
+      "PresentRefusedNotOpenApproved": [
+        "audience",
+        "complete",
+        "digest",
+        "link_served_digest",
+        "now_ms",
+        "presented_at_ms"
+      ],
+      "PresentRefusedNotOpenExecuted": [
+        "audience",
+        "complete",
+        "digest",
+        "link_served_digest",
+        "now_ms",
+        "presented_at_ms"
+      ],
+      "PresentRefusedNotOpenExecutionRefused": [
+        "audience",
+        "complete",
+        "digest",
+        "link_served_digest",
+        "now_ms",
+        "presented_at_ms"
+      ],
+      "PresentRefusedNotOpenExpired": [
+        "audience",
+        "complete",
+        "digest",
+        "link_served_digest",
+        "now_ms",
+        "presented_at_ms"
+      ],
+      "PresentRefusedNotOpenRejected": [
+        "audience",
+        "complete",
+        "digest",
+        "link_served_digest",
+        "now_ms",
+        "presented_at_ms"
+      ],
+      "PresentRefusedNotOpenWithdrawn": [
+        "audience",
+        "complete",
+        "digest",
+        "link_served_digest",
+        "now_ms",
+        "presented_at_ms"
+      ],
+      "RecordExecutedRefusedBinding": [
+        "now_ms"
+      ],
+      "RecordExecutedRefusedNotApprovedExecutionRefused": [
+        "now_ms",
+        "operation_id",
+        "request_digest"
+      ],
+      "RecordExecutedRefusedNotApprovedExpired": [
+        "now_ms",
+        "operation_id",
+        "request_digest"
+      ],
+      "RecordExecutedRefusedNotApprovedOpen": [
+        "now_ms",
+        "operation_id",
+        "request_digest"
+      ],
+      "RecordExecutedRefusedNotApprovedRejected": [
+        "now_ms",
+        "operation_id",
+        "request_digest"
+      ],
+      "RecordExecutedRefusedNotApprovedWithdrawn": [
+        "now_ms",
+        "operation_id",
+        "request_digest"
+      ],
+      "RecordExecutedRefusedNotAuthorized": [
+        "now_ms"
+      ],
+      "RecordExecutedReplayRefusedBinding": [
+        "now_ms"
+      ],
+      "RecordExecutedReplayed": [
+        "now_ms"
+      ],
+      "ReleaseExecutionRefusedNotApprovedExecuted": [
+        "now_ms"
+      ],
+      "ReleaseExecutionRefusedNotApprovedExecutionRefused": [
+        "now_ms"
+      ],
+      "ReleaseExecutionRefusedNotApprovedExpired": [
+        "now_ms"
+      ],
+      "ReleaseExecutionRefusedNotApprovedOpen": [
+        "now_ms"
+      ],
+      "ReleaseExecutionRefusedNotApprovedRejected": [
+        "now_ms"
+      ],
+      "ReleaseExecutionRefusedNotApprovedWithdrawn": [
+        "now_ms"
+      ],
+      "ReviewRefusedNotOpenApproved": [
+        "digest",
+        "evidence_digest",
+        "now_ms",
+        "reviewer",
+        "verdict"
+      ],
+      "ReviewRefusedNotOpenExecuted": [
+        "digest",
+        "evidence_digest",
+        "now_ms",
+        "reviewer",
+        "verdict"
+      ],
+      "ReviewRefusedNotOpenExecutionRefused": [
+        "digest",
+        "evidence_digest",
+        "now_ms",
+        "reviewer",
+        "verdict"
+      ],
+      "ReviewRefusedNotOpenExpired": [
+        "digest",
+        "evidence_digest",
+        "now_ms",
+        "reviewer",
+        "verdict"
+      ],
+      "ReviewRefusedNotOpenRejected": [
+        "digest",
+        "evidence_digest",
+        "now_ms",
+        "reviewer",
+        "verdict"
+      ],
+      "ReviewRefusedNotOpenWithdrawn": [
+        "digest",
+        "evidence_digest",
+        "now_ms",
+        "reviewer",
+        "verdict"
+      ],
+      "SettleNoticeRefusedNotEndedApproved": [
+        "delivered"
+      ],
+      "SettleNoticeRefusedNotEndedOpen": [
+        "delivered"
+      ],
+      "SettleReplyRefusedNotExecutedApproved": [
+        "digest"
+      ],
+      "SettleReplyRefusedNotExecutedExecutionRefused": [
+        "digest"
+      ],
+      "SettleReplyRefusedNotExecutedExpired": [
+        "digest"
+      ],
+      "SettleReplyRefusedNotExecutedOpen": [
+        "digest"
+      ],
+      "SettleReplyRefusedNotExecutedRejected": [
+        "digest"
+      ],
+      "SettleReplyRefusedNotExecutedWithdrawn": [
+        "digest"
+      ],
+      "WithdrawRefusedNotOpenApproved": [
+        "by_host",
+        "now_ms",
+        "withdrawer"
+      ],
+      "WithdrawRefusedNotOpenExecuted": [
+        "by_host",
+        "now_ms",
+        "withdrawer"
+      ],
+      "WithdrawRefusedNotOpenExecutionRefused": [
+        "by_host",
+        "now_ms",
+        "withdrawer"
+      ],
+      "WithdrawRefusedNotOpenExpired": [
+        "by_host",
+        "now_ms",
+        "withdrawer"
+      ],
+      "WithdrawRefusedNotOpenRejected": [
+        "by_host",
+        "now_ms",
+        "withdrawer"
+      ],
+      "WithdrawRefusedNotOpenWithdrawn": [
+        "by_host",
+        "now_ms",
+        "withdrawer"
+      ]
+    }
+  },
+  "deep": {
+    "requested_profile": "deep",
+    "admission_profile": "deep",
+    "disposition": "optimized",
+    "model_sha256": "8e95c73aa919e743b5367f4dd0688600c584a4b052c623fcabd6d99eb3ef0849",
+    "config_sha256": "fecdf8c622ede020a08aec6c7e5327462917b7c36a0db2e5da79b9466db39c0b",
+    "incoming_companion_sha256": "25527e8af268a506c7689a7108935479292c429268c566c3c8790761636e3393",
+    "output_companion_sha256": "a104325fe8d8b2663c306e869bdef55d6451eef597d05f88c165e23c5f5728ff",
+    "admitted_transitions": {
+      "AuthorizeExecution": [
+        "StringValues",
+        "DecisionDigestValues",
+        "BOOLEAN",
+        "0..2"
+      ],
+      "AuthorizeExecutionAtDeadline": [
+        "StringValues",
+        "DecisionDigestValues",
+        "BOOLEAN",
+        "0..2"
+      ],
+      "AuthorizeExecutionRefusedApproverRevoked": [
+        "StringValues",
+        "DecisionDigestValues",
+        "BOOLEAN",
+        "0..2"
+      ],
+      "AuthorizeExecutionRefusedBinding": [
+        "StringValues",
+        "DecisionDigestValues",
+        "BOOLEAN",
+        "0..2"
+      ],
+      "AuthorizeExecutionRefusedNotApprovedExecuted": [
+        "StringValues",
+        "DecisionDigestValues",
+        "BOOLEAN",
+        "0..2"
+      ],
+      "AuthorizeExecutionRefusedNotApprovedExecutionRefused": [
+        "StringValues",
+        "DecisionDigestValues",
+        "BOOLEAN",
+        "0..2"
+      ],
+      "AuthorizeExecutionRefusedNotApprovedExpired": [
+        "StringValues",
+        "DecisionDigestValues",
+        "BOOLEAN",
+        "0..2"
+      ],
+      "AuthorizeExecutionRefusedNotApprovedOpen": [
+        "StringValues",
+        "DecisionDigestValues",
+        "BOOLEAN",
+        "0..2"
+      ],
+      "AuthorizeExecutionRefusedNotApprovedRejected": [
+        "StringValues",
+        "DecisionDigestValues",
+        "BOOLEAN",
+        "0..2"
+      ],
+      "AuthorizeExecutionRefusedNotApprovedWithdrawn": [
+        "StringValues",
+        "DecisionDigestValues",
+        "BOOLEAN",
+        "0..2"
+      ],
+      "AuthorizeExecutionRefusedRevokedSettlementOwed": [
+        "StringValues",
+        "DecisionDigestValues",
+        "BOOLEAN",
+        "0..2"
+      ],
+      "AuthorizeExecutionRefusedSettlementOwed": [
+        "StringValues",
+        "DecisionDigestValues",
+        "BOOLEAN",
+        "0..2"
+      ],
+      "CloseRefusedNotApprovedExecuted": [
+        "0..2"
+      ],
+      "CloseRefusedNotApprovedExecutionRefused": [
+        "0..2"
+      ],
+      "CloseRefusedNotApprovedExpired": [
+        "0..2"
+      ],
+      "CloseRefusedNotApprovedOpen": [
+        "0..2"
+      ],
+      "CloseRefusedNotApprovedRejected": [
+        "0..2"
+      ],
+      "CloseRefusedNotApprovedWithdrawn": [
+        "0..2"
+      ],
+      "DecideApproved": [
+        "BOOLEAN",
+        "DecisionPartyValues",
+        "DecisionPartyValues",
+        "DecisionDigestValues",
+        "OptionStringValues",
+        "BOOLEAN",
+        "OptionU64Values",
+        "InputSamples_Decide_carried_audience",
+        "InputSamples_Decide_carried_digest",
+        "InputSamples_Decide_carried_complete",
+        "InputSamples_Decide_carried_link_served_digest",
+        "0..2",
+        "0..2"
+      ],
+      "DecideAtDeadline": [
+        "BOOLEAN",
+        "DecisionPartyValues",
+        "DecisionPartyValues",
+        "DecisionDigestValues",
+        "OptionStringValues",
+        "BOOLEAN",
+        "OptionU64Values",
+        "InputSamples_Decide_carried_audience",
+        "InputSamples_Decide_carried_digest",
+        "InputSamples_Decide_carried_complete",
+        "InputSamples_Decide_carried_link_served_digest",
+        "0..2",
+        "0..2"
+      ],
+      "DecideRefusedDecidedBeforePresentation": [
+        "BOOLEAN",
+        "DecisionPartyValues",
+        "DecisionPartyValues",
+        "DecisionDigestValues",
+        "OptionStringValues",
+        "BOOLEAN",
+        "OptionU64Values",
+        "InputSamples_Decide_carried_audience",
+        "InputSamples_Decide_carried_digest",
+        "InputSamples_Decide_carried_complete",
+        "InputSamples_Decide_carried_link_served_digest",
+        "0..2",
+        "0..2"
+      ],
+      "DecideRefusedEvidenceRequired": [
+        "BOOLEAN",
+        "DecisionPartyValues",
+        "DecisionPartyValues",
+        "DecisionDigestValues",
+        "OptionStringValues",
+        "BOOLEAN",
+        "OptionU64Values",
+        "InputSamples_Decide_carried_audience",
+        "InputSamples_Decide_carried_digest",
+        "InputSamples_Decide_carried_complete",
+        "InputSamples_Decide_carried_link_served_digest",
+        "0..2",
+        "0..2"
+      ],
+      "DecideRefusedNotEligible": [
+        "BOOLEAN",
+        "DecisionPartyValues",
+        "DecisionPartyValues",
+        "DecisionDigestValues",
+        "OptionStringValues",
+        "BOOLEAN",
+        "OptionU64Values",
+        "InputSamples_Decide_carried_audience",
+        "InputSamples_Decide_carried_digest",
+        "InputSamples_Decide_carried_complete",
+        "InputSamples_Decide_carried_link_served_digest",
+        "0..2",
+        "0..2"
+      ],
+      "DecideRefusedNotOpenApproved": [
+        "BOOLEAN",
+        "DecisionPartyValues",
+        "DecisionPartyValues",
+        "DecisionDigestValues",
+        "OptionStringValues",
+        "BOOLEAN",
+        "OptionU64Values",
+        "InputSamples_Decide_carried_audience",
+        "InputSamples_Decide_carried_digest",
+        "InputSamples_Decide_carried_complete",
+        "InputSamples_Decide_carried_link_served_digest",
+        "0..2",
+        "0..2"
+      ],
+      "DecideRefusedNotOpenExecuted": [
+        "BOOLEAN",
+        "DecisionPartyValues",
+        "DecisionPartyValues",
+        "DecisionDigestValues",
+        "OptionStringValues",
+        "BOOLEAN",
+        "OptionU64Values",
+        "InputSamples_Decide_carried_audience",
+        "InputSamples_Decide_carried_digest",
+        "InputSamples_Decide_carried_complete",
+        "InputSamples_Decide_carried_link_served_digest",
+        "0..2",
+        "0..2"
+      ],
+      "DecideRefusedNotOpenExecutionRefused": [
+        "BOOLEAN",
+        "DecisionPartyValues",
+        "DecisionPartyValues",
+        "DecisionDigestValues",
+        "OptionStringValues",
+        "BOOLEAN",
+        "OptionU64Values",
+        "InputSamples_Decide_carried_audience",
+        "InputSamples_Decide_carried_digest",
+        "InputSamples_Decide_carried_complete",
+        "InputSamples_Decide_carried_link_served_digest",
+        "0..2",
+        "0..2"
+      ],
+      "DecideRefusedNotOpenExpired": [
+        "BOOLEAN",
+        "DecisionPartyValues",
+        "DecisionPartyValues",
+        "DecisionDigestValues",
+        "OptionStringValues",
+        "BOOLEAN",
+        "OptionU64Values",
+        "InputSamples_Decide_carried_audience",
+        "InputSamples_Decide_carried_digest",
+        "InputSamples_Decide_carried_complete",
+        "InputSamples_Decide_carried_link_served_digest",
+        "0..2",
+        "0..2"
+      ],
+      "DecideRefusedNotOpenRejected": [
+        "BOOLEAN",
+        "DecisionPartyValues",
+        "DecisionPartyValues",
+        "DecisionDigestValues",
+        "OptionStringValues",
+        "BOOLEAN",
+        "OptionU64Values",
+        "InputSamples_Decide_carried_audience",
+        "InputSamples_Decide_carried_digest",
+        "InputSamples_Decide_carried_complete",
+        "InputSamples_Decide_carried_link_served_digest",
+        "0..2",
+        "0..2"
+      ],
+      "DecideRefusedNotOpenWithdrawn": [
+        "BOOLEAN",
+        "DecisionPartyValues",
+        "DecisionPartyValues",
+        "DecisionDigestValues",
+        "OptionStringValues",
+        "BOOLEAN",
+        "OptionU64Values",
+        "InputSamples_Decide_carried_audience",
+        "InputSamples_Decide_carried_digest",
+        "InputSamples_Decide_carried_complete",
+        "InputSamples_Decide_carried_link_served_digest",
+        "0..2",
+        "0..2"
+      ],
+      "DecideRefusedPresentationIncomplete": [
+        "BOOLEAN",
+        "DecisionPartyValues",
+        "DecisionPartyValues",
+        "DecisionDigestValues",
+        "OptionStringValues",
+        "BOOLEAN",
+        "OptionU64Values",
+        "InputSamples_Decide_carried_audience",
+        "InputSamples_Decide_carried_digest",
+        "InputSamples_Decide_carried_complete",
+        "InputSamples_Decide_carried_link_served_digest",
+        "0..2",
+        "0..2"
+      ],
+      "DecideRefusedReviewStage": [
+        "BOOLEAN",
+        "DecisionPartyValues",
+        "DecisionPartyValues",
+        "DecisionDigestValues",
+        "OptionStringValues",
+        "BOOLEAN",
+        "OptionU64Values",
+        "InputSamples_Decide_carried_audience",
+        "InputSamples_Decide_carried_digest",
+        "InputSamples_Decide_carried_complete",
+        "InputSamples_Decide_carried_link_served_digest",
+        "0..2",
+        "0..2"
+      ],
+      "DecideRefusedSelfApproval": [
+        "BOOLEAN",
+        "DecisionPartyValues",
+        "DecisionPartyValues",
+        "DecisionDigestValues",
+        "OptionStringValues",
+        "BOOLEAN",
+        "OptionU64Values",
+        "InputSamples_Decide_carried_audience",
+        "InputSamples_Decide_carried_digest",
+        "InputSamples_Decide_carried_complete",
+        "InputSamples_Decide_carried_link_served_digest",
+        "0..2",
+        "0..2"
+      ],
+      "DecideRefusedSubjectChanged": [
+        "BOOLEAN",
+        "DecisionPartyValues",
+        "DecisionPartyValues",
+        "DecisionDigestValues",
+        "OptionStringValues",
+        "BOOLEAN",
+        "OptionU64Values",
+        "InputSamples_Decide_carried_audience",
+        "InputSamples_Decide_carried_digest",
+        "InputSamples_Decide_carried_complete",
+        "InputSamples_Decide_carried_link_served_digest",
+        "0..2",
+        "0..2"
+      ],
+      "DecideRejected": [
+        "BOOLEAN",
+        "DecisionPartyValues",
+        "DecisionPartyValues",
+        "DecisionDigestValues",
+        "OptionStringValues",
+        "BOOLEAN",
+        "OptionU64Values",
+        "InputSamples_Decide_carried_audience",
+        "InputSamples_Decide_carried_digest",
+        "InputSamples_Decide_carried_complete",
+        "InputSamples_Decide_carried_link_served_digest",
+        "0..2",
+        "0..2"
+      ],
+      "ExpireSettledExecuted": [
+        "0..2"
+      ],
+      "ExpireSettledExecutionRefused": [
+        "0..2"
+      ],
+      "ExpireSettledExpired": [
+        "0..2"
+      ],
+      "ExpireSettledRejected": [
+        "0..2"
+      ],
+      "ExpireSettledWithdrawn": [
+        "0..2"
+      ],
+      "HoldConflictApproved": [
+        "StringValues",
+        "0..2",
+        "0..2",
+        "DecisionDigestValues",
+        "StringValues",
+        "DecisionDigestValues",
+        "DecisionPartyValues",
+        "DecisionPartyValues",
+        "OptionDecisionPartyValues",
+        "BOOLEAN"
+      ],
+      "HoldConflictExecuted": [
+        "StringValues",
+        "0..2",
+        "0..2",
+        "DecisionDigestValues",
+        "StringValues",
+        "DecisionDigestValues",
+        "DecisionPartyValues",
+        "DecisionPartyValues",
+        "OptionDecisionPartyValues",
+        "BOOLEAN"
+      ],
+      "HoldConflictExecutionRefused": [
+        "StringValues",
+        "0..2",
+        "0..2",
+        "DecisionDigestValues",
+        "StringValues",
+        "DecisionDigestValues",
+        "DecisionPartyValues",
+        "DecisionPartyValues",
+        "OptionDecisionPartyValues",
+        "BOOLEAN"
+      ],
+      "HoldConflictExpired": [
+        "StringValues",
+        "0..2",
+        "0..2",
+        "DecisionDigestValues",
+        "StringValues",
+        "DecisionDigestValues",
+        "DecisionPartyValues",
+        "DecisionPartyValues",
+        "OptionDecisionPartyValues",
+        "BOOLEAN"
+      ],
+      "HoldConflictOpen": [
+        "StringValues",
+        "0..2",
+        "0..2",
+        "DecisionDigestValues",
+        "StringValues",
+        "DecisionDigestValues",
+        "DecisionPartyValues",
+        "DecisionPartyValues",
+        "OptionDecisionPartyValues",
+        "BOOLEAN"
+      ],
+      "HoldConflictRejected": [
+        "StringValues",
+        "0..2",
+        "0..2",
+        "DecisionDigestValues",
+        "StringValues",
+        "DecisionDigestValues",
+        "DecisionPartyValues",
+        "DecisionPartyValues",
+        "OptionDecisionPartyValues",
+        "BOOLEAN"
+      ],
+      "HoldConflictWithdrawn": [
+        "StringValues",
+        "0..2",
+        "0..2",
+        "DecisionDigestValues",
+        "StringValues",
+        "DecisionDigestValues",
+        "DecisionPartyValues",
+        "DecisionPartyValues",
+        "OptionDecisionPartyValues",
+        "BOOLEAN"
+      ],
+      "HoldHuman": [
+        "StringValues",
+        "0..2",
+        "0..2",
+        "DecisionDigestValues",
+        "StringValues",
+        "DecisionDigestValues",
+        "DecisionPartyValues",
+        "DecisionPartyValues",
+        "OptionDecisionPartyValues",
+        "BOOLEAN"
+      ],
+      "HoldRefusedSelfReview": [
+        "StringValues",
+        "0..2",
+        "0..2",
+        "DecisionDigestValues",
+        "StringValues",
+        "DecisionDigestValues",
+        "DecisionPartyValues",
+        "DecisionPartyValues",
+        "OptionDecisionPartyValues",
+        "BOOLEAN"
+      ],
+      "HoldRefusedWindow": [
+        "StringValues",
+        "0..2",
+        "0..2",
+        "DecisionDigestValues",
+        "StringValues",
+        "DecisionDigestValues",
+        "DecisionPartyValues",
+        "DecisionPartyValues",
+        "OptionDecisionPartyValues",
+        "BOOLEAN"
+      ],
+      "HoldReplayedApproved": [
+        "StringValues",
+        "0..2",
+        "0..2",
+        "DecisionDigestValues",
+        "StringValues",
+        "DecisionDigestValues",
+        "DecisionPartyValues",
+        "DecisionPartyValues",
+        "OptionDecisionPartyValues",
+        "BOOLEAN"
+      ],
+      "HoldReplayedExecuted": [
+        "StringValues",
+        "0..2",
+        "0..2",
+        "DecisionDigestValues",
+        "StringValues",
+        "DecisionDigestValues",
+        "DecisionPartyValues",
+        "DecisionPartyValues",
+        "OptionDecisionPartyValues",
+        "BOOLEAN"
+      ],
+      "HoldReplayedExecutionRefused": [
+        "StringValues",
+        "0..2",
+        "0..2",
+        "DecisionDigestValues",
+        "StringValues",
+        "DecisionDigestValues",
+        "DecisionPartyValues",
+        "DecisionPartyValues",
+        "OptionDecisionPartyValues",
+        "BOOLEAN"
+      ],
+      "HoldReplayedExpired": [
+        "StringValues",
+        "0..2",
+        "0..2",
+        "DecisionDigestValues",
+        "StringValues",
+        "DecisionDigestValues",
+        "DecisionPartyValues",
+        "DecisionPartyValues",
+        "OptionDecisionPartyValues",
+        "BOOLEAN"
+      ],
+      "HoldReplayedOpen": [
+        "StringValues",
+        "0..2",
+        "0..2",
+        "DecisionDigestValues",
+        "StringValues",
+        "DecisionDigestValues",
+        "DecisionPartyValues",
+        "DecisionPartyValues",
+        "OptionDecisionPartyValues",
+        "BOOLEAN"
+      ],
+      "HoldReplayedRejected": [
+        "StringValues",
+        "0..2",
+        "0..2",
+        "DecisionDigestValues",
+        "StringValues",
+        "DecisionDigestValues",
+        "DecisionPartyValues",
+        "DecisionPartyValues",
+        "OptionDecisionPartyValues",
+        "BOOLEAN"
+      ],
+      "HoldReplayedWithdrawn": [
+        "StringValues",
+        "0..2",
+        "0..2",
+        "DecisionDigestValues",
+        "StringValues",
+        "DecisionDigestValues",
+        "DecisionPartyValues",
+        "DecisionPartyValues",
+        "OptionDecisionPartyValues",
+        "BOOLEAN"
+      ],
+      "HoldReview": [
+        "StringValues",
+        "0..2",
+        "0..2",
+        "DecisionDigestValues",
+        "StringValues",
+        "DecisionDigestValues",
+        "DecisionPartyValues",
+        "DecisionPartyValues",
+        "OptionDecisionPartyValues",
+        "BOOLEAN"
+      ],
+      "PresentAtDeadline": [
+        "DecisionPartyValues",
+        "DecisionDigestValues",
+        "BOOLEAN",
+        "OptionDecisionDigestValues",
+        "0..2",
+        "0..2"
+      ],
+      "PresentRefusedIncomplete": [
+        "DecisionPartyValues",
+        "DecisionDigestValues",
+        "BOOLEAN",
+        "OptionDecisionDigestValues",
+        "0..2",
+        "0..2"
+      ],
+      "PresentRefusedNotOpenApproved": [
+        "DecisionPartyValues",
+        "DecisionDigestValues",
+        "BOOLEAN",
+        "OptionDecisionDigestValues",
+        "0..2",
+        "0..2"
+      ],
+      "PresentRefusedNotOpenExecuted": [
+        "DecisionPartyValues",
+        "DecisionDigestValues",
+        "BOOLEAN",
+        "OptionDecisionDigestValues",
+        "0..2",
+        "0..2"
+      ],
+      "PresentRefusedNotOpenExecutionRefused": [
+        "DecisionPartyValues",
+        "DecisionDigestValues",
+        "BOOLEAN",
+        "OptionDecisionDigestValues",
+        "0..2",
+        "0..2"
+      ],
+      "PresentRefusedNotOpenExpired": [
+        "DecisionPartyValues",
+        "DecisionDigestValues",
+        "BOOLEAN",
+        "OptionDecisionDigestValues",
+        "0..2",
+        "0..2"
+      ],
+      "PresentRefusedNotOpenRejected": [
+        "DecisionPartyValues",
+        "DecisionDigestValues",
+        "BOOLEAN",
+        "OptionDecisionDigestValues",
+        "0..2",
+        "0..2"
+      ],
+      "PresentRefusedNotOpenWithdrawn": [
+        "DecisionPartyValues",
+        "DecisionDigestValues",
+        "BOOLEAN",
+        "OptionDecisionDigestValues",
+        "0..2",
+        "0..2"
+      ],
+      "PresentRefusedSubjectChanged": [
+        "DecisionPartyValues",
+        "DecisionDigestValues",
+        "BOOLEAN",
+        "OptionDecisionDigestValues",
+        "0..2",
+        "0..2"
+      ],
+      "PresentRefusedUntimed": [
+        "DecisionPartyValues",
+        "DecisionDigestValues",
+        "BOOLEAN",
+        "OptionDecisionDigestValues",
+        "0..2",
+        "0..2"
+      ],
+      "PresentRefusedWrongApproverAudience": [
+        "DecisionPartyValues",
+        "DecisionDigestValues",
+        "BOOLEAN",
+        "OptionDecisionDigestValues",
+        "0..2",
+        "0..2"
+      ],
+      "PresentRefusedWrongReviewerAudience": [
+        "DecisionPartyValues",
+        "DecisionDigestValues",
+        "BOOLEAN",
+        "OptionDecisionDigestValues",
+        "0..2",
+        "0..2"
+      ],
+      "PresentToApprover": [
+        "DecisionPartyValues",
+        "DecisionDigestValues",
+        "BOOLEAN",
+        "OptionDecisionDigestValues",
+        "0..2",
+        "0..2"
+      ],
+      "PresentToReviewer": [
+        "DecisionPartyValues",
+        "DecisionDigestValues",
+        "BOOLEAN",
+        "OptionDecisionDigestValues",
+        "0..2",
+        "0..2"
+      ],
+      "RecordExecuted": [
+        "StringValues",
+        "DecisionDigestValues",
+        "0..2"
+      ],
+      "RecordExecutedRefusedBinding": [
+        "StringValues",
+        "DecisionDigestValues",
+        "0..2"
+      ],
+      "RecordExecutedRefusedNotApprovedExecutionRefused": [
+        "StringValues",
+        "DecisionDigestValues",
+        "0..2"
+      ],
+      "RecordExecutedRefusedNotApprovedExpired": [
+        "StringValues",
+        "DecisionDigestValues",
+        "0..2"
+      ],
+      "RecordExecutedRefusedNotApprovedOpen": [
+        "StringValues",
+        "DecisionDigestValues",
+        "0..2"
+      ],
+      "RecordExecutedRefusedNotApprovedRejected": [
+        "StringValues",
+        "DecisionDigestValues",
+        "0..2"
+      ],
+      "RecordExecutedRefusedNotApprovedWithdrawn": [
+        "StringValues",
+        "DecisionDigestValues",
+        "0..2"
+      ],
+      "RecordExecutedRefusedNotAuthorized": [
+        "StringValues",
+        "DecisionDigestValues",
+        "0..2"
+      ],
+      "RecordExecutedReplayRefusedBinding": [
+        "StringValues",
+        "DecisionDigestValues",
+        "0..2"
+      ],
+      "RecordExecutedReplayed": [
+        "StringValues",
+        "DecisionDigestValues",
+        "0..2"
+      ],
+      "ReleaseExecution": [
+        "0..2"
+      ],
+      "ReleaseExecutionAtDeadline": [
+        "0..2"
+      ],
+      "ReleaseExecutionRefusedNotApprovedExecuted": [
+        "0..2"
+      ],
+      "ReleaseExecutionRefusedNotApprovedExecutionRefused": [
+        "0..2"
+      ],
+      "ReleaseExecutionRefusedNotApprovedExpired": [
+        "0..2"
+      ],
+      "ReleaseExecutionRefusedNotApprovedOpen": [
+        "0..2"
+      ],
+      "ReleaseExecutionRefusedNotApprovedRejected": [
+        "0..2"
+      ],
+      "ReleaseExecutionRefusedNotApprovedWithdrawn": [
+        "0..2"
+      ],
+      "ReleaseExecutionRefusedNotAuthorized": [
+        "0..2"
+      ],
+      "ReviewAllowed": [
+        "DurableDecisionReviewVerdictValues",
+        "DecisionPartyValues",
+        "DecisionDigestValues",
+        "OptionStringValues",
+        "0..2"
+      ],
+      "ReviewAtDeadline": [
+        "DurableDecisionReviewVerdictValues",
+        "DecisionPartyValues",
+        "DecisionDigestValues",
+        "OptionStringValues",
+        "0..2"
+      ],
+      "ReviewDenied": [
+        "DurableDecisionReviewVerdictValues",
+        "DecisionPartyValues",
+        "DecisionDigestValues",
+        "OptionStringValues",
+        "0..2"
+      ],
+      "ReviewEscalated": [
+        "DurableDecisionReviewVerdictValues",
+        "DecisionPartyValues",
+        "DecisionDigestValues",
+        "OptionStringValues",
+        "0..2"
+      ],
+      "ReviewRefusedEvidenceRequired": [
+        "DurableDecisionReviewVerdictValues",
+        "DecisionPartyValues",
+        "DecisionDigestValues",
+        "OptionStringValues",
+        "0..2"
+      ],
+      "ReviewRefusedHumanStage": [
+        "DurableDecisionReviewVerdictValues",
+        "DecisionPartyValues",
+        "DecisionDigestValues",
+        "OptionStringValues",
+        "0..2"
+      ],
+      "ReviewRefusedNotOpenApproved": [
+        "DurableDecisionReviewVerdictValues",
+        "DecisionPartyValues",
+        "DecisionDigestValues",
+        "OptionStringValues",
+        "0..2"
+      ],
+      "ReviewRefusedNotOpenExecuted": [
+        "DurableDecisionReviewVerdictValues",
+        "DecisionPartyValues",
+        "DecisionDigestValues",
+        "OptionStringValues",
+        "0..2"
+      ],
+      "ReviewRefusedNotOpenExecutionRefused": [
+        "DurableDecisionReviewVerdictValues",
+        "DecisionPartyValues",
+        "DecisionDigestValues",
+        "OptionStringValues",
+        "0..2"
+      ],
+      "ReviewRefusedNotOpenExpired": [
+        "DurableDecisionReviewVerdictValues",
+        "DecisionPartyValues",
+        "DecisionDigestValues",
+        "OptionStringValues",
+        "0..2"
+      ],
+      "ReviewRefusedNotOpenRejected": [
+        "DurableDecisionReviewVerdictValues",
+        "DecisionPartyValues",
+        "DecisionDigestValues",
+        "OptionStringValues",
+        "0..2"
+      ],
+      "ReviewRefusedNotOpenWithdrawn": [
+        "DurableDecisionReviewVerdictValues",
+        "DecisionPartyValues",
+        "DecisionDigestValues",
+        "OptionStringValues",
+        "0..2"
+      ],
+      "ReviewRefusedPresentationIncomplete": [
+        "DurableDecisionReviewVerdictValues",
+        "DecisionPartyValues",
+        "DecisionDigestValues",
+        "OptionStringValues",
+        "0..2"
+      ],
+      "ReviewRefusedSubjectChanged": [
+        "DurableDecisionReviewVerdictValues",
+        "DecisionPartyValues",
+        "DecisionDigestValues",
+        "OptionStringValues",
+        "0..2"
+      ],
+      "ReviewRefusedWrongReviewer": [
+        "DurableDecisionReviewVerdictValues",
+        "DecisionPartyValues",
+        "DecisionDigestValues",
+        "OptionStringValues",
+        "0..2"
+      ],
+      "SettleNoticeRefusedNotEndedApproved": [
+        "BOOLEAN"
+      ],
+      "SettleNoticeRefusedNotEndedOpen": [
+        "BOOLEAN"
+      ],
+      "SettleReply": [
+        "DecisionDigestValues"
+      ],
+      "SettleReplyRefusedNotExecutedApproved": [
+        "DecisionDigestValues"
+      ],
+      "SettleReplyRefusedNotExecutedExecutionRefused": [
+        "DecisionDigestValues"
+      ],
+      "SettleReplyRefusedNotExecutedExpired": [
+        "DecisionDigestValues"
+      ],
+      "SettleReplyRefusedNotExecutedOpen": [
+        "DecisionDigestValues"
+      ],
+      "SettleReplyRefusedNotExecutedRejected": [
+        "DecisionDigestValues"
+      ],
+      "SettleReplyRefusedNotExecutedWithdrawn": [
+        "DecisionDigestValues"
+      ],
+      "WithdrawAtDeadline": [
+        "DecisionPartyValues",
+        "BOOLEAN",
+        "0..2"
+      ],
+      "WithdrawByHost": [
+        "DecisionPartyValues",
+        "BOOLEAN",
+        "0..2"
+      ],
+      "WithdrawByRequester": [
+        "DecisionPartyValues",
+        "BOOLEAN",
+        "0..2"
+      ],
+      "WithdrawRefusedNotOpenApproved": [
+        "DecisionPartyValues",
+        "BOOLEAN",
+        "0..2"
+      ],
+      "WithdrawRefusedNotOpenExecuted": [
+        "DecisionPartyValues",
+        "BOOLEAN",
+        "0..2"
+      ],
+      "WithdrawRefusedNotOpenExecutionRefused": [
+        "DecisionPartyValues",
+        "BOOLEAN",
+        "0..2"
+      ],
+      "WithdrawRefusedNotOpenExpired": [
+        "DecisionPartyValues",
+        "BOOLEAN",
+        "0..2"
+      ],
+      "WithdrawRefusedNotOpenRejected": [
+        "DecisionPartyValues",
+        "BOOLEAN",
+        "0..2"
+      ],
+      "WithdrawRefusedNotOpenWithdrawn": [
+        "DecisionPartyValues",
+        "BOOLEAN",
+        "0..2"
+      ],
+      "WithdrawRefusedNotRequester": [
+        "DecisionPartyValues",
+        "BOOLEAN",
+        "0..2"
+      ]
+    },
+    "domain_recipes": {
+      "cfg:DecisionDigestValues": "DecisionDigestValuesDeep",
+      "cfg:DecisionPartyValues": "DecisionPartyValuesDeep",
+      "cfg:DurableDecisionReviewVerdictValues": "{\"Allow\", \"Deny\", \"Escalate\"}",
+      "cfg:InputSamples_Decide_carried_audience": "InputSamples_Decide_carried_audienceDeep",
+      "cfg:InputSamples_Decide_carried_complete": "InputSamples_Decide_carried_completeDeep",
+      "cfg:InputSamples_Decide_carried_digest": "InputSamples_Decide_carried_digestDeep",
+      "cfg:InputSamples_Decide_carried_link_served_digest": "InputSamples_Decide_carried_link_served_digestDeep",
+      "cfg:NatValues": "{0, 1, 2}",
+      "cfg:StringValues": "{\"alpha\", \"beta\"}",
+      "model:DecisionDigestValuesDeep": "{\"alpha\", \"beta\"}",
+      "model:DecisionPartyValuesDeep": "{\"alpha\", \"beta\"}",
+      "model:InputSamples_Decide_carried_audienceDeep": "OptionDecisionPartyValues",
+      "model:InputSamples_Decide_carried_completeDeep": "BOOLEAN",
+      "model:InputSamples_Decide_carried_digestDeep": "OptionDecisionDigestValues",
+      "model:InputSamples_Decide_carried_link_served_digestDeep": "OptionDecisionDigestValues",
+      "model:None": "[tag |-> \"none\", value |-> \"none\"]",
+      "model:OptionDecisionDigestValues": "{None} \\cup {Some(x) : x \\in DecisionDigestValues}",
+      "model:OptionDecisionPartyValues": "{None} \\cup {Some(x) : x \\in DecisionPartyValues}",
+      "model:OptionStringValues": "{None} \\cup {Some(x) : x \\in StringValues}",
+      "model:OptionU64Values": "{None} \\cup {Some(x) : x \\in NatValues}",
+      "model:Some(v)": "[tag |-> \"some\", value |-> v]"
+    },
+    "binding_orders": {
+      "AuthorizeExecution": [
+        "operation_id",
+        "request_digest",
+        "now_ms"
+      ],
+      "AuthorizeExecutionAtDeadline": [
+        "operation_id",
+        "request_digest",
+        "now_ms",
+        "approver_current"
+      ],
+      "AuthorizeExecutionRefusedApproverRevoked": [
+        "operation_id",
+        "request_digest",
+        "now_ms"
+      ],
+      "AuthorizeExecutionRefusedBinding": [
+        "operation_id",
+        "request_digest",
+        "approver_current",
+        "now_ms"
+      ],
+      "AuthorizeExecutionRefusedNotApprovedExecuted": [
+        "operation_id",
+        "request_digest",
+        "approver_current",
+        "now_ms"
+      ],
+      "AuthorizeExecutionRefusedNotApprovedExecutionRefused": [
+        "operation_id",
+        "request_digest",
+        "approver_current",
+        "now_ms"
+      ],
+      "AuthorizeExecutionRefusedNotApprovedExpired": [
+        "operation_id",
+        "request_digest",
+        "approver_current",
+        "now_ms"
+      ],
+      "AuthorizeExecutionRefusedNotApprovedOpen": [
+        "operation_id",
+        "request_digest",
+        "approver_current",
+        "now_ms"
+      ],
+      "AuthorizeExecutionRefusedNotApprovedRejected": [
+        "operation_id",
+        "request_digest",
+        "approver_current",
+        "now_ms"
+      ],
+      "AuthorizeExecutionRefusedNotApprovedWithdrawn": [
+        "operation_id",
+        "request_digest",
+        "approver_current",
+        "now_ms"
+      ],
+      "AuthorizeExecutionRefusedRevokedSettlementOwed": [
+        "operation_id",
+        "request_digest",
+        "now_ms"
+      ],
+      "AuthorizeExecutionRefusedSettlementOwed": [
+        "operation_id",
+        "request_digest",
+        "now_ms",
+        "approver_current"
+      ],
+      "CloseRefusedNotApprovedExecuted": [
+        "now_ms"
+      ],
+      "CloseRefusedNotApprovedExecutionRefused": [
+        "now_ms"
+      ],
+      "CloseRefusedNotApprovedExpired": [
+        "now_ms"
+      ],
+      "CloseRefusedNotApprovedOpen": [
+        "now_ms"
+      ],
+      "CloseRefusedNotApprovedRejected": [
+        "now_ms"
+      ],
+      "CloseRefusedNotApprovedWithdrawn": [
+        "now_ms"
+      ],
+      "DecideApproved": [
+        "now_ms",
+        "evidence_digest",
+        "digest",
+        "approver_id",
+        "decider",
+        "carried_presentation_at_ms",
+        "carried_audience",
+        "carried_digest",
+        "carried_complete",
+        "carried_link_served_digest",
+        "observed_at_ms"
+      ],
+      "DecideAtDeadline": [
+        "now_ms",
+        "approve",
+        "approver_id",
+        "decider",
+        "digest",
+        "evidence_digest",
+        "eligible",
+        "carried_presentation_at_ms",
+        "carried_audience",
+        "carried_digest",
+        "carried_complete",
+        "carried_link_served_digest",
+        "observed_at_ms"
+      ],
+      "DecideRefusedDecidedBeforePresentation": [
+        "now_ms",
+        "evidence_digest",
+        "digest",
+        "approver_id",
+        "decider",
+        "approve",
+        "carried_presentation_at_ms",
+        "carried_audience",
+        "carried_digest",
+        "carried_complete",
+        "carried_link_served_digest",
+        "observed_at_ms"
+      ],
+      "DecideRefusedEvidenceRequired": [
+        "now_ms",
+        "evidence_digest",
+        "approve",
+        "approver_id",
+        "decider",
+        "digest",
+        "eligible",
+        "carried_presentation_at_ms",
+        "carried_audience",
+        "carried_digest",
+        "carried_complete",
+        "carried_link_served_digest",
+        "observed_at_ms"
+      ],
+      "DecideRefusedNotEligible": [
+        "now_ms",
+        "evidence_digest",
+        "digest",
+        "approver_id",
+        "eligible",
+        "approve",
+        "decider",
+        "carried_presentation_at_ms",
+        "carried_audience",
+        "carried_digest",
+        "carried_complete",
+        "carried_link_served_digest",
+        "observed_at_ms"
+      ],
+      "DecideRefusedNotOpenApproved": [
+        "approve",
+        "approver_id",
+        "decider",
+        "digest",
+        "evidence_digest",
+        "eligible",
+        "carried_presentation_at_ms",
+        "carried_audience",
+        "carried_digest",
+        "carried_complete",
+        "carried_link_served_digest",
+        "observed_at_ms",
+        "now_ms"
+      ],
+      "DecideRefusedNotOpenExecuted": [
+        "approve",
+        "approver_id",
+        "decider",
+        "digest",
+        "evidence_digest",
+        "eligible",
+        "carried_presentation_at_ms",
+        "carried_audience",
+        "carried_digest",
+        "carried_complete",
+        "carried_link_served_digest",
+        "observed_at_ms",
+        "now_ms"
+      ],
+      "DecideRefusedNotOpenExecutionRefused": [
+        "approve",
+        "approver_id",
+        "decider",
+        "digest",
+        "evidence_digest",
+        "eligible",
+        "carried_presentation_at_ms",
+        "carried_audience",
+        "carried_digest",
+        "carried_complete",
+        "carried_link_served_digest",
+        "observed_at_ms",
+        "now_ms"
+      ],
+      "DecideRefusedNotOpenExpired": [
+        "approve",
+        "approver_id",
+        "decider",
+        "digest",
+        "evidence_digest",
+        "eligible",
+        "carried_presentation_at_ms",
+        "carried_audience",
+        "carried_digest",
+        "carried_complete",
+        "carried_link_served_digest",
+        "observed_at_ms",
+        "now_ms"
+      ],
+      "DecideRefusedNotOpenRejected": [
+        "approve",
+        "approver_id",
+        "decider",
+        "digest",
+        "evidence_digest",
+        "eligible",
+        "carried_presentation_at_ms",
+        "carried_audience",
+        "carried_digest",
+        "carried_complete",
+        "carried_link_served_digest",
+        "observed_at_ms",
+        "now_ms"
+      ],
+      "DecideRefusedNotOpenWithdrawn": [
+        "approve",
+        "approver_id",
+        "decider",
+        "digest",
+        "evidence_digest",
+        "eligible",
+        "carried_presentation_at_ms",
+        "carried_audience",
+        "carried_digest",
+        "carried_complete",
+        "carried_link_served_digest",
+        "observed_at_ms",
+        "now_ms"
+      ],
+      "DecideRefusedPresentationIncomplete": [
+        "now_ms",
+        "evidence_digest",
+        "digest",
+        "approver_id",
+        "decider",
+        "approve",
+        "carried_presentation_at_ms",
+        "carried_audience",
+        "carried_digest",
+        "carried_complete",
+        "carried_link_served_digest",
+        "observed_at_ms"
+      ],
+      "DecideRefusedReviewStage": [
+        "now_ms",
+        "approve",
+        "approver_id",
+        "decider",
+        "digest",
+        "evidence_digest",
+        "eligible",
+        "carried_presentation_at_ms",
+        "carried_audience",
+        "carried_digest",
+        "carried_complete",
+        "carried_link_served_digest",
+        "observed_at_ms"
+      ],
+      "DecideRefusedSelfApproval": [
+        "now_ms",
+        "evidence_digest",
+        "digest",
+        "approver_id",
+        "decider",
+        "approve",
+        "carried_presentation_at_ms",
+        "carried_audience",
+        "carried_digest",
+        "carried_complete",
+        "carried_link_served_digest",
+        "observed_at_ms"
+      ],
+      "DecideRefusedSubjectChanged": [
+        "now_ms",
+        "evidence_digest",
+        "digest",
+        "approve",
+        "approver_id",
+        "decider",
+        "eligible",
+        "carried_presentation_at_ms",
+        "carried_audience",
+        "carried_digest",
+        "carried_complete",
+        "carried_link_served_digest",
+        "observed_at_ms"
+      ],
+      "DecideRejected": [
+        "now_ms",
+        "evidence_digest",
+        "digest",
+        "approver_id",
+        "decider",
+        "carried_presentation_at_ms",
+        "carried_audience",
+        "carried_digest",
+        "carried_complete",
+        "carried_link_served_digest",
+        "observed_at_ms"
+      ],
+      "ExpireSettledExecuted": [
+        "now_ms"
+      ],
+      "ExpireSettledExecutionRefused": [
+        "now_ms"
+      ],
+      "ExpireSettledExpired": [
+        "now_ms"
+      ],
+      "ExpireSettledRejected": [
+        "now_ms"
+      ],
+      "ExpireSettledWithdrawn": [
+        "now_ms"
+      ],
+      "HoldConflictApproved": [
+        "decision_id",
+        "deadline_at_ms",
+        "subject_digest",
+        "operation_id",
+        "request_digest",
+        "requester",
+        "approver_id",
+        "reviewer",
+        "notice_routable",
+        "now_ms"
+      ],
+      "HoldConflictExecuted": [
+        "decision_id",
+        "deadline_at_ms",
+        "subject_digest",
+        "operation_id",
+        "request_digest",
+        "requester",
+        "approver_id",
+        "reviewer",
+        "notice_routable",
+        "now_ms"
+      ],
+      "HoldConflictExecutionRefused": [
+        "decision_id",
+        "deadline_at_ms",
+        "subject_digest",
+        "operation_id",
+        "request_digest",
+        "requester",
+        "approver_id",
+        "reviewer",
+        "notice_routable",
+        "now_ms"
+      ],
+      "HoldConflictExpired": [
+        "decision_id",
+        "deadline_at_ms",
+        "subject_digest",
+        "operation_id",
+        "request_digest",
+        "requester",
+        "approver_id",
+        "reviewer",
+        "notice_routable",
+        "now_ms"
+      ],
+      "HoldConflictOpen": [
+        "decision_id",
+        "deadline_at_ms",
+        "subject_digest",
+        "operation_id",
+        "request_digest",
+        "requester",
+        "approver_id",
+        "reviewer",
+        "notice_routable",
+        "now_ms"
+      ],
+      "HoldConflictRejected": [
+        "decision_id",
+        "deadline_at_ms",
+        "subject_digest",
+        "operation_id",
+        "request_digest",
+        "requester",
+        "approver_id",
+        "reviewer",
+        "notice_routable",
+        "now_ms"
+      ],
+      "HoldConflictWithdrawn": [
+        "decision_id",
+        "deadline_at_ms",
+        "subject_digest",
+        "operation_id",
+        "request_digest",
+        "requester",
+        "approver_id",
+        "reviewer",
+        "notice_routable",
+        "now_ms"
+      ],
+      "HoldHuman": [
+        "decision_id",
+        "operation_id",
+        "now_ms",
+        "deadline_at_ms",
+        "reviewer",
+        "subject_digest",
+        "request_digest",
+        "requester",
+        "approver_id",
+        "notice_routable"
+      ],
+      "HoldRefusedSelfReview": [
+        "now_ms",
+        "deadline_at_ms",
+        "requester",
+        "reviewer",
+        "decision_id",
+        "subject_digest",
+        "operation_id",
+        "request_digest",
+        "approver_id",
+        "notice_routable"
+      ],
+      "HoldRefusedWindow": [
+        "now_ms",
+        "deadline_at_ms",
+        "decision_id",
+        "subject_digest",
+        "operation_id",
+        "request_digest",
+        "requester",
+        "approver_id",
+        "reviewer",
+        "notice_routable"
+      ],
+      "HoldReplayedApproved": [
+        "decision_id",
+        "deadline_at_ms",
+        "subject_digest",
+        "operation_id",
+        "request_digest",
+        "requester",
+        "approver_id",
+        "reviewer",
+        "notice_routable",
+        "now_ms"
+      ],
+      "HoldReplayedExecuted": [
+        "decision_id",
+        "deadline_at_ms",
+        "subject_digest",
+        "operation_id",
+        "request_digest",
+        "requester",
+        "approver_id",
+        "reviewer",
+        "notice_routable",
+        "now_ms"
+      ],
+      "HoldReplayedExecutionRefused": [
+        "decision_id",
+        "deadline_at_ms",
+        "subject_digest",
+        "operation_id",
+        "request_digest",
+        "requester",
+        "approver_id",
+        "reviewer",
+        "notice_routable",
+        "now_ms"
+      ],
+      "HoldReplayedExpired": [
+        "decision_id",
+        "deadline_at_ms",
+        "subject_digest",
+        "operation_id",
+        "request_digest",
+        "requester",
+        "approver_id",
+        "reviewer",
+        "notice_routable",
+        "now_ms"
+      ],
+      "HoldReplayedOpen": [
+        "decision_id",
+        "deadline_at_ms",
+        "subject_digest",
+        "operation_id",
+        "request_digest",
+        "requester",
+        "approver_id",
+        "reviewer",
+        "notice_routable",
+        "now_ms"
+      ],
+      "HoldReplayedRejected": [
+        "decision_id",
+        "deadline_at_ms",
+        "subject_digest",
+        "operation_id",
+        "request_digest",
+        "requester",
+        "approver_id",
+        "reviewer",
+        "notice_routable",
+        "now_ms"
+      ],
+      "HoldReplayedWithdrawn": [
+        "decision_id",
+        "deadline_at_ms",
+        "subject_digest",
+        "operation_id",
+        "request_digest",
+        "requester",
+        "approver_id",
+        "reviewer",
+        "notice_routable",
+        "now_ms"
+      ],
+      "HoldReview": [
+        "decision_id",
+        "operation_id",
+        "now_ms",
+        "deadline_at_ms",
+        "reviewer",
+        "requester",
+        "subject_digest",
+        "request_digest",
+        "approver_id",
+        "notice_routable"
+      ],
+      "PresentAtDeadline": [
+        "now_ms",
+        "audience",
+        "digest",
+        "complete",
+        "link_served_digest",
+        "presented_at_ms"
+      ],
+      "PresentRefusedIncomplete": [
+        "now_ms",
+        "digest",
+        "audience",
+        "complete",
+        "link_served_digest",
+        "presented_at_ms"
+      ],
+      "PresentRefusedNotOpenApproved": [
+        "audience",
+        "digest",
+        "complete",
+        "link_served_digest",
+        "presented_at_ms",
+        "now_ms"
+      ],
+      "PresentRefusedNotOpenExecuted": [
+        "audience",
+        "digest",
+        "complete",
+        "link_served_digest",
+        "presented_at_ms",
+        "now_ms"
+      ],
+      "PresentRefusedNotOpenExecutionRefused": [
+        "audience",
+        "digest",
+        "complete",
+        "link_served_digest",
+        "presented_at_ms",
+        "now_ms"
+      ],
+      "PresentRefusedNotOpenExpired": [
+        "audience",
+        "digest",
+        "complete",
+        "link_served_digest",
+        "presented_at_ms",
+        "now_ms"
+      ],
+      "PresentRefusedNotOpenRejected": [
+        "audience",
+        "digest",
+        "complete",
+        "link_served_digest",
+        "presented_at_ms",
+        "now_ms"
+      ],
+      "PresentRefusedNotOpenWithdrawn": [
+        "audience",
+        "digest",
+        "complete",
+        "link_served_digest",
+        "presented_at_ms",
+        "now_ms"
+      ],
+      "PresentRefusedSubjectChanged": [
+        "now_ms",
+        "digest",
+        "audience",
+        "complete",
+        "link_served_digest",
+        "presented_at_ms"
+      ],
+      "PresentRefusedUntimed": [
+        "now_ms",
+        "digest",
+        "audience",
+        "complete",
+        "link_served_digest",
+        "presented_at_ms"
+      ],
+      "PresentRefusedWrongApproverAudience": [
+        "now_ms",
+        "digest",
+        "audience",
+        "complete",
+        "link_served_digest",
+        "presented_at_ms"
+      ],
+      "PresentRefusedWrongReviewerAudience": [
+        "now_ms",
+        "digest",
+        "audience",
+        "complete",
+        "link_served_digest",
+        "presented_at_ms"
+      ],
+      "PresentToApprover": [
+        "now_ms",
+        "digest",
+        "audience",
+        "complete",
+        "link_served_digest",
+        "presented_at_ms"
+      ],
+      "PresentToReviewer": [
+        "now_ms",
+        "digest",
+        "audience",
+        "complete",
+        "link_served_digest",
+        "presented_at_ms"
+      ],
+      "RecordExecuted": [
+        "operation_id",
+        "request_digest",
+        "now_ms"
+      ],
+      "RecordExecutedRefusedBinding": [
+        "operation_id",
+        "request_digest",
+        "now_ms"
+      ],
+      "RecordExecutedRefusedNotApprovedExecutionRefused": [
+        "operation_id",
+        "request_digest",
+        "now_ms"
+      ],
+      "RecordExecutedRefusedNotApprovedExpired": [
+        "operation_id",
+        "request_digest",
+        "now_ms"
+      ],
+      "RecordExecutedRefusedNotApprovedOpen": [
+        "operation_id",
+        "request_digest",
+        "now_ms"
+      ],
+      "RecordExecutedRefusedNotApprovedRejected": [
+        "operation_id",
+        "request_digest",
+        "now_ms"
+      ],
+      "RecordExecutedRefusedNotApprovedWithdrawn": [
+        "operation_id",
+        "request_digest",
+        "now_ms"
+      ],
+      "RecordExecutedRefusedNotAuthorized": [
+        "operation_id",
+        "request_digest",
+        "now_ms"
+      ],
+      "RecordExecutedReplayRefusedBinding": [
+        "operation_id",
+        "request_digest",
+        "now_ms"
+      ],
+      "RecordExecutedReplayed": [
+        "operation_id",
+        "request_digest",
+        "now_ms"
+      ],
+      "ReleaseExecution": [
+        "now_ms"
+      ],
+      "ReleaseExecutionAtDeadline": [
+        "now_ms"
+      ],
+      "ReleaseExecutionRefusedNotApprovedExecuted": [
+        "now_ms"
+      ],
+      "ReleaseExecutionRefusedNotApprovedExecutionRefused": [
+        "now_ms"
+      ],
+      "ReleaseExecutionRefusedNotApprovedExpired": [
+        "now_ms"
+      ],
+      "ReleaseExecutionRefusedNotApprovedOpen": [
+        "now_ms"
+      ],
+      "ReleaseExecutionRefusedNotApprovedRejected": [
+        "now_ms"
+      ],
+      "ReleaseExecutionRefusedNotApprovedWithdrawn": [
+        "now_ms"
+      ],
+      "ReleaseExecutionRefusedNotAuthorized": [
+        "now_ms"
+      ],
+      "ReviewAllowed": [
+        "now_ms",
+        "reviewer",
+        "evidence_digest",
+        "digest",
+        "verdict"
+      ],
+      "ReviewAtDeadline": [
+        "now_ms",
+        "verdict",
+        "reviewer",
+        "digest",
+        "evidence_digest"
+      ],
+      "ReviewDenied": [
+        "now_ms",
+        "reviewer",
+        "evidence_digest",
+        "digest",
+        "verdict"
+      ],
+      "ReviewEscalated": [
+        "now_ms",
+        "reviewer",
+        "evidence_digest",
+        "digest",
+        "verdict"
+      ],
+      "ReviewRefusedEvidenceRequired": [
+        "now_ms",
+        "reviewer",
+        "evidence_digest",
+        "verdict",
+        "digest"
+      ],
+      "ReviewRefusedHumanStage": [
+        "now_ms",
+        "verdict",
+        "reviewer",
+        "digest",
+        "evidence_digest"
+      ],
+      "ReviewRefusedNotOpenApproved": [
+        "verdict",
+        "reviewer",
+        "digest",
+        "evidence_digest",
+        "now_ms"
+      ],
+      "ReviewRefusedNotOpenExecuted": [
+        "verdict",
+        "reviewer",
+        "digest",
+        "evidence_digest",
+        "now_ms"
+      ],
+      "ReviewRefusedNotOpenExecutionRefused": [
+        "verdict",
+        "reviewer",
+        "digest",
+        "evidence_digest",
+        "now_ms"
+      ],
+      "ReviewRefusedNotOpenExpired": [
+        "verdict",
+        "reviewer",
+        "digest",
+        "evidence_digest",
+        "now_ms"
+      ],
+      "ReviewRefusedNotOpenRejected": [
+        "verdict",
+        "reviewer",
+        "digest",
+        "evidence_digest",
+        "now_ms"
+      ],
+      "ReviewRefusedNotOpenWithdrawn": [
+        "verdict",
+        "reviewer",
+        "digest",
+        "evidence_digest",
+        "now_ms"
+      ],
+      "ReviewRefusedPresentationIncomplete": [
+        "now_ms",
+        "reviewer",
+        "evidence_digest",
+        "digest",
+        "verdict"
+      ],
+      "ReviewRefusedSubjectChanged": [
+        "now_ms",
+        "reviewer",
+        "evidence_digest",
+        "digest",
+        "verdict"
+      ],
+      "ReviewRefusedWrongReviewer": [
+        "now_ms",
+        "reviewer",
+        "verdict",
+        "digest",
+        "evidence_digest"
+      ],
+      "SettleNoticeRefusedNotEndedApproved": [
+        "delivered"
+      ],
+      "SettleNoticeRefusedNotEndedOpen": [
+        "delivered"
+      ],
+      "SettleReply": [
+        "digest"
+      ],
+      "SettleReplyRefusedNotExecutedApproved": [
+        "digest"
+      ],
+      "SettleReplyRefusedNotExecutedExecutionRefused": [
+        "digest"
+      ],
+      "SettleReplyRefusedNotExecutedExpired": [
+        "digest"
+      ],
+      "SettleReplyRefusedNotExecutedOpen": [
+        "digest"
+      ],
+      "SettleReplyRefusedNotExecutedRejected": [
+        "digest"
+      ],
+      "SettleReplyRefusedNotExecutedWithdrawn": [
+        "digest"
+      ],
+      "WithdrawAtDeadline": [
+        "now_ms",
+        "withdrawer",
+        "by_host"
+      ],
+      "WithdrawByHost": [
+        "now_ms",
+        "withdrawer"
+      ],
+      "WithdrawByRequester": [
+        "now_ms",
+        "withdrawer"
+      ],
+      "WithdrawRefusedNotOpenApproved": [
+        "withdrawer",
+        "by_host",
+        "now_ms"
+      ],
+      "WithdrawRefusedNotOpenExecuted": [
+        "withdrawer",
+        "by_host",
+        "now_ms"
+      ],
+      "WithdrawRefusedNotOpenExecutionRefused": [
+        "withdrawer",
+        "by_host",
+        "now_ms"
+      ],
+      "WithdrawRefusedNotOpenExpired": [
+        "withdrawer",
+        "by_host",
+        "now_ms"
+      ],
+      "WithdrawRefusedNotOpenRejected": [
+        "withdrawer",
+        "by_host",
+        "now_ms"
+      ],
+      "WithdrawRefusedNotOpenWithdrawn": [
+        "withdrawer",
+        "by_host",
+        "now_ms"
+      ],
+      "WithdrawRefusedNotRequester": [
+        "now_ms",
+        "withdrawer"
+      ]
+    },
+    "dead_bindings": {
+      "AuthorizeExecutionRefusedNotApprovedExecuted": [
+        "approver_current",
+        "now_ms",
+        "operation_id",
+        "request_digest"
+      ],
+      "AuthorizeExecutionRefusedNotApprovedExecutionRefused": [
+        "approver_current",
+        "now_ms",
+        "operation_id",
+        "request_digest"
+      ],
+      "AuthorizeExecutionRefusedNotApprovedExpired": [
+        "approver_current",
+        "now_ms",
+        "operation_id",
+        "request_digest"
+      ],
+      "AuthorizeExecutionRefusedNotApprovedOpen": [
+        "approver_current",
+        "now_ms",
+        "operation_id",
+        "request_digest"
+      ],
+      "AuthorizeExecutionRefusedNotApprovedRejected": [
+        "approver_current",
+        "now_ms",
+        "operation_id",
+        "request_digest"
+      ],
+      "AuthorizeExecutionRefusedNotApprovedWithdrawn": [
+        "approver_current",
+        "now_ms",
+        "operation_id",
+        "request_digest"
+      ],
+      "CloseRefusedNotApprovedExecuted": [
+        "now_ms"
+      ],
+      "CloseRefusedNotApprovedExecutionRefused": [
+        "now_ms"
+      ],
+      "CloseRefusedNotApprovedExpired": [
+        "now_ms"
+      ],
+      "CloseRefusedNotApprovedOpen": [
+        "now_ms"
+      ],
+      "CloseRefusedNotApprovedRejected": [
+        "now_ms"
+      ],
+      "CloseRefusedNotApprovedWithdrawn": [
+        "now_ms"
+      ],
+      "DecideRefusedNotOpenApproved": [
+        "approve",
+        "approver_id",
+        "carried_audience",
+        "carried_complete",
+        "carried_digest",
+        "carried_link_served_digest",
+        "carried_presentation_at_ms",
+        "decider",
+        "digest",
+        "eligible",
+        "evidence_digest",
+        "now_ms",
+        "observed_at_ms"
+      ],
+      "DecideRefusedNotOpenExecuted": [
+        "approve",
+        "approver_id",
+        "carried_audience",
+        "carried_complete",
+        "carried_digest",
+        "carried_link_served_digest",
+        "carried_presentation_at_ms",
+        "decider",
+        "digest",
+        "eligible",
+        "evidence_digest",
+        "now_ms",
+        "observed_at_ms"
+      ],
+      "DecideRefusedNotOpenExecutionRefused": [
+        "approve",
+        "approver_id",
+        "carried_audience",
+        "carried_complete",
+        "carried_digest",
+        "carried_link_served_digest",
+        "carried_presentation_at_ms",
+        "decider",
+        "digest",
+        "eligible",
+        "evidence_digest",
+        "now_ms",
+        "observed_at_ms"
+      ],
+      "DecideRefusedNotOpenExpired": [
+        "approve",
+        "approver_id",
+        "carried_audience",
+        "carried_complete",
+        "carried_digest",
+        "carried_link_served_digest",
+        "carried_presentation_at_ms",
+        "decider",
+        "digest",
+        "eligible",
+        "evidence_digest",
+        "now_ms",
+        "observed_at_ms"
+      ],
+      "DecideRefusedNotOpenRejected": [
+        "approve",
+        "approver_id",
+        "carried_audience",
+        "carried_complete",
+        "carried_digest",
+        "carried_link_served_digest",
+        "carried_presentation_at_ms",
+        "decider",
+        "digest",
+        "eligible",
+        "evidence_digest",
+        "now_ms",
+        "observed_at_ms"
+      ],
+      "DecideRefusedNotOpenWithdrawn": [
+        "approve",
+        "approver_id",
+        "carried_audience",
+        "carried_complete",
+        "carried_digest",
+        "carried_link_served_digest",
+        "carried_presentation_at_ms",
+        "decider",
+        "digest",
+        "eligible",
+        "evidence_digest",
+        "now_ms",
+        "observed_at_ms"
+      ],
+      "ExpireSettledExecuted": [
+        "now_ms"
+      ],
+      "ExpireSettledExecutionRefused": [
+        "now_ms"
+      ],
+      "ExpireSettledExpired": [
+        "now_ms"
+      ],
+      "ExpireSettledRejected": [
+        "now_ms"
+      ],
+      "ExpireSettledWithdrawn": [
+        "now_ms"
+      ],
+      "HoldConflictApproved": [
+        "now_ms"
+      ],
+      "HoldConflictExecuted": [
+        "now_ms"
+      ],
+      "HoldConflictExecutionRefused": [
+        "now_ms"
+      ],
+      "HoldConflictExpired": [
+        "now_ms"
+      ],
+      "HoldConflictOpen": [
+        "now_ms"
+      ],
+      "HoldConflictRejected": [
+        "now_ms"
+      ],
+      "HoldConflictWithdrawn": [
+        "now_ms"
+      ],
+      "HoldRefusedSelfReview": [
+        "approver_id",
+        "notice_routable",
+        "request_digest",
+        "subject_digest"
+      ],
+      "HoldRefusedWindow": [
+        "approver_id",
+        "notice_routable",
+        "request_digest",
+        "subject_digest"
+      ],
+      "HoldReplayedApproved": [
+        "now_ms"
+      ],
+      "HoldReplayedExecuted": [
+        "now_ms"
+      ],
+      "HoldReplayedExecutionRefused": [
+        "now_ms"
+      ],
+      "HoldReplayedExpired": [
+        "now_ms"
+      ],
+      "HoldReplayedOpen": [
+        "now_ms"
+      ],
+      "HoldReplayedRejected": [
+        "now_ms"
+      ],
+      "HoldReplayedWithdrawn": [
+        "now_ms"
+      ],
+      "PresentRefusedNotOpenApproved": [
+        "audience",
+        "complete",
+        "digest",
+        "link_served_digest",
+        "now_ms",
+        "presented_at_ms"
+      ],
+      "PresentRefusedNotOpenExecuted": [
+        "audience",
+        "complete",
+        "digest",
+        "link_served_digest",
+        "now_ms",
+        "presented_at_ms"
+      ],
+      "PresentRefusedNotOpenExecutionRefused": [
+        "audience",
+        "complete",
+        "digest",
+        "link_served_digest",
+        "now_ms",
+        "presented_at_ms"
+      ],
+      "PresentRefusedNotOpenExpired": [
+        "audience",
+        "complete",
+        "digest",
+        "link_served_digest",
+        "now_ms",
+        "presented_at_ms"
+      ],
+      "PresentRefusedNotOpenRejected": [
+        "audience",
+        "complete",
+        "digest",
+        "link_served_digest",
+        "now_ms",
+        "presented_at_ms"
+      ],
+      "PresentRefusedNotOpenWithdrawn": [
+        "audience",
+        "complete",
+        "digest",
+        "link_served_digest",
+        "now_ms",
+        "presented_at_ms"
+      ],
+      "RecordExecutedRefusedBinding": [
+        "now_ms"
+      ],
+      "RecordExecutedRefusedNotApprovedExecutionRefused": [
+        "now_ms",
+        "operation_id",
+        "request_digest"
+      ],
+      "RecordExecutedRefusedNotApprovedExpired": [
+        "now_ms",
+        "operation_id",
+        "request_digest"
+      ],
+      "RecordExecutedRefusedNotApprovedOpen": [
+        "now_ms",
+        "operation_id",
+        "request_digest"
+      ],
+      "RecordExecutedRefusedNotApprovedRejected": [
+        "now_ms",
+        "operation_id",
+        "request_digest"
+      ],
+      "RecordExecutedRefusedNotApprovedWithdrawn": [
+        "now_ms",
+        "operation_id",
+        "request_digest"
+      ],
+      "RecordExecutedRefusedNotAuthorized": [
+        "now_ms"
+      ],
+      "RecordExecutedReplayRefusedBinding": [
+        "now_ms"
+      ],
+      "RecordExecutedReplayed": [
+        "now_ms"
+      ],
+      "ReleaseExecutionRefusedNotApprovedExecuted": [
+        "now_ms"
+      ],
+      "ReleaseExecutionRefusedNotApprovedExecutionRefused": [
+        "now_ms"
+      ],
+      "ReleaseExecutionRefusedNotApprovedExpired": [
+        "now_ms"
+      ],
+      "ReleaseExecutionRefusedNotApprovedOpen": [
+        "now_ms"
+      ],
+      "ReleaseExecutionRefusedNotApprovedRejected": [
+        "now_ms"
+      ],
+      "ReleaseExecutionRefusedNotApprovedWithdrawn": [
+        "now_ms"
+      ],
+      "ReviewRefusedNotOpenApproved": [
+        "digest",
+        "evidence_digest",
+        "now_ms",
+        "reviewer",
+        "verdict"
+      ],
+      "ReviewRefusedNotOpenExecuted": [
+        "digest",
+        "evidence_digest",
+        "now_ms",
+        "reviewer",
+        "verdict"
+      ],
+      "ReviewRefusedNotOpenExecutionRefused": [
+        "digest",
+        "evidence_digest",
+        "now_ms",
+        "reviewer",
+        "verdict"
+      ],
+      "ReviewRefusedNotOpenExpired": [
+        "digest",
+        "evidence_digest",
+        "now_ms",
+        "reviewer",
+        "verdict"
+      ],
+      "ReviewRefusedNotOpenRejected": [
+        "digest",
+        "evidence_digest",
+        "now_ms",
+        "reviewer",
+        "verdict"
+      ],
+      "ReviewRefusedNotOpenWithdrawn": [
+        "digest",
+        "evidence_digest",
+        "now_ms",
+        "reviewer",
+        "verdict"
+      ],
+      "SettleNoticeRefusedNotEndedApproved": [
+        "delivered"
+      ],
+      "SettleNoticeRefusedNotEndedOpen": [
+        "delivered"
+      ],
+      "SettleReplyRefusedNotExecutedApproved": [
+        "digest"
+      ],
+      "SettleReplyRefusedNotExecutedExecutionRefused": [
+        "digest"
+      ],
+      "SettleReplyRefusedNotExecutedExpired": [
+        "digest"
+      ],
+      "SettleReplyRefusedNotExecutedOpen": [
+        "digest"
+      ],
+      "SettleReplyRefusedNotExecutedRejected": [
+        "digest"
+      ],
+      "SettleReplyRefusedNotExecutedWithdrawn": [
+        "digest"
+      ],
+      "WithdrawRefusedNotOpenApproved": [
+        "by_host",
+        "now_ms",
+        "withdrawer"
+      ],
+      "WithdrawRefusedNotOpenExecuted": [
+        "by_host",
+        "now_ms",
+        "withdrawer"
+      ],
+      "WithdrawRefusedNotOpenExecutionRefused": [
+        "by_host",
+        "now_ms",
+        "withdrawer"
+      ],
+      "WithdrawRefusedNotOpenExpired": [
+        "by_host",
+        "now_ms",
+        "withdrawer"
+      ],
+      "WithdrawRefusedNotOpenRejected": [
+        "by_host",
+        "now_ms",
+        "withdrawer"
+      ],
+      "WithdrawRefusedNotOpenWithdrawn": [
+        "by_host",
+        "now_ms",
+        "withdrawer"
+      ]
+    }
+  }
+}

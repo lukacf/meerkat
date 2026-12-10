@@ -1,0 +1,552 @@
+{
+  "version": 1,
+  "schema": "ScheduleLifecycleMachine",
+  "ci": {
+    "requested_profile": "ci",
+    "admission_profile": "ci",
+    "disposition": "optimized",
+    "model_sha256": "31e8d04cd74c0acf29db9038f6ca3a9bf8e23e12b15a2e4c9ab39eba706c9b74",
+    "config_sha256": "6870dc3bd0d5d5cba478d99391bcb7e217d90a2a3f70e40d8ce11ca0967540bb",
+    "incoming_companion_sha256": "8b4bb75a4d662c0a404718c10a287411955ff3fa0415afc0bbc9dc583b20e45a",
+    "output_companion_sha256": "1c5a090282a7fdd5db851d559b084fb0d92ee3fe6a9e6c16196555732cceb3a8",
+    "admitted_transitions": {
+      "DeleteActive": [
+        "0..2"
+      ],
+      "DeleteDeleted": [
+        "0..2"
+      ],
+      "DeletePaused": [
+        "0..2"
+      ],
+      "ExpireActiveEnded": [
+        "0..2"
+      ],
+      "ExpireActiveNoExpiry": [
+        "0..2"
+      ],
+      "ExpireDeleted": [
+        "0..2"
+      ],
+      "ExpirePausedEnded": [
+        "0..2"
+      ],
+      "ExpirePausedNoExpiry": [
+        "0..2"
+      ],
+      "PauseActiveOrPaused": [
+        "0..2"
+      ],
+      "PauseForTargetActive": [
+        "0..2"
+      ],
+      "PauseForTargetDeleted": [
+        "0..2"
+      ],
+      "PauseForTargetPaused": [
+        "0..2"
+      ],
+      "RecordPlanningWindowActive": [
+        "0..2",
+        "0..2"
+      ],
+      "RecordSpentActive": [
+        "0..2"
+      ],
+      "RecordSpentActiveEnded": [
+        "0..2"
+      ],
+      "RecordSpentDeleted": [
+        "0..2"
+      ],
+      "RecordSpentPaused": [
+        "0..2"
+      ],
+      "RecordSpentPausedEnded": [
+        "0..2"
+      ],
+      "ResumeActiveOrPaused": [
+        "0..2"
+      ],
+      "ResumeForTargetActive": [
+        "0..2"
+      ],
+      "ResumeForTargetDeleted": [
+        "0..2"
+      ],
+      "ResumeForTargetPausedByName": [
+        "0..2"
+      ],
+      "ResumeForTargetPausedForTarget": [
+        "0..2"
+      ],
+      "ReviseActive": [
+        "TriggerKeyValues",
+        "TargetBindingIdValues",
+        "MisfirePolicyValues",
+        "OverlapPolicyValues",
+        "MissingTargetPolicyValues",
+        "0..2",
+        "0..2",
+        "0..2"
+      ],
+      "RevisePaused": [
+        "TriggerKeyValues",
+        "TargetBindingIdValues",
+        "MisfirePolicyValues",
+        "OverlapPolicyValues",
+        "MissingTargetPolicyValues",
+        "0..2",
+        "0..2",
+        "0..2"
+      ],
+      "SetExpiryActive": [
+        "OptionU64Values"
+      ],
+      "SetExpiryPaused": [
+        "OptionU64Values"
+      ]
+    },
+    "domain_recipes": {
+      "cfg:MisfirePolicyValues": "{\"Skip\", \"CatchUpWithin\"}",
+      "cfg:MissingTargetPolicyValues": "{\"MarkMisfired\", \"Skip\"}",
+      "cfg:NatValues": "{1}",
+      "cfg:OccurrenceIdValues": "{\"occurrenceid_1\"}",
+      "cfg:OverlapPolicyValues": "{\"AllowConcurrent\", \"SkipIfRunning\"}",
+      "cfg:ScheduleIdValues": "{\"schedule-0\"}",
+      "cfg:TargetBindingIdValues": "{\"target-0\"}",
+      "cfg:TriggerKeyValues": "{\"trigger-0\"}",
+      "model:None": "[tag |-> \"none\", value |-> \"none\"]",
+      "model:OptionU64Values": "{None} \\cup {Some(x) : x \\in NatValues}",
+      "model:Some(v)": "[tag |-> \"some\", value |-> v]"
+    },
+    "binding_orders": {
+      "DeleteActive": [
+        "at_utc_ms"
+      ],
+      "DeleteDeleted": [
+        "at_utc_ms"
+      ],
+      "DeletePaused": [
+        "at_utc_ms"
+      ],
+      "ExpireActiveEnded": [
+        "at_utc_ms"
+      ],
+      "ExpireActiveNoExpiry": [
+        "at_utc_ms"
+      ],
+      "ExpireDeleted": [
+        "at_utc_ms"
+      ],
+      "ExpirePausedEnded": [
+        "at_utc_ms"
+      ],
+      "ExpirePausedNoExpiry": [
+        "at_utc_ms"
+      ],
+      "PauseActiveOrPaused": [
+        "at_utc_ms"
+      ],
+      "PauseForTargetActive": [
+        "at_utc_ms"
+      ],
+      "PauseForTargetDeleted": [
+        "at_utc_ms"
+      ],
+      "PauseForTargetPaused": [
+        "at_utc_ms"
+      ],
+      "RecordPlanningWindowActive": [
+        "next_occurrence_ordinal",
+        "planning_cursor_utc_ms"
+      ],
+      "RecordSpentActive": [
+        "at_utc_ms"
+      ],
+      "RecordSpentActiveEnded": [
+        "at_utc_ms"
+      ],
+      "RecordSpentDeleted": [
+        "at_utc_ms"
+      ],
+      "RecordSpentPaused": [
+        "at_utc_ms"
+      ],
+      "RecordSpentPausedEnded": [
+        "at_utc_ms"
+      ],
+      "ResumeActiveOrPaused": [
+        "at_utc_ms"
+      ],
+      "ResumeForTargetActive": [
+        "at_utc_ms"
+      ],
+      "ResumeForTargetDeleted": [
+        "at_utc_ms"
+      ],
+      "ResumeForTargetPausedByName": [
+        "at_utc_ms"
+      ],
+      "ResumeForTargetPausedForTarget": [
+        "at_utc_ms"
+      ],
+      "ReviseActive": [
+        "trigger_key",
+        "target_binding_key",
+        "misfire_policy",
+        "overlap_policy",
+        "missing_target_policy",
+        "planning_horizon_days",
+        "planning_horizon_occurrences",
+        "at_utc_ms"
+      ],
+      "RevisePaused": [
+        "trigger_key",
+        "target_binding_key",
+        "misfire_policy",
+        "overlap_policy",
+        "missing_target_policy",
+        "planning_horizon_days",
+        "planning_horizon_occurrences",
+        "at_utc_ms"
+      ],
+      "SetExpiryActive": [
+        "expires_at_utc_ms"
+      ],
+      "SetExpiryPaused": [
+        "expires_at_utc_ms"
+      ]
+    },
+    "dead_bindings": {
+      "DeleteActive": [
+        "at_utc_ms"
+      ],
+      "DeleteDeleted": [
+        "at_utc_ms"
+      ],
+      "DeletePaused": [
+        "at_utc_ms"
+      ],
+      "ExpireDeleted": [
+        "at_utc_ms"
+      ],
+      "PauseActiveOrPaused": [
+        "at_utc_ms"
+      ],
+      "PauseForTargetActive": [
+        "at_utc_ms"
+      ],
+      "PauseForTargetDeleted": [
+        "at_utc_ms"
+      ],
+      "PauseForTargetPaused": [
+        "at_utc_ms"
+      ],
+      "RecordSpentActiveEnded": [
+        "at_utc_ms"
+      ],
+      "RecordSpentDeleted": [
+        "at_utc_ms"
+      ],
+      "RecordSpentPausedEnded": [
+        "at_utc_ms"
+      ],
+      "ResumeActiveOrPaused": [
+        "at_utc_ms"
+      ],
+      "ResumeForTargetActive": [
+        "at_utc_ms"
+      ],
+      "ResumeForTargetDeleted": [
+        "at_utc_ms"
+      ],
+      "ResumeForTargetPausedByName": [
+        "at_utc_ms"
+      ],
+      "ResumeForTargetPausedForTarget": [
+        "at_utc_ms"
+      ],
+      "ReviseActive": [
+        "at_utc_ms"
+      ],
+      "RevisePaused": [
+        "at_utc_ms"
+      ]
+    }
+  },
+  "deep": {
+    "requested_profile": "deep",
+    "admission_profile": "deep",
+    "disposition": "optimized",
+    "model_sha256": "31e8d04cd74c0acf29db9038f6ca3a9bf8e23e12b15a2e4c9ab39eba706c9b74",
+    "config_sha256": "740516fb8d5cd69e4079f49c5bfd7b02e93cad947220b75fb67e0ed563c8be09",
+    "incoming_companion_sha256": "8b4bb75a4d662c0a404718c10a287411955ff3fa0415afc0bbc9dc583b20e45a",
+    "output_companion_sha256": "1c5a090282a7fdd5db851d559b084fb0d92ee3fe6a9e6c16196555732cceb3a8",
+    "admitted_transitions": {
+      "DeleteActive": [
+        "0..2"
+      ],
+      "DeleteDeleted": [
+        "0..2"
+      ],
+      "DeletePaused": [
+        "0..2"
+      ],
+      "ExpireActiveEnded": [
+        "0..2"
+      ],
+      "ExpireActiveNoExpiry": [
+        "0..2"
+      ],
+      "ExpireDeleted": [
+        "0..2"
+      ],
+      "ExpirePausedEnded": [
+        "0..2"
+      ],
+      "ExpirePausedNoExpiry": [
+        "0..2"
+      ],
+      "PauseActiveOrPaused": [
+        "0..2"
+      ],
+      "PauseForTargetActive": [
+        "0..2"
+      ],
+      "PauseForTargetDeleted": [
+        "0..2"
+      ],
+      "PauseForTargetPaused": [
+        "0..2"
+      ],
+      "RecordPlanningWindowActive": [
+        "0..2",
+        "0..2"
+      ],
+      "RecordSpentActive": [
+        "0..2"
+      ],
+      "RecordSpentActiveEnded": [
+        "0..2"
+      ],
+      "RecordSpentDeleted": [
+        "0..2"
+      ],
+      "RecordSpentPaused": [
+        "0..2"
+      ],
+      "RecordSpentPausedEnded": [
+        "0..2"
+      ],
+      "ResumeActiveOrPaused": [
+        "0..2"
+      ],
+      "ResumeForTargetActive": [
+        "0..2"
+      ],
+      "ResumeForTargetDeleted": [
+        "0..2"
+      ],
+      "ResumeForTargetPausedByName": [
+        "0..2"
+      ],
+      "ResumeForTargetPausedForTarget": [
+        "0..2"
+      ],
+      "ReviseActive": [
+        "TriggerKeyValues",
+        "TargetBindingIdValues",
+        "MisfirePolicyValues",
+        "OverlapPolicyValues",
+        "MissingTargetPolicyValues",
+        "0..2",
+        "0..2",
+        "0..2"
+      ],
+      "RevisePaused": [
+        "TriggerKeyValues",
+        "TargetBindingIdValues",
+        "MisfirePolicyValues",
+        "OverlapPolicyValues",
+        "MissingTargetPolicyValues",
+        "0..2",
+        "0..2",
+        "0..2"
+      ],
+      "SetExpiryActive": [
+        "OptionU64Values"
+      ],
+      "SetExpiryPaused": [
+        "OptionU64Values"
+      ]
+    },
+    "domain_recipes": {
+      "cfg:MisfirePolicyValues": "{\"Skip\", \"CatchUpWithin\"}",
+      "cfg:MissingTargetPolicyValues": "{\"MarkMisfired\", \"Skip\"}",
+      "cfg:NatValues": "{0, 1, 2}",
+      "cfg:OccurrenceIdValues": "{\"occurrenceid_1\", \"occurrenceid_2\"}",
+      "cfg:OverlapPolicyValues": "{\"AllowConcurrent\", \"SkipIfRunning\"}",
+      "cfg:ScheduleIdValues": "{\"schedule-0\"}",
+      "cfg:TargetBindingIdValues": "{\"target-0\"}",
+      "cfg:TriggerKeyValues": "{\"trigger-0\"}",
+      "model:None": "[tag |-> \"none\", value |-> \"none\"]",
+      "model:OptionU64Values": "{None} \\cup {Some(x) : x \\in NatValues}",
+      "model:Some(v)": "[tag |-> \"some\", value |-> v]"
+    },
+    "binding_orders": {
+      "DeleteActive": [
+        "at_utc_ms"
+      ],
+      "DeleteDeleted": [
+        "at_utc_ms"
+      ],
+      "DeletePaused": [
+        "at_utc_ms"
+      ],
+      "ExpireActiveEnded": [
+        "at_utc_ms"
+      ],
+      "ExpireActiveNoExpiry": [
+        "at_utc_ms"
+      ],
+      "ExpireDeleted": [
+        "at_utc_ms"
+      ],
+      "ExpirePausedEnded": [
+        "at_utc_ms"
+      ],
+      "ExpirePausedNoExpiry": [
+        "at_utc_ms"
+      ],
+      "PauseActiveOrPaused": [
+        "at_utc_ms"
+      ],
+      "PauseForTargetActive": [
+        "at_utc_ms"
+      ],
+      "PauseForTargetDeleted": [
+        "at_utc_ms"
+      ],
+      "PauseForTargetPaused": [
+        "at_utc_ms"
+      ],
+      "RecordPlanningWindowActive": [
+        "next_occurrence_ordinal",
+        "planning_cursor_utc_ms"
+      ],
+      "RecordSpentActive": [
+        "at_utc_ms"
+      ],
+      "RecordSpentActiveEnded": [
+        "at_utc_ms"
+      ],
+      "RecordSpentDeleted": [
+        "at_utc_ms"
+      ],
+      "RecordSpentPaused": [
+        "at_utc_ms"
+      ],
+      "RecordSpentPausedEnded": [
+        "at_utc_ms"
+      ],
+      "ResumeActiveOrPaused": [
+        "at_utc_ms"
+      ],
+      "ResumeForTargetActive": [
+        "at_utc_ms"
+      ],
+      "ResumeForTargetDeleted": [
+        "at_utc_ms"
+      ],
+      "ResumeForTargetPausedByName": [
+        "at_utc_ms"
+      ],
+      "ResumeForTargetPausedForTarget": [
+        "at_utc_ms"
+      ],
+      "ReviseActive": [
+        "trigger_key",
+        "target_binding_key",
+        "misfire_policy",
+        "overlap_policy",
+        "missing_target_policy",
+        "planning_horizon_days",
+        "planning_horizon_occurrences",
+        "at_utc_ms"
+      ],
+      "RevisePaused": [
+        "trigger_key",
+        "target_binding_key",
+        "misfire_policy",
+        "overlap_policy",
+        "missing_target_policy",
+        "planning_horizon_days",
+        "planning_horizon_occurrences",
+        "at_utc_ms"
+      ],
+      "SetExpiryActive": [
+        "expires_at_utc_ms"
+      ],
+      "SetExpiryPaused": [
+        "expires_at_utc_ms"
+      ]
+    },
+    "dead_bindings": {
+      "DeleteActive": [
+        "at_utc_ms"
+      ],
+      "DeleteDeleted": [
+        "at_utc_ms"
+      ],
+      "DeletePaused": [
+        "at_utc_ms"
+      ],
+      "ExpireDeleted": [
+        "at_utc_ms"
+      ],
+      "PauseActiveOrPaused": [
+        "at_utc_ms"
+      ],
+      "PauseForTargetActive": [
+        "at_utc_ms"
+      ],
+      "PauseForTargetDeleted": [
+        "at_utc_ms"
+      ],
+      "PauseForTargetPaused": [
+        "at_utc_ms"
+      ],
+      "RecordSpentActiveEnded": [
+        "at_utc_ms"
+      ],
+      "RecordSpentDeleted": [
+        "at_utc_ms"
+      ],
+      "RecordSpentPausedEnded": [
+        "at_utc_ms"
+      ],
+      "ResumeActiveOrPaused": [
+        "at_utc_ms"
+      ],
+      "ResumeForTargetActive": [
+        "at_utc_ms"
+      ],
+      "ResumeForTargetDeleted": [
+        "at_utc_ms"
+      ],
+      "ResumeForTargetPausedByName": [
+        "at_utc_ms"
+      ],
+      "ResumeForTargetPausedForTarget": [
+        "at_utc_ms"
+      ],
+      "ReviseActive": [
+        "at_utc_ms"
+      ],
+      "RevisePaused": [
+        "at_utc_ms"
+      ]
+    }
+  }
+}

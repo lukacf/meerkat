@@ -155,6 +155,20 @@ describe("MetaBuilder chainable methods", () => {
     );
   });
 
+  it("sessionIdentityConfigRoot() sets sessionIdentityConfigRoot and returns this", () => {
+    const builder = Meta.builder();
+    const result = builder.sessionIdentityConfigRoot("/srv/meta/volume");
+    assert.equal(result, builder);
+    assert.equal(builder._config.sessionIdentityConfigRoot, "/srv/meta/volume");
+  });
+
+  it("sessionIdentityConfigRoot() rejects an empty path", () => {
+    assert.throws(
+      () => Meta.builder().sessionIdentityConfigRoot("  "),
+      /sessionIdentityConfigRoot path must not be empty/,
+    );
+  });
+
   it("nativeRealm() sets nativeRealm and returns this", () => {
     const builder = Meta.builder();
     const realm = {
@@ -542,6 +556,7 @@ describe("MetaBuilder default config", () => {
     assert.equal(cfg.consoleConfigPath, null);
     assert.equal(cfg.meerkatConfigPath, null);
     assert.equal(cfg.providerCredentialsRoot, null);
+    assert.equal(cfg.sessionIdentityConfigRoot, null);
     assert.equal(cfg.nativeRealm, null);
     assert.equal(cfg.memberAuthBinding, null);
     assert.equal(cfg.httpListen, null);

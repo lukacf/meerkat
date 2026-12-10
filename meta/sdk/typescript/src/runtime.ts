@@ -29,9 +29,11 @@ import {
 import {
   type DecisionDecideOptions,
   type DecisionListOptions,
+  type DecisionPresentation,
   decisionDecideParams,
   decisionIngressesOption,
   decisionListParams,
+  decisionPresentationWire,
   refuseInsideToolCallback,
 } from "./decisions.js";
 import {
@@ -195,6 +197,7 @@ import {
   PersistentTransport,
   type TransportTermination,
   buildJsonRpcRequest,
+  checkedInitProgressHandler,
 } from "./transport.js";
 import { parseSseStream, type SseEvent } from "./sse.js";
 import {
@@ -2144,6 +2147,9 @@ export class MetaRuntime {
   }
 
   private async _bootstrap(): Promise<void> {
+    // An init progress observer a config was given directly is refused here,
+    // before anything is spawned: a refusal costs nothing to clean up.
+    checkedInitProgressHandler(this._config.initProgressHandler);
     if (this._config.gatewayBin) {
       const transport = this._makeGatewayTransport(this._config.gatewayBin);
       this._transport = transport;
@@ -2262,6 +2268,10 @@ export class MetaRuntime {
     params.init_id = initId;
     const watch = transport.openInitWatch(initId);
     try {
+      // The observer is attached to the watch the transport returned, before
+      // the request is written: no phase can precede it.
+      const progressHandler = this._config.initProgressHandler ?? null;
+      if (progressHandler !== null) watch.observeProgress(progressHandler);
       return await this._initWithWatch(transport, watch, params);
     } finally {
       transport.closeInitWatch(watch);
@@ -2423,6 +2433,10 @@ export class MetaRuntime {
     if (this._config.providerCredentialsRoot) {
       runtimeOptions.provider_credentials_root =
         this._config.providerCredentialsRoot;
+    }
+    if (this._config.sessionIdentityConfigRoot) {
+      runtimeOptions.session_identity_config_root =
+        this._config.sessionIdentityConfigRoot;
     }
     if (this._config.nativeRealm) {
       runtimeOptions.native_realm = nativeRealmToWire(this._config.nativeRealm);
@@ -6207,14 +6221,18 @@ export class MobHandle {
    * Record what the host presenter showed on its channel: the audience, the
    * subject digest, the parts shown, the channel and message references, and
    * the host clock reading `at_ms`.
+   *
+   * `presentation` is a `DecisionPresentation`, which was checked when it was
+   * built, or a record in the gateway's own request shape, which is sent as
+   * it is and read by the gateway alone.
    */
   async decisionsPresent(
     decisionId: string,
-    presentation: Record<string, unknown>,
+    presentation: DecisionPresentation | Record<string, unknown>,
   ): Promise<Record<string, unknown>> {
     return (await this._runtime._rpc("meta/decisions/present", {
       decision_id: decisionId,
-      presentation,
+      presentation: decisionPresentationWire(presentation),
     })) as Record<string, unknown>;
   }
 

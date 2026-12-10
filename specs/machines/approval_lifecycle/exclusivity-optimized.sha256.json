@@ -1,0 +1,700 @@
+{
+  "version": 1,
+  "schema": "ApprovalLifecycleMachine",
+  "ci": {
+    "requested_profile": "ci",
+    "admission_profile": "ci",
+    "disposition": "optimized",
+    "model_sha256": "8c6f2c0187ac090a77fb0c6c825d750c0ba6f1bda31185ad3ee22128db69a901",
+    "config_sha256": "4fc711ef74078319201965e0da573700e60f0a28a0b0e14cc88644d2f544ba14",
+    "incoming_companion_sha256": "cc5a963894fd0a58ed4b9d9188d1a9680a287fb25d6d9822475073030ba380fd",
+    "output_companion_sha256": "63b17b37ff3873471e46266784f4afc509875fec61d8486db6f48a98248bb62d",
+    "admitted_transitions": {
+      "ConsumeConsentRejectedAlreadyConsumed": [
+        "StringValues",
+        "StringValues"
+      ],
+      "ConsumeConsentRejectedMissing": [
+        "StringValues",
+        "StringValues"
+      ],
+      "DecideConsentRejectedAuthenticationRequired": [
+        "StringValues",
+        "StringValues",
+        "ApprovalLifecycleDecisionValues",
+        "BOOLEAN"
+      ],
+      "DecideConsentRejectedExpired": [
+        "StringValues",
+        "StringValues",
+        "ApprovalLifecycleDecisionValues",
+        "BOOLEAN"
+      ],
+      "DecideConsentRejectedMismatch": [
+        "StringValues",
+        "StringValues",
+        "ApprovalLifecycleDecisionValues",
+        "BOOLEAN"
+      ],
+      "DecideConsentRejectedMissing": [
+        "StringValues",
+        "StringValues",
+        "ApprovalLifecycleDecisionValues",
+        "BOOLEAN"
+      ],
+      "DecideRejectedAuthenticationRequired": [
+        "StringValues",
+        "ApprovalLifecycleDecisionValues"
+      ],
+      "DecideRejectedExpired": [
+        "StringValues",
+        "ApprovalLifecycleDecisionValues"
+      ],
+      "DecideRejectedMissing": [
+        "StringValues",
+        "ApprovalLifecycleDecisionValues"
+      ],
+      "ObserveExpiryApprovedNoop": [
+        "StringValues",
+        "BOOLEAN"
+      ],
+      "ObserveExpiryCancelledNoop": [
+        "StringValues",
+        "BOOLEAN"
+      ],
+      "ObserveExpiryDeniedNoop": [
+        "StringValues",
+        "BOOLEAN"
+      ],
+      "ObserveExpiryExpiredNoop": [
+        "StringValues",
+        "BOOLEAN"
+      ],
+      "ObserveExpiryRejectedMissing": [
+        "StringValues",
+        "BOOLEAN"
+      ],
+      "ReconcileRejectedLinked": [
+        "StringValues",
+        "ApprovalLifecycleStatusValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "OptionApprovalLifecycleDecisionValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ReconcileRejectedMissing": [
+        "StringValues",
+        "ApprovalLifecycleStatusValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "OptionApprovalLifecycleDecisionValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "RecordReviewVerdictRejectedConsentLinked": [
+        "StringValues",
+        "ReviewVerdictValues"
+      ],
+      "RecordReviewVerdictRejectedMissing": [
+        "StringValues",
+        "ReviewVerdictValues"
+      ],
+      "RecordReviewVerdictRejectedRetired": [
+        "StringValues",
+        "ReviewVerdictValues"
+      ],
+      "RecordReviewVerdictRejectedSettled": [
+        "StringValues",
+        "ReviewVerdictValues"
+      ],
+      "RestoreRejectedDuplicate": [
+        "StringValues",
+        "ApprovalLifecycleStatusValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "OptionApprovalLifecycleDecisionValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "RetireReview": [
+        "StringValues",
+        "ReviewRetirementReasonValues"
+      ],
+      "RetireReviewRejectedConsentLinked": [
+        "StringValues",
+        "ReviewRetirementReasonValues"
+      ],
+      "RetireReviewRejectedMissing": [
+        "StringValues",
+        "ReviewRetirementReasonValues"
+      ],
+      "RetireReviewRejectedRetired": [
+        "StringValues",
+        "ReviewRetirementReasonValues"
+      ],
+      "RetireReviewRejectedSettled": [
+        "StringValues",
+        "ReviewRetirementReasonValues"
+      ],
+      "WithdrawConsentPending": [
+        "StringValues",
+        "StringValues",
+        "ReviewRetirementReasonValues"
+      ],
+      "WithdrawConsentRejectedMismatch": [
+        "StringValues",
+        "StringValues",
+        "ReviewRetirementReasonValues"
+      ],
+      "WithdrawConsentRejectedMissing": [
+        "StringValues",
+        "StringValues",
+        "ReviewRetirementReasonValues"
+      ],
+      "WithdrawConsentSettled": [
+        "StringValues",
+        "StringValues",
+        "ReviewRetirementReasonValues"
+      ]
+    },
+    "domain_recipes": {
+      "cfg:ApprovalLifecycleDecisionValues": "{\"Approve\", \"Deny\"}",
+      "cfg:ApprovalLifecycleStatusValues": "{\"Pending\", \"Approved\", \"Denied\", \"Expired\", \"Cancelled\"}",
+      "cfg:ReviewRetirementReasonValues": "{\"ContextChanged\", \"AuthorityChanged\", \"DeadlineExpired\", \"Abandoned\", \"RunEnded\"}",
+      "cfg:ReviewVerdictValues": "{\"Allow\", \"Deny\", \"Escalate\"}",
+      "cfg:StringValues": "{\"alpha\"}",
+      "model:None": "[tag |-> \"none\", value |-> \"none\"]",
+      "model:OptionApprovalLifecycleDecisionValues": "{None} \\cup {Some(x) : x \\in ApprovalLifecycleDecisionValues}",
+      "model:Some(v)": "[tag |-> \"some\", value |-> v]"
+    },
+    "binding_orders": {
+      "ConsumeConsentRejectedAlreadyConsumed": [
+        "approval_id",
+        "review_id"
+      ],
+      "ConsumeConsentRejectedMissing": [
+        "approval_id",
+        "review_id"
+      ],
+      "DecideConsentRejectedAuthenticationRequired": [
+        "approval_id",
+        "review_id",
+        "decision"
+      ],
+      "DecideConsentRejectedExpired": [
+        "approval_id",
+        "review_id",
+        "decision",
+        "authenticated"
+      ],
+      "DecideConsentRejectedMismatch": [
+        "approval_id",
+        "review_id",
+        "decision",
+        "authenticated"
+      ],
+      "DecideConsentRejectedMissing": [
+        "approval_id",
+        "review_id",
+        "decision",
+        "authenticated"
+      ],
+      "DecideRejectedAuthenticationRequired": [
+        "approval_id",
+        "decision"
+      ],
+      "DecideRejectedExpired": [
+        "approval_id",
+        "decision"
+      ],
+      "DecideRejectedMissing": [
+        "approval_id",
+        "decision"
+      ],
+      "ObserveExpiryApprovedNoop": [
+        "approval_id",
+        "expired"
+      ],
+      "ObserveExpiryCancelledNoop": [
+        "approval_id",
+        "expired"
+      ],
+      "ObserveExpiryDeniedNoop": [
+        "approval_id",
+        "expired"
+      ],
+      "ObserveExpiryExpiredNoop": [
+        "approval_id",
+        "expired"
+      ],
+      "ObserveExpiryRejectedMissing": [
+        "approval_id",
+        "expired"
+      ],
+      "ReconcileRejectedLinked": [
+        "approval_id",
+        "status",
+        "approve_allowed",
+        "deny_allowed",
+        "has_expiry",
+        "decision",
+        "consent",
+        "authenticated",
+        "consumed"
+      ],
+      "ReconcileRejectedMissing": [
+        "approval_id",
+        "status",
+        "approve_allowed",
+        "deny_allowed",
+        "has_expiry",
+        "decision",
+        "consent",
+        "authenticated",
+        "consumed"
+      ],
+      "RecordReviewVerdictRejectedConsentLinked": [
+        "review_id",
+        "verdict"
+      ],
+      "RecordReviewVerdictRejectedMissing": [
+        "review_id",
+        "verdict"
+      ],
+      "RecordReviewVerdictRejectedRetired": [
+        "review_id",
+        "verdict"
+      ],
+      "RecordReviewVerdictRejectedSettled": [
+        "review_id",
+        "verdict"
+      ],
+      "RestoreRejectedDuplicate": [
+        "approval_id",
+        "status",
+        "approve_allowed",
+        "deny_allowed",
+        "has_expiry",
+        "decision",
+        "consent",
+        "authenticated",
+        "consumed"
+      ],
+      "RetireReview": [
+        "review_id",
+        "reason"
+      ],
+      "RetireReviewRejectedConsentLinked": [
+        "review_id",
+        "reason"
+      ],
+      "RetireReviewRejectedMissing": [
+        "review_id",
+        "reason"
+      ],
+      "RetireReviewRejectedRetired": [
+        "review_id",
+        "reason"
+      ],
+      "RetireReviewRejectedSettled": [
+        "review_id",
+        "reason"
+      ],
+      "WithdrawConsentPending": [
+        "approval_id",
+        "review_id",
+        "reason"
+      ],
+      "WithdrawConsentRejectedMismatch": [
+        "approval_id",
+        "review_id",
+        "reason"
+      ],
+      "WithdrawConsentRejectedMissing": [
+        "approval_id",
+        "review_id",
+        "reason"
+      ],
+      "WithdrawConsentSettled": [
+        "approval_id",
+        "review_id",
+        "reason"
+      ]
+    },
+    "dead_bindings": {
+      "RetireReviewRejectedConsentLinked": [
+        "reason"
+      ],
+      "RetireReviewRejectedMissing": [
+        "reason"
+      ],
+      "RetireReviewRejectedRetired": [
+        "reason"
+      ],
+      "RetireReviewRejectedSettled": [
+        "reason"
+      ],
+      "WithdrawConsentRejectedMismatch": [
+        "reason"
+      ],
+      "WithdrawConsentRejectedMissing": [
+        "reason"
+      ]
+    }
+  },
+  "deep": {
+    "requested_profile": "deep",
+    "admission_profile": "deep",
+    "disposition": "optimized",
+    "model_sha256": "8c6f2c0187ac090a77fb0c6c825d750c0ba6f1bda31185ad3ee22128db69a901",
+    "config_sha256": "1d85892a28fba7407e3c1a6d817568b0304afa28f5a727cf6a4bae6f7e206b74",
+    "incoming_companion_sha256": "cc5a963894fd0a58ed4b9d9188d1a9680a287fb25d6d9822475073030ba380fd",
+    "output_companion_sha256": "63b17b37ff3873471e46266784f4afc509875fec61d8486db6f48a98248bb62d",
+    "admitted_transitions": {
+      "ConsumeConsentRejectedAlreadyConsumed": [
+        "StringValues",
+        "StringValues"
+      ],
+      "ConsumeConsentRejectedMissing": [
+        "StringValues",
+        "StringValues"
+      ],
+      "DecideConsentRejectedAuthenticationRequired": [
+        "StringValues",
+        "StringValues",
+        "ApprovalLifecycleDecisionValues",
+        "BOOLEAN"
+      ],
+      "DecideConsentRejectedExpired": [
+        "StringValues",
+        "StringValues",
+        "ApprovalLifecycleDecisionValues",
+        "BOOLEAN"
+      ],
+      "DecideConsentRejectedMismatch": [
+        "StringValues",
+        "StringValues",
+        "ApprovalLifecycleDecisionValues",
+        "BOOLEAN"
+      ],
+      "DecideConsentRejectedMissing": [
+        "StringValues",
+        "StringValues",
+        "ApprovalLifecycleDecisionValues",
+        "BOOLEAN"
+      ],
+      "DecideRejectedAuthenticationRequired": [
+        "StringValues",
+        "ApprovalLifecycleDecisionValues"
+      ],
+      "DecideRejectedExpired": [
+        "StringValues",
+        "ApprovalLifecycleDecisionValues"
+      ],
+      "DecideRejectedMissing": [
+        "StringValues",
+        "ApprovalLifecycleDecisionValues"
+      ],
+      "ObserveExpiryApprovedNoop": [
+        "StringValues",
+        "BOOLEAN"
+      ],
+      "ObserveExpiryCancelledNoop": [
+        "StringValues",
+        "BOOLEAN"
+      ],
+      "ObserveExpiryDeniedNoop": [
+        "StringValues",
+        "BOOLEAN"
+      ],
+      "ObserveExpiryExpiredNoop": [
+        "StringValues",
+        "BOOLEAN"
+      ],
+      "ObserveExpiryRejectedMissing": [
+        "StringValues",
+        "BOOLEAN"
+      ],
+      "ReconcileRejectedLinked": [
+        "StringValues",
+        "ApprovalLifecycleStatusValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "OptionApprovalLifecycleDecisionValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ReconcileRejectedMissing": [
+        "StringValues",
+        "ApprovalLifecycleStatusValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "OptionApprovalLifecycleDecisionValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "RecordReviewVerdictRejectedConsentLinked": [
+        "StringValues",
+        "ReviewVerdictValues"
+      ],
+      "RecordReviewVerdictRejectedMissing": [
+        "StringValues",
+        "ReviewVerdictValues"
+      ],
+      "RecordReviewVerdictRejectedRetired": [
+        "StringValues",
+        "ReviewVerdictValues"
+      ],
+      "RecordReviewVerdictRejectedSettled": [
+        "StringValues",
+        "ReviewVerdictValues"
+      ],
+      "RestoreRejectedDuplicate": [
+        "StringValues",
+        "ApprovalLifecycleStatusValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "OptionApprovalLifecycleDecisionValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "RetireReview": [
+        "StringValues",
+        "ReviewRetirementReasonValues"
+      ],
+      "RetireReviewRejectedConsentLinked": [
+        "StringValues",
+        "ReviewRetirementReasonValues"
+      ],
+      "RetireReviewRejectedMissing": [
+        "StringValues",
+        "ReviewRetirementReasonValues"
+      ],
+      "RetireReviewRejectedRetired": [
+        "StringValues",
+        "ReviewRetirementReasonValues"
+      ],
+      "RetireReviewRejectedSettled": [
+        "StringValues",
+        "ReviewRetirementReasonValues"
+      ],
+      "WithdrawConsentPending": [
+        "StringValues",
+        "StringValues",
+        "ReviewRetirementReasonValues"
+      ],
+      "WithdrawConsentRejectedMismatch": [
+        "StringValues",
+        "StringValues",
+        "ReviewRetirementReasonValues"
+      ],
+      "WithdrawConsentRejectedMissing": [
+        "StringValues",
+        "StringValues",
+        "ReviewRetirementReasonValues"
+      ],
+      "WithdrawConsentSettled": [
+        "StringValues",
+        "StringValues",
+        "ReviewRetirementReasonValues"
+      ]
+    },
+    "domain_recipes": {
+      "cfg:ApprovalLifecycleDecisionValues": "{\"Approve\", \"Deny\"}",
+      "cfg:ApprovalLifecycleStatusValues": "{\"Pending\", \"Approved\", \"Denied\", \"Expired\", \"Cancelled\"}",
+      "cfg:ReviewRetirementReasonValues": "{\"ContextChanged\", \"AuthorityChanged\", \"DeadlineExpired\", \"Abandoned\", \"RunEnded\"}",
+      "cfg:ReviewVerdictValues": "{\"Allow\", \"Deny\", \"Escalate\"}",
+      "cfg:StringValues": "{\"alpha\", \"beta\"}",
+      "model:None": "[tag |-> \"none\", value |-> \"none\"]",
+      "model:OptionApprovalLifecycleDecisionValues": "{None} \\cup {Some(x) : x \\in ApprovalLifecycleDecisionValues}",
+      "model:Some(v)": "[tag |-> \"some\", value |-> v]"
+    },
+    "binding_orders": {
+      "ConsumeConsentRejectedAlreadyConsumed": [
+        "approval_id",
+        "review_id"
+      ],
+      "ConsumeConsentRejectedMissing": [
+        "approval_id",
+        "review_id"
+      ],
+      "DecideConsentRejectedAuthenticationRequired": [
+        "approval_id",
+        "review_id",
+        "decision"
+      ],
+      "DecideConsentRejectedExpired": [
+        "approval_id",
+        "review_id",
+        "decision",
+        "authenticated"
+      ],
+      "DecideConsentRejectedMismatch": [
+        "approval_id",
+        "review_id",
+        "decision",
+        "authenticated"
+      ],
+      "DecideConsentRejectedMissing": [
+        "approval_id",
+        "review_id",
+        "decision",
+        "authenticated"
+      ],
+      "DecideRejectedAuthenticationRequired": [
+        "approval_id",
+        "decision"
+      ],
+      "DecideRejectedExpired": [
+        "approval_id",
+        "decision"
+      ],
+      "DecideRejectedMissing": [
+        "approval_id",
+        "decision"
+      ],
+      "ObserveExpiryApprovedNoop": [
+        "approval_id",
+        "expired"
+      ],
+      "ObserveExpiryCancelledNoop": [
+        "approval_id",
+        "expired"
+      ],
+      "ObserveExpiryDeniedNoop": [
+        "approval_id",
+        "expired"
+      ],
+      "ObserveExpiryExpiredNoop": [
+        "approval_id",
+        "expired"
+      ],
+      "ObserveExpiryRejectedMissing": [
+        "approval_id",
+        "expired"
+      ],
+      "ReconcileRejectedLinked": [
+        "approval_id",
+        "status",
+        "approve_allowed",
+        "deny_allowed",
+        "has_expiry",
+        "decision",
+        "consent",
+        "authenticated",
+        "consumed"
+      ],
+      "ReconcileRejectedMissing": [
+        "approval_id",
+        "status",
+        "approve_allowed",
+        "deny_allowed",
+        "has_expiry",
+        "decision",
+        "consent",
+        "authenticated",
+        "consumed"
+      ],
+      "RecordReviewVerdictRejectedConsentLinked": [
+        "review_id",
+        "verdict"
+      ],
+      "RecordReviewVerdictRejectedMissing": [
+        "review_id",
+        "verdict"
+      ],
+      "RecordReviewVerdictRejectedRetired": [
+        "review_id",
+        "verdict"
+      ],
+      "RecordReviewVerdictRejectedSettled": [
+        "review_id",
+        "verdict"
+      ],
+      "RestoreRejectedDuplicate": [
+        "approval_id",
+        "status",
+        "approve_allowed",
+        "deny_allowed",
+        "has_expiry",
+        "decision",
+        "consent",
+        "authenticated",
+        "consumed"
+      ],
+      "RetireReview": [
+        "review_id",
+        "reason"
+      ],
+      "RetireReviewRejectedConsentLinked": [
+        "review_id",
+        "reason"
+      ],
+      "RetireReviewRejectedMissing": [
+        "review_id",
+        "reason"
+      ],
+      "RetireReviewRejectedRetired": [
+        "review_id",
+        "reason"
+      ],
+      "RetireReviewRejectedSettled": [
+        "review_id",
+        "reason"
+      ],
+      "WithdrawConsentPending": [
+        "approval_id",
+        "review_id",
+        "reason"
+      ],
+      "WithdrawConsentRejectedMismatch": [
+        "approval_id",
+        "review_id",
+        "reason"
+      ],
+      "WithdrawConsentRejectedMissing": [
+        "approval_id",
+        "review_id",
+        "reason"
+      ],
+      "WithdrawConsentSettled": [
+        "approval_id",
+        "review_id",
+        "reason"
+      ]
+    },
+    "dead_bindings": {
+      "RetireReviewRejectedConsentLinked": [
+        "reason"
+      ],
+      "RetireReviewRejectedMissing": [
+        "reason"
+      ],
+      "RetireReviewRejectedRetired": [
+        "reason"
+      ],
+      "RetireReviewRejectedSettled": [
+        "reason"
+      ],
+      "WithdrawConsentRejectedMismatch": [
+        "reason"
+      ],
+      "WithdrawConsentRejectedMissing": [
+        "reason"
+      ]
+    }
+  }
+}

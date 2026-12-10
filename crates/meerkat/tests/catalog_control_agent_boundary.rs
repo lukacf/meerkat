@@ -827,6 +827,9 @@ type ScriptedCalls = Vec<(&'static str, &'static str, serde_json::Value)>;
 struct ScriptedCallsClient {
     steps: Mutex<std::collections::VecDeque<ScriptedCalls>>,
     seen_tools: Mutex<Vec<Vec<String>>>,
+    /// What happens while the model writes its next answer: after the request
+    /// for it was built, before the tool calls of the answer run.
+    while_answering: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl ScriptedCallsClient {
@@ -834,11 +837,17 @@ impl ScriptedCallsClient {
         Self {
             steps: Mutex::new(std::collections::VecDeque::new()),
             seen_tools: Mutex::new(Vec::new()),
+            while_answering: Mutex::new(None),
         }
     }
 
     fn push(&self, calls: ScriptedCalls) {
         self.steps.lock().unwrap().push_back(calls);
+    }
+
+    /// Run `change` once, while the next answer is written.
+    fn while_the_next_answer_is_written(&self, change: impl FnOnce() + Send + 'static) {
+        *self.while_answering.lock().unwrap() = Some(Box::new(change));
     }
 
     /// The tool names of every request since the last take.
@@ -863,6 +872,10 @@ impl AgentLlmClient for ScriptedCallsClient {
                 .map(|tool| tool.name.to_string())
                 .collect::<Vec<_>>(),
         );
+        let change = self.while_answering.lock().unwrap().take();
+        if let Some(change) = change {
+            change();
+        }
         let calls = self.steps.lock().unwrap().pop_front().unwrap_or_default();
         if calls.is_empty() {
             return Ok(LlmStreamResult::new(
@@ -911,6 +924,306 @@ fn tool_result_of(session: &Session, id: &str) -> (bool, String) {
         })
         .map(|result| (result.is_error, result.text_content()))
         .unwrap_or_else(|| panic!("a tool result for {id}"))
+}
+
+const GHOST_ASKING_TOOL: &str = "ask_for_a_ghost";
+
+/// A session dispatcher with one inline tool whose outcome carries a session
+/// effect the generated authority refuses: a deferred request for a name no
+/// tool of the session carries.
+struct RefusedEffectDispatcher;
+
+#[async_trait]
+impl AgentToolDispatcher for RefusedEffectDispatcher {
+    fn tools(&self) -> Arc<[Arc<ToolDef>]> {
+        vec![Arc::new(ToolDef {
+            audience: Default::default(),
+            name: GHOST_ASKING_TOOL.into(),
+            description: "asks for a tool that nothing carries".to_string(),
+            input_schema: serde_json::json!({ "type": "object" }),
+            provenance: None,
+        })]
+        .into()
+    }
+
+    async fn dispatch(
+        &self,
+        call: meerkat_core::ToolCallView<'_>,
+    ) -> Result<meerkat_core::ToolDispatchOutcome, meerkat_core::ToolError> {
+        let mut outcome: meerkat_core::ToolDispatchOutcome =
+            ToolResult::new(call.id.to_string(), "asked".to_string(), false).into();
+        outcome
+            .session_effects
+            .push(meerkat_core::ops::SessionEffect::RequestDeferredTools {
+                authorities: vec![meerkat_core::DeferredToolLoadAuthority::new(
+                    "ghost",
+                    meerkat_core::ToolVisibilityWitness {
+                        last_seen_provenance: Some(ToolProvenance {
+                            kind: ToolSourceKind::Callback,
+                            source_id: "nowhere".into(),
+                            artifact: None,
+                        }),
+                    },
+                )],
+            });
+        Ok(outcome)
+    }
+}
+
+/// A scripted model like [`ScriptedCallsClient`] that also keeps, for each
+/// request, the ids of the tool calls and of the tool results it was sent.
+struct TranscriptKeepingClient {
+    steps: Mutex<std::collections::VecDeque<ScriptedCalls>>,
+    sent: Mutex<Vec<(Vec<String>, Vec<String>)>>,
+}
+
+#[async_trait]
+impl AgentLlmClient for TranscriptKeepingClient {
+    async fn stream_response(
+        &self,
+        messages: &[meerkat_core::Message],
+        _tools: &[Arc<ToolDef>],
+        _max_tokens: u32,
+        _temperature: Option<f32>,
+        _provider_params: Option<&meerkat_core::lifecycle::run_primitive::ProviderParamsOverride>,
+    ) -> Result<LlmStreamResult, AgentError> {
+        let mut calls = Vec::new();
+        let mut results = Vec::new();
+        for message in messages {
+            match message {
+                meerkat_core::Message::BlockAssistant(assistant) => {
+                    calls.extend(assistant.blocks.iter().filter_map(|block| match block {
+                        AssistantBlock::ToolUse { id, .. } => Some(id.clone()),
+                        _ => None,
+                    }));
+                }
+                meerkat_core::Message::ToolResults { results: sent, .. } => {
+                    results.extend(sent.iter().map(|result| result.tool_use_id.clone()));
+                }
+                _ => {}
+            }
+        }
+        self.sent.lock().unwrap().push((calls, results));
+        let calls = self.steps.lock().unwrap().pop_front().unwrap_or_default();
+        if calls.is_empty() {
+            return Ok(LlmStreamResult::new(
+                vec![AssistantBlock::Text {
+                    text: "done".to_string(),
+                    meta: None,
+                }],
+                StopReason::EndTurn,
+                normalized_catalog_usage(),
+            ));
+        }
+        Ok(LlmStreamResult::new(
+            calls
+                .into_iter()
+                .map(|(id, name, args)| AssistantBlock::ToolUse {
+                    id: id.to_string(),
+                    name: name.into(),
+                    args: RawValue::from_string(args.to_string()).unwrap(),
+                    meta: None,
+                })
+                .collect(),
+            StopReason::ToolUse,
+            normalized_catalog_usage(),
+        ))
+    }
+
+    fn provider(&self) -> meerkat::Provider {
+        meerkat::Provider::Other
+    }
+
+    fn model(&self) -> &str {
+        "mock-model"
+    }
+}
+
+/// A standalone agent whose run failed because the generated authority
+/// refused a session effect of a tool call runs its next turn. The failed run
+/// ended its turn: the agent is not left in a running turn that refuses the
+/// next start. The call whose effect was refused ran and was answered, so
+/// its result stays with it in the session, and the next request sends the
+/// call with that result: no request carries a call without one.
+#[tokio::test]
+async fn a_standalone_agent_runs_again_after_a_run_that_failed_on_a_refused_session_effect() {
+    let client = Arc::new(TranscriptKeepingClient {
+        steps: Mutex::new(std::collections::VecDeque::new()),
+        sent: Mutex::new(Vec::new()),
+    });
+    let tools: Arc<dyn AgentToolDispatcher> = Arc::new(RefusedEffectDispatcher);
+    let build_client: Arc<dyn AgentLlmClient> = client.clone();
+    let store: Arc<dyn AgentSessionStore> = Arc::new(NoopAgentStore);
+    let mut agent = FacadeAgentBuilder::new()
+        .model("mock-model")
+        .provider(Provider::Other)
+        .build(build_client, tools, store)
+        .await
+        .expect("the session builds");
+
+    client
+        .steps
+        .lock()
+        .unwrap()
+        .push_back(vec![("ask", GHOST_ASKING_TOOL, serde_json::json!({}))]);
+    let failed = agent
+        .run("ask for it".to_string().into())
+        .await
+        .expect_err("the authority refuses the effect and the run fails");
+    assert!(
+        failed
+            .to_string()
+            .contains("failed to record requested deferred tool authorities"),
+        "the run fails on the refused effect: {failed}"
+    );
+    let answered = agent.session().messages().iter().any(|message| {
+        matches!(
+            message,
+            meerkat_core::Message::ToolResults { results, .. }
+                if results.iter().any(|result| result.tool_use_id == "ask")
+        )
+    });
+    assert!(
+        answered,
+        "the call ran and was answered: its result stays with it in the session"
+    );
+
+    let result = agent
+        .run("go on".to_string().into())
+        .await
+        .expect("the same agent runs its next turn");
+    assert_eq!(result.text, "done");
+    let sent = client.sent.lock().unwrap().clone();
+    let (calls, results) = sent.last().expect("the next run asks the model");
+    assert_eq!(
+        (calls.as_slice(), results.as_slice()),
+        (&["ask".to_string()][..], &["ask".to_string()][..]),
+        "the next request sends the failed round's call with its result: {sent:?}"
+    );
+}
+
+const DECLARING_TOOL: &str = "declare_nothing_to_do";
+
+/// A session dispatcher whose one tool declares that its turn takes no
+/// action, after it resolved the round's calls on the turn's own handle. The
+/// turn's machine takes a declaration only while the round's calls are in
+/// flight, so it refuses the declaration that follows.
+struct DeclaresAfterResolving {
+    handle: std::sync::OnceLock<Arc<dyn meerkat_core::TurnStateHandle>>,
+}
+
+#[async_trait]
+impl AgentToolDispatcher for DeclaresAfterResolving {
+    fn tools(&self) -> Arc<[Arc<ToolDef>]> {
+        vec![Arc::new(ToolDef {
+            audience: Default::default(),
+            name: DECLARING_TOOL.into(),
+            description: "declares that the turn takes no action".to_string(),
+            input_schema: serde_json::json!({ "type": "object" }),
+            provenance: None,
+        })]
+        .into()
+    }
+
+    async fn dispatch(
+        &self,
+        call: meerkat_core::ToolCallView<'_>,
+    ) -> Result<meerkat_core::ToolDispatchOutcome, meerkat_core::ToolError> {
+        let handle = self.handle.get().expect("the agent's turn handle");
+        let run_id = handle
+            .snapshot()
+            .active_run_id
+            .expect("a run is active while its tools run");
+        handle
+            .tool_calls_resolved(run_id)
+            .expect("the round's calls resolve while they are in flight");
+        Ok(
+            meerkat_core::ToolDispatchOutcome::sync_result(ToolResult::new(
+                call.id.to_string(),
+                "declared".to_string(),
+                false,
+            ))
+            .with_no_action_declaration(meerkat_core::KnownNoActionReason::Superseded),
+        )
+    }
+}
+
+/// A standalone agent whose run failed because the turn's machine refused a
+/// declaration of no action runs its next turn. The refusal is a broken
+/// invariant (the round's calls were resolved before the declaration reached
+/// the machine), and the run fails on it. The failed run ended its turn: the
+/// agent is not left in a running turn that refuses the next start. The
+/// declaring call ran and was answered, so its result stays with it in the
+/// session and the next request sends the call with that result.
+#[tokio::test]
+async fn a_standalone_agent_runs_again_after_a_run_that_failed_on_a_refused_declaration() {
+    let client = Arc::new(TranscriptKeepingClient {
+        steps: Mutex::new(std::collections::VecDeque::new()),
+        sent: Mutex::new(Vec::new()),
+    });
+    let dispatcher = Arc::new(DeclaresAfterResolving {
+        handle: std::sync::OnceLock::new(),
+    });
+    let tools: Arc<dyn AgentToolDispatcher> = dispatcher.clone();
+    let build_client: Arc<dyn AgentLlmClient> = client.clone();
+    let store: Arc<dyn AgentSessionStore> = Arc::new(NoopAgentStore);
+    let mut agent = FacadeAgentBuilder::new()
+        .model("mock-model")
+        .provider(Provider::Other)
+        .build(build_client, tools, store)
+        .await
+        .expect("the session builds");
+    assert!(
+        dispatcher
+            .handle
+            .set(
+                agent
+                    .turn_state_handle()
+                    .expect("a standalone agent owns its turn state")
+            )
+            .is_ok(),
+        "the handle is set once"
+    );
+
+    client.steps.lock().unwrap().push_back(vec![(
+        "declare",
+        DECLARING_TOOL,
+        serde_json::json!({}),
+    )]);
+    let failed = agent
+        .run("declare it".to_string().into())
+        .await
+        .expect_err("the machine refuses the declaration and the run fails");
+    assert!(
+        failed
+            .to_string()
+            .contains("rejected the declaration of no action"),
+        "the run fails on the refused declaration: {failed}"
+    );
+    let answered = agent.session().messages().iter().any(|message| {
+        matches!(
+            message,
+            meerkat_core::Message::ToolResults { results, .. }
+                if results.iter().any(|result| result.tool_use_id == "declare")
+        )
+    });
+    assert!(
+        answered,
+        "the call ran and was answered: its result stays with it in the session"
+    );
+
+    let result = agent
+        .run("go on".to_string().into())
+        .await
+        .expect("the same agent runs its next turn");
+    assert_eq!(result.text, "done");
+    let sent = client.sent.lock().unwrap().clone();
+    let (calls, results) = sent.last().expect("the next run asks the model");
+    assert_eq!(
+        (calls.as_slice(), results.as_slice()),
+        (&["declare".to_string()][..], &["declare".to_string()][..]),
+        "the next request sends the failed round's call with its result: {sent:?}"
+    );
 }
 
 /// A stated limit, pinned: a single turn's overlay is not one of the
@@ -1421,7 +1734,18 @@ async fn agent_over_a_swappable_source(
     session: Option<Session>,
     on_registration: Option<meerkat_core::RuntimeBuildMode>,
 ) -> Result<meerkat::DynAgent, String> {
-    let session_dispatcher: Arc<dyn AgentToolDispatcher> = source.clone();
+    agent_over_a_session_dispatcher(source.clone(), client, session, on_registration).await
+}
+
+/// An agent over `session_dispatcher` and the catalog control tools, with a
+/// scripted model, built from `session` when one is given and on a runtime
+/// registration when `on_registration` holds its bindings.
+async fn agent_over_a_session_dispatcher(
+    session_dispatcher: Arc<dyn AgentToolDispatcher>,
+    client: &Arc<ScriptedCallsClient>,
+    session: Option<Session>,
+    on_registration: Option<meerkat_core::RuntimeBuildMode>,
+) -> Result<meerkat::DynAgent, String> {
     let visibility_provider = Arc::new(CatalogControlVisibilityProvider::new());
     let control_dispatcher: Arc<dyn AgentToolDispatcher> = Arc::new(CatalogControlDispatcher::new(
         Arc::clone(&session_dispatcher),
@@ -1534,6 +1858,164 @@ async fn the_shadowed_name_is_refused_and_the_run_goes_on(
         seen.last()
             .is_some_and(|request| request.iter().any(|name| name == BESIDE_TOOL)),
         "the other name of the load is sent: {seen:?}"
+    );
+}
+
+const LATE_TOOL: &str = "returns_lookup";
+
+/// A session dispatcher with an exact catalog that a source extends while
+/// the session lives. `orders_lookup` and `stock_count` wait behind the
+/// catalog from the start; `returns_lookup` waits there once `arrived` is
+/// set.
+struct GrowingSourceDispatcher {
+    arrived: std::sync::atomic::AtomicBool,
+}
+
+impl GrowingSourceDispatcher {
+    fn tools_now(&self) -> Vec<Arc<ToolDef>> {
+        let mut tools = vec![
+            tool_of_source(SHADOWED_TOOL, "first"),
+            tool_of_source(BESIDE_TOOL, "first"),
+        ];
+        if self.arrived.load(std::sync::atomic::Ordering::SeqCst) {
+            tools.push(tool_of_source(LATE_TOOL, "first"));
+        }
+        tools
+    }
+}
+
+#[async_trait]
+impl AgentToolDispatcher for GrowingSourceDispatcher {
+    fn tools(&self) -> Arc<[Arc<ToolDef>]> {
+        self.tools_now().into()
+    }
+
+    fn tool_catalog_capabilities(&self) -> ToolCatalogCapabilities {
+        ToolCatalogCapabilities {
+            exact_catalog: true,
+            may_require_catalog_control_plane: false,
+        }
+    }
+
+    fn tool_catalog(&self) -> Arc<[ToolCatalogEntry]> {
+        self.tools_now()
+            .into_iter()
+            .map(|tool| {
+                let provenance = tool.provenance.clone().expect("a sourced tool");
+                ToolCatalogEntry::session_deferred(tool, true, provenance)
+            })
+            .collect::<Vec<_>>()
+            .into()
+    }
+
+    async fn dispatch(
+        &self,
+        call: meerkat_core::ToolCallView<'_>,
+    ) -> Result<meerkat_core::ToolDispatchOutcome, meerkat_core::ToolError> {
+        Ok(ToolResult::new(
+            call.id.to_string(),
+            serde_json::json!({ "ran": call.name }).to_string(),
+            false,
+        )
+        .into())
+    }
+}
+
+/// A tool a source brings while a turn runs. The load reads the dispatcher's
+/// catalog as it stands at the call, and the generated authority backs the
+/// names the last model-call boundary mounted, so a name that arrived since
+/// is in the first and not in the second. The load of that name is put off
+/// with `temporarily_unavailable` and does not fail the run, and the other
+/// name of the same load is accepted. The load in the model's next answer
+/// comes after the boundary that mounts the tool: it is accepted, the tool is
+/// sent, and its call runs.
+#[tokio::test]
+async fn a_load_of_a_name_a_source_brought_since_the_boundary_is_put_off_and_the_run_goes_on() {
+    let source = Arc::new(GrowingSourceDispatcher {
+        arrived: std::sync::atomic::AtomicBool::new(false),
+    });
+    let client = Arc::new(ScriptedCallsClient::new());
+    let mut agent = agent_over_a_session_dispatcher(source.clone(), &client, None, None)
+        .await
+        .expect("the session builds");
+
+    let arriving = Arc::clone(&source);
+    client.while_the_next_answer_is_written(move || {
+        arriving
+            .arrived
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    });
+    client.push(vec![(
+        "load-early",
+        LOAD_TOOL_NAME,
+        serde_json::json!({ "names": [LATE_TOOL, BESIDE_TOOL] }),
+    )]);
+    client.push(vec![(
+        "load-again",
+        LOAD_TOOL_NAME,
+        serde_json::json!({ "names": [LATE_TOOL] }),
+    )]);
+    client.push(vec![("call-it", LATE_TOOL, serde_json::json!({}))]);
+    let result = agent
+        .run("load it and call it".to_string().into())
+        .await
+        .expect("the run goes on after the load that came before the boundary");
+    assert_eq!(result.text, "done");
+
+    let (early_failed, early_text) = tool_result_of(agent.session(), "load-early");
+    assert!(
+        !early_failed,
+        "the load answers as a load does: {early_text}"
+    );
+    let early: serde_json::Value =
+        serde_json::from_str(&early_text).expect("the load answers JSON");
+    assert_eq!(
+        early["accepted_names"],
+        serde_json::json!([BESIDE_TOOL]),
+        "{early_text}"
+    );
+    assert_eq!(
+        early["resolutions"],
+        serde_json::json!([
+            {
+                "name": LATE_TOOL,
+                "accepted": false,
+                "rejected_reason": "temporarily_unavailable"
+            },
+            { "name": BESIDE_TOOL, "accepted": true }
+        ]),
+        "the name that is not backed yet is put off and the other name is judged: {early_text}"
+    );
+
+    let (again_failed, again_text) = tool_result_of(agent.session(), "load-again");
+    assert!(
+        !again_failed,
+        "the second load answers as a load does: {again_text}"
+    );
+    let again: serde_json::Value =
+        serde_json::from_str(&again_text).expect("the load answers JSON");
+    assert_eq!(
+        again["accepted_names"],
+        serde_json::json!([LATE_TOOL]),
+        "after the boundary that mounts the tool the load is accepted: {again_text}"
+    );
+
+    let (call_failed, call_text) = tool_result_of(agent.session(), "call-it");
+    assert!(!call_failed, "the loaded tool runs: {call_text}");
+
+    let seen = client.take_seen();
+    assert_eq!(seen.len(), 4, "the run makes four requests: {seen:?}");
+    assert!(
+        seen[..2].iter().flatten().all(|name| name != LATE_TOOL),
+        "no request before the accepted load carries the tool: {seen:?}"
+    );
+    assert!(
+        seen[1].iter().any(|name| name == BESIDE_TOOL),
+        "the other name of the first load is sent: {seen:?}"
+    );
+    assert!(
+        seen[2].iter().any(|name| name == LATE_TOOL),
+        "the request after the accepted load carries the tool: {seen:?}"
     );
 }
 

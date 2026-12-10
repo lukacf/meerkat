@@ -465,9 +465,9 @@ class WorkflowShapeTests(unittest.TestCase):
         shard recorded."""
         source = text(FORGE_CI)
         self.assertEqual(re.findall(r"(?m)^  ([A-Za-z_][A-Za-z0-9_-]*):$", source.split("\njobs:\n", 1)[1]),
-                         ["frontend", "agent-team-live", "backend-shard", "backend"])
+                         ["frontend", "agent-team-live", "cli-team-live", "backend-shard", "backend"])
         shard, backend = job_block("backend-shard", FORGE_CI), job_block("backend", FORGE_CI)
-        self.assertIn("\n    needs: [backend-shard, agent-team-live]\n", backend)
+        self.assertIn("\n    needs: [backend-shard, agent-team-live, cli-team-live]\n", backend)
         self.assertNotRegex(backend, r"(?m)^    if:")
         legs = [int(leg) for leg in re.search(r"(?m)^        shard: \[([0-9, ]+)\]$", shard).group(1).split(", ")]
         self.assertEqual(legs, list(range(len(legs))))
@@ -593,14 +593,15 @@ class WorkflowShapeTests(unittest.TestCase):
         success. This row fails when the graph stops saying so."""
         source = text(FORGE_CI)
         self.assertEqual(self.job_graph_faults(source), [])
-        self.assertIn("\n    needs: [backend-shard, agent-team-live]\n", job_block("backend", FORGE_CI))
+        self.assertIn("\n    needs: [backend-shard, agent-team-live, cli-team-live]\n", job_block("backend", FORGE_CI))
         self.assertNotIn("continue-on-error", source)
         changes = {
             "backend has a condition of its own": (
-                "\n    needs: [backend-shard, agent-team-live]\n",
-                "\n    needs: [backend-shard, agent-team-live]\n    if: ${{ !cancelled() }}\n"),
+                "\n    needs: [backend-shard, agent-team-live, cli-team-live]\n",
+                "\n    needs: [backend-shard, agent-team-live, cli-team-live]\n    if: ${{ !cancelled() }}\n"),
             "backend does not need backend-shard": (
-                "\n    needs: [backend-shard, agent-team-live]\n", "\n    needs: [agent-team-live]\n"),
+                "\n    needs: [backend-shard, agent-team-live, cli-team-live]\n",
+                "\n    needs: [agent-team-live, cli-team-live]\n"),
             "a shard, or a step of it, may fail without failing the job": (
                 "      - name: Backend regression tests\n",
                 "      - name: Backend regression tests\n        continue-on-error: true\n"),
@@ -1808,29 +1809,39 @@ def package_zip(path, members=None, *, mode=0o644, link=False):
 
 
 class CheckPackageTests(unittest.TestCase):
-    def check(self, archive, target="linux-x86_64", native="linux-x86_64"):
+    PAIRING = {"forge": VERSION, "guide": {"version": GUIDE_VERSION}, "trailing": ["application"]}
+
+    def check(self, archive, target="linux-x86_64", native="linux-x86_64", printed=None):
         seen = []
+        pairing = self.PAIRING
 
         class Distribution:
             @staticmethod
             def verify(root):
                 seen.append(sorted(p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file()))
-                return {"support": {"native_target": native}}
+                return {"support": {"native_target": native}, "pairing": pairing}
 
+        output = io.StringIO()
         with mock.patch.object(forge, "launchkit_module", lambda name: Distribution), \
-                contextlib.redirect_stdout(io.StringIO()):
+                contextlib.redirect_stdout(output):
             forge.check_package(forge.parse_args(["check-package", "--target", target, "--version", VERSION,
                                                   str(archive)]))
+        if printed is not None:
+            printed.extend(output.getvalue().splitlines())
         return seen
 
     def test_a_verified_package_gets_its_checksum_file(self):
         with fixture_directory() as directory:
             archive = package_zip(directory / forge.package_name(VERSION, "linux-x86_64"))
-            seen = self.check(archive)
+            printed = []
+            seen = self.check(archive, printed=printed)
             self.assertEqual(seen, [["checker-dependencies/node_modules/x/.npmignore", "start.sh"]])
             checksum = archive.with_name(archive.name + ".sha256").read_text()
             self.assertEqual(checksum, f"{sha256(archive.read_bytes())}  {archive.name}\n")
             self.assertFalse(archive.with_name(archive.name + ".verify").exists())
+            # The run's log shows what the package pairs, as its manifest records it.
+            self.assertEqual(printed[1:], ["pairing " + json.dumps(self.PAIRING, sort_keys=True)])
+            self.assertTrue(printed[0].startswith(f"verified {archive.name} "))
 
     def test_unsafe_or_foreign_packages_are_refused(self):
         name = forge.package_name(VERSION, "linux-x86_64")
@@ -2158,7 +2169,8 @@ class EvidenceTests(unittest.TestCase):
         request's gate. A release binds the backend shards, the frontend and
         the backend job of one attempt: every backend shard the workflow
         declares must have planned in the attempt the evidence binds. (The
-        attempt of the agent-team-live job is not read, here or before.)"""
+        attempt of the agent-team-live job is not read, here or before, and
+        neither is the cli-team-live job's.)"""
         one_attempt = "; a release binds the backend shards, the frontend and the backend job of one attempt"
         retried = [(shard, 1) for shard in range(12) if shard != 5] + [(5, 2)]
         with self.assertRaises(forge.ProtocolError) as refusal:
@@ -2992,6 +3004,7 @@ class NativeProgramInputTests(unittest.TestCase):
             "runtime_candidates": SimpleNamespace(ArtifactFile=artifact_type),
             "connect_installer_caller": SimpleNamespace(ExactFile=exact_type),
             "bootstrap": SimpleNamespace(SelectedGuideRuntime=lambda **kwargs: SimpleNamespace(**kwargs)),
+            "guide_sdk": SimpleNamespace(SELECTED_VERSION=GUIDE_VERSION),
             "packaged_runtime": SimpleNamespace(relocate_selection=lambda *_: object()),
             "product_distribution": SimpleNamespace(package=packager)}
         with tempfile.TemporaryDirectory() as directory:
@@ -3013,6 +3026,29 @@ class NativeProgramInputTests(unittest.TestCase):
             client = entry["files"][entry["guide_sdk"]]
             self.assertEqual(packager.call_args.kwargs["guide_wheel"],
                              artifact_type(root / entry["guide_sdk"], client["size"], client["sha256"]))
+
+    def test_package_command_refuses_inputs_of_another_release_with_both_releases_named(self):
+        from types import SimpleNamespace
+        value = inputs()
+
+        def unused(name):
+            self.assertEqual(name, "guide_sdk", "inputs of another release are refused before anything is selected")
+            return SimpleNamespace(SELECTED_VERSION="0.9.1")
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            args = SimpleNamespace(target="linux-x86_64", inputs_dir=root,
+                output=root / forge.package_name("0.3.0", "linux-x86_64"))
+            with mock.patch.object(forge, "load_inputs", return_value=value), \
+                    mock.patch.object(forge, "forge_version", return_value="0.3.0"), \
+                    mock.patch.object(forge, "launchkit_module", side_effect=unused), \
+                    self.assertRaises(forge.ProtocolError) as refused:
+                forge.package(args)
+            self.assertEqual(str(refused.exception),
+                f"Forge 0.3.0 runs its guide on Meta 0.9.1; the release inputs select the guide of Meta "
+                f"{GUIDE_VERSION}. Record Meta 0.9.1's pins in installer/release/forge-release-inputs.json before "
+                "packaging.")
+            self.assertEqual(list(root.iterdir()), [])
 
     def test_fetch_preserves_native_bytes_and_separate_modes(self):
         value = inputs()

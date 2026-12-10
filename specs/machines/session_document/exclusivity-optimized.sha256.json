@@ -1,0 +1,2266 @@
+{
+  "version": 1,
+  "schema": "SessionDocumentMachine",
+  "ci": {
+    "requested_profile": "ci",
+    "admission_profile": "ci",
+    "disposition": "optimized",
+    "model_sha256": "c06ebcc3833403b3cdaf1f2b8bad1f868994a03426efad2a4f2ba24d3af3d44d",
+    "config_sha256": "7554da188753930189ba2ea7641df2851f75d977d63dedefe996910146b51049",
+    "incoming_companion_sha256": "43271e18e06e8fa268b5c481d082037e796dab6a3f36a0fc6c7ef9d176e9477f",
+    "output_companion_sha256": "d90940df301f6e5b77a85b3186c50aa95e1adf444c1ac327c1e4cf095751ee49",
+    "admitted_transitions": {
+      "AdmitLiveAssistantPlaybackTarget": [
+        "SessionIdValues",
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "0..2"
+      ],
+      "ApplyPendingToolResults": [
+        "SessionIdValues",
+        "0..2"
+      ],
+      "ArchiveSessionDocumentActive": [
+        "SessionIdValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "SessionArchiveRuntimeObservationValues"
+      ],
+      "ArchiveSessionDocumentAlreadyArchived": [
+        "SessionIdValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "SessionArchiveRuntimeObservationValues"
+      ],
+      "ArchiveSessionDocumentCompleteRetire": [
+        "SessionIdValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "SessionArchiveRuntimeObservationValues"
+      ],
+      "AuthorizeInstructionFoldAtRunStart": [
+        "SessionIdValues",
+        "BOOLEAN",
+        "InstructionLoweringValues"
+      ],
+      "ClassifyDurableTailAmbiguous": [
+        "SessionIdValues",
+        "RecoveryCandidateIdValues",
+        "DurableHeadRelationValues",
+        "RunIdCardinalityValues",
+        "DurableTailStopReasonValues",
+        "InputSamples_ClassifyDurableTail_dangling_tool_use_count",
+        "InputSamples_ClassifyDurableTail_orphan_tool_result_count",
+        "BOOLEAN",
+        "DurableTailRunCursorValues",
+        "BOOLEAN"
+      ],
+      "ClassifyDurableTailCompleted": [
+        "SessionIdValues",
+        "RecoveryCandidateIdValues",
+        "DurableHeadRelationValues",
+        "RunIdCardinalityValues",
+        "DurableTailStopReasonValues",
+        "InputSamples_ClassifyDurableTail_dangling_tool_use_count",
+        "InputSamples_ClassifyDurableTail_orphan_tool_result_count",
+        "BOOLEAN",
+        "DurableTailRunCursorValues",
+        "BOOLEAN"
+      ],
+      "ClassifyDurableTailContinuable": [
+        "SessionIdValues",
+        "RecoveryCandidateIdValues",
+        "DurableHeadRelationValues",
+        "RunIdCardinalityValues",
+        "DurableTailStopReasonValues",
+        "InputSamples_ClassifyDurableTail_dangling_tool_use_count",
+        "InputSamples_ClassifyDurableTail_orphan_tool_result_count",
+        "BOOLEAN",
+        "DurableTailRunCursorValues",
+        "BOOLEAN"
+      ],
+      "ClassifyDurableTailRepairable": [
+        "SessionIdValues",
+        "RecoveryCandidateIdValues",
+        "DurableHeadRelationValues",
+        "RunIdCardinalityValues",
+        "DurableTailStopReasonValues",
+        "InputSamples_ClassifyDurableTail_dangling_tool_use_count",
+        "InputSamples_ClassifyDurableTail_orphan_tool_result_count",
+        "BOOLEAN",
+        "DurableTailRunCursorValues",
+        "BOOLEAN"
+      ],
+      "ClassifyLiveContextCommittedRow": [
+        "SessionIdValues",
+        "0..2",
+        "LiveContextCommittedRowKindValues",
+        "LiveContextCommittedTextProvenanceValues",
+        "StringValues",
+        "StringValues"
+      ],
+      "ClassifyLiveSessionAuthorityDurableArchived": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ClassifyLiveSessionAuthorityDurableUncommitted": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ObserveGuidanceAtBuildBorn": [
+        "SessionIdValues",
+        "StringValues",
+        "0..2",
+        "StringValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "GuidanceBuildRoadValues",
+        "BOOLEAN"
+      ],
+      "ObserveGuidanceAtBuildOwedAfterFold": [
+        "SessionIdValues",
+        "StringValues",
+        "0..2",
+        "StringValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "GuidanceBuildRoadValues",
+        "BOOLEAN"
+      ],
+      "RebindInstructionOwner": [
+        "SessionIdValues",
+        "InstructionTargetOwnerValues",
+        "StringValues",
+        "BOOLEAN"
+      ],
+      "RebindInstructionOwnerMemberSession": [
+        "SessionIdValues",
+        "InstructionTargetOwnerValues",
+        "StringValues",
+        "BOOLEAN"
+      ],
+      "RebindInstructionOwnerUnowned": [
+        "SessionIdValues",
+        "InstructionTargetOwnerValues",
+        "StringValues",
+        "BOOLEAN"
+      ],
+      "RecordInstructionTargetAlreadyRecorded": [
+        "SessionIdValues",
+        "StringValues",
+        "0..2",
+        "MapStringU64Values",
+        "MapStringInstructionEffectValues",
+        "MapStringStringValues",
+        "MapStringU64Values",
+        "BOOLEAN"
+      ],
+      "RecordInstructionTargetOwnedByOtherMob": [
+        "SessionIdValues",
+        "StringValues",
+        "0..2",
+        "MapStringU64Values",
+        "MapStringInstructionEffectValues",
+        "MapStringStringValues",
+        "MapStringU64Values",
+        "BOOLEAN"
+      ],
+      "RecordInstructionTargetOwnedBySession": [
+        "SessionIdValues",
+        "StringValues",
+        "0..2",
+        "MapStringU64Values",
+        "MapStringInstructionEffectValues",
+        "MapStringStringValues",
+        "MapStringU64Values",
+        "BOOLEAN"
+      ],
+      "RecoverLiveAssistantPlaybackTarget": [
+        "SessionIdValues",
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "0..2"
+      ],
+      "RecoverSessionFirstTurnPhase": [
+        "SessionIdValues",
+        "SessionFirstTurnPhaseValues",
+        "BOOLEAN",
+        "0..2"
+      ],
+      "RecoverSessionInstructionState": [
+        "SessionIdValues",
+        "InstructionTargetOwnerValues",
+        "StringValues",
+        "InputSamples_RecoverSessionInstructionState_target_generation",
+        "InputSamples_RecoverSessionInstructionState_entry_sequence"
+      ],
+      "RecoverSessionLifecycleTerminal": [
+        "SessionIdValues",
+        "SessionDocumentLifecycleValues"
+      ],
+      "ReleaseInstructionTargetAlreadyUnowned": [
+        "SessionIdValues",
+        "StringValues"
+      ],
+      "ReleaseInstructionTargetOwnedBySession": [
+        "SessionIdValues",
+        "StringValues"
+      ],
+      "ResolveRealtimeAssistantDeltaDiscarded": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "RealtimeTranscriptLaneKindValues",
+        "RealtimeTranscriptLaneKindValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ResolveRealtimeAssistantReplacementDiscarded": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "RealtimeTranscriptLaneKindValues",
+        "RealtimeTranscriptLaneKindValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ResolveRealtimeAssistantReplacementInvalid": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "RealtimeTranscriptLaneKindValues",
+        "RealtimeTranscriptLaneKindValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ResolveRealtimeAssistantReplacementLocked": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "RealtimeTranscriptLaneKindValues",
+        "RealtimeTranscriptLaneKindValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ResolveRealtimeAssistantTurnCompletedInvalid": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "RealtimeTranscriptStopReasonKindValues"
+      ],
+      "ResolveRealtimeMaterializeAlreadyDone": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "RealtimeTranscriptRoleKindValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ResolveRealtimeMaterializeAssistant": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "RealtimeTranscriptRoleKindValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ResolveRealtimeMaterializeAssistantMissingCompletion": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "RealtimeTranscriptRoleKindValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ResolveRealtimeMaterializeSkipped": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "RealtimeTranscriptRoleKindValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ResolveRealtimeMaterializeUser": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "RealtimeTranscriptRoleKindValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ResolveRealtimeMaterializeWaitForPredecessor": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "RealtimeTranscriptRoleKindValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ResolveRealtimeMaterializeWaitForReadyText": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "RealtimeTranscriptRoleKindValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ResolveRealtimeUserContentBlobFinalizeNone": [
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ResolveRealtimeUserContentBlobRecoveryExact": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ResolveRealtimeUserContentBlobRecoveryNone": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ResolveRealtimeUserContentBlobStageNew": [
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ResolveRealtimeUserContentFinalEmpty": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ResolveRealtimeUserContentFinalReplayOrConflict": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ResolveRealtimeUserContentFinalStore": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ResolveRealtimeUserContentIdentityCommitNew": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ResolveRealtimeUserContentIdentityConflict": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ResolveRealtimeUserContentIdentityInvalid": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ResolveRealtimeUserContentIdentityReplay": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ResolveRealtimeUserContentIdentityUnmaterializedPredecessor": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ResolveRealtimeUserTranscriptFinalEmpty": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ResolveRealtimeUserTranscriptFinalReplayOrConflict": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ResolveRealtimeUserTranscriptFinalStore": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ResolveSessionDocumentLifecycleMergeArchivedAbsorbing": [
+        "SessionIdValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ResolveSessionDocumentLifecycleMergeAuthority": [
+        "SessionIdValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "RestoreSessionConsumedInputs": [
+        "SessionIdValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "0..2"
+      ],
+      "RestoreSessionConsumedInputsNoPhaseRollback": [
+        "SessionIdValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "0..2"
+      ],
+      "SetSessionInstructionAdvance": [
+        "SessionIdValues",
+        "StringValues",
+        "0..2",
+        "InstructionEffectValues",
+        "StringValues",
+        "InputSamples_SetSessionInstruction_body_bytes",
+        "BOOLEAN"
+      ],
+      "SetSessionInstructionConflict": [
+        "SessionIdValues",
+        "StringValues",
+        "0..2",
+        "InstructionEffectValues",
+        "StringValues",
+        "InputSamples_SetSessionInstruction_body_bytes",
+        "BOOLEAN"
+      ],
+      "SetSessionInstructionDuplicate": [
+        "SessionIdValues",
+        "StringValues",
+        "0..2",
+        "InstructionEffectValues",
+        "StringValues",
+        "InputSamples_SetSessionInstruction_body_bytes",
+        "BOOLEAN"
+      ],
+      "SetSessionInstructionMemberSession": [
+        "SessionIdValues",
+        "StringValues",
+        "0..2",
+        "InstructionEffectValues",
+        "StringValues",
+        "InputSamples_SetSessionInstruction_body_bytes",
+        "BOOLEAN"
+      ],
+      "SetSessionInstructionNew": [
+        "SessionIdValues",
+        "StringValues",
+        "0..2",
+        "InstructionEffectValues",
+        "StringValues",
+        "InputSamples_SetSessionInstruction_body_bytes",
+        "BOOLEAN"
+      ],
+      "SetSessionInstructionOwnedByMob": [
+        "SessionIdValues",
+        "StringValues",
+        "0..2",
+        "InstructionEffectValues",
+        "StringValues",
+        "InputSamples_SetSessionInstruction_body_bytes",
+        "BOOLEAN"
+      ],
+      "SetSessionInstructionSlotLimitExceeded": [
+        "SessionIdValues",
+        "StringValues",
+        "0..2",
+        "InstructionEffectValues",
+        "StringValues",
+        "InputSamples_SetSessionInstruction_body_bytes",
+        "BOOLEAN"
+      ],
+      "SetSessionInstructionStale": [
+        "SessionIdValues",
+        "StringValues",
+        "0..2",
+        "InstructionEffectValues",
+        "StringValues",
+        "InputSamples_SetSessionInstruction_body_bytes",
+        "BOOLEAN"
+      ],
+      "SetSessionInstructionUnknownSlot": [
+        "SessionIdValues",
+        "StringValues",
+        "0..2",
+        "InstructionEffectValues",
+        "StringValues",
+        "InputSamples_SetSessionInstruction_body_bytes",
+        "BOOLEAN"
+      ],
+      "StageSessionToolResults": [
+        "SessionIdValues",
+        "0..2"
+      ],
+      "TranscriptEditFork": [
+        "SessionIdValues",
+        "TranscriptEditKindValues"
+      ],
+      "TranscriptEditRewrite": [
+        "SessionIdValues",
+        "TranscriptEditKindValues"
+      ]
+    },
+    "domain_recipes": {
+      "cfg:ActivationHeadOriginValues": "{\"Own\", \"Copied\"}",
+      "cfg:DurableHeadRelationValues": "{\"AbsentOrExact\", \"RuntimeSnapshotAhead\", \"VerifiedStrictDescendant\", \"Diverged\", \"Unverifiable\", \"VerifiedRewriteDescendant\"}",
+      "cfg:DurableTailRunCursorValues": "{\"Disagrees\", \"Absent\", \"Agrees\"}",
+      "cfg:DurableTailStopReasonValues": "{\"Absent\", \"EndTurn\", \"ToolUse\", \"Other\"}",
+      "cfg:GuidanceBuildRoadValues": "{\"Open\", \"GovernedHost\", \"SkillsUnavailable\"}",
+      "cfg:InputSamples_ClassifyDurableTail_dangling_tool_use_count": "{0}",
+      "cfg:InputSamples_ClassifyDurableTail_orphan_tool_result_count": "{0}",
+      "cfg:InputSamples_RecoverSessionGuidance_records": "{2}",
+      "cfg:InputSamples_RecoverSessionInstructionEffective_generation": "{0}",
+      "cfg:InputSamples_RecoverSessionInstructionEffective_last_entry_sequence": "{0, 1}",
+      "cfg:InputSamples_RecoverSessionInstructionState_entry_sequence": "{0}",
+      "cfg:InputSamples_RecoverSessionInstructionState_target_generation": "{2}",
+      "cfg:InputSamples_SetSessionInstruction_body_bytes": "{1}",
+      "cfg:InstructionEffectValues": "{\"Absent\", \"Active\"}",
+      "cfg:InstructionLoweringValues": "{\"MidConversation\", \"LeadingPrefixOnly\", \"Unavailable\"}",
+      "cfg:InstructionRunStartValues": "{\"FreshRun\", \"ResumeRun\", \"NoRun\"}",
+      "cfg:InstructionTargetOwnerValues": "{\"Unowned\", \"Session\", \"Mob\"}",
+      "cfg:LiveAssistantPlaybackTerminalObservationValues": "{\"Unmeasured\", \"PlaybackComplete\", \"ReportedPrefix\"}",
+      "cfg:LiveContextCommittedRowKindValues": "{\"UserText\", \"AssistantText\", \"AssistantTranscript\", \"NonText\"}",
+      "cfg:LiveContextCommittedTextProvenanceValues": "{\"ParentSessionServiceTurn\", \"LiveRealtimeTranscript\", \"ExecutorTrace\"}",
+      "cfg:LiveTranscriptReconciliationValues": "{\"Provisional\", \"Committed\", \"Missing\"}",
+      "cfg:NatValues": "{1}",
+      "cfg:ObservedSessionTailKindValues": "{\"Empty\", \"System\", \"SystemNotice\", \"User\", \"BlockAssistant\", \"ToolResults\"}",
+      "cfg:RealtimeTranscriptLaneKindValues": "{\"Display\", \"Spoken\", \"SpokenUnmeasured\"}",
+      "cfg:RealtimeTranscriptRoleKindValues": "{\"User\", \"Assistant\"}",
+      "cfg:RealtimeTranscriptStopReasonKindValues": "{\"Cancelled\", \"ToolUse\", \"Other\", \"Failed\"}",
+      "cfg:RecoveryCandidateIdValues": "{\"recoverycandidateid_1\"}",
+      "cfg:RunIdCardinalityValues": "{\"NoRunId\", \"SingleRunId\", \"MultipleRunIds\", \"NoRunRows\"}",
+      "cfg:SessionArchiveRuntimeObservationValues": "{\"Absent\", \"RetirementRequired\", \"QuiescentTerminal\"}",
+      "cfg:SessionDocumentLifecycleValues": "{\"Active\", \"Archived\"}",
+      "cfg:SessionFirstTurnPhaseValues": "{\"Inactive\", \"Pending\", \"Consumed\"}",
+      "cfg:SessionIdValues": "{\"sessionid_1\"}",
+      "cfg:StringValues": "{\"alpha\"}",
+      "cfg:TranscriptEditKindValues": "{\"Fork\", \"Rewrite\"}",
+      "model:MapStringActivationHeadOriginValues": "{[x \\in {} |-> None]} \\cup { [x \\in {k} |-> v] : k \\in StringValues, v \\in ActivationHeadOriginValues }",
+      "model:MapStringInstructionEffectValues": "{[x \\in {} |-> None]} \\cup { [x \\in {k} |-> v] : k \\in StringValues, v \\in InstructionEffectValues }",
+      "model:MapStringStringValues": "{[x \\in {} |-> None]} \\cup { [x \\in {k} |-> v] : k \\in StringValues, v \\in StringValues }",
+      "model:MapStringU64Values": "{[x \\in {} |-> None]} \\cup { [x \\in {k} |-> v] : k \\in StringValues, v \\in NatValues }",
+      "model:None": "[tag |-> \"none\", value |-> \"none\"]",
+      "model:OptionStringValues": "{None} \\cup {Some(x) : x \\in StringValues}",
+      "model:Some(v)": "[tag |-> \"some\", value |-> v]"
+    },
+    "binding_orders": {
+      "AdmitLiveAssistantPlaybackTarget": [
+        "session_id",
+        "channel_id",
+        "interaction_id",
+        "response_id",
+        "item_id",
+        "content_index"
+      ],
+      "ApplyPendingToolResults": [
+        "session_id",
+        "result_count"
+      ],
+      "ArchiveSessionDocumentActive": [
+        "session_id",
+        "runtime_backed",
+        "durable_document_present",
+        "runtime_observation"
+      ],
+      "ArchiveSessionDocumentAlreadyArchived": [
+        "session_id",
+        "runtime_observation",
+        "runtime_backed",
+        "durable_document_present"
+      ],
+      "ArchiveSessionDocumentCompleteRetire": [
+        "session_id",
+        "runtime_observation",
+        "runtime_backed",
+        "durable_document_present"
+      ],
+      "AuthorizeInstructionFoldAtRunStart": [
+        "session_id",
+        "lowering"
+      ],
+      "ClassifyDurableTailAmbiguous": [
+        "relation",
+        "run_id_cardinality",
+        "terminal_stop_reason",
+        "dangling_tool_use_count",
+        "orphan_tool_result_count",
+        "messages_after_terminal",
+        "run_cursor",
+        "session_id",
+        "candidate_id",
+        "cursor_inputs_open"
+      ],
+      "ClassifyDurableTailCompleted": [
+        "relation",
+        "run_id_cardinality",
+        "terminal_stop_reason",
+        "dangling_tool_use_count",
+        "orphan_tool_result_count",
+        "run_cursor",
+        "session_id",
+        "candidate_id",
+        "cursor_inputs_open"
+      ],
+      "ClassifyDurableTailContinuable": [
+        "relation",
+        "run_id_cardinality",
+        "terminal_stop_reason",
+        "dangling_tool_use_count",
+        "orphan_tool_result_count",
+        "run_cursor",
+        "session_id",
+        "candidate_id"
+      ],
+      "ClassifyDurableTailRepairable": [
+        "relation",
+        "run_id_cardinality",
+        "terminal_stop_reason",
+        "dangling_tool_use_count",
+        "orphan_tool_result_count",
+        "run_cursor",
+        "cursor_inputs_open",
+        "session_id",
+        "candidate_id"
+      ],
+      "ClassifyLiveContextCommittedRow": [
+        "canonical_row_sequence",
+        "content_digest",
+        "store_commit_authority",
+        "session_id",
+        "row_kind",
+        "provenance"
+      ],
+      "ClassifyLiveSessionAuthorityDurableArchived": [
+        "stored_transcript_diverged",
+        "live_has_uncommitted_transcript"
+      ],
+      "ClassifyLiveSessionAuthorityDurableUncommitted": [
+        "stored_transcript_diverged"
+      ],
+      "ObserveGuidanceAtBuildBorn": [
+        "session_id",
+        "version",
+        "digest",
+        "guidance",
+        "road",
+        "creates"
+      ],
+      "ObserveGuidanceAtBuildOwedAfterFold": [
+        "session_id",
+        "guidance",
+        "digest",
+        "road",
+        "version"
+      ],
+      "RebindInstructionOwner": [
+        "session_id",
+        "owner",
+        "mob_id",
+        "member_bound"
+      ],
+      "RebindInstructionOwnerMemberSession": [
+        "owner",
+        "mob_id",
+        "session_id"
+      ],
+      "RebindInstructionOwnerUnowned": [
+        "owner",
+        "mob_id",
+        "member_bound",
+        "session_id"
+      ],
+      "RecordInstructionTargetAlreadyRecorded": [
+        "session_id",
+        "mob_id",
+        "generation",
+        "revision",
+        "effect",
+        "digest",
+        "bytes",
+        "member_bound"
+      ],
+      "RecordInstructionTargetOwnedByOtherMob": [
+        "session_id",
+        "mob_id",
+        "generation",
+        "revision",
+        "effect",
+        "digest",
+        "bytes",
+        "member_bound"
+      ],
+      "RecordInstructionTargetOwnedBySession": [
+        "session_id",
+        "mob_id",
+        "generation",
+        "revision",
+        "effect",
+        "digest",
+        "bytes"
+      ],
+      "RecoverLiveAssistantPlaybackTarget": [
+        "session_id",
+        "channel_id",
+        "interaction_id",
+        "response_id",
+        "item_id",
+        "content_index"
+      ],
+      "RecoverSessionFirstTurnPhase": [
+        "phase",
+        "session_id",
+        "pending_initial_prompt_present",
+        "pending_tool_result_message_count"
+      ],
+      "RecoverSessionInstructionState": [
+        "owner",
+        "owner_mob",
+        "target_generation",
+        "session_id",
+        "entry_sequence"
+      ],
+      "RecoverSessionLifecycleTerminal": [
+        "terminal",
+        "session_id"
+      ],
+      "ReleaseInstructionTargetAlreadyUnowned": [
+        "session_id",
+        "mob_id"
+      ],
+      "ReleaseInstructionTargetOwnedBySession": [
+        "session_id",
+        "mob_id"
+      ],
+      "ResolveRealtimeAssistantDeltaDiscarded": [
+        "delta_id_present",
+        "delta_id_seen",
+        "item_has_text",
+        "current_lane",
+        "requested_lane",
+        "response_completed",
+        "text_after_write_present"
+      ],
+      "ResolveRealtimeAssistantReplacementDiscarded": [
+        "item_materialized",
+        "item_has_text",
+        "current_lane",
+        "requested_lane",
+        "response_completed",
+        "text_after_replace_present"
+      ],
+      "ResolveRealtimeAssistantReplacementInvalid": [
+        "response_discarded",
+        "item_materialized",
+        "item_has_text",
+        "current_lane",
+        "requested_lane",
+        "response_completed",
+        "text_after_replace_present"
+      ],
+      "ResolveRealtimeAssistantReplacementLocked": [
+        "item_has_text",
+        "current_lane",
+        "requested_lane",
+        "response_completed",
+        "text_after_replace_present"
+      ],
+      "ResolveRealtimeAssistantTurnCompletedInvalid": [
+        "response_discarded",
+        "stop_reason"
+      ],
+      "ResolveRealtimeMaterializeAlreadyDone": [
+        "predecessor_materialized",
+        "item_skipped",
+        "item_ready",
+        "item_text_present",
+        "role",
+        "response_id_present",
+        "completion_present",
+        "completion_usage_consumed"
+      ],
+      "ResolveRealtimeMaterializeAssistant": [
+        "role",
+        "completion_usage_consumed"
+      ],
+      "ResolveRealtimeMaterializeAssistantMissingCompletion": [
+        "role",
+        "response_id_present",
+        "completion_present",
+        "completion_usage_consumed"
+      ],
+      "ResolveRealtimeMaterializeSkipped": [
+        "item_ready",
+        "item_text_present",
+        "role",
+        "response_id_present",
+        "completion_present",
+        "completion_usage_consumed"
+      ],
+      "ResolveRealtimeMaterializeUser": [
+        "role",
+        "response_id_present",
+        "completion_present",
+        "completion_usage_consumed"
+      ],
+      "ResolveRealtimeMaterializeWaitForPredecessor": [
+        "item_skipped",
+        "item_ready",
+        "item_text_present",
+        "role",
+        "response_id_present",
+        "completion_present",
+        "completion_usage_consumed"
+      ],
+      "ResolveRealtimeMaterializeWaitForReadyText": [
+        "item_ready",
+        "item_text_present",
+        "role",
+        "response_id_present",
+        "completion_present",
+        "completion_usage_consumed"
+      ],
+      "ResolveRealtimeUserContentBlobFinalizeNone": [
+        "pending_matches_committed"
+      ],
+      "ResolveRealtimeUserContentBlobRecoveryExact": [
+        "pending_blob_valid"
+      ],
+      "ResolveRealtimeUserContentBlobRecoveryNone": [
+        "request_matches_pending",
+        "pending_blob_valid"
+      ],
+      "ResolveRealtimeUserContentBlobStageNew": [
+        "pending_matches_request"
+      ],
+      "ResolveRealtimeUserContentFinalEmpty": [
+        "segment_empty",
+        "segment_matches"
+      ],
+      "ResolveRealtimeUserContentFinalReplayOrConflict": [
+        "segment_matches"
+      ],
+      "ResolveRealtimeUserContentFinalStore": [
+        "segment_matches"
+      ],
+      "ResolveRealtimeUserContentIdentityCommitNew": [
+        "reducer_commit_proof_required",
+        "reducer_commit_proof_present",
+        "existing_payload_matches"
+      ],
+      "ResolveRealtimeUserContentIdentityConflict": [
+        "key_tombstoned",
+        "predecessor_materialized",
+        "existing_identity_present",
+        "existing_payload_matches",
+        "target_item_id_available",
+        "reducer_commit_proof_required",
+        "reducer_commit_proof_present"
+      ],
+      "ResolveRealtimeUserContentIdentityInvalid": [
+        "identity_fields_valid",
+        "key_tombstoned",
+        "predecessor_materialized",
+        "existing_identity_present",
+        "target_item_id_available",
+        "reducer_commit_proof_required",
+        "reducer_commit_proof_present",
+        "existing_payload_matches"
+      ],
+      "ResolveRealtimeUserContentIdentityReplay": [
+        "target_item_id_available",
+        "reducer_commit_proof_required",
+        "reducer_commit_proof_present"
+      ],
+      "ResolveRealtimeUserContentIdentityUnmaterializedPredecessor": [
+        "existing_identity_present",
+        "existing_payload_matches",
+        "target_item_id_available",
+        "reducer_commit_proof_required",
+        "reducer_commit_proof_present"
+      ],
+      "ResolveRealtimeUserTranscriptFinalEmpty": [
+        "segment_empty",
+        "segment_matches"
+      ],
+      "ResolveRealtimeUserTranscriptFinalReplayOrConflict": [
+        "segment_matches"
+      ],
+      "ResolveRealtimeUserTranscriptFinalStore": [
+        "segment_matches"
+      ],
+      "ResolveSessionDocumentLifecycleMergeArchivedAbsorbing": [
+        "authority_archived",
+        "candidate_archived",
+        "session_id"
+      ],
+      "ResolveSessionDocumentLifecycleMergeAuthority": [
+        "session_id"
+      ],
+      "RestoreSessionConsumedInputs": [
+        "session_id",
+        "pending_initial_prompt_present",
+        "pending_tool_result_message_count"
+      ],
+      "RestoreSessionConsumedInputsNoPhaseRollback": [
+        "session_id",
+        "pending_initial_prompt_present",
+        "pending_tool_result_message_count"
+      ],
+      "SetSessionInstructionAdvance": [
+        "session_id",
+        "slot",
+        "effect",
+        "digest",
+        "body_bytes",
+        "revision"
+      ],
+      "SetSessionInstructionConflict": [
+        "session_id",
+        "slot",
+        "revision",
+        "effect",
+        "digest",
+        "body_bytes"
+      ],
+      "SetSessionInstructionDuplicate": [
+        "session_id",
+        "slot",
+        "revision",
+        "effect",
+        "digest",
+        "body_bytes"
+      ],
+      "SetSessionInstructionMemberSession": [
+        "session_id",
+        "slot",
+        "revision",
+        "effect",
+        "digest",
+        "body_bytes"
+      ],
+      "SetSessionInstructionNew": [
+        "session_id",
+        "slot",
+        "revision",
+        "effect",
+        "digest",
+        "body_bytes"
+      ],
+      "SetSessionInstructionOwnedByMob": [
+        "session_id",
+        "slot",
+        "revision",
+        "effect",
+        "digest",
+        "body_bytes",
+        "member_bound"
+      ],
+      "SetSessionInstructionSlotLimitExceeded": [
+        "session_id",
+        "slot",
+        "effect",
+        "revision",
+        "digest",
+        "body_bytes"
+      ],
+      "SetSessionInstructionStale": [
+        "session_id",
+        "slot",
+        "revision",
+        "effect",
+        "digest",
+        "body_bytes"
+      ],
+      "SetSessionInstructionUnknownSlot": [
+        "session_id",
+        "slot",
+        "effect",
+        "revision",
+        "digest",
+        "body_bytes"
+      ],
+      "StageSessionToolResults": [
+        "session_id",
+        "result_count"
+      ],
+      "TranscriptEditFork": [
+        "fork_or_rewrite_directive",
+        "session_id"
+      ],
+      "TranscriptEditRewrite": [
+        "fork_or_rewrite_directive",
+        "session_id"
+      ]
+    },
+    "dead_bindings": {
+      "ApplyPendingToolResults": [
+        "result_count",
+        "session_id"
+      ],
+      "ArchiveSessionDocumentActive": [
+        "durable_document_present",
+        "runtime_backed"
+      ],
+      "ArchiveSessionDocumentAlreadyArchived": [
+        "durable_document_present",
+        "runtime_backed"
+      ],
+      "ArchiveSessionDocumentCompleteRetire": [
+        "durable_document_present",
+        "runtime_backed"
+      ],
+      "ClassifyDurableTailAmbiguous": [
+        "candidate_id",
+        "session_id"
+      ],
+      "ClassifyDurableTailCompleted": [
+        "candidate_id",
+        "session_id"
+      ],
+      "ClassifyDurableTailContinuable": [
+        "candidate_id",
+        "session_id"
+      ],
+      "ClassifyDurableTailRepairable": [
+        "candidate_id",
+        "session_id"
+      ],
+      "ClassifyLiveContextCommittedRow": [
+        "provenance",
+        "row_kind",
+        "session_id"
+      ],
+      "ResolveRealtimeMaterializeAlreadyDone": [
+        "completion_usage_consumed"
+      ],
+      "ResolveRealtimeMaterializeAssistant": [
+        "completion_usage_consumed"
+      ],
+      "ResolveRealtimeMaterializeAssistantMissingCompletion": [
+        "completion_usage_consumed"
+      ],
+      "ResolveRealtimeMaterializeSkipped": [
+        "completion_usage_consumed"
+      ],
+      "ResolveRealtimeMaterializeUser": [
+        "completion_usage_consumed"
+      ],
+      "ResolveRealtimeMaterializeWaitForPredecessor": [
+        "completion_usage_consumed"
+      ],
+      "ResolveRealtimeMaterializeWaitForReadyText": [
+        "completion_usage_consumed"
+      ],
+      "ResolveRealtimeUserContentFinalEmpty": [
+        "segment_matches"
+      ],
+      "ResolveRealtimeUserContentFinalReplayOrConflict": [
+        "segment_matches"
+      ],
+      "ResolveRealtimeUserContentFinalStore": [
+        "segment_matches"
+      ],
+      "ResolveRealtimeUserTranscriptFinalEmpty": [
+        "segment_matches"
+      ],
+      "ResolveRealtimeUserTranscriptFinalReplayOrConflict": [
+        "segment_matches"
+      ],
+      "ResolveRealtimeUserTranscriptFinalStore": [
+        "segment_matches"
+      ],
+      "ResolveSessionDocumentLifecycleMergeArchivedAbsorbing": [
+        "session_id"
+      ],
+      "ResolveSessionDocumentLifecycleMergeAuthority": [
+        "session_id"
+      ],
+      "TranscriptEditFork": [
+        "session_id"
+      ],
+      "TranscriptEditRewrite": [
+        "session_id"
+      ]
+    }
+  },
+  "deep": {
+    "requested_profile": "deep",
+    "admission_profile": "deep",
+    "disposition": "optimized",
+    "model_sha256": "c06ebcc3833403b3cdaf1f2b8bad1f868994a03426efad2a4f2ba24d3af3d44d",
+    "config_sha256": "b614c94e6427ddce110349e3416ac552b98bcde86daecad99d0d51ad57fdbeb9",
+    "incoming_companion_sha256": "43271e18e06e8fa268b5c481d082037e796dab6a3f36a0fc6c7ef9d176e9477f",
+    "output_companion_sha256": "d90940df301f6e5b77a85b3186c50aa95e1adf444c1ac327c1e4cf095751ee49",
+    "admitted_transitions": {
+      "AdmitLiveAssistantPlaybackTarget": [
+        "SessionIdValues",
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "0..2"
+      ],
+      "ApplyPendingToolResults": [
+        "SessionIdValues",
+        "0..2"
+      ],
+      "ArchiveSessionDocumentActive": [
+        "SessionIdValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "SessionArchiveRuntimeObservationValues"
+      ],
+      "ArchiveSessionDocumentAlreadyArchived": [
+        "SessionIdValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "SessionArchiveRuntimeObservationValues"
+      ],
+      "ArchiveSessionDocumentCompleteRetire": [
+        "SessionIdValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "SessionArchiveRuntimeObservationValues"
+      ],
+      "AuthorizeInstructionFoldAtRunStart": [
+        "SessionIdValues",
+        "BOOLEAN",
+        "InstructionLoweringValues"
+      ],
+      "ClassifyDurableTailAmbiguous": [
+        "SessionIdValues",
+        "RecoveryCandidateIdValues",
+        "DurableHeadRelationValues",
+        "RunIdCardinalityValues",
+        "DurableTailStopReasonValues",
+        "InputSamples_ClassifyDurableTail_dangling_tool_use_count",
+        "InputSamples_ClassifyDurableTail_orphan_tool_result_count",
+        "BOOLEAN",
+        "DurableTailRunCursorValues",
+        "BOOLEAN"
+      ],
+      "ClassifyDurableTailCompleted": [
+        "SessionIdValues",
+        "RecoveryCandidateIdValues",
+        "DurableHeadRelationValues",
+        "RunIdCardinalityValues",
+        "DurableTailStopReasonValues",
+        "InputSamples_ClassifyDurableTail_dangling_tool_use_count",
+        "InputSamples_ClassifyDurableTail_orphan_tool_result_count",
+        "BOOLEAN",
+        "DurableTailRunCursorValues",
+        "BOOLEAN"
+      ],
+      "ClassifyDurableTailContinuable": [
+        "SessionIdValues",
+        "RecoveryCandidateIdValues",
+        "DurableHeadRelationValues",
+        "RunIdCardinalityValues",
+        "DurableTailStopReasonValues",
+        "InputSamples_ClassifyDurableTail_dangling_tool_use_count",
+        "InputSamples_ClassifyDurableTail_orphan_tool_result_count",
+        "BOOLEAN",
+        "DurableTailRunCursorValues",
+        "BOOLEAN"
+      ],
+      "ClassifyDurableTailRepairable": [
+        "SessionIdValues",
+        "RecoveryCandidateIdValues",
+        "DurableHeadRelationValues",
+        "RunIdCardinalityValues",
+        "DurableTailStopReasonValues",
+        "InputSamples_ClassifyDurableTail_dangling_tool_use_count",
+        "InputSamples_ClassifyDurableTail_orphan_tool_result_count",
+        "BOOLEAN",
+        "DurableTailRunCursorValues",
+        "BOOLEAN"
+      ],
+      "ClassifyLiveContextCommittedRow": [
+        "SessionIdValues",
+        "0..2",
+        "LiveContextCommittedRowKindValues",
+        "LiveContextCommittedTextProvenanceValues",
+        "StringValues",
+        "StringValues"
+      ],
+      "ClassifyLiveSessionAuthorityDurableArchived": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ClassifyLiveSessionAuthorityDurableUncommitted": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ObserveGuidanceAtBuildBorn": [
+        "SessionIdValues",
+        "StringValues",
+        "0..2",
+        "StringValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "GuidanceBuildRoadValues",
+        "BOOLEAN"
+      ],
+      "ObserveGuidanceAtBuildOwedAfterFold": [
+        "SessionIdValues",
+        "StringValues",
+        "0..2",
+        "StringValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "GuidanceBuildRoadValues",
+        "BOOLEAN"
+      ],
+      "RebindInstructionOwner": [
+        "SessionIdValues",
+        "InstructionTargetOwnerValues",
+        "StringValues",
+        "BOOLEAN"
+      ],
+      "RebindInstructionOwnerMemberSession": [
+        "SessionIdValues",
+        "InstructionTargetOwnerValues",
+        "StringValues",
+        "BOOLEAN"
+      ],
+      "RebindInstructionOwnerUnowned": [
+        "SessionIdValues",
+        "InstructionTargetOwnerValues",
+        "StringValues",
+        "BOOLEAN"
+      ],
+      "RecordInstructionTargetAlreadyRecorded": [
+        "SessionIdValues",
+        "StringValues",
+        "0..2",
+        "MapStringU64Values",
+        "MapStringInstructionEffectValues",
+        "MapStringStringValues",
+        "MapStringU64Values",
+        "BOOLEAN"
+      ],
+      "RecordInstructionTargetOwnedByOtherMob": [
+        "SessionIdValues",
+        "StringValues",
+        "0..2",
+        "MapStringU64Values",
+        "MapStringInstructionEffectValues",
+        "MapStringStringValues",
+        "MapStringU64Values",
+        "BOOLEAN"
+      ],
+      "RecordInstructionTargetOwnedBySession": [
+        "SessionIdValues",
+        "StringValues",
+        "0..2",
+        "MapStringU64Values",
+        "MapStringInstructionEffectValues",
+        "MapStringStringValues",
+        "MapStringU64Values",
+        "BOOLEAN"
+      ],
+      "RecoverLiveAssistantPlaybackTarget": [
+        "SessionIdValues",
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "0..2"
+      ],
+      "RecoverSessionFirstTurnPhase": [
+        "SessionIdValues",
+        "SessionFirstTurnPhaseValues",
+        "BOOLEAN",
+        "0..2"
+      ],
+      "RecoverSessionInstructionState": [
+        "SessionIdValues",
+        "InstructionTargetOwnerValues",
+        "StringValues",
+        "InputSamples_RecoverSessionInstructionState_target_generation",
+        "InputSamples_RecoverSessionInstructionState_entry_sequence"
+      ],
+      "RecoverSessionLifecycleTerminal": [
+        "SessionIdValues",
+        "SessionDocumentLifecycleValues"
+      ],
+      "ReleaseInstructionTargetAlreadyUnowned": [
+        "SessionIdValues",
+        "StringValues"
+      ],
+      "ReleaseInstructionTargetOwnedBySession": [
+        "SessionIdValues",
+        "StringValues"
+      ],
+      "ResolveRealtimeAssistantDeltaDiscarded": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "RealtimeTranscriptLaneKindValues",
+        "RealtimeTranscriptLaneKindValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ResolveRealtimeAssistantReplacementDiscarded": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "RealtimeTranscriptLaneKindValues",
+        "RealtimeTranscriptLaneKindValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ResolveRealtimeAssistantReplacementInvalid": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "RealtimeTranscriptLaneKindValues",
+        "RealtimeTranscriptLaneKindValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ResolveRealtimeAssistantReplacementLocked": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "RealtimeTranscriptLaneKindValues",
+        "RealtimeTranscriptLaneKindValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ResolveRealtimeAssistantTurnCompletedInvalid": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "RealtimeTranscriptStopReasonKindValues"
+      ],
+      "ResolveRealtimeMaterializeAlreadyDone": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "RealtimeTranscriptRoleKindValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ResolveRealtimeMaterializeAssistant": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "RealtimeTranscriptRoleKindValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ResolveRealtimeMaterializeAssistantMissingCompletion": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "RealtimeTranscriptRoleKindValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ResolveRealtimeMaterializeSkipped": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "RealtimeTranscriptRoleKindValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ResolveRealtimeMaterializeUser": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "RealtimeTranscriptRoleKindValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ResolveRealtimeMaterializeWaitForPredecessor": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "RealtimeTranscriptRoleKindValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ResolveRealtimeMaterializeWaitForReadyText": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "RealtimeTranscriptRoleKindValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ResolveRealtimeUserContentBlobFinalizeNone": [
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ResolveRealtimeUserContentBlobRecoveryExact": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ResolveRealtimeUserContentBlobRecoveryNone": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ResolveRealtimeUserContentBlobStageNew": [
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ResolveRealtimeUserContentFinalEmpty": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ResolveRealtimeUserContentFinalReplayOrConflict": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ResolveRealtimeUserContentFinalStore": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ResolveRealtimeUserContentIdentityCommitNew": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ResolveRealtimeUserContentIdentityConflict": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ResolveRealtimeUserContentIdentityInvalid": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ResolveRealtimeUserContentIdentityReplay": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ResolveRealtimeUserContentIdentityUnmaterializedPredecessor": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ResolveRealtimeUserTranscriptFinalEmpty": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ResolveRealtimeUserTranscriptFinalReplayOrConflict": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ResolveRealtimeUserTranscriptFinalStore": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ResolveSessionDocumentLifecycleMergeArchivedAbsorbing": [
+        "SessionIdValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ResolveSessionDocumentLifecycleMergeAuthority": [
+        "SessionIdValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "RestoreSessionConsumedInputs": [
+        "SessionIdValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "0..2"
+      ],
+      "RestoreSessionConsumedInputsNoPhaseRollback": [
+        "SessionIdValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "0..2"
+      ],
+      "SetSessionInstructionAdvance": [
+        "SessionIdValues",
+        "StringValues",
+        "0..2",
+        "InstructionEffectValues",
+        "StringValues",
+        "InputSamples_SetSessionInstruction_body_bytes",
+        "BOOLEAN"
+      ],
+      "SetSessionInstructionConflict": [
+        "SessionIdValues",
+        "StringValues",
+        "0..2",
+        "InstructionEffectValues",
+        "StringValues",
+        "InputSamples_SetSessionInstruction_body_bytes",
+        "BOOLEAN"
+      ],
+      "SetSessionInstructionDuplicate": [
+        "SessionIdValues",
+        "StringValues",
+        "0..2",
+        "InstructionEffectValues",
+        "StringValues",
+        "InputSamples_SetSessionInstruction_body_bytes",
+        "BOOLEAN"
+      ],
+      "SetSessionInstructionMemberSession": [
+        "SessionIdValues",
+        "StringValues",
+        "0..2",
+        "InstructionEffectValues",
+        "StringValues",
+        "InputSamples_SetSessionInstruction_body_bytes",
+        "BOOLEAN"
+      ],
+      "SetSessionInstructionNew": [
+        "SessionIdValues",
+        "StringValues",
+        "0..2",
+        "InstructionEffectValues",
+        "StringValues",
+        "InputSamples_SetSessionInstruction_body_bytes",
+        "BOOLEAN"
+      ],
+      "SetSessionInstructionOwnedByMob": [
+        "SessionIdValues",
+        "StringValues",
+        "0..2",
+        "InstructionEffectValues",
+        "StringValues",
+        "InputSamples_SetSessionInstruction_body_bytes",
+        "BOOLEAN"
+      ],
+      "SetSessionInstructionSlotLimitExceeded": [
+        "SessionIdValues",
+        "StringValues",
+        "0..2",
+        "InstructionEffectValues",
+        "StringValues",
+        "InputSamples_SetSessionInstruction_body_bytes",
+        "BOOLEAN"
+      ],
+      "SetSessionInstructionStale": [
+        "SessionIdValues",
+        "StringValues",
+        "0..2",
+        "InstructionEffectValues",
+        "StringValues",
+        "InputSamples_SetSessionInstruction_body_bytes",
+        "BOOLEAN"
+      ],
+      "SetSessionInstructionUnknownSlot": [
+        "SessionIdValues",
+        "StringValues",
+        "0..2",
+        "InstructionEffectValues",
+        "StringValues",
+        "InputSamples_SetSessionInstruction_body_bytes",
+        "BOOLEAN"
+      ],
+      "StageSessionToolResults": [
+        "SessionIdValues",
+        "0..2"
+      ],
+      "TranscriptEditFork": [
+        "SessionIdValues",
+        "TranscriptEditKindValues"
+      ],
+      "TranscriptEditRewrite": [
+        "SessionIdValues",
+        "TranscriptEditKindValues"
+      ]
+    },
+    "domain_recipes": {
+      "cfg:ActivationHeadOriginValues": "{\"Own\", \"Copied\"}",
+      "cfg:DurableHeadRelationValues": "{\"AbsentOrExact\", \"RuntimeSnapshotAhead\", \"VerifiedStrictDescendant\", \"Diverged\", \"Unverifiable\", \"VerifiedRewriteDescendant\"}",
+      "cfg:DurableTailRunCursorValues": "{\"Disagrees\", \"Absent\", \"Agrees\"}",
+      "cfg:DurableTailStopReasonValues": "{\"Absent\", \"EndTurn\", \"ToolUse\", \"Other\"}",
+      "cfg:GuidanceBuildRoadValues": "{\"Open\", \"GovernedHost\", \"SkillsUnavailable\"}",
+      "cfg:InputSamples_ClassifyDurableTail_dangling_tool_use_count": "{0, 1, 2}",
+      "cfg:InputSamples_ClassifyDurableTail_orphan_tool_result_count": "{0, 1, 2}",
+      "cfg:InputSamples_RecoverSessionGuidance_records": "{0, 1, 2}",
+      "cfg:InputSamples_RecoverSessionInstructionEffective_generation": "{0, 1, 2}",
+      "cfg:InputSamples_RecoverSessionInstructionEffective_last_entry_sequence": "{0, 1, 2}",
+      "cfg:InputSamples_RecoverSessionInstructionState_entry_sequence": "{0, 1, 2}",
+      "cfg:InputSamples_RecoverSessionInstructionState_target_generation": "{0, 1, 2}",
+      "cfg:InputSamples_SetSessionInstruction_body_bytes": "{0, 1, 2}",
+      "cfg:InstructionEffectValues": "{\"Absent\", \"Active\"}",
+      "cfg:InstructionLoweringValues": "{\"MidConversation\", \"LeadingPrefixOnly\", \"Unavailable\"}",
+      "cfg:InstructionRunStartValues": "{\"FreshRun\", \"ResumeRun\", \"NoRun\"}",
+      "cfg:InstructionTargetOwnerValues": "{\"Unowned\", \"Session\", \"Mob\"}",
+      "cfg:LiveAssistantPlaybackTerminalObservationValues": "{\"Unmeasured\", \"PlaybackComplete\", \"ReportedPrefix\"}",
+      "cfg:LiveContextCommittedRowKindValues": "{\"UserText\", \"AssistantText\", \"AssistantTranscript\", \"NonText\"}",
+      "cfg:LiveContextCommittedTextProvenanceValues": "{\"ParentSessionServiceTurn\", \"LiveRealtimeTranscript\", \"ExecutorTrace\"}",
+      "cfg:LiveTranscriptReconciliationValues": "{\"Provisional\", \"Committed\", \"Missing\"}",
+      "cfg:NatValues": "{0, 1, 2}",
+      "cfg:ObservedSessionTailKindValues": "{\"Empty\", \"System\", \"SystemNotice\", \"User\", \"BlockAssistant\", \"ToolResults\"}",
+      "cfg:RealtimeTranscriptLaneKindValues": "{\"Display\", \"Spoken\", \"SpokenUnmeasured\"}",
+      "cfg:RealtimeTranscriptRoleKindValues": "{\"User\", \"Assistant\"}",
+      "cfg:RealtimeTranscriptStopReasonKindValues": "{\"Cancelled\", \"ToolUse\", \"Other\", \"Failed\"}",
+      "cfg:RecoveryCandidateIdValues": "{\"recoverycandidateid_1\", \"recoverycandidateid_2\"}",
+      "cfg:RunIdCardinalityValues": "{\"NoRunId\", \"SingleRunId\", \"MultipleRunIds\", \"NoRunRows\"}",
+      "cfg:SessionArchiveRuntimeObservationValues": "{\"Absent\", \"RetirementRequired\", \"QuiescentTerminal\"}",
+      "cfg:SessionDocumentLifecycleValues": "{\"Active\", \"Archived\"}",
+      "cfg:SessionFirstTurnPhaseValues": "{\"Inactive\", \"Pending\", \"Consumed\"}",
+      "cfg:SessionIdValues": "{\"sessionid_1\", \"sessionid_2\"}",
+      "cfg:StringValues": "{\"alpha\", \"beta\", \"\"}",
+      "cfg:TranscriptEditKindValues": "{\"Fork\", \"Rewrite\"}",
+      "model:MapStringActivationHeadOriginValues": "{[x \\in {} |-> None]} \\cup { [x \\in {k} |-> v] : k \\in StringValues, v \\in ActivationHeadOriginValues }",
+      "model:MapStringInstructionEffectValues": "{[x \\in {} |-> None]} \\cup { [x \\in {k} |-> v] : k \\in StringValues, v \\in InstructionEffectValues }",
+      "model:MapStringStringValues": "{[x \\in {} |-> None]} \\cup { [x \\in {k} |-> v] : k \\in StringValues, v \\in StringValues }",
+      "model:MapStringU64Values": "{[x \\in {} |-> None]} \\cup { [x \\in {k} |-> v] : k \\in StringValues, v \\in NatValues }",
+      "model:None": "[tag |-> \"none\", value |-> \"none\"]",
+      "model:OptionStringValues": "{None} \\cup {Some(x) : x \\in StringValues}",
+      "model:Some(v)": "[tag |-> \"some\", value |-> v]"
+    },
+    "binding_orders": {
+      "AdmitLiveAssistantPlaybackTarget": [
+        "session_id",
+        "channel_id",
+        "interaction_id",
+        "response_id",
+        "item_id",
+        "content_index"
+      ],
+      "ApplyPendingToolResults": [
+        "session_id",
+        "result_count"
+      ],
+      "ArchiveSessionDocumentActive": [
+        "session_id",
+        "runtime_backed",
+        "durable_document_present",
+        "runtime_observation"
+      ],
+      "ArchiveSessionDocumentAlreadyArchived": [
+        "session_id",
+        "runtime_observation",
+        "runtime_backed",
+        "durable_document_present"
+      ],
+      "ArchiveSessionDocumentCompleteRetire": [
+        "session_id",
+        "runtime_observation",
+        "runtime_backed",
+        "durable_document_present"
+      ],
+      "AuthorizeInstructionFoldAtRunStart": [
+        "session_id",
+        "lowering"
+      ],
+      "ClassifyDurableTailAmbiguous": [
+        "relation",
+        "run_id_cardinality",
+        "terminal_stop_reason",
+        "dangling_tool_use_count",
+        "orphan_tool_result_count",
+        "messages_after_terminal",
+        "run_cursor",
+        "session_id",
+        "candidate_id",
+        "cursor_inputs_open"
+      ],
+      "ClassifyDurableTailCompleted": [
+        "relation",
+        "run_id_cardinality",
+        "terminal_stop_reason",
+        "dangling_tool_use_count",
+        "orphan_tool_result_count",
+        "run_cursor",
+        "session_id",
+        "candidate_id",
+        "cursor_inputs_open"
+      ],
+      "ClassifyDurableTailContinuable": [
+        "relation",
+        "run_id_cardinality",
+        "terminal_stop_reason",
+        "dangling_tool_use_count",
+        "orphan_tool_result_count",
+        "run_cursor",
+        "session_id",
+        "candidate_id"
+      ],
+      "ClassifyDurableTailRepairable": [
+        "relation",
+        "run_id_cardinality",
+        "terminal_stop_reason",
+        "dangling_tool_use_count",
+        "orphan_tool_result_count",
+        "run_cursor",
+        "cursor_inputs_open",
+        "session_id",
+        "candidate_id"
+      ],
+      "ClassifyLiveContextCommittedRow": [
+        "canonical_row_sequence",
+        "content_digest",
+        "store_commit_authority",
+        "session_id",
+        "row_kind",
+        "provenance"
+      ],
+      "ClassifyLiveSessionAuthorityDurableArchived": [
+        "stored_transcript_diverged",
+        "live_has_uncommitted_transcript"
+      ],
+      "ClassifyLiveSessionAuthorityDurableUncommitted": [
+        "stored_transcript_diverged"
+      ],
+      "ObserveGuidanceAtBuildBorn": [
+        "session_id",
+        "version",
+        "digest",
+        "guidance",
+        "road",
+        "creates"
+      ],
+      "ObserveGuidanceAtBuildOwedAfterFold": [
+        "session_id",
+        "guidance",
+        "digest",
+        "road",
+        "version"
+      ],
+      "RebindInstructionOwner": [
+        "session_id",
+        "owner",
+        "mob_id",
+        "member_bound"
+      ],
+      "RebindInstructionOwnerMemberSession": [
+        "owner",
+        "mob_id",
+        "session_id"
+      ],
+      "RebindInstructionOwnerUnowned": [
+        "owner",
+        "mob_id",
+        "member_bound",
+        "session_id"
+      ],
+      "RecordInstructionTargetAlreadyRecorded": [
+        "session_id",
+        "mob_id",
+        "generation",
+        "revision",
+        "effect",
+        "digest",
+        "bytes",
+        "member_bound"
+      ],
+      "RecordInstructionTargetOwnedByOtherMob": [
+        "session_id",
+        "mob_id",
+        "generation",
+        "revision",
+        "effect",
+        "digest",
+        "bytes",
+        "member_bound"
+      ],
+      "RecordInstructionTargetOwnedBySession": [
+        "session_id",
+        "mob_id",
+        "generation",
+        "revision",
+        "effect",
+        "digest",
+        "bytes"
+      ],
+      "RecoverLiveAssistantPlaybackTarget": [
+        "session_id",
+        "channel_id",
+        "interaction_id",
+        "response_id",
+        "item_id",
+        "content_index"
+      ],
+      "RecoverSessionFirstTurnPhase": [
+        "phase",
+        "session_id",
+        "pending_initial_prompt_present",
+        "pending_tool_result_message_count"
+      ],
+      "RecoverSessionInstructionState": [
+        "owner",
+        "owner_mob",
+        "target_generation",
+        "session_id",
+        "entry_sequence"
+      ],
+      "RecoverSessionLifecycleTerminal": [
+        "terminal",
+        "session_id"
+      ],
+      "ReleaseInstructionTargetAlreadyUnowned": [
+        "session_id",
+        "mob_id"
+      ],
+      "ReleaseInstructionTargetOwnedBySession": [
+        "session_id",
+        "mob_id"
+      ],
+      "ResolveRealtimeAssistantDeltaDiscarded": [
+        "delta_id_present",
+        "delta_id_seen",
+        "item_has_text",
+        "current_lane",
+        "requested_lane",
+        "response_completed",
+        "text_after_write_present"
+      ],
+      "ResolveRealtimeAssistantReplacementDiscarded": [
+        "item_materialized",
+        "item_has_text",
+        "current_lane",
+        "requested_lane",
+        "response_completed",
+        "text_after_replace_present"
+      ],
+      "ResolveRealtimeAssistantReplacementInvalid": [
+        "response_discarded",
+        "item_materialized",
+        "item_has_text",
+        "current_lane",
+        "requested_lane",
+        "response_completed",
+        "text_after_replace_present"
+      ],
+      "ResolveRealtimeAssistantReplacementLocked": [
+        "item_has_text",
+        "current_lane",
+        "requested_lane",
+        "response_completed",
+        "text_after_replace_present"
+      ],
+      "ResolveRealtimeAssistantTurnCompletedInvalid": [
+        "response_discarded",
+        "stop_reason"
+      ],
+      "ResolveRealtimeMaterializeAlreadyDone": [
+        "predecessor_materialized",
+        "item_skipped",
+        "item_ready",
+        "item_text_present",
+        "role",
+        "response_id_present",
+        "completion_present",
+        "completion_usage_consumed"
+      ],
+      "ResolveRealtimeMaterializeAssistant": [
+        "role",
+        "completion_usage_consumed"
+      ],
+      "ResolveRealtimeMaterializeAssistantMissingCompletion": [
+        "role",
+        "response_id_present",
+        "completion_present",
+        "completion_usage_consumed"
+      ],
+      "ResolveRealtimeMaterializeSkipped": [
+        "item_ready",
+        "item_text_present",
+        "role",
+        "response_id_present",
+        "completion_present",
+        "completion_usage_consumed"
+      ],
+      "ResolveRealtimeMaterializeUser": [
+        "role",
+        "response_id_present",
+        "completion_present",
+        "completion_usage_consumed"
+      ],
+      "ResolveRealtimeMaterializeWaitForPredecessor": [
+        "item_skipped",
+        "item_ready",
+        "item_text_present",
+        "role",
+        "response_id_present",
+        "completion_present",
+        "completion_usage_consumed"
+      ],
+      "ResolveRealtimeMaterializeWaitForReadyText": [
+        "item_ready",
+        "item_text_present",
+        "role",
+        "response_id_present",
+        "completion_present",
+        "completion_usage_consumed"
+      ],
+      "ResolveRealtimeUserContentBlobFinalizeNone": [
+        "pending_matches_committed"
+      ],
+      "ResolveRealtimeUserContentBlobRecoveryExact": [
+        "pending_blob_valid"
+      ],
+      "ResolveRealtimeUserContentBlobRecoveryNone": [
+        "request_matches_pending",
+        "pending_blob_valid"
+      ],
+      "ResolveRealtimeUserContentBlobStageNew": [
+        "pending_matches_request"
+      ],
+      "ResolveRealtimeUserContentFinalEmpty": [
+        "segment_empty",
+        "segment_matches"
+      ],
+      "ResolveRealtimeUserContentFinalReplayOrConflict": [
+        "segment_matches"
+      ],
+      "ResolveRealtimeUserContentFinalStore": [
+        "segment_matches"
+      ],
+      "ResolveRealtimeUserContentIdentityCommitNew": [
+        "reducer_commit_proof_required",
+        "reducer_commit_proof_present",
+        "existing_payload_matches"
+      ],
+      "ResolveRealtimeUserContentIdentityConflict": [
+        "key_tombstoned",
+        "predecessor_materialized",
+        "existing_identity_present",
+        "existing_payload_matches",
+        "target_item_id_available",
+        "reducer_commit_proof_required",
+        "reducer_commit_proof_present"
+      ],
+      "ResolveRealtimeUserContentIdentityInvalid": [
+        "identity_fields_valid",
+        "key_tombstoned",
+        "predecessor_materialized",
+        "existing_identity_present",
+        "target_item_id_available",
+        "reducer_commit_proof_required",
+        "reducer_commit_proof_present",
+        "existing_payload_matches"
+      ],
+      "ResolveRealtimeUserContentIdentityReplay": [
+        "target_item_id_available",
+        "reducer_commit_proof_required",
+        "reducer_commit_proof_present"
+      ],
+      "ResolveRealtimeUserContentIdentityUnmaterializedPredecessor": [
+        "existing_identity_present",
+        "existing_payload_matches",
+        "target_item_id_available",
+        "reducer_commit_proof_required",
+        "reducer_commit_proof_present"
+      ],
+      "ResolveRealtimeUserTranscriptFinalEmpty": [
+        "segment_empty",
+        "segment_matches"
+      ],
+      "ResolveRealtimeUserTranscriptFinalReplayOrConflict": [
+        "segment_matches"
+      ],
+      "ResolveRealtimeUserTranscriptFinalStore": [
+        "segment_matches"
+      ],
+      "ResolveSessionDocumentLifecycleMergeArchivedAbsorbing": [
+        "authority_archived",
+        "candidate_archived",
+        "session_id"
+      ],
+      "ResolveSessionDocumentLifecycleMergeAuthority": [
+        "session_id"
+      ],
+      "RestoreSessionConsumedInputs": [
+        "session_id",
+        "pending_initial_prompt_present",
+        "pending_tool_result_message_count"
+      ],
+      "RestoreSessionConsumedInputsNoPhaseRollback": [
+        "session_id",
+        "pending_initial_prompt_present",
+        "pending_tool_result_message_count"
+      ],
+      "SetSessionInstructionAdvance": [
+        "session_id",
+        "slot",
+        "effect",
+        "digest",
+        "body_bytes",
+        "revision"
+      ],
+      "SetSessionInstructionConflict": [
+        "session_id",
+        "slot",
+        "revision",
+        "effect",
+        "digest",
+        "body_bytes"
+      ],
+      "SetSessionInstructionDuplicate": [
+        "session_id",
+        "slot",
+        "revision",
+        "effect",
+        "digest",
+        "body_bytes"
+      ],
+      "SetSessionInstructionMemberSession": [
+        "session_id",
+        "slot",
+        "revision",
+        "effect",
+        "digest",
+        "body_bytes"
+      ],
+      "SetSessionInstructionNew": [
+        "session_id",
+        "slot",
+        "revision",
+        "effect",
+        "digest",
+        "body_bytes"
+      ],
+      "SetSessionInstructionOwnedByMob": [
+        "session_id",
+        "slot",
+        "revision",
+        "effect",
+        "digest",
+        "body_bytes",
+        "member_bound"
+      ],
+      "SetSessionInstructionSlotLimitExceeded": [
+        "session_id",
+        "slot",
+        "effect",
+        "revision",
+        "digest",
+        "body_bytes"
+      ],
+      "SetSessionInstructionStale": [
+        "session_id",
+        "slot",
+        "revision",
+        "effect",
+        "digest",
+        "body_bytes"
+      ],
+      "SetSessionInstructionUnknownSlot": [
+        "session_id",
+        "slot",
+        "effect",
+        "revision",
+        "digest",
+        "body_bytes"
+      ],
+      "StageSessionToolResults": [
+        "session_id",
+        "result_count"
+      ],
+      "TranscriptEditFork": [
+        "fork_or_rewrite_directive",
+        "session_id"
+      ],
+      "TranscriptEditRewrite": [
+        "fork_or_rewrite_directive",
+        "session_id"
+      ]
+    },
+    "dead_bindings": {
+      "ApplyPendingToolResults": [
+        "result_count",
+        "session_id"
+      ],
+      "ArchiveSessionDocumentActive": [
+        "durable_document_present",
+        "runtime_backed"
+      ],
+      "ArchiveSessionDocumentAlreadyArchived": [
+        "durable_document_present",
+        "runtime_backed"
+      ],
+      "ArchiveSessionDocumentCompleteRetire": [
+        "durable_document_present",
+        "runtime_backed"
+      ],
+      "ClassifyDurableTailAmbiguous": [
+        "candidate_id",
+        "session_id"
+      ],
+      "ClassifyDurableTailCompleted": [
+        "candidate_id",
+        "session_id"
+      ],
+      "ClassifyDurableTailContinuable": [
+        "candidate_id",
+        "session_id"
+      ],
+      "ClassifyDurableTailRepairable": [
+        "candidate_id",
+        "session_id"
+      ],
+      "ClassifyLiveContextCommittedRow": [
+        "provenance",
+        "row_kind",
+        "session_id"
+      ],
+      "ResolveRealtimeMaterializeAlreadyDone": [
+        "completion_usage_consumed"
+      ],
+      "ResolveRealtimeMaterializeAssistant": [
+        "completion_usage_consumed"
+      ],
+      "ResolveRealtimeMaterializeAssistantMissingCompletion": [
+        "completion_usage_consumed"
+      ],
+      "ResolveRealtimeMaterializeSkipped": [
+        "completion_usage_consumed"
+      ],
+      "ResolveRealtimeMaterializeUser": [
+        "completion_usage_consumed"
+      ],
+      "ResolveRealtimeMaterializeWaitForPredecessor": [
+        "completion_usage_consumed"
+      ],
+      "ResolveRealtimeMaterializeWaitForReadyText": [
+        "completion_usage_consumed"
+      ],
+      "ResolveRealtimeUserContentFinalEmpty": [
+        "segment_matches"
+      ],
+      "ResolveRealtimeUserContentFinalReplayOrConflict": [
+        "segment_matches"
+      ],
+      "ResolveRealtimeUserContentFinalStore": [
+        "segment_matches"
+      ],
+      "ResolveRealtimeUserTranscriptFinalEmpty": [
+        "segment_matches"
+      ],
+      "ResolveRealtimeUserTranscriptFinalReplayOrConflict": [
+        "segment_matches"
+      ],
+      "ResolveRealtimeUserTranscriptFinalStore": [
+        "segment_matches"
+      ],
+      "ResolveSessionDocumentLifecycleMergeArchivedAbsorbing": [
+        "session_id"
+      ],
+      "ResolveSessionDocumentLifecycleMergeAuthority": [
+        "session_id"
+      ],
+      "TranscriptEditFork": [
+        "session_id"
+      ],
+      "TranscriptEditRewrite": [
+        "session_id"
+      ]
+    }
+  }
+}

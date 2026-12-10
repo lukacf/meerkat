@@ -1867,6 +1867,29 @@ mod tests {
         }
     }
 
+    /// `runtime_options.compaction.near_notice` is a key of the gateway's
+    /// compaction policy: it reaches the `meerkat::Config` every agent is
+    /// built from as it was stated, and it pins no threshold.
+    #[test]
+    fn gateway_runtime_options_carry_the_near_compaction_switch() {
+        for stated in [false, true] {
+            let params = json!({
+                "runtime_options": { "compaction": { "near_notice": stated } }
+            });
+            let options = parse_gateway_runtime_options(&params, None).expect("runtime options");
+            let config = gateway_agent_config(&options);
+            assert_eq!(
+                serde_json::to_value(&config).expect("the config serializes")["compaction"]["near_notice"],
+                json!(stated),
+                "the gateway's agent config holds the switch as the host stated it"
+            );
+            assert!(
+                !config.compaction.auto_compact_threshold_explicit,
+                "the switch alone pins no threshold"
+            );
+        }
+    }
+
     const HOST_CONFIG_FIXTURE: &str = r#"
 [self_hosted.servers.local]
 transport = "openai_compatible"
@@ -25258,6 +25281,22 @@ external_addressable = true
              (`broken_members` in the init result and in `meta/status` names each with its \
              reason)"
         );
+        // One line for each member the line above names, with its reason:
+        // an operator who reads the log alone learns here why a member is
+        // broken. The lines are bounded as the names are: the reason of a
+        // member past the bound is read from `meta/status`. Core's refusal
+        // code is written when Core recorded one, `none` otherwise.
+        for broken in broken_members
+            .iter()
+            .take(crate::unified_runtime::http::READY_WARNING_NAMED_MEMBERS)
+        {
+            tracing::warn!(
+                member = %crate::member_comms_id::runtime_alias_str(broken.member.as_str()),
+                code = %broken.code.as_deref().unwrap_or("none"),
+                reason = %broken.reason,
+                "the mob's start left this member broken"
+            );
+        }
     }
     // Under the same rule: names only, nothing of what a row says.
     match &unreadable_identities {

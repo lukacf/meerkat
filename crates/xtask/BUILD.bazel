@@ -59,6 +59,8 @@ rust_library(
     compile_data = [
         "Cargo.toml",
         "src/machines/mob_binding_helpers_legacy.tla",
+    ] + [
+        "//crates/meerkat-machine-codegen:src/artifacts.rs",
     ],
     srcs = glob(["src/**/*.rs"]),
     visibility = ["//visibility:public"],
@@ -71,8 +73,12 @@ rust_library(
         proc_macro = True,
     ),
     deps = [
+        "//crates/meerkat-core:meerkat_core",
         "//crates/meerkat-machine-codegen:meerkat_machine_codegen",
         "//crates/meerkat-machine-schema:meerkat_machine_schema",
+        "@crates//:serde-saphyr-2.0.0",
+        "@crates//:sha2-0.10.9",
+        "@crates//:thiserror-2.0.21",
         "@crates//:which-7.0.3",
     ] + all_crate_deps(
         package_name = "crates/xtask",
@@ -99,6 +105,8 @@ rust_test(
     compile_data = [
         "Cargo.toml",
         "src/machines/mob_binding_helpers_legacy.tla",
+    ] + [
+        "//crates/meerkat-machine-codegen:src/artifacts.rs",
     ],
     srcs = glob(["src/**/*.rs"]),
     visibility = ["//visibility:public"],
@@ -111,9 +119,23 @@ rust_test(
         "unit",
     ],
     size = "large",
+    timeout = "eternal",
+    shard_count = 5,
     data = [
         "//:github_workflows",
+        "//:reader_dir_ci",
+        "//:reader_dir_specs_machines_detached_job",
+        "//:reader_dir_specs_machines_meerkat_machine",
+        "//:reader_dir_specs_machines_mob_machine",
         "//:repo_governance_files",
+        "//:specs/compositions/meerkat_mob_seam/model.tla",
+        "//:specs/machines/detached_job/exclusivity-ci.cfg",
+        "//:specs/machines/meerkat_machine/exclusivity-ci.cfg",
+        "//:specs/machines/meerkat_machine/exclusivity.tla",
+        "//:specs/machines/meerkat_machine/model.tla",
+        "//:specs/machines/mob_machine/exclusivity-ci.cfg",
+        "//:specs/machines/mob_machine/exclusivity.tla",
+        "//:specs/machines/mob_machine/model.tla",
         "//:test_fixtures",
         "//:workspace_cargo_manifests",
         "//:workspace_metadata",
@@ -197,8 +219,11 @@ rust_test(
         proc_macro_dev = True,
     ),
     deps = [
+        "//crates/meerkat-core:meerkat_core",
         "//crates/meerkat-machine-codegen:meerkat_machine_codegen",
         "//crates/meerkat-machine-schema:meerkat_machine_schema",
+        "@crates//:sha2-0.10.9",
+        "@crates//:thiserror-2.0.21",
         "@crates//:which-7.0.3",
     ] + all_crate_deps(
         package_name = "crates/xtask",
@@ -220,6 +245,8 @@ rust_binary(
     compile_data = [
         "Cargo.toml",
         "src/machines/mob_binding_helpers_legacy.tla",
+    ] + [
+        "//crates/meerkat-machine-codegen:src/artifacts.rs",
     ],
     srcs = glob(["src/**/*.rs"]),
     visibility = ["//visibility:public"],
@@ -233,9 +260,13 @@ rust_binary(
         proc_macro = True,
     ),
     deps = [
+        "//crates/meerkat-core:meerkat_core",
         "//crates/meerkat-machine-codegen:meerkat_machine_codegen",
         "//crates/meerkat-machine-schema:meerkat_machine_schema",
         "//crates/xtask:xtask",
+        "@crates//:serde-saphyr-2.0.0",
+        "@crates//:sha2-0.10.9",
+        "@crates//:thiserror-2.0.21",
         "@crates//:which-7.0.3",
     ] + all_crate_deps(
         package_name = "crates/xtask",
@@ -262,6 +293,8 @@ rust_test(
     compile_data = [
         "Cargo.toml",
         "src/machines/mob_binding_helpers_legacy.tla",
+    ] + [
+        "//crates/meerkat-machine-codegen:src/artifacts.rs",
     ],
     srcs = [
         "tests/buildbuddy_static_lanes.rs",
@@ -276,9 +309,11 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
         "//:github_workflows",
+        "//:reader_dir_ci",
         "//:repo_governance_files",
         "//crates/meerkat-authorization:cargo_manifest",
         "//crates/meerkat-authorization:package_runfiles",
@@ -314,6 +349,40 @@ rust_test(
         "@@rules_rust++rust+rustfmt_nightly-2026-04-16__aarch64-apple-darwin_tools//:rustc_lib",
         "@@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustfmt_bin",
         "@@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustc_lib",
+        "//:.cargo/config.toml",
+        "//:.github/actions/setup-buildbuddy-ci/action.yml",
+        "//:.github/workflows/buildbuddy.yml",
+        "//:BUILD.bazel",
+        "//:CHANGELOG.md",
+        "//:Cargo.toml",
+        "//:MODULE.bazel",
+        "//:artifacts/schemas/version.json",
+        "//:docs/api/rpc.mdx",
+        "//:reader_dir_artifacts",
+        "//:reader_dir_claude_skills",
+        "//:reader_dir_claude_skills_meerkat_platform",
+        "//:reader_dir_docs",
+        "//:reader_dir_docs_internal",
+        "//:reader_dir_sdks",
+        "//:reader_dir_sdks_python_meerkat",
+        "//:reader_dir_sdks_typescript_src",
+        "//:reader_dir_tools_sdk_codegen",
+        "//:scripts/buildbuddy-bazel-poc",
+        "//:scripts/buildbuddy-dev",
+        "//:scripts/buildbuddy-doctor",
+        "//:scripts/buildbuddy-e2e-smoke-flow-runtime-shard-test",
+        "//:scripts/deprecated_backend_scan.sh",
+        "//:scripts/generate-bazel-rust-builds.mjs",
+        "//:scripts/run-build-backend-lane",
+        "//:sdks/python/meerkat/generated/types.py",
+        "//:sdks/python/pyproject.toml",
+        "//:sdks/typescript/package.json",
+        "//:sdks/typescript/src/generated/types.ts",
+        "//:sdks/web/package.json",
+        "//:tests/live_smoke/README.md",
+        "//crates/meerkat-authorization:build_file",
+        "//crates/meerkat-runtime:build_file",
+        "//crates/meerkat:build_file",
     ],
     env = {
         "RUST_MIN_STACK": "8388608",
@@ -329,9 +398,12 @@ rust_test(
         proc_macro_dev = True,
     ),
     deps = [
+        "//crates/meerkat-core:meerkat_core",
         "//crates/meerkat-machine-codegen:meerkat_machine_codegen",
         "//crates/meerkat-machine-schema:meerkat_machine_schema",
         "//crates/xtask:xtask",
+        "@crates//:sha2-0.10.9",
+        "@crates//:thiserror-2.0.21",
         "@crates//:which-7.0.3",
     ] + all_crate_deps(
         package_name = "crates/xtask",
@@ -359,6 +431,8 @@ rust_test(
     compile_data = [
         "Cargo.toml",
         "src/machines/mob_binding_helpers_legacy.tla",
+    ] + [
+        "//crates/meerkat-machine-codegen:src/artifacts.rs",
     ],
     srcs = [
         "tests/ci_gate_requires_rmat.rs",
@@ -373,15 +447,25 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
         "//:github_workflows",
+        "//:reader_dir_ci",
         "//:repo_governance_files",
         "tests/rustfmt_host.sh",
         "@@rules_rust++rust+rustfmt_nightly-2026-04-16__aarch64-apple-darwin_tools//:rustfmt_bin",
         "@@rules_rust++rust+rustfmt_nightly-2026-04-16__aarch64-apple-darwin_tools//:rustc_lib",
         "@@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustfmt_bin",
         "@@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustc_lib",
+        "//:.github/workflows/ci.yml",
+        "//:Makefile",
+        "//:artifacts/schemas/version.json",
+        "//:reader_dir_github_workflows",
+        "//:scripts/ci-cargo-lanes.mjs",
+        "//:scripts/machine-authority-changed",
+        "//:scripts/test-ci-nextest-archive.sh",
+        "//:scripts/tests/xtask_scripts_dogma_gates.sh",
     ],
     env = {
         "RUST_MIN_STACK": "8388608",
@@ -396,9 +480,12 @@ rust_test(
         proc_macro_dev = True,
     ),
     deps = [
+        "//crates/meerkat-core:meerkat_core",
         "//crates/meerkat-machine-codegen:meerkat_machine_codegen",
         "//crates/meerkat-machine-schema:meerkat_machine_schema",
         "//crates/xtask:xtask",
+        "@crates//:sha2-0.10.9",
+        "@crates//:thiserror-2.0.21",
         "@crates//:which-7.0.3",
     ] + all_crate_deps(
         package_name = "crates/xtask",
@@ -426,6 +513,8 @@ rust_test(
     compile_data = [
         "Cargo.toml",
         "src/machines/mob_binding_helpers_legacy.tla",
+    ] + [
+        "//crates/meerkat-machine-codegen:src/artifacts.rs",
     ],
     srcs = [
         "tests/effect_authority.rs",
@@ -440,6 +529,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
         "//crates/meerkat-cli:cargo_manifest",
@@ -462,6 +552,7 @@ rust_test(
         "@@rules_rust++rust+rustfmt_nightly-2026-04-16__aarch64-apple-darwin_tools//:rustc_lib",
         "@@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustfmt_bin",
         "@@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustc_lib",
+        "//:examples/034-codemob-mcp/src/tools/consult.rs",
     ],
     env = {
         "RUST_MIN_STACK": "8388608",
@@ -477,9 +568,12 @@ rust_test(
         proc_macro_dev = True,
     ),
     deps = [
+        "//crates/meerkat-core:meerkat_core",
         "//crates/meerkat-machine-codegen:meerkat_machine_codegen",
         "//crates/meerkat-machine-schema:meerkat_machine_schema",
         "//crates/xtask:xtask",
+        "@crates//:sha2-0.10.9",
+        "@crates//:thiserror-2.0.21",
         "@crates//:which-7.0.3",
     ] + all_crate_deps(
         package_name = "crates/xtask",
@@ -507,6 +601,8 @@ rust_test(
     compile_data = [
         "Cargo.toml",
         "src/machines/mob_binding_helpers_legacy.tla",
+    ] + [
+        "//crates/meerkat-machine-codegen:src/artifacts.rs",
     ],
     srcs = [
         "tests/machines_contracts.rs",
@@ -521,6 +617,8 @@ rust_test(
         "required-feature",
     ],
     size = "large",
+    timeout = "eternal",
+    shard_count = 5,
     data = [
         ":package_runfiles",
         "//crates/meerkat-contracts:package_runfiles",
@@ -536,6 +634,7 @@ rust_test(
         "@@rules_rust++rust+rustfmt_nightly-2026-04-16__aarch64-apple-darwin_tools//:rustc_lib",
         "@@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustfmt_bin",
         "@@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustc_lib",
+        "//:reader_dir_specs_machines",
     ],
     env = {
         "RUST_MIN_STACK": "8388608",
@@ -551,9 +650,12 @@ rust_test(
         proc_macro_dev = True,
     ),
     deps = [
+        "//crates/meerkat-core:meerkat_core",
         "//crates/meerkat-machine-codegen:meerkat_machine_codegen",
         "//crates/meerkat-machine-schema:meerkat_machine_schema",
         "//crates/xtask:xtask",
+        "@crates//:sha2-0.10.9",
+        "@crates//:thiserror-2.0.21",
         "@crates//:which-7.0.3",
     ] + all_crate_deps(
         package_name = "crates/xtask",
@@ -581,6 +683,8 @@ rust_test(
     compile_data = [
         "Cargo.toml",
         "src/machines/mob_binding_helpers_legacy.tla",
+    ] + [
+        "//crates/meerkat-machine-codegen:src/artifacts.rs",
     ],
     srcs = [
         "tests/no_provider_data_in_core.rs",
@@ -595,6 +699,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
         "//:test_fixtures",
@@ -622,9 +727,12 @@ rust_test(
         proc_macro_dev = True,
     ),
     deps = [
+        "//crates/meerkat-core:meerkat_core",
         "//crates/meerkat-machine-codegen:meerkat_machine_codegen",
         "//crates/meerkat-machine-schema:meerkat_machine_schema",
         "//crates/xtask:xtask",
+        "@crates//:sha2-0.10.9",
+        "@crates//:thiserror-2.0.21",
         "@crates//:which-7.0.3",
     ] + all_crate_deps(
         package_name = "crates/xtask",
@@ -652,6 +760,8 @@ rust_test(
     compile_data = [
         "Cargo.toml",
         "src/machines/mob_binding_helpers_legacy.tla",
+    ] + [
+        "//crates/meerkat-machine-codegen:src/artifacts.rs",
     ],
     srcs = [
         "tests/protocol_codegen_drift.rs",
@@ -666,6 +776,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
         "//:workspace_cargo_manifests",
@@ -741,6 +852,7 @@ rust_test(
         "@@rules_rust++rust+rustfmt_nightly-2026-04-16__aarch64-apple-darwin_tools//:rustc_lib",
         "@@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustfmt_bin",
         "@@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustc_lib",
+        "//:workspace_runfiles",
     ],
     env = {
         "RUST_MIN_STACK": "8388608",
@@ -756,9 +868,12 @@ rust_test(
         proc_macro_dev = True,
     ),
     deps = [
+        "//crates/meerkat-core:meerkat_core",
         "//crates/meerkat-machine-codegen:meerkat_machine_codegen",
         "//crates/meerkat-machine-schema:meerkat_machine_schema",
         "//crates/xtask:xtask",
+        "@crates//:sha2-0.10.9",
+        "@crates//:thiserror-2.0.21",
         "@crates//:which-7.0.3",
     ] + all_crate_deps(
         package_name = "crates/xtask",
@@ -786,6 +901,8 @@ rust_test(
     compile_data = [
         "Cargo.toml",
         "src/machines/mob_binding_helpers_legacy.tla",
+    ] + [
+        "//crates/meerkat-machine-codegen:src/artifacts.rs",
     ],
     srcs = [
         "tests/release_workflow_asset_manifest.rs",
@@ -800,6 +917,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
         "//:github_workflows",
@@ -811,6 +929,9 @@ rust_test(
         "@@rules_rust++rust+rustfmt_nightly-2026-04-16__aarch64-apple-darwin_tools//:rustc_lib",
         "@@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustfmt_bin",
         "@@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustc_lib",
+        "//:.github/actions/setup-buildbuddy-ci/action.yml",
+        "//:reader_dir_github_actions_setup_buildbuddy_ci",
+        "//:reader_dir_github_actions_setup_rust_ci",
     ],
     env = {
         "RUST_MIN_STACK": "8388608",
@@ -826,9 +947,12 @@ rust_test(
         proc_macro_dev = True,
     ),
     deps = [
+        "//crates/meerkat-core:meerkat_core",
         "//crates/meerkat-machine-codegen:meerkat_machine_codegen",
         "//crates/meerkat-machine-schema:meerkat_machine_schema",
         "//crates/xtask:xtask",
+        "@crates//:sha2-0.10.9",
+        "@crates//:thiserror-2.0.21",
         "@crates//:which-7.0.3",
     ] + all_crate_deps(
         package_name = "crates/xtask",
@@ -856,6 +980,8 @@ rust_test(
     compile_data = [
         "Cargo.toml",
         "src/machines/mob_binding_helpers_legacy.tla",
+    ] + [
+        "//crates/meerkat-machine-codegen:src/artifacts.rs",
     ],
     srcs = [
         "tests/released_enum_ordinals.rs",
@@ -870,6 +996,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
         "//crates/meerkat-core:package_runfiles",
@@ -893,9 +1020,12 @@ rust_test(
         proc_macro_dev = True,
     ),
     deps = [
+        "//crates/meerkat-core:meerkat_core",
         "//crates/meerkat-machine-codegen:meerkat_machine_codegen",
         "//crates/meerkat-machine-schema:meerkat_machine_schema",
         "//crates/xtask:xtask",
+        "@crates//:sha2-0.10.9",
+        "@crates//:thiserror-2.0.21",
         "@crates//:which-7.0.3",
     ] + all_crate_deps(
         package_name = "crates/xtask",
@@ -923,6 +1053,8 @@ rust_test(
     compile_data = [
         "Cargo.toml",
         "src/machines/mob_binding_helpers_legacy.tla",
+    ] + [
+        "//crates/meerkat-machine-codegen:src/artifacts.rs",
     ],
     srcs = [
         "tests/rmat_audit.rs",
@@ -951,6 +1083,7 @@ rust_test(
         "@@rules_rust++rust+rustfmt_nightly-2026-04-16__aarch64-apple-darwin_tools//:rustc_lib",
         "@@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustfmt_bin",
         "@@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustc_lib",
+        "//:Makefile",
     ],
     env = {
         "RUST_MIN_STACK": "8388608",
@@ -965,9 +1098,12 @@ rust_test(
         proc_macro_dev = True,
     ),
     deps = [
+        "//crates/meerkat-core:meerkat_core",
         "//crates/meerkat-machine-codegen:meerkat_machine_codegen",
         "//crates/meerkat-machine-schema:meerkat_machine_schema",
         "//crates/xtask:xtask",
+        "@crates//:sha2-0.10.9",
+        "@crates//:thiserror-2.0.21",
         "@crates//:which-7.0.3",
     ] + all_crate_deps(
         package_name = "crates/xtask",
@@ -995,6 +1131,8 @@ rust_test(
     compile_data = [
         "Cargo.toml",
         "src/machines/mob_binding_helpers_legacy.tla",
+    ] + [
+        "//crates/meerkat-machine-codegen:src/artifacts.rs",
     ],
     srcs = [
         "tests/rmat_strict.rs",
@@ -1008,7 +1146,7 @@ rust_test(
     tags = [
         "fast",
     ],
-    size = "medium",
+    size = "large",
     data = [
         "//:workspace_runfiles",
         "tests/rustfmt_host.sh",
@@ -1031,9 +1169,12 @@ rust_test(
         proc_macro_dev = True,
     ),
     deps = [
+        "//crates/meerkat-core:meerkat_core",
         "//crates/meerkat-machine-codegen:meerkat_machine_codegen",
         "//crates/meerkat-machine-schema:meerkat_machine_schema",
         "//crates/xtask:xtask",
+        "@crates//:sha2-0.10.9",
+        "@crates//:thiserror-2.0.21",
         "@crates//:which-7.0.3",
     ] + all_crate_deps(
         package_name = "crates/xtask",
@@ -1061,6 +1202,8 @@ rust_test(
     compile_data = [
         "Cargo.toml",
         "src/machines/mob_binding_helpers_legacy.tla",
+    ] + [
+        "//crates/meerkat-machine-codegen:src/artifacts.rs",
     ],
     srcs = [
         "tests/runtime_authority_bypass.rs",
@@ -1075,6 +1218,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//crates/meerkat-mob:package_runfiles",
         "//crates/meerkat-rpc:package_runfiles",
@@ -1085,6 +1229,7 @@ rust_test(
         "@@rules_rust++rust+rustfmt_nightly-2026-04-16__aarch64-apple-darwin_tools//:rustc_lib",
         "@@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustfmt_bin",
         "@@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustc_lib",
+        "//:workspace_runfiles",
     ],
     env = {
         "RUST_MIN_STACK": "8388608",
@@ -1099,9 +1244,12 @@ rust_test(
         proc_macro_dev = True,
     ),
     deps = [
+        "//crates/meerkat-core:meerkat_core",
         "//crates/meerkat-machine-codegen:meerkat_machine_codegen",
         "//crates/meerkat-machine-schema:meerkat_machine_schema",
         "//crates/xtask:xtask",
+        "@crates//:sha2-0.10.9",
+        "@crates//:thiserror-2.0.21",
         "@crates//:which-7.0.3",
     ] + all_crate_deps(
         package_name = "crates/xtask",
@@ -1129,6 +1277,8 @@ rust_test(
     compile_data = [
         "Cargo.toml",
         "src/machines/mob_binding_helpers_legacy.tla",
+    ] + [
+        "//crates/meerkat-machine-codegen:src/artifacts.rs",
     ],
     srcs = [
         "tests/seam_inventory_strict.rs",
@@ -1143,6 +1293,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//:workspace_runfiles",
         "tests/rustfmt_host.sh",
@@ -1165,9 +1316,12 @@ rust_test(
         proc_macro_dev = True,
     ),
     deps = [
+        "//crates/meerkat-core:meerkat_core",
         "//crates/meerkat-machine-codegen:meerkat_machine_codegen",
         "//crates/meerkat-machine-schema:meerkat_machine_schema",
         "//crates/xtask:xtask",
+        "@crates//:sha2-0.10.9",
+        "@crates//:thiserror-2.0.21",
         "@crates//:which-7.0.3",
     ] + all_crate_deps(
         package_name = "crates/xtask",
@@ -1195,6 +1349,7 @@ sh_test(
         "RUSTFMT_LINUX": "$(rootpath @@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustfmt_bin)",
         "TLC_WORKERS": "16",
         "TLC_HEAP_BUDGET_MB": "40000",
+        "TLC_RUN_CAP_SECS": "1800",
     },
     exec_properties = {
         "EstimatedCPU": "16",

@@ -367,7 +367,7 @@ and `decisionsDecide(decisionId, {approve, presentedDigest, reason,
 attestation})`. Each resolves to the gateway's result object.
 
 ```typescript
-import { Meta } from "@rkat/meta-sdk";
+import { DecisionPresentation, Meta } from "@rkat/meta-sdk";
 
 const rt = await Meta.builder()
   .mob("config/mob.toml")
@@ -402,14 +402,12 @@ await mob.decisionsDecide(decisionId, {
     scope: "chat-session-1",
     eventRef: "chat:event-1",
     observedAtMs,
-    presentation: {
-      audience: { kind: "approver", approver_id: decision.approver_id },
-      subject_digest: subjectDigest,
-      parts_shown: rendering.parts,
-      channel_ref: "chat:owners",
-      message_ref: "chat:message-1",
-      at_ms: shownAtMs,
-    },
+    presentation: DecisionPresentation.fromRendering(rendering, {
+      audience: { kind: "approver", approverId: decision.approver_id },
+      channelRef: "chat:owners",
+      messageRef: "chat:message-1",
+      atMs: shownAtMs,
+    }),
   },
 });
 ```
@@ -418,12 +416,80 @@ The approver map of `config/access.toml` lists `U123` on the `chat` ingress
 for the decision's approver id. An attested decide is accepted only for a
 decision that was presented to its approver: by the `presentation` the
 attestation carries, as here; by one recorded before with
-`decisionsPresent(decisionId, presentation)`, which takes the same object;
+`decisionsPresent(decisionId, presentation)`, which takes the same value;
 or by the gateway's own showing to the stdio operator (its `presented`
 notice), where the approver map lists the operator for that approver id.
-With none of these, the decide is refused `presentation_incomplete`. The
-keys of a presentation are the gateway's own (snake_case) and are listed
-under [`meta/decisions/decide`](/api/rpc#meta%2Fdecisions%2Fdecide).
+With none of these, the decide is refused `presentation_incomplete`.
+
+### Typed presentations
+
+A `DecisionPresentation` says what the host showed. It is built from a
+`DecisionPresentationOptions` object in camelCase: the `audience`
+(`{ kind: "approver", approverId }` or `{ kind: "reviewer", reviewer }`), the
+`subjectDigest`, the `partsShown` (each `{ index, count, partDigest }`), the
+`channelRef`, the `messageRef` and the time `atMs`, with the two options
+`maxPartBytes` and `link` (`{ reference, servedDigest }`), which are left out
+of the request when they are not given or `null`. `toDict()` returns the
+request object the gateway reads, in the gateway's own snake_case names; they
+are listed under [`meta/decisions/decide`](/api/rpc#meta%2Fdecisions%2Fdecide).
+
+`DecisionPresentation.fromRendering(rendering, { audience, channelRef,
+messageRef, atMs, link })` builds the presentation of a rendering that was
+shown whole, from the answer of `decisionsRendering`. The answer's
+`subject_digest`, its `max_part_bytes` and its `parts` are carried over as
+they are, and none of the three is taken beside the answer, so they cannot
+disagree with what was read. It adds nothing to the answer: one that holds no
+part builds a presentation that shows none. For a summary that showed no
+part, build the presentation with the constructor, `partsShown: []` and its
+`link`.
+
+The typed value is checked when it is built, before anything is sent, and
+cannot be changed afterwards. Each fault is a `TypeError` whose message
+begins with the member at fault as a camelCase path from the presentation,
+such as `partsShown[0].partDigest`; for a value `fromRendering` read it is
+the answer's own member under `rendering`, such as
+`rendering.parts[1].part_digest`. Refused are a member that is missing,
+unknown or of the wrong type; an integer outside the range the request
+carries; a digest that is not `sha256:` and 64 lowercase hex digits; an empty
+`approverId`, `reviewer`, `channelRef`, `messageRef` or link `reference` (a
+text of spaces is not empty); and a `maxPartBytes` of `0`.
+
+A time above 2^53 - 1 milliseconds (`Number.MAX_SAFE_INTEGER`) cannot be
+given as a number, so `atMs` stops there. That is the bound of a JavaScript
+number, not a rule of the gateway; the Python form takes the gateway's whole
+range.
+
+Everything else is the gateway's to say, and it answers with an `RpcError`
+(`-32602`). The length and the characters of a text, and the form of a
+reviewer's principal key, are refused with no `data` and a message such as
+`invalid decision request: invalid reference`. A presentation that does not
+count for the held decision (another audience, another digest, parts that are
+not the rendering's, a time of `0`) is refused with the decision's own
+refusal in the error's data:
+
+```typescript
+import { RpcError } from "@rkat/meta-sdk";
+
+type Refused = { kind?: string; decision_refusal?: { kind: string } };
+
+try {
+  await mob.decisionsPresent(decisionId, presentation);
+} catch (error) {
+  const data = error instanceof RpcError ? (error.data as Refused | undefined) : undefined;
+  if (data?.kind !== "decision_refused") throw error;
+  console.log(data.decision_refusal?.kind); // presentation_incomplete, wrong_audience, ...
+}
+```
+
+A record in the gateway's own request shape is accepted as before by
+`decisionsPresent` and as a `DecisionAttestation`'s `presentation`. It is
+sent as it is, with none of these checks. The calls take the typed path for
+an instance of `DecisionPresentation` only: a camelCase object that was not
+passed through its constructor is such a record, and the gateway refuses its
+members. `DecisionAttestation.presentation` is therefore a
+`DecisionPresentation` or a record: code that reads it back from an
+attestation it built narrows it first (`presentation instanceof
+DecisionPresentation`).
 
 `decisionIngresses` declares the ingresses as `runtime_options.decisions`.
 `MetaRuntime.onDecisionNotice(handler)` receives each `meta/decisions/notice`.
@@ -2433,6 +2499,8 @@ Between two gateways, a wire survives a gateway restart on persistent state only
 
 `providerCredentialsRoot(path)` forwards a provider credentials directory as `runtime_options.provider_credentials_root`: every agent the gateway builds resolves and persists provider logins and tokens there instead of the process default `<config dir>/meerkat/credentials`, which every process of the OS user shares. The path is absolute: the gateway opens it once at init, creating it when missing, and a relative path or a root it cannot open refuses init rather than falling back to the default. Give each user their own root, and pass the same root on every reopen of that user's state; a host moving off a per-process `XDG_CONFIG_HOME=<C>` passes `<C>/meerkat/credentials` to keep existing logins. See [Provider credentials](/reference/configuration#provider-credentials).
 
+`sessionIdentityConfigRoot(path)`, after Meta 0.9.22, forwards the root of the members' comms key pairs as `runtime_options.session_identity_config_root`. A member on in-process comms (the default) has a key pair of its own, one directory per session: with this root the gateway keeps them under `<path>/.rkat/session_comms_identity` and looks nowhere else, and without it they are under the per-user default of the account that runs the gateway (`$XDG_STATE_HOME/meerkat/session_comms_identity`, else `~/.local/state/meerkat/session_comms_identity`, on Linux; `~/Library/Application Support/meerkat/session_comms_identity` on macOS). A restored member's comms endpoint must match the one its state recorded, so a start that does not find the key pairs brings every restored member up broken: keep the root on storage that survives a restart and moves with the state directory, and pass the same root on every reopen. Turning the root on, or changing it, for members whose key pairs are elsewhere marks each of them broken at the next start; copy their per-session directories into `<path>/.rkat/session_comms_identity` first. The same root is the user-global convention root of the agents the gateway builds, which Meerkat consults when it resolves skill repositories. Pass an absolute path: the gateway takes the path as it is given and does not check that the directory exists. A relative path is not refused: it resolves against the working directory of the gateway process, which is the host's own when the SDK starts the gateway, so a host started from another directory looks for the key pairs in another place. An empty path throws. Before this setter the TypeScript SDK could not send the key: it reached a gateway only from a hand-built `meta/init` payload. Python twin `session_identity_config_root(path)`. See [SDK and Gateway runtime options](/reference/configuration#sdk-and-gateway-runtime-options).
+
 `nativeRealm({realmId, contextRoot, stateRoot, userConfigRoot})` forwards a native realm as `runtime_options.native_realm`: the gateway reads that realm's effective configuration once at init with Meerkat's own native reader, copying and writing nothing, and every agent it builds starts from it in place of `meerkatConfig(path)` (the two are refused together). Each root is an absolute path; a realm the state root does not hold, or a configuration that cannot be read or does not validate, refuses init, never falling back to the default configuration, and the realm's whole configuration applies to every member. `memberAuthBinding({realm, binding, profile?, origin?})` forwards the binding every member is built with as `runtime_options.member_auth_binding`; `origin` is absent or `"configured"`. The gateway refuses at init a binding the members' configuration does not define, a definition profile the binding does not serve, and an automatic spawn policy, a model fallback target off the binding, image generation or the agent memory engines, in the definition, a realm profile it references or a stored child mob, and an identity declaration an earlier launch adopted that was sealed with no binding or another one; every member it builds then uses exactly this binding, or its build is refused (roster members, helpers and forks, later spawns, respawns and resets, members rebuilt after a restart, child mobs' members), never a default one, and a member Meerkat rebuilds from its own records (a fork seated before the launch named the binding) that recorded another binding or none is refused at its rebuild and must be re-created; a spawn that names another binding, an agent's child mob that would leave it, identity adoption, and an attach of a session whose live actor runs another binding are refused, and a running gateway is never rebound. `nativeRealm` requires `memberAuthBinding`. The Python twins are `.native_realm(...)` and `.member_auth_binding(AuthBindingRef(...))`. See [Native realm and member auth binding](/reference/configuration#native-realm-and-member-auth-binding).
 
 ## Storage durability declarations
@@ -2641,6 +2709,45 @@ The wait ends only when one of these happens:
 `reason`. That makes a stuck or interrupted init diagnosable. The gateway may
 already have changed native state, so the SDK never retries it automatically
 and asks the gateway to shut down.
+
+To see the phases while `connect()` waits, give the builder an observer:
+
+```ts
+import { Meta, type InitProgress } from "@rkat/meta-sdk";
+
+const rt = await Meta.builder()
+  .mob("mob.toml")
+  .onInitProgress((progress: InitProgress) => console.log(`gateway: ${progress.phase}`))
+  .build();
+```
+
+`onInitProgress(handler)` calls the handler once for each phase the gateway
+names: `storage`, `owner_publication`, `prepare`, `roster`,
+`register_owners`, `activate`, `restore`, `schedules`, `serve`, and `cleanup`
+before a failed settlement. Each call gets an `InitProgress` with `initId` and
+`phase` exactly as the gateway sent them, in the gateway's order. A later
+gateway may name more phases, so treat a name you do not know as one more
+phase. Every call happens before `connect()` resolves or rejects, and none
+afterwards. If the wait ends with `InitOutcomeUnknownError`, the error's
+`lastPhase` is the last phase the handler was given.
+
+The handler only observes. Its return value is ignored; what it throws, or a
+promise it returns that rejects, is reported with `console.warn` and dropped,
+and the init goes on. `null` removes it. A config built without the builder
+takes the same value as `initProgressHandler`. An older gateway that answers
+`meta/init` once sends no phases and never calls it. A phase says where a
+start is, not how far through that phase it is.
+
+Keep the handler short. The gateway asks for no answer to a progress line, so
+it never waits for the handler itself. A handler that blocks does hold up
+your process's event loop, and that loop does two more things during startup.
+It runs the provider callbacks the gateway makes (roster, topology, session
+builder, customizer): one that arrives while the handler is at work starts
+only when the handler returns, and the gateway's 130 s bound on it keeps
+running meanwhile. And it notices your own `initDeadline`: a deadline that
+passes while the handler is at work is noticed when the handler returns, and
+an init that has settled by then is reported as it settled, not as
+`InitOutcomeUnknownError`.
 
 Provider callbacks that run during startup must not call ordinary runtime
 RPCs on the same runtime. Ordinary dispatch starts only after init settles,

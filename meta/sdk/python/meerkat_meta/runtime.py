@@ -47,7 +47,7 @@ _WAKE_CONTACT_KEYS = (
 
 from .agent_builder import CallbackDispatcher, SessionAgentBuilder
 from .config.event_log import RETENTION_KEYS as _EVENT_LOG_RETENTION_KEYS
-from .decisions import DecisionAttestation, _refuse_inside_tool_callback
+from .decisions import DecisionAttestation, DecisionPresentation, _refuse_inside_tool_callback
 from .errors import (
     CAPABILITY_UNAVAILABLE_CODE,
     CompletionCursorUnavailableError,
@@ -184,6 +184,7 @@ from ._transport import (
     InitWatch,
     PersistentTransport,
     TransportTermination,
+    checked_init_progress_handler,
 )
 from .models import DiscoverySpec
 from .types import (
@@ -1838,6 +1839,8 @@ class MetaRuntime:
         # Resolve the builder before anything is spawned: a refusal here costs
         # nothing to clean up.
         session_builder = self._session_builder_to_register()
+        # The same for an init progress observer a config was given directly.
+        checked_init_progress_handler(getattr(self._config, "init_progress_handler", None))
         if self._gateway_configured():
             transport = self._make_gateway_transport()
             self._transport = transport
@@ -1947,6 +1950,11 @@ class MetaRuntime:
         params["init_id"] = init_id
         watch = transport.open_init_watch(init_id)
         try:
+            # The observer is attached to the watch the transport returned,
+            # before the request is written: no phase can precede it.
+            progress_handler = getattr(self._config, "init_progress_handler", None)
+            if progress_handler is not None:
+                watch.observe_progress(progress_handler)
             return await self._init_with_watch(transport, watch, params)
         finally:
             transport.close_init_watch(watch)
@@ -2068,6 +2076,10 @@ class MetaRuntime:
             runtime_options["member_comms_address"] = self._config.member_comms_address
         if self._config.provider_credentials_root:
             runtime_options["provider_credentials_root"] = self._config.provider_credentials_root
+        if self._config.session_identity_config_root:
+            runtime_options["session_identity_config_root"] = (
+                self._config.session_identity_config_root
+            )
         if self._config.native_realm is not None:
             runtime_options["native_realm"] = self._config.native_realm.to_wire()
         if self._config.member_auth_binding is not None:
@@ -6261,14 +6273,25 @@ class MobHandle:
         return await self._runtime._rpc("meta/decisions/rendering", params)
 
     async def decisions_present(
-        self, decision_id: str, presentation: Mapping[str, Any]
+        self, decision_id: str, presentation: DecisionPresentation | Mapping[str, Any]
     ) -> dict[str, Any]:
         """Record what the host presenter showed on its channel: the
         audience, the subject digest, the parts shown, the channel and
-        message references, and the host clock reading ``at_ms``."""
+        message references, and the host clock reading ``at_ms``.
+
+        ``presentation`` is a :class:`DecisionPresentation`, which was
+        checked when it was built, or a mapping in the gateway's own request
+        shape, which is sent as it is and read by the gateway alone."""
         return await self._runtime._rpc(
             "meta/decisions/present",
-            {"decision_id": decision_id, "presentation": dict(presentation)},
+            {
+                "decision_id": decision_id,
+                "presentation": (
+                    presentation.to_dict()
+                    if isinstance(presentation, DecisionPresentation)
+                    else dict(presentation)
+                ),
+            },
         )
 
     async def decisions_withdraw(self, decision_id: str) -> dict[str, Any]:

@@ -67,8 +67,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   a session whose first turn already started, and a `turn_driven` member
   spawned with no first message. Where a peer's notice of the same phase is
   held too, the two are one line. The frame is read by whoever may view the
-  member; in the member's own conversation its status row appears when the
-  history is loaded. A gateway writes the frames for the kickoffs a mob
+  member. A mob writes the pending record of a kickoff before its member is
+  on its roster, so with access control on "Kickoff pending" of a spawn in
+  flight is shown to administrators only, and whoever may view the member
+  reads the kickoff from "Kickoff starting" on. In the member's own
+  conversation the kickoff's status row appears when the history is loaded.
+  A gateway writes the frames for the kickoffs a mob
   records from its first start on this release (a mob's first start, and a
   mob created again under its id, also look back 1,024 journal events for
   them); a member of a mob that a member's own tool created has none, and

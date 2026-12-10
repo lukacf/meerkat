@@ -1636,11 +1636,14 @@ not added to it.
 The frame is read by the people who may view the member: it carries the
 member as the gateway's own roster names it for that kickoff. A record the
 gateway reads after the member was respawned or replaced, a record of a
-member the roster no longer holds, the pending record of a spawn that fails
-before its member is on the roster, a record that names no kickoff
+member the roster no longer holds, a record that names no kickoff
 objective, and a record of a member with no session in the gateway's process
 are stored without that, and only an administrator reads them where the
-console identifies people.
+console identifies people. So is the pending record of a spawn in flight: a
+mob writes it before the member is on its roster, and the gateway does not
+wait for the seating. With access control on, "Kickoff pending" of such a
+spawn is shown to administrators only, and whoever may view the member
+reads the kickoff from "Kickoff starting" on.
 
 The frames are written by the gateway's reader of each mob's journal: the
 mob the launch runs and each mob the host serves beside it. A member of a

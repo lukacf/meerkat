@@ -18,13 +18,10 @@
 //! stands in for a later one's.
 
 use std::borrow::Cow;
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::UNIX_EPOCH;
 
 use meerkat_mob::event::{MobEvent, MobEventKind};
-use meerkat_mob::{
-    AgentIdentity, MemberLifecycleSettlement, MobHandle, MobMemberKickoffPhase,
-    MobMemberKickoffSnapshot,
-};
+use meerkat_mob::{AgentIdentity, MobHandle, MobMemberKickoffSnapshot};
 use serde_json::{Map, Value, json};
 
 use super::ConsoleEventStore;
@@ -42,12 +39,6 @@ pub(crate) const MEMBER_KICKOFF_EVENT_TYPE: &str = "member_kickoff_updated";
 /// first runs. A mob's whole first journal lies inside this number; of a
 /// longer journal the kickoffs further back have no frame.
 pub(crate) const KICKOFF_TAIL_EVENTS: u64 = 1_024;
-
-/// How old a pending record may be, by its own time, for the reader still to
-/// wait for the mob to seat the member it is of ([`seat_of_the_kickoff`]).
-/// A mob seats a member within its spawn; a pending record older than this
-/// is of a seating that came long ago or never will.
-const SEATED_WITHIN: Duration = Duration::from_secs(30);
 
 /// Where the reader of a mob's journal writes the records of its members'
 /// kickoffs, and how far back a reader with no place of its own looks for
@@ -119,21 +110,10 @@ pub(crate) async fn record_member_kickoff(
     console_events: &ConsoleEventStore,
     event: &MobEvent,
 ) -> bool {
-    record_member_kickoff_seated_within(handle, console_events, event, SEATED_WITHIN).await
-}
-
-/// [`record_member_kickoff`] with `seated_within` in place of
-/// [`SEATED_WITHIN`], for a row that states the bound itself.
-pub(crate) async fn record_member_kickoff_seated_within(
-    handle: &MobHandle,
-    console_events: &ConsoleEventStore,
-    event: &MobEvent,
-    seated_within: Duration,
-) -> bool {
     let MobEventKind::MemberKickoffUpdated { member, kickoff } = &event.kind else {
         return false;
     };
-    let seat = seat_of_the_kickoff(handle, member, kickoff, seated_within).await;
+    let seat = seat_of_the_kickoff(handle, member, kickoff).await;
     console_events
         .append_envelope(envelope_of(
             handle.incarnation(),
@@ -164,107 +144,40 @@ pub(crate) async fn record_member_kickoff_seated_within(
 /// row of the member, where it cannot be read, and for a record that names
 /// no objective: two absent objectives are no match.
 ///
-/// A record that is not a pending one costs one read of the roster, whatever
-/// it answers: its kickoff's objective came into the roster with the pending
-/// record before it, so a row that does not carry it is the row of another
-/// seating, and is not asked for again.
-///
-/// A pending record can be read before its member is seated. A mob appends
-/// it to its journal with the member's own row when it admits the spawn,
-/// and adds the member to its roster later in that spawn; the reader is
-/// shown the record as it is appended, and the mob goes on with other work
-/// in between. So for a pending record whose row does not carry its
-/// objective the reader waits for the mob's next publication and reads
-/// again, for as long as the mob holds a spawn of the member in flight
-/// ([`spawn_in_flight`]). A mob holds it in flight from before it admits the
-/// spawn until the spawn has ended, by when the member is on the roster or
-/// the spawn has failed: a row that does not carry the objective then never
-/// will, and the record's frame has no witness.
-///
-/// `seated_within` is the wait's ceiling: a pending record that old by its
-/// own time is not waited for. One that is already that old when it is
-/// shown (one of a journal's tail, or shown again after a restart) is read
-/// once.
+/// A record costs one read of the roster, whatever it answers, and the
+/// reader waits for nothing. A pending record is the one record of a kickoff
+/// a reader can be shown before its member is on the roster: a mob appends
+/// it to its journal when it admits the spawn and adds the member to its
+/// roster later in that spawn. Such a record's frame has no witness. The
+/// reader does not wait for the seating: it is one task for all the events
+/// of its mob, and a wait here would hold every later one. Every later
+/// record of the kickoff is written after the member is seated, and a
+/// pending record that is read once the member is on the roster carries the
+/// seat like them.
 async fn seat_of_the_kickoff(
     handle: &MobHandle,
     member: &AgentIdentity,
     kickoff: &MobMemberKickoffSnapshot,
-    seated_within: Duration,
 ) -> Option<Seat> {
     let objective = kickoff.objective_id.as_ref()?;
-    // Taken before the first read, so that a publication between a read and
-    // the wait behind it is not missed.
-    let mut published = handle.machine_state_changes();
-    let read_again_until = seating_awaited_until(kickoff, seated_within);
-    loop {
-        // Read before the roster: a spawn that was not in flight before the
-        // roster was read has seated its member by then, or never will.
-        let in_flight = read_again_until.is_some() && spawn_in_flight(handle, member).await;
-        #[cfg(test)]
-        let _ = ROSTER_READS.try_with(|reads| reads.set(reads.get() + 1));
-        let row = handle.get_member(member).await.ok().flatten();
-        let of_this_kickoff = row
-            .as_ref()
-            .and_then(|row| row.kickoff.as_ref())
-            .and_then(|current| current.objective_id.as_ref())
-            == Some(objective);
-        if of_this_kickoff && let Some(row) = row {
-            return Some(Seat {
-                identity: crate::member_comms_id::resolve_member_identity(
-                    handle,
-                    &row.agent_identity,
-                    &row.labels,
-                )
-                .map(Cow::into_owned),
-                role: row.role.to_string(),
-                session_id: row.bridge_session_id().map(ToString::to_string),
-            });
-        }
-        if !in_flight {
-            return None;
-        }
-        let until = read_again_until?;
-        match tokio::time::timeout_at(until, published.changed()).await {
-            Ok(Ok(())) => {}
-            // The record is old enough, or the mob's actor has ended and
-            // publishes nothing further: the roster is as it will stay.
-            Ok(Err(_)) | Err(_) => return None,
-        }
-    }
-}
-
-/// Whether `handle`'s mob holds a lifecycle operation of `member` in flight,
-/// its spawn among them, in the state it last published: one read of that
-/// state, with no command to the mob's actor and no wait. A mob opens a
-/// spawn before it appends anything of it to its journal and closes it when
-/// the spawn's activation has committed, after the member is on its roster,
-/// or when the spawn is given up. A read that is refused, or of a mob whose
-/// actor has ended, is of nothing in flight: there is no publication to wait
-/// for.
-async fn spawn_in_flight(handle: &MobHandle, member: &AgentIdentity) -> bool {
-    matches!(
-        handle
-            .wait_member_lifecycle_settled(member, Duration::ZERO)
-            .await,
-        Ok(MemberLifecycleSettlement::StillInFlight)
-    )
-}
-
-/// Until when the reader reads the roster again for `kickoff`, a record
-/// whose row does not carry its objective: for a pending record, until it is
-/// `seated_within` old by its own time; for any other record, and for a
-/// pending record already that old, not at all. A record stamped later than
-/// the clock reads now is as young as a record can be.
-fn seating_awaited_until(
-    kickoff: &MobMemberKickoffSnapshot,
-    seated_within: Duration,
-) -> Option<tokio::time::Instant> {
-    if kickoff.phase != MobMemberKickoffPhase::Pending {
-        return None;
-    }
-    let age = kickoff.updated_at.elapsed().unwrap_or(Duration::ZERO);
-    let left = seated_within.checked_sub(age)?;
-    (!left.is_zero()).then(|| tokio::time::Instant::now() + left)
+    #[cfg(test)]
+    let _ = ROSTER_READS.try_with(|reads| reads.set(reads.get() + 1));
+    let row = handle.get_member(member).await.ok().flatten()?;
+    let of_this_kickoff = row
+        .kickoff
+        .as_ref()
+        .and_then(|current| current.objective_id.as_ref())
+        == Some(objective);
+    of_this_kickoff.then(|| Seat {
+        identity: crate::member_comms_id::resolve_member_identity(
+            handle,
+            &row.agent_identity,
+            &row.labels,
+        )
+        .map(Cow::into_owned),
+        role: row.role.to_string(),
+        session_id: row.bridge_session_id().map(ToString::to_string),
+    })
 }
 
 /// The Console event of one kickoff record.

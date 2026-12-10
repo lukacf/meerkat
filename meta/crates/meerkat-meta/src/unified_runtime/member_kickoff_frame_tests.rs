@@ -181,6 +181,18 @@ async fn a_hosted_mob_and_the_mob_created_again_under_its_id_have_their_own_kick
         );
         for frame in of_this_mob {
             assert_eq!(frame.mob_id.as_ref(), Some(&id), "{life}: {}", frame.id);
+            // A pending record is read as the mob admits the spawn, which is
+            // before the member is on the roster unless the reader comes to
+            // it late: its frame names the member's session or none. Every
+            // later record of the kickoff names it.
+            if frame.payload["phase"].as_str() == Some("pending") && frame.session_id.is_none() {
+                assert!(
+                    frame.source.member_provenance.is_none(),
+                    "{life}: {} names no session and is stored with no witness",
+                    frame.id
+                );
+                continue;
+            }
             assert_eq!(
                 frame.session_id.as_deref(),
                 Some(session.as_str()),

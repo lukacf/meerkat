@@ -14,8 +14,8 @@
 
 #![allow(clippy::expect_used, clippy::panic)]
 
-use meerkat_mob::SpawnMemberSpec;
 use meerkat_mob::event::{MobEvent, MobEventKind};
+use meerkat_mob::{MemberLifecycleSettlement, SpawnMemberSpec};
 
 use super::tests::build_stress_runtime_as;
 use super::*;
@@ -24,7 +24,6 @@ use crate::mob_composition_manifest::CompositionAuthority;
 use crate::runtime::{InMemoryMetadataStore, PersistentMetadataStore};
 use crate::unified_runtime::member_kickoff_frame::{
     KICKOFF_TAIL_EVENTS, KickoffRecords, ROSTER_READS, record_member_kickoff,
-    record_member_kickoff_seated_within,
 };
 use crate::unified_runtime::mob_events::MobEventsStore;
 
@@ -352,9 +351,12 @@ fn register(
 /// of its kickoff, and the Console log holds the kickoff all the same: one
 /// frame for each record the mob wrote, under the member's own name, named
 /// by the mob, its incarnation and the record's place in the journal, with
-/// the record's phase and time. Each frame names the session of the member
-/// the record is of, so it is stored with that member's witness and read by
-/// whoever may view the member.
+/// the record's phase and time. The frame of a record that was read once the
+/// member was on the roster names the member's session, so it is stored with
+/// that member's witness and read by whoever may view the member: that is
+/// every record after the pending one, and the pending one where the reader
+/// came to it late. A pending record that is read as the mob admits the
+/// spawn names no session.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_member_wired_to_nobody_has_a_frame_for_each_record_of_its_kickoff() {
     const MEMBER: &str = "kickoff-alone";
@@ -414,7 +416,6 @@ async fn a_member_wired_to_nobody_has_a_frame_for_each_record_of_its_kickoff() {
             json!(record.updated_at_ms),
             "{record:?}"
         );
-        assert_eq!(frame.payload["role"], json!("worker"), "{record:?}");
         // What a Console of the release before reads to call a frame it has
         // no words for a failure is in no payload, and no other key is. A
         // record with no error names none.
@@ -425,6 +426,24 @@ async fn a_member_wired_to_nobody_has_a_frame_for_each_record_of_its_kickoff() {
             .keys()
             .map(String::as_str)
             .collect();
+        // The pending record is shown to the reader as the mob admits the
+        // spawn, which is before the member is on the roster unless the
+        // reader comes to it late: its frame carries the member's seat or
+        // nothing of it. Every later record is written once the member is
+        // seated, and its frame carries the seat.
+        if record.phase == "pending" && frame.session_id.is_none() {
+            assert_eq!(
+                keys,
+                BTreeSet::from(["phase", "objective_id", "updated_at_ms", "mob_event_cursor"]),
+                "{record:?}"
+            );
+            assert!(
+                frame.source.member_provenance.is_none(),
+                "a frame that names no session is stored with no witness: {record:?}"
+            );
+            continue;
+        }
+        assert_eq!(frame.payload["role"], json!("worker"), "{record:?}");
         assert_eq!(
             keys,
             BTreeSet::from([
@@ -453,6 +472,11 @@ async fn a_member_wired_to_nobody_has_a_frame_for_each_record_of_its_kickoff() {
         );
         assert_eq!(witness.member.role, "worker", "{record:?}");
     }
+    assert!(
+        records.iter().any(|record| record.phase != "pending"),
+        "control: the kickoff has a record after its pending one, whose frame carries the seat: \
+         {records:?}"
+    );
 
     launch.stop().await;
 }
@@ -1334,23 +1358,10 @@ async fn a_record_tied_to_no_seat_is_one_frame_with_no_witness_and_one_read() {
     launch.stop().await;
 }
 
-/// Stamp the kickoff record `kind`, in the form the journal stores it, as
-/// written `age` ago.
-fn stamped(kind: &mut Value, age: Duration) {
-    let since = std::time::SystemTime::now()
-        .checked_sub(age)
-        .expect("a time that long ago")
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("a time after the epoch");
-    kind["kickoff"]["updated_at"] = json!({
-        "secs_since_epoch": since.as_secs(),
-        "nanos_since_epoch": since.subsec_nanos(),
-    });
-}
 /// A pending record of `member` that `first`, a pending record the journal
-/// holds, is copied into: placed at `cursor`, written `age` ago, under an
-/// objective the mob gives no member.
-fn pending_record_of(first: &MobEvent, cursor: u64, member: &str, age: Duration) -> MobEvent {
+/// holds, is copied into: placed at `cursor`, under an objective the mob
+/// gives no member.
+fn pending_record_of(first: &MobEvent, cursor: u64, member: &str) -> MobEvent {
     record_like(first, cursor, |kind| {
         assert_eq!(
             kind["kickoff"]["phase"],
@@ -1359,73 +1370,60 @@ fn pending_record_of(first: &MobEvent, cursor: u64, member: &str, age: Duration)
         );
         kind["member"] = json!(crate::member_comms_id::mob_member_id(member).as_str());
         kind["kickoff"]["objective_id"] = json!(uuid::Uuid::new_v4().to_string());
-        stamped(kind, age);
     })
 }
 
-/// Write `record` with `seated_within` as the wait's ceiling: the roster
-/// reads it cost, and how long the call took.
-async fn written_within(
+/// Write `record`: the roster reads it cost.
+async fn written(
     handle: &MobHandle,
     console_events: &ConsoleEventStore,
     record: &MobEvent,
-    seated_within: Duration,
-) -> (usize, Duration) {
-    let began = std::time::Instant::now();
-    let reads = ROSTER_READS
+) -> usize {
+    ROSTER_READS
         .scope(std::cell::Cell::new(0), async {
             assert!(
-                record_member_kickoff_seated_within(handle, console_events, record, seated_within)
-                    .await,
+                record_member_kickoff(handle, console_events, record).await,
                 "control: the record at {} is written",
                 record.cursor
             );
             ROSTER_READS.with(std::cell::Cell::get)
         })
-        .await;
-    (reads, began.elapsed())
+        .await
 }
 
 /// A pending record is the one record of a kickoff a reader can be shown
-/// before the mob has seated the member it is of, and the reader waits for
-/// that seating only while the mob holds a spawn of the member in flight
-/// (the first row holds what the wait gives a member the mob does seat: its
-/// pending record's frame names its session and role). Where the mob holds
-/// nothing of the member in flight the seating will not come: a pending
-/// record of such a member, as young as a record can be, costs one read of
-/// the roster and no wait, and is one frame with no witness.
+/// before its member is on the roster: a mob appends it when it admits the
+/// spawn and seats the member later in that spawn. The reader does not wait
+/// for the seating. Such a record costs one read of the roster and is one
+/// frame with no witness, which names no session and no role, and the frame
+/// stays as it was written when the member is seated afterwards.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_pending_record_of_a_member_with_no_spawn_in_flight_is_not_waited_for() {
-    const MEMBER: &str = "kickoff-seated";
-    const NEVER: &str = "kickoff-never-spawned";
-    /// The ceiling a wait would run to. The row fails long before it.
-    const CEILING: Duration = Duration::from_secs(20);
+async fn a_pending_record_read_before_its_member_is_on_the_roster_has_no_witness() {
+    const FIRST: &str = "kickoff-seated";
+    const LATER: &str = "kickoff-seated-later";
     let launch = Launch::start().await;
-    launch.kicked_off(MEMBER, &[]).await;
+    launch.kicked_off(FIRST, &[]).await;
     let handle = launch.runtime.mob_handle();
     let console_events = launch.runtime.console_events();
     let journal = journal(&handle).await;
     // A place far past the journal's end, which no record of the mob's own
     // comes to stand at while the row runs.
     let top = end_of(&journal) + 1_000_000;
-    let first = kickoff_events_of(&journal, MEMBER)
+    let first = kickoff_events_of(&journal, FIRST)
         .into_iter()
         .next()
         .expect("the journal holds the member's kickoff");
 
-    let record = pending_record_of(&first, top + 1, NEVER, Duration::ZERO);
-    let (reads, took) = written_within(&handle, &console_events, &record, CEILING).await;
+    // The pending record of a member the roster does not hold.
+    let record = pending_record_of(&first, top + 1, LATER);
     assert_eq!(
-        reads, 1,
-        "a pending record of a member with no spawn in flight costs one read of the roster"
+        written(&handle, &console_events, &record).await,
+        1,
+        "a pending record whose member is not on the roster costs one read of the roster"
     );
-    assert!(
-        took < CEILING / 2,
-        "and is not waited for: the call took {took:?}"
-    );
-
     let id = frame_id(&handle, record.cursor);
-    let frame = frame_with_id(&launch.aggregator, &format!("{NAMESPACE}/{NEVER}"), &id).await;
+    let identity = format!("{NAMESPACE}/{LATER}");
+    let frame = frame_with_id(&launch.aggregator, &identity, &id).await;
     assert_eq!(frame.payload["phase"], json!("pending"), "{id}");
     assert_eq!(frame.session_id, None, "{id} names no session");
     assert_eq!(frame.payload.get("role"), None, "{id} names no role");
@@ -1434,52 +1432,116 @@ async fn a_pending_record_of_a_member_with_no_spawn_in_flight_is_not_waited_for(
         "{id} is stored with no member witness"
     );
 
+    // The member is seated afterwards, and its kickoff runs: the frame of
+    // the record that was read before is as it was written.
+    launch.kicked_off(LATER, &[]).await;
+    let frame = frame_with_id(&launch.aggregator, &identity, &id).await;
+    assert_eq!(
+        frame.session_id, None,
+        "{id} names no session after its member was seated"
+    );
+    assert!(
+        frame.source.member_provenance.is_none(),
+        "{id} has no member witness after its member was seated"
+    );
+
     launch.stop().await;
 }
 
-/// The wait for a member's seating holds while its mob holds the member's
-/// spawn in flight, ends when the spawn has ended, and keeps nothing of any
-/// other mob waiting.
-///
-/// A spawn is held in flight here: its mob has admitted it, its member is on
-/// the roster under the kickoff the mob gave it, and the lookup the mob makes
-/// to ready the member for that kickoff does not return. Three pending
-/// records of that member, under an objective the mob gives no member, are
-/// then written:
-///
-/// - one that is older than the wait's ceiling costs one read and no wait,
-///   in flight or not;
-/// - a young one is waited for to the ceiling, which is all that ends a wait
-///   on a spawn that does not end and whose row never carries the record's
-///   objective;
-/// - a young one under the reader's own ceiling is still waited for while
-///   the mob of another launch spawns a member and each record of that
-///   member's kickoff becomes a frame of that launch's log. The held spawn
-///   is then let go on: it ends, and the wait ends with it, long before its
-///   ceiling.
-///
-/// None of the three frames has a witness: the member's row never carried
-/// their objective.
+/// A pending record that is read once its member is on the roster carries
+/// the seat, as every later record of the kickoff does: a reader that is
+/// shown the record late (it begins after the spawn, or is shown the record
+/// again after a restart) reads the row of that kickoff. Here the member's
+/// own pending record is written again at a place of its own.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_wait_for_a_seating_lasts_as_long_as_the_spawn_and_holds_no_other_mobs_frames() {
-    const SEATED: &str = "kickoff-seated-before";
-    const HELD: &str = "kickoff-spawn-held";
-    const OTHER: &str = "kickoff-of-another-mob";
-    /// The ceiling of the wait the row lets run out.
-    const SHORT_CEILING: Duration = Duration::from_millis(800);
-    let waiting = Launch::start().await;
-    let other = Launch::start().await;
-    waiting.kicked_off(SEATED, &[]).await;
-    let handle = waiting.runtime.mob_handle();
-    let console_events = waiting.runtime.console_events();
+async fn a_pending_record_read_after_its_member_is_seated_carries_the_seat() {
+    const MEMBER: &str = "kickoff-read-late";
+    let launch = Launch::start().await;
+    launch.kicked_off(MEMBER, &[]).await;
+    let handle = launch.runtime.mob_handle();
+    let console_events = launch.runtime.console_events();
     let journal = journal(&handle).await;
-    // Places far past the journal's end, which no record of the mob's own
+    // A place far past the journal's end, which no record of the mob's own
     // comes to stand at while the row runs.
     let top = end_of(&journal) + 1_000_000;
-    let first = kickoff_events_of(&journal, SEATED)
+    let pending = kickoff_events_of(&journal, MEMBER)
         .into_iter()
         .next()
-        .expect("the journal holds the seated member's kickoff");
+        .expect("the journal holds the member's kickoff");
+    let session = handle
+        .get_member(&crate::member_comms_id::mob_member_id(MEMBER))
+        .await
+        .expect("the roster is read")
+        .expect("the member is on the roster")
+        .bridge_session_id()
+        .expect("the member has a session")
+        .to_string();
+
+    let late = record_like(&pending, top + 1, |kind| {
+        assert_eq!(
+            kind["kickoff"]["phase"],
+            json!("pending"),
+            "control: the first record of a kickoff is its pending one"
+        );
+    });
+    assert_eq!(
+        written(&handle, &console_events, &late).await,
+        1,
+        "a pending record of a seated member costs one read of the roster"
+    );
+    let id = frame_id(&handle, late.cursor);
+    let frame = frame_with_id(&launch.aggregator, &format!("{NAMESPACE}/{MEMBER}"), &id).await;
+    assert_eq!(frame.payload["phase"], json!("pending"), "{id}");
+    assert_eq!(frame.payload["role"], json!("worker"), "{id}");
+    assert_eq!(
+        frame.session_id.as_deref(),
+        Some(session.as_str()),
+        "{id} names the member's session"
+    );
+    let witness = frame
+        .source
+        .member_provenance
+        .as_ref()
+        .unwrap_or_else(|| panic!("{id} is stored with its member's witness"));
+    assert_eq!(
+        witness.identity.session_id.as_deref(),
+        Some(session.as_str()),
+        "{id}"
+    );
+
+    launch.stop().await;
+}
+
+/// Whether `handle`'s mob holds a lifecycle operation of `member` in flight,
+/// its spawn among them, in the state it last published.
+async fn in_flight(handle: &MobHandle, member: &str) -> bool {
+    matches!(
+        handle
+            .wait_member_lifecycle_settled(
+                &crate::member_comms_id::mob_member_id(member),
+                Duration::ZERO
+            )
+            .await,
+        Ok(MemberLifecycleSettlement::StillInFlight)
+    )
+}
+
+/// The reader of a mob's journal is one task for all the mob's events, and
+/// no kickoff record makes it wait: while the mob holds one member's spawn
+/// in flight, what it records of another member is shown to the reader and
+/// written, with no dependence on the first spawn's end.
+///
+/// A spawn is held in flight here: its mob has admitted it and seated its
+/// member, and the lookup the mob makes to ready the member for its kickoff
+/// does not return. Another member is then spawned into the same mob, and
+/// each record of its kickoff becomes a frame of the log while the first
+/// spawn is still in flight. The held spawn is then let go on, and ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_reader_takes_a_mobs_later_events_while_a_spawn_is_in_flight() {
+    const HELD: &str = "kickoff-spawn-held";
+    const LATER: &str = "kickoff-of-a-later-member";
+    let launch = Launch::start().await;
+    let handle = launch.runtime.mob_handle();
 
     // The held spawn: admitted by its mob and in flight there. Its call is
     // polled here until the mob looks the member's event injector up to
@@ -1487,7 +1549,7 @@ async fn a_wait_for_a_seating_lasts_as_long_as_the_spawn_and_holds_no_other_mobs
     // spawn from there. A mob looks injectors up before that too, this
     // member's and other members': only the lookup of the session the
     // roster holds the member under is held.
-    let held = waiting.sessions.hold_event_injector_lookups_when({
+    let held = launch.sessions.hold_event_injector_lookups_when({
         let handle = handle.clone();
         move |session_id| {
             let handle = handle.clone();
@@ -1501,7 +1563,7 @@ async fn a_wait_for_a_seating_lasts_as_long_as_the_spawn_and_holds_no_other_mobs
             })
         }
     });
-    let mut spawn = Box::pin(waiting.runtime.spawn(SpawnMemberSpec::from_wire(
+    let mut spawn = Box::pin(launch.runtime.spawn(SpawnMemberSpec::from_wire(
         "worker".to_string(),
         HELD.to_string(),
         None,
@@ -1515,49 +1577,26 @@ async fn a_wait_for_a_seating_lasts_as_long_as_the_spawn_and_holds_no_other_mobs
         () = held.wait_until_entered() => {}
     }
     let give_up = tokio::time::Instant::now() + FRAMES_WITHIN;
-    while kickoff_events_of(&self::journal(&handle).await, HELD).is_empty() {
+    while kickoff_events_of(&journal(&handle).await, HELD).is_empty() {
         assert!(
             tokio::time::Instant::now() < give_up,
             "control: the mob has admitted the held spawn, whose kickoff is in its journal"
         );
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-
-    let old = pending_record_of(&first, top + 1, HELD, SHORT_CEILING * 2);
-    let (reads, _) = written_within(&handle, &console_events, &old, SHORT_CEILING).await;
-    assert_eq!(
-        reads, 1,
-        "a pending record older than the ceiling costs one read, whatever is in flight"
-    );
-
-    let young = pending_record_of(&first, top + 2, HELD, Duration::ZERO);
-    let (reads, took) = written_within(&handle, &console_events, &young, SHORT_CEILING).await;
-    assert!(reads >= 1, "the young record's roster was read: {reads}");
     assert!(
-        took >= SHORT_CEILING / 2,
-        "a young pending record of a member whose spawn is in flight is waited for: {took:?}"
-    );
-    assert!(
-        took < SHORT_CEILING * 20,
-        "and for no longer than its ceiling: {took:?}"
+        in_flight(&handle, HELD).await,
+        "control: the mob holds the spawn in flight"
     );
 
-    // The wait under the reader's own ceiling.
-    let awaited = pending_record_of(&first, top + 3, HELD, Duration::ZERO);
-    let wait = tokio::spawn({
-        let handle = handle.clone();
-        let console_events = console_events.clone();
-        let awaited = awaited.clone();
-        async move { record_member_kickoff(&handle, &console_events, &awaited).await }
-    });
-
-    // Another mob's kickoff is recorded, and its frames are in its log,
-    // while that wait is in flight.
-    let records = other.kicked_off(OTHER, &[]).await;
-    let other_handle = other.runtime.mob_handle();
+    // Another member of the same mob is spawned and kicked off: the reader
+    // is shown its records and writes them.
+    let records = tokio::time::timeout(Duration::from_secs(30), launch.kicked_off(LATER, &[]))
+        .await
+        .expect("the later member's spawn and kickoff do not wait for the held spawn");
     let frames = kickoff_frames(
-        &other.aggregator,
-        &format!("{NAMESPACE}/{OTHER}"),
+        &launch.aggregator,
+        &format!("{NAMESPACE}/{LATER}"),
         records.len(),
     )
     .await;
@@ -1565,47 +1604,119 @@ async fn a_wait_for_a_seating_lasts_as_long_as_the_spawn_and_holds_no_other_mobs
         ids(&frames),
         records
             .iter()
-            .map(|record| frame_id(&other_handle, record.cursor))
+            .map(|record| frame_id(&handle, record.cursor))
             .collect::<Vec<_>>(),
-        "the other mob's kickoff has a frame for each of its records"
+        "the later member's kickoff has a frame for each of its records"
     );
     assert!(
-        !wait.is_finished(),
-        "control: the first mob's wait was in flight when the other mob's frames were in its log"
+        in_flight(&handle, HELD).await,
+        "control: the first spawn was still in flight when the later member's frames were in \
+         the log"
     );
 
-    // The held spawn goes on, seats its member and ends: so does the wait.
+    // The held spawn goes on and ends.
     held.release();
     assert!(
         tokio::time::timeout(Duration::from_secs(20), &mut spawn)
             .await
-            .expect("the held spawn ends once its session is created")
+            .expect("the held spawn ends once the lookup answers")
             .is_ok(),
-        "control: the held spawn seats its member"
+        "control: the held spawn seats its member and ends"
     );
     // The call is over, and with it its hold on the launch's runtime, which
     // the launch's stop takes.
     drop(spawn);
-    let written = tokio::time::timeout(Duration::from_secs(20), wait)
-        .await
-        .expect("the wait ends with the spawn, long before its ceiling")
-        .expect("the wait's task");
-    assert!(written, "control: the awaited record is written");
 
-    let held_member = format!("{NAMESPACE}/{HELD}");
-    for record in [&old, &young, &awaited] {
-        let id = frame_id(&handle, record.cursor);
-        let frame = frame_with_id(&waiting.aggregator, &held_member, &id).await;
-        assert_eq!(frame.session_id, None, "{id} names no session");
-        assert_eq!(frame.payload.get("role"), None, "{id} names no role");
+    launch.stop().await;
+}
+
+/// With access control on, the pending record of a spawn that is not on the
+/// roster yet is read by administrators only, and whoever may view the
+/// member reads its kickoff from the records that are written once the
+/// member is seated. Here the pending record of a member is written before
+/// the member is spawned, as a reader of the live journal is shown it; the
+/// member is then spawned and its kickoff runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_viewer_reads_a_kickoff_from_its_seating_on_and_an_administrator_its_pending_record_too()
+{
+    const FIRST: &str = "kickoff-shape";
+    const MEMBER: &str = "kickoff-viewed";
+    let launch = Launch::start().await;
+    launch.kicked_off(FIRST, &[("tier", "public")]).await;
+    let handle = launch.runtime.mob_handle();
+    let console_events = launch.runtime.console_events();
+    let journal = journal(&handle).await;
+    // A place far past the journal's end, which no record of the mob's own
+    // comes to stand at while the row runs.
+    let top = end_of(&journal) + 1_000_000;
+    let first = kickoff_events_of(&journal, FIRST)
+        .into_iter()
+        .next()
+        .expect("the journal holds the first member's kickoff");
+
+    let early = pending_record_of(&first, top + 1, MEMBER);
+    assert_eq!(
+        written(&handle, &console_events, &early).await,
+        1,
+        "control: the pending record is written before its member is on the roster"
+    );
+    let early_id = frame_id(&handle, early.cursor);
+
+    let records = launch.kicked_off(MEMBER, &[("tier", "public")]).await;
+    let identity = format!("{NAMESPACE}/{MEMBER}");
+    let frames = kickoff_frames(&launch.aggregator, &identity, records.len() + 1).await;
+    assert!(
+        ids(&frames).contains(&early_id),
+        "control: the log holds the frame of the pending record that was read early"
+    );
+    let seated: Vec<String> = records
+        .iter()
+        .filter(|record| record.phase != "pending")
+        .map(|record| frame_id(&handle, record.cursor))
+        .collect();
+    assert!(
+        !seated.is_empty(),
+        "control: the kickoff has records after its pending one: {records:?}"
+    );
+
+    let controller = access();
+    let caller_reads = read_by(
+        &launch.aggregator,
+        &controller,
+        CALLER,
+        Some(identity.as_str()),
+    )
+    .await;
+    for (door, frames) in caller_reads {
+        let read = kickoffs(&frames);
+        for id in &seated {
+            assert!(
+                read.contains_key(id),
+                "{door}: a person who may view the member reads {id}, which was written once \
+                 the member was seated"
+            );
+        }
         assert!(
-            frame.source.member_provenance.is_none(),
-            "{id} is stored with no member witness"
+            !read.contains_key(&early_id),
+            "{door}: and does not read the pending record that was read before the member was \
+             on the roster"
         );
     }
+    let root_reads = read_by(
+        &launch.aggregator,
+        &controller,
+        ROOT,
+        Some(identity.as_str()),
+    )
+    .await;
+    for (door, frames) in root_reads {
+        let read = kickoffs(&frames);
+        for id in seated.iter().chain([&early_id]) {
+            assert!(read.contains_key(id), "{door}: an administrator reads {id}");
+        }
+    }
 
-    other.stop().await;
-    waiting.stop().await;
+    launch.stop().await;
 }
 
 /// A member can be on the roster under a generated runtime alias

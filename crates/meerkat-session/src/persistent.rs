@@ -32511,6 +32511,23 @@ mod tests {
         fn transient_turn_context_state(&self) -> meerkat_core::TransientTurnContextStateHandle {
             self.inner.transient_turn_context_state()
         }
+
+        async fn prepare_head_canonical_runtime_boundary(
+            &mut self,
+            request: HeadCanonicalRuntimeBoundaryPrepareRequest,
+        ) -> Result<PreparedHeadCanonicalRuntimeBoundary, AgentError> {
+            self.inner
+                .prepare_head_canonical_runtime_boundary(request)
+                .await
+        }
+
+        fn acknowledge_head_canonical_runtime_boundary(
+            &mut self,
+            successor_head_token: &str,
+        ) -> Result<HeadCanonicalRuntimeBoundaryAcknowledgeOutcome, AgentError> {
+            self.inner
+                .acknowledge_head_canonical_runtime_boundary(successor_head_token)
+        }
     }
 
     struct EventfulBuilder;
@@ -39610,6 +39627,300 @@ mod tests {
 
         builder.release_notify.add_permits(1);
         active_turn.await.unwrap().unwrap();
+    }
+
+    /// The stores a read of a running session is asked over.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[derive(Clone, Copy, Debug)]
+    enum RunningReadStore {
+        Memory,
+        HostStore,
+        SqliteWholeBlob,
+        /// The whole-document SQLite store opened again after the session's
+        /// document was committed: what a process finds after a restart.
+        SqliteWholeBlobReopened,
+        SqliteHeadCanonical,
+    }
+
+    /// A persistent service over `store` that hosts `live_sessions` live
+    /// sessions and keeps committed documents within `kept_bytes` (the stock
+    /// budget when `None`).
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn running_read_service(
+        store: RunningReadStore,
+        directory: &std::path::Path,
+        builder: BlockingRunBuilder,
+        live_sessions: usize,
+        kept_bytes: Option<usize>,
+    ) -> Arc<PersistentSessionService<BlockingRunBuilder>> {
+        let (session_store, runtime_store): (Arc<dyn SessionStore>, Arc<dyn RuntimeStore>) =
+            match store {
+                RunningReadStore::Memory => (
+                    Arc::new(MemoryStore::new()),
+                    Arc::new(InMemoryRuntimeStore::new()),
+                ),
+                RunningReadStore::HostStore => {
+                    use meerkat_runtime::store::spi::{
+                        SpiRealm, SpiRealmConfig, SpiRuntimeStore, SpiSessionStore,
+                    };
+
+                    let host = Arc::new(HoldingHost::default());
+                    let realm = SpiRealm::open(
+                        host as Arc<dyn meerkat_core::host_store::HostStore>,
+                        SpiRealmConfig::default(),
+                    )
+                    .await
+                    .expect("the realm opens");
+                    let runtime = Arc::new(
+                        SpiRuntimeStore::open(realm)
+                            .await
+                            .expect("the runtime store opens"),
+                    );
+                    (
+                        Arc::new(SpiSessionStore::new(Arc::clone(&runtime))),
+                        runtime,
+                    )
+                }
+                RunningReadStore::SqliteWholeBlob | RunningReadStore::SqliteWholeBlobReopened => (
+                    Arc::new(MemoryStore::new()),
+                    Arc::new(
+                        meerkat_runtime::SqliteRuntimeStore::new_whole_blob(
+                            directory.join("runtime.sqlite3"),
+                        )
+                        .expect("open the SQLite runtime store"),
+                    ),
+                ),
+                RunningReadStore::SqliteHeadCanonical => {
+                    let database = directory.join("runtime.sqlite3");
+                    let runtime =
+                        meerkat_runtime::SqliteRuntimeStore::new_head_canonical(&database)
+                            .expect("open the SQLite runtime store");
+                    (
+                        Arc::new(
+                            meerkat_store::SqliteSessionStore::open(&database)
+                                .expect("the co-located session store"),
+                        ),
+                        Arc::new(runtime),
+                    )
+                }
+            };
+        let service = PersistentSessionService::new(
+            builder,
+            live_sessions,
+            session_store,
+            runtime_store,
+            memory_blob_store(),
+        );
+        Arc::new(match kept_bytes {
+            Some(bytes) => service.with_whole_blob_body_cache_bytes(bytes),
+            None => service,
+        })
+    }
+
+    /// A stored session for a read row, written the way `store`'s profile
+    /// takes a whole session from outside a run.
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn running_read_seed(
+        store: RunningReadStore,
+        service: &PersistentSessionService<BlockingRunBuilder>,
+    ) -> Session {
+        match store {
+            RunningReadStore::SqliteHeadCanonical => service
+                .persist_detached_head_canonical_session(
+                    recoverable_store_row(),
+                    "a read row's stored session",
+                )
+                .await
+                .unwrap(),
+            RunningReadStore::Memory
+            | RunningReadStore::HostStore
+            | RunningReadStore::SqliteWholeBlob
+            | RunningReadStore::SqliteWholeBlobReopened => service
+                .save_normalized_session(recoverable_store_row())
+                .await
+                .unwrap(),
+        }
+    }
+
+    /// A read of a session whose turn runs, under a bound of two seconds.
+    ///
+    /// The session is resumed over `store`, and its turn is admitted and
+    /// held in its run. `others` other sessions are then resumed and admitted
+    /// to a turn of their own, which is what a process that runs many
+    /// sessions does; the service keeps the committed document of each
+    /// session it admits. Then the running session is read. `kept_bytes` is
+    /// the service's budget for kept documents (the stock one when `None`).
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn read_of_a_running_session(
+        store: RunningReadStore,
+        others: usize,
+        kept_bytes: Option<usize>,
+    ) -> Result<SessionView, tokio::time::error::Elapsed> {
+        let directory = tempfile::tempdir().expect("a directory for the store");
+        let builder = BlockingRunBuilder::new();
+        let committed_earlier = match store {
+            RunningReadStore::SqliteWholeBlobReopened => {
+                let earlier = running_read_service(
+                    store,
+                    directory.path(),
+                    builder.clone(),
+                    others + 2,
+                    kept_bytes,
+                )
+                .await;
+                Some(running_read_seed(store, earlier.as_ref()).await)
+            }
+            RunningReadStore::Memory
+            | RunningReadStore::HostStore
+            | RunningReadStore::SqliteWholeBlob
+            | RunningReadStore::SqliteHeadCanonical => None,
+        };
+        let service = running_read_service(
+            store,
+            directory.path(),
+            builder.clone(),
+            others + 2,
+            kept_bytes,
+        )
+        .await;
+        let seed = match committed_earlier {
+            Some(seed) => seed,
+            None => running_read_seed(store, service.as_ref()).await,
+        };
+        let id = seed.id().clone();
+        service.create_session(resume_request(seed)).await.unwrap();
+        let admission = service.reserve_runtime_turn_admission(&id).await.unwrap();
+        let turn_service = Arc::clone(&service);
+        let turn_id = id.clone();
+        let held_turn = tokio::spawn(async move {
+            let _boundary = turn_service
+                .acquire_runtime_turn_finalization_guard(&turn_id)
+                .await;
+            turn_service
+                .apply_runtime_turn_with_reserved_admission(
+                    &turn_id,
+                    RunId::new(),
+                    runtime_content_turn_request("held turn"),
+                    RunApplyBoundary::RunStart,
+                    vec![InputId::new()],
+                    admission,
+                )
+                .await
+        });
+        builder.wait_for_entered_runs(1).await;
+
+        let mut other_admissions = Vec::new();
+        for _ in 0..others {
+            let other = running_read_seed(store, service.as_ref()).await;
+            let other_id = other.id().clone();
+            service.create_session(resume_request(other)).await.unwrap();
+            other_admissions.push(
+                service
+                    .reserve_runtime_turn_admission(&other_id)
+                    .await
+                    .unwrap(),
+            );
+        }
+
+        let read = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            SessionService::read(service.as_ref(), &id),
+        )
+        .await;
+        drop(other_admissions);
+        builder.release_notify.add_permits(1);
+        held_turn.await.unwrap().unwrap();
+        read.map(|view| {
+            let view = view.expect("the read answers");
+            assert_eq!(view.state.session_id, id);
+            view
+        })
+    }
+
+    /// One session fewer than the service keeps documents for takes a turn
+    /// beside the running session: its read answers.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn a_running_session_is_read_beside_fewer_admitted_sessions_than_documents_are_kept() {
+        for store in [RunningReadStore::Memory, RunningReadStore::HostStore] {
+            read_of_a_running_session(store, WHOLE_BLOB_BODY_CACHE_MAX_ENTRIES - 1, None)
+                .await
+                .unwrap_or_else(|_| panic!("{store:?}: the read waited for the turn"));
+        }
+    }
+
+    /// As many other sessions as the service keeps documents for take a
+    /// turn beside the running session, in a store that records no
+    /// transcript facts of its own: its read answers all the same.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn a_running_session_is_read_beside_as_many_admitted_sessions_as_documents_are_kept_in_memory()
+     {
+        read_of_a_running_session(
+            RunningReadStore::Memory,
+            WHOLE_BLOB_BODY_CACHE_MAX_ENTRIES,
+            None,
+        )
+        .await
+        .expect("a read of a session in a turn must not wait for the turn");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn a_running_session_is_read_beside_as_many_admitted_sessions_as_documents_are_kept_over_a_host_store()
+     {
+        read_of_a_running_session(
+            RunningReadStore::HostStore,
+            WHOLE_BLOB_BODY_CACHE_MAX_ENTRIES,
+            None,
+        )
+        .await
+        .expect("a read of a session in a turn must not wait for the turn");
+    }
+
+    /// A service whose budget keeps no committed document at all: the read
+    /// of its one running session answers, over every store.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn a_running_session_is_read_in_a_service_that_keeps_no_document_in_memory() {
+        read_of_a_running_session(RunningReadStore::Memory, 0, Some(0))
+            .await
+            .expect("a read of a session in a turn must not wait for the turn");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn a_running_session_is_read_in_a_service_that_keeps_no_document_over_a_host_store() {
+        read_of_a_running_session(RunningReadStore::HostStore, 0, Some(0))
+            .await
+            .expect("a read of a session in a turn must not wait for the turn");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn a_running_session_is_read_in_a_service_that_keeps_no_document_over_sqlite_whole_blob()
+    {
+        read_of_a_running_session(RunningReadStore::SqliteWholeBlob, 0, Some(0))
+            .await
+            .expect("a read of a session in a turn must not wait for the turn");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn a_running_session_is_read_in_a_service_that_keeps_no_document_over_sqlite_whole_blob_opened_again()
+     {
+        read_of_a_running_session(RunningReadStore::SqliteWholeBlobReopened, 0, Some(0))
+            .await
+            .expect("a read of a session in a turn must not wait for the turn");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn a_running_session_is_read_in_a_service_that_keeps_no_document_over_sqlite_head_canonical()
+     {
+        read_of_a_running_session(RunningReadStore::SqliteHeadCanonical, 0, Some(0))
+            .await
+            .expect("a read of a session in a turn must not wait for the turn");
     }
 
     /// A member-status observation of a session mid-turn reads the watches

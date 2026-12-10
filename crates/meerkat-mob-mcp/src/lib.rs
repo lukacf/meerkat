@@ -63963,6 +63963,90 @@ mod tests {
                 is_served(&state, &mob_id, "after the second load").await;
             }
 
+            /// Two earlier loads answer late. Each made the mob managed and
+            /// was followed by an unload, and the record waits for a third
+            /// load when the second load answers, and then the first. Neither
+            /// answer changes the record, and the third load completes it.
+            #[tokio::test]
+            async fn two_earlier_loads_answering_late_leave_the_third_loads_record_as_it_is() {
+                let (_root, state, mob_id) = a_dormant_mob("answered-late-twice").await;
+                let (path, first) = a_load_that_made_its_mob_managed(&state, &mob_id).await;
+                unload(&state, &mob_id).await;
+                let (_, second) = a_load_that_made_its_mob_managed(&state, &mob_id).await;
+                unload(&state, &mob_id).await;
+                let (_, third) = an_admitted_load(&state, &mob_id).await;
+
+                let answer = resolve(&state, &path, &second, Ok(StoreRestored::Managed)).await;
+                drop(second);
+                its_load_is_in_flight(&state, &mob_id, "after the second load's answer").await;
+                assert!(
+                    matches!(answer, Ok(StoreRestored::Managed)),
+                    "the second load is answered what it did: {answer:?}"
+                );
+
+                let answer = resolve(&state, &path, &first, Ok(StoreRestored::Managed)).await;
+                drop(first);
+                its_load_is_in_flight(&state, &mob_id, "after the first load's late answer").await;
+                assert!(
+                    matches!(answer, Ok(StoreRestored::Managed)),
+                    "the first load is answered what it did: {answer:?}"
+                );
+
+                assert!(
+                    matches!(
+                        state.run_admitted_load(&path, third).await,
+                        Ok(StoreRestored::Managed)
+                    ),
+                    "the third load makes the mob managed"
+                );
+                is_served(&state, &mob_id, "after the third load").await;
+            }
+
+            /// An earlier load answers after the next load has completed the
+            /// record. The mob stays managed and served, whether the earlier
+            /// load answers that it made the mob managed or a failure. A
+            /// record that is managed took no resolution before the change
+            /// either: this row pins that it stays so.
+            #[tokio::test]
+            async fn an_earlier_loads_answer_after_the_next_load_completed_changes_nothing() {
+                let (_root, state, mob_id) = a_dormant_mob("answered-after").await;
+                let (path, first) = a_load_that_made_its_mob_managed(&state, &mob_id).await;
+                unload(&state, &mob_id).await;
+                let (_, second) = an_admitted_load(&state, &mob_id).await;
+                assert!(
+                    matches!(
+                        state.run_admitted_load(&path, second).await,
+                        Ok(StoreRestored::Managed)
+                    ),
+                    "the second load makes the mob managed"
+                );
+                is_served(&state, &mob_id, "after the second load").await;
+
+                let answer = resolve(&state, &path, &first, Ok(StoreRestored::Managed)).await;
+                assert!(
+                    matches!(answer, Ok(StoreRestored::Managed)),
+                    "the first load is answered what it did: {answer:?}"
+                );
+                is_served(&state, &mob_id, "after the first load's late answer").await;
+
+                let answer = resolve(
+                    &state,
+                    &path,
+                    &first,
+                    Err(fault(
+                        meerkat_mob::MobQuarantineClass::ResumeRefused,
+                        "the first load failed late",
+                    )),
+                )
+                .await;
+                drop(first);
+                assert!(
+                    matches!(&answer, Err(MobError::Internal(why)) if why == "the first load failed late"),
+                    "the first load is answered its own failure: {answer:?}"
+                );
+                is_served(&state, &mob_id, "after the first load's late failure").await;
+            }
+
             /// The load a record admitted last resolves it: a load that
             /// made its mob managed leaves it managed.
             #[tokio::test]

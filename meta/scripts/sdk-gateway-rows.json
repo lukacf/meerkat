@@ -48,10 +48,6 @@
       "class": "own_runner",
       "reason": "Needs a question set that is pending before the gateway starts (META_SDK_HELD_QUESTION_STATE). scripts/run-sdk-held-question-rows.sh seeds it, runs the file and fails unless every row ran."
     },
-    "identities-real-gateway.test.ts": {
-      "class": "not_named_yet",
-      "reason": "Needs only a built gateway, and its rows pass as the gateway check runs them. Its gateway has no home of its own and writes each session's comms key pair under the caller's home, which the check makes for the run and removes only while it is empty: the file is named once its gateway gets a scratch home."
-    },
     "mob-announcements.test.ts": {
       "class": "not_named_yet",
       "reason": "One row, announcement_sources_round_trip, starts a built gateway and needs nothing else; the other rows start none. The row passes as the gateway check runs it. Its gateway has no home of its own and writes a session's comms key pair under the caller's home, which the check makes for the run and removes only while it is empty: the file is named once its gateway gets a scratch home."

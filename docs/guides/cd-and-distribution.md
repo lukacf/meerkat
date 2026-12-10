@@ -374,8 +374,12 @@ else could put an unread archive on a release or change what the read runs:
 - every checkout before a publisher's read counts, and the one there is
   takes only the options that leave it this repository's tree at the
   workflow's own commit;
+- a publisher's steps before its read are the ones the check holds by name:
+  a step added there is refused until its name is added to the check, in the
+  change that adds the step;
 - neither a job that packs or publishes, nor the workflow above its jobs, nor
-  the action names `BASH_ENV` or a `PYTHON*` variable;
+  the action names `BASH_ENV` or a `PYTHON*` variable, and no step of a
+  publisher names `GITHUB_ENV` or `GITHUB_PATH` or sets `PATH`;
 - no archive is written again after its read, in any of tar's spellings or
   by `zip`.
 
@@ -383,8 +387,9 @@ A pass says no more than that. A packing step that is skipped packs nothing,
 so no unread archive leaves it. Inside a packing step the check holds the
 read's line and the step's strict mode, not the shell around the read (a
 `set +e`, a condition or a subshell around it, a file copied over the
-archive after it), and it does not see an edit of an earlier step that
-rewrites the check. The publisher's read is the one held whole: its step is
+archive after it). The list of a publisher's step names sees a step that is
+added, renamed or removed, not an edit inside one of them. The publisher's
+read is the one held whole: its step is
 the strict mode line and the read, and nothing else. The release action's
 patterns also match dot-named files, which the shell's do not; the step
 before each publisher's read fills its directory with exactly the expected

@@ -365,9 +365,10 @@ them.
   file reaches a release through the release action or the semver
   baseline's upload alone, that a publisher's read runs this repository's
   check from the job's one checkout under no `BASH_ENV` or `PYTHON*`
-  variable, and that no archive is written again after its read by `tar`
-  in any spelling or by `zip`. The release guide lists what a pass of the
-  check does not say.
+  variable and on the runner's own search path, that a publisher's steps
+  before its read are the ones the check holds by name, and that no
+  archive is written again after its read by `tar` in any spelling or by
+  `zip`. The release guide lists what a pass of the check does not say.
 
 - Canonical TLC exclusivity checks evaluate proved guard prefixes before
   unrelated bindings and order independent inputs by first guard use. The

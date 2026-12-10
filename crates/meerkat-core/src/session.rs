@@ -117,6 +117,8 @@ impl SessionGeneration {
 }
 
 #[cfg(test)]
+mod abandoned_scan_tests;
+#[cfg(test)]
 mod activation_places_tests;
 mod activation_retirement;
 #[cfg(test)]

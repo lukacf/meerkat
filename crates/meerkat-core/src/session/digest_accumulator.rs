@@ -1296,6 +1296,70 @@ mod tests {
         );
     }
 
+    /// A scan that never reported is over when the next one begins. It may
+    /// have changed any row, so a later scan that reports no change brings
+    /// back nothing that was parked for it.
+    #[test]
+    fn an_unmutated_scan_after_an_abandoned_one_brings_back_no_witness() {
+        let mut messages = TranscriptMessages::from_vec(transcript(3));
+        let before = messages.digest().unwrap();
+        {
+            let buffer = messages.begin_in_place_scan();
+            buffer[2] = user("changed");
+            // No finish call: the scan was dropped here.
+        }
+        let _ = messages.begin_in_place_scan();
+        messages.finish_in_place_scan(None);
+
+        let recomputed = super::super::transcript_messages_digest(&messages).unwrap();
+        assert_ne!(before, recomputed, "the abandoned scan changed a row");
+        assert_eq!(
+            messages.digest_witness(),
+            None,
+            "nothing witnesses the rows the abandoned scan left"
+        );
+        assert_eq!(messages.digest().unwrap(), recomputed);
+    }
+
+    /// The scan after an abandoned one reports the lowest row it changed
+    /// itself, which says nothing of the rows the abandoned scan changed:
+    /// no exact row prefix and no verified entry row parked for the
+    /// abandoned scan is kept on that report.
+    #[test]
+    fn a_mutating_scan_after_an_abandoned_one_keeps_nothing_parked_for_it() {
+        let mut messages = TranscriptMessages::from_vec(transcript(4));
+        let anchor = exact_row_prefix(&messages[..2]);
+        let current = exact_row_prefix(&messages);
+        assert!(messages.install_exact_row_lineage(anchor, current));
+        messages.record_verified_entry_rows(4);
+        {
+            let buffer = messages.begin_in_place_scan();
+            buffer[0] = user("changed inside the anchored prefix");
+            // No finish call: the scan was dropped here.
+        }
+        {
+            let buffer = messages.begin_in_place_scan();
+            buffer[3] = user("changed after the anchored prefix");
+        }
+        messages.finish_in_place_scan(Some(3));
+
+        for count in [2_usize, 4] {
+            if let Some(answered) = messages.exact_row_prefix_at(count as u64) {
+                assert_eq!(
+                    answered,
+                    exact_row_prefix(&messages[..count]),
+                    "the exact row prefix answered for {count} rows is not the prefix of the \
+                     rows the buffer holds"
+                );
+            }
+        }
+        assert_eq!(
+            messages.verified_entry_row_count(),
+            0,
+            "the abandoned scan changed the first row, so no row is still verified"
+        );
+    }
+
     /// A buffer answers a stamp no earlier rows answered at every seam
     /// that changes a row, and the stamp it answered before a scan once
     /// that scan reports no change.

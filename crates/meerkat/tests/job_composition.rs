@@ -46,21 +46,45 @@ async fn terminal_job(
     session_id: SessionId,
     result: JobTerminalResult,
 ) -> JobReference {
+    let reference = submitted_job(service, key, session_id, &result).await;
+    ends_as(service, key, &reference, result).await;
+    reference
+}
+
+/// A job submitted for `session_id` that can end as `result`: nothing has
+/// claimed it yet.
+async fn submitted_job(
+    service: &DetachedJobService,
+    key: &str,
+    session_id: SessionId,
+    result: &JobTerminalResult,
+) -> JobReference {
     let mut spec = job_spec(key, session_id);
-    if matches!(&result, JobTerminalResult::WorkerLost) {
+    if matches!(result, JobTerminalResult::WorkerLost) {
         spec.restart_class = RestartClass::NonResumable;
     }
     let receipt = service.submit(spec).await.expect("submit");
+    JobReference::new("realm-a", receipt.job_id).expect("reference")
+}
+
+/// The job [`submitted_job`] answered ends as `result`.
+async fn ends_as(
+    service: &DetachedJobService,
+    key: &str,
+    reference: &JobReference,
+    result: JobTerminalResult,
+) {
+    let job_id = reference.job_id();
     if let JobTerminalResult::NeedsAttention { reason } = &result {
         service
-            .mark_needs_attention(&receipt.job_id, 2, reason.clone())
+            .mark_needs_attention(job_id, 2, reason.clone())
             .await
             .expect("mark attention");
-        return JobReference::new("realm-a", receipt.job_id).expect("reference");
+        return;
     }
     let claim = service
         .claim_attempt(
-            &receipt.job_id,
+            job_id,
             AttemptClaim::new(
                 WorkerId::new(format!("worker-{key}")).expect("worker"),
                 1,
@@ -74,39 +98,38 @@ async fn terminal_job(
     match result {
         JobTerminalResult::Succeeded { result_ref } => {
             service
-                .complete_attempt(&receipt.job_id, write, 2, result_ref)
+                .complete_attempt(job_id, write, 2, result_ref)
                 .await
                 .expect("complete");
         }
         JobTerminalResult::Failed { code, detail_ref } => {
             service
-                .fail_attempt(&receipt.job_id, write, 2, code, detail_ref)
+                .fail_attempt(job_id, write, 2, code, detail_ref)
                 .await
                 .expect("fail");
         }
         JobTerminalResult::Cancelled => {
             service
-                .request_cancel(&receipt.job_id)
+                .request_cancel(job_id)
                 .await
                 .expect("request cancel");
             service
-                .acknowledge_cancel(&receipt.job_id, write, 2)
+                .acknowledge_cancel(job_id, write, 2)
                 .await
                 .expect("acknowledge cancel");
         }
         JobTerminalResult::WorkerLost => {
             service
-                .observe_lease_expired(&receipt.job_id, write, 2_000)
+                .observe_lease_expired(job_id, write, 2_000)
                 .await
                 .expect("observe lease loss");
             service
-                .classify_worker_loss(&receipt.job_id, 2_001)
+                .classify_worker_loss(job_id, 2_001)
                 .await
                 .expect("classify loss");
         }
         JobTerminalResult::NeedsAttention { .. } => unreachable!("handled before claim"),
     }
-    JobReference::new("realm-a", receipt.job_id).expect("reference")
 }
 
 #[tokio::test]
@@ -1518,6 +1541,1149 @@ async fn a_delivery_routed_before_an_unregister_goes_on_when_the_session_has_no_
         );
         assert_eq!(now.asks(), 1);
         assert_eq!(*downstream.applications.lock().await, 1);
+    }
+}
+
+/// The operations row `left` stores, as the session's next registration
+/// recovers it: a wait on a detached job that was running there is running
+/// in the registry this answers.
+fn recovered_from(left: &RuntimeOpsLifecycleRegistry) -> Arc<RuntimeOpsLifecycleRegistry> {
+    let stored = left
+        .capture_persistence_snapshot(
+            meerkat_core::RuntimeEpochId::new(),
+            &meerkat_core::EpochCursorState::new(),
+        )
+        .expect("the operations row is captured");
+    Arc::new(
+        RuntimeOpsLifecycleRegistry::from_recovered(stored).expect("the operations row recovers"),
+    )
+}
+
+/// The job succeeds and no operations registry is told. Answers its end.
+async fn succeeds_untold(
+    jobs: &DetachedJobService,
+    reference: &JobReference,
+    claim: &meerkat::AttemptClaimReceipt,
+) -> JobTerminalResult {
+    jobs.complete_attempt(
+        reference.job_id(),
+        AttemptWriteAuthority::from(claim),
+        2,
+        None,
+    )
+    .await
+    .expect("the job succeeds")
+    .terminal_result
+    .expect("terminal result")
+}
+
+/// Whether `registry` holds `operation` ended with `terminal`, as a delivery
+/// of that end leaves a wait.
+fn holds_the_end(
+    registry: &dyn OpsLifecycleRegistry,
+    operation: &meerkat_core::OperationId,
+    terminal: &JobTerminalResult,
+) -> bool {
+    let encoded = serde_json::to_string(terminal).expect("the job's end encodes");
+    registry
+        .snapshot(operation)
+        .expect("snapshot")
+        .is_some_and(|held| match held.terminal_outcome {
+            Some(meerkat_core::ops_lifecycle::OperationTerminalOutcome::Completed(result)) => {
+                held.status == OperationStatus::Completed
+                    && !result.is_error
+                    && result.content == encoded
+            }
+            _ => false,
+        })
+}
+
+/// A job can end while the session that awaits it has no registration. Its
+/// end is then told to no operations registry, and the operations row the
+/// session's last registration stored keeps the wait as running. The
+/// registration the session has next recovers the wait as running, and
+/// nothing delivers the job's end a second time.
+///
+/// An await of another job on that registration asks every running wait of
+/// the session for its job: the recovered wait holds its job's end
+/// afterwards, and the wait on the other job runs on.
+#[tokio::test]
+async fn an_await_of_another_job_ends_a_recovered_wait_whose_job_ended_meanwhile() {
+    let jobs = DetachedJobService::new(Arc::new(MemoryDetachedJobStore::new()));
+    let session_id = SessionId::new();
+    let left = Arc::new(RuntimeOpsLifecycleRegistry::new());
+    let (ended, claim, waiting) =
+        awaited_running_job(&jobs, "ended-without-a-registration", &session_id, &left).await;
+    let terminal = succeeds_untold(&jobs, &ended, &claim).await;
+    let recovered = recovered_from(&left);
+    assert_eq!(
+        held_as(&recovered, &waiting.operation_id),
+        Some(OperationStatus::Running),
+        "the row's premise: the session's next registration recovers the wait as running"
+    );
+
+    let (_other, _other_claim, other_wait) =
+        awaited_running_job(&jobs, "awaited-next", &session_id, &recovered).await;
+
+    assert!(
+        holds_the_end(recovered.as_ref(), &waiting.operation_id, &terminal),
+        "an await of another job left the recovered wait as {:?}, while its job ended as \
+         {terminal:?}",
+        recovered
+            .snapshot(&waiting.operation_id)
+            .expect("snapshot")
+            .map(|held| (held.status, held.terminal_outcome))
+    );
+    assert_eq!(
+        held_as(&recovered, &other_wait.operation_id),
+        Some(OperationStatus::Running),
+        "the job awaited now has not ended"
+    );
+}
+
+/// The pass over a session's running waits decides each by its own job and
+/// touches nothing else: a wait whose job ended holds that end, a wait whose
+/// job runs is left running, and a wait another session holds in the same
+/// registry is not asked.
+#[tokio::test]
+async fn the_pass_decides_each_running_wait_of_its_session_and_no_other() {
+    let jobs = DetachedJobService::new(Arc::new(MemoryDetachedJobStore::new()));
+    let session_id = SessionId::new();
+    let another_session = SessionId::new();
+    let left = Arc::new(RuntimeOpsLifecycleRegistry::new());
+    let (ended, ended_claim, ended_wait) =
+        awaited_running_job(&jobs, "pass-ended", &session_id, &left).await;
+    let (running, _running_claim, running_wait) =
+        awaited_running_job(&jobs, "pass-running", &session_id, &left).await;
+    let (anothers, anothers_claim, anothers_wait) =
+        awaited_running_job(&jobs, "pass-another-session", &another_session, &left).await;
+    let terminal = succeeds_untold(&jobs, &ended, &ended_claim).await;
+    succeeds_untold(&jobs, &anothers, &anothers_claim).await;
+    let recovered = recovered_from(&left);
+
+    let found = JobAwaitCoordinator::new("realm-a", jobs.clone(), recovered.clone())
+        .reconcile_waits(&session_id)
+        .await
+        .expect("the registry lists its operations");
+
+    assert_eq!(
+        (&found.ended, &found.running, found.undecided.len()),
+        (
+            &vec![ended.job_id().clone()],
+            &vec![running.job_id().clone()],
+            0
+        ),
+        "{found:?}"
+    );
+    assert!(holds_the_end(
+        recovered.as_ref(),
+        &ended_wait.operation_id,
+        &terminal
+    ));
+    assert_eq!(
+        held_as(&recovered, &running_wait.operation_id),
+        Some(OperationStatus::Running)
+    );
+    assert_eq!(
+        held_as(&recovered, &anothers_wait.operation_id),
+        Some(OperationStatus::Running),
+        "a wait of another session is not this pass's to ask"
+    );
+}
+
+/// The pass asks the running waits of its session and nothing else the
+/// registry holds. A wait that already holds its job's end is not asked a
+/// second time: a second pass reads no job and names none. A running
+/// operation of the session that is no wait on a detached job is not the
+/// pass's to decide, whether it has no job source or is held under the id
+/// and the source a wait on an ended job of the session would have.
+#[tokio::test]
+async fn the_pass_asks_no_wait_that_ended_and_no_operation_that_is_no_wait() {
+    let memory = Arc::new(MemoryDetachedJobStore::new());
+    let jobs = DetachedJobService::new(memory.clone());
+    let store = Arc::new(UnreadableJobStore::over(memory));
+    let session_id = SessionId::new();
+    let left = Arc::new(RuntimeOpsLifecycleRegistry::new());
+    let (ended, claim, ended_wait) =
+        awaited_running_job(&jobs, "asked-once", &session_id, &left).await;
+    let terminal = succeeds_untold(&jobs, &ended, &claim).await;
+    let recovered = recovered_from(&left);
+
+    let unawaited = terminal_job(
+        &jobs,
+        "ended-and-not-awaited",
+        session_id.clone(),
+        JobTerminalResult::Succeeded { result_ref: None },
+    )
+    .await;
+    let plain = meerkat_core::OperationId::new();
+    let under_a_waits_id = meerkat_core::OperationId::for_detached_job_wait(
+        &session_id,
+        "realm-a",
+        unawaited.job_id().as_str(),
+    );
+    for (id, source) in [
+        (&plain, None),
+        (
+            &under_a_waits_id,
+            Some(OperationSource::detached_job(
+                "realm-a",
+                unawaited.job_id().as_str(),
+            )),
+        ),
+    ] {
+        recovered
+            .register_operation(OperationSpec {
+                id: id.clone(),
+                kind: OperationKind::BackgroundToolOp,
+                owner_session_id: session_id.clone(),
+                display_name: "a background tool".into(),
+                source_label: "test".into(),
+                operation_source: source,
+                child_session_id: None,
+                expect_peer_channel: false,
+            })
+            .expect("the operation is registered");
+        recovered
+            .provisioning_succeeded(id)
+            .expect("the operation runs");
+    }
+
+    let pass = JobAwaitCoordinator::new(
+        "realm-a",
+        DetachedJobService::new(store.clone()),
+        recovered.clone(),
+    );
+    let first = pass
+        .reconcile_waits(&session_id)
+        .await
+        .expect("the registry lists its operations");
+    assert_eq!(
+        (&first.ended, first.running.len(), first.undecided.len()),
+        (&vec![ended.job_id().clone()], 0, 0),
+        "{first:?}"
+    );
+    assert!(holds_the_end(
+        recovered.as_ref(),
+        &ended_wait.operation_id,
+        &terminal
+    ));
+
+    let second = pass
+        .reconcile_waits(&session_id)
+        .await
+        .expect("the registry lists its operations");
+    assert!(
+        second.ended.is_empty() && second.running.is_empty() && second.undecided.is_empty(),
+        "a wait that holds its job's end is not asked again: {second:?}"
+    );
+    assert_eq!(
+        store.reads_of(ended.job_id()),
+        1,
+        "the ended wait's job was read once, by the first pass"
+    );
+    assert_eq!(
+        store.reads_of(unawaited.job_id()),
+        0,
+        "a job no wait names was not read"
+    );
+    for id in [&plain, &under_a_waits_id] {
+        assert_eq!(
+            held_as(&recovered, id),
+            Some(OperationStatus::Running),
+            "an operation that is no wait is left as it runs"
+        );
+    }
+}
+
+/// The pass tells a job's end to its wait through the door a delivery uses:
+/// for every way a job ends, the wait the pass ended is the wait a delivery
+/// of that end leaves.
+#[tokio::test]
+async fn the_pass_ends_a_wait_as_a_delivery_of_the_jobs_end_does() {
+    let cases = [
+        JobTerminalResult::Succeeded { result_ref: None },
+        JobTerminalResult::Failed {
+            code: JobFailureCode::new("failed").expect("code"),
+            detail_ref: None,
+        },
+        JobTerminalResult::Cancelled,
+        JobTerminalResult::WorkerLost,
+        JobTerminalResult::NeedsAttention {
+            reason: JobFailureCode::new("attention").expect("reason"),
+        },
+    ];
+
+    for (index, case) in cases.into_iter().enumerate() {
+        let jobs = DetachedJobService::new(Arc::new(MemoryDetachedJobStore::new()));
+        let session_id = SessionId::new();
+        let key = format!("pass-ends-{index}");
+        let reference = submitted_job(&jobs, &key, session_id.clone(), &case).await;
+        // The registration a delivery tells, and the one that recovered the
+        // wait as it was while the job ran.
+        let told = Arc::new(RuntimeOpsLifecycleRegistry::new());
+        let waiting = JobAwaitCoordinator::new("realm-a", jobs.clone(), told.clone())
+            .await_job(&session_id, &reference)
+            .await
+            .expect("await");
+        let recovered = recovered_from(&told);
+        ends_as(&jobs, &key, &reference, case).await;
+        let terminal = jobs
+            .get_authorized_for_session(&reference, &session_id)
+            .await
+            .expect("the job is read")
+            .terminal_result
+            .expect("the job ended");
+
+        JobAwaitDeliverySink::new(
+            JobAwaitCoordinator::new("realm-a", jobs.clone(), told.clone()),
+            Arc::new(CountingDeliverySink::default()),
+        )
+        .apply(JobDeliveryApplication::Notification {
+            job_id: reference.job_id().clone(),
+            delivery_sequence: 1,
+            subscription: JobSubscription::new(
+                JobSubscriptionId::new("origin").expect("subscription"),
+                session_id.clone(),
+                JobDeliveryKind::Notification,
+            ),
+            content: JobDeliveryContent::Terminal(terminal.clone()),
+        })
+        .await
+        .expect("the delivery is applied");
+        let found = JobAwaitCoordinator::new("realm-a", jobs.clone(), recovered.clone())
+            .reconcile_waits(&session_id)
+            .await
+            .expect("the registry lists its operations");
+
+        assert_eq!(
+            (&found.ended, found.running.len(), found.undecided.len()),
+            (&vec![reference.job_id().clone()], 0, 0),
+            "{terminal:?}: {found:?}"
+        );
+        let by_delivery = told
+            .snapshot(&waiting.operation_id)
+            .expect("snapshot")
+            .expect("the wait a delivery ended");
+        let by_the_pass = recovered
+            .snapshot(&waiting.operation_id)
+            .expect("snapshot")
+            .expect("the wait the pass ended");
+        assert!(by_the_pass.terminal, "{terminal:?}: {by_the_pass:?}");
+        assert_eq!(
+            (by_the_pass.status, by_the_pass.terminal_outcome),
+            (by_delivery.status, by_delivery.terminal_outcome),
+            "{terminal:?}"
+        );
+    }
+}
+
+/// A job store that can be made unable to read a job: while it refuses,
+/// every read of a job fails, or every read of the one job it was told.
+/// It keeps each read with the task that made it. Every other call is the
+/// wrapped store's.
+#[derive(Debug)]
+struct UnreadableJobStore {
+    inner: Arc<MemoryDetachedJobStore>,
+    refuses: AtomicBool,
+    only: std::sync::Mutex<Option<JobId>>,
+    reads: std::sync::Mutex<Vec<(JobId, Option<tokio::task::Id>)>>,
+}
+
+impl UnreadableJobStore {
+    /// What a refused read answers.
+    const REFUSAL: &'static str = "the job store cannot be read now";
+
+    fn over(inner: Arc<MemoryDetachedJobStore>) -> Self {
+        Self {
+            inner,
+            refuses: AtomicBool::new(false),
+            only: std::sync::Mutex::new(None),
+            reads: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Refuse every read, or none.
+    fn refuse_reads(&self, refuses: bool) {
+        *self.only.lock().expect("the refused job") = None;
+        self.refuses.store(refuses, Ordering::SeqCst);
+    }
+
+    /// Refuse the reads of `job_id` and no other.
+    fn refuse_reads_of(&self, job_id: &JobId) {
+        *self.only.lock().expect("the refused job") = Some(job_id.clone());
+        self.refuses.store(true, Ordering::SeqCst);
+    }
+
+    /// How many times `job_id` was read, refused reads included.
+    fn reads_of(&self, job_id: &JobId) -> usize {
+        self.tasks_of_reads_of(job_id).len()
+    }
+
+    /// The task each read of `job_id` ran on, in the order of the reads:
+    /// `None` for a read polled by a future that is no task.
+    fn tasks_of_reads_of(&self, job_id: &JobId) -> Vec<Option<tokio::task::Id>> {
+        self.reads
+            .lock()
+            .expect("the reads")
+            .iter()
+            .filter(|(read, _)| read == job_id)
+            .map(|(_, task)| *task)
+            .collect()
+    }
+}
+
+#[async_trait]
+impl DetachedJobStore for UnreadableJobStore {
+    async fn insert_deduplicated(
+        &self,
+        job: StoredJob,
+    ) -> Result<InsertJobOutcome, DetachedJobError> {
+        self.inner.insert_deduplicated(job).await
+    }
+
+    async fn get(&self, job_id: &JobId) -> Result<Option<StoredJob>, DetachedJobError> {
+        self.reads
+            .lock()
+            .expect("the reads")
+            .push((job_id.clone(), tokio::task::try_id()));
+        let refused = self.refuses.load(Ordering::SeqCst)
+            && self
+                .only
+                .lock()
+                .expect("the refused job")
+                .as_ref()
+                .is_none_or(|only| only == job_id);
+        if refused {
+            return Err(DetachedJobError::Store(Self::REFUSAL.into()));
+        }
+        self.inner.get(job_id).await
+    }
+
+    async fn compare_and_swap(
+        &self,
+        expected_revision: u64,
+        replacement: StoredJob,
+    ) -> Result<StoredJob, DetachedJobError> {
+        self.inner
+            .compare_and_swap(expected_revision, replacement)
+            .await
+    }
+
+    async fn list_pending_outbox(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<JobOutboxEntry>, DetachedJobError> {
+        self.inner.list_pending_outbox(limit).await
+    }
+
+    async fn list_for_origin(
+        &self,
+        realm_id: &str,
+        origin_session_id: &SessionId,
+        limit: usize,
+    ) -> Result<Vec<StoredJob>, DetachedJobError> {
+        self.inner
+            .list_for_origin(realm_id, origin_session_id, limit)
+            .await
+    }
+
+    async fn list_all(&self, limit: usize) -> Result<Vec<StoredJob>, DetachedJobError> {
+        self.inner.list_all(limit).await
+    }
+
+    async fn count_pending_outbox_jobs(
+        &self,
+        realm_id: Option<&str>,
+    ) -> Result<u64, DetachedJobError> {
+        self.inner.count_pending_outbox_jobs(realm_id).await
+    }
+
+    async fn list_census_candidates(
+        &self,
+        realm_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<StoredJob>, DetachedJobError> {
+        self.inner.list_census_candidates(realm_id, limit).await
+    }
+
+    fn is_persistent(&self) -> bool {
+        self.inner.is_persistent()
+    }
+
+    fn outbox_commit_signal(&self) -> meerkat::JobOutboxCommitSignal {
+        self.inner.outbox_commit_signal()
+    }
+}
+
+/// A wait whose job cannot be read is not decided: it is left running, and
+/// the pass names it with the typed cause, for its caller to say so. Nothing
+/// is remembered about it: the next pass reads the job again, and the wait
+/// holds the job's end once the job can be read.
+#[tokio::test]
+async fn a_wait_whose_job_cannot_be_read_is_left_running_and_asked_again() {
+    let memory = Arc::new(MemoryDetachedJobStore::new());
+    let jobs = DetachedJobService::new(memory.clone());
+    let session_id = SessionId::new();
+    let left = Arc::new(RuntimeOpsLifecycleRegistry::new());
+    let (reference, claim, waiting) =
+        awaited_running_job(&jobs, "pass-unreadable", &session_id, &left).await;
+    let terminal = succeeds_untold(&jobs, &reference, &claim).await;
+    let recovered = recovered_from(&left);
+    let store = Arc::new(UnreadableJobStore::over(memory));
+    let coordinator = JobAwaitCoordinator::new(
+        "realm-a",
+        DetachedJobService::new(store.clone()),
+        recovered.clone(),
+    );
+
+    store.refuse_reads(true);
+    let found = coordinator
+        .reconcile_waits(&session_id)
+        .await
+        .expect("the registry lists its operations");
+
+    assert!(
+        found.ended.is_empty()
+            && found.running.is_empty()
+            && matches!(
+                found.undecided.as_slice(),
+                [undecided]
+                    if undecided.operation_id == waiting.operation_id
+                        && matches!(
+                            undecided.error,
+                            meerkat::JobCompositionError::Job(DetachedJobError::Store(_))
+                        )
+            ),
+        "a wait whose job cannot be read is named with the store's error: {found:?}"
+    );
+    assert_eq!(
+        held_as(&recovered, &waiting.operation_id),
+        Some(OperationStatus::Running)
+    );
+    assert_eq!(store.reads_of(reference.job_id()), 1);
+
+    store.refuse_reads(false);
+    let found = coordinator
+        .reconcile_waits(&session_id)
+        .await
+        .expect("the registry lists its operations");
+
+    assert_eq!(
+        (&found.ended, found.running.len(), found.undecided.len()),
+        (&vec![reference.job_id().clone()], 0, 0),
+        "{found:?}"
+    );
+    assert_eq!(
+        store.reads_of(reference.job_id()),
+        2,
+        "the next pass read the job again"
+    );
+    assert!(holds_the_end(
+        recovered.as_ref(),
+        &waiting.operation_id,
+        &terminal
+    ));
+}
+
+/// An await is not failed by another wait of the session whose job cannot be
+/// read. The wait it was asked for is bound, the other wait is left running,
+/// and the session's next await reads that wait's job again.
+#[tokio::test]
+async fn an_await_is_not_failed_by_another_wait_whose_job_cannot_be_read() {
+    let memory = Arc::new(MemoryDetachedJobStore::new());
+    let session_id = SessionId::new();
+    let left = Arc::new(RuntimeOpsLifecycleRegistry::new());
+    let (ended, claim, waiting) = awaited_running_job(
+        &DetachedJobService::new(memory.clone()),
+        "await-beside-an-unreadable-job",
+        &session_id,
+        &left,
+    )
+    .await;
+    let terminal = succeeds_untold(&DetachedJobService::new(memory.clone()), &ended, &claim).await;
+    let recovered = recovered_from(&left);
+    let store = Arc::new(UnreadableJobStore::over(memory));
+    let jobs = DetachedJobService::new(store.clone());
+
+    store.refuse_reads_of(ended.job_id());
+    let (another, _another_claim, another_wait) =
+        awaited_running_job(&jobs, "awaited-beside-it", &session_id, &recovered).await;
+
+    assert_eq!(
+        (
+            held_as(&recovered, &another_wait.operation_id),
+            held_as(&recovered, &waiting.operation_id),
+            store.reads_of(ended.job_id())
+        ),
+        (
+            Some(OperationStatus::Running),
+            Some(OperationStatus::Running),
+            1
+        ),
+        "the await bound its own wait, read the other wait's job once and left that wait running"
+    );
+
+    store.refuse_reads(false);
+    let again = JobAwaitCoordinator::new("realm-a", jobs.clone(), recovered.clone())
+        .await_job(&session_id, &another)
+        .await
+        .expect("the same job is awaited again");
+
+    assert_eq!(again.operation_id, another_wait.operation_id);
+    assert_eq!(
+        store.reads_of(ended.job_id()),
+        2,
+        "the next await read the other wait's job again"
+    );
+    assert!(holds_the_end(
+        recovered.as_ref(),
+        &waiting.operation_id,
+        &terminal
+    ));
+}
+
+/// A registry that is no longer its session's is not changed by the pass. It
+/// refuses the end of an ended job, so the wait stays as its registration
+/// left it, and the pass names the wait with the registry's admission: the
+/// wait the session has now is in the registry of its registration now.
+#[tokio::test]
+async fn the_pass_changes_nothing_in_a_registry_that_is_no_longer_its_sessions() {
+    let jobs = DetachedJobService::new(Arc::new(MemoryDetachedJobStore::new()));
+    let session_id = SessionId::new();
+    let left = Arc::new(RuntimeOpsLifecycleRegistry::new());
+    let (reference, claim, waiting) =
+        awaited_running_job(&jobs, "pass-sealed", &session_id, &left).await;
+    succeeds_untold(&jobs, &reference, &claim).await;
+    let left = sealed(left);
+
+    let found = JobAwaitCoordinator::new("realm-a", jobs.clone(), left.clone())
+        .reconcile_waits(&session_id)
+        .await
+        .expect("a sealed registry lists its operations");
+
+    assert!(
+        found.ended.is_empty()
+            && found.running.is_empty()
+            && matches!(
+                found.undecided.as_slice(),
+                [undecided]
+                    if undecided.operation_id == waiting.operation_id
+                        && matches!(
+                            undecided.error,
+                            meerkat::JobCompositionError::RegistryNotLive {
+                                admission: OpsOwnerAdmission::Sealed
+                            }
+                        )
+            ),
+        "{found:?}"
+    );
+    assert_eq!(
+        held_as(&left, &waiting.operation_id),
+        Some(OperationStatus::Running),
+        "a sealed registry is left as its registration left it"
+    );
+}
+
+/// A running wait on a detached job, registered as an await binds one, but
+/// under the session, source and id the row names. An await binds no wait on
+/// a job its session may not read, so a row that needs one puts it here.
+fn running_wait(
+    operations: &RuntimeOpsLifecycleRegistry,
+    id: &meerkat_core::OperationId,
+    session_id: &SessionId,
+    source: OperationSource,
+) {
+    operations
+        .register_operation(OperationSpec {
+            id: id.clone(),
+            kind: OperationKind::DetachedJobWait,
+            owner_session_id: session_id.clone(),
+            display_name: "await detached job".into(),
+            source_label: "await_job".into(),
+            operation_source: Some(source),
+            child_session_id: None,
+            expect_peer_channel: false,
+        })
+        .expect("the wait is registered");
+    operations
+        .provisioning_succeeded(id)
+        .expect("the wait runs");
+}
+
+/// The pass ends a wait only by a job the wait's session may read under the
+/// realm the wait names, and only a wait held under the identity its
+/// session, realm and job give. A wait on another session's job, a wait that
+/// names its job under another realm than the job's, and a wait held under
+/// another id are each left running and named with the cause. The job of the
+/// last one is not read at all.
+#[tokio::test]
+async fn the_pass_ends_no_wait_by_a_job_its_session_may_not_read() {
+    let memory = Arc::new(MemoryDetachedJobStore::new());
+    let jobs = DetachedJobService::new(memory.clone());
+    let store = Arc::new(UnreadableJobStore::over(memory));
+    let session_id = SessionId::new();
+    let ended = JobTerminalResult::Succeeded { result_ref: None };
+    let anothers = terminal_job(
+        &jobs,
+        "fence-another-session",
+        SessionId::new(),
+        ended.clone(),
+    )
+    .await;
+    let elsewhere = terminal_job(
+        &jobs,
+        "fence-another-realm",
+        session_id.clone(),
+        ended.clone(),
+    )
+    .await;
+    let misfiled = terminal_job(&jobs, "fence-another-id", session_id.clone(), ended).await;
+
+    let registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+    let wait_on_anothers = meerkat_core::OperationId::for_detached_job_wait(
+        &session_id,
+        "realm-a",
+        anothers.job_id().as_str(),
+    );
+    running_wait(
+        &registry,
+        &wait_on_anothers,
+        &session_id,
+        OperationSource::detached_job("realm-a", anothers.job_id().as_str()),
+    );
+    let wait_under_another_realm = meerkat_core::OperationId::for_detached_job_wait(
+        &session_id,
+        "realm-b",
+        elsewhere.job_id().as_str(),
+    );
+    running_wait(
+        &registry,
+        &wait_under_another_realm,
+        &session_id,
+        OperationSource::detached_job("realm-b", elsewhere.job_id().as_str()),
+    );
+    let wait_under_another_id = meerkat_core::OperationId::new();
+    running_wait(
+        &registry,
+        &wait_under_another_id,
+        &session_id,
+        OperationSource::detached_job("realm-a", misfiled.job_id().as_str()),
+    );
+
+    let found = JobAwaitCoordinator::new(
+        "realm-a",
+        DetachedJobService::new(store.clone()),
+        registry.clone(),
+    )
+    .reconcile_waits(&session_id)
+    .await
+    .expect("the registry lists its operations");
+
+    let cause_of = |wait: &meerkat_core::OperationId| {
+        found
+            .undecided
+            .iter()
+            .find(|undecided| &undecided.operation_id == wait)
+            .map(|undecided| &undecided.error)
+    };
+    assert!(
+        found.ended.is_empty() && found.running.is_empty() && found.undecided.len() == 3,
+        "{found:?}"
+    );
+    assert!(
+        matches!(
+            cause_of(&wait_on_anothers),
+            Some(meerkat::JobCompositionError::Job(
+                DetachedJobError::NotFound(_)
+            ))
+        ),
+        "a wait on another session's job: {found:?}"
+    );
+    assert!(
+        matches!(
+            cause_of(&wait_under_another_realm),
+            Some(meerkat::JobCompositionError::Job(
+                DetachedJobError::NotFound(_)
+            ))
+        ),
+        "a wait that names its job under another realm than the job's: {found:?}"
+    );
+    assert!(
+        matches!(
+            cause_of(&wait_under_another_id),
+            Some(meerkat::JobCompositionError::Corrupt(_))
+        ),
+        "a wait held under another id: {found:?}"
+    );
+    for wait in [
+        &wait_on_anothers,
+        &wait_under_another_realm,
+        &wait_under_another_id,
+    ] {
+        assert_eq!(
+            held_as(&registry, wait),
+            Some(OperationStatus::Running),
+            "{wait}"
+        );
+    }
+    assert_eq!(
+        store.reads_of(misfiled.job_id()),
+        0,
+        "a wait held under another id is not asked for a job"
+    );
+}
+
+/// The rows of a session-owned build: the build every stock surface makes of
+/// a session its runtime has registered, through [`FactoryAgentBuilder`].
+mod waits_at_a_session_owned_build {
+    use super::*;
+    use meerkat::{
+        AgentFactory, Config, CreateSessionRequest, FactoryAgentBuilder, Session,
+        SessionAgentBuilder,
+    };
+    use meerkat_core::SessionBuildOptions;
+    use meerkat_runtime::{InMemoryRuntimeStore, LogicalRuntimeId, RuntimeStore};
+
+    const REALM: &str = "realm-a";
+
+    /// A session that awaited a detached job under an earlier registration
+    /// and has none now: the job, claimed and still running, in `job_store`;
+    /// and the session's stored operations row, which holds the wait as
+    /// running, in the store of `runtime`.
+    pub(super) struct AwaitedBeforeTheBuild {
+        session: Session,
+        pub(super) job_store: Arc<MemoryDetachedJobStore>,
+        pub(super) jobs: DetachedJobService,
+        pub(super) reference: JobReference,
+        pub(super) claim: meerkat::AttemptClaimReceipt,
+        pub(super) wait: meerkat_core::OperationId,
+        runtime: MeerkatMachine,
+        _sessions: tempfile::TempDir,
+        sessions_root: std::path::PathBuf,
+    }
+
+    impl AwaitedBeforeTheBuild {
+        pub(super) async fn new(key: &str) -> Self {
+            let session = Session::new();
+            let job_store = Arc::new(MemoryDetachedJobStore::new());
+            let jobs = DetachedJobService::new(job_store.clone());
+            let left = Arc::new(RuntimeOpsLifecycleRegistry::new());
+            let (reference, claim, waiting) =
+                awaited_running_job(&jobs, key, session.id(), &left).await;
+            let stored = left
+                .capture_persistence_snapshot(
+                    meerkat_core::RuntimeEpochId::new(),
+                    &meerkat_core::EpochCursorState::new(),
+                )
+                .expect("the operations row is captured");
+            let store = Arc::new(InMemoryRuntimeStore::new());
+            store
+                .persist_ops_lifecycle(&LogicalRuntimeId::for_session(session.id()), &stored)
+                .await
+                .expect("the operations row is stored");
+            let runtime =
+                MeerkatMachine::persistent_without_blobs(store).expect("a machine over the store");
+            let sessions = tempfile::tempdir().expect("tempdir");
+            let sessions_root = sessions.path().join("sessions");
+            Self {
+                session,
+                job_store,
+                jobs,
+                reference,
+                claim,
+                wait: waiting.operation_id,
+                runtime,
+                _sessions: sessions,
+                sessions_root,
+            }
+        }
+
+        /// A builder as a stock surface composes one: it reads the jobs of
+        /// its sessions in `job_store`, under the realm of the row.
+        pub(super) fn builder(&self, job_store: Arc<dyn DetachedJobStore>) -> FactoryAgentBuilder {
+            let mut builder = FactoryAgentBuilder::new(
+                AgentFactory::new(self.sessions_root.clone()),
+                Config::default(),
+            );
+            builder.default_llm_client = Some(Arc::new(meerkat_client::TestClient::for_provider(
+                meerkat_core::Provider::OpenAI,
+            )));
+            builder.default_realm_id =
+                Some(meerkat_core::RealmId::parse(REALM).expect("the realm of the row"));
+            builder.default_detached_job_store = Some(job_store);
+            builder
+        }
+
+        /// The session's registration on the row's runtime, and its
+        /// operations registry. The first ask registers the session, which
+        /// recovers its stored operations row.
+        pub(super) async fn registration(
+            &self,
+        ) -> (
+            meerkat_core::SessionRuntimeBindings,
+            Arc<dyn OpsLifecycleRegistry>,
+        ) {
+            let bindings = self
+                .runtime
+                .prepare_bindings(self.session.id().clone())
+                .await
+                .expect("the session registers");
+            let registry = Arc::clone(bindings.ops_lifecycle());
+            (bindings, registry)
+        }
+
+        /// `builder` builds the session on its registration, session-owned.
+        /// Answers the operations registry of that registration.
+        pub(super) async fn built_by(
+            &self,
+            builder: &FactoryAgentBuilder,
+        ) -> Arc<dyn OpsLifecycleRegistry> {
+            let (bindings, registry) = self.registration().await;
+            let request = CreateSessionRequest {
+                injected_context: Vec::new(),
+                model: "gpt-5.4".to_string(),
+                prompt: meerkat_core::ContentInput::Text(String::new()),
+                system_prompt: meerkat::SystemPromptOverride::Set("job waits".to_string()),
+                max_tokens: None,
+                event_tx: None,
+                initial_turn: meerkat_core::service::InitialTurnPolicy::Defer,
+                deferred_prompt_policy: meerkat_core::service::DeferredPromptPolicy::Discard,
+                build: Some(SessionBuildOptions {
+                    resume_session: Some(self.session.clone()),
+                    runtime_build_mode: meerkat_core::RuntimeBuildMode::SessionOwned(bindings),
+                    ..SessionBuildOptions::default()
+                }),
+                labels: None,
+            };
+            let (event_tx, _events) = tokio::sync::mpsc::channel(8);
+            builder
+                .build_agent(&request, event_tx)
+                .await
+                .map(drop)
+                .expect("the session is built");
+            registry
+        }
+    }
+
+    /// The wait a session's registration recovered as running, for a job
+    /// that ended while the session had no registration, holds the job's end
+    /// once the session is built: the build asks every running wait of the
+    /// session for its job.
+    #[tokio::test]
+    async fn a_session_owned_build_ends_a_recovered_wait_whose_job_ended_meanwhile() {
+        let awaited = AwaitedBeforeTheBuild::new("ended-before-the-build").await;
+        let terminal = succeeds_untold(&awaited.jobs, &awaited.reference, &awaited.claim).await;
+        let (_bindings, recovered) = awaited.registration().await;
+        assert_eq!(
+            recovered
+                .snapshot(&awaited.wait)
+                .expect("snapshot")
+                .map(|held| held.status),
+            Some(OperationStatus::Running),
+            "the row's premise: the session's registration recovers the wait as running"
+        );
+
+        let builder = awaited.builder(awaited.job_store.clone());
+        let registry = awaited.built_by(&builder).await;
+
+        assert!(
+            Arc::ptr_eq(&registry, &recovered),
+            "the build is of the registration that recovered the wait"
+        );
+        assert!(
+            holds_the_end(registry.as_ref(), &awaited.wait, &terminal),
+            "a session-owned build left the recovered wait as {:?}, while its job ended as \
+             {terminal:?}",
+            registry
+                .snapshot(&awaited.wait)
+                .expect("snapshot")
+                .map(|held| (held.status, held.terminal_outcome))
+        );
+    }
+
+    /// What the builds of a row log, at warning level and above.
+    #[derive(Clone, Default)]
+    struct BuildLog(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl BuildLog {
+        fn subscriber(&self) -> impl tracing::Subscriber + Send + Sync + 'static {
+            tracing_subscriber::fmt()
+                .with_writer(self.clone())
+                .with_ansi(false)
+                .with_max_level(tracing::Level::WARN)
+                .finish()
+        }
+
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().expect("the build log")).into_owned()
+        }
+    }
+
+    impl std::io::Write for BuildLog {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("the build log").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for BuildLog {
+        type Writer = BuildLog;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    /// A build whose job store cannot read the job of a running wait leaves
+    /// that wait running and says so: one warning that names the wait and
+    /// the store's error. The build itself succeeds. Nothing is remembered
+    /// about the wait, so the session's next build reads the job again, and
+    /// the wait holds the job's end once the store can be read.
+    #[tokio::test]
+    async fn a_build_that_cannot_read_a_job_leaves_its_wait_running_and_the_next_build_asks_again()
+    {
+        let log = BuildLog::default();
+        // Both dispatchers come from one subscriber factory, as the facade's
+        // other log rows register theirs: the capture then also sees a
+        // callsite that another thread of this binary reached first.
+        let _anchor = tracing::Dispatch::new(BuildLog::default().subscriber());
+        let _guard = tracing::subscriber::set_default(log.subscriber());
+
+        let awaited = AwaitedBeforeTheBuild::new("unreadable-at-the-build").await;
+        let terminal = succeeds_untold(&awaited.jobs, &awaited.reference, &awaited.claim).await;
+        let store = Arc::new(UnreadableJobStore::over(awaited.job_store.clone()));
+        let builder = awaited.builder(store.clone());
+
+        store.refuse_reads(true);
+        let registry = awaited.built_by(&builder).await;
+
+        let asked = store.reads_of(awaited.reference.job_id());
+        assert_eq!(asked, 1, "the build read the job of the running wait once");
+        assert_eq!(
+            registry
+                .snapshot(&awaited.wait)
+                .expect("snapshot")
+                .map(|held| held.status),
+            Some(OperationStatus::Running),
+            "a wait whose job the build could not read is left running"
+        );
+        let warned = log.text();
+        assert!(
+            warned.contains("could not be decided and is left running")
+                && warned.contains(&awaited.wait.to_string())
+                && warned.contains(UnreadableJobStore::REFUSAL),
+            "the build's warning names the wait and the store's error: {warned}"
+        );
+
+        store.refuse_reads(false);
+        let registry = awaited.built_by(&builder).await;
+
+        assert_eq!(
+            store.reads_of(awaited.reference.job_id()),
+            asked + 1,
+            "the session's next build read the job again"
+        );
+        assert!(
+            holds_the_end(registry.as_ref(), &awaited.wait, &terminal),
+            "the next build left the wait as {:?}",
+            registry
+                .snapshot(&awaited.wait)
+                .expect("snapshot")
+                .map(|held| (held.status, held.terminal_outcome))
+        );
+    }
+
+    /// The build asks its waits on a task of its own, so that a job store's
+    /// read is not polled on the stack that reached the build. The row
+    /// builds on its own future, which is no task, and the job store's read
+    /// of the recovered wait's job ran on one.
+    #[tokio::test]
+    async fn a_session_owned_build_reads_the_job_of_a_wait_on_a_task_of_its_own() {
+        let awaited = AwaitedBeforeTheBuild::new("read-on-a-task-of-its-own").await;
+        let terminal = succeeds_untold(&awaited.jobs, &awaited.reference, &awaited.claim).await;
+        let store = Arc::new(UnreadableJobStore::over(awaited.job_store.clone()));
+        let builder = awaited.builder(store.clone());
+        assert_eq!(
+            tokio::task::try_id(),
+            None,
+            "the row's premise: the row builds on a future that is no task"
+        );
+
+        let registry = awaited.built_by(&builder).await;
+
+        let read_on = store.tasks_of_reads_of(awaited.reference.job_id());
+        assert!(
+            matches!(read_on.as_slice(), [Some(_)]),
+            "the build read the job of the running wait once, on a task: {read_on:?}"
+        );
+        assert!(
+            holds_the_end(registry.as_ref(), &awaited.wait, &terminal),
+            "the build left the recovered wait as {:?}",
+            registry
+                .snapshot(&awaited.wait)
+                .expect("snapshot")
+                .map(|held| (held.status, held.terminal_outcome))
+        );
+    }
+
+    /// A wait is asked under the realm its own source names, whatever realm
+    /// the session is built under. A mob member is built under its mob's
+    /// realm, and a host awaits under its own: the member's recovered wait
+    /// holds its job's end after the build all the same.
+    #[tokio::test]
+    async fn a_build_under_another_realm_asks_a_wait_under_the_realm_the_wait_names() {
+        let awaited = AwaitedBeforeTheBuild::new("built-under-a-mob-realm").await;
+        let terminal = succeeds_untold(&awaited.jobs, &awaited.reference, &awaited.claim).await;
+        let mut builder = awaited.builder(awaited.job_store.clone());
+        builder.default_realm_id = Some(meerkat_core::mob_realm_id("team").expect("a mob's realm"));
+
+        let registry = awaited.built_by(&builder).await;
+
+        assert!(
+            holds_the_end(registry.as_ref(), &awaited.wait, &terminal),
+            "a build under another realm left the recovered wait as {:?}",
+            registry
+                .snapshot(&awaited.wait)
+                .expect("snapshot")
+                .map(|held| (held.status, held.terminal_outcome))
+        );
+    }
+
+    /// A build without a job store, or without a realm, asks no wait: it has
+    /// no store in which to read a job. The recovered wait runs on.
+    #[tokio::test]
+    async fn a_build_without_a_job_store_or_a_realm_asks_no_wait() {
+        for (has_job_store, has_realm) in [(false, true), (true, false)] {
+            let awaited = AwaitedBeforeTheBuild::new("not-asked").await;
+            succeeds_untold(&awaited.jobs, &awaited.reference, &awaited.claim).await;
+            let store = Arc::new(UnreadableJobStore::over(awaited.job_store.clone()));
+            let mut builder = awaited.builder(store.clone());
+            if !has_job_store {
+                builder.default_detached_job_store = None;
+            }
+            if !has_realm {
+                builder.default_realm_id = None;
+            }
+
+            let registry = awaited.built_by(&builder).await;
+
+            assert_eq!(
+                (
+                    registry
+                        .snapshot(&awaited.wait)
+                        .expect("snapshot")
+                        .map(|held| held.status),
+                    store.reads_of(awaited.reference.job_id())
+                ),
+                (Some(OperationStatus::Running), 0),
+                "with a job store: {has_job_store}, with a realm: {has_realm}"
+            );
+        }
     }
 }
 

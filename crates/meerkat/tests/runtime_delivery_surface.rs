@@ -30,6 +30,39 @@ async fn build_service(
     Arc<MeerkatMachine>,
     meerkat::PersistenceBundle,
 ) {
+    let (builder, persistence) = builder_and_persistence(root).await;
+    let observer = persistence.clone();
+    let (service, adapter) = build_runtime_backed_service_with_default_reconfigure_host(
+        builder,
+        4,
+        persistence,
+        root.join("config_state.json"),
+    )
+    .expect("compose the runtime-backed service");
+    (service, adapter, observer)
+}
+
+/// As [`build_service`], with no delivery owner armed over the bundle: a row
+/// that arms an owner of its own over the bundle's job store is then the
+/// only one that applies that store's deliveries.
+async fn build_service_without_a_delivery_owner(
+    root: &std::path::Path,
+) -> (
+    Arc<PersistentSessionService<FactoryAgentBuilder>>,
+    Arc<MeerkatMachine>,
+    meerkat::PersistenceBundle,
+) {
+    let (builder, persistence) = builder_and_persistence(root).await;
+    let observer = persistence.clone();
+    let (service, adapter) =
+        meerkat::surface::build_runtime_backed_service(builder, 4, persistence)
+            .expect("compose the runtime-backed service");
+    (Arc::new(service), adapter, observer)
+}
+
+async fn builder_and_persistence(
+    root: &std::path::Path,
+) -> (FactoryAgentBuilder, meerkat::PersistenceBundle) {
     let (_manifest, persistence) = meerkat::open_realm_persistence_in(
         root,
         "delivery-realm",
@@ -43,15 +76,7 @@ async fn build_service(
     builder.default_llm_client = Some(Arc::new(TestClient::for_provider(
         meerkat_core::Provider::OpenAI,
     )));
-    let observer = persistence.clone();
-    let (service, adapter) = build_runtime_backed_service_with_default_reconfigure_host(
-        builder,
-        4,
-        persistence,
-        root.join("config_state.json"),
-    )
-    .expect("compose the runtime-backed service");
-    (service, adapter, observer)
+    (builder, persistence)
 }
 
 fn create_request() -> CreateSessionRequest {
@@ -179,7 +204,7 @@ const DELIVERY_REALM: &str = "delivery-realm";
 /// row.
 struct AwaitedWithoutARegistration {
     session_id: meerkat::SessionId,
-    job_store: Arc<meerkat::MemoryDetachedJobStore>,
+    job_store: Arc<dyn meerkat::DetachedJobStore>,
     jobs: meerkat::DetachedJobService,
     job_id: meerkat::JobId,
     claim: meerkat::AttemptClaimReceipt,
@@ -191,9 +216,22 @@ struct AwaitedWithoutARegistration {
 }
 
 impl AwaitedWithoutARegistration {
+    /// A session of its own, whose job is in a job store of the row's own.
     async fn stored_in(store: &dyn meerkat_runtime::RuntimeStore) -> Self {
-        let session_id = meerkat::SessionId::new();
-        let job_store = Arc::new(meerkat::MemoryDetachedJobStore::new());
+        Self::stored_for(
+            store,
+            meerkat::SessionId::new(),
+            Arc::new(meerkat::MemoryDetachedJobStore::new()),
+        )
+        .await
+    }
+
+    /// The session `session_id`, whose job is in `job_store`.
+    async fn stored_for(
+        store: &dyn meerkat_runtime::RuntimeStore,
+        session_id: meerkat::SessionId,
+        job_store: Arc<dyn meerkat::DetachedJobStore>,
+    ) -> Self {
         let jobs = meerkat::DetachedJobService::new(job_store.clone());
         let receipt = jobs
             .submit(meerkat::JobSpec::new(
@@ -314,8 +352,7 @@ impl AwaitedWithoutARegistration {
     }
 }
 
-/// Control. This row states what a delivery does today for a session that
-/// has no registration, so that a repair of that case has a row to turn.
+/// What a delivery does for a session that has no registration.
 ///
 /// A session awaited a detached job, and the operations row its last
 /// registration stored holds that wait, still running. The job ends. The
@@ -324,8 +361,9 @@ impl AwaitedWithoutARegistration {
 /// subscription kind this row uses, is acknowledged there with nothing
 /// applied. Afterwards the job store holds the job's end, and the stored
 /// operations row still holds the wait as running, as does a registry
-/// recovered from it: a registration that starts from that row waits for an
-/// end that was already delivered.
+/// recovered from it. No delivery tells that end a second time: the session's
+/// next build asks the wait's job and ends it, as the delivery owner's row
+/// below goes on to show.
 #[tokio::test]
 async fn a_record_delivery_for_a_session_without_a_registration_leaves_its_stored_wait_running() {
     use meerkat_core::ops_lifecycle::OperationStatus;
@@ -364,8 +402,8 @@ async fn a_record_delivery_for_a_session_without_a_registration_leaves_its_store
             awaited.job_end().await
         ),
         (Ok(()), Some(OperationStatus::Running), Some(terminal)),
-        "today: the delivery is acknowledged, the stored wait still runs, and the job store \
-         holds the job's end"
+        "the delivery is acknowledged, the stored wait still runs, and the job store holds the \
+         job's end"
     );
 }
 
@@ -425,8 +463,8 @@ async fn pass_where(
 }
 
 /// How long a delivery left pending by a sealed registration stays pending,
-/// at the delivery owner. Control: its second half states today's behaviour
-/// for a session without a registration, as the row above does.
+/// at the delivery owner, and what ends the wait when the delivery was
+/// acknowledged for a session without a registration.
 ///
 /// A delivery is routed while a registration stands. The registration is
 /// removed without an unregister before the delivery is applied: the sink
@@ -437,15 +475,30 @@ async fn pass_where(
 /// hands out its base sink alone: the `Record` delivery is acknowledged with
 /// nothing applied, and the stored operations row still holds the wait as
 /// running. So a registration that comes before that wake is told the job's
-/// end, and one that comes after it recovers a wait that nothing ends.
+/// end, and one that comes after it recovers a wait that no delivery ends.
+///
+/// The session is then built through the hosted composition. Its
+/// registration recovers the wait as running, and the build asks the wait's
+/// job in the composition's job store: the wait holds the job's end.
+///
+/// The composition arms no delivery owner of its own here, so that the row's
+/// owner is the only one over the bundle's job store.
 #[tokio::test]
 async fn a_delivery_a_sealed_registration_left_pending_is_acknowledged_at_the_owners_next_wake() {
-    use meerkat_core::ops_lifecycle::OperationStatus;
+    use meerkat_core::ops_lifecycle::{
+        OperationStatus, OperationTerminalOutcome, OpsLifecycleRegistry,
+    };
 
     let temp = tempfile::tempdir().expect("tempdir");
-    let (service, adapter, observer) = build_service(temp.path()).await;
+    let (service, adapter, observer) = build_service_without_a_delivery_owner(temp.path()).await;
     let store = observer.runtime_store();
-    let awaited = AwaitedWithoutARegistration::stored_in(store.as_ref()).await;
+    let session = meerkat::Session::new();
+    let awaited = AwaitedWithoutARegistration::stored_for(
+        store.as_ref(),
+        session.id().clone(),
+        observer.job_store(),
+    )
+    .await;
     let terminal = awaited.the_job_succeeds().await;
 
     // The route as it was built while the registration stood, whose registry
@@ -520,11 +573,46 @@ async fn a_delivery_a_sealed_registration_left_pending_is_acknowledged_at_the_ow
             1,
             Vec::new(),
             Some(OperationStatus::Running),
-            Some(terminal)
+            Some(terminal.clone())
         ),
-        "today: at the next wake the delivery is acknowledged for a session without a \
-         registration, the stored wait still runs, and the job store holds the job's end: \
-         {after:?}"
+        "at the next wake the delivery is acknowledged for a session without a registration, \
+         the stored wait still runs, and the job store holds the job's end: {after:?}"
+    );
+
+    // The session is built: registered, which recovers the wait as running,
+    // and built session-owned by the composition's builder.
+    let service_for_executor = Arc::clone(&service);
+    let adapter_for_executor = Arc::clone(&adapter);
+    Box::pin(meerkat::surface::materialize_session(
+        &service,
+        &adapter,
+        session,
+        create_request(),
+        move |session_id| {
+            default_persistent_executor(service_for_executor, adapter_for_executor, session_id)
+        },
+    ))
+    .await
+    .expect("the session is built");
+
+    let built = adapter
+        .ops_lifecycle_registry(&awaited.session_id)
+        .await
+        .expect("the session's registration has an operations registry")
+        .snapshot(&awaited.wait)
+        .expect("snapshot")
+        .expect("the registration recovered the wait");
+    let encoded = serde_json::to_string(&terminal).expect("the job's end encodes");
+    assert!(
+        built.status == OperationStatus::Completed
+            && matches!(
+                &built.terminal_outcome,
+                Some(OperationTerminalOutcome::Completed(result))
+                    if !result.is_error && result.content == encoded
+            ),
+        "the session's build left the recovered wait as {:?}, while its job ended as \
+         {terminal:?}",
+        (built.status, &built.terminal_outcome)
     );
 }
 

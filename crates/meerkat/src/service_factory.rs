@@ -2298,6 +2298,46 @@ impl FactoryAgentBuilder {
         self.default_detached_job_store.clone()
     }
 
+    /// The pass over the running waits on detached jobs of the session a
+    /// session-owned build is of, as a future that runs it on a task of its
+    /// own. `None` for a build that is not session-owned, or that has no job
+    /// store or no realm.
+    ///
+    /// It runs on a task of its own for the reason the agent's construction
+    /// does: this seam is reached from inside a parent agent's tool-dispatch
+    /// poll as well, and a job store's read must not stack onto that chain.
+    /// Made here, the pass leaves one pointer in the build's poll frame. A
+    /// pass that goes on after its build was dropped tells a wait the end a
+    /// delivery of its job's end tells it, in a registry that is still the
+    /// session's, and nothing in any other.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline(never)]
+    fn recovered_waits_pass(
+        req: &CreateSessionRequest,
+        build_config: &AgentBuildConfig,
+    ) -> Option<meerkat_runtime::stack_relief::OwnFrameFuture<'static, ()>> {
+        let meerkat_core::RuntimeBuildMode::SessionOwned(bindings) =
+            &req.build.as_ref()?.runtime_build_mode
+        else {
+            return None;
+        };
+        let waits = crate::JobAwaitCoordinator::new(
+            build_config.realm_id.as_ref()?.as_str(),
+            meerkat_jobs::DetachedJobService::new(Arc::clone(
+                build_config.detached_job_store_override.as_ref()?,
+            )),
+            Arc::clone(bindings.ops_lifecycle()),
+        );
+        let session_id = bindings.session_id().clone();
+        Some(meerkat_runtime::stack_relief::box_in_own_frame(move || {
+            meerkat_runtime::stack_relief::relieve_caller_stack(move || async move {
+                waits
+                    .ask_running_waits(&session_id, None, "session build")
+                    .await;
+            })
+        }))
+    }
+
     /// Build the agent for `req`, with `external_tools` as the request's
     /// external tool dispatcher.
     ///
@@ -2444,6 +2484,19 @@ impl FactoryAgentBuilder {
                 None => projector,
             };
             build_config.shell_job_delivery_projector_override = Some(Arc::new(projector));
+        }
+        // A session-owned build is of a registration of the session, and
+        // that registration's operations registry may have recovered a wait
+        // on a detached job whose job ended while the session had no
+        // registration: the end was told to no registry, and no delivery
+        // tells it a second time. Every running wait of the session is asked
+        // for its job here, in the job store this build's session records
+        // its jobs in, before the agent exists. A wait the pass cannot
+        // decide is left running with a warning and asked again at the
+        // session's next build; it never fails this one.
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(pass) = Self::recovered_waits_pass(req, &build_config) {
+            pass.await;
         }
         if build_config.image_generation_executor_override.is_none()
             && let Some(executor) = self.default_image_generation_executor.clone()

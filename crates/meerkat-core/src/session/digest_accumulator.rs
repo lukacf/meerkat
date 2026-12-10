@@ -472,13 +472,23 @@ impl TranscriptDigestAccumulator {
                 && parked.exact_row_anchor.is_none()
                 && parked.exact_row_committed.is_none()
                 && parked.exact_row_current.is_none();
-            state.exact_row_anchor = parked.exact_row_anchor.filter(|anchor| {
-                u64::try_from(lowest_mutated_index).is_ok_and(|index| index >= anchor.row_count())
-            });
-            state.exact_row_committed = parked.exact_row_committed.filter(|committed| {
-                u64::try_from(lowest_mutated_index)
-                    .is_ok_and(|index| index >= committed.row_count())
-            });
+            // A scan that reports held the buffer from its begin on, so
+            // the buffer was given nothing meanwhile. A scan resolved when
+            // the next one begins (its future was dropped) can meet a
+            // boundary the buffer was given since, as an acknowledged
+            // commit installs one. That boundary is of the rows as they
+            // stand: it stays, with its anchor, and what the scan set aside
+            // fills only a buffer that was given none.
+            if state.exact_row_committed.is_none() {
+                state.exact_row_anchor = parked.exact_row_anchor.filter(|anchor| {
+                    u64::try_from(lowest_mutated_index)
+                        .is_ok_and(|index| index >= anchor.row_count())
+                });
+                state.exact_row_committed = parked.exact_row_committed.filter(|committed| {
+                    u64::try_from(lowest_mutated_index)
+                        .is_ok_and(|index| index >= committed.row_count())
+                });
+            }
             state.verified_entry_rows = parked.verified_entry_rows.min(lowest_mutated_index);
             state.epoch = state.epoch.saturating_add(1);
             return lazy_whole_blob_lineage;
@@ -929,6 +939,11 @@ impl TranscriptMessages {
     /// is marked again, and every other witness of the rows before it is
     /// dropped. So no report of this scan or of a later one brings back a
     /// witness of rows the unreported scan may have changed.
+    ///
+    /// What the buffer was given since that scan began stands: a boundary
+    /// installed in between, as an acknowledged commit installs one, is of
+    /// the rows as they are, and the resolution leaves it and its anchor in
+    /// place.
     pub(crate) fn begin_in_place_scan_from(&mut self, lowest_row: usize) -> &mut Vec<Message> {
         if let Some(unreported) = self.accumulator.unreported_scan_lowest_row() {
             self.finish_in_place_scan(Some(unreported));

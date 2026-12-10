@@ -208,6 +208,16 @@ struct SeatCore {
     /// Core refuses each same-session successor as one it cannot serve,
     /// before anything starts, with this detail.
     successor_unsupported_for_mode: Option<String>,
+    /// Core answers the next same-session successor with this error. A
+    /// typed refusal comes before the step started. Any other error comes
+    /// after the retirement that seats the successor started and recorded
+    /// its rotation: its start is journaled, and the member stays seated,
+    /// retiring.
+    successor_failure: StdMutex<Option<BridgeError>>,
+    /// Scripted for the rebuild that does not keep its session: Core's seat
+    /// of an identity it holds no member of binds a session of its own,
+    /// whatever session the seat names.
+    seats_on_another_session: bool,
     /// Each same-session successor Core was asked for.
     successors: StdMutex<Vec<SuccessorAsked>>,
     /// Core's rotation fails with this error after it started: Core
@@ -791,8 +801,13 @@ impl SessionBridge for SeatCore {
                 results.push((request.identity.clone(), result));
                 continue;
             }
-            let session_id = request.session.clone().unwrap_or_else(SessionId::new);
-            if request.session.is_none() {
+            // Scripted: the seat binds a session of its own, not the one it
+            // names.
+            let session_id = match &request.session {
+                Some(session) if !self.seats_on_another_session => session.clone(),
+                _ => SessionId::new(),
+            };
+            if request.session.is_none() || self.seats_on_another_session {
                 lock(&self.fresh_seats).insert(request.identity.clone(), session_id.clone());
             }
             let generation = self.next_generation(&request.identity)?;
@@ -1048,6 +1063,17 @@ impl SessionBridge for SeatCore {
             return Err(BridgeError::Unsupported {
                 operation: "respawn_member_on_own_session",
             });
+        }
+        if let Some(error) = lock(&self.successor_failure).take() {
+            // Only a typed refusal comes before the step started: any other
+            // error comes after Core journaled the start of the retirement
+            // that seats the successor.
+            if !matches!(error, BridgeError::RotationRefused { .. })
+                && let Some(live) = self.core.live_member(identity)?
+            {
+                self.core.start_retirement(&live.agent_runtime_id, None);
+            }
+            return Err(error);
         }
         lock(&self.successors).push((identity.clone(), composed.cloned(), compaction_floor));
         Ok(())
@@ -12676,5 +12702,293 @@ async fn a_wait_for_a_members_session_ends_at_its_answer_its_bound_or_the_close(
     assert_eq!(
         answer_within(async { 9_u8 }, &mut closed, bound).await,
         SessionAnswer::Answered(9)
+    );
+}
+
+/// A host customizer that counts the builds it is asked for and refuses
+/// each one from a count on.
+struct ComposesUpTo {
+    asked: AtomicUsize,
+    refuses_from: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl AgentCustomizer for ComposesUpTo {
+    async fn customize_build(
+        &self,
+        _context: &AgentBuildContext,
+        _spec: &DurableAgentSpec,
+        _draft: &mut AgentBuildDraft,
+    ) -> Result<(), crate::identity_first::CustomizerError> {
+        if self.asked.fetch_add(1, Ordering::SeqCst) >= self.refuses_from.load(Ordering::SeqCst) {
+            return Err(crate::identity_first::CustomizerError::BuildFailed(
+                "the host refuses the build".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// The compaction floor the maintenance rebuilds of these rows name.
+fn rebuild_floor() -> std::num::NonZeroU64 {
+    std::num::NonZeroU64::new(4096).expect("a non-zero floor")
+}
+
+/// A maintenance rebuild of `identity`'s member as it stands, naming
+/// [`rebuild_floor`] over `registry`: the first rebuild of a
+/// `meta/compact_member` call.
+async fn rebuild_with_a_floor(
+    runtime: &IdentityRuntime,
+    identity: &AgentIdentity,
+    registry: &crate::identity_first::CompactionFloorRegistry,
+) -> Result<(SessionId, CapturedIncarnation), CompactionRebuildError> {
+    let expected = runtime
+        .capture_incarnation(identity)
+        .await
+        .expect("the member's incarnation reads");
+    runtime
+        .rebuild_compaction_owner(
+            identity,
+            &expected,
+            None,
+            crate::identity_first::bridge::CompactionFloorChange {
+                registry,
+                operation_id: "row",
+                floor: Some(rebuild_floor()),
+            },
+        )
+        .await
+}
+
+/// A maintenance rebuild that names a compaction floor, for a roster
+/// identity's member Core's one-step successor does not serve: the step
+/// composes the seat's build, Core refuses the step, and the member is
+/// retired; the wake's declaration seats the identity again, and the
+/// production bridge lowers the call's floor into that seat while the
+/// call's registry entry is armed; Core then refuses the wake. The floor
+/// would stay on the seat the declaration made. The rebuild retires that
+/// member again, composing nothing (the first step already answered that no
+/// one-step successor serves it), so a host that refuses every further
+/// build keeps no floor on a seat: Core holds no member, the registry entry
+/// is gone, and the identity's next declaration takes no floor.
+///
+/// RED when the failed rebuild settles only a successor Core's step seated:
+/// Core still holds the member the declaration seated.
+#[tokio::test]
+async fn a_floor_rebuild_whose_wake_fails_after_its_declaration_seated_the_member_retires_it() {
+    let alice = identity("personal:alice");
+    let session = SessionId::new();
+    let core = Arc::new(SeatCore {
+        archived: vec![session.clone()],
+        resumes_onto_session: true,
+        sessions_outlive_members: true,
+        successor_unsupported_for_mode: Some("the member is fork-derived".to_string()),
+        ..SeatCore::default()
+    });
+    let runtime = runtime_over(None, &core);
+    let customizer = Arc::new(ComposesUpTo {
+        asked: AtomicUsize::new(0),
+        refuses_from: AtomicUsize::new(usize::MAX),
+    });
+    runtime
+        .set_agent_customizer(Some(Arc::clone(&customizer) as Arc<dyn AgentCustomizer>))
+        .await;
+    register_live(&runtime, &core.core, spec(&alice), 0, session.clone())
+        .await
+        .expect("registered live");
+    runtime
+        .materialize(&alice)
+        .await
+        .expect("the member is built");
+    // The host composes the step's build and refuses every build after it.
+    let asked_before = customizer.asked.load(Ordering::SeqCst);
+    customizer
+        .refuses_from
+        .store(asked_before + 1, Ordering::SeqCst);
+    *lock(&core.wake_refusal) = Some(meerkat_mob::MemberWakeRefusal::MobNotRunning);
+    let registry = crate::identity_first::CompactionFloorRegistry::default();
+
+    let failure = rebuild_with_a_floor(&runtime, &alice, &registry)
+        .await
+        .expect_err("Core refuses the rebuild's wake");
+
+    assert_eq!(
+        (
+            core.core
+                .live_member(&alice)
+                .expect("Core's live member reads")
+                .is_some(),
+            registry.get(&alice),
+            failure.floor_left_on_seat.is_some(),
+            customizer.asked.load(Ordering::SeqCst) - asked_before,
+        ),
+        (false, None, false, 1),
+        "(whether Core still holds a member, the registry's floor, whether the answer says the \
+         floor was left, the builds the host was asked for): {failure:?}"
+    );
+}
+
+/// A maintenance rebuild that names a compaction floor, for a member no
+/// one-step successor serves, whose wake answers on another session than
+/// the one the rebuild captured (scripted: the declaration's seat binds a
+/// session of its own): the step retires the member, and the wake's
+/// declaration seats the identity, with the call's floor, and wakes it. The
+/// rebuild did not keep the session it captured, which it answers, and the
+/// member it left awake would carry the floor. The rebuild retires that
+/// member, as its first step retired the one before it, and the registry
+/// entry goes.
+///
+/// RED when the rebuild answers the other session and leaves the member as
+/// it is: Core still holds it.
+#[tokio::test]
+async fn a_floor_rebuild_that_wakes_the_member_on_another_session_retires_it() {
+    let alice = identity("personal:alice");
+    let core = Arc::new(SeatCore {
+        seats_on_another_session: true,
+        ..SeatCore::default()
+    });
+    let runtime = runtime_over(None, &core);
+    register_live(&runtime, &core.core, spec(&alice), 0, SessionId::new())
+        .await
+        .expect("registered live");
+    runtime
+        .materialize(&alice)
+        .await
+        .expect("the member is built");
+    let registry = crate::identity_first::CompactionFloorRegistry::default();
+
+    let failure = rebuild_with_a_floor(&runtime, &alice, &registry)
+        .await
+        .expect_err("the rebuild did not keep the captured session");
+
+    assert_eq!(
+        (
+            matches!(
+                failure.error,
+                IdentityRuntimeError::PostAdmissionSuperseded { .. }
+            ),
+            core.core
+                .live_member(&alice)
+                .expect("Core's live member reads")
+                .is_some(),
+            registry.get(&alice),
+            failure.floor_left_on_seat.is_some(),
+        ),
+        (true, false, None, false),
+        "(whether the answer is the session the rebuild did not keep, whether Core still holds \
+         a member, the registry's floor, whether the answer says the floor was left): \
+         {failure:?}"
+    );
+}
+
+/// The same rebuild when Core refuses the retire that would take the floor
+/// off the member it woke on another session (as it refuses the retire of a
+/// member whose runtime holds work): the answer says the floor is still on
+/// the member's seat, with the refusal, Core holds the member as it was,
+/// and the registry entry is kept, for a later call to finish the removal.
+///
+/// RED when the rebuild answers the other session with no word of the
+/// floor: the answer names none and the registry entry is gone.
+#[tokio::test]
+async fn a_floor_rebuild_that_cannot_retire_the_member_it_woke_on_another_session_says_so() {
+    let alice = identity("personal:alice");
+    let core = Arc::new(SeatCore {
+        seats_on_another_session: true,
+        ..SeatCore::default()
+    });
+    let runtime = runtime_over(None, &core);
+    register_live(&runtime, &core.core, spec(&alice), 0, SessionId::new())
+        .await
+        .expect("registered live");
+    runtime
+        .materialize(&alice)
+        .await
+        .expect("the member is built");
+    let registry = crate::identity_first::CompactionFloorRegistry::default();
+    // Core carries the first step's retire out and refuses the next one.
+    let (reached, retired) = oneshot::channel();
+    let (release, released) = oneshot::channel();
+    *lock(&core.retire_gate) = Some((reached, released));
+
+    let (failure, ()) = tokio::join!(rebuild_with_a_floor(&runtime, &alice, &registry), async {
+        retired
+            .await
+            .expect("Core retired the member for the first step");
+        core.refuse_next_retires.store(1, Ordering::SeqCst);
+        release
+            .send(())
+            .expect("the first step's retire is released");
+    });
+    let failure = failure.expect_err("the rebuild did not keep the captured session");
+
+    assert_eq!(
+        (
+            matches!(
+                failure.error,
+                IdentityRuntimeError::PostAdmissionSuperseded { .. }
+            ),
+            core.core
+                .live_member(&alice)
+                .expect("Core's live member reads")
+                .is_some(),
+            registry.get(&alice),
+            failure.floor_left_on_seat.is_some(),
+        ),
+        (true, true, Some(rebuild_floor()), true),
+        "(whether the answer is the session the rebuild did not keep, whether Core still holds \
+         the member, the registry's floor, whether the answer says the floor was left): \
+         {failure:?}"
+    );
+}
+
+/// A maintenance rebuild that names a compaction floor and whose first step
+/// Core answers with an error that is no typed refusal: the retirement that
+/// seats the successor started and recorded its rotation, which a later
+/// re-drive finishes, seating the successor with the floor. Core holds the
+/// member retiring, so the answer says the floor may be on the member's
+/// seat, and the registry entry is kept, for a later call to finish the
+/// removal. A typed refusal before the step started is answered plainly,
+/// with no entry: Core holds the member as it was, and nothing was seated.
+///
+/// RED when every failure of the first step is answered plainly: the
+/// untyped one names no floor and leaves no entry.
+#[tokio::test]
+async fn a_floor_rebuild_whose_first_step_fails_after_it_started_says_the_floor_may_be_seated() {
+    let alice = identity("personal:alice");
+    let mut answers = Vec::new();
+    for error in [
+        BridgeError::Mob("the retirement started and did not settle in its time".to_string()),
+        BridgeError::RotationRefused {
+            identity: member_id(&alice),
+            detail: "another lifecycle operation of the member is pending".to_string(),
+        },
+    ] {
+        let core = Arc::new(SeatCore {
+            one_step_successor: true,
+            ..SeatCore::default()
+        });
+        let runtime = runtime_over(None, &core);
+        register_live(&runtime, &core.core, spec(&alice), 0, SessionId::new())
+            .await
+            .expect("registered live");
+        runtime
+            .materialize(&alice)
+            .await
+            .expect("the member is built");
+        *lock(&core.successor_failure) = Some(error);
+        let registry = crate::identity_first::CompactionFloorRegistry::default();
+
+        let failure = rebuild_with_a_floor(&runtime, &alice, &registry)
+            .await
+            .expect_err("Core fails the first step");
+
+        answers.push((failure.floor_left_on_seat.is_some(), registry.get(&alice)));
+    }
+
+    assert_eq!(
+        answers,
+        [(true, Some(rebuild_floor())), (false, None)],
+        "(whether the answer says the floor may be seated, the registry's floor), for the \
+         failure after the step started and for the typed refusal before it"
     );
 }

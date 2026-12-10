@@ -3505,15 +3505,32 @@ comms = true
     /// refuses every build after it, so the step that seats the member
     /// without the threshold is refused before Core is asked. The call
     /// answers the wake's failure at stage `floor_install` and says the
-    /// threshold may still be on the member; its registry entry stays, so a
-    /// later call answers busy instead of installing a threshold over the
-    /// one that was left.
+    /// threshold may still be on the member; its registry entry stays, and
+    /// what it owes is the removal, which the next call for the identity
+    /// asks for before anything else:
     ///
-    /// RED when the failed rebuild does not try to take the threshold off:
-    /// the answer does not say it may still be on the member, and the
-    /// registry entry is gone while the seat reads 256.
+    /// - while the host still refuses, a later call answers busy, says the
+    ///   threshold may still be on the member and why it could not be taken
+    ///   off, and leaves the entry and the seat as they were;
+    /// - once the host composes builds again, a later call takes the
+    ///   earlier threshold off first. That removal is a step of its own, so
+    ///   that a call which fails further on leaves nothing: here its own
+    ///   first rebuild's wake still finds no place, its own threshold goes
+    ///   again, and the entry is gone although the call failed;
+    /// - with a place for the wake, a call compacts.
+    ///
+    /// RED when the failed rebuild does not try to take the threshold off
+    /// (the answer does not say it may still be on the member, and the
+    /// registry entry is gone while the seat reads 256), and when a kept
+    /// entry answers every later call busy until the process restarts.
     #[tokio::test(flavor = "multi_thread")]
-    async fn compact_member_that_cannot_take_its_threshold_off_again_says_so_and_stays_busy() {
+    async fn compact_member_that_cannot_take_its_threshold_off_says_so_and_a_later_call_does() {
+        const MAY_STILL_BE_ON: &str = "the temporary threshold may still be on the member";
+        let says_it_may_still_be_on = |response: &Value| {
+            response["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains(MAY_STILL_BE_ON))
+        };
         let harness =
             operator_verb_harness("worker:main", "operator-compact-removal-refused").await;
         seed_a_long_conversation(&harness).await;
@@ -3530,19 +3547,15 @@ comms = true
 
         let registry = harness.floors.get(&harness.identity).map(NonZeroU64::get);
         let seat = harness.seat_threshold().await;
-        let later = compact_with_a_low_floor(&harness).await;
+        let refused_again = compact_with_a_low_floor(&harness).await;
         let data = &response["error"]["data"];
         assert_eq!(
             (
                 data["kind"].as_str(),
                 data["stage"].as_str(),
-                response["error"]["message"]
-                    .as_str()
-                    .is_some_and(|message| message
-                        .contains("the temporary threshold may still be on the member")),
+                says_it_may_still_be_on(&response),
                 registry,
                 seat,
-                later["error"]["data"]["kind"].as_str(),
             ),
             (
                 Some("compact_member_rebuild_failed"),
@@ -3550,14 +3563,175 @@ comms = true
                 true,
                 Some(256),
                 Some(256),
-                Some("compact_member_busy"),
             ),
             "(kind, stage, whether the answer says the threshold may still be on the member, the \
-             registry's floor, the seat's threshold, the kind a later call answers): \
-             {response:#} then {later:#}"
+             registry's floor, the seat's threshold): {response:#}"
         );
+        assert_eq!(
+            (
+                refused_again["error"]["data"]["kind"].as_str(),
+                says_it_may_still_be_on(&refused_again),
+                harness.floors.get(&harness.identity).map(NonZeroU64::get),
+                harness.seat_threshold().await,
+            ),
+            (Some("compact_member_busy"), true, Some(256), Some(256)),
+            "a later call while the host still refuses: (kind, whether the answer says the \
+             threshold may still be on the member, the registry's floor, the seat's threshold): \
+             {refused_again:#}"
+        );
+
         harness.identity_runtime.set_agent_customizer(None).await;
+        let failed_further_on = compact_with_a_low_floor(&harness).await;
+        let data = &failed_further_on["error"]["data"];
+        assert_eq!(
+            (
+                data["kind"].as_str(),
+                data["stage"].as_str(),
+                says_it_may_still_be_on(&failed_further_on),
+                harness.floors.get(&harness.identity).map(NonZeroU64::get),
+                harness.seat_threshold().await,
+            ),
+            (
+                Some("compact_member_rebuild_failed"),
+                Some("floor_install"),
+                false,
+                None,
+                None,
+            ),
+            "a later call once the host composes builds again, whose own first wake finds no \
+             place: (kind, stage, whether the answer says a threshold may still be on the \
+             member, the registry's floor, the seat's threshold): {failed_further_on:#}"
+        );
+
         drop(places);
+        let compacted = compact_with_a_low_floor(&harness).await;
+        assert_eq!(
+            (
+                compacted["error"].is_null(),
+                compacted["result"]["compaction_applied"].as_bool(),
+                harness.floors.get(&harness.identity).map(NonZeroU64::get),
+                harness.seat_threshold().await,
+            ),
+            (true, Some(true), None, None),
+            "with a place for the wake, a call compacts: (no error, compaction applied, the \
+             registry's floor, the seat's threshold): {compacted:#}"
+        );
+        harness.teardown().await;
+    }
+
+    /// An admission of the maintenance turn that admits nothing and answers
+    /// a refusal that is certain: the turn was not admitted and will not
+    /// run.
+    struct AdmitsNothing;
+
+    #[async_trait::async_trait]
+    impl CompactAdmission for AdmitsNothing {
+        async fn dispatch(
+            &self,
+            _runtime: &crate::identity_first::IdentityRuntime,
+            identity: &AgentIdentity,
+            _incarnation: &crate::identity_first::runtime::CapturedIncarnation,
+            _input: &crate::identity_first::DispatchInput,
+        ) -> Result<
+            crate::identity_first::runtime::DispatchOutcome,
+            crate::identity_first::IdentityRuntimeError,
+        > {
+            Err(
+                crate::identity_first::IdentityRuntimeError::IdentityWakeRetryable {
+                    identity: identity.clone(),
+                    session_id: None,
+                    detail: "the maintenance turn is not admitted".to_string(),
+                },
+            )
+        }
+    }
+
+    /// `meta/compact_member` whose first rebuild succeeded, so that the
+    /// member is awake with the temporary threshold, and whose maintenance
+    /// turn is then not admitted, for certain. No compaction will run, and
+    /// the threshold must not outlive the call: the member is rebuilt at
+    /// its original threshold before the call answers, as after a turn
+    /// that ended for good, and the answer says so by its stage. The
+    /// member's next turn runs on the session it had and does not compact.
+    ///
+    /// RED when the refused admission answers at once: the stage is
+    /// `dispatch`, the registry entry is gone, and the seat reads 256.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn compact_member_whose_maintenance_turn_is_not_admitted_restores_the_profile() {
+        let harness =
+            operator_verb_harness("worker:main", "operator-compact-admission-refused").await;
+        seed_a_long_conversation(&harness).await;
+        let session_before = harness
+            .identity_runtime
+            .status(&harness.identity)
+            .await
+            .expect("the identity's status")
+            .session_id;
+        let observer = meerkat_mob::MobSessionService::acquire_runtime_adapter(
+            harness.concrete.as_ref(),
+            None,
+        )
+        .expect("acquire the operator fixture runtime owner")
+        .expect("persistent owner");
+        let operation = CompactOperation {
+            ctx: harness.identity_ctx(),
+            identity: harness.identity.clone(),
+            expected_alias: None,
+            observer,
+            admission: Arc::new(AdmitsNothing),
+            floors: harness.floors.clone(),
+            floor: NonZeroU64::new(256).expect("floor"),
+            timeout_ms: 30_000,
+            response_id: serde_json::json!(1),
+            operation_id: meerkat_core::SessionId::new().to_string(),
+        };
+        let (sender, _early) = tokio::sync::oneshot::channel();
+
+        let response = harness
+            .identity_runtime
+            .run_tracked_foreground(async move { Ok(operation.run(sender).await) })
+            .await
+            .expect("the call answers");
+
+        let error = response.error.expect("the call answers a failure");
+        let message = error.message.clone();
+        let data = error.data.expect("the failure's data");
+        assert_eq!(
+            (
+                data["kind"].as_str(),
+                data["stage"].as_str(),
+                message.contains("member rebuilt at its original threshold"),
+                harness.floors.get(&harness.identity).map(NonZeroU64::get),
+                harness.seat_threshold().await,
+            ),
+            (
+                Some("compact_member_admission_failed"),
+                Some("profile_restored"),
+                true,
+                None,
+                None,
+            ),
+            "(kind, stage, whether the answer says the member was rebuilt at its original \
+             threshold, the registry's floor, the seat's threshold): {message}"
+        );
+
+        harness
+            .run_turn("a turn after the failed call".to_string())
+            .await;
+        assert_eq!(
+            (
+                harness
+                    .identity_runtime
+                    .status(&harness.identity)
+                    .await
+                    .expect("the identity's status")
+                    .session_id,
+                harness.seat_threshold().await,
+                harness.summary_requests.load(Ordering::SeqCst),
+            ),
+            (session_before, None, 0),
+            "(the member's session, its seat's threshold, its compactions) after its next turn"
+        );
         harness.teardown().await;
     }
 

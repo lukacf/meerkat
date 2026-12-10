@@ -9,6 +9,7 @@ These are host deadlines, not evidence that native cleanup acknowledged success.
 Recorded older service definitions keep their original 45-second or, from the
 earlier pinned 347-second horizon, 397-second OS budget.
 """
+from datetime import datetime, timedelta, timezone
 
 # rpc_gateway.rs GATEWAY_SHUTDOWN_HORIZON_MS, pinned by a parity test: a change
 # to the gateway's horizon moves this fallback in the same change.
@@ -75,6 +76,37 @@ def selected_startup_timeout(environment):
     """Seconds a selected start gives its gateway, under the launcher this environment names."""
     return (FOLLOWED_STARTUP_TIMEOUT if environment.get(STARTUP_STEPS_VARIABLE) == "1"
             else SELECTED_STARTUP_TIMEOUT)
+
+
+def startup_steps_record(attempt_id, count, seconds):
+    """What a worker records with each startup step it follows.
+
+    ``seconds`` is how long its own wait for the next step, or for readiness,
+    still runs. A wait outside the worker (the update of a background service)
+    reads the record through followed_startup_steps.
+    """
+    return {"attempt_id": attempt_id, "count": count,
+            "waits_until": (datetime.now(timezone.utc) + timedelta(seconds=max(0.0, seconds))).isoformat()}
+
+
+def followed_startup_steps(receipt, observed_at=None):
+    """A worker's record of the startup steps it follows, while its own wait runs; else None.
+
+    The record counts only for the receipt's own startup attempt and only
+    until the time the worker gave, so a worker that ended or hangs renews
+    nothing: its record runs out with the wait it described.
+    """
+    attempt, record = receipt.get("startup_attempt_id"), receipt.get("startup_steps")
+    if (not isinstance(attempt, str) or not isinstance(record, dict)
+            or set(record) != {"attempt_id", "count", "waits_until"} or record["attempt_id"] != attempt
+            or type(record["count"]) is not int or record["count"] < 1):
+        return None
+    try:
+        until = datetime.fromisoformat(record["waits_until"])
+        remaining = (until - (observed_at or datetime.now(timezone.utc))).total_seconds()
+    except (TypeError, ValueError):
+        return None
+    return record if 0 < remaining <= FOLLOWED_STARTUP_TIMEOUT else None
 
 
 def render_destination_shutdown_budget(template):

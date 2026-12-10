@@ -5,9 +5,9 @@
 import { it } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { asStarted, enterOwnHomes } from "./own-homes.js";
@@ -137,4 +137,41 @@ it("leaves a file", () => {
   t.after(() => rmSync(said[1], { recursive: true, force: true }));
   assert.deepEqual(readdirSync(said[1]), ["left-behind"]);
   assert.equal(run.status, 1, run.stderr);
+});
+
+it("the runner passes its flags before the files it finds itself, where node reads them", (t) => {
+  // With no file named the runner runs every test file beside it, so this
+  // row runs a copy of the runner in a directory with two test files of its
+  // own. Each file holds a test the name pattern chooses and one it leaves
+  // out, which fails when it runs.
+  const dir = scratch(t, "meta-runner-");
+  mkdirSync(join(dir, "scripts"));
+  mkdirSync(join(dir, "tests"));
+  copyFileSync(join(sdk, "scripts", "run-tests.cjs"), join(dir, "scripts", "run-tests.cjs"));
+  for (const name of ["first", "second"]) {
+    writeFileSync(join(dir, "tests", `${name}.test.ts`), [
+      'import { it } from "node:test";',
+      'import assert from "node:assert/strict";',
+      `it("chosen in the ${name} file", () => {});`,
+      `it("left out in the ${name} file", () => assert.fail("a test the name pattern leaves out ran"));`,
+      "",
+    ].join("\n"));
+  }
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    // The copy asks for the runner's tsx, which is where this suite has it.
+    NODE_PATH: [join(sdk, "node_modules"), process.env.NODE_PATH].filter(Boolean).join(delimiter),
+  };
+  // As in runOf: node's runner runs no file from inside another run's test.
+  delete env.NODE_TEST_CONTEXT;
+  const run = spawnSync(process.execPath, [
+    join(dir, "scripts", "run-tests.cjs"), "--test-reporter=tap", "--test-name-pattern=chosen",
+  ], { encoding: "utf8", env });
+  const said = run.stdout + run.stderr;
+  for (const name of ["first", "second"]) {
+    assert.match(run.stdout, new RegExp(`^\\s*ok \\d+ - chosen in the ${name} file$`, "m"), said);
+  }
+  assert.match(run.stdout, /^# pass 2$/m, said);
+  assert.match(run.stdout, /^# fail 0$/m, said);
+  assert.equal(run.status, 0, said);
 });

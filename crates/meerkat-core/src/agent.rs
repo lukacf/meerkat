@@ -6071,6 +6071,11 @@ where
     pub(super) post_commit_hooks: Arc<crate::hooks::PostCommitHookDispatcher>,
     /// Optional context compaction strategy.
     pub(crate) compactor: Option<Arc<dyn crate::compact::Compactor>>,
+    /// Whether the model is told that a compaction is near (the host's
+    /// choice, `true` unless the host states otherwise). It gates the
+    /// notice alone, never the handover tool or the carry of a recorded
+    /// handover.
+    pub(crate) tells_compaction_is_near: bool,
     /// Optional host-supplied compaction summary curator. When present it
     /// produces the compaction summary instead of the summarization LLM call.
     pub(crate) compaction_curator: Option<Arc<dyn crate::compact::CompactionCurator>>,
@@ -6112,9 +6117,14 @@ where
     /// boundary ([`compact::ComposedBoundaryMeasures`]). The check takes
     /// them and uses them only while the session still projects that
     /// boundary. What no check took is replaced by the next composition and
-    /// cleared with the parked check when the run ends. They carry what
-    /// their projection was a function of and serve only a check whose
-    /// session has those same inputs, so a nested run on a snapshot of the
+    /// cleared with the parked check by a run's terminal effect. A run
+    /// whose future is dropped has such an effect only when it is cancelled
+    /// while the turn authority still holds it; one that is suspended, or
+    /// cancelled otherwise, leaves its parked check and its measures, and
+    /// the next run's first check takes them. They carry what their
+    /// projection was a function of and serve only a check whose session
+    /// has those same inputs. So that check is served only what its own
+    /// projection would measure, and a nested run on a snapshot of the
     /// session does not park and restore them as it does the pressure and
     /// the budget above.
     pub(crate) composed_boundary_measures: Option<Box<compact::ComposedBoundaryMeasures>>,

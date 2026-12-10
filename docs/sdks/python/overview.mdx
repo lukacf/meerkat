@@ -44,6 +44,30 @@ time it is reused. A mismatch raises `BinaryIntegrityError` (code
 `actual_sha256`): the SDK deletes what failed, runs nothing and does not fall
 back to another binary.
 
+The download is written to a staging file beside the cache entry as it
+arrives and is never held whole in memory. The staging directory is removed
+whether the install succeeds or not; if it cannot be removed, the SDK logs a
+warning that names it (logger `meerkat.client`) and the outcome stands: a
+verified binary stays installed, and a refusal stays the refusal it was. The
+archive must hold the one `rkat-rpc` binary at its root and nothing else. A
+second or nested member, a link, an extension header or a damaged stream is
+refused with `BINARY_DOWNLOAD_FAILED`, and nothing is installed. A download or
+a binary that cannot be written to its file (a full disk) is reported under
+the same code with the file and the cause, and is not blamed on the archive
+or the connection. Every archive of a release is
+read back this way in the job that builds it, before it is published.
+
+The Linux `rkat-rpc` binaries need glibc 2.31 or newer and load
+`libstdc++.so.6` and `libgcc_s.so.1`: read from the dynamic sections of the
+two that 0.9.22 published (x86_64 and aarch64, which name glibc symbols up to
+2.30), not a tested floor, and the SDK looks at the C library only. On a musl host such as
+Alpine, or with an older glibc, the SDK does not download the binary: it raises
+`MeerkatError` with code `UNSUPPORTED_PLATFORM` and says what to do. Build
+`rkat-rpc` of the SDK's own version on that host
+(`cargo install meerkat-rpc --version <version>`; the error states the command
+with the version) or use an image with glibc 2.31 or newer, then put the
+binary on `PATH` or name it in `MEERKAT_BIN_PATH` or `rkat_path`.
+
 <Note>
 A source or git install of the SDK (`pip install -e "sdks/python[dev]"`) pins
 no digests and refuses to download, raising `MeerkatError` with code

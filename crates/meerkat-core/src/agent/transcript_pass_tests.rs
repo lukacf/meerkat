@@ -593,8 +593,9 @@ fn composed_measures_serve_only_the_boundary_they_were_taken_from() {
     assert_eq!(composed().for_session(&seeded), None, "another fork seed");
 }
 
-/// Measures that no check took go with the run: its end clears them with
-/// the check parked for it.
+/// A run's terminal effect clears the measures no check took, with the
+/// check parked for it. A run whose future is dropped and then suspended
+/// has no terminal effect and leaves both.
 #[tokio::test]
 async fn a_runs_end_clears_the_measures_no_check_took() {
     let mut rig = Rig::on(session_with_history(1)).await;

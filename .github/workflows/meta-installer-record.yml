@@ -58,6 +58,7 @@ jobs:
           RELEASE_TAG: ${{ inputs.tag }}
         run: env -u OPENAI_API_KEY -u ANTHROPIC_API_KEY -u GEMINI_API_KEY python installer/tests/installer_record_release.py record --tag "$RELEASE_TAG" --output "$RUNNER_TEMP/meta-release-record"
       # The record on success. After a step that failed once the downloads had passed: the logs of what ran.
+      # Kept for 14 days: what is used of it is committed from it, and the repository is public.
       - name: Retain the record
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -65,3 +66,4 @@ jobs:
           name: meta-release-record-${{ github.run_attempt }}
           path: ${{ runner.temp }}/meta-release-record/
           if-no-files-found: warn
+          retention-days: 14

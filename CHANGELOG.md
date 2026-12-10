@@ -85,6 +85,18 @@ them.
   reason for a name the session already holds a load of from another source
   (see Fixed). The enum is in no wire schema and in no SDK type.
 
+- **Rust hosts that write `CompactionRuntimeConfig` in full, or match it
+  field by field:** `meerkat_core::config::CompactionRuntimeConfig` gains
+  the public field `near_notice`, an `Option<bool>`: the `near_notice` key
+  of the `[compaction]` section (see Added). A struct literal that names
+  every field no longer compiles until it names the new one
+  (`near_notice: None` states nothing) or ends in `..Default::default()`,
+  and a pattern that names every field needs the new one or `..`. The field
+  is left out of a serialized configuration that states nothing, so a
+  stored document and a `config get` answer keep their bytes until the key
+  is written. `CompactionConfig`, the compactor's own configuration, and the
+  `Compactor` trait are unchanged.
+
 - Behaviour-only (not measured by the gate), Rust API of `meerkat-runtime`:
   `EphemeralRuntimeDriver::drain_events` and
   `PersistentRuntimeDriver::drain_events` keep their signatures and return
@@ -150,6 +162,48 @@ them.
   `GeminiResolvedThinkingLevel`, `GeminiThinkingLevel::from_effort_level`
   and `GoogleBackendKind::documents_extended_thinking_levels` are new in
   `meerkat-core` (see Breaking for the tag's new field).
+
+- **A host can switch the near-compaction notice off and keep the handover
+  tool.** A session whose context nears a compaction is told once, by a
+  system notice that names `memory_handover`. A host that asks its agents
+  for the handover itself, for example with a prepare step of its own
+  before a compaction it requests, had two choices: the tool with the
+  notice, or neither. The `[compaction]` section of the realm configuration
+  now takes `near_notice`, a boolean. With `near_notice = false` no notice
+  is given, and nothing else changes: the session is offered
+  `memory_handover` as before, a call records the handover, every
+  compaction carries it, and compaction triggers as before. A configuration
+  that does not state the key behaves as before.
+  - Every surface that writes configuration takes the key and hands it
+    back: `rkat config set`, `patch` and `get`; `config/set`, `config/patch`
+    and `config/get` over JSON-RPC; `PUT /config`, `PATCH /config` and
+    `GET /config` over REST; the MCP server's `meerkat_config` tool; and the
+    configuration methods of the Python and TypeScript SDKs (`patch_config`,
+    `set_config` and `get_config`; `patchConfig`, `setConfig` and
+    `getConfig`), which carry the mapping as given. A whole-document write
+    (a `set`, `PUT /config`) replaces the document, as for every key: one
+    that leaves `near_notice` out holds no switch afterwards.
+  - Rust: a host states the key on the `Config` its factory is built with
+    (`CompactionRuntimeConfig::near_notice`, `Some(false)` for off). New
+    beside the field: `CompactionRuntimeConfig::tells_near_compaction()`,
+    `CompactionRuntimeConfig::near_notice_over()`, and
+    `AgentBuilder::compaction_near_notice(bool)`, by which the factory hands
+    the choice to the agent it builds.
+  - This key is inherited by itself down a realm chain; the section's other
+    keys are replaced together, as before. A child realm that states
+    `near_notice` wins. A child that does not state it keeps its parent's
+    choice, also when it states other keys of `[compaction]`. A child that
+    states only `near_notice` keeps its parent's other compaction keys.
+    `near_notice = true` states the default, for a child under a parent
+    that switched the notice off.
+  - It takes effect when a session's agent is built. A session whose agent
+    is already built when the key is written keeps its choice until its
+    agent is built again.
+  - It is the host's choice. An agent cannot set it, a mob profile has no
+    such key, and a mobpack's deployment policy does not carry it.
+
+  See "Compaction settings" in `docs/concepts/configuration.mdx` and "The
+  notice that a compaction is near" in `docs/guides/memory.mdx`. (#3507)
 
 - `PersistentSessionService::session_summary(id)` answers what `list`
   answers for one session, read from that session's own entry of the
@@ -231,6 +285,78 @@ them.
 - Generated TLA `OperationSource` samples now include optional `realm_id`
   and `job_id` fields used by recovery helpers, preserving existing sample
   order and counts.
+
+- **Python and TypeScript SDKs: the `rkat-rpc` download is read in pieces,
+  from one archive shape, on a host that can run it.** When no `rkat-rpc` is
+  on `PATH`, an SDK downloads the release archive of its own version. Three
+  things change in that install; the pinned digests, the 256 MiB download cap
+  and the cache location do not.
+  - The download is written to a staging file beside the cache entry as it
+    arrives, with its sha256 taken on the way, and is never held whole in
+    memory. Before, Python held the whole archive (110 to 140 MB) and
+    TypeScript twice that at its peak. The archive is opened only after its
+    pinned digest matches, and the staging directory is removed whether the
+    install succeeds or not. A staging directory that cannot be removed
+    fails nothing: the SDK warns with its path, a verified binary stays
+    installed and a refusal stays the refusal it was.
+  - The archive must hold the one `rkat-rpc` binary at its root and nothing
+    else: one gzip member with one plain tar header, or a zip with one entry.
+    A second or nested member, a link, a pax or GNU long-name header, a
+    binary over 1 GiB, a byte the archive does not account for or a damaged
+    stream is refused, and nothing is installed (`BINARY_DOWNLOAD_FAILED` in
+    Python, `BINARY_DOWNLOAD_EXTRACT_FAILED` in TypeScript). Before, Python
+    took a binary it found in a directory of the archive and ignored other
+    members, and TypeScript unpacked every member with the host's `tar` (or
+    PowerShell on Windows). The TypeScript SDK now reads the archive itself,
+    so it installs on a host that has neither program. Every `rkat-rpc`
+    archive of 0.9.22 has the accepted shape: both readers were run over the
+    five. A download or a binary that cannot be written to its file (a full
+    disk) is reported as that, with the file
+    and the cause, and is not blamed on the archive or the connection
+    (`BINARY_DOWNLOAD_FAILED`; in TypeScript `BINARY_DOWNLOAD_EXTRACT_FAILED`
+    for the binary).
+  - On Linux the release binary needs glibc 2.31 or newer. On a musl host
+    such as Alpine, or with an older glibc, an SDK no longer downloads it:
+    it raises `UNSUPPORTED_PLATFORM` before any request and says what to do
+    (build `rkat-rpc` of the SDK's own version on that host with
+    `cargo install meerkat-rpc --version <version>`, or use an image with
+    glibc 2.31 or newer, then put the binary on `PATH` or name it in
+    `MEERKAT_BIN_PATH`). Before, the download succeeded and the binary
+    failed to start. A host whose C library cannot be told is not refused,
+    and an `rkat` on `PATH` is still used through its `rpc` subcommand. The
+    floor is the one the release holds its Linux binaries to
+    (`scripts/check-linux-release-binary-portability.sh`); a test fails when
+    the two differ.
+
+  A release now keeps an archive the SDKs refuse from being published. A
+  published archive is never replaced and an SDK package pins its digest, so
+  such an archive could never be installed by an SDK of its version. Each
+  release build job reads every archive it packs with the SDKs' own reader,
+  in the step that packs it and before the archive is attested or uploaded
+  (`scripts/check-release-archive-shape`), and fails on an extra member or an
+  extension header. Each publisher reads every archive again in the step
+  right before it uploads it, so an archive of another run (a prebuild's, or
+  an earlier run's in an asset recovery) is read by the run that publishes
+  it. The release's contract check holds that each of these reads can fail
+  its job: the read alone on its line, in a step that starts with
+  `set -euo pipefail`, with no `continue-on-error` on the step or the job.
+  A tag without a prebuild builds its binaries while its crates publish:
+  if a build job refuses an archive there, the crates of that version can
+  already be public, and the release guide says what an operator then has
+  and does. The jobs that can pack on a macOS runner pack through
+  `scripts/release-pack-archive`: plain ustar, and no AppleDouble member,
+  which the macOS tar writes beside a file that carries an extended
+  attribute. The digest stamp reads each `rkat-rpc` archive through the same
+  check, so a release cannot pin an archive an SDK would refuse. The two SDK
+  suites and the stamp's test reach one verdict on each archive of
+  `sdks/test-fixtures/release-archives` (three of them hold a binary longer
+  than the 64 KiB the readers take at a time), and the twenty archives 0.9.22
+  published pass the check. The SDK suites run on Linux in CI; the
+  workflow `sdk-installer-rows.yml` runs the installer rows on Windows and
+  macOS, and on macOS the release's packing over a file that carries an
+  extended attribute, on every pull request that touches the installers. The
+  deploying guide's container example and the quickstart's manual download
+  now check the archive before unpacking it and take only its one binary.
 
 - Canonical TLC exclusivity checks evaluate proved guard prefixes before
   unrelated bindings and order independent inputs by first guard use. The
@@ -348,6 +474,25 @@ them.
   receipts. Distinct variant markers prevent TLC comparison errors without
   dropping samples; Rust kernels and stored formats are unchanged.
 
+- A member seated under another member's session is reloaded and retired
+  when its own registration needs a durability reload. Such a member (one
+  spawned from another member's session, as that member's spawn tools do)
+  reports to the session it is seated under: its member operation stands in
+  that session's registry, not in its own. Once a commit of its own session
+  had failed, `MobHandle::reload_member_registration` answered an internal
+  error (`durability-reload disposal failed for <session>: ...
+  ReloadRequired preservation request did not match exact durable operation
+  <id>`), a retirement answered `MemberRetirementStuck` at
+  `retire-runtime-quiesce` with the same cause, and the member could be
+  neither served nor removed until the process was restarted, on any store:
+  the reload and the retirement asked the member's own registration to keep
+  an operation that only the other session's registry holds. They now send
+  no preservation request for such a member and leave its binding with the
+  session it reports to, where the operation stands untouched. The reload
+  builds the member again on the same session, and its work reports to that
+  session as before. A member bound under its own session is reloaded and
+  retired as before. 0.9.22 has this defect.
+
 - A run no longer fails when the model asks `tool_catalog_load` for a tool
   that its source brought while the model was writing that answer. The load
   reads the tool sources as they stand at the call, and a session backs the
@@ -371,6 +516,12 @@ them.
   (`meerkat-core`); an owner that keeps no such catalog answers `None`, and
   the load judges as before. The stock MCP adapter changes its tool list only
   at a boundary, so MCP tools did not meet this.
+
+- The public `meerkat-machine-kernels` `test-oracle` feature now evaluates
+  `MobMachine::RevokeHost` instead of reporting an unknown helper, as it did
+  in 0.9.22. The oracle follows the existing production guard: pending or
+  resolved kickoff custody for the host blocks revocation, regardless of
+  binding generation.
 
 - WorkGraph waits: at a wait's deadline, a holder that its claim names by
   the session owner key of a mob member's session is woken as that member,
@@ -655,6 +806,17 @@ them.
   the other source's tool as usual.
 
 ### Upgrade notes
+
+- Hosts that state `[compaction] near_notice` and later go back to 0.9.22.
+  A 0.9.22 process ignores the key: its sessions are told again when a
+  compaction is near. A configuration patch it makes (`rkat config patch`,
+  `config/patch`, `PATCH /config`, the MCP tool's patch) keeps the key in
+  the document, because a patch edits the document as stored. A
+  whole-document write it makes (`rkat config set`, `config/set`,
+  `PUT /config`) writes the document back without the key. After returning
+  to this release, read the realm's configuration and state the key again
+  if it is gone. Nothing a session stores depends on the key, so sessions
+  resume either way.
 
 - Rolling back with `xhigh` on Gemini 4 Hydrogen. A session, a mob profile
   or a member spec that holds `gemini-4-hydrogen` with `reasoning_effort`

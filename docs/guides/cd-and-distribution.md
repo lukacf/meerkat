@@ -402,9 +402,10 @@ check's list in the change that adds it:
   takes only the options that leave it this repository's tree at the
   workflow's own commit;
 - a publisher's job keys are the ones the check names (no container, service,
-  matrix or job-level `env`), its `runs-on` is the one label of an Ubuntu
-  image GitHub hosts, and the names under the workflow's own `env`, which
-  every job's environment holds, are the ones the check names;
+  matrix or job-level `env`), its `runs-on` is the one label that is there
+  (`ubuntu-24.04`, an Ubuntu image GitHub hosts; `ubuntu-latest` is another
+  image after each move), and the names under the workflow's own `env`,
+  which every job's environment holds, are the ones the check names;
 - a publisher's steps before its read and after its upload are the ones the
   check holds by name: a step before the read runs in the tree and the
   environment the read runs in, and a step after the upload runs with a

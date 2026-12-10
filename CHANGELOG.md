@@ -411,8 +411,9 @@ them.
   file reaches a release through the release action or the semver
   baseline's upload alone, that a publisher's read runs this repository's
   check from the job's one checkout under no `BASH_ENV` or `PYTHON*`
-  variable, in a job whose `runs-on` is the label of an Ubuntu image GitHub
-  hosts and that sets no container, and on the runner's own search path,
+  variable, in a job whose `runs-on` is the one label the check holds (an
+  Ubuntu image GitHub hosts) and that sets no container, and on the
+  runner's own search path,
   that a publisher's steps
   before its read are the ones the check holds by name, and that no
   archive is written again after its read by `tar` in any spelling or by

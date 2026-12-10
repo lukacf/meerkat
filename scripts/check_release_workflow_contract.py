@@ -5505,10 +5505,12 @@ PUBLISHER_JOB_KEYS = (
     "outputs",
 )
 PUBLISHER_JOB_KEYS_RULED_ELSEWHERE = ("continue-on-error", "defaults")
-# The label a publisher runs under: that of an Ubuntu image GitHub hosts,
-# whose `python3` the read runs. The check reads the label, not the runners
-# the repository has registered.
-PUBLISHER_RUNNER = re.compile(r"ubuntu-(?:latest|[0-9]+\.[0-9]+)")
+# The label a publisher runs under: the one that is there, that of an Ubuntu
+# image GitHub hosts, whose `python3` the read runs. `ubuntu-latest` is
+# another image after each move, so a publisher moved to another image
+# changes this label in the same change. The check reads the label, not the
+# runners the repository has registered.
+PUBLISHER_RUNNER = "ubuntu-24.04"
 # The names under the workflow's own `env`: each is in the environment of
 # every job, the publishers' reads included, so a name added there is added
 # here in the change that adds it.
@@ -5785,11 +5787,14 @@ def _publisher_job_faults(text: str, job: str) -> list[str]:
             f"{', '.join(f'`{key}`' for key in PUBLISHER_JOB_KEYS)}: a container, a service, a matrix or a job-level "
             "`env` changes what its read of the archives runs or runs in"
         )
-    runner = fields.get("runs-on", "")
-    if not PUBLISHER_RUNNER.fullmatch(runner):
+    # The label as YAML reads it: without a comment after it and without
+    # quotes around it.
+    runner = re.split(r"\s+#", fields.get("runs-on", ""), maxsplit=1)[0].strip().strip("'\"")
+    if runner != PUBLISHER_RUNNER:
         faults.append(
             f"job `{job}` runs on `{runner}`; a publisher's read of the archives runs on an Ubuntu image GitHub "
-            "hosts (`ubuntu-<version>`), with that image's `python3`"
+            f"hosts, under the one label the check holds (`runs-on: {PUBLISHER_RUNNER}`), with that image's "
+            "`python3`; a publisher moved to another image changes `PUBLISHER_RUNNER` in the same change"
         )
     return faults
 
@@ -6021,7 +6026,8 @@ def check_archive_shape(text: str) -> list[str]:
     Where a list of what to refuse kept growing, the check holds a list of
     what is there. A publisher's job keys are the ones it names
     (PUBLISHER_JOB_KEYS: no container, service, matrix or job-level `env`),
-    and its `runs-on` is the one label of an Ubuntu image GitHub hosts. The
+    and its `runs-on` is the one label that is there, that of an Ubuntu
+    image GitHub hosts (PUBLISHER_RUNNER), read as YAML reads it. The
     names under the workflow's own `env`, which every job's environment
     holds, are the ones it names (WORKFLOW_ENV_NAMES). A publisher's steps
     before its read and after its upload are the ones it holds by name, in

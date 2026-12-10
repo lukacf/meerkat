@@ -72,8 +72,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   Taken off: a first rebuild that fails after its seat
   (`compact_member_rebuild_failed` at stage `floor_install`) has the member
   seated once more on the same session without the threshold, or, where the
-  same-session step does not serve the member, retires it so that its next
-  wake seats it without the threshold; and a maintenance turn that is
+  same-session step does not serve the member, retires it and seats it
+  again at once without the threshold; and a maintenance turn that is
   refused for certain at its admission is followed by the restoring
   rebuild, so that the call answers `compact_member_admission_failed` at
   stage `profile_restored` (through 0.9.22: stage `dispatch`, with nothing
@@ -98,6 +98,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   the member: its generation advances, a run it has in flight is ended as a
   respawn ends it, and for an agent the host's configuration declares the
   host's `customize_build` is asked for that seat.
+  One case leaves a member without a seat: a member the same-session step
+  does not serve, retired to take the threshold off, whose seat after the
+  retire the host refuses to compose. It holds no seat until its next
+  delivery; a session kept in a store reads archived for that time, and a
+  gateway restart in it ends the mobs the session owns, as a restart
+  between the retire and the wake of any rebuild of such a member does
+  (read from the source; not run). The threshold is off, the answer is the
+  plain failure and the gateway logs a warning.
   Not changed: a gateway that stops while the threshold is on the seat
   leaves it there with no record, and nothing at a start takes it off; no
   RPC method reads whether a seat carries the threshold, or how an

@@ -268,16 +268,70 @@ fn resident(mib: u64) -> impl FnOnce() -> Option<u64> {
     move || Some(mib * MIB)
 }
 
-/// RETURNED AGAIN WHEN IT GREW BACK. The sessions rest, but the work a burst
-/// left behind touches returned memory again. A later look of the same idle
-/// stretch returns memory once the resident memory is 64 MiB or more above
-/// what the last return left, and not for less.
+/// RETURNED AGAIN WHEN IT GREW BACK FAR ENOUGH. The sessions rest, but the
+/// work a burst left behind touches returned memory again. A later look of
+/// the same idle stretch returns memory once the resident memory has grown,
+/// since the last return, by an eighth of what that return left. What a
+/// large process touches again while it rests stays under that: a gateway
+/// that a return left at 1,912 MiB touched 95 MiB again within a minute at
+/// rest, and 394 MiB or more while it worked.
 #[test]
-fn memory_that_grew_back_is_returned_again_in_the_same_idle_stretch() {
-    assert_eq!(REGROWTH_BYTES, 64 * MIB);
+fn memory_that_grew_back_by_an_eighth_is_returned_again_in_the_same_idle_stretch() {
+    assert_eq!(REGROWTH_SHARE, 8);
     let mut tracker = IdleTracker::new();
     let sessions = || look([("alpha", standing(1, 7))]);
 
+    assert_eq!(
+        tracker.observe_with(sessions(), secs(60), resident(3_055)),
+        IdleDecision::Wait
+    );
+    assert_eq!(
+        tracker.observe_with(sessions(), secs(120), resident(3_055)),
+        IdleDecision::ReturnMemory
+    );
+    tracker.returned(Some(1_912 * MIB));
+
+    assert_eq!(
+        tracker.observe_with(sessions(), secs(180), resident(1_912 + 95)),
+        IdleDecision::Wait,
+        "95 MiB grew back: the process at rest"
+    );
+    assert_eq!(
+        tracker.observe_with(sessions(), secs(86_400), resident(1_912 + 95)),
+        IdleDecision::Wait,
+        "a process at rest is not asked again, however long it rests"
+    );
+    assert_eq!(
+        tracker.observe_with(sessions(), secs(86_460), resident(1_912 + 238)),
+        IdleDecision::Wait,
+        "238 MiB grew back, one under an eighth of 1,912 MiB"
+    );
+    assert_eq!(
+        tracker.observe_with(sessions(), secs(86_520), resident(1_912 + 239)),
+        IdleDecision::ReturnMemory,
+        "an eighth grew back"
+    );
+    tracker.returned(Some(1_920 * MIB));
+    assert_eq!(
+        tracker.observe_with(sessions(), secs(86_580), resident(1_920 + 394)),
+        IdleDecision::ReturnMemory,
+        "394 MiB grew back: the process at work"
+    );
+    tracker.returned(Some(1_920 * MIB));
+    assert_eq!(
+        tracker.observe_with(sessions(), secs(86_640), resident(1_912 + 239)),
+        IdleDecision::Wait,
+        "231 MiB above the 1,920 MiB that the last return left"
+    );
+}
+
+/// WHAT GREW BACK IS MEASURED FROM WHAT THE LAST RETURN LEFT, not from the
+/// look before: growth that stays under the threshold from one look to the
+/// next adds up over the looks of the idle stretch.
+#[test]
+fn memory_that_grows_back_slowly_adds_up_over_the_looks_of_the_stretch() {
+    let mut tracker = IdleTracker::new();
+    let sessions = || look([("alpha", standing(1, 7))]);
     assert_eq!(
         tracker.observe_with(sessions(), secs(60), resident(3_000)),
         IdleDecision::Wait
@@ -288,27 +342,58 @@ fn memory_that_grew_back_is_returned_again_in_the_same_idle_stretch() {
     );
     tracker.returned(Some(2_000 * MIB));
 
+    for (at, level) in [(180, 2_090), (240, 2_170), (300, 2_249)] {
+        assert_eq!(
+            tracker.observe_with(sessions(), secs(at), resident(level)),
+            IdleDecision::Wait,
+            "{} MiB above what the return left",
+            level - 2_000
+        );
+    }
     assert_eq!(
-        tracker.observe_with(sessions(), secs(180), resident(2_063)),
-        IdleDecision::Wait,
-        "63 MiB grew back"
-    );
-    assert_eq!(
-        tracker.observe_with(sessions(), secs(240), resident(2_064)),
+        tracker.observe_with(sessions(), secs(360), resident(2_250)),
         IdleDecision::ReturnMemory,
-        "64 MiB grew back"
+        "250 MiB above what the return left: an eighth of 2,000 MiB"
     );
-    tracker.returned(Some(2_010 * MIB));
-    assert_eq!(
-        tracker.observe_with(sessions(), secs(300), resident(2_064)),
-        IdleDecision::Wait,
-        "54 MiB above what the second return left"
-    );
-    assert_eq!(
-        tracker.observe_with(sessions(), secs(86_400), resident(2_010)),
-        IdleDecision::Wait,
-        "a process at rest is not asked again"
-    );
+}
+
+/// A SMALL PROCESS KEEPS A FLOOR OF 64 MIB. Below 512 MiB an eighth of what
+/// a return left is less than that, and a return of a few MiB is not worth
+/// a call. Above 512 MiB the eighth decides.
+#[test]
+fn memory_that_grew_back_is_returned_again_from_64_mib_in_a_small_process() {
+    assert_eq!(REGROWTH_FLOOR_BYTES, 64 * MIB);
+    let sessions = || look([("alpha", standing(1, 7))]);
+    // What the return left, what grew back, whether memory is returned again.
+    for (left, grown, again) in [
+        (208, 63, false),
+        (208, 64, true),
+        (512, 63, false),
+        (512, 64, true),
+        (520, 64, false),
+        (520, 65, true),
+    ] {
+        let mut tracker = IdleTracker::new();
+        assert_eq!(
+            tracker.observe_with(sessions(), secs(60), resident(left + 100)),
+            IdleDecision::Wait
+        );
+        assert_eq!(
+            tracker.observe_with(sessions(), secs(120), resident(left + 100)),
+            IdleDecision::ReturnMemory
+        );
+        tracker.returned(Some(left * MIB));
+        let expected = if again {
+            IdleDecision::ReturnMemory
+        } else {
+            IdleDecision::Wait
+        };
+        assert_eq!(
+            tracker.observe_with(sessions(), secs(180), resident(left + grown)),
+            expected,
+            "{grown} MiB grew back above {left} MiB"
+        );
+    }
 }
 
 /// MEMORY THAT GREW BACK WAITS OUT THE MINUTE TOO. With looks ten seconds
@@ -523,7 +608,7 @@ async fn the_task_returns_memory_once_per_idle_stretch() {
 
 /// CALLED AGAIN WHEN THE MEMORY GREW BACK. The sessions rest, the process's
 /// own work touches returned memory again: the task returns it at the next
-/// look, and stops when nothing more grows.
+/// look, and is not called for the little that a process at rest touches.
 #[tokio::test(start_paused = true)]
 async fn the_task_returns_memory_again_when_it_grew_back_while_the_sessions_rest() {
     let memory = Arc::new(CountingMemory::default());
@@ -553,8 +638,9 @@ async fn the_task_returns_memory_again_when_it_grew_back_while_the_sessions_rest
     );
     assert_eq!(memory.resident.load(Ordering::SeqCst), 1_500 * MIB);
 
-    // 63 MiB more is not worth a call, however long it stands.
-    memory.resident.store(1_563 * MIB, Ordering::SeqCst);
+    // At rest the process touches 95 MiB again. That is under an eighth of
+    // the 1,500 MiB the return left: not worth a call, however long it stands.
+    memory.resident.store(1_595 * MIB, Ordering::SeqCst);
     tokio::time::sleep(secs(3_600)).await;
     assert_eq!(
         memory.calls.load(Ordering::SeqCst),

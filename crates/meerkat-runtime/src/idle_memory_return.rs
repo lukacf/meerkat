@@ -84,9 +84,23 @@ pub(crate) const MIN_RETURN_SPACING: Duration = Duration::from_mins(1);
 const NOTABLE_RETURN_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Within one idle stretch memory is returned again once the resident
-/// memory of the process has grown by at least this much since the last
-/// return: the process's own work after a burst touched it again.
-const REGROWTH_BYTES: u64 = NOTABLE_RETURN_BYTES;
+/// memory of the process has grown back far enough since the last return:
+/// the process's own work after a burst touched it again. Far enough is
+/// this share of what the last return left resident: an eighth.
+const REGROWTH_SHARE: u64 = 8;
+
+/// And it is never less than this, whatever the size of the process: a
+/// return of a few MiB is not worth a call.
+const REGROWTH_FLOOR_BYTES: u64 = NOTABLE_RETURN_BYTES;
+
+/// How far the resident memory of the process must have grown above
+/// `resident_after_return`, what the last return left, for memory to be
+/// returned again in the same idle stretch.
+fn regrowth_threshold(resident_after_return: u64) -> u64 {
+    // The rows come first: this is still the floor for every size.
+    let _an_eighth = resident_after_return / REGROWTH_SHARE;
+    REGROWTH_FLOOR_BYTES
+}
 
 /// How long after its start the task says that it is on, whatever its
 /// period (sooner, with a period shorter than this). A host installs its log
@@ -172,8 +186,8 @@ impl<K: Eq + Hash> IdleTracker<K> {
     ///
     /// An idle look answers [`IdleDecision::ReturnMemory`] when the return is
     /// armed, and, later in the same idle stretch, when the resident memory
-    /// of the process has grown by [`REGROWTH_BYTES`] or more since the last
-    /// return. `resident` reads that memory; it is asked only at an idle
+    /// of the process has grown by [`regrowth_threshold`] or more since the
+    /// last return. `resident` reads that memory; it is asked only at an idle
     /// look after a return, and a process whose resident memory cannot be
     /// read (`None`, there or at the return) is asked once per idle stretch.
     /// Either way the last return must be at least [`MIN_RETURN_SPACING`]
@@ -226,12 +240,12 @@ impl<K: Eq + Hash> IdleTracker<K> {
         self.resident_after_return = resident;
     }
 
-    /// Whether `resident` is [`REGROWTH_BYTES`] or more above what the last
-    /// return left.
+    /// Whether `resident` is [`regrowth_threshold`] or more above what the
+    /// last return left.
     fn grown_back(&self, resident: Option<u64>) -> bool {
         resident
             .zip(self.resident_after_return)
-            .is_some_and(|(now, then)| now.saturating_sub(then) >= REGROWTH_BYTES)
+            .is_some_and(|(now, then)| now.saturating_sub(then) >= regrowth_threshold(then))
     }
 }
 

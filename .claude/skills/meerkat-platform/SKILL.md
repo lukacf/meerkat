@@ -7,6 +7,8 @@ description: "Build on the Meerkat agent platform (0.9 line). Covers every shipp
 
 Meerkat (`rkat`) is a library-first agent runtime exposed through multiple surfaces. One execution pipeline, realm-scoped state, runtime-backed semantics by default. This guide is task-oriented; deeper schemas live under `references/`.
 
+For team creation or roster updates, use the [team provisioning skill](https://github.com/lukacf/meerkat/blob/main/.claude/skills/meerkat-team-provisioning/SKILL.md): preview the changes, apply with the current spec digest, then check effective state and Console placement.
+
 ## Where to find details
 
 This guide is an overview. The reference documents below carry the detail; read the matching one before answering a detailed question. On a help surface (`rkat help`, JSON-RPC `help/ask`, REST `POST /help`, MCP `meerkat_help`), read a reference with the `skill_read_resource` tool, passing this skill's `source_uuid` and `skill_name` and the reference path as `path`; `skill_list_resources` lists them.

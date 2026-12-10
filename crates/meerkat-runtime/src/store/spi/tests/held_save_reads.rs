@@ -11,15 +11,18 @@ use meerkat_core::lifecycle::RunId;
 use meerkat_core::types::{Message, UserMessage};
 
 use super::*;
+use crate::store::recovery_obligation::scan_contract;
 use crate::store::{
     PreparedWholeBlobProvisionalTail, SerializedSessionSnapshot, WholeBlobStoreAuthority,
 };
 
 /// How long a read may take before a row calls it a wait. The rows run on a
-/// paused clock, so a read that answers takes none of it.
+/// paused clock, which moves only while every task waits: a read that
+/// answers at once takes none of it.
 const AT_ONCE: Duration = Duration::from_secs(1);
 
-/// What a read that did not answer within [`AT_ONCE`] is recorded as.
+/// What a read that waited is recorded as: one that did not answer within
+/// [`AT_ONCE`], and one that answered only after the paused clock had moved.
 const WAITED: &str = "WAITED";
 
 /// The store reads that answer the committed state without waiting for a
@@ -41,11 +44,17 @@ pub(super) async fn open_shared(host: &Arc<TestHost>) -> (Arc<SpiRealm>, Arc<Spi
 }
 
 /// What one store read answered, as text: [`WAITED`] when it did not answer
-/// within [`AT_ONCE`].
+/// within [`AT_ONCE`], or answered only after the paused clock had moved (it
+/// waited for part of that time).
 async fn told<T: std::fmt::Debug>(
     read: impl std::future::Future<Output = Result<T, RuntimeStoreError>>,
 ) -> String {
-    match tokio::time::timeout(AT_ONCE, read).await {
+    let started = tokio::time::Instant::now();
+    let answer = tokio::time::timeout(AT_ONCE, read).await;
+    if tokio::time::Instant::now() != started {
+        return WAITED.to_string();
+    }
+    match answer {
         Ok(Ok(value)) => format!("{value:?}"),
         Ok(Err(error)) => format!("refused: {error:?}"),
         Err(_) => WAITED.to_string(),
@@ -172,12 +181,33 @@ pub(super) fn release_commits(host: &TestHost, gate: &tokio::sync::Notify) {
     gate.notify_one();
 }
 
-/// Wait until the host has one more commit than `sent`: the save's batch is
-/// with the host, held at its gate.
-pub(super) async fn until_the_batch_is_with_the_host(host: &TestHost, sent: u64) {
+/// Wait until the host has one more commit than `sent`: the batch of `save`
+/// is with the host, held at its gate. A save that ended before its batch
+/// reached the host fails the row with its outcome.
+pub(super) async fn until_the_batch_is_with_the_host<T: std::fmt::Debug>(
+    host: &TestHost,
+    sent: u64,
+    save: &mut tokio::task::JoinHandle<Result<T, RuntimeStoreError>>,
+) {
     while host.commits_started.load(Ordering::Acquire) == sent {
+        if save.is_finished() {
+            let outcome = save.await;
+            panic!("the save ended before its batch reached the host: {outcome:?}");
+        }
         tokio::task::yield_now().await;
     }
+}
+
+/// Start `save` on a task of its own, and wait until its batch is with the
+/// host.
+pub(super) async fn start_save<T: std::fmt::Debug + Send + 'static>(
+    host: &TestHost,
+    save: impl std::future::Future<Output = Result<T, RuntimeStoreError>> + Send + 'static,
+) -> tokio::task::JoinHandle<Result<T, RuntimeStoreError>> {
+    let sent = host.commits_started.load(Ordering::Acquire);
+    let mut save = tokio::spawn(save);
+    until_the_batch_is_with_the_host(host, sent, &mut save).await;
+    save
 }
 
 /// Start a save that replaces the session's committed document with
@@ -188,14 +218,114 @@ pub(super) async fn start_document_commit(
     runtime_id: &LogicalRuntimeId,
     session: &meerkat_core::Session,
 ) -> tokio::task::JoinHandle<Result<(), RuntimeStoreError>> {
+    let store = Arc::clone(store);
+    let runtime_id = runtime_id.clone();
+    let snapshot = snapshot_of(session);
+    start_save(host, async move {
+        store.commit_session_snapshot(&runtime_id, snapshot).await
+    })
+    .await
+}
+
+/// The reads of the list that answer the committed document: the six a save
+/// of a new document changes once it landed.
+const DOCUMENT_READS: [&str; 6] = [
+    "load_committed_whole_blob_bytes",
+    "load_committed_whole_blob_snapshot",
+    "load_runtime_session_catalog_entry",
+    "load_session_boundary_authority",
+    "load_session_resume_observation",
+    "load_whole_blob_store_authority",
+];
+
+/// The reads of the list that answer the runtime's lifecycle: the four a
+/// lifecycle commit changes once it landed (the catalog entry carries the
+/// runtime's state, and the resume observation carries both).
+const LIFECYCLE_READS: [&str; 4] = [
+    "load_machine_lifecycle_record",
+    "load_runtime_session_catalog_entry",
+    "load_session_resume_observation",
+    "observe_machine_lifecycle",
+];
+
+/// The next process over `host`. This process ends first: its store and its
+/// realm are gone, its lease is over, and a batch or an answer the host
+/// still held never arrives (the row has aborted the caller of that save).
+async fn the_next_process(
+    host: &Arc<TestHost>,
+    realm: Arc<SpiRealm>,
+    store: Arc<SpiRuntimeStore>,
+) -> Arc<SpiRuntimeStore> {
+    drop(store);
+    drop(realm);
+    host.expire_lease();
+    *host.commit_gate.lock().unwrap() = None;
+    open_shared(host).await.1
+}
+
+/// What the next process over `host` reads for the session
+/// ([`the_next_process`]).
+async fn read_by_the_next_process(
+    host: &Arc<TestHost>,
+    realm: Arc<SpiRealm>,
+    store: Arc<SpiRuntimeStore>,
+    runtime_id: &LogicalRuntimeId,
+) -> BTreeMap<&'static str, String> {
+    let restarted = the_next_process(host, realm, store).await;
+    committed_reads(&restarted, runtime_id).await
+}
+
+/// How many messages the session's committed document holds, as `store`
+/// reads it.
+async fn committed_messages(store: &SpiRuntimeStore, runtime_id: &LogicalRuntimeId) -> usize {
+    store
+        .load_committed_whole_blob_snapshot(runtime_id)
+        .await
+        .expect("the committed document")
+        .expect("a committed document")
+        .session()
+        .messages()
+        .len()
+}
+
+/// Make the host apply the batch of the next save and keep its answer: the
+/// first attempt passes the gate, is applied and answers that its outcome is
+/// unknown; the read of the head that would settle it fails once; and the
+/// retry waits at the gate. Answers the gate.
+fn apply_and_keep_the_answer(host: &TestHost) -> Arc<tokio::sync::Notify> {
+    let gate = hold_commits(host);
+    gate.notify_one();
+    let mut faults = host.faults.lock().unwrap();
+    faults.indeterminate_after_apply = 1;
+    faults.load_head_unavailable = 1;
+    gate
+}
+
+/// Start a save that replaces the session's committed document with
+/// `session` on a host prepared by [`apply_and_keep_the_answer`], and wait
+/// until the host has applied its batch and keeps the answer of the retry.
+/// The retry follows a pause of the settle, so the paused clock has to move:
+/// the wait sleeps.
+async fn start_applied_document_commit(
+    host: &TestHost,
+    store: &Arc<SpiRuntimeStore>,
+    runtime_id: &LogicalRuntimeId,
+    session: &meerkat_core::Session,
+) -> tokio::task::JoinHandle<Result<(), RuntimeStoreError>> {
     let sent = host.commits_started.load(Ordering::Acquire);
-    let save = {
+    let mut save = {
         let store = Arc::clone(store);
         let runtime_id = runtime_id.clone();
         let snapshot = snapshot_of(session);
         tokio::spawn(async move { store.commit_session_snapshot(&runtime_id, snapshot).await })
     };
-    until_the_batch_is_with_the_host(host, sent).await;
+    while host.commits_started.load(Ordering::Acquire) < sent + 2 {
+        if save.is_finished() {
+            let outcome = (&mut save).await;
+            panic!("the save ended before the host kept its answer: {outcome:?}");
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     save
 }
 
@@ -232,7 +362,6 @@ async fn a_read_of_a_session_whose_round_commit_the_host_holds_answers_the_commi
     let first_round = told(store.load_whole_blob_provisional_tail(&runtime_id)).await;
 
     let gate = hold_commits(&host);
-    let sent = host.commits_started.load(Ordering::Acquire);
     session.push(Message::User(UserMessage::text("the run's second round")));
     let save = {
         let store = Arc::clone(&store);
@@ -240,13 +369,13 @@ async fn a_read_of_a_session_whose_round_commit_the_host_holds_answers_the_commi
         let prepared =
             PreparedWholeBlobProvisionalTail::prepare_from_session(base, run_id, 2, &session)
                 .unwrap();
-        tokio::spawn(async move {
+        start_save(&host, async move {
             store
                 .write_prepared_whole_blob_provisional_tail(&runtime_id, prepared)
                 .await
         })
+        .await
     };
-    until_the_batch_is_with_the_host(&host, sent).await;
 
     let during = committed_reads(&store, &runtime_id).await;
     assert!(!save.is_finished(), "the host still holds the save's batch");
@@ -317,22 +446,15 @@ async fn a_read_of_a_session_whose_document_commit_the_host_holds_answers_the_co
     assert_eq!(waited(&after), Vec::<&str>::new());
     assert_eq!(
         differing(&after, &before),
-        vec![
-            "load_committed_whole_blob_bytes",
-            "load_committed_whole_blob_snapshot",
-            "load_runtime_session_catalog_entry",
-            "load_session_boundary_authority",
-            "load_session_resume_observation",
-            "load_whole_blob_store_authority",
-        ],
+        DOCUMENT_READS.to_vec(),
         "the new document shows once its batch landed"
     );
 }
 
-// A reader behind a store-wide read. A listing over every session waits for
-// the store's gate while a save is with the host. A read of the session
-// being saved still answers the committed state at once: it does not queue
-// behind the listing either.
+// A reader behind a store-wide read. A listing of every session waits for
+// the store's gate whole while a save is with the host, and a call that
+// takes the gate after it queues behind it. A read of the session being
+// saved still answers the committed state at once: it takes no gate.
 #[tokio::test(start_paused = true)]
 async fn a_read_of_a_session_whose_save_the_host_holds_does_not_queue_behind_a_listing() {
     let host = Arc::new(TestHost::new());
@@ -345,15 +467,30 @@ async fn a_read_of_a_session_whose_save_the_host_holds_does_not_queue_behind_a_l
     let save = start_document_commit(&host, &store, &runtime_id, &session).await;
     let listing = {
         let store = Arc::clone(&store);
-        tokio::spawn(async move { store.list_runtime_delivery_authorities().await })
+        tokio::spawn(async move {
+            store
+                .list_runtime_session_catalog_entries(meerkat_core::SessionFilter::default())
+                .await
+        })
     };
-    for _ in 0..8 {
+    // The listing is in the gate's queue: the store's record names it as the
+    // call that waits to have the gate whole.
+    let mut yields = 0;
+    while store.whole_gate_calls_for_test().1 != Some("list_runtime_session_catalog_entries") {
+        assert!(
+            yields < 10_000 && !listing.is_finished(),
+            "the listing waits for the gate whole behind the save"
+        );
+        yields += 1;
         tokio::task::yield_now().await;
     }
-    assert!(!listing.is_finished(), "the listing waits for the save");
 
     let during = committed_reads(&store, &runtime_id).await;
     assert!(!save.is_finished(), "the host still holds the save's batch");
+    assert!(
+        !listing.is_finished(),
+        "the listing still waits for the save"
+    );
     assert_eq!(
         waited(&during),
         Vec::<&str>::new(),
@@ -429,15 +566,9 @@ async fn what_a_read_was_told_during_a_held_save_is_on_the_host_after_the_proces
         "these reads of the session waited for its save"
     );
 
-    // The process ends here: the caller of the save is gone, and so are the
-    // store and the realm. The batch stays held and never lands.
+    // The process ends here, with the batch still held: it never lands.
     save.abort();
-    drop(store);
-    drop(realm);
-    host.expire_lease();
-    *host.commit_gate.lock().unwrap() = None;
-    let (_realm, restarted) = open_shared(&host).await;
-    let on_the_host = committed_reads(&restarted, &runtime_id).await;
+    let on_the_host = read_by_the_next_process(&host, realm, store, &runtime_id).await;
     assert_eq!(
         differing(&on_the_host, &during),
         Vec::<&str>::new(),
@@ -641,390 +772,533 @@ async fn a_read_of_a_session_whose_body_left_memory_answers_as_before() {
 }
 
 // ---------------------------------------------------------------------
-// The rows below name the committed view itself: where it is, where it is
-// not, and what a session without one answers.
+// A session nobody read between two of its saves, saves of other kinds, and
+// a realm lost during a save.
 
-// A session without a view, while its save is with the host. The view is
-// taken out after the save's batch reached the host. Every read of the list
-// then waits for the batch, as it did before there was a view, and answers
-// what the save committed once it landed: the answers a restart reads from
-// the host. The adopted batch published the view again.
+// No read between two saves. A run's saves follow each other with no read
+// in between, so what a reader is told during a save cannot depend on an
+// earlier read of the session. A reader is told the base; a save lands and
+// nothing reads the session; its next save is with the host. The reads
+// answer at once what the save that landed committed: not the base, and
+// exactly what the host holds, as the next process over it reads.
 #[tokio::test(start_paused = true)]
-async fn a_session_without_a_committed_view_is_read_under_its_lock_as_before() {
+async fn a_read_during_a_save_answers_the_save_that_landed_before_it_with_no_read_in_between() {
     let host = Arc::new(TestHost::new());
     let (realm, store) = open_shared(&host).await;
     let (mut session, runtime_id, _base) = committed_session(&store).await;
+    let at_the_base = committed_reads(&store, &runtime_id).await;
+
+    session.push(Message::User(UserMessage::text("the save that lands")));
+    store
+        .commit_session_snapshot(&runtime_id, snapshot_of(&session))
+        .await
+        .expect("the first save lands");
+    // Nothing reads the session here.
+    let _gate = hold_commits(&host);
+    session.push(Message::User(UserMessage::text("the save the host holds")));
+    let save = start_document_commit(&host, &store, &runtime_id, &session).await;
+
+    let during = committed_reads(&store, &runtime_id).await;
+    assert_eq!(
+        waited(&during),
+        Vec::<&str>::new(),
+        "these reads of the session waited for its save"
+    );
+    assert_eq!(
+        differing(&during, &at_the_base),
+        DOCUMENT_READS.to_vec(),
+        "the reads answer the document of the save that landed, not the base"
+    );
+    save.abort();
+    let on_the_host = read_by_the_next_process(&host, realm, store, &runtime_id).await;
+    assert_eq!(
+        differing(&on_the_host, &during),
+        Vec::<&str>::new(),
+        "the host does not hold what these reads told the reader during the save"
+    );
+}
+
+// The same for the reads that answer the runtime's lifecycle: the save that
+// lands is a lifecycle commit (the runtime retires), nothing reads the
+// session, and its next save is with the host.
+#[tokio::test(start_paused = true)]
+async fn a_read_during_a_save_answers_the_lifecycle_commit_that_landed_before_it() {
+    let host = Arc::new(TestHost::new());
+    let (realm, store) = open_shared(&host).await;
+    let (mut session, runtime_id, _base) = committed_session(&store).await;
+    let at_the_base = committed_reads(&store, &runtime_id).await;
+
+    store
+        .commit_machine_lifecycle(
+            &runtime_id,
+            scan_contract::ended_lifecycle(RuntimeState::Retired),
+            &[],
+        )
+        .await
+        .expect("the lifecycle commit lands");
+    // Nothing reads the session here.
+    let _gate = hold_commits(&host);
+    session.push(Message::User(UserMessage::text("the save the host holds")));
+    let save = start_document_commit(&host, &store, &runtime_id, &session).await;
+
+    let during = committed_reads(&store, &runtime_id).await;
+    assert_eq!(
+        waited(&during),
+        Vec::<&str>::new(),
+        "these reads of the session waited for its save"
+    );
+    assert_eq!(
+        differing(&during, &at_the_base),
+        LIFECYCLE_READS.to_vec(),
+        "the reads answer the lifecycle that landed, not the base"
+    );
+    save.abort();
+    let on_the_host = read_by_the_next_process(&host, realm, store, &runtime_id).await;
+    assert_eq!(
+        differing(&on_the_host, &during),
+        Vec::<&str>::new(),
+        "the host does not hold what these reads told the reader during the save"
+    );
+}
+
+// A lifecycle commit the host holds. The runtime retires, and the batch of
+// that commit is with the host. The reads that answer the lifecycle (its
+// record, its observation, the catalog entry, which carries the runtime's
+// state, and the resume observation, which carries both) answer the
+// lifecycle before it, at once; the retired one shows in the four once the
+// batch landed, and not before.
+#[tokio::test(start_paused = true)]
+async fn a_read_of_a_session_whose_lifecycle_commit_the_host_holds_answers_the_one_before_it() {
+    let host = Arc::new(TestHost::new());
+    let (_realm, store) = open_shared(&host).await;
+    let (_session, runtime_id, _base) = committed_session(&store).await;
     let before = committed_reads(&store, &runtime_id).await;
-    assert!(store.has_committed_session_for_test(&runtime_id));
+    assert_eq!(waited(&before), Vec::<&str>::new(), "no save is in flight");
+
+    let gate = hold_commits(&host);
+    let save = {
+        let store = Arc::clone(&store);
+        let runtime_id = runtime_id.clone();
+        start_save(&host, async move {
+            store
+                .commit_machine_lifecycle(
+                    &runtime_id,
+                    scan_contract::ended_lifecycle(RuntimeState::Retired),
+                    &[],
+                )
+                .await
+        })
+        .await
+    };
+    let during = committed_reads(&store, &runtime_id).await;
+    assert!(
+        !save.is_finished(),
+        "the host still holds the commit's batch"
+    );
+    assert_eq!(
+        waited(&during),
+        Vec::<&str>::new(),
+        "these reads of the session waited for its lifecycle commit"
+    );
+    assert_eq!(
+        differing(&during, &before),
+        Vec::<&str>::new(),
+        "these reads answered something other than the committed state during the commit"
+    );
+
+    release_commits(&host, &gate);
+    save.await.unwrap().expect("the lifecycle commit lands");
+    let after = committed_reads(&store, &runtime_id).await;
+    assert_eq!(waited(&after), Vec::<&str>::new());
+    assert_eq!(
+        differing(&after, &before),
+        LIFECYCLE_READS.to_vec(),
+        "the retired lifecycle shows once its batch landed"
+    );
+}
+
+// A delete the host holds. The session has only its committed document, so
+// clearing that document deletes the session's scope. While the host holds
+// the batch a reader is told the committed session, at once. Once it landed
+// every read answers that there is none, and so does the next process over
+// the host.
+#[tokio::test(start_paused = true)]
+async fn a_read_of_a_session_whose_delete_the_host_holds_answers_the_session_and_none_after() {
+    let host = Arc::new(TestHost::new());
+    let (realm, store) = open_shared(&host).await;
+    let mut session = meerkat_core::Session::new();
+    session.push(Message::User(UserMessage::text("the committed base")));
+    let runtime_id = LogicalRuntimeId::for_session(session.id());
+    store
+        .commit_session_snapshot(&runtime_id, snapshot_of(&session))
+        .await
+        .expect("the committed base");
+    let before = committed_reads(&store, &runtime_id).await;
+    assert_eq!(waited(&before), Vec::<&str>::new(), "no save is in flight");
+
+    let gate = hold_commits(&host);
+    let save = {
+        let store = Arc::clone(&store);
+        let runtime_id = runtime_id.clone();
+        start_save(&host, async move {
+            store.clear_session_snapshot(&runtime_id).await
+        })
+        .await
+    };
+    let during = committed_reads(&store, &runtime_id).await;
+    assert!(
+        !save.is_finished(),
+        "the host still holds the delete's batch"
+    );
+    assert_eq!(
+        waited(&during),
+        Vec::<&str>::new(),
+        "these reads of the session waited for its delete"
+    );
+    assert_eq!(
+        differing(&during, &before),
+        Vec::<&str>::new(),
+        "these reads answered something other than the committed session during the delete"
+    );
+
+    release_commits(&host, &gate);
+    save.await.unwrap().expect("the delete lands");
+    let after = committed_reads(&store, &runtime_id).await;
+    assert_eq!(waited(&after), Vec::<&str>::new());
+    assert_eq!(
+        differing(&after, &before),
+        DOCUMENT_READS.to_vec(),
+        "the session is gone once its delete landed"
+    );
+    for read in [
+        "load_committed_whole_blob_bytes",
+        "load_committed_whole_blob_snapshot",
+        "load_runtime_session_catalog_entry",
+        "load_session_boundary_authority",
+        "load_whole_blob_store_authority",
+    ] {
+        assert_eq!(
+            after[read], "None",
+            "{read} answers that there is no session"
+        );
+    }
+    let on_the_host = read_by_the_next_process(&host, realm, store, &runtime_id).await;
+    assert_eq!(
+        differing(&on_the_host, &after),
+        Vec::<&str>::new(),
+        "the host still holds something of the deleted session"
+    );
+}
+
+// A delete of one entry the host holds: the session's catalog entry. A
+// reader is told the entry until the batch landed, and none after it.
+#[tokio::test(start_paused = true)]
+async fn a_read_of_a_session_whose_catalog_entry_delete_the_host_holds_answers_the_entry() {
+    let host = Arc::new(TestHost::new());
+    let (_realm, store) = open_shared(&host).await;
+    let (_session, runtime_id, _base) = committed_session(&store).await;
+    let before = committed_reads(&store, &runtime_id).await;
+
+    let gate = hold_commits(&host);
+    let save = {
+        let store = Arc::clone(&store);
+        let runtime_id = runtime_id.clone();
+        start_save(&host, async move {
+            store
+                .delete_runtime_session_catalog_entry(&runtime_id)
+                .await
+        })
+        .await
+    };
+    let during = committed_reads(&store, &runtime_id).await;
+    assert!(
+        !save.is_finished(),
+        "the host still holds the delete's batch"
+    );
+    assert_eq!(
+        waited(&during),
+        Vec::<&str>::new(),
+        "these reads of the session waited for the delete of its catalog entry"
+    );
+    assert_eq!(
+        differing(&during, &before),
+        Vec::<&str>::new(),
+        "these reads answered something other than the committed state during the delete"
+    );
+
+    release_commits(&host, &gate);
+    save.await.unwrap().expect("the delete lands");
+    let after = committed_reads(&store, &runtime_id).await;
+    assert_eq!(waited(&after), Vec::<&str>::new());
+    assert_eq!(
+        differing(&after, &before),
+        vec![
+            "load_runtime_session_catalog_entry",
+            "load_session_resume_observation",
+        ],
+        "the entry is gone once its delete landed"
+    );
+    assert_eq!(after["load_runtime_session_catalog_entry"], "None");
+}
+
+// An archive the host holds. The save that archives the session is with the
+// host. A reader is told the session as it was before the archive, at once.
+// Once the batch landed the session's body has left memory, as an archived
+// session's does, and its reads answer the archive: the pinned ones without
+// the body, the document after loading it again.
+#[tokio::test(start_paused = true)]
+async fn a_read_of_a_session_whose_archive_the_host_holds_answers_the_session_before_it() {
+    let host = Arc::new(TestHost::new());
+    let (_realm, store) = open_shared(&host).await;
+    let (mut session, runtime_id, _base) = committed_session(&store).await;
+    let before = committed_reads(&store, &runtime_id).await;
+
+    let gate = hold_commits(&host);
+    session
+        .set_lifecycle_terminal(SessionLifecycleTerminal::Archived)
+        .expect("the terminal is set");
+    let save = start_document_commit(&host, &store, &runtime_id, &session).await;
+    let during = committed_reads(&store, &runtime_id).await;
+    assert!(
+        !save.is_finished(),
+        "the host still holds the archive's batch"
+    );
+    assert_eq!(
+        waited(&during),
+        Vec::<&str>::new(),
+        "these reads of the session waited for its archive"
+    );
+    assert_eq!(
+        differing(&during, &before),
+        Vec::<&str>::new(),
+        "these reads answered something other than the session before its archive"
+    );
+
+    release_commits(&host, &gate);
+    save.await.unwrap().expect("the archive lands");
+    assert!(
+        !store.runtime_loaded_for_test(&runtime_id.0).await,
+        "an archived session's body leaves memory once its archive is durable"
+    );
+    assert_eq!(
+        store
+            .load_runtime_session_catalog_entry(&runtime_id)
+            .await
+            .expect("the catalog entry")
+            .and_then(|entry| entry.lifecycle_terminal()),
+        Some(SessionLifecycleTerminal::Archived),
+        "the archive shows once its batch landed"
+    );
+    assert!(
+        !store.runtime_loaded_for_test(&runtime_id.0).await,
+        "the pinned read loads no body"
+    );
+    let after = committed_reads(&store, &runtime_id).await;
+    assert_eq!(waited(&after), Vec::<&str>::new());
+    assert_eq!(
+        differing(&after, &before),
+        DOCUMENT_READS.to_vec(),
+        "the archived document shows once its batch landed"
+    );
+}
+
+// The realm is lost while a save is with the host. Every call refuses on a
+// realm that lost its fence, and a read of the list refuses with them: none
+// answers a state it was told before.
+#[tokio::test(start_paused = true)]
+async fn a_read_during_a_held_save_refuses_once_the_realm_lost_its_fence() {
+    let host = Arc::new(TestHost::new());
+    let (realm, store) = open_shared(&host).await;
+    let (mut session, runtime_id, _base) = committed_session(&store).await;
 
     let gate = hold_commits(&host);
     session.push(Message::User(UserMessage::text("the next turn")));
     let save = start_document_commit(&host, &store, &runtime_id, &session).await;
-    store.drop_committed_session_for_test(&runtime_id);
+    let _ = realm.poison_all("a row's loss of the fence".to_string());
+    let during = committed_reads(&store, &runtime_id).await;
+    assert!(
+        during
+            .values()
+            .all(|answer| answer.starts_with("refused: RealmRefused")),
+        "every read answers the realm's refusal: {during:?}"
+    );
+    release_commits(&host, &gate);
+    let _ = save.await;
+}
+
+// ---------------------------------------------------------------------
+// The other half of a save, what a crash leaves, and a session whose reads
+// still wait.
+
+// The host has applied the save's batch and its answer has not reached
+// Core, which cannot know that the batch was applied. A reader is told the
+// state before the save, at once: a state the host held, and one the
+// session's own save has just replaced there. Once the save's call has
+// returned, the reads answer the save's state, and so does the next process
+// over the host.
+#[tokio::test(start_paused = true)]
+async fn a_read_while_the_host_keeps_the_answer_of_an_applied_save_answers_the_state_before_it() {
+    let host = Arc::new(TestHost::new());
+    let (realm, store) = open_shared(&host).await;
+    let (mut session, runtime_id, _base) = committed_session(&store).await;
+    let before = committed_reads(&store, &runtime_id).await;
+
+    let gate = apply_and_keep_the_answer(&host);
+    session.push(Message::User(UserMessage::text("the next turn")));
+    let save = start_applied_document_commit(&host, &store, &runtime_id, &session).await;
+    let during = committed_reads(&store, &runtime_id).await;
+    assert!(
+        !save.is_finished(),
+        "the host still keeps the save's answer"
+    );
+    assert_eq!(
+        waited(&during),
+        Vec::<&str>::new(),
+        "these reads of the session waited for the answer of its save"
+    );
+    assert_eq!(
+        differing(&during, &before),
+        Vec::<&str>::new(),
+        "these reads answered something other than the state before the save"
+    );
+
+    release_commits(&host, &gate);
+    save.await.unwrap().expect("the save's answer arrives");
+    let after = committed_reads(&store, &runtime_id).await;
+    assert_eq!(waited(&after), Vec::<&str>::new());
+    assert_eq!(
+        differing(&after, &before),
+        DOCUMENT_READS.to_vec(),
+        "the save's state shows once its call has returned"
+    );
+    let on_the_host = read_by_the_next_process(&host, realm, store, &runtime_id).await;
+    assert_eq!(
+        differing(&on_the_host, &after),
+        Vec::<&str>::new(),
+        "the host does not hold the save's state"
+    );
+}
+
+// What a crash leaves. After a crash the host holds the state the last read
+// reported or a later one, never an older one. Three crashes: the save's
+// batch had not reached the host, and it holds what the read reported; the
+// host had applied the batch and kept its answer, and it holds the save's
+// state; a save began after the read, and it holds that save's state.
+#[tokio::test(start_paused = true)]
+async fn after_a_crash_the_host_holds_what_the_last_read_reported_or_a_later_state() {
+    // The save's batch had not reached the host.
+    {
+        let host = Arc::new(TestHost::new());
+        let (realm, store) = open_shared(&host).await;
+        let (mut session, runtime_id, _base) = committed_session(&store).await;
+        let _gate = hold_commits(&host);
+        session.push(Message::User(UserMessage::text("the next turn")));
+        let save = start_document_commit(&host, &store, &runtime_id, &session).await;
+        let reported = committed_reads(&store, &runtime_id).await;
+        assert_eq!(waited(&reported), Vec::<&str>::new());
+        save.abort();
+        let on_the_host = read_by_the_next_process(&host, realm, store, &runtime_id).await;
+        assert_eq!(
+            differing(&on_the_host, &reported),
+            Vec::<&str>::new(),
+            "the batch never reached the host: it holds what the read reported"
+        );
+    }
+    // The host had applied the batch and kept its answer.
+    {
+        let host = Arc::new(TestHost::new());
+        let (realm, store) = open_shared(&host).await;
+        let (mut session, runtime_id, _base) = committed_session(&store).await;
+        let _gate = apply_and_keep_the_answer(&host);
+        session.push(Message::User(UserMessage::text("the next turn")));
+        let save = start_applied_document_commit(&host, &store, &runtime_id, &session).await;
+        let reported = committed_reads(&store, &runtime_id).await;
+        assert_eq!(waited(&reported), Vec::<&str>::new());
+        save.abort();
+        let restarted = the_next_process(&host, realm, store).await;
+        assert_eq!(
+            differing(&committed_reads(&restarted, &runtime_id).await, &reported),
+            DOCUMENT_READS.to_vec(),
+            "the host had applied the batch: it holds a later state than the read reported"
+        );
+        assert_eq!(
+            committed_messages(&restarted, &runtime_id).await,
+            session.messages().len(),
+            "that later state is the save's"
+        );
+    }
+    // A save began after the read.
+    {
+        let host = Arc::new(TestHost::new());
+        let (realm, store) = open_shared(&host).await;
+        let (mut session, runtime_id, _base) = committed_session(&store).await;
+        let reported = committed_reads(&store, &runtime_id).await;
+        assert_eq!(waited(&reported), Vec::<&str>::new());
+        let _gate = apply_and_keep_the_answer(&host);
+        session.push(Message::User(UserMessage::text("the next turn")));
+        let save = start_applied_document_commit(&host, &store, &runtime_id, &session).await;
+        save.abort();
+        let restarted = the_next_process(&host, realm, store).await;
+        assert_eq!(
+            differing(&committed_reads(&restarted, &runtime_id).await, &reported),
+            DOCUMENT_READS.to_vec(),
+            "a save began after the read: the host holds a later state than the read reported"
+        );
+        assert_eq!(
+            committed_messages(&restarted, &runtime_id).await,
+            session.messages().len(),
+            "that later state is the save's"
+        );
+    }
+}
+
+// A session whose reads still wait for a save. The documents of a session
+// at rest are saved whole: its body was not in memory when that call took
+// its scope, so the call loads it and no committed state of it is at hand
+// for a reader. Its reads wait for the save as they did before, and answer
+// the session once the save has landed.
+#[tokio::test(start_paused = true)]
+async fn a_session_whose_documents_are_being_saved_whole_is_read_after_that_save() {
+    let host = Arc::new(TestHost::new());
+    host.declare_segmented_documents(true);
+    let opened = open(&host).await;
+    let (_session, runtime_id, _base) = committed_session(&opened.1).await;
+    let before = committed_reads(&opened.1, &runtime_id).await;
+    host.declare_segmented_documents(false);
+    let (_realm, store) = reopen(&host, opened).await;
+    let store = Arc::new(store);
+    assert!(
+        !store.runtime_loaded_for_test(&runtime_id.0).await,
+        "the body stays on the host until its first use"
+    );
+
+    let gate = hold_commits(&host);
+    let save = {
+        let store = Arc::clone(&store);
+        start_save(
+            &host,
+            async move { store.save_session_documents_whole().await },
+        )
+        .await
+    };
     let during = committed_reads(&store, &runtime_id).await;
     assert!(!save.is_finished(), "the host still holds the save's batch");
     assert_eq!(
         waited(&during),
         COMMITTED_READS.to_vec(),
-        "without a view every read waits for the save, as before"
+        "every read of the session waits for the save of its documents"
     );
 
     release_commits(&host, &gate);
-    save.await.unwrap().expect("the document commit lands");
-    assert!(
-        store.has_committed_session_for_test(&runtime_id),
-        "the adopted batch published the view again"
-    );
+    let report = save.await.unwrap().expect("the documents are saved whole");
+    assert_eq!(report.saved, vec![runtime_id.clone()]);
     let after = committed_reads(&store, &runtime_id).await;
     assert_eq!(waited(&after), Vec::<&str>::new());
-    assert!(
-        differing(&after, &before).contains(&"load_whole_blob_store_authority"),
-        "the reads answer what the save committed"
-    );
-
-    drop(store);
-    drop(realm);
-    host.expire_lease();
-    let (_realm, restarted) = open_shared(&host).await;
     assert_eq!(
-        differing(&committed_reads(&restarted, &runtime_id).await, &after),
+        differing(&after, &before),
         Vec::<&str>::new(),
-        "the host does not hold what these reads answered"
+        "the session reads as it did before its documents were saved whole"
     );
 }
 
-// A session without a view, with no save in flight: the next call that
-// names it publishes one, under the scope it takes anyway. A read does, and
-// a save does before it changes memory, so the readers of that very save
-// are told the state before it.
-#[tokio::test(start_paused = true)]
-async fn a_session_without_a_committed_view_gets_one_at_its_next_call() {
-    let host = Arc::new(TestHost::new());
-    let (_realm, store) = open_shared(&host).await;
-    let (mut session, runtime_id, _base) = committed_session(&store).await;
-    let before = committed_reads(&store, &runtime_id).await;
-
-    store.drop_committed_session_for_test(&runtime_id);
-    assert!(!store.has_committed_session_for_test(&runtime_id));
-    store
-        .load_input_states(&runtime_id)
-        .await
-        .expect("a read outside the list");
-    assert!(
-        store.has_committed_session_for_test(&runtime_id),
-        "a call that names the session publishes its view"
-    );
-    assert_eq!(
-        differing(&committed_reads(&store, &runtime_id).await, &before),
-        Vec::<&str>::new()
-    );
-
-    store.drop_committed_session_for_test(&runtime_id);
-    let gate = hold_commits(&host);
-    session.push(Message::User(UserMessage::text("the next turn")));
-    let save = start_document_commit(&host, &store, &runtime_id, &session).await;
-    let during = committed_reads(&store, &runtime_id).await;
-    assert_eq!(
-        waited(&during),
-        Vec::<&str>::new(),
-        "the save published the view before it changed memory"
-    );
-    assert_eq!(differing(&during, &before), Vec::<&str>::new());
-    release_commits(&host, &gate);
-    save.await.unwrap().expect("the document commit lands");
-}
-
-// A refused batch takes the view out: memory may hold what the host does
-// not, so no reader is told the session's state without its lock, and the
-// lock answers the scope's refusal.
-#[tokio::test(start_paused = true)]
-async fn a_refused_batch_takes_the_committed_view_out() {
-    let host = Arc::new(TestHost::new());
-    let (_realm, store) = open_shared(&host).await;
-    let (mut session, runtime_id, _base) = committed_session(&store).await;
-    assert!(store.has_committed_session_for_test(&runtime_id));
-
-    host.faults.lock().unwrap().conflict = 1;
-    session.push(Message::User(UserMessage::text("the next turn")));
-    store
-        .commit_session_snapshot(&runtime_id, snapshot_of(&session))
-        .await
-        .expect_err("the host refused the save's batch");
-    assert!(
-        !store.has_committed_session_for_test(&runtime_id),
-        "a poisoned scope has no view"
-    );
-    store
-        .load_input_states(&runtime_id)
-        .await
-        .expect_err("the scope refuses");
-    assert!(
-        !store.has_committed_session_for_test(&runtime_id),
-        "a refused call publishes none"
-    );
-}
-
-// A poison an adapter reports takes the view out too, whatever reported it.
-#[tokio::test(start_paused = true)]
-async fn a_poison_takes_the_committed_view_out() {
-    let host = Arc::new(TestHost::new());
-    let (realm, store) = open_shared(&host).await;
-    let (_session, runtime_id, _base) = committed_session(&store).await;
-    assert!(store.has_committed_session_for_test(&runtime_id));
-
-    let id = ScopeId::new(super::super::RUNTIME_FAMILY, runtime_id.0.clone());
-    {
-        let cell = realm.cell(&id);
-        let mut state = cell.lock().await;
-        realm.poison(&mut state, "a row's poison");
-    }
-    assert!(!store.has_committed_session_for_test(&runtime_id));
-    let after = committed_reads(&store, &runtime_id).await;
-    assert!(
-        after
-            .values()
-            .all(|answer| answer.starts_with("refused: ScopeRefused")),
-        "every read answers the scope's refusal: {after:?}"
-    );
-}
-
-// A body that is not in memory has no view, and a body that leaves memory
-// loses it: the view is of what memory holds. After a restart the session's
-// body is on the host: no view, and none from a pinned read, which loads no
-// body. The first read of the document loads the body and publishes the
-// view. An archive lets the body go again, and the view with it.
-#[tokio::test(start_paused = true)]
-async fn a_committed_view_is_published_at_a_body_load_and_taken_out_when_the_body_leaves_memory() {
-    let host = Arc::new(TestHost::new());
-    let opened = open(&host).await;
-    let (mut session, runtime_id, _base) = committed_session(&opened.1).await;
-
-    let (_realm, store) = reopen(&host, opened).await;
-    assert!(!store.runtime_loaded_for_test(&runtime_id.0).await);
-    assert!(!store.has_committed_session_for_test(&runtime_id));
-    store
-        .load_runtime_session_catalog_entry(&runtime_id)
-        .await
-        .expect("a pinned read");
-    assert!(
-        !store.has_committed_session_for_test(&runtime_id),
-        "a pinned read loads no body and publishes no view"
-    );
-    store
-        .load_whole_blob_store_authority(&runtime_id)
-        .await
-        .expect("a read of the document");
-    assert!(store.runtime_loaded_for_test(&runtime_id.0).await);
-    assert!(
-        store.has_committed_session_for_test(&runtime_id),
-        "the body load published the view"
-    );
-
-    session
-        .set_lifecycle_terminal(SessionLifecycleTerminal::Archived)
-        .expect("the terminal is set");
-    store
-        .commit_session_snapshot(&runtime_id, snapshot_of(&session))
-        .await
-        .expect("the archive");
-    assert!(!store.runtime_loaded_for_test(&runtime_id.0).await);
-    assert!(
-        !store.has_committed_session_for_test(&runtime_id),
-        "the body left memory and the view with it"
-    );
-}
-
-// The realm's half, on a scope of the rows' own family: a view an adapter
-// published is taken out by every adopted batch, by the batch that deletes
-// the scope and by a poison, and none is published for a scope that refuses
-// its calls.
-#[tokio::test]
-async fn the_realm_takes_a_published_view_out_at_an_adopted_batch_at_a_delete_and_at_a_poison() {
-    let host = Arc::new(TestHost::new());
-    let realm = SpiRealm::open(Arc::clone(&host) as _, SpiRealmConfig::default())
-        .await
-        .unwrap();
-    let id = ScopeId::new(TEST_FAMILY, "viewed");
-    let set = |value: Option<&'static [u8]>| {
-        ScopeDelta::Changes(vec![(
-            "pin".into(),
-            value.map(|bytes| Arc::new(bytes.to_vec())),
-        )])
-    };
-    let publish = || async {
-        let cell = realm.cell(&id);
-        let state = cell.lock().await;
-        realm.publish_committed_view(&state, Arc::new("a view"));
-    };
-
-    commit_one(&realm, &id, set(Some(b"one"))).await.unwrap();
-    assert!(realm.committed_view(&id).is_none(), "nothing was published");
-    publish().await;
-    assert!(realm.committed_view(&id).is_some());
-
-    commit_one(&realm, &id, set(Some(b"two"))).await.unwrap();
-    assert!(
-        realm.committed_view(&id).is_none(),
-        "an adopted batch takes the view out"
-    );
-    publish().await;
-    commit_one(&realm, &id, set(None)).await.unwrap();
-    assert!(
-        realm.committed_view(&id).is_none(),
-        "the batch that deletes the scope takes the view out"
-    );
-
-    commit_one(&realm, &id, set(Some(b"three"))).await.unwrap();
-    publish().await;
-    assert!(realm.committed_view(&id).is_some());
-    {
-        let cell = realm.cell(&id);
-        let mut state = cell.lock().await;
-        realm.poison(&mut state, "a row's poison");
-    }
-    assert!(
-        realm.committed_view(&id).is_none(),
-        "a poison takes the view out"
-    );
-    publish().await;
-    assert!(
-        realm.committed_view(&id).is_none(),
-        "a scope that refuses its calls gets no view"
-    );
-}
-
-// A realm that lost its fence refuses every call, and a read of the list
-// with it: the view is not asked.
-#[tokio::test(start_paused = true)]
-async fn a_realm_that_lost_its_fence_answers_no_read_from_a_committed_view() {
-    let host = Arc::new(TestHost::new());
-    let (realm, store) = open_shared(&host).await;
-    let (_session, runtime_id, _base) = committed_session(&store).await;
-    assert!(store.has_committed_session_for_test(&runtime_id));
-
-    let _ = realm.poison_all("a row's loss of the fence".to_string());
-    let after = committed_reads(&store, &runtime_id).await;
-    assert!(
-        after
-            .values()
-            .all(|answer| answer.starts_with("refused: RealmRefused")),
-        "every read answers the realm's refusal: {after:?}"
-    );
-}
-
-/// A session whose document is over `bytes` long.
-async fn long_committed_session(store: &SpiRuntimeStore, bytes: usize) -> LogicalRuntimeId {
-    let mut session = meerkat_core::Session::new();
-    let text = "a line of a long conversation. ".repeat(1024);
-    for _ in 0..=(bytes / text.len()) {
-        session.push(Message::User(UserMessage::text(text.clone())));
-    }
-    let runtime_id = LogicalRuntimeId::for_session(session.id());
-    store
-        .commit_session_snapshot(&runtime_id, snapshot_of(&session))
-        .await
-        .expect("the committed document");
-    runtime_id
-}
-
-// No copy of the document. The bytes a reader is told from the view are the
-// allocation memory holds for the committed document: the view shares it.
-#[tokio::test(start_paused = true)]
-async fn the_committed_view_shares_the_committed_document_with_memory() {
-    let host = Arc::new(TestHost::new());
-    let (_realm, store) = open_shared(&host).await;
-    let runtime_id = long_committed_session(&store, 2 * 1024 * 1024).await;
-    assert!(store.has_committed_session_for_test(&runtime_id));
-    let (told, _) = store
-        .session_authority_ops()
-        .load_committed_whole_blob_bytes(&runtime_id)
-        .await
-        .expect("the bytes, from the view")
-        .expect("a committed document");
-    assert!(told.len() > 2 * 1024 * 1024);
-
-    // Without a view the read answers from memory, under the scope.
-    store.drop_committed_session_for_test(&runtime_id);
-    let (held, _) = store
-        .session_authority_ops()
-        .load_committed_whole_blob_bytes(&runtime_id)
-        .await
-        .expect("the bytes, from memory")
-        .expect("a committed document");
-    assert!(
-        Arc::ptr_eq(&told, &held),
-        "the view holds memory's own allocation of the document"
-    );
-}
-
-/// The resident memory of this process, in bytes.
-#[cfg(target_os = "linux")]
-fn resident_bytes() -> usize {
-    let statm = std::fs::read_to_string("/proc/self/statm").expect("the process's statm");
-    let pages: usize = statm
-        .split_whitespace()
-        .nth(1)
-        .expect("the resident pages")
-        .parse()
-        .expect("a page count");
-    pages * 4096
-}
-
-/// The resident memory one committed view of `runtime_id`'s session adds:
-/// the growth of the process over [`MEASURED_VIEWS`] views built as the
-/// adapter builds the one it publishes, divided by their number. Printed
-/// with the length of the session's document.
-#[cfg(target_os = "linux")]
-async fn resident_bytes_per_view(store: &SpiRuntimeStore, runtime_id: &LogicalRuntimeId) -> usize {
-    const MEASURED_VIEWS: usize = 32 * 1024;
-    let document = store
-        .session_authority_ops()
-        .load_committed_whole_blob_bytes(runtime_id)
-        .await
-        .unwrap()
-        .expect("a committed document")
-        .0
-        .len();
-    let before = resident_bytes();
-    let views = store
-        .committed_sessions_for_test(runtime_id, MEASURED_VIEWS)
-        .await;
-    assert_eq!(views.len(), MEASURED_VIEWS);
-    let each = resident_bytes().saturating_sub(before) / MEASURED_VIEWS;
-    eprintln!(
-        "a committed view of a session whose document is {document} bytes long adds {each} \
-         bytes of resident memory (measured over {MEASURED_VIEWS} views)"
-    );
-    drop(views);
-    each
-}
-
-// What a view costs, for a session with a short document. The row prints
-// the figure; the bound says only that a view is a few kilobytes.
-#[cfg(target_os = "linux")]
-#[tokio::test]
-async fn a_committed_view_of_a_short_session_adds_a_few_kilobytes() {
-    let host = Arc::new(TestHost::new());
-    let (_realm, store) = open_shared(&host).await;
-    let (_session, runtime_id, _base) = committed_session(&store).await;
-    let each = resident_bytes_per_view(&store, &runtime_id).await;
-    assert!(each < 8 * 1024, "{each} bytes per view");
-}
-
-// The same for a session whose document is over four megabytes long: the
-// view costs what it costs for a short one, since it holds no document.
-// Thirty-two thousand copies of the document would be over a hundred
-// gigabytes.
-#[cfg(target_os = "linux")]
-#[tokio::test]
-async fn a_committed_view_of_a_long_session_adds_a_few_kilobytes_too() {
-    let host = Arc::new(TestHost::new());
-    let (_realm, store) = open_shared(&host).await;
-    let runtime_id = long_committed_session(&store, 4 * 1024 * 1024).await;
-    store
-        .commit_machine_lifecycle(&runtime_id, idle_lifecycle(&runtime_id), &[])
-        .await
-        .expect("the runtime is registered");
-    let each = resident_bytes_per_view(&store, &runtime_id).await;
-    assert!(each < 8 * 1024, "{each} bytes per view");
-}
+mod committed_view;

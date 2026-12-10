@@ -15038,18 +15038,6 @@ impl MeerkatMachine {
                 test_before_finalized_unregister_removal: StdMutex::new(None),
             }),
         }
-        .listed_for_the_idle_pass()
-    }
-
-    /// Put this newly built machine on the process's list for the idle pass
-    /// (`idle_pass`), which the idle memory return reads. The list keeps no
-    /// machine alive, and the machine leaves it when its last handle is
-    /// dropped. On wasm32, which has no idle memory return, this does
-    /// nothing.
-    fn listed_for_the_idle_pass(self) -> Self {
-        #[cfg(not(target_arch = "wasm32"))]
-        idle_pass::enlist(&self.shared);
-        self
     }
 
     /// Create an ordinary persistent adapter with shared execution custody.
@@ -15345,8 +15333,7 @@ impl MeerkatMachine {
                 #[cfg(test)]
                 test_before_finalized_unregister_removal: StdMutex::new(None),
             }),
-        }
-        .listed_for_the_idle_pass())
+        })
     }
 
     /// The realm's governed persistent machine, staged before its native
@@ -16313,15 +16300,29 @@ impl Drop for MeerkatMachineShared {
     }
 }
 
-impl MeerkatMachineShared {
+impl MeerkatMachine {
     /// A fresh [`RuntimeSessionRegistrationUse`] stamp value: the next value
     /// of the machine-wide sequence.
+    ///
+    /// Every registration of a session takes its stamp here, a new one and
+    /// an adopted one alike, so this is also where a machine joins the
+    /// process's list for the idle pass (`idle_pass`): at its first
+    /// registration, when it first has a session to look at. A machine that
+    /// was only built is not listed: it is still its builder's alone, and the
+    /// installation of a work authorization host proves exactly that by
+    /// taking the machine's shared state exclusively, which a handle on a
+    /// list would refuse. On wasm32, which has no idle memory return, nothing
+    /// is listed.
     fn next_registration_use(&self) -> u64 {
+        #[cfg(not(target_arch = "wasm32"))]
+        idle_pass::enlist(&self.shared);
         self.registration_use_sequence
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             + 1
     }
+}
 
+impl MeerkatMachineShared {
     fn require_governed_execution_custody(&self) -> Result<(), RuntimeDriverError> {
         if self.store.is_none()
             || self

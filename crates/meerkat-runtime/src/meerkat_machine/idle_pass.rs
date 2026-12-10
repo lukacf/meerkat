@@ -14,12 +14,25 @@
 //! THE LIST OF MACHINES. A process can hold more than one machine: a host's
 //! own, and one built only to mint a handle. The idle memory return is one
 //! task for the whole process, started by the host, which knows no machine.
-//! So every machine joins a process-wide list when it is built and leaves
-//! it when its last handle is dropped. The list holds weak handles: it
-//! keeps no machine alive. A pass upgrades them for the length of the pass
-//! and lets them go outside the list's lock, because a machine whose other
-//! handles went away meanwhile is dropped by the pass, and a machine's drop
-//! takes that lock to leave the list.
+//! So every machine joins a process-wide list when it takes its first
+//! registration of a session, and leaves it when its last handle is
+//! dropped. The list holds weak handles: it keeps no machine alive.
+//!
+//! WHY NOT WHEN IT IS BUILT. A machine that was only built is still its
+//! builder's alone, and the installation of a work authorization host
+//! proves that by taking the machine's shared state exclusively: no other
+//! handle, strong or weak. A weak handle on this list would refuse it. That
+//! installation requires a machine without a session, so it always comes
+//! before the first registration, and a machine without a session has
+//! nothing a look could read. From its first registration on, a machine has
+//! one weak handle here until it is dropped.
+//!
+//! WHAT A LOOK HOLDS. A pass upgrades the weak handles for the length of
+//! the pass (microseconds) and lets them go outside the list's lock,
+//! because a machine whose other handles went away meanwhile is dropped by
+//! the pass, and a machine's drop takes that lock to leave the list. A host
+//! that drops its last handle of a machine during a pass therefore gets
+//! that machine's teardown at the end of the pass, not at its own drop.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex as StdMutex, PoisonError, Weak};
@@ -42,12 +55,18 @@ pub(crate) struct IdlePassSession {
 /// The machines of this process.
 static MACHINES: StdMutex<Vec<Weak<MeerkatMachineShared>>> = StdMutex::new(Vec::new());
 
-/// Add a machine that was just built to the process's list.
+/// Put a machine that is taking a registration on the process's list, unless
+/// it is there already. Called at every registration: a machine is listed
+/// once, from its first.
 pub(super) fn enlist(machine: &Arc<MeerkatMachineShared>) {
-    MACHINES
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .push(Arc::downgrade(machine));
+    let mut listed = MACHINES.lock().unwrap_or_else(PoisonError::into_inner);
+    let address = Arc::as_ptr(machine);
+    if !listed
+        .iter()
+        .any(|entry| std::ptr::eq(entry.as_ptr(), address))
+    {
+        listed.push(Arc::downgrade(machine));
+    }
 }
 
 /// Take a machine that is being dropped off the process's list.
@@ -128,12 +147,19 @@ impl MeerkatMachine {
     }
 }
 
-/// Whether `machine` is in the process's list.
+/// How many times `machine` is in the process's list.
 #[cfg(test)]
-pub(super) fn is_listed(machine: *const MeerkatMachineShared) -> bool {
+pub(super) fn listed_times(machine: *const MeerkatMachineShared) -> usize {
     MACHINES
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .iter()
-        .any(|listed| std::ptr::eq(listed.as_ptr(), machine))
+        .filter(|listed| std::ptr::eq(listed.as_ptr(), machine))
+        .count()
+}
+
+/// Whether `machine` is in the process's list.
+#[cfg(test)]
+pub(super) fn is_listed(machine: *const MeerkatMachineShared) -> bool {
+    listed_times(machine) > 0
 }

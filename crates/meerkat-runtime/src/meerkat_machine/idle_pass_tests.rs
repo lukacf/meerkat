@@ -3,7 +3,7 @@
 //! process's list of machines.
 #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 
-use super::idle_pass::{idle_look_over, is_listed, process_idle_look};
+use super::idle_pass::{idle_look_over, is_listed, listed_times, process_idle_look};
 use super::*;
 use std::time::Duration;
 
@@ -469,11 +469,13 @@ async fn a_pass_does_not_wait_for_a_held_session_map() {
     assert_eq!(readable[0].0, session_id);
 }
 
-/// THE PROCESS'S LIST. A machine of either kind is on the list from the
-/// moment it is built until its last handle is dropped; a clone keeps it
-/// there, and the list keeps no machine alive.
+/// A MACHINE THAT WAS ONLY BUILT IS ITS BUILDER'S ALONE. A machine of
+/// either kind is not on the process's list before it has a registration,
+/// and nothing else holds its shared state, weakly or strongly: the
+/// installation of a work authorization host, which takes that state
+/// exclusively, still finds it free.
 #[tokio::test]
-async fn a_machine_is_on_the_process_list_exactly_while_it_lives() {
+async fn a_machine_that_was_only_built_is_not_listed_and_is_its_builders_alone() {
     let ephemeral = MeerkatMachine::ephemeral();
     let store: Arc<dyn crate::store::RuntimeStore> =
         Arc::new(crate::store::InMemoryRuntimeStore::new());
@@ -481,22 +483,55 @@ async fn a_machine_is_on_the_process_list_exactly_while_it_lives() {
         Arc::new(meerkat_store::MemoryBlobStore::new());
     let persistent = MeerkatMachine::persistent(store, blob_store).expect("persistent runtime");
 
-    for machine in [ephemeral, persistent] {
-        // The weak handle keeps the machine's address from being given to
-        // another machine after this one is dropped.
-        let address = Arc::downgrade(&machine.shared);
-        assert!(is_listed(address.as_ptr()), "listed when built");
-        let clone = machine.clone();
-        drop(machine);
-        assert!(is_listed(address.as_ptr()), "a clone keeps it listed");
-        assert_eq!(address.strong_count(), 1, "the list holds no machine");
-        drop(clone);
-        assert_eq!(address.strong_count(), 0, "the machine is gone");
+    for mut machine in [ephemeral, persistent] {
         assert!(
-            !is_listed(address.as_ptr()),
-            "the last handle's drop takes it off the list"
+            !is_listed(Arc::as_ptr(&machine.shared)),
+            "not listed when it is only built"
+        );
+        assert!(
+            Arc::get_mut(&mut machine.shared).is_some(),
+            "its shared state can be taken exclusively"
         );
     }
+}
+
+/// THE PROCESS'S LIST. A machine joins the list at its first registration
+/// of a session, once however many registrations follow, and stays on it
+/// until its last handle is dropped: a clone keeps it there, and the list
+/// keeps no machine alive.
+#[tokio::test]
+async fn a_machine_is_listed_from_its_first_registration_until_its_last_handle_is_dropped() {
+    let machine = Arc::new(MeerkatMachine::ephemeral());
+    // The weak handle keeps the machine's address from being given to
+    // another machine after this one is dropped.
+    let address = Arc::downgrade(&machine.shared);
+    assert!(!is_listed(address.as_ptr()), "not listed when built");
+
+    registered(&machine).await;
+    assert_eq!(
+        listed_times(address.as_ptr()),
+        1,
+        "listed at its first registration"
+    );
+    registered(&machine).await;
+    assert_eq!(
+        listed_times(address.as_ptr()),
+        1,
+        "a second registration lists it no second time"
+    );
+
+    let clone = (*machine).clone();
+    drop(machine);
+    assert!(is_listed(address.as_ptr()), "a clone keeps it listed");
+    drop(clone);
+    tokio::time::timeout(ROW_BOUND, async {
+        while is_listed(address.as_ptr()) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the last handle's drop takes the machine off the list");
+    assert_eq!(address.strong_count(), 0, "the list kept no machine alive");
 }
 
 /// ONE LOOK FOR THE PROCESS. The process's look names the sessions of every

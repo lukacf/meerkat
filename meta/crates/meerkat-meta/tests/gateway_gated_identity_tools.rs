@@ -194,15 +194,46 @@ fn requests_ending_on(log: &ModelLog, marker: &str) -> Vec<Value> {
 }
 
 /// What the model was told of the tool call it made in the turn a message
-/// holding `marker` started: the text of each request's last message, where
-/// that message is a tool's answer.
+/// holding `marker` started: the tool's answer in each request that still
+/// waits on it ([`pending_answer`]).
 fn answers_for(log: &ModelLog, marker: &str) -> Vec<String> {
-    requests_where(log, |request| {
-        last_message(request).0 == "tool" && turn_started_with(request, marker)
-    })
-    .iter()
-    .map(|request| last_message(request).1)
-    .collect()
+    requests_where(log, |_| true)
+        .iter()
+        .filter_map(|request| pending_answer(request, marker))
+        .collect()
+}
+
+/// The tool's answer a model request still waits on, when the turn it
+/// belongs to started with a message holding `marker`: the request's last
+/// tool message, with no assistant message after it. Core can add lines of
+/// its own after the answer, so the answer need not be the request's last
+/// message. A start after a kill builds the member before the gateway
+/// publishes the identity tools to it; when they reach the member before
+/// its resumed run asks the model, that run's boundary finds the member's
+/// tools changed and says so in the same request, after the answer.
+fn pending_answer(request: &Value, marker: &str) -> Option<String> {
+    let messages = request["messages"].as_array()?;
+    let mut end = messages.len();
+    while end > 0 && messages[end - 1]["role"] == "user" {
+        end -= 1;
+    }
+    if end == 0 || messages[end - 1]["role"] != "tool" {
+        return None;
+    }
+    let answer = message_text(&messages[end - 1]);
+    let mut before = end;
+    while before > 0 && messages[before - 1]["role"] == "tool" {
+        before -= 1;
+    }
+    if before > 0 && messages[before - 1]["role"] == "assistant" {
+        before -= 1;
+    }
+    messages[..before]
+        .iter()
+        .rev()
+        .take_while(|message| message["role"] == "user")
+        .any(|message| message_text(message).contains(marker))
+        .then_some(answer)
 }
 
 /// What the model was asked so far, for the message of a failed row: the

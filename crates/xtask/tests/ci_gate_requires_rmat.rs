@@ -1395,7 +1395,7 @@ fn nightly_exclusivity_runs_real_controls_with_its_own_budget() {
             19.25 + 100.0 + 100.0 + 75.0 + 75.0 + 75.0 + 100.0 + 50.0 + 50.0 + 25.0,
         ),
         ("workgraph", 100, 1, 889.06 + 300.0 + 90.0),
-        ("session_document", 80, 1, 709.41 + 145.0 + 10.0),
+        ("session_document", 80, 1, 709.41 + 145.0 + 10.0 + 15.0),
         ("remaining", 135, 25, 2012.59 + 10.0 + 15.0),
     ];
     assert_eq!(groups.len(), expected.len());
@@ -1707,6 +1707,7 @@ if failure and failure in line:
         .expect("groups");
     let mut semantic_calls = 0;
     let mut structural_enum_calls = 0;
+    let mut operation_source_calls = 0;
     let mut guard_permutation_exports = 0;
     let mut guard_permutation_drivers = 0;
     let mut guard_prefix_exports = 0;
@@ -1746,6 +1747,11 @@ if failure and failure in line:
             .count();
         assert_eq!(structural_enums, usize::from(name == "session_document"));
         structural_enum_calls += structural_enums;
+        let operation_sources = calls
+            .matches("--test operation_source_domains operation_source_domains_validate_complete_records_and_reject_field_erasure")
+            .count();
+        assert_eq!(operation_sources, usize::from(name == "session_document"));
+        operation_source_calls += operation_sources;
         let guard_exports = calls.matches("--lib guard_prefix_controls::").count();
         let guard_drivers = calls
             .matches("python verify-exclusivity-guard-prefix.py --suite guard-prefix ")
@@ -1876,6 +1882,7 @@ if failure and failure in line:
     assert_eq!(submit_rejection_calls, 1);
     assert_eq!(finite_approval_calls, 1);
     assert_eq!(structural_enum_calls, 1);
+    assert_eq!(operation_source_calls, 1);
     assert_eq!(
         (
             guard_prefix_exports,
@@ -1890,7 +1897,7 @@ if failure and failure in line:
     );
     let all = run("", "", false);
     assert!(all.contains("--all"));
-    assert_eq!(all.matches("nextest run").count(), 18);
+    assert_eq!(all.matches("nextest run").count(), 19);
     for marker in [
         "--lib guard_prefix_controls::",
         "--lib guard_permutation_controls::",
@@ -1949,8 +1956,12 @@ if failure and failure in line:
     assert!(!run("workgraph", "", true).contains("nextest run"));
     let failed = run("session_document", "artifacts_semantic_model", false);
     assert!(!failed.contains("structural_enum_domains"));
+    assert!(!failed.contains("operation_source_domains"));
     assert!(!failed.contains("exclusivity_tlc_oom_is_a_visible_failure"));
     let failed = run("session_document", "structural_enum_domains", false);
+    assert!(!failed.contains("operation_source_domains"));
+    assert!(!failed.contains("exclusivity_tlc_oom_is_a_visible_failure"));
+    let failed = run("session_document", "operation_source_domains", false);
     assert!(!failed.contains("exclusivity_tlc_oom_is_a_visible_failure"));
     assert!(!failed.contains("--lib guard_prefix_controls::"));
     run(

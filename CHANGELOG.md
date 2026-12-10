@@ -97,6 +97,25 @@ them.
   receipts. Distinct variant markers prevent TLC comparison errors without
   dropping samples; Rust kernels and stored formats are unchanged.
 
+- A member seated under another member's session is reloaded and retired
+  when its own registration needs a durability reload. Such a member (one
+  spawned from another member's session, as that member's spawn tools do)
+  reports to the session it is seated under: its member operation stands in
+  that session's registry, not in its own. Once a commit of its own session
+  had failed, `MobHandle::reload_member_registration` answered an internal
+  error (`durability-reload disposal failed for <session>: ...
+  ReloadRequired preservation request did not match exact durable operation
+  <id>`), a retirement answered `MemberRetirementStuck` at
+  `retire-runtime-quiesce` with the same cause, and the member could be
+  neither served nor removed until the process was restarted, on any store:
+  the reload and the retirement asked the member's own registration to keep
+  an operation that only the other session's registry holds. They now send
+  no preservation request for such a member and leave its binding with the
+  session it reports to, where the operation stands untouched. The reload
+  builds the member again on the same session, and its work reports to that
+  session as before. A member bound under its own session is reloaded and
+  retired as before. 0.9.22 has this defect.
+
 - A session that had loaded a tool from the catalog (`tool_catalog_load`) is
   built again on a runtime registration that outlived its session's task.
   Up to 0.9.22 that build was refused (`failed to install tool visibility

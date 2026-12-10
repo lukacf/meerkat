@@ -155,6 +155,31 @@ them.
   distinct-ID terminal history and verify rejection of malformed stored
   rotation receipts.
 
+- Idle memory return, off unless a host turns it on. A process that runs
+  many sessions keeps its resident memory near the peak of its last burst
+  of turns, because glibc keeps freed memory inside its arenas. With
+  `RKAT_IDLE_MEMORY_RETURN_SECS` set to a number of seconds, a host binary
+  (`rkat`, `rkat-rpc`, `rkat-rest`, `rkat-mcp`, `rkat-mob-mcp`) looks at its
+  sessions that often and, once two looks in a row find the same sessions
+  with nothing changed and none in a run, asks glibc to return the memory
+  it holds free to the system (`malloc_trim`). Work that only stands (an
+  open background job, an input that has not been taken up) does not keep
+  a host from returning memory. Memory is returned once per idle stretch
+  and never twice within a minute. Unset or `0` changes nothing; a
+  value that is not a whole number of seconds is refused at startup with
+  exit code 2. Measured on a gateway with 128 sessions: 1,064 MiB of
+  3,054 MiB came back in 190 ms, about half of what the C library held
+  free. The next burst takes the memory back within a few turns, so the
+  return lowers the level between bursts and not the next peak, and a host
+  that is never idle returns nothing. glibc only: on any other target the
+  variable is validated and the host logs once that nothing is returned. A
+  Rust host that builds its own runtime reads the variable with
+  `meerkat_runtime::host_stack::idle_memory_return_from_env()` and starts
+  the task with `meerkat_runtime::idle_memory_return::spawn`;
+  `HostStackError` gains the variant `InvalidIdleMemoryReturn`. The figures
+  and what was not measured are in
+  [Idle Memory Return](docs/guides/deploying.mdx#idle-memory-return).
+
 - Python SDK: `MeerkatClient.present_decision` takes the generated
   `DecisionPresentationRequest` of `meerkat.generated.types` beside the
   mapping it took before, as the TypeScript client's `presentDecision`

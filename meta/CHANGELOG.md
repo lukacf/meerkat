@@ -50,6 +50,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   Nothing changes on the wire or in the gateway, which has sent these
   notifications since Meta 0.9.0; an older gateway that answers `meta/init`
   once never calls the handler.
+- `rpc_gateway` and `meta_gateway` honour `RKAT_IDLE_MEMORY_RETURN_SECS`,
+  off unless it is set. A gateway with many members keeps its resident
+  memory near the peak of its last burst of turns, because glibc keeps
+  freed memory inside its arenas. With a number of seconds the gateway looks
+  at its members' sessions that often and, once two looks in a row find
+  them unchanged and none in a run, asks glibc to return the memory it
+  holds free to the system: once per idle stretch, and never twice within
+  a minute. A member that is not in a run does not keep the gateway from
+  returning memory, whatever stands open for it (a background job, an
+  input that has not been taken up). Measured with 128 members: 1,064 MiB
+  of 3,054 MiB came back in 190 ms. The next burst takes the memory back
+  within a few turns, so the return lowers the level between bursts and
+  not the next peak, and a gateway that is never idle returns nothing.
+  Unset or `0` changes nothing; a value that is not a whole number of
+  seconds is refused at startup; glibc only. See
+  [Idle memory return](docs/guides/deployment.mdx#idle-memory-return).
 - Forge: `meta-forge`, a terminal command beside `start.sh` in the Forge
   folder, drives a running Forge from the same computer, over SSH too: talk
   to the guide, accept a plan, install an agent team on this computer and

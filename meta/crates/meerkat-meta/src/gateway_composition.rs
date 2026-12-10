@@ -1178,6 +1178,14 @@ const GATEWAY_WORKER_STACK_BYTES: usize = 16 * 1024 * 1024;
 /// is not a whole number of at least 1 is refused as an `InvalidInput` error
 /// naming the variable, before any worker starts.
 ///
+/// The runtime carries meerkat's idle memory return when
+/// `RKAT_IDLE_MEMORY_RETURN_SECS` sets a number of seconds
+/// ([`meerkat_runtime::host_stack::idle_memory_return_from_env`]): a task of
+/// this runtime that hands the memory the C library holds free back to the
+/// system once the gateway's sessions are idle. Unset or 0 starts nothing,
+/// and a value that is not a whole number of seconds is refused like a bad
+/// worker count.
+///
 /// The error is returned rather than handled: the two binaries report a
 /// build failure differently on purpose - `meta_gateway` emits a JSON-RPC
 /// init error on stdout (its parent is an SDK reading the handshake),
@@ -1185,7 +1193,17 @@ const GATEWAY_WORKER_STACK_BYTES: usize = 16 * 1024 * 1024;
 pub fn gateway_tokio_runtime() -> std::io::Result<tokio::runtime::Runtime> {
     let worker_threads = meerkat_runtime::host_stack::worker_threads_from_env()
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
-    gateway_tokio_runtime_with(worker_threads)
+    let idle_memory_return = meerkat_runtime::host_stack::idle_memory_return_from_env()
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
+    let runtime = gateway_tokio_runtime_with(worker_threads)?;
+    if let Some(idle_memory_return) = idle_memory_return {
+        // Detached: the task ends with the runtime.
+        drop(meerkat_runtime::idle_memory_return::spawn(
+            runtime.handle(),
+            idle_memory_return,
+        ));
+    }
+    Ok(runtime)
 }
 
 /// [`gateway_tokio_runtime`] with its worker count already resolved; `None`

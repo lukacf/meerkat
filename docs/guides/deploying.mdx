@@ -366,6 +366,82 @@ runtime stays stopped; a current-thread runtime is in that position with a
 single wait. A process logs one warning that names the hook the first time it
 makes such a wait on a multi-thread runtime without it.
 
+## Idle Memory Return
+
+A host that runs many sessions frees most of what a burst of turns allocates,
+but its resident memory stays near the peak of the burst: the C library
+(glibc) keeps freed memory inside its arenas and gives little of it back by
+itself. The idle memory return hands that memory back to the system while
+the host has nothing to do.
+
+It is off unless you turn it on. `RKAT_IDLE_MEMORY_RETURN_SECS=<seconds>`
+turns it on for every host binary; unset or `0` leaves it off, and a value
+that is not a whole number of seconds is refused with exit code 2 rather than
+guessed at. The recommended value is `60`.
+
+With it on, the host looks at its sessions every `<seconds>`. The host is
+idle when two successive looks find the same sessions, none of them changed
+in between and none in a run. Work that only stands does not count against
+that: a background job that is still open, or an input that has been
+admitted and not taken up, allocates nothing while it stands, so a host with
+such work returns memory too. Its arrival and its end are changes, like every
+other step of a session. The host then asks the C library once to return
+what it holds free (`malloc_trim`), on a blocking thread and not on a worker
+of the runtime. So memory goes back between one and two periods after the
+last activity, once per idle stretch: the next return waits for new
+activity, and two returns are never less than a minute apart. A look waits
+for no lock and changes nothing; one that cannot read the sessions because
+a registration holds their map counts as activity. One line is logged at
+INFO at the first look (`idle memory return is on`), and one for each return
+of 64 MiB or more (`idle memory return: free memory returned to the
+system`, with `returned_mib` and `took_ms`); smaller returns are logged at
+DEBUG.
+
+What to expect, measured on x86_64 Linux on a gateway whose members answer
+from a local stand-in for the model. The memory is the resident anonymous
+memory of the process (`RssAnon`), read after 60 idle seconds:
+
+| Sessions | Before the return | Held free by the C library | Returned | Time |
+|----------|-------------------|----------------------------|----------|------|
+| 4 | 338 MiB | 163 MiB | 56 MiB (34%) | 10 ms |
+| 128 | 3,054 MiB | 2,014 MiB | 1,064 MiB (53%) | 190 ms |
+
+- A third to a half of what the C library holds free comes back. The rest is
+  free memory inside pages that still hold live data.
+- The call takes 0.18 to 0.24 ms per MiB returned. By that arithmetic, which
+  was not run, a host with 17 GiB held free gets 6 to 9 GiB back in one to
+  two seconds.
+- The level holds for as long as the host stays idle. The next burst takes
+  the memory back within three to five turns and ends where a burst without
+  the return ends: the return lowers the level between bursts, not the next
+  peak.
+- A host that is never idle never returns memory: one on which some session
+  is always in a run, or on which something changes inside every period.
+- A burst that starts while the return is running is not held up for long.
+  In two runs with 128 sessions its first round took 6.6 s and 5.8 s,
+  against 4.2 s for the same round without a return: 1.4 to 1.6 times. That
+  is two runs of a workload whose rounds ranged from 3.5 s to 9.3 s by
+  themselves, 7 of 60 of them longer than 5.8 s. The rounds after it were
+  unaffected, and a burst that starts after the return has finished pays
+  nothing measurable (3.9 s).
+- A return ten seconds after a burst landed on the host's own work right
+  after the burst, which touched 22 to 25 MiB of the returned memory again
+  at once. At 60 seconds it did not, and at 300 seconds no more came back
+  than at 60. Nothing between 10 and 60 seconds was measured: keep the
+  period at 60 or more.
+
+glibc only. On musl, macOS and Windows the variable is accepted and
+validated, the host logs once that its allocator has no such call, and
+nothing is returned. Not measured: arm64, a container under a memory limit,
+a hosted model with tool-heavy turns, and a heap backed by transparent huge
+pages.
+
+A Rust host that builds its own Tokio runtime applies the same setting, once
+per process: `meerkat_runtime::host_stack::idle_memory_return_from_env()`
+returns the validated setting, or `None` for off, and
+`meerkat_runtime::idle_memory_return::spawn(runtime.handle(), setting)`
+starts the task.
+
 ## Shell Process Limits
 
 A host process bounds the shell processes of the sessions it serves with four

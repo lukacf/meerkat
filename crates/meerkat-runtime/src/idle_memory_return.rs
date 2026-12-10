@@ -74,9 +74,8 @@ pub(crate) const MIN_RETURN_SPACING: Duration = Duration::from_mins(1);
 /// A return of at least this much is said at INFO; a smaller one at DEBUG.
 const NOTABLE_RETURN_BYTES: u64 = 64 * 1024 * 1024;
 
-/// Whether this target's allocator can return its free memory. ROWS FIRST:
-/// the allocator is not called yet, on any target.
-const SUPPORTED: bool = false;
+/// Whether this target's allocator can return its free memory: glibc.
+const SUPPORTED: bool = cfg!(all(target_os = "linux", target_env = "gnu"));
 
 /// One session as a look found it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -119,7 +118,6 @@ pub(crate) enum IdleDecision {
 /// since the last activity, and when it was last returned. It reads no
 /// clock and no session: the caller hands it each look and the time.
 #[derive(Debug)]
-#[allow(dead_code)] // ROWS FIRST: the decision that reads these comes next.
 pub(crate) struct IdleTracker<K: Eq + Hash> {
     /// The sessions of the last look that could be read.
     last_look: Option<HashMap<K, SessionSample>>,
@@ -149,9 +147,30 @@ impl<K: Eq + Hash> IdleTracker<K> {
     /// last return is at least [`MIN_RETURN_SPACING`] ago; an armed return
     /// that is too close to the last one waits for a later idle look.
     pub(crate) fn observe(&mut self, look: IdleLook<K>, at: Duration) -> IdleDecision {
-        // ROWS FIRST: nothing is decided yet. Every look is answered "wait".
-        let _ = (look, at, MIN_RETURN_SPACING);
-        IdleDecision::Wait
+        let IdleLook::Sessions(sessions) = look else {
+            self.last_look = None;
+            self.returned_since_activity = false;
+            return IdleDecision::Wait;
+        };
+        let unchanged = self.last_look.as_ref() == Some(&sessions);
+        let no_run = sessions.values().all(|session| !session.run_in_flight);
+        self.last_look = Some(sessions);
+        if !(unchanged && no_run) {
+            self.returned_since_activity = false;
+            return IdleDecision::Wait;
+        }
+        if self.returned_since_activity {
+            return IdleDecision::Wait;
+        }
+        let spaced = self
+            .last_return
+            .is_none_or(|last| at.saturating_sub(last) >= MIN_RETURN_SPACING);
+        if !spaced {
+            return IdleDecision::Wait;
+        }
+        self.returned_since_activity = true;
+        self.last_return = Some(at);
+        IdleDecision::ReturnMemory
     }
 }
 
@@ -178,9 +197,33 @@ pub(crate) trait ReturnFreeMemory: Send + Sync + 'static {
 /// The C library's allocator of this process.
 pub(crate) struct CLibraryAllocator;
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 impl ReturnFreeMemory for CLibraryAllocator {
-    /// ROWS FIRST: nothing is called and nothing is returned, on any
-    /// target.
+    #[allow(unsafe_code)]
+    fn return_free_memory(&self) -> MemoryReturned {
+        let before = resident_anonymous_bytes();
+        let began = std::time::Instant::now();
+        // SAFETY: `malloc_trim` takes no pointer and has no precondition.
+        // glibc serialises it against every other call of the allocator
+        // with the lock of each arena it walks.
+        unsafe {
+            nix::libc::malloc_trim(0);
+        }
+        let took = began.elapsed();
+        let after = resident_anonymous_bytes();
+        MemoryReturned {
+            bytes: before
+                .zip(after)
+                .map(|(before, after)| before.saturating_sub(after)),
+            took,
+        }
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+impl ReturnFreeMemory for CLibraryAllocator {
+    /// This target's allocator has no call that returns free memory:
+    /// nothing is called and nothing is returned.
     fn return_free_memory(&self) -> MemoryReturned {
         MemoryReturned {
             bytes: None,
@@ -189,8 +232,16 @@ impl ReturnFreeMemory for CLibraryAllocator {
     }
 }
 
+/// The resident anonymous memory of this process (`RssAnon` of
+/// `/proc/self/status`), when the system lets it be read.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn resident_anonymous_bytes() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    resident_anonymous_bytes_of(&status)
+}
+
 /// `RssAnon` of a `/proc/<pid>/status` text, in bytes.
-#[cfg(test)]
+#[cfg(any(test, all(target_os = "linux", target_env = "gnu")))]
 fn resident_anonymous_bytes_of(status: &str) -> Option<u64> {
     let line = status.lines().find(|line| line.starts_with("RssAnon:"))?;
     let kib: u64 = line

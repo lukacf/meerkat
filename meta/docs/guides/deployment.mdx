@@ -282,6 +282,30 @@ set the worker count well below the limit, for example
 Tokio's blocking pool, MCP stdio servers and shell commands, which count
 against the same limit.
 
+## Idle memory return
+
+A gateway with many members frees most of what a burst of turns allocates,
+but its resident memory stays near the peak of the burst, because the C
+library (glibc) keeps freed memory inside its arenas. `rpc_gateway` and
+`meta_gateway` honour `RKAT_IDLE_MEMORY_RETURN_SECS` as the Meerkat host
+binaries do. It is off when unset or `0`. With a number of seconds the
+gateway looks at its members' sessions that often and, once two looks in a
+row find them unchanged and none in a run, asks the C library to return what
+it holds free to the system: once per idle stretch, and never twice within
+a minute. A member that is not in a run does not keep the gateway from
+returning memory, whatever stands open for it: a background job, or an input
+that has not been taken up. A value that is not a whole number of seconds is
+refused at startup rather than guessed at. The recommended value is `60`.
+
+Measured on `rpc_gateway` with 128 members: 1,064 MiB of 3,054 MiB came back
+in 190 ms, about half of what the C library held free. The level holds while
+the gateway stays idle, and the next burst takes the memory back within a few
+turns: the return lowers the level between bursts, not the next peak, and a
+gateway that is never idle returns nothing. glibc only. The other figures,
+what was not measured, and the calls for a Rust host that builds its own
+runtime are in
+[Idle Memory Return](https://docs.rkat.ai/guides/deploying#idle-memory-return).
+
 ## Resume behaviour (`meta_gateway`)
 
 The HTTP listen address and the advertised `http_public_base_url` are both

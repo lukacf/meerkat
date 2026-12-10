@@ -392,6 +392,13 @@ impl HostStackBudget {
             );
         }
         let runtime = self.build_runtime(name)?;
+        if let Some(idle_memory_return) = self.idle_memory_return {
+            // Detached: the task ends with the runtime.
+            drop(crate::idle_memory_return::spawn(
+                runtime.handle(),
+                idle_memory_return,
+            ));
+        }
         let workers = runtime.metrics().num_workers();
         let builder = std::thread::Builder::new()
             .name(format!("{name}-main"))
@@ -523,11 +530,18 @@ pub fn worker_threads_from_env() -> Result<Option<NonZeroUsize>, HostStackError>
 fn resolve_idle_memory_return(
     lookup: impl Fn(&str) -> Option<String>,
 ) -> Result<Option<IdleMemoryReturn>, HostStackError> {
-    // ROWS FIRST: the variable is not read yet.
-    let _ = lookup;
-    Ok(IdleMemoryReturn::from_secs(
-        HOST_IDLE_MEMORY_RETURN_DEFAULT_SECS,
-    ))
+    let Some(raw) = lookup(HOST_IDLE_MEMORY_RETURN_ENV) else {
+        return Ok(IdleMemoryReturn::from_secs(
+            HOST_IDLE_MEMORY_RETURN_DEFAULT_SECS,
+        ));
+    };
+    match raw.trim().parse::<u64>() {
+        Ok(secs) => Ok(IdleMemoryReturn::from_secs(secs)),
+        Err(_) => Err(HostStackError::InvalidIdleMemoryReturn {
+            name: HOST_IDLE_MEMORY_RETURN_ENV.to_string(),
+            raw,
+        }),
+    }
 }
 
 /// The idle memory return for a host that builds its own Tokio runtime:

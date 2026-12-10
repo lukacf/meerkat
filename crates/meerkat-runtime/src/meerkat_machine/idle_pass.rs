@@ -26,6 +26,7 @@ use std::sync::{Arc, Mutex as StdMutex, PoisonError, Weak};
 
 use meerkat_core::types::SessionId;
 
+use super::quiescence_read::run_in_flight;
 use super::{MeerkatMachine, MeerkatMachineShared};
 use crate::idle_memory_return::{IdleLook, SessionSample};
 
@@ -41,16 +42,20 @@ pub(crate) struct IdlePassSession {
 /// The machines of this process.
 static MACHINES: StdMutex<Vec<Weak<MeerkatMachineShared>>> = StdMutex::new(Vec::new());
 
-/// Add a machine that was just built to the process's list. ROWS FIRST: no
-/// machine is listed yet.
+/// Add a machine that was just built to the process's list.
 pub(super) fn enlist(machine: &Arc<MeerkatMachineShared>) {
-    let _ = machine;
+    MACHINES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(Arc::downgrade(machine));
 }
 
-/// Take a machine that is being dropped off the process's list. ROWS FIRST:
-/// no machine is listed yet.
+/// Take a machine that is being dropped off the process's list.
 pub(super) fn delist(machine: &MeerkatMachineShared) {
-    let _ = machine;
+    MACHINES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .retain(|listed| !std::ptr::eq(listed.as_ptr(), machine));
 }
 
 /// The machines of this process that are alive now. The list's lock is
@@ -102,8 +107,24 @@ impl MeerkatMachine {
     /// plain lock that is never held across an await or a blocking wait: the
     /// generation belongs to the state it is read with. Nothing is changed.
     pub(crate) fn idle_pass_sessions(&self) -> Option<Vec<(SessionId, SessionSample)>> {
-        // ROWS FIRST: no session is read yet.
-        None
+        let sessions = self.sessions.try_read().ok()?;
+        Some(
+            sessions
+                .iter()
+                .map(|(session_id, entry)| {
+                    let authority = entry
+                        .dsl_authority
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    let sample = SessionSample {
+                        registration: entry.registration_use().0,
+                        generation: entry.quiescence.load(),
+                        run_in_flight: run_in_flight(authority.state()),
+                    };
+                    (session_id.clone(), sample)
+                })
+                .collect(),
+        )
     }
 }
 

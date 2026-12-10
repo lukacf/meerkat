@@ -3823,6 +3823,14 @@ pub trait SessionAgentBuilder: Send + Sync {
     fn session_comms_identity_root(&self) -> meerkat_core::SessionCommsIdentityRoot;
 
     /// Build an agent for a new session.
+    ///
+    /// The session the agent holds is the session's document, so what the
+    /// request tells a build to write into it is the builder's to write:
+    /// the request's `build.initial_metadata_entries` among it. The session
+    /// service hands the labels a create names to the build as one of those
+    /// entries ([`crate::SESSION_LABELS_KEY`]), and a builder that does not
+    /// write it leaves the session's document, and with it the session's
+    /// saved catalog entry, without labels.
     async fn build_agent(
         &self,
         req: &CreateSessionRequest,
@@ -9638,11 +9646,37 @@ impl<B: SessionAgentBuilder + 'static> EphemeralSessionService<B> {
                     .to_string(),
             ));
         }
-        let labels = req.labels.clone().unwrap_or_default();
+        // The labels a create names are the session's own. They are handed
+        // to the build as the session's metadata entry under the labels
+        // key, so the session's document holds them before its task starts
+        // and every save carries them. A create that names none, or an
+        // empty set, changes nothing of its build.
+        let named_labels = req.labels.clone().filter(|labels| !labels.is_empty());
+        if let Some(named) = named_labels.as_ref() {
+            let entry = named
+                .iter()
+                .map(|(key, value)| (key.clone(), serde_json::Value::String(value.clone())))
+                .collect();
+            req.build
+                .get_or_insert_with(Default::default)
+                .initial_metadata_entries
+                .insert(
+                    crate::SESSION_LABELS_KEY.to_string(),
+                    serde_json::Value::Object(entry),
+                );
+        }
         let resumed_session = req
             .build
             .as_ref()
             .and_then(|build| build.resume_session.as_ref());
+        // A session built from a stored document under no labels of its
+        // create keeps the document's, and its live read answers them.
+        let labels = match named_labels {
+            Some(named) => named,
+            None => resumed_session
+                .map(|session| crate::labels_from_metadata(session.metadata()))
+                .unwrap_or_default(),
+        };
         let resumed_session_id = resumed_session.map(|session| session.id().clone());
         let runtime_binding_session_id =
             req.build

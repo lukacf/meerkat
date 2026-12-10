@@ -58,12 +58,39 @@ pub use owed_compaction::{OwedCompactionSettlement, SettledCompactionProjection}
 pub use predecessor_settlement::{ColdPredecessorSettleError, ColdPredecessorSettleRefusal};
 pub use staged_registry::{AdmissionOutcome, MaterializationStatus, StagedSessionRegistry};
 
-/// Metadata key used to store session labels in the `Session.metadata` map.
+/// Metadata key under which a session's document holds its labels.
 ///
-/// This is a persistence implementation detail — the ephemeral service stores
-/// labels directly on its in-memory handle; the persistent service reads/writes
-/// this key in the session snapshot for durable storage.
+/// The labels a create names are the session's own. The session service
+/// hands them to the session's build as one of its initial metadata entries
+/// under this key, so the document holds them before the session's task
+/// starts and every save carries them: the catalog entry of a save, the list
+/// and a read of the stored session answer them. A later build that names
+/// labels gives the session those in place of the ones it had; a build that
+/// names none leaves the document's as they are. A fork child starts without
+/// its source's.
 pub const SESSION_LABELS_KEY: &str = "session_labels";
+
+/// The labels `metadata` holds under [`SESSION_LABELS_KEY`]: none when the
+/// key is absent, and none, with a warning in the log, when its value is not
+/// a map of strings.
+pub(crate) fn labels_from_metadata(
+    metadata: &serde_json::Map<String, serde_json::Value>,
+) -> std::collections::BTreeMap<String, String> {
+    let Some(value) = metadata.get(SESSION_LABELS_KEY) else {
+        return std::collections::BTreeMap::new();
+    };
+    match serde_json::from_value(value.clone()) {
+        Ok(labels) => labels,
+        Err(error) => {
+            tracing::warn!(
+                key = SESSION_LABELS_KEY,
+                error = %error,
+                "failed to deserialize session labels from metadata"
+            );
+            std::collections::BTreeMap::new()
+        }
+    }
+}
 
 /// Type alias for the raw broadcast receiver used by event subscriptions.
 /// Exported for WASM surface which needs synchronous `try_recv()`.

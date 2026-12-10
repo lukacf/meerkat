@@ -4620,30 +4620,6 @@ fn pending_blob_is_definitively_invalid(error: &meerkat_core::ImageBlobIntegrity
     }
 }
 
-/// Extract session labels from a metadata map.
-///
-/// Looks for `SESSION_LABELS_KEY` and deserializes the value as
-/// `BTreeMap<String, String>`. Returns an empty map on missing or
-/// malformed data.
-fn extract_labels_from_metadata(
-    metadata: &serde_json::Map<String, serde_json::Value>,
-) -> BTreeMap<String, String> {
-    match metadata.get(SESSION_LABELS_KEY) {
-        Some(v) => match serde_json::from_value::<BTreeMap<String, String>>(v.clone()) {
-            Ok(labels) => labels,
-            Err(e) => {
-                tracing::warn!(
-                    key = SESSION_LABELS_KEY,
-                    error = %e,
-                    "failed to deserialize session labels from metadata"
-                );
-                BTreeMap::new()
-            }
-        },
-        None => BTreeMap::new(),
-    }
-}
-
 fn view_from_authoritative_session(session: &Session) -> SessionView {
     let metadata = session.session_metadata();
     SessionView {
@@ -4662,7 +4638,7 @@ fn view_from_authoritative_session(session: &Session) -> SessionView {
                 .map(|metadata| metadata.provider)
                 .unwrap_or(meerkat_core::Provider::Other),
             last_assistant_text: session.last_assistant_text(),
-            labels: extract_labels_from_metadata(session.metadata()),
+            labels: crate::labels_from_metadata(session.metadata()),
         },
         billing: SessionUsage {
             total_tokens: session.total_tokens(),
@@ -10194,6 +10170,12 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         instructions: ForkInstructionPolicies,
         kind: DurableForkKind,
     ) -> Result<SessionForkResult, SessionError> {
+        // The labels a create named are that session's own. The child copied
+        // its source's metadata, and with it the source's labels: it starts
+        // with none, and the build that first seats it writes its own. A
+        // child that kept them would be listed under its source's labels, a
+        // mob member's `mob_id` and `agent_identity` among them.
+        forked.remove_metadata(SESSION_LABELS_KEY);
         // The fork instruction policy decides, before anything is committed,
         // what the child does with the activation rows it copied: refuse the
         // fork, or append the child's own re-activation rows so the single

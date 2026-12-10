@@ -968,6 +968,160 @@ async fn terminal_delivery_after_wait_owner_termination_applies_cleanly() {
     assert_eq!(*downstream.applications.lock().await, 1);
 }
 
+/// A job that a session awaits, claimed and still running: its reference,
+/// its claim, and the wait the session holds in `operations`.
+async fn awaited_running_job(
+    jobs: &DetachedJobService,
+    key: &str,
+    session_id: &SessionId,
+    operations: &Arc<RuntimeOpsLifecycleRegistry>,
+) -> (
+    JobReference,
+    meerkat::AttemptClaimReceipt,
+    meerkat::JobAwaitReceipt,
+) {
+    let receipt = jobs
+        .submit(job_spec(key, session_id.clone()))
+        .await
+        .expect("submit");
+    let claim = jobs
+        .claim_attempt(
+            &receipt.job_id,
+            AttemptClaim::new(
+                WorkerId::new(format!("worker-{key}")).expect("worker"),
+                1,
+                1_000,
+                RunnerHandleRef::new(format!("runner:{key}")).expect("handle"),
+            ),
+        )
+        .await
+        .expect("claim");
+    let reference = JobReference::new("realm-a", receipt.job_id).expect("reference");
+    let waiting = JobAwaitCoordinator::new("realm-a", jobs.clone(), operations.clone())
+        .await_job(session_id, &reference)
+        .await
+        .expect("await");
+    (reference, claim, waiting)
+}
+
+/// The job succeeds, and its end as the delivery a subscribed session gets.
+async fn succeeded_delivery(
+    jobs: &DetachedJobService,
+    reference: &JobReference,
+    claim: &meerkat::AttemptClaimReceipt,
+    session_id: &SessionId,
+) -> JobDeliveryApplication {
+    let terminal = jobs
+        .complete_attempt(
+            reference.job_id(),
+            AttemptWriteAuthority::from(claim),
+            2,
+            None,
+        )
+        .await
+        .expect("complete")
+        .terminal_result
+        .expect("terminal result");
+    JobDeliveryApplication::Notification {
+        job_id: reference.job_id().clone(),
+        delivery_sequence: 1,
+        subscription: JobSubscription::new(
+            JobSubscriptionId::new("origin-of-the-awaited-job").expect("subscription"),
+            session_id.clone(),
+            JobDeliveryKind::Notification,
+        ),
+        content: JobDeliveryContent::Terminal(terminal),
+    }
+}
+
+/// A delivery is handed the operations registry of the registration the
+/// session has when the delivery is routed. That registration can leave the
+/// session before the delivery tells the job's end: its registry is then
+/// sealed, nothing in it is ended, and the session's next registration holds
+/// the wait. A delivery that still holds the sealed registry is not
+/// acknowledged: the end was applied to nothing the session reads, so it
+/// stays owed.
+#[tokio::test]
+async fn terminal_delivery_to_a_sealed_registry_is_not_acknowledged() {
+    let jobs = DetachedJobService::new(Arc::new(MemoryDetachedJobStore::new()));
+    let session_id = SessionId::new();
+    let operations = Arc::new(RuntimeOpsLifecycleRegistry::new());
+    let (reference, claim, waiting) =
+        awaited_running_job(&jobs, "await-sealed", &session_id, &operations).await;
+    let application = succeeded_delivery(&jobs, &reference, &claim, &session_id).await;
+
+    // The registration that owned the registry left the session.
+    operations
+        .seal_owner_for_reload_required_discard_for_test()
+        .expect("seal the registry");
+
+    let downstream = Arc::new(CountingDeliverySink::default());
+    let sink = JobAwaitDeliverySink::new(
+        JobAwaitCoordinator::new("realm-a", jobs.clone(), operations.clone()),
+        downstream.clone(),
+    );
+    let answered = sink.apply(application).await;
+
+    let held = operations
+        .snapshot(&waiting.operation_id)
+        .expect("snapshot")
+        .expect("wait");
+    assert!(
+        matches!(answered, Err(JobDeliveryApplyError::Infrastructure(_))),
+        "a delivery that told the job's end to a sealed registry was answered {answered:?}; the \
+         sealed registry holds the wait as {:?}",
+        held.status
+    );
+    assert_eq!(
+        held.status,
+        OperationStatus::Running,
+        "a sealed registry is not changed: its successor owns the wait"
+    );
+    assert_eq!(
+        *downstream.applications.lock().await,
+        0,
+        "a delivery that is not acknowledged reaches no later sink"
+    );
+}
+
+/// The same when the sealed registry holds no such wait: a registry that is
+/// no longer the session's cannot say that the session does not await the
+/// job, so the delivery is not acknowledged on its word.
+#[tokio::test]
+async fn terminal_delivery_is_not_acknowledged_on_a_sealed_registrys_missing_wait() {
+    let jobs = DetachedJobService::new(Arc::new(MemoryDetachedJobStore::new()));
+    let session_id = SessionId::new();
+    // The wait is held by the registry of the session's next registration.
+    let successor = Arc::new(RuntimeOpsLifecycleRegistry::new());
+    let (reference, claim, waiting) =
+        awaited_running_job(&jobs, "await-in-the-successor", &session_id, &successor).await;
+    let application = succeeded_delivery(&jobs, &reference, &claim, &session_id).await;
+
+    // The registry the delivery was handed: sealed, and without the wait.
+    let routed = Arc::new(RuntimeOpsLifecycleRegistry::new());
+    routed
+        .seal_owner_for_reload_required_discard_for_test()
+        .expect("seal the registry");
+
+    let downstream = Arc::new(CountingDeliverySink::default());
+    let sink = JobAwaitDeliverySink::new(
+        JobAwaitCoordinator::new("realm-a", jobs.clone(), routed),
+        downstream.clone(),
+    );
+    let answered = sink.apply(application).await;
+
+    assert!(
+        matches!(answered, Err(JobDeliveryApplyError::Infrastructure(_))),
+        "a delivery whose sealed registry holds no wait was answered {answered:?}, while the \
+         registry of the session's next registration holds the wait as {:?}",
+        successor
+            .snapshot(&waiting.operation_id)
+            .expect("snapshot")
+            .map(|wait| wait.status)
+    );
+    assert_eq!(*downstream.applications.lock().await, 0);
+}
+
 /// End-to-end regression for the mob-realm terminal-delivery strand: a
 /// runtime-backed service whose persistence manifest realm is `default`
 /// builds a session under `mob.<mob_id>` (exactly what meerkat-mob's member

@@ -10033,6 +10033,152 @@ mod tests {
         );
     }
 
+    /// A sealed registry is no longer its session's: the registration that
+    /// owned it left the session without a teardown, the stored row is the
+    /// authority, and a successor owns what the registry left running. Its
+    /// operations stay readable as they were. Every change of an operation
+    /// is refused, as it is for a retired owner: a caller that kept the
+    /// registry is never answered `Ok` for a change that nobody reads.
+    #[test]
+    fn a_sealed_registry_refuses_every_change_of_an_operation() {
+        let registry = RuntimeOpsLifecycleRegistry::new();
+        let running_id = running(&registry, "sealed-running");
+        let provisioning_spec = background_spec("sealed-provisioning");
+        let provisioning_id = provisioning_spec.id.clone();
+        registry.register_operation(provisioning_spec).unwrap();
+
+        registry.seal_owner_for_reload_required_discard().unwrap();
+
+        let late_progress = || OperationProgressUpdate {
+            message: "late progress".into(),
+            percent: None,
+        };
+        let answers: Vec<(&str, Result<(), OpsLifecycleError>)> = vec![
+            (
+                "progress",
+                registry.report_progress(&running_id, late_progress()),
+            ),
+            (
+                "complete",
+                registry.complete_operation(&running_id, done(&running_id)),
+            ),
+            (
+                "fail",
+                registry.fail_operation(&running_id, "late failure".into()),
+            ),
+            (
+                "cancel",
+                registry.cancel_operation(&running_id, Some("late cancel".into())),
+            ),
+            ("request retire", registry.request_retire(&running_id)),
+            (
+                "provisioning succeeded",
+                registry.provisioning_succeeded(&provisioning_id),
+            ),
+            (
+                "provisioning failed",
+                registry.provisioning_failed(&provisioning_id, "late failure".into()),
+            ),
+            (
+                "abort provisioning",
+                registry.abort_provisioning(&provisioning_id, Some("late abort".into())),
+            ),
+            (
+                "rollback",
+                registry.rollback_unreturned_operation(&provisioning_id),
+            ),
+            (
+                "register",
+                registry.register_operation(background_spec("late-new-operation")),
+            ),
+        ];
+        let not_refused: Vec<_> = answers
+            .iter()
+            .filter(|(_, answer)| *answer != Err(OpsLifecycleError::OwnerRetired))
+            .collect();
+        let status = |id: &OperationId| {
+            registry
+                .snapshot(id)
+                .expect("a sealed registry is read")
+                .map(|operation| operation.status)
+        };
+
+        assert!(
+            not_refused.is_empty(),
+            "a sealed registry answered these changes otherwise than as refused for a retired \
+             owner: {not_refused:?}. It now holds the running operation as {:?}, the \
+             provisioning one as {:?}, and {} operations in all",
+            status(&running_id),
+            status(&provisioning_id),
+            registry.list_operations().unwrap().len(),
+        );
+        assert_eq!(
+            registry.owner_admission().unwrap(),
+            OpsOwnerAdmission::Sealed
+        );
+        assert_eq!(status(&running_id), Some(OperationStatus::Running));
+        assert_eq!(
+            status(&provisioning_id),
+            Some(OperationStatus::Provisioning)
+        );
+        assert_eq!(
+            registry.list_operations().unwrap().len(),
+            2,
+            "a sealed registry takes no new operation"
+        );
+    }
+
+    /// A change whose durable write is in flight when its registry is sealed
+    /// was made while the registry was still the session's. The seal waits
+    /// for the store's answer to it: the change stands, and it is in the
+    /// snapshot the store was handed, which is what a successor recovers.
+    #[test]
+    fn a_seal_waits_for_the_write_in_flight_and_leaves_it_standing() {
+        let registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+        let held = HeldPersistence::wire(&registry);
+        let id = running(&registry, "ends-while-the-registry-is-sealed");
+
+        let (ending, handed) = waiting_for_its_durable_write(&held, {
+            let registry = Arc::clone(&registry);
+            let id = id.clone();
+            move || registry.complete_operation(&id, done(&id))
+        });
+        let sealing = waiting_for_its_turn({
+            let registry = Arc::clone(&registry);
+            move || registry.seal_owner_for_reload_required_discard()
+        });
+        assert!(
+            !sealing.is_finished(),
+            "the seal answered while the durable write of a change made before it was in flight"
+        );
+
+        held.answer(Ok(()));
+        ending
+            .join()
+            .expect("the ending thread ends")
+            .expect("the end whose write was in flight stands");
+        sealing
+            .join()
+            .expect("the sealing thread ends")
+            .expect("the seal answers once the write in flight is answered");
+
+        assert!(
+            handed
+                .completion_entries
+                .iter()
+                .any(|entry| entry.operation_id == id),
+            "the snapshot the store was handed holds the end"
+        );
+        assert_eq!(
+            registry.snapshot(&id).unwrap().map(|ended| ended.status),
+            Some(OperationStatus::Completed)
+        );
+        assert_eq!(
+            registry.owner_admission().unwrap(),
+            OpsOwnerAdmission::Sealed
+        );
+    }
+
     #[test]
     fn collect_completed_drains_terminal_operations() {
         let registry = RuntimeOpsLifecycleRegistry::new();

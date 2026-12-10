@@ -3709,3 +3709,33 @@ async fn a_job_end_answered_after_the_settlements_removal_outlasts_the_successor
         held_as(&staged.routed, awaited),
     );
 }
+
+/// The registry of the registration the settlement removed is no longer the
+/// session's, and says so: its owner admission is sealed, where the
+/// successor's is open. A caller that still holds it reads the wait as the
+/// predecessor left it and is refused a change, so it knows to ask for the
+/// registry the session has now.
+#[tokio::test]
+async fn the_registry_of_the_settlements_removed_registration_is_sealed() {
+    use meerkat_core::ops_lifecycle::OpsOwnerAdmission;
+
+    let host = Host::head_canonical();
+    let staged = host.route_a_job_end_before_the_settlements_removal().await;
+
+    let admission = staged.routed.owner_admission();
+    let read = held_as(&staged.routed, &staged.awaited);
+    let told = staged.tell_the_job_end().await;
+
+    assert!(
+        admission == Ok(OpsOwnerAdmission::Sealed)
+            && read == Some(OperationStatus::Running)
+            && told == Err(OpsLifecycleError::OwnerRetired),
+        "the registry of the removed registration says its owner is {admission:?}, holds the \
+         wait as {read:?} and answered a late end {told:?}"
+    );
+    assert_eq!(
+        staged.successor.owner_admission(),
+        Ok(OpsOwnerAdmission::Open),
+        "the successor's registry is the session's"
+    );
+}

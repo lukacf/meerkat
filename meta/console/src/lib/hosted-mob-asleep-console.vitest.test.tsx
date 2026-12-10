@@ -99,7 +99,7 @@ describe("a console whose list says a hosted root is asleep", () => {
     // A limit of its own, as the rows below have. The row watches what the
     // console does on its own over windows of 0.3 s, 0.8 s and 1.2 s of real
     // time, around the console's start, the opening of a chat and a message:
-    // 3.6 s as measured, against the suite's 5 s.
+    // 3.6 to 3.9 s as measured, against the suite's 5 s.
   }, 20_000);
 
   it("opens the root when the person opens it in the roster: one request names it, then its members are listed", async () => {

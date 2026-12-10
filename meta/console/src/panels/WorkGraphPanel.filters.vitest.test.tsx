@@ -630,7 +630,7 @@ describe("WorkGraph panel, the drawer when an item's dependencies open", () => {
     fireEvent.click(wide.getByTestId("workgraph-view-toggle:tree"));
     // A limit of its own. The row waits seven times, on real timers, for the
     // Graph to move its cards and its view to a new picture's places (520 ms
-    // each, 3.6 s in all) and builds two panels of 34 items: 4.1 to 4.6 s as
+    // each, 3.6 s in all) and builds two panels of 34 items: 4.1 to 4.8 s as
     // measured, and 5.2 s on a slow runner, against the suite's 5 s.
   }, 15_000);
 
